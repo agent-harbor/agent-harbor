@@ -1,0 +1,47 @@
+#+TITLE: Release builds report a -dev version, because the release test reads git metadata nothing injects
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-12-15, branch release-version-plain: the build channel is the build type; ah_domain_types::display_version)
+  :recorded: 2026-12-15
+  :observed_in: agent-harbor 0.6.26, 0.6.28 and 0.6.29 release-channel builds (Nix =.#ah-release=, e.g. /nix/store/fbj508y35ilkk6hq8ds5ln05jln4gysh-agent-harbor-cli-0.6.29); the code on agents c774f034e8e
+  :area: crates/ah-cli/src/version.rs (=is_release_build=, =version_string=), crates/ah-rest-server/src/handlers/health.rs (the same pair, for =/api/v1/version=)
+  :spec: specs/Versioning-Strategy.md § Build Identification, specs/Local-State-Channels.md § Build channels
+  :kind: defect
+  :severity: low (cosmetic: package, Homebrew and R2 versions come from the tag, the Windows updater reads the MSI ProductVersion, and the daemon compares versions only for equality; checked by ah-redundancy-audit, 2026-12-15)
+  :source: light-gate (agent-upgrades), the 0.6.29 release
+  :END:
+
+* Observed
+
+  Every release build prints a development version:
+
+  #+begin_example
+  $ /nix/store/2phin5gp...-agent-harbor-cli-0.6.28/bin/ah --version
+  ah 0.6.28-dev (channel release)
+  $ /nix/store/fbj508y3...-agent-harbor-cli-0.6.29/bin/ah --version
+  ah 0.6.29-dev (channel release)
+  #+end_example
+
+  =is_release_build()= (crates/ah-cli/src/version.rs, and a copy in
+  ah-rest-server's handlers/health.rs) requires =GIT_DESCRIBE= to be an exact
+  =vX.Y.Z=. Since =build.rs= stopped deriving git metadata, nothing injects
+  =GIT_DESCRIBE= (or the other =GIT_*= values), so it is never true: a Nix
+  =-release= output prints =-dev=, and so would a release workflow's tag run.
+  The specs said the same thing on purpose: Local-State-Channels.md separated
+  the =release= channel from the "release build" of Versioning-Strategy.md
+  (a clean tree at an exact tag).
+
+* Expected
+
+  The build type is the build channel: a =release=-channel build reports the
+  plain version (=0.6.29=) in =--version= and in =/api/v1/version=
+  (=is_release: true=); a =dev= build reports =0.6.29-dev= with whatever git
+  metadata it was given (Versioning-Strategy.md § Build Identification).
+
+* Notes
+
+  - At the first upgrade to a build with this change, the version string a
+    daemon reports changes (=0.6.30-dev= to =0.6.30=). The daemon compares
+    versions only for equality, so this goes through the daemon hand-over's
+    normal "different version" path, as any upgrade does.

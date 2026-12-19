@@ -12,7 +12,8 @@
  * 3. Use CSS selectors as fallbacks
  * 4. Avoid xpath when possible (less stable)
  *
- * @see ChatServiceAdapter.status.md for the full design specification
+ * @see docs/ChatServiceAdapter.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import type { Frame, ElementHandle } from 'playwright';

@@ -19,6 +19,8 @@
 import { createEffect, createSignal, onCleanup, Show, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { createCallVM, type CallVM } from '../../lib/voice/calls/call';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import type { CallMedia } from '../../lib/voice/calls/media';
@@ -113,6 +115,14 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
     return state;
   };
   const ended = () => vm.endedReason() !== undefined;
+  // Show on… sends this call; the list leaves out this tab, which carries its audio.
+  const showOnServices = props.services.showOn;
+  const showOn = showOnServices
+    ? {
+        targets: () => showOnServices.targets(),
+        show: (surfaceId: string) => showOnServices.show(answered.callId, surfaceId),
+      }
+    : undefined;
   const panelOpen = () => !collapsed() || ended();
   createEffect(() => props.onPanelOpen?.(panelOpen()));
   onCleanup(() => props.onPanelOpen?.(false));
@@ -126,18 +136,19 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           microphone={microphone()}
           showTimings={props.showTimings}
           activation={ended() ? undefined : activation}
+          showOn={ended() ? undefined : showOn}
           onCollapse={ended() ? undefined : () => setCollapsed(true)}
         />
       </div>
       <Show when={ended()}>
-        <div class="border-t border-default bg-surface-page p-2 text-right">
+        <div class="border-t border-default bg-surface-page p-2 text-end">
           <button
             type="button"
             class="inline-flex h-8 items-center rounded-md border border-default px-3 text-[13px] font-semibold text-primary focus-ring"
             onClick={() => props.onDismiss()}
             data-testid="active-call-close"
           >
-            Close
+            {format(t({ ctx: 'verb' })`Close`)}
           </button>
         </div>
       </Show>
@@ -181,7 +192,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
         keyed
         fallback={
           <aside
-            class="fixed bottom-0 right-0 z-40 flex w-[380px] max-w-full flex-col border-l border-default shadow-lg"
+            class="fixed bottom-0 end-0 z-40 flex w-[380px] max-w-full flex-col border-s border-default shadow-lg"
             style={{ top: 'calc(max(var(--window-titlebar-height, 0px), 2.75rem))' }}
             data-testid="active-call-panel"
             data-placement="overlay"
@@ -195,7 +206,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           <Portal mount={place} ref={el => (el.style.display = 'contents')}>
             <section
               class="flex min-h-0 flex-1 flex-col"
-              aria-label="Call"
+              aria-label={format(t({ ctx: 'noun' })`Call`)}
               data-testid="active-call-panel"
               data-placement="sidebar"
             >
@@ -250,7 +261,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
               onClick={() => props.onDismiss()}
               data-testid="active-call-large-close"
             >
-              Close
+              {format(t({ ctx: 'verb' })`Close`)}
             </button>
           </div>
         </Show>

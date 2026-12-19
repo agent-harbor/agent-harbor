@@ -582,10 +582,7 @@ fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
         AgentSoftware::Acp => {
             Some("the ACP client is served only as the agent it bridges to, and none was resolved")
         }
-        AgentSoftware::CloudCodex
-        | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => {
+        AgentSoftware::CloudCodex | AgentSoftware::CloudCopilot | AgentSoftware::CloudCursor => {
             Some("a browser-automation agent has no local agent process to route")
         }
         // Decision Q47: `cursor -n` hands the window to the running Cursor

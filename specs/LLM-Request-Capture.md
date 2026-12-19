@@ -221,6 +221,52 @@ The production-grade path is transparent capture:
    bytes, read to tell a `CONNECT` request from a redirected TLS connection:
    the 10 seconds run from accepting the connection, so one that sends
    nothing, or stops inside its first bytes, is closed when they pass.
+   On HTTP/2 the upstream response's trailers reach the agent as the
+   stream's trailers (less connection-specific fields), and a request's
+   `te: trailers`, the one `TE` value HTTP/2 allows
+   ([RFC 9113 § 8.2.2](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2)),
+   reaches the upstream: gRPC carries a call's status in the trailers and
+   its clients send `te: trailers`
+   ([gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md);
+   RLP-AREQ9 in `specs/Remote-LLM-Proxy.md`). Every other `TE` stays
+   hop-by-hop. A gRPC request's DATA frames are streamed upstream as they
+   arrive, so a client-streaming or bidirectional call works (RLP-AREQ9,
+   operator 2026-12-15): a gRPC request is one whose `content-type` is
+   `application/grpc`, alone or with a `+<format>` suffix or parameters
+   (gRPC-Web is not one). Every check on the request head (the route, the
+   path allowlist, the collection rule, the headers' rewrite and its
+   refusals, a missing scope among them) runs before the upstream stream
+   opens; then each DATA frame is forwarded as it arrives and its HTTP/2
+   flow-control capacity released once it is queued for the upstream, the
+   upstream answer's head, DATA frames and trailers reach the agent while
+   the request still streams, the agent's end of stream ends the upstream
+   request, and its reset resets the upstream stream (an exchange that ends
+   first never presents the upstream with a whole request). Three kinds of
+   request are still read whole first, because a stage needs the whole
+   body: an inference request (secret shielding, the notes and the
+   bootstrap, prefix normalization, the Manager feed, usage and the spend
+   gate), a request the remote proxy's allowlist decides by its body (Amp's
+   `/api/internal`), and every request to an auth host the remote proxy
+   answers itself. A streamed request is sent once: a `401`, `403` or `429`
+   answer to it is passed on (its status still observed, a `401` counting
+   against the login's health), never replayed on another account; the
+   request reaches the traffic capture and the plaintext recorder without
+   its body, and its exchange counts the bytes forwarded. Request trailers,
+   which gRPC clients do not send, are not forwarded.
+   A request body that carries a `Content-Encoding`
+   ([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4)) is
+   read decoded: `gzip`, `deflate`, `br`, `zstd`
+   ([RFC 8878 § 7.2](https://www.rfc-editor.org/rfc/rfc8878#section-7.2)) and
+   a list of them, up to the 16 MiB request-body bound. `requests.jsonl`, the
+   semantic events, the account cache and the AHR traffic capture read the
+   decoded body; the bytes forwarded upstream stay the agent's own unless
+   secret shielding rewrote them
+   ([Outbound-Secret-Shielding](Outbound-Secret-Shielding.md) § Content-coded
+   request bodies). A body the capture cannot decode is forwarded unchanged;
+   `requests.jsonl` records it with a `null` body and its coding as
+   `content_encoding`, and the AHR traffic capture omits its body and names
+   the coding. Capture alone never blocks a request.
+   _Approved 2026-12-11 by ZK (content-coded request bodies)._
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream
@@ -790,6 +836,42 @@ The opt-in full-traffic capture (`[monitoring] record-llm-traffic-in-ahr`,
 is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
 (which reuses the shielding detectors) in the proxy and again in the recorder,
 bounded per session, and refused for third-party grants.
+
+The per-request `plaintext/` files of the transparent capture
+(`--plaintext-artifacts`, [LRC-AREQ8](#lrc-areq8)) redact credential
+headers, credential-named query parameters of the request line and the
+bodies of recognised credential exchanges, over HTTP/1.1, HTTP/2 and a
+WebSocket upgrade alike. Everything else they record is kept byte for byte,
+because the recorder's fallback rebuilds `LlmRequest` events from them and a
+session with request fixtures keeps them for the fixtures' readers:
+
+- **Credential headers.** In `<seq>.request.txt` and `<seq>.response.txt`,
+  the value of every header whose name carries credential material
+  (`ah_credentials::traffic_redaction::is_sensitive_header_name`:
+  `Authorization`, `Proxy-Authorization`, `x-api-key`, `x-goog-api-key`,
+  `Cookie`, `Set-Cookie`, and any name containing `auth`, `key`, `token`,
+  `secret`, `cookie`, `session`, `account`, …) is written as
+  `[REDACTED:credential-header]`; the name stays. A credential-named query
+  parameter of the request line is treated the same way (`?key=…` becomes
+  `?key=[REDACTED:credential-field]`). Every other header is written as
+  received.
+- **Credential exchanges.** An exchange to a token endpoint host
+  (`ah_domain_types::REMOTE_PROXY_AUTH_HOSTS`, e.g. `oauth2.googleapis.com`),
+  to a path whose last segment is `token` or `tokeninfo`, or whose request
+  body carries an OAuth `grant_type` (a JSON object or a form) has both
+  bodies redacted field by field: in a JSON or form body the value of every
+  credential field (the header-name rule, plus `code`, `code_verifier`,
+  `device_code`, `assertion` and `client_assertion`; `token_type` is kept)
+  becomes `[REDACTED:credential-field]`, a JSON body is re-serialized
+  compactly, and the exchange's own header credentials and the shielding
+  detectors are then applied to the rest. A body that is neither JSON nor a
+  form, a JSON body that has not fully arrived, or one over 64 KiB is
+  written as the single marker `[REDACTED:credential-exchange]`.
+- Every other body, a model request's or response's among them, is not
+  scanned or changed, whatever it carries: a secret in an ordinary body, or
+  in an exchange these rules do not recognise as a credential exchange, is
+  written as it is
+  (`issues/2026-12-15-the-captures-plaintext-files-keep-secrets-the-credential-rules-do-not-recognise.org`).
 
 ### Preflight token-budget gate and exactly-once egress accounting
 
@@ -1817,10 +1899,36 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     - Every other method is refused, among them the ones that mint, list or
       revoke device credentials or write settings (`:getBundleWriteMint`,
       `:listAuthorizedDevices`, `:revokeAuthorizedDevice`, `:registerWebPush`,
-      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`,
-      `:listInstances`, `:connectInstance`, `:proxyCommand`). A method a new
+      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`). A method a new
       agy release starts calling is added from an observation of that
       release and its real-binary test, never admitted by its namespace.
+    - Antigravity Remote Control's remote-instance methods
+      (`:listInstances`, `:connectInstance`, `:proxyCommand`) are allowed
+      (RLP-AREQ9, `specs/Remote-LLM-Proxy.md`): they drive the user's own
+      instances and mint no credential.
+  - `aicode.googleapis.com` (agy's cloud Remote Agents, `agy --remote-agent`;
+    RLP-AREQ9). gRPC over HTTP/2, so every call is a `POST` of
+    `/<package>.<Service>/<Method>`; the services are those whose descriptors
+    agy 1.5.18 embeds, all in `google.gca.aicode.v1main`:
+    - Allowed: `JetskiRemoteAgentProxyService/*` (163 methods: projects,
+      agents, remote sessions and their messages, terminals, workspaces,
+      files, triggers, plugins, permission grants); the `ManagementService`
+      reads `FetchConfig`, `FetchLicenses`, `GetUserInfo` and
+      `GetUserSettings`; `PredictionService/GenerateContent`,
+      `/StreamGenerateContent` and `/FetchQuotaStatus`; agy's bidirectional
+      voice and live-input methods (operator 2026-12-15: "I don't see a good
+      reason to break agy's voice features"),
+      `JetskiRemoteAgentProxyService/StreamVoice`,
+      `/StreamAudioTranscription` and `PredictionService/BidiGenerateContent`,
+      served full duplex (MITM step 4).
+    - Refused: the Remote Agents methods that mint, store or delete
+      credentials (`GeneratePluginAccessToken`, `SaveUserCredential`,
+      `DeleteUserCredential`, `RenewTriggerCredentials`,
+      `StartLocalPluginSignIn`, `CompleteLocalPluginSignIn`), the
+      account-wide settings writes (`SetUserAccountSettings`,
+      `ManagementService/UpdateUserSettings`), `DeleteAllUserData`,
+      `PredictionService/ClaimBankedQuotaReset` (spends a banked quota
+      reset), and every other service and path.
   - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
     paths, because the gateway serves both and the proxy must pass whichever
     the installed OpenCode sends):
@@ -2714,7 +2822,11 @@ compaction delivers each record once, live.
   a missing `seq`, and the reader marks its figures partial from that record on. A
   recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
-  next item says, and passes only `remote-proxy` records on: a direct launcher
+  next item says, and passes only `remote-proxy` records and the hub's own gap
+  markers on. The hub sends its markers in its usage frames, which carry no
+  event id. A marker that carries an id comes from the session's timeline: it
+  is one the device itself wrote and uploaded, coming back, and passing it on
+  would write and upload it again for as long as the session runs. A direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
   REST executor's recorder) resolves it from the same configuration its recorded
   agent launch reads; a configuration it cannot resolve, or a launch routed by an
@@ -2903,7 +3015,10 @@ compaction delivers each record once, live.
   and sends what it passes on to the recording and the session's event sink (the
   daemon or the REST task manager); it has no live view. The live viewer exists
   only while the agent runs: a record that arrives after the agent exited reaches
-  the recording and the daemon, not a live view.
+  the recording and the daemon, not a live view. The live view logs each usage record it
+  counts at info. A gap marker is logged at info only when it is the session's
+  first (its figures turn partial), and each later one at debug, so markers that
+  keep arriving with no new record cannot flood the log.
 - **Transcript fallback**: the recorder's Claude Code session watcher reads each
   `assistant` entry's `requestId` and `message.usage` (a sidechain entry or a
   sub-agent transcript is `subagent`, any other `main`). A transcript record waits
@@ -3035,14 +3150,20 @@ not cover it: it governs the hub's database, not this directory.
 
 What reads the bodies:
 
-- `plaintext/` is read only by the recorder's fallback
+- `plaintext/` is read by the recorder's fallback
   (`ah_tui::record`, `llm_request_events_from_capture_artifacts`), which
   rebuilds a session's `LlmRequest` events when none of its live events
-  reached the recording.
-- `requests.jsonl` bodies are read only by
+  reached the recording, and by the SAC-M8 agent matrix for the requests
+  `requests.jsonl` does not record (Amp's thread socket, Cursor CLI's
+  Connect RPC turns).
+- `requests.jsonl` bodies are read by
   `capture-agent-request-fixtures from-log`, which a developer runs by hand
   to refresh the `agent-requests/` corpus
-  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)).
+  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)), and by the
+  SAC-M8 agent matrix (`just test-agent-config-e2e`,
+  [Shared-Agent-Configuration](Shared-Agent-Configuration/README.md)), which
+  launches each agent recorded, with fixtures asked for, and checks the
+  requests it sent.
 - The context breakdown (LRC-AREQ4) keeps the last `main` body in memory and
   reads neither.
 
@@ -3064,7 +3185,9 @@ The requirement:
 - **No request bodies in `requests.jsonl` unless fixtures are asked for.**
   Each line of an ordinary session is the metadata record a granted session
   writes (wire, tool count, the body's length and SHA-256, the time; no
-  body). `llm-proxy.request-fixtures = true`, or `AH_REQUEST_FIXTURES=1` for
+  body). Each inference request gets one line, a turn of a Responses
+  WebSocket (its `response.create`, Codex's `generate: false` warm-up
+  excepted) as well as an HTTP request. `llm-proxy.request-fixtures = true`, or `AH_REQUEST_FIXTURES=1` for
   one launch, makes the lines carry the whole request
   (`raw-tls-mitm-launch --request-fixtures`) and turns the per-request
   `plaintext/` writer on (`--plaintext-artifacts`); under a third-party grant that
@@ -3083,7 +3206,9 @@ The requirement:
   runs, an exchange's `plaintext/` files are removed once its events went to
   a connected recorder: the fallback reads them only for a session none of
   whose live events reached the recording. A session without a connected
-  recorder keeps them, within the cap, for the fallback.
+  recorder keeps them, within the cap, for the fallback. A session with
+  fixtures asked for keeps them too, within the cap, for the fixtures'
+  readers (operator decision of 2026-12-13).
 - **A cap per session.** The `plaintext/` bodies a session keeps, when the
   writer runs, are capped,
   2 GiB by default (`llm-proxy.capture-max-bytes`,
@@ -3114,9 +3239,10 @@ developer tool that runs by hand.
 **Observation.** A launch's capture directory is under the cache directory;
 an ordinary session of 10 requests and one of 60 leave the same number of
 files, none of them in `plaintext/`, and no `body` in `requests.jsonl`; with
-fixtures asked for, a session whose recorder is connected leaves no
-`plaintext/` body; the same session with fixtures asked for keeps
-every request body in `requests.jsonl`, byte for byte; a session past its cap
+the plaintext writer on and no fixtures asked for, a session whose recorder
+is connected leaves no `plaintext/` body; the same session with fixtures
+asked for keeps its `plaintext/` bodies and every request body in
+`requests.jsonl`, byte for byte; a session past its cap
 keeps its newest bodies within the cap and logs the evicted ones; a closed
 session's directory older than the retention period is gone after the next
 launch.

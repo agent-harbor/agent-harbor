@@ -540,6 +540,7 @@ mod vault_sync {
     use super::common::rest_harness::RestHarness;
     use super::common::test_controller::TestTaskController;
     use super::mock_vault_relay::MockVaultRelay;
+    use crate::{DefaultServerDependencies, Server, ServerConfig, wait_for_health};
 
     const PASS: &str = "onboarding-vault-sync-passphrase";
     const ACCOUNT_EMAIL: &str = "alice@example.com";
@@ -552,6 +553,17 @@ mod vault_sync {
             let saved = pairs.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
             for (key, value) in pairs {
                 std::env::set_var(key, value);
+            }
+            EnvGuard(saved)
+        }
+
+        fn set_opt(pairs: &[(&'static str, Option<std::ffi::OsString>)]) -> Self {
+            let saved = pairs.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
+            for (key, value) in pairs {
+                match value {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
             }
             EnvGuard(saved)
         }
@@ -1088,5 +1100,312 @@ mod vault_sync {
         assert_eq!(grok["already_synced"], false, "{grok}");
 
         harness.shutdown();
+    }
+
+    // -----------------------------------------------------------------------
+    // Onboarding Advanced Settings: third-party session import on completion
+    // -----------------------------------------------------------------------
+
+    fn set_file_mtime_past(path: &std::path::Path) {
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        let file = std::fs::OpenOptions::new().write(true).open(path).expect("open for mtime");
+        file.set_times(std::fs::FileTimes::new().set_modified(past))
+            .expect("set mtime > quiet period");
+    }
+
+    fn seed_third_party_native_sessions(home: &std::path::Path) {
+        // Synthetic Claude Code session transcript under ~/.claude/projects/<slug>/<id>.jsonl
+        let claude_dir = home.join(".claude/projects/-Users-alice-projects-demo");
+        std::fs::create_dir_all(&claude_dir).expect("create claude projects dir");
+        let claude_file = claude_dir.join("11111111-1111-4111-8111-111111111111.jsonl");
+        let claude_lines = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "sessionId": "11111111-1111-4111-8111-111111111111",
+                "cwd": "/Users/alice/projects/demo",
+                "timestamp": "2026-10-01T10:00:00.000Z",
+                "message": { "role": "user", "content": "Review the onboarding wizard" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "sessionId": "11111111-1111-4111-8111-111111111111",
+                "cwd": "/Users/alice/projects/demo",
+                "timestamp": "2026-10-01T10:00:05.000Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{ "type": "text", "text": "Onboarding wizard looks clean." }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&claude_file, claude_lines).expect("write claude session");
+        set_file_mtime_past(&claude_file);
+
+        // Synthetic Codex session rollout under ~/.codex/sessions/2026/10/01/rollout-...jsonl
+        let codex_dir = home.join(".codex/sessions/2026/10/01");
+        std::fs::create_dir_all(&codex_dir).expect("create codex sessions dir");
+        let codex_file = codex_dir
+            .join("rollout-2026-10-01T10-00-00-22222222-2222-4222-8222-222222222222.jsonl");
+        let codex_lines = [
+            serde_json::json!({
+                "timestamp": "2026-10-01T10:00:00.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "22222222-2222-4222-8222-222222222222",
+                    "timestamp": "2026-10-01T10:00:00.000Z",
+                    "cwd": "/Users/alice/projects/demo-codex",
+                    "originator": "codex_cli_rs",
+                    "cli_version": "0.42.0",
+                    "source": "cli"
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-10-01T10:00:01.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Check third-party session import" }]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-10-01T10:00:03.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Sessions imported successfully." }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&codex_file, codex_lines).expect("write codex session");
+        set_file_mtime_past(&codex_file);
+    }
+
+    async fn spawn_server_with_real_session_import(
+        root: &std::path::Path,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        drop(listener);
+        let base_url = format!("http://{addr}");
+
+        let db_path = root.join("onboard-import.db");
+        let recordings_dir = root.join("recordings");
+        std::fs::create_dir_all(&recordings_dir).expect("create recordings dir");
+
+        let config = ServerConfig {
+            bind_addr: addr,
+            enable_cors: true,
+            database_path: format!("sqlite:{}", db_path.display()),
+            recordings_dir: Some(recordings_dir),
+            ..Default::default()
+        };
+        let mut state = DefaultServerDependencies::new(config.clone())
+            .await
+            .expect("server deps")
+            .into_state();
+        state.onboarding = Some(Arc::new(
+            ah_cli::onboard::backend::CliOnboardingBackend::reloading_for_server(&base_url),
+        ));
+        let server = Server::with_state(config, state).await.expect("server");
+        let handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        wait_for_health(&base_url).await;
+        (base_url, handle)
+    }
+
+    #[tokio::test]
+    #[serial(ah_home)]
+    async fn complete_defaults_to_import_all_and_populates_sessions_for_sidebar() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let ah_home = tmp.path().join("ah-home");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&ah_home).expect("ah_home");
+        seed_third_party_native_sessions(&home);
+
+        let _env = EnvGuard::set_opt(&[
+            ("HOME", Some(home.as_os_str().to_os_string())),
+            (
+                "XDG_CONFIG_HOME",
+                Some(home.join(".config").as_os_str().to_os_string()),
+            ),
+            (
+                "XDG_DATA_HOME",
+                Some(home.join(".local/share").as_os_str().to_os_string()),
+            ),
+            ("AH_HOME", Some(ah_home.as_os_str().to_os_string())),
+            ("CLAUDE_CONFIG_DIR", None),
+            ("CODEX_HOME", None),
+            ("GEMINI_DIR", None),
+            ("COPILOT_HOME", None),
+        ]);
+
+        let (base_url, handle) = spawn_server_with_real_session_import(tmp.path()).await;
+        let client = reqwest::Client::new();
+
+        // Complete onboarding with empty body -> defaults to "Import all".
+        let resp = client
+            .post(format!("{base_url}/api/onboard/complete"))
+            .send()
+            .await
+            .expect("complete request");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.expect("complete json");
+        assert_eq!(body["success"], true);
+        assert_eq!(body["session_import"]["enabled"], true, "{body}");
+        assert_eq!(body["session_import"]["triggered"], true, "{body}");
+        assert_eq!(body["session_import"]["imported"], 2, "{body}");
+
+        // Both third-party sessions immediately appear in GET /api/v1/sessions (what WorkspaceSidebar reads).
+        let sessions_body: Value = client
+            .get(format!("{base_url}/api/v1/sessions"))
+            .send()
+            .await
+            .expect("list sessions")
+            .json()
+            .await
+            .expect("sessions json");
+        let items = sessions_body["items"].as_array().expect("items array");
+        assert_eq!(
+            items.len(),
+            2,
+            "expected 2 imported sessions: {sessions_body}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[serial(ah_home)]
+    async fn complete_respects_customized_subset_disabled_and_rejects_unknown_agent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let ah_home = tmp.path().join("ah-home");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&ah_home).expect("ah_home");
+        seed_third_party_native_sessions(&home);
+
+        let _env = EnvGuard::set_opt(&[
+            ("HOME", Some(home.as_os_str().to_os_string())),
+            (
+                "XDG_CONFIG_HOME",
+                Some(home.join(".config").as_os_str().to_os_string()),
+            ),
+            (
+                "XDG_DATA_HOME",
+                Some(home.join(".local/share").as_os_str().to_os_string()),
+            ),
+            ("AH_HOME", Some(ah_home.as_os_str().to_os_string())),
+            ("CLAUDE_CONFIG_DIR", None),
+            ("CODEX_HOME", None),
+            ("GEMINI_DIR", None),
+            ("COPILOT_HOME", None),
+        ]);
+
+        let (base_url, handle) = spawn_server_with_real_session_import(tmp.path()).await;
+        let client = reqwest::Client::new();
+
+        // Unknown agent is rejected with 400 Bad Request.
+        let bad = client
+            .post(format!("{base_url}/api/onboard/complete"))
+            .json(&serde_json::json!({
+                "session_import": { "enabled": true, "agents": ["unknown-agent"] }
+            }))
+            .send()
+            .await
+            .expect("bad request");
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Disabled skips import completely.
+        let disabled_resp = client
+            .post(format!("{base_url}/api/onboard/complete"))
+            .json(&serde_json::json!({
+                "session_import": { "enabled": false, "agents": [] }
+            }))
+            .send()
+            .await
+            .expect("disabled request");
+        assert_eq!(disabled_resp.status(), reqwest::StatusCode::OK);
+        let disabled_body: Value = disabled_resp.json().await.expect("disabled json");
+        assert_eq!(disabled_body["session_import"]["enabled"], false);
+        assert_eq!(disabled_body["session_import"]["triggered"], false);
+        assert_eq!(disabled_body["session_import"]["imported"], 0);
+
+        let sessions_none: Value = client
+            .get(format!("{base_url}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sessions_none["items"].as_array().unwrap().len(), 0);
+
+        // Customized subset (only claude-code) imports ONLY Claude Code, not Codex.
+        let subset_resp = client
+            .post(format!("{base_url}/api/onboard/complete"))
+            .json(&serde_json::json!({
+                "session_import": { "enabled": true, "agents": ["claude-code"] }
+            }))
+            .send()
+            .await
+            .expect("subset request");
+        assert_eq!(subset_resp.status(), reqwest::StatusCode::OK);
+        let subset_body: Value = subset_resp.json().await.expect("subset json");
+        assert_eq!(
+            subset_body["session_import"]["enabled"], true,
+            "{subset_body}"
+        );
+        assert_eq!(
+            subset_body["session_import"]["triggered"], true,
+            "{subset_body}"
+        );
+        assert_eq!(
+            subset_body["session_import"]["imported"], 1,
+            "{subset_body}"
+        );
+        assert_eq!(
+            subset_body["session_import"]["agents"],
+            serde_json::json!(["claude-code"])
+        );
+
+        let sessions_one: Value = client
+            .get(format!("{base_url}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = sessions_one["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            1,
+            "expected only claude-code session: {sessions_one}"
+        );
+        assert_eq!(
+            items[0]["workspace"]["mountPath"], "/Users/alice/projects/demo",
+            "{sessions_one}"
+        );
+        assert_eq!(
+            items[0]["agent"]["agent"]["software"], "Claude",
+            "{sessions_one}"
+        );
+
+        handle.abort();
     }
 }

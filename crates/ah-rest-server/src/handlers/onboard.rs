@@ -50,6 +50,29 @@ pub struct OnboardStatusResponse {
     /// Current configuration from config.toml
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_config: Option<CurrentConfig>,
+    /// Third-party session import catalog and saved preference (Advanced settings)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_import: Option<OnboardingSessionImportStatus>,
+}
+
+/// One supported third-party agent in the onboarding session-import tree.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SessionImportAgentInfo {
+    /// Canonical `SessionFileAgent` identifier (e.g. `"claude-code"`, `"codex"`).
+    pub id: String,
+    /// Human-readable display label (e.g. `"Claude Code"`, `"Codex"`).
+    pub display_name: String,
+}
+
+/// Third-party session import state reported by `GET /api/onboard/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OnboardingSessionImportStatus {
+    /// Whether importing existing third-party sessions on completion is enabled (default: `true`).
+    pub enabled: bool,
+    /// Selected canonical agent IDs (defaults to all supported agents).
+    pub agents: Vec<String>,
+    /// All third-party agents supported for native session import.
+    pub supported_agents: Vec<SessionImportAgentInfo>,
 }
 
 /// Daemon installation status (macOS only)
@@ -276,6 +299,54 @@ pub struct MigrateCookiesResponse {
     pub results: Vec<MigrationResultInfo>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Third-party session import settings sent to `POST /api/onboard/complete`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CompleteSessionImportRequest {
+    /// Whether to import existing sessions from third-party agents (default: `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Canonical third-party agent IDs to import (e.g. `["claude-code", "codex"]`).
+    /// When omitted and `enabled` is `true`, imports all supported agents.
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+}
+
+/// Optional request body for `POST /api/onboard/complete`.
+///
+/// An empty body or omitted `session_import` defaults to importing all
+/// supported third-party agents (`"Import all"`).
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct CompleteRequest {
+    #[serde(default)]
+    pub session_import: Option<CompleteSessionImportRequest>,
+}
+
+/// Summary of third-party session import triggered by `POST /api/onboard/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CompleteSessionImportSummary {
+    /// Whether third-party session import was enabled in the resolved settings.
+    pub enabled: bool,
+    /// Whether an import run was actually triggered on the local server.
+    pub triggered: bool,
+    /// True when the import is still continuing in the background.
+    pub in_progress: bool,
+    /// Sessions newly imported/updated during the completion window.
+    pub imported: u64,
+    /// Sessions skipped (unchanged, excluded, or empty).
+    pub skipped: u64,
+    /// Sessions that failed to import.
+    pub failed: u64,
+    /// Canonical agent IDs selected for import.
+    pub agents: Vec<String>,
+    /// Non-fatal error if the import could not be started or failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Response for POST /api/onboard/complete
 #[derive(Serialize, ToSchema)]
 pub struct CompleteResponse {
@@ -283,6 +354,9 @@ pub struct CompleteResponse {
     pub success: bool,
     /// Timestamp when onboarding was completed
     pub onboarding_completed_at: String,
+    /// Third-party session import outcome on completion
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_import: Option<CompleteSessionImportSummary>,
 }
 
 /// Response for POST /api/onboard/enable-fskit
@@ -608,6 +682,18 @@ pub async fn get_status(
     // The `[onboarding].completed` record in the user config, with the
     // upgrade rule for configs from before it existed (see `is_onboarding_completed`).
     let onboarding_completed = ah_core::onboard::is_onboarding_completed();
+    let session_import_pref = ah_core::onboard::read_session_import_preference();
+    let session_import = Some(OnboardingSessionImportStatus {
+        enabled: session_import_pref.enabled,
+        agents: session_import_pref.agents,
+        supported_agents: ah_core::onboard::THIRD_PARTY_SESSION_IMPORT_AGENTS
+            .iter()
+            .map(|agent| SessionImportAgentInfo {
+                id: agent.id.to_string(),
+                display_name: agent.display_name.to_string(),
+            })
+            .collect(),
+    });
 
     Ok(Json(OnboardStatusResponse {
         platform_connection,
@@ -620,6 +706,7 @@ pub async fn get_status(
         multiplexers,
         agents,
         current_config,
+        session_import,
     }))
 }
 
@@ -1013,22 +1100,123 @@ pub async fn migrate_cookies(
 
 /// POST /api/onboard/complete - Mark onboarding as completed
 ///
-/// Records that the onboarding process has been completed successfully.
+/// Records that the onboarding process has been completed successfully,
+/// persists the user's third-party session import preference (defaulting to
+/// importing all supported third-party agents), and triggers the local
+/// third-party session import when enabled so existing sessions appear in the
+/// workspace sidebar immediately.
 #[utoipa::path(
     post,
     path = "/api/onboard/complete",
+    request_body(content = Option<CompleteRequest>, description = "Optional completion settings including third-party session import preferences"),
     responses(
-        (status = 200, description = "Onboarding marked complete", body = CompleteResponse)
+        (status = 200, description = "Onboarding marked complete", body = CompleteResponse),
+        (status = 400, description = "Invalid third-party session import agent")
     ),
     tag = "onboarding"
 )]
-pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
-    // Writes `[onboarding].completed = true` (with its time and version) to the
-    // user config, and reports the time it wrote.
-    let onboarding_completed_at = ah_core::onboard::mark_onboarding_completed()?;
+pub async fn complete(
+    State(app): State<AppState>,
+    body: axum::body::Bytes,
+) -> ServerResult<Json<CompleteResponse>> {
+    let request: CompleteRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        CompleteRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            crate::ServerError::BadRequest(format!("invalid completion payload: {err}"))
+        })?
+    };
+
+    let resolved_import = match request.session_import {
+        Some(req) => {
+            ah_core::onboard::OnboardingSessionImportConfig::resolve(req.enabled, req.agents)
+                .map_err(crate::ServerError::BadRequest)?
+        }
+        None => ah_core::onboard::OnboardingSessionImportConfig::import_all(),
+    };
+
+    // Writes `[onboarding].completed = true` (with its time and version) and
+    // `[onboarding.session_import]` to the user config in one atomic CAS edit.
+    let onboarding_completed_at =
+        ah_core::onboard::mark_onboarding_completed_with_session_import(&resolved_import)?;
+
+    let session_import_summary = if resolved_import.enabled
+        && !resolved_import.agents.is_empty()
+        && !matches!(app.config.deployment_mode, DeploymentMode::MultiTenant)
+    {
+        if let Some(backend) = app.onboarding.as_ref() {
+            let local_url = (app.config.bind_addr.port() != 0).then(|| {
+                let ip = if app.config.bind_addr.ip().is_unspecified() {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    app.config.bind_addr.ip()
+                };
+                format!("http://{ip}:{}", app.config.bind_addr.port())
+            });
+            match backend
+                .import_third_party_sessions(&resolved_import.agents, local_url.as_deref())
+                .await
+            {
+                Ok(summary) => Some(CompleteSessionImportSummary {
+                    enabled: true,
+                    triggered: summary.triggered,
+                    in_progress: summary.in_progress,
+                    imported: summary.imported,
+                    skipped: summary.skipped,
+                    failed: summary.failed,
+                    agents: if summary.agents.is_empty() {
+                        resolved_import.agents.clone()
+                    } else {
+                        summary.agents
+                    },
+                    error: summary.error,
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "third-party session import after onboarding completion failed"
+                    );
+                    Some(CompleteSessionImportSummary {
+                        enabled: true,
+                        triggered: false,
+                        in_progress: false,
+                        imported: 0,
+                        skipped: 0,
+                        failed: 0,
+                        agents: resolved_import.agents.clone(),
+                        error: Some(format!("{err:#}")),
+                    })
+                }
+            }
+        } else {
+            Some(CompleteSessionImportSummary {
+                enabled: true,
+                triggered: false,
+                in_progress: false,
+                imported: 0,
+                skipped: 0,
+                failed: 0,
+                agents: resolved_import.agents.clone(),
+                error: None,
+            })
+        }
+    } else {
+        Some(CompleteSessionImportSummary {
+            enabled: resolved_import.enabled,
+            triggered: false,
+            in_progress: false,
+            imported: 0,
+            skipped: 0,
+            failed: 0,
+            agents: resolved_import.agents.clone(),
+            error: None,
+        })
+    };
+
     Ok(Json(CompleteResponse {
         success: true,
         onboarding_completed_at,
+        session_import: session_import_summary,
     }))
 }
 

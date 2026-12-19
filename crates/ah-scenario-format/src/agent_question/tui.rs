@@ -943,6 +943,18 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             let Some(prompt) = prompt else {
                 continue;
             };
+            // A picker replaces the composer and is drawn by Claude Code
+            // itself: under its own top rule or above its own key footer. A
+            // numbered list the user submitted is neither, and the live
+            // composer is still drawn below it.
+            let framed = start > 0 && is_horizontal_rule(lines[start - 1].trim());
+            let footed = lines[cursor_row + 1..].iter().any(|line| is_claude_dialog_footer(line));
+            if !(framed || footed)
+                || claude_composer_below(lines, end)
+                || is_claude_transcript_row(&prompt)
+            {
+                continue;
+            }
             let title = first_option_row.and_then(|row| claude_question_chip(&lines[..row]));
             return Some(RecognizedQuestion {
                 agent: QuestionAgent::Claude,
@@ -1013,7 +1025,40 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             continue;
         }
 
-        let prompt = nearest_question_prompt(&lines[..start]).unwrap_or_default();
+        // A question has a prompt above its options. Claude Code's start
+        // screen is no question: its banner (the logo and the working
+        // directory) above the prompt the user just submitted, wrapped
+        // under its `❯`, reads as a prompt and two options otherwise.
+        let Some(prompt) = nearest_question_prompt(&lines[..start]) else {
+            continue;
+        };
+        if is_claude_banner(&prompt) {
+            continue;
+        }
+        // Positive proof of a picker: the dialog's own key footer is the
+        // first row under its options, and no live composer is drawn below
+        // (a picker replaces it). A message the user submitted earlier
+        // (`❯ <text>` with its wrapped rows indented under it) has neither,
+        // and the turn's footer above it (`✻ Worked for 4s · done`) is
+        // never a question.
+        let footed = lines[end + 1..]
+            .iter()
+            .map(|line| line.trim())
+            .find(|line| !line.is_empty())
+            .is_some_and(is_claude_dialog_footer);
+        // Or the dialog's own rule right above its question (a header ruled
+        // off), which a transcript row never has.
+        let framed = lines[..start]
+            .iter()
+            .rposition(|line| line.trim() == prompt)
+            .and_then(|row| lines[..row].iter().rev().find(|line| !line.trim().is_empty()))
+            .is_some_and(|line| is_horizontal_rule(line.trim()));
+        if !(footed || framed)
+            || claude_composer_below(lines, end)
+            || is_claude_transcript_row(&prompt)
+        {
+            continue;
+        }
 
         return Some(RecognizedQuestion {
             agent: QuestionAgent::Claude,
@@ -1187,6 +1232,51 @@ fn is_claude_composer_or_its_menu(lines: &[String], start: usize, end: usize) ->
         .find(non_blank)
         .is_some_and(|row| lines[row].trim_start().starts_with('❯'));
     ruled_below || under_composer
+}
+
+/// Whether `line` is the key footer Claude Code draws under one of its own
+/// dialogs (`Enter to select · ↑/↓ to navigate · Esc to cancel`,
+/// `Esc to cancel · Tab to amend`). The mode line under the composer
+/// (`⏵⏵ bypass permissions on (shift+tab to cycle)`, `↓ to manage`) and the
+/// working spinner's `esc to interrupt` are not.
+fn is_claude_dialog_footer(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.contains("enter to")
+        || l.contains("esc to cancel")
+        || l.contains("space to select")
+        || l.contains("to navigate")
+}
+
+/// Whether a live Claude Code composer is drawn below row `end`: a `❯` row
+/// whose nearest non-blank row above is a horizontal rule. Claude Code hides
+/// the composer while one of its pickers is open, so options with a
+/// composer under them are transcript, not a question.
+fn claude_composer_below(lines: &[String], end: usize) -> bool {
+    (end + 1..lines.len()).any(|row| {
+        lines[row].trim_start().starts_with('❯')
+            && lines[..row]
+                .iter()
+                .rev()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+                .is_some_and(is_horizontal_rule)
+    })
+}
+
+/// The marks Claude Code starts its transcript rows with: the turn footer
+/// and spinner (`✻ Worked for 4s · done`), a message or tool call (`⏺`,
+/// `●`), a tool result or notice (`⎿`). No question prompt starts with one.
+const CLAUDE_TRANSCRIPT_MARKS: &[char] = &['✻', '✶', '✳', '✢', '✽', '·', '⏺', '●', '⎿', '⏵', '›'];
+
+/// Whether `prompt` is a Claude Code transcript row rather than a question:
+/// it starts with a transcript mark, or it is a finished turn's footer
+/// (`<verb> for <duration> · done <time>`). Public so a reader of parks
+/// recorded before the picker branches required positive proof can tell a
+/// recognizer false positive from a question.
+pub fn is_claude_transcript_row(prompt: &str) -> bool {
+    let prompt = prompt.trim_start();
+    prompt.starts_with(CLAUDE_TRANSCRIPT_MARKS)
+        || (prompt.contains(" for ") && prompt.contains(" · done"))
 }
 
 /// Gemini CLI `ask_user`: a prompt line and a `●`/`○` (selected/unselected)
@@ -2583,6 +2673,13 @@ fn is_horizontal_rule(line: &str) -> bool {
         && trimmed.chars().all(|c| matches!(c, '-' | '─' | '━' | '═' | '┄' | '┅'))
 }
 
+/// Whether `line` is a row of Claude Code's start banner: its logo is drawn
+/// in block and quadrant characters, which no question prompt has.
+fn is_claude_banner(line: &str) -> bool {
+    line.chars()
+        .any(|c| matches!(c, '▐' | '▛' | '▜' | '▌' | '▝' | '▘' | '▗' | '▖' | '█'))
+}
+
 fn nearest_question_prompt(lines: &[String]) -> Option<String> {
     lines
         .iter()
@@ -3672,6 +3769,32 @@ mod tests {
 
     fn frame(text: &str) -> vt100::Parser {
         parse_frame_bytes(text.as_bytes())
+    }
+
+    /// Claude Code's start screen right after the user submits a prompt is
+    /// not a question: the banner's working-directory row above the prompt,
+    /// wrapped under its `❯`, once parked a phantom question whose prompt
+    /// was the banner and whose options were the prompt's two rows.
+    #[test]
+    fn claude_start_banner_over_a_submitted_prompt_is_not_a_question() {
+        let parser = frame(concat!(
+            " \u{2590}\u{259b}\u{2588}\u{2588}\u{2588}\u{259c}\u{258c}   Claude Code v2.1.322\n",
+            "\u{259d}\u{259c}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{259b}\u{2598}  Sonnet 4.5 \u{b7} API Usage Billing\n",
+            "  \u{259d}\u{259d}   \u{259d}\u{259d}   /workspace/claude_code_all_events\n",
+            "\n",
+            "\u{276f} Create a utils module for the project. Read the existing config, search for\n",
+            "  related patterns, then create and refine the module.\n",
+        ));
+        assert_eq!(
+            recognize(QuestionAgent::Claude, parser.screen()),
+            None,
+            "the start banner was recognized as a question. Frame:\n{}",
+            parser.screen().contents()
+        );
+        assert!(is_claude_banner(
+            "  \u{259d}\u{259d}   \u{259d}\u{259d}   /work"
+        ));
+        assert!(!is_claude_banner("Which database should we use?"));
     }
 
     /// Claude Code's composer is not a question: neither a prompt typed into

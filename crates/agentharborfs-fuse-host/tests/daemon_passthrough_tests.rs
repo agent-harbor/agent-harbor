@@ -123,11 +123,22 @@ mod fuse_tests {
                 .map_err(|error| format!("create isolated test root: {error}"))?;
             let socket_path = root.path().join("daemon.sock");
             let runtime_path = root.path().join("fuse-runtime");
-            let mount_path = root.path().join("fuse-mount");
+            // The daemon serves a mount point only strictly beneath the
+            // caller's per-user root `<base>/<uid>/`, which it makes; the base
+            // is the test's own and writable by no one else.
+            let user_root_base = root.path().join("run");
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let uid = unsafe { libc::geteuid() };
+            let mount_path = user_root_base.join(uid.to_string()).join("fuse-mount");
             let backing_path = root.path().join("backing");
-            for directory in [&runtime_path, &mount_path, &backing_path] {
+            for directory in [&runtime_path, &user_root_base, &backing_path] {
                 fs::create_dir_all(directory)
                     .map_err(|error| format!("create {}: {error}", directory.display()))?;
+            }
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&user_root_base, fs::Permissions::from_mode(0o755))
+                    .map_err(|error| format!("chmod {}: {error}", user_root_base.display()))?;
             }
 
             log.append(format!(
@@ -155,6 +166,7 @@ mod fuse_tests {
                 .arg("--log-file")
                 .arg(&log.path)
                 .env("AGENTHARBORFS_FUSE_RUNTIME_DIR", &runtime_path)
+                .env("AGENTHARBORFSD_USER_ROOT", &user_root_base)
                 .env("AGENTHARBORFS_FUSE_HOST_BIN", &fuse_bin)
                 .env_remove("AGENTHARBORFS_FUSE_PASSTHROUGH")
                 .env_remove("LISTEN_FDS")

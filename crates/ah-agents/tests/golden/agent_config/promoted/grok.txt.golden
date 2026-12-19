@@ -30,6 +30,7 @@ managed-home settings merged key by key:
   -- <root>/home/.grok/config.toml (Toml)
      {"cli":{"show_tips":false},"compat":{"claude":{"agents":false,"hooks":false,"mcps":false,"rules":false,"skills":false},"cursor":{"agents":false,"hooks":false,"mcps":false,"rules":false,"skills":false}},"disable_web_search":true,"features":{"ask_user_question":false,"lsp_tools":true},"keys":{"vim":"all"},"sandbox":{"profile":"agent-harbor"},"session":{"auto_compact_threshold_percent":75},"shell_environment_policy":{"exclude":["GITHUB_TOKEN"],"inherit":"core"},"storage":{"cleanup_ttl_days":21},"toolset":{"bash":{"timeout_secs":120}},"ui":{"show_thinking_blocks":true,"tool_call_density":"compact-grouped"}}
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   checkpointing | unsupported | Grok Build's /rewind does not restore files on disk
   compaction.threshold | delivered | `session.auto_compact_threshold_percent` = 75 in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown) (75 percent)
   compaction.auto | unsupported | Grok Build has no automatic-compaction switch

@@ -1,0 +1,537 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * ViewModel for the new-conversation page's right-hand live Fleet State
+ * Dashboard (`HomeFleetSidebar`, specs/WebUI-PRD.md § Home: the Conversation
+ * Page). Reuses the left sidebar's live `FleetPulseVM` (single SSE stream and
+ * balance/CPU/remedies poll) and combines it with live connected fleet servers
+ * (`GET /api/v1/fleet/servers`) and account-pool headroom
+ * (`GET /api/v1/account-limits` + SSE stream).
+ *
+ * Pure ViewModel over injected services (WTA-AREQ3): never imports `apiClient`,
+ * `fetch`, or router hooks directly.
+ */
+
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  untrack,
+  type Accessor,
+} from 'solid-js';
+
+import type {
+  AccountLimits,
+  AccountLimitsEvent,
+  AccountLimitWindow,
+  FleetServer,
+} from '@agent-harbor/rest-client';
+import {
+  bindingWindow,
+  summarizeAccounts,
+  type AccountsSummary,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
+import {
+  CPU_TARGET,
+  cpuDemand,
+  type ExecutorCpu,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import {
+  fmtDuration,
+  type RemedySummary,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/model';
+
+import type { FleetPulseVM, Indicator } from '../../components/fleet-pulse/fleet-pulse-vm';
+import { flattenSessions, initiativeSessions } from '../../components/sidebar/workspace-tree';
+import type { HomeTree, SessionNode } from './home-tree';
+import type { HomeFleetServices } from './services';
+
+export type FleetReadState = 'loading' | 'ready' | 'unavailable' | 'error';
+
+/** One live machine / executor row in the Fleet sidebar. */
+export interface FleetMachineRow {
+  name: string;
+  state: 'online' | 'connecting' | 'offline';
+  activeAgents: number | null;
+  tokensPerSec: number | null;
+  /** CPU demand ratio (0..∞, where 1.0 = 100% of cores); null when not reported. */
+  load: number | null;
+  /** Raw CPU utilization ratio (0..1); null when not reported. */
+  cpuUtil: number | null;
+  overloaded: boolean;
+  cores: number | null;
+  url: string | null;
+}
+
+/** One live subscription / account headroom row in the Fleet sidebar. */
+export interface FleetAccountRow {
+  id: string;
+  name: string;
+  agent: string;
+  provider: string;
+  planLabel: string | null;
+  status: 'usable' | 'warning' | 'limited' | 'needs-sign-in' | 'no-limits';
+  /** Remaining quota percentage (0..100), or null when no limit window applies. */
+  headroomPercent: number | null;
+  /** Used quota percentage (0..100), or null when no limit window applies. */
+  usedPercent: number | null;
+  /** Short window label ("5h", "7d", "1d", …), or null. */
+  windowLabel: string | null;
+  /** Compact duration until reset ("42m", "2h15m"), or null. */
+  resetLabel: string | null;
+}
+
+export interface HomeFleetSidebarOptions {
+  pulse: FleetPulseVM | undefined;
+  services: HomeFleetServices | undefined;
+  tree: Accessor<HomeTree>;
+  /** True while the Fleet sidebar is mounted and visible (new conversation + right panel open). */
+  active: Accessor<boolean>;
+  navigate: (path: string) => void;
+}
+
+const UNAVAILABLE_STATUSES = new Set([401, 403, 404, 405, 501]);
+
+function isUnavailableError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === 'number' && UNAVAILABLE_STATUSES.has(status);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function windowKindShort(kind: string): string {
+  switch (kind) {
+    case 'rolling_5h':
+      return '5h';
+    case 'weekly':
+      return '7d';
+    case 'daily':
+      return '1d';
+    case 'monthly':
+      return '30d';
+    case 'per_minute':
+      return '1m';
+    default:
+      return kind;
+  }
+}
+
+function formatPlanTier(plan: string | null): string | null {
+  if (!plan) return null;
+  return plan.replace(/_/g, ' ');
+}
+
+function findBindingWindowRecord(account: AccountLimits): AccountLimitWindow | null {
+  const best = bindingWindow(account);
+  if (!best) return null;
+  return (
+    account.windows.find(
+      w => w.scope === '' && w.window_kind === best.kind && w.used_percent === best.usedPercent,
+    ) ?? null
+  );
+}
+
+function toAccountRow(account: AccountLimits, nowMs: number): FleetAccountRow {
+  const av = account.availability;
+  const win = findBindingWindowRecord(account);
+  const used = win?.used_percent ?? null;
+  const headroom = used !== null ? Math.max(0, Math.min(100, Math.round(100 - used))) : null;
+
+  let status: FleetAccountRow['status'] = 'usable';
+  if (
+    account.signed_in === 'invalid' ||
+    account.signed_in === 'signed_out' ||
+    av.reason === 'signed_out' ||
+    av.reason === 'invalid'
+  ) {
+    status = 'needs-sign-in';
+  } else if (av.state === 'at' || (used !== null && used >= 100)) {
+    status = 'limited';
+  } else if (account.no_limit_source || win === null) {
+    status = 'no-limits';
+  } else if (used !== null && used >= 80) {
+    status = 'warning';
+  }
+
+  const resetTargetMs =
+    status === 'limited'
+      ? (av.available_at_ms ?? win?.reset_at_ms ?? null)
+      : (win?.reset_at_ms ?? null);
+  const resetSeconds = resetTargetMs !== null ? Math.max(0, (resetTargetMs - nowMs) / 1000) : null;
+  const resetLabel = resetSeconds !== null && resetSeconds > 0 ? fmtDuration(resetSeconds) : null;
+
+  return {
+    id: account.account_id,
+    name: account.name,
+    agent: account.agent,
+    provider: account.limit_provider,
+    planLabel: formatPlanTier(account.plan_tier),
+    status,
+    headroomPercent: headroom,
+    usedPercent: used !== null ? Math.round(used) : null,
+    windowLabel: win ? windowKindShort(win.window_kind) : null,
+    resetLabel,
+  };
+}
+
+function patchWindow(
+  windows: readonly AccountLimitWindow[],
+  next: AccountLimitWindow,
+): AccountLimitWindow[] {
+  let replaced = false;
+  const out = windows.map(w => {
+    if (w.window_kind === next.window_kind && w.scope === next.scope) {
+      replaced = true;
+      return next;
+    }
+    return w;
+  });
+  return replaced ? out : [...out, next];
+}
+
+function liveSessionsFromTree(tree: HomeTree): SessionNode[] {
+  const forests = tree.initiatives.flatMap(initiativeSessions);
+  return flattenSessions(forests).map(entry => entry.node);
+}
+
+export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
+  const { pulse, services, tree, active, navigate } = options;
+  const now = () => services?.now?.() ?? pulse?.now() ?? Date.now();
+
+  const [servers, setServers] = createSignal<FleetServer[]>([]);
+  const [serversState, setServersState] = createSignal<FleetReadState>(
+    services ? 'loading' : 'unavailable',
+  );
+  const [serversError, setServersError] = createSignal<string | null>(null);
+
+  const [rawAccounts, setRawAccounts] = createSignal<AccountLimits[]>([]);
+  const [accountsNowMs, setAccountsNowMs] = createSignal<number>(now());
+  const [accountsState, setAccountsState] = createSignal<FleetReadState>(
+    services ? 'loading' : 'unavailable',
+  );
+  const [accountsError, setAccountsError] = createSignal<string | null>(null);
+
+  let serversSeq = 0;
+  const readServers = async () => {
+    if (!services) return;
+    const seq = ++serversSeq;
+    try {
+      const list = await services.listServers();
+      if (seq !== serversSeq) return;
+      setServers(list);
+      setServersState('ready');
+      setServersError(null);
+    } catch (error) {
+      if (seq !== serversSeq) return;
+      if (isUnavailableError(error)) {
+        setServersState('unavailable');
+        setServersError(null);
+      } else if (serversState() !== 'ready') {
+        setServersState('error');
+        setServersError(errorMessage(error));
+      }
+    }
+  };
+
+  let accountsSeq = 0;
+  const readAccounts = async () => {
+    if (!services) return;
+    const seq = ++accountsSeq;
+    try {
+      const list = await services.listAccountLimits();
+      if (seq !== accountsSeq) return;
+      setRawAccounts(list.accounts ?? []);
+      setAccountsNowMs(list.now_ms || now());
+      setAccountsState('ready');
+      setAccountsError(null);
+    } catch (error) {
+      if (seq !== accountsSeq) return;
+      if (isUnavailableError(error)) {
+        setAccountsState('unavailable');
+        setAccountsError(null);
+      } else if (accountsState() !== 'ready') {
+        setAccountsState('error');
+        setAccountsError(errorMessage(error));
+      }
+    }
+  };
+
+  const applyAccountEvent = (event: AccountLimitsEvent) => {
+    switch (event.type) {
+      case 'snapshot':
+        setRawAccounts(event.data.accounts ?? []);
+        setAccountsNowMs(event.data.now_ms || now());
+        setAccountsState('ready');
+        setAccountsError(null);
+        break;
+      case 'window_updated':
+        setAccountsNowMs(event.data.now_ms || now());
+        setRawAccounts(prev =>
+          prev.map(acc =>
+            acc.account_id === event.data.account_id
+              ? {
+                  ...acc,
+                  availability: event.data.availability,
+                  windows: patchWindow(acc.windows, event.data.window),
+                }
+              : acc,
+          ),
+        );
+        break;
+      case 'credentials_updated':
+        setAccountsNowMs(event.data.now_ms || now());
+        setRawAccounts(prev =>
+          prev.map(acc =>
+            acc.account_id === event.data.account_id
+              ? {
+                  ...acc,
+                  signed_in: event.data.signed_in,
+                  plan_tier: event.data.plan_tier,
+                  availability: event.data.availability,
+                  credentials: event.data.credentials,
+                }
+              : acc,
+          ),
+        );
+        break;
+      default:
+        break;
+    }
+  };
+
+  // Read and subscribe only while the Fleet sidebar is active on screen.
+  createEffect(() => {
+    if (!services || !active()) return;
+    void untrack(readServers);
+    void untrack(readAccounts);
+    const subscription = untrack(() => services.subscribeAccountLimits?.(applyAccountEvent));
+    if (subscription) onCleanup(() => subscription.close());
+    if (services.pollMs > 0) {
+      const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const timer = setInterval(() => {
+        if (hidden()) return;
+        void readServers();
+        void readAccounts();
+      }, services.pollMs);
+      onCleanup(() => clearInterval(timer));
+    }
+  });
+
+  // Live session counts from the active tree (used as fallback when pulse/balance isn't served).
+  const treeCounts = createMemo(() => {
+    const sessions = liveSessionsFromTree(tree());
+    let working = 0;
+    let waiting = 0;
+    let queued = 0;
+    for (const s of sessions) {
+      const st = s.status.toLowerCase();
+      if (s.inbox > 0 || st === 'waiting' || st === 'awaiting_input' || st === 'needs_input') {
+        waiting++;
+      } else if (st === 'queued' || st === 'starting' || st === 'provisioning') {
+        queued++;
+      } else if (st === 'running' || st === 'working' || st === 'active' || st === 'resuming') {
+        working++;
+      }
+    }
+    return { working, waiting, queued };
+  });
+
+  const workingCount = createMemo(() => {
+    const latest = pulse?.latest();
+    return latest ? latest.activeAgents : treeCounts().working;
+  });
+
+  const waitingCount = createMemo(() => {
+    const fromInbox = pulse?.waitingOnYou();
+    if (fromInbox !== null && fromInbox !== undefined) return fromInbox;
+    return treeCounts().waiting;
+  });
+
+  const queuedCount = createMemo(() => treeCounts().queued);
+
+  /**
+   * Unified live machine/executor inventory: merges CPU samples, live SSE
+   * per-executor activity frames, and connected fleet servers without inventing
+   * numbers for missing fields.
+   */
+  const machines = createMemo<FleetMachineRow[]>(() => {
+    const byName = new Map<string, FleetMachineRow>();
+
+    const cpuFeed = pulse?.executorCpu();
+    const cpuRows: readonly ExecutorCpu[] = cpuFeed?.state === 'ready' ? cpuFeed.value : [];
+    for (const c of cpuRows) {
+      const demand = cpuDemand(c);
+      byName.set(c.executor, {
+        name: c.executor,
+        state: c.online ? 'online' : 'offline',
+        activeAgents: null,
+        tokensPerSec: null,
+        load: c.online ? demand.demand : null,
+        cpuUtil: c.online ? c.cpu_util : null,
+        overloaded: c.online && demand.overloaded,
+        cores: c.cores,
+        url: null,
+      });
+    }
+
+    const frameExecutors = pulse?.latest()?.executors ?? [];
+    for (const e of frameExecutors) {
+      const existing = byName.get(e.deviceName);
+      if (existing) {
+        byName.set(e.deviceName, {
+          ...existing,
+          state: e.online ? 'online' : 'offline',
+          activeAgents: e.activeAgents,
+          tokensPerSec: e.tokensPerSec,
+        });
+      } else {
+        byName.set(e.deviceName, {
+          name: e.deviceName,
+          state: e.online ? 'online' : 'offline',
+          activeAgents: e.activeAgents,
+          tokensPerSec: e.tokensPerSec,
+          load: null,
+          cpuUtil: null,
+          overloaded: false,
+          cores: null,
+          url: null,
+        });
+      }
+    }
+
+    if (serversState() === 'ready') {
+      for (const s of servers()) {
+        const normalizedState: FleetMachineRow['state'] =
+          s.state === 'online' ? 'online' : s.state === 'connecting' ? 'connecting' : 'offline';
+        const existing = byName.get(s.name);
+        if (existing) {
+          byName.set(s.name, {
+            ...existing,
+            url: s.url,
+            state: existing.state === 'online' ? 'online' : normalizedState,
+          });
+        } else {
+          byName.set(s.name, {
+            name: s.name,
+            state: normalizedState,
+            activeAgents: null,
+            tokensPerSec: null,
+            load: null,
+            cpuUtil: null,
+            overloaded: false,
+            cores: null,
+            url: s.url,
+          });
+        }
+      }
+    }
+
+    const orderRank = (state: FleetMachineRow['state']) =>
+      state === 'online' ? 0 : state === 'connecting' ? 1 : 2;
+    return [...byName.values()].sort((a, b) => {
+      const rank = orderRank(a.state) - orderRank(b.state);
+      if (rank !== 0) return rank;
+      const agentsDiff = (b.activeAgents ?? -1) - (a.activeAgents ?? -1);
+      if (agentsDiff !== 0) return agentsDiff;
+      const loadDiff = (b.load ?? -1) - (a.load ?? -1);
+      if (loadDiff !== 0) return loadDiff;
+      return a.name.localeCompare(b.name);
+    });
+  });
+
+  const machineCounts = createMemo<{ online: number; total: number } | null>(() => {
+    const list = machines();
+    if (list.length > 0) {
+      return {
+        online: list.filter(m => m.state === 'online').length,
+        total: list.length,
+      };
+    }
+    return pulse?.executorCounts() ?? null;
+  });
+
+  const machinesLoading = createMemo(() => {
+    if (machines().length > 0) return false;
+    const cpuLoading = pulse?.executorCpu().state === 'loading';
+    return serversState() === 'loading' || cpuLoading;
+  });
+
+  const accounts = createMemo<FleetAccountRow[]>(() => {
+    if (accountsState() !== 'ready') return [];
+    const ts = accountsNowMs();
+    const statusRank: Record<FleetAccountRow['status'], number> = {
+      usable: 0,
+      warning: 1,
+      limited: 2,
+      'needs-sign-in': 3,
+      'no-limits': 4,
+    };
+    return rawAccounts()
+      .map(acc => toAccountRow(acc, ts))
+      .sort((a, b) => {
+        const sr = statusRank[a.status] - statusRank[b.status];
+        if (sr !== 0) return sr;
+        const hr = (b.headroomPercent ?? -1) - (a.headroomPercent ?? -1);
+        if (hr !== 0) return hr;
+        return a.name.localeCompare(b.name);
+      });
+  });
+
+  const accountSummary = createMemo<AccountsSummary | null>(() => {
+    if (accountsState() === 'ready') return summarizeAccounts(rawAccounts());
+    const fromPulse = pulse?.accounts();
+    return fromPulse?.state === 'ready' ? fromPulse.value : null;
+  });
+
+  const remedies = createMemo<RemedySummary[]>(() => {
+    const feed = pulse?.remedies();
+    return feed?.state === 'ready' ? feed.value : [];
+  });
+
+  const refresh = async () => {
+    await Promise.all([pulse?.refresh(), readServers(), readAccounts()]);
+  };
+
+  return {
+    pulse,
+    activityState: () => pulse?.activityState() ?? 'unavailable',
+    workingCount,
+    waitingCount,
+    queuedCount,
+    burn: () => pulse?.burn() ?? null,
+    burnSeries: () => pulse?.burnSeries() ?? [],
+    sessionsSeries: () => pulse?.sessionsSeries() ?? [],
+    waitingSeries: () => pulse?.waitingSeries() ?? [],
+    span: () => pulse?.span() ?? { from: now() - 3_600_000, to: now() },
+    responseStat: () => pulse?.responseStat() ?? null,
+    balanceWord: () => pulse?.balanceWord() ?? null,
+    headline: () => pulse?.headline() ?? null,
+    remedies,
+
+    machines,
+    machineCounts,
+    machinesLoading,
+    serversError,
+    cpuSummary: () => pulse?.cpu() ?? null,
+    cpuStats: () => pulse?.cpuStats() ?? [],
+    cpuNow: () => pulse?.cpuNow() ?? null,
+    cpuTarget: CPU_TARGET,
+    cpuMaxGapMs: pulse?.cpuMaxGapMs ?? 180_000,
+
+    accounts,
+    accountSummary,
+    accountsState,
+    accountsError,
+
+    openFleetDialog: (indicator: Indicator | null = null) => pulse?.open('overview', indicator),
+    openAccountLimits: () => navigate('/portal/account-limits'),
+    runRemedy: (remedy: RemedySummary) => pulse?.runRemedy(remedy),
+    refresh,
+  };
+}
+
+export type HomeFleetSidebarVM = ReturnType<typeof createHomeFleetSidebarVM>;

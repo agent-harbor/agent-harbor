@@ -216,6 +216,14 @@ impl MintProvider {
             "claude" => Ok(Self::Claude),
             "codex" | "chatgpt" | "openai" => Ok(Self::Codex),
             "gemini" | "google" => Ok(Self::Gemini),
+            // Muse Code has no long-lived token to mint: its credentials are
+            // a Meta API key or Muse's own Meta-account login
+            // (`specs/Credential-Automation.md` CRED-AREQ14).
+            "muse" | "muse-code" | "meta" => bail!(
+                "`ah credentials mint` does not mint Muse Code credentials: store a Meta API key \
+                 with `ah credentials add muse NAME` (read from stdin), or import Muse's \
+                 Meta-account login with `ah credentials import muse NAME`"
+            ),
             other => bail!(
                 "`ah credentials mint` supports --provider claude, codex or gemini (got '{other}')"
             ),
@@ -1172,6 +1180,10 @@ mod tests {
         assert_eq!(MintProvider::parse("chatgpt").unwrap(), MintProvider::Codex);
         assert_eq!(MintProvider::parse("gemini").unwrap(), MintProvider::Gemini);
         assert!(MintProvider::parse("cursor").is_err());
+        // Muse Code is refused with where its credentials come from instead.
+        let muse = MintProvider::parse("muse").unwrap_err().to_string();
+        assert!(muse.contains("ah credentials add muse"), "{muse}");
+        assert!(muse.contains("ah credentials import muse"), "{muse}");
     }
 
     #[test]

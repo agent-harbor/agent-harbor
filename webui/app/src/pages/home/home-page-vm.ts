@@ -11,6 +11,7 @@
 
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   createShownSidebars,
   createSidebarPreference,
@@ -39,22 +40,66 @@ import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
+import { flattenSessions, initiativeSessions } from '../../components/sidebar/workspace-tree';
 import { treeSearchBoxSources } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
+import { createHomeFleetSidebarVM } from './home-fleet-sidebar-vm';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
 import type { Conversation, SendTo, Turn } from './types';
 import type { ConversationTurnLike } from '../../lib/conversation-events';
+import { sessionStatusLabel } from '../../lib/session-status-label';
 
+/**
+ * The Send to choices. The labels are getters that format in the current
+ * locale, so the shared dialog (which takes strings) reads them localized and
+ * a locale change applies on the next read.
+ */
 export const SEND_TO_CHOICES: { value: SendTo; label: string; short?: string }[] = [
-  { value: 'auto', label: 'Auto (the router decides)', short: 'Auto' },
-  { value: 'manager', label: 'Manager conversation', short: 'Manager' },
-  { value: 'web-chat', label: 'Web chat' },
-  { value: 'coding-task', label: 'Coding task' },
+  {
+    value: 'auto',
+    get label() {
+      return format(t`Auto (the router decides)`);
+    },
+    get short() {
+      return format(t({ comment: 'Send to: the router decides where a message goes' })`Auto`);
+    },
+  },
+  {
+    value: 'manager',
+    get label() {
+      return format(t`Manager conversation`);
+    },
+    get short() {
+      return format(t({ comment: 'Send to: the Manager conversation' })`Manager`);
+    },
+  },
+  {
+    value: 'web-chat',
+    get label() {
+      return format(t`Web chat`);
+    },
+  },
+  {
+    value: 'coding-task',
+    get label() {
+      return format(t`Coding task`);
+    },
+  },
 ];
 
 export const sendToLabel = (v: SendTo) => SEND_TO_CHOICES.find(c => c.value === v)?.label ?? v;
+
+/** The notice for a Send to choice this page cannot send to yet. */
+const notWiredNotice = (target: SendTo) => {
+  const destination = sendToLabel(target);
+  return format(
+    t({
+      comment: 'destination: a Send to choice, e.g. Web chat',
+    })`${destination} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
+  );
+};
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -63,7 +108,13 @@ function settleRefusal(error: unknown): string | undefined {
   if (!(error instanceof HomeProblemError) || error.status !== 409) return undefined;
   const waiting = error.problem?.['proposedAreqs'];
   if (!Array.isArray(waiting) || waiting.length === 0) return undefined;
-  return `Settle refused: proposed AREQs wait in this conversation (${waiting.join(', ')}).`;
+  // The AREQs' ids, as the server lists them.
+  const ids = waiting.join(', ');
+  return format(
+    t({
+      comment: 'ids: the ids of the proposed AREQs, comma-separated',
+    })`Settle refused: proposed AREQs wait in this conversation (${ids}).`,
+  );
 }
 
 /** One message fired from the new-conversation page with Ctrl+Enter (WHOME-AREQ10). */
@@ -77,6 +128,10 @@ export interface FiredMessage {
   /** What it started: a Manager conversation, or a coding task (scheduled or not). */
   kind: 'conversation' | 'coding-task' | 'scheduled-task';
   state: 'sending' | 'started' | 'failed';
+  /** The started conversation id, when `kind === 'conversation'`. */
+  conversationId?: string;
+  /** The started session id, when `kind === 'coding-task'`. */
+  sessionId?: string;
   /** The page of what it started, once it started. */
   href?: string;
   error?: string | undefined;
@@ -99,7 +154,7 @@ function feedTurn(turn: Turn): ConversationTurnLike {
             {
               href: `/tasks/${encodeURIComponent(turn.forkSessionId)}`,
               label: turn.forkSessionId,
-              title: 'The fork that served this turn',
+              title: format(t`The fork that served this turn`),
             },
           ],
         }
@@ -165,6 +220,17 @@ export function createHomePageVM(
     fullWidth: () => fullWidth() === 'left',
   });
 
+  // The right sidebar on the new-conversation page: live Fleet State Dashboard,
+  // reusing `sidebar.fleet` (single SSE stream and poll) alongside connected
+  // fleet servers and account-pool headroom.
+  const fleetSidebar = createHomeFleetSidebarVM({
+    pulse: sidebar.fleet,
+    services: services.fleet,
+    tree: sidebar.tree,
+    active: () => !params.conversationId() && changesVisible(),
+    navigate: path => services.navigate(path),
+  });
+
   /** The Send to choice made in the dialog; `undefined` until one is made. */
   const [sendTo, setSendTo] = createSignal<SendTo>();
   const [sendToModel, setSendToModel] = createSignal('');
@@ -221,8 +287,16 @@ export function createHomePageVM(
       // A missing route is a designed state; a 404 on the record is the
       // conversation's own (shown by the page); anything else is said.
       if (e instanceof HomeQuestionsUnavailable) setQuestionsUnavailable(e.message);
-      else if (!(e instanceof HomeNotFoundError))
-        setQuestionsUnavailable(`The questions could not be read: ${message(e)}`);
+      else if (!(e instanceof HomeNotFoundError)) {
+        const reason = message(e);
+        setQuestionsUnavailable(
+          format(
+            t({
+              comment: 'reason: the error the server or the network reported',
+            })`The questions could not be read: ${reason}`,
+          ),
+        );
+      }
     }
   };
   /** Sends an answer; true once the server recorded it. */
@@ -269,7 +343,9 @@ export function createHomePageVM(
       setMissing(false);
       setConversationError(undefined);
       // A pending turn is shown until the server lists the turn it became.
-      setPending(p => p.filter(x => !x.serverSeq || !d.turns.some(t => t.seq === x.serverSeq)));
+      setPending(p =>
+        p.filter(x => !x.serverSeq || !d.turns.some(turn => turn.seq === x.serverSeq)),
+      );
       // Opening a conversation reads its turns (the tree's unread marker).
       if (d.unread) {
         api.markRead(id, d.turns.at(-1)?.seq).then(
@@ -314,6 +390,7 @@ export function createHomePageVM(
       setDetail(undefined);
       setMissing(false);
       setPending([]);
+      setDraft({ text: '' });
       setConversationError(undefined);
       setActionError(undefined);
       setQuestions([]);
@@ -362,9 +439,7 @@ export function createHomePageVM(
         return;
       }
       if (target === 'web-chat' || target === 'coding-task') {
-        setNotice(
-          `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
-        );
+        setNotice(notWiredNotice(target));
         setDraft({ text });
         return;
       }
@@ -429,20 +504,25 @@ export function createHomePageVM(
         const started = await api.startConversation({ message: text });
         patchFired(key, {
           state: 'started',
+          conversationId: started.id,
           href: conversationPath(started.id),
           title: started.title || text,
           error: undefined,
         });
+        sidebar.upsertConversation(started);
         void sidebar.refresh();
+        followUp();
       } else {
         // The dialog's choices stay for the next message: rapid fire repeats them.
-        const { path, scheduled } = await createCodingTask(text);
+        const { path, sessionId, scheduled } = await createCodingTask(text);
         patchFired(key, {
           state: 'started',
+          ...(sessionId ? { sessionId } : {}),
           ...(path ? { href: path } : {}),
           kind: scheduled ? 'scheduled-task' : 'coding-task',
           error: undefined,
         });
+        if (!scheduled) followUp();
       }
     } catch (e) {
       patchFired(key, {
@@ -469,9 +549,7 @@ export function createHomePageVM(
     const target = sendTo() ?? DEFAULT_SEND_TO;
     const coding = target === CODING_TASK_SEND_TO && !!launch;
     if (!coding && (target === 'web-chat' || target === 'coding-task')) {
-      setNotice(
-        `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
-      );
+      setNotice(notWiredNotice(target));
       setDraft({ text });
       return;
     }
@@ -494,17 +572,22 @@ export function createHomePageVM(
    * /api/v1/scheduled-tasks` (POP-29). Answers where its page is; throws
    * the refusal, or when no agent is configured.
    */
-  const createCodingTask = async (text: string): Promise<{ path?: string; scheduled: boolean }> => {
+  const createCodingTask = async (
+    text: string,
+  ): Promise<{ path?: string; sessionId?: string; scheduled: boolean }> => {
     const chosen = codingTask();
     const catalog = launch!.catalog();
     const agent = chosen?.agent || catalog?.source.agents[0];
     if (!agent) {
       throw new NoAgentError(
-        "Choose the coding task's agent in the settings (no agent is configured on this server).",
+        format(
+          t`Choose the coding task's agent in the settings (no agent is configured on this server).`,
+        ),
       );
     }
     const repositoryId = chosen?.repository ?? NO_REPOSITORY_ID;
     const repo = catalog?.source.repositories.find(r => r.id === repositoryId);
+    const branch = chosen?.branch || repo?.defaultBranch || 'main';
     const options = launchOptions();
     const request = buildDraftTaskRequest({
       prompt: text,
@@ -512,7 +595,7 @@ export function createHomePageVM(
         repositoryId === NO_REPOSITORY_ID || !repo
           ? { id: NO_REPOSITORY_ID, name: 'No repository', mode: 'none' }
           : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
-      branch: chosen?.branch || repo?.defaultBranch || 'main',
+      branch,
       agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
       ...(options?.extensions ? { extensions: options.extensions } : {}),
       accountChoices: options?.accountChoices ?? [],
@@ -541,8 +624,23 @@ export function createHomePageVM(
     }
     const created = await launch!.createTask(request);
     const first = created.session_ids[0];
+    if (first) {
+      sidebar.upsertSession({
+        id: first,
+        title: text,
+        status: 'starting',
+        inbox: 0,
+        agent,
+        ...(repositoryId !== NO_REPOSITORY_ID && repo ? { branch } : {}),
+        ...(repositoryId !== NO_REPOSITORY_ID && repo?.url ? { repo: repo.url } : {}),
+        lastActivityAt: new Date().toISOString(),
+      });
+    }
     void sidebar.refresh();
-    return { ...(first ? { path: `/tasks/${encodeURIComponent(first)}` } : {}), scheduled: false };
+    return {
+      ...(first ? { path: `/tasks/${encodeURIComponent(first)}`, sessionId: first } : {}),
+      scheduled: false,
+    };
   };
 
   /**
@@ -557,12 +655,25 @@ export function createHomePageVM(
       const { path } = await createCodingTask(text);
       clearSendTo();
       if (path) services.navigate(path);
-      else setNotice('The coding task was created; the server named no session for it yet.');
+      else
+        setNotice(format(t`The coding task was created; the server named no session for it yet.`));
     } catch (e) {
+      // The server's refusal, in its own words.
+      const reason = launchErrorMessage(e);
       setActionError(
         e instanceof NoAgentError
           ? e.message
-          : `The coding task was not ${schedulingVM?.enabled ? 'scheduled' : 'started'}: ${launchErrorMessage(e)}`,
+          : schedulingVM?.enabled
+            ? format(
+                t({
+                  comment: 'reason: the server’s refusal',
+                })`The coding task was not scheduled: ${reason}`,
+              )
+            : format(
+                t({
+                  comment: 'reason: the server’s refusal',
+                })`The coding task was not started: ${reason}`,
+              ),
       );
       setDraft({ text });
     } finally {
@@ -614,6 +725,39 @@ export function createHomePageVM(
    */
   const searchSources = treeSearchBoxSources(services.api, services.search);
 
+  /**
+   * Live status label for a backgrounded fired row: reads the live session or
+   * conversation from the workspace sidebar tree so each row updates as work
+   * progresses rather than freezing on its initial started state.
+   */
+  const firedStatusLabel = (item: FiredMessage): string => {
+    if (item.state === 'sending') return format(t`Starting…`);
+    if (item.state === 'failed') return format(t`Not sent`);
+    if (item.kind === 'scheduled-task') return format(t`Task scheduled`);
+    const currentTree = sidebar.tree();
+    if (item.kind === 'coding-task' && item.sessionId) {
+      const live = flattenSessions([
+        ...currentTree.initiatives.flatMap(initiativeSessions),
+        ...currentTree.history,
+      ]).find(entry => entry.node.id === item.sessionId)?.node;
+      if (live && live.status !== 'starting') {
+        return sessionStatusLabel(live.status);
+      }
+      return format(t`Task started`);
+    }
+    if (item.kind === 'conversation' && item.conversationId) {
+      const conv = [...currentTree.conversations.active, ...currentTree.conversations.settled].find(
+        c => c.id === item.conversationId,
+      );
+      if (conv) {
+        if (conv.badge > 0) return format(t`Waiting on you`);
+        if (conv.state === 'settled') return format(t({ ctx: 'conversation state' })`Settled`);
+      }
+      return format(t`Conversation started`);
+    }
+    return format(t`Task started`);
+  };
+
   return {
     /** The top bar search box's kinds of item, its values and opening a hit (its page). */
     searchSources,
@@ -623,6 +767,8 @@ export function createHomePageVM(
     autocomplete,
     /** The left sidebar, the same as the task page's. */
     sidebar,
+    /** The right sidebar on the new-conversation page: live Fleet State Dashboard. */
+    fleetSidebar,
     error: () => actionError() ?? conversationError(),
     notice,
     /** The deployment's note, shown above the chat. */
@@ -651,6 +797,8 @@ export function createHomePageVM(
     sendAndStay,
     /** What Ctrl+Enter fired from this page, newest first (WHOME-AREQ10). */
     fired,
+    /** Live status text for a fired row, reflecting live sidebar tree state. */
+    firedStatusLabel,
     /** Sends a failed fired message again, in its row. */
     retryFired: (key: string) => {
       const item = fired().find(f => f.key === key);
@@ -704,8 +852,12 @@ export function createHomePageVM(
     answerQuestion,
     retryQuestion,
     /** Who asks a question: its fork session. */
-    questionAsker: (item: FeedbackResponseItem) =>
-      item.sessionId ? `Manager fork ${item.sessionId}` : 'The Manager',
+    questionAsker: (item: FeedbackResponseItem) => {
+      const id = item.sessionId;
+      return id
+        ? format(t({ comment: 'id: the session id of a fork of the Manager' })`Manager fork ${id}`)
+        : format(t`The Manager`);
+    },
 
     /**
      * The sidebar shown at the full width (WHOME-AREQ3, the operator's design

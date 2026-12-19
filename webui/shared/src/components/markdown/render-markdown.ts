@@ -27,7 +27,23 @@ import { Marked, Renderer, type Tokens } from 'marked';
 import markedFootnote from 'marked-footnote';
 import createDOMPurify, { type DOMPurify as DOMPurifyInstance } from 'dompurify';
 
+import { sourcesLabel } from './citations.js';
 import { classifyHref, escapeHtml, safeHttpUrl, displayDomain } from './safe-url.js';
+import { currentLocalizer, format, t, useProvidedLocalizer } from '../../l10n';
+
+/** A code block's "Copy" button text (also restored by `Markdown` after "Copied"). */
+export const copyLabel = (): string => format(t({ ctx: 'verb' })`Copy`);
+
+/** The badge and fallback label of an image placeholder. */
+const imageLabel = (): string => format(t({ ctx: 'noun' })`Image`);
+
+/**
+ * The locale the renderer's own labels are formatted in: part of the cache
+ * key, so a document rendered before a locale change is not served after it.
+ */
+function labelLocale(): string {
+  return (useProvidedLocalizer() ?? currentLocalizer()).locale;
+}
 
 /** Options for {@link renderMarkdownToSafeHtml}. */
 export interface RenderMarkdownOptions {
@@ -91,6 +107,8 @@ const ALLOWED_ATTR = [
   'aria-labelledby',
   'checked',
   'class',
+  // Our own `dir="ltr"` on code (raw HTML never reaches the sanitizer unescaped).
+  'dir',
   'disabled',
   'href',
   'id',
@@ -181,7 +199,8 @@ function createRenderer(): Partial<Renderer> & ThisType<Renderer> {
       const inner = this.parser.parseInline(tokens);
       const classified = classifyHref(href);
       if (!classified) {
-        return `<span class="md-link-unsafe" title="Link removed: unsupported URL">${inner}</span>`;
+        const removed = escapeHtml(format(t`Link removed: unsupported URL`));
+        return `<span class="md-link-unsafe" title="${removed}">${inner}</span>`;
       }
       if (classified.kind === 'fragment') {
         return `<a href="${escapeHtml(classified.href)}">${inner}</a>`;
@@ -198,15 +217,21 @@ function createRenderer(): Partial<Renderer> & ThisType<Renderer> {
     image({ href, text }: Tokens.Image): string {
       const alt = text.trim();
       const src = safeHttpUrl(href);
-      const label = alt.length > 0 ? escapeHtml(alt) : 'Image';
+      const badge = escapeHtml(imageLabel());
+      const label = alt.length > 0 ? escapeHtml(alt) : badge;
       if (!src) {
-        return `<span class="md-image md-image-unavailable" role="img" aria-label="${label}"><span class="md-image-badge">Image</span> ${label}</span>`;
+        return `<span class="md-image md-image-unavailable" role="img" aria-label="${label}"><span class="md-image-badge">${badge}</span> ${label}</span>`;
       }
       const domain = displayDomain(new URL(src).hostname);
+      const openTitle = escapeHtml(
+        format(
+          t({ comment: 'domain: the host the image is on' })`Open image externally — ${domain}`,
+        ),
+      );
       return (
         `<a class="md-image" href="${escapeHtml(src)}" target="_blank" rel="noopener noreferrer nofollow" ` +
-        `title="Open image externally — ${escapeHtml(domain)}">` +
-        `<span class="md-image-badge">Image</span> <span class="md-image-alt">${label}</span> ` +
+        `title="${openTitle}">` +
+        `<span class="md-image-badge">${badge}</span> <span class="md-image-alt">${label}</span> ` +
         `<span class="md-image-domain">${escapeHtml(domain)}</span></a>`
       );
     },
@@ -216,9 +241,12 @@ function createRenderer(): Partial<Renderer> & ThisType<Renderer> {
     // break after its path separators first, anywhere only as a last resort.
     codespan(token: Tokens.Codespan): string {
       const html = defaults.codespan.call(this, token);
+      // Code reads left to right in a right to left document too.
       return token.text.length <= INLINE_CODE_NOWRAP_MAX
-        ? html.replace('<code>', '<code class="md-code-token">')
-        : html.replace(/([/\\])(?=[^<]*<\/code>)/g, '$1<wbr>');
+        ? html.replace('<code>', '<code dir="ltr" class="md-code-token">')
+        : html
+            .replace('<code>', '<code dir="ltr">')
+            .replace(/([/\\])(?=[^<]*<\/code>)/g, '$1<wbr>');
     },
 
     code({ text, lang }: Tokens.Code): string {
@@ -227,8 +255,10 @@ function createRenderer(): Partial<Renderer> & ThisType<Renderer> {
       return (
         `<div class="md-code" data-md-code-lang="${escapeHtml(safeLang)}">` +
         `<div class="md-code-header"><span class="md-code-lang">${escapeHtml(safeLang || 'text')}</span>` +
-        `<button type="button" class="md-code-copy" data-md-action="copy-code" aria-label="Copy code">Copy</button></div>` +
-        `<div class="md-code-body"><pre><code>${escapeHtml(text.replace(/\n$/, ''))}</code></pre></div></div>`
+        `<button type="button" class="md-code-copy" data-md-action="copy-code" aria-label="${escapeHtml(
+          format(t`Copy code`),
+        )}">${escapeHtml(copyLabel())}</button></div>` +
+        `<div class="md-code-body" dir="ltr"><pre><code>${escapeHtml(text.replace(/\n$/, ''))}</code></pre></div></div>`
       );
     },
 
@@ -283,7 +313,7 @@ export function renderMarkdownToSafeHtml(
   const idPrefix = (options.idPrefix ?? 'md-').replace(/[^\w-]/g, '');
   const text = typeof source === 'string' ? source : '';
   const breaks = !options.reflow;
-  const key = breaks ? text : `reflow:${text}`;
+  const key = `${labelLocale()}\u0000${breaks ? text : `reflow:${text}`}`;
   // Without a sanitizer (server-side rendering): escaped plain text, uncached.
   if (!getPurifier()) return renderPlainText(stripProviderMarkers(text));
   let html = cache.get(key);
@@ -304,7 +334,7 @@ function renderUncached(source: string, idPrefix: string, breaks: boolean): stri
   marked.use(
     markedFootnote({
       prefixId: `${idPrefix}fn-`,
-      description: 'Sources',
+      description: escapeHtml(sourcesLabel()),
       sectionClass: 'md-footnotes',
       headingClass: 'md-footnotes-heading',
     }),

@@ -92,6 +92,12 @@ priority: 'optional'
 # agent-harbor and its components always move together and no relation
 # between Agent Harbor's packages is unversioned.
 #
+# In the .deb and .rpm, agent-harbor also depends on agent-harbor-archive-keyring
+# at its own version: the package that owns the repositories' signing keys on
+# the host (specs/Packaging.md § "The release key and its keyring package"),
+# so a changed key set reaches every installed host by an ordinary upgrade.
+# The Arch and apk packages do not: those repositories are not signed with it.
+#
 # The default list is the Debian one; rpm, Arch and apk replace it whole.
 # Debian names carry the `t64` alternative, the 64-bit time_t renames of
 # Ubuntu 24.04 and Debian 13 (https://wiki.debian.org/ReleaseGoals/64bit-time).
@@ -99,6 +105,7 @@ depends:
   - tmux
   - agent-harbor-fs (= ${VERSION}-1)
   - agent-harbor-ai-tools (= ${VERSION}-1)
+  - agent-harbor-archive-keyring (= ${VERSION}-1)
   - libglib2.0-0t64 | libglib2.0-0
   - libnss3
   - libnspr4
@@ -154,36 +161,18 @@ recommends:
 #   `!name` (https://wiki.alpinelinux.org/wiki/Apk_spec). deb and rpm leave
 #   it to the file-ownership check: on 2026-11-17 no Debian or Ubuntu package
 #   shipped a file named `oq`, and Fedora had no package named `oq`.
-# - agent-harbor-cli, the retired CLI-only package (PKG-AREQ10), keeps
-#   IS-M9's plain conflict (and the .deb's Replaces), so that a development
-#   machine that still has it can switch. The switch removes it.
-# - agent-harbor-gui, electron-builder's package name before 2026-04-24,
-#   owned /usr/bin/agent-harbor-gui: Conflicts and Replaces in the .deb, an
-#   RPM Obsoletes (what nFPM writes for `replaces:`), Arch conflicts and
-#   replaces, and `!agent-harbor-gui` in the apk.
-# - agent-harbor-fs takes its five files back from a pre-BPP-M2p
-#   agent-harbor; that relation is declared on agent-harbor-fs.
-#
-# Never an RPM Obsoletes or an Arch `replaces` on agent-harbor-cli: either
-# would remove it on a plain `dnf upgrade` or `pacman -Syu`, running its
-# final-removal preremove.
+# - No relation names a package Agent Harbor no longer builds
+#   (agent-harbor-cli, agent-harbor-gui): those relations existed only to
+#   upgrade hosts that had them, and no user ever did (approved 2026-12-11 by
+#   ZK, remove old package relations). A development machine removes such a
+#   package by hand (docs/Migration-Guide-Lightweight-Packages.md).
 overrides:
-  deb:
-    conflicts:
-      - agent-harbor-cli
-      - agent-harbor-gui
-    replaces:
-      - agent-harbor-cli
-      - agent-harbor-gui
   rpm:
-    conflicts:
-      - agent-harbor-cli
-    replaces:
-      - agent-harbor-gui
     depends:
       - tmux
       - agent-harbor-fs = ${VERSION}-1
       - agent-harbor-ai-tools = ${VERSION}-1
+      - agent-harbor-archive-keyring = ${VERSION}-1
       # Soname capabilities, which every RPM distribution resolves without
       # name tables (https://rpm-software-management.github.io/rpm/manual/dependencies.html).
       - libglib-2.0.so.0()(64bit)
@@ -281,18 +270,12 @@ overrides:
       - xorg-server-xvfb
     conflicts:
       - oq
-      - agent-harbor-cli
-      - agent-harbor-gui
-    replaces:
-      - agent-harbor-gui
   apk:
     depends:
       - tmux
       - agent-harbor-fs=${VERSION}-r1
       - agent-harbor-ai-tools=${VERSION}-r1
       - '!oq'
-      - '!agent-harbor-cli'
-      - '!agent-harbor-gui'
 
 # Package contents
 contents:
@@ -491,6 +474,10 @@ scripts:
 # command when an earlier package's removal left it disabled (BPP-M2p;
 # packaging/nfpm/scripts/posttrans-rpm.sh).
 rpm:
+  # The RPM header records a build host, os.Hostname() unless set, so a fleet
+  # machine's name would be published:
+  # issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org
+  buildhost: agent-harbor
   group: 'Development/Tools'
   compression: xz
   scripts:

@@ -240,6 +240,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // The per-user daemon serves no metrics; a hub does
         // (`ah server start --metrics-listen`).
         metrics_listen: None,
+        // The per-user daemon reports its build at `GET /metrics` on its
+        // REST listener, for a collector on the same host.
+        build_info_component: Some("daemon"),
     };
 
     run_unified_server(config).await

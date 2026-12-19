@@ -65,6 +65,12 @@ verify behaviour programmatically.
 These routes are only present in the mock binary (never in production). They
 are mounted when `AppState::mock_control_state` is `Some(...)`.
 
+The mock server authenticates no caller, on these routes or any other:
+`tenant_id` and `project_id` partition test fixtures, not identities, and
+whoever reaches the port can read captured requests and change or reset any
+fixture. It is bound to loopback (the default `--bind`) or to a network that
+only the tests reach.
+
 ### `POST /__mock__/expect`
 
 Register a request/response expectation. `method` is optional; when present,

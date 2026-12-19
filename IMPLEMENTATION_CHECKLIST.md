@@ -6,10 +6,10 @@
 
 - [x] **CLI Wrapper Script** (`scripts/cloud-agents/cli-wrapper.ts`)
   - [x] Command routing (submit, status, list, pull)
-  - [x] Argument parsing (--branch, --headless, --parallel, etc.)
+  - [x] Argument parsing (--branch, --headless, --show, etc.)
   - [x] JSON input/output
   - [x] Error handling with structured responses
-  - [x] Support for Jules Cloud and Cursor Cloud
+  - [x] Support for Cursor Cloud
   - [x] Made executable (chmod +x)
 
 - [x] **Rust Cloud Coding Module** (`crates/ah-cli/src/cloud_coding.rs`)
@@ -42,14 +42,13 @@
 ### Features
 
 - [x] **Agent Support**
-  - [x] Jules Cloud (CLI-based)
   - [x] Cursor Cloud (browser automation)
   - [x] Agent name validation
   - [x] Auto-detection of agent from session ID
 
 - [x] **Task Submission**
   - [x] Required: agent, repo, prompt
-  - [x] Optional: branch, headless, parallel
+  - [x] Optional: branch, headless, show
   - [x] Repository format validation (owner/repo)
   - [x] Empty prompt detection
 
@@ -154,7 +153,6 @@
 ### Integration Points
 
 - [x] **Existing Adapters**
-  - [x] Works with jules-cloud-adapter.ts
   - [x] Works with cursor-cloud-adapter.ts
   - [x] Uses cloud-coding-interfaces.ts
 
@@ -208,13 +206,6 @@
 
 These require actual cloud service access and should be tested manually:
 
-- [ ] **Jules Cloud Integration**
-  - [ ] Submit task to Jules Cloud
-  - [ ] Check task status
-  - [ ] List Jules tasks
-  - [ ] Follow Jules task
-  - [ ] Pull Jules results
-
 - [ ] **Cursor Cloud Integration**
   - [ ] Submit task to Cursor Cloud (headless)
   - [ ] Submit task with --show flag
@@ -224,7 +215,6 @@ These require actual cloud service access and should be tested manually:
   - [ ] Pull Cursor results
 
 - [ ] **Authentication Flows**
-  - [ ] Test Jules authentication error
   - [ ] Test Cursor authentication error
   - [ ] Test first-time Cursor login flow
 
@@ -249,7 +239,6 @@ These require actual cloud service access and should be tested manually:
   - [x] Node.js (documented in installation)
   - [x] npx (documented in installation)
   - [x] tsx (a root devDependency, pinned in `yarn.lock`)
-  - [x] jules CLI (documented, optional)
   - [x] Playwright (documented, optional)
 
 ## Success Criteria
@@ -266,26 +255,21 @@ These require actual cloud service access and should be tested manually:
 ## Next Steps (Manual Testing)
 
 1. **Set up test environment**
-   - Install jules CLI
    - Configure Cursor authentication
    - Verify Node.js installation
 
-2. **Test Jules Cloud flow**
-   - Submit test task
+2. **Test Cursor Cloud flow**
+   - Submit with --show first (authenticate)
+   - Submit headless task
    - Monitor progress
    - Verify PR creation
 
-3. **Test Cursor Cloud flow**
-   - Submit with --show first (authenticate)
-   - Submit headless task
-   - Verify results
-
-4. **Test error handling**
+3. **Test error handling**
    - Try invalid inputs
    - Test unauthenticated scenarios
    - Verify error messages
 
-5. **Documentation review**
+4. **Documentation review**
    - Follow user guide step-by-step
    - Verify all examples work
    - Update based on testing feedback

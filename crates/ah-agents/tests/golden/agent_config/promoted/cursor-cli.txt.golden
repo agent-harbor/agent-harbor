@@ -11,6 +11,7 @@ managed-home settings merged key by key:
   -- <root>/home/.cursor/sandbox.json (Json)
      {"type":"workspace_readwrite"}
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: unverified: not measured: the Cursor CLI's agent stream is protobuf and no capture server for it was available on the measuring host (its `--force` is documented as allowing commands "unless explicitly denied")
   checkpointing | partial | `rewind = false` turns off /rewind; whether it also stops the file snapshots was not observed; `rewind` = false in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)
   compaction.threshold | unsupported | Cursor CLI has no compaction threshold

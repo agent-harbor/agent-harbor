@@ -65,13 +65,19 @@ kind = "local"
 model = "resources/voice-models/piper/voices/en_US-lessac-medium.onnx"
 voice = "en_US-lessac-medium"
 
+# Kokoro releases number their speakers differently: `voice` and `speaker_id`
+# must name the same speaker in the release this `model` belongs to. In v1.1
+# (103 speakers) the English voices are af_maple (0), af_sol (1) and
+# bf_vale (2); v1.0's af_heart does not exist, and speaker 3 is zf_001.
+# crates/ah-voice/tests/kokoro_speaker_map.rs checks this entry against the
+# table in crates/ah-voice/src/kokoro_speakers.rs.
 [[voice.backends.tts]]
 id = "kokoro"
 kind = "sherpa-onnx-tts"
 model_family = "kokoro"
 model = "resources/voice-models/sherpa/tts/kokoro-int8-multi-lang-v1_1"
-voice = "af_heart"
-speaker_id = 3
+voice = "af_maple"
+speaker_id = 0
 language = "en"
 
 [[voice.backends.tts]]

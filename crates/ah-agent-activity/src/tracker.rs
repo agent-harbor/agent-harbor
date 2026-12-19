@@ -172,10 +172,6 @@ pub enum Signal {
 /// record naming it.
 pub const QUEUED_INPUT_TAKEN_AFTER_STOP_MS: u64 = 60_000;
 
-/// How long a background task whose end no signal observes counts as
-/// running (Session-Activity-States.md NI-OD3, `inbox.background-presumed-ended-after`).
-pub const BACKGROUND_PRESUMED_ENDED_AFTER_MS: u64 = 2 * 60 * 60 * 1_000;
-
 /// Which classes the session's agent lets the runner observe (its live-upgrade
 /// declaration). A class that is not observed can never be read as empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +226,10 @@ pub struct ActivityTracker {
     /// When each item that ends by itself ends, by id: watcher deadlines,
     /// schedules and presumed background ends.
     deadlines: HashMap<String, u64>,
-    /// The bound of NI-OD3; `None` keeps a background task until it is seen to end.
+    /// A presumed end for background work no signal sees end. `None`, the
+    /// default, keeps it until it is seen to end or the agent exits (T8;
+    /// Session-Activity-States.md NI-OD3, decided 2026-12-11: no bound).
+    /// Only the replay sets one, to measure the proposal the operator rejected.
     background_bound_ms: Option<u64>,
     /// Whether the agent has started any turn since the tracker was created.
     had_turn: bool,
@@ -274,7 +273,7 @@ impl ActivityTracker {
             record,
             discrepancies: Vec::new(),
             deadlines: HashMap::new(),
-            background_bound_ms: Some(BACKGROUND_PRESUMED_ENDED_AFTER_MS),
+            background_bound_ms: None,
             had_turn: false,
             queued_count: 0,
             now_ms: 0,
@@ -287,7 +286,8 @@ impl ActivityTracker {
         }
     }
 
-    /// Sets the NI-OD3 bound (`None`: no bound).
+    /// Sets a presumed end for unobserved background work (`None`: none, the
+    /// default). The shipped detector never sets one (NI-OD3).
     pub fn with_background_bound(mut self, bound_ms: Option<u64>) -> Self {
         self.background_bound_ms = bound_ms;
         self

@@ -21,6 +21,7 @@
  */
 
 import { Show, createEffect, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { animateHeightChanges } from '@agent-harbor/webui-shared/lib/motion';
 
 import {
@@ -227,6 +228,44 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
     setEntered(false);
   };
 
+  // The texts that name the session (`session` is its name, never translated).
+  const showLabel = () => {
+    const session = props.sessionLabel;
+    return format(
+      t({ comment: 'session is the name of an agent session; expands its view.' })`Show ${session}`,
+    );
+  };
+  const fullscreenLabel = () => {
+    const session = props.sessionLabel;
+    return format(
+      t({
+        comment: 'session is the name of an agent session shown in full screen.',
+      })`${session}, full screen`,
+    );
+  };
+  const regionLabel = () => {
+    const session = props.sessionLabel;
+    return props.view === 'terminal'
+      ? format(
+          t({
+            comment: 'session is the name of an agent session whose terminal this is.',
+          })`${session}'s terminal. Press Enter to type in it; click outside it to leave it.`,
+        )
+      : format(
+          t({
+            comment: 'session is the name of an agent session.',
+          })`${session}. Press Enter to go into it, Escape to leave it.`,
+        );
+  };
+  const historyFromLabel = (from: string) => {
+    const when = new Date(from).toLocaleString();
+    return format(
+      t({
+        comment: 'when is a date and time: the history shown starts at it.',
+      })`history from ${when}`,
+    );
+  };
+
   return (
     <div
       ref={root}
@@ -246,7 +285,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
             data-testid="embedded-session-view-show"
             onClick={() => setShown(true)}
           >
-            Show {props.sessionLabel}
+            {showLabel()}
           </button>
         }
       >
@@ -258,7 +297,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
           }}
           role={size() === 'fullscreen' ? 'dialog' : undefined}
           aria-modal={size() === 'fullscreen' ? 'true' : undefined}
-          aria-label={size() === 'fullscreen' ? `${props.sessionLabel}, full screen` : undefined}
+          aria-label={size() === 'fullscreen' ? fullscreenLabel() : undefined}
           data-testid="embedded-session-view-box"
         >
           <div
@@ -279,10 +318,10 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                 <Show when={props.historyFrom}>
                   {from => (
                     <span
-                      class="ml-1 font-normal text-secondary"
+                      class="ms-1 font-normal text-secondary"
                       data-testid="embedded-history-from"
                     >
-                      · history from {new Date(from()).toLocaleString()}
+                      · {historyFromLabel(from())}
                     </span>
                   )}
                 </Show>
@@ -293,10 +332,14 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                 class="btn btn-ghost btn-sm"
                 aria-pressed={size() === 'form'}
                 data-testid="embedded-session-view-fit-form"
-                title={size() === 'form' ? 'Back to its own height' : "The form's full height"}
+                title={
+                  size() === 'form'
+                    ? format(t`Back to its own height`)
+                    : format(t`The form's full height`)
+                }
                 onClick={() => setSize(size() === 'form' ? 'fixed' : 'form')}
               >
-                {size() === 'form' ? 'Smaller' : 'Taller'}
+                {size() === 'form' ? format(t`Smaller`) : format(t`Taller`)}
               </button>
               <button
                 ref={fullscreenToggle}
@@ -304,10 +347,14 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                 class="btn btn-ghost btn-sm"
                 aria-pressed={size() === 'fullscreen'}
                 data-testid="embedded-session-view-fullscreen"
-                title={size() === 'fullscreen' ? 'Leave full screen (Esc)' : 'Full screen'}
+                title={
+                  size() === 'fullscreen'
+                    ? format(t`Leave full screen (Esc)`)
+                    : format(t`Full screen`)
+                }
                 onClick={() => setFullscreen(size() !== 'fullscreen')}
               >
-                {size() === 'fullscreen' ? 'Exit full screen' : 'Full screen'}
+                {size() === 'fullscreen' ? format(t`Exit full screen`) : format(t`Full screen`)}
               </button>
               <button
                 type="button"
@@ -319,7 +366,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                   setShown(false);
                 }}
               >
-                Hide
+                {format(t`Hide`)}
               </button>
             </div>
             {/* The view: one Tab stop (Enter in, Esc out). */}
@@ -332,11 +379,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
               class="flex min-h-0 flex-1 flex-col overflow-auto focus-ring focus-visible:ring-inset"
               tabindex="0"
               role="region"
-              aria-label={
-                props.view === 'terminal'
-                  ? `${props.sessionLabel}'s terminal. Press Enter to type in it; click outside it to leave it.`
-                  : `${props.sessionLabel}. Press Enter to go into it, Escape to leave it.`
-              }
+              aria-label={regionLabel()}
               data-entered={entered() ? '' : undefined}
               data-testid="embedded-session-view-region"
               onFocusIn={onFocusIn}

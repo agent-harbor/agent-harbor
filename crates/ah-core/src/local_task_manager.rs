@@ -2746,6 +2746,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::OverloadResume(_) => {
                             "OverloadResume".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::AntiHalting(_) => {
+                            "AntiHalting".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionAccountHandoff(_) => {
                             "SessionAccountHandoff".to_string()
                         }
@@ -4425,6 +4428,7 @@ fn convert_api_session_event(
         // (HD-AREQ6) travel the same way.
         | ApiSessionEvent::ProxyOverloadHold(_)
         | ApiSessionEvent::OverloadResume(_)
+        | ApiSessionEvent::AntiHalting(_)
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::SessionActivityObservation(_)

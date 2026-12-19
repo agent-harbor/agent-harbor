@@ -9,6 +9,7 @@
  */
 
 import { createSignal, onCleanup } from 'solid-js';
+import { format } from '@agent-harbor/webui-shared/l10n';
 
 import { THROTTLED_PASSWORD_UNCHANGED, throttleEndsAt, throttledMessage } from './password-sign-in';
 
@@ -69,7 +70,7 @@ export function createThrottleWait(onDone: () => void) {
       ? {
           tone: 'error',
           text: throttledMessage(countdown.seconds(), until()),
-          detail: THROTTLED_PASSWORD_UNCHANGED,
+          detail: format(THROTTLED_PASSWORD_UNCHANGED),
         }
       : null;
   return { seconds: countdown.seconds, start, notice };

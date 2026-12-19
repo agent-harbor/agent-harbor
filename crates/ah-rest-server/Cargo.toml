@@ -84,6 +84,10 @@ ah-bot-manager = { workspace = true }
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
 ah-breakage-report = { workspace = true, features = ["client"] }
+# Cloud session event capture (specs/Cloud-Session-Event-Capture.md): the
+# capture driver interface, the scrubber and the normalizer the server's
+# `cloud_capture` registry runs.
+ah-cloud-sessions = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
@@ -136,6 +140,8 @@ ah-fs-snapshots-traits = { workspace = true }
 ah-git-remote-identity = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
+# The Host and Origin checks every listener applies (`host_guard`).
+ah-http-guard = { workspace = true }
 # Hub Hot-Path Performance HHP-M1: request timing and the `/metrics` export.
 ah-hub-metrics = { workspace = true }
 # The next-item selector that orders `GET /api/v1/inbox`.
@@ -198,9 +204,16 @@ ah-rest-api-contract = { workspace = true }
 # session-view store and the snapshots daemon's ZFS provider
 # (`named_starting_point_maintenance`).
 ah-session-subset = { workspace = true }
+# The Ed25519 verifying key of a pinned endpoint.
+ah-vault-crypto = { workspace = true }
 # VAM-M1: the VCS activity metrics consumer of the repository state fetcher
 # (`vcs_activity_consumer`).
 ah-vcs-activity = { workspace = true }
+# Voice endpoint pairing (Voice-Apps.md § Pairing and signed requests): the
+# pairing code, signed requests and their bodies, shared with the endpoint.
+ah-voice-endpoint = { workspace = true }
+# This machine's own host name, one the Host check answers (`host_guard`).
+gethostname = { workspace = true }
 # The stored session reports' outcomes are held in memory and kept current
 # by a watcher on their directory (`report_outcomes`, Hub Hot-Path
 # Performance L5): inotify on Linux, FSEvents on macOS (not kqueue: see
@@ -208,6 +221,9 @@ ah-vcs-activity = { workspace = true }
 notify = { version = "8", default-features = false, features = [
   "macos_fsevent",
 ] }
+# Writes an endpoint's entry in voice-endpoints.toml, keeping the user's
+# comments and other keys.
+toml_edit = { workspace = true }
 
 # HTTP client for internal calls
 ah-composer-complete = { workspace = true }

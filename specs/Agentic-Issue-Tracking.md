@@ -188,7 +188,7 @@ fix-now = false
 [[issues.tracker]]
 name = "ah"
 backend = "files"
-repo = "."
+repo = "agent-harbor-pm"
 dir = "issues"
 owns = ["crates/**", "specs/**", "ah-lib/**"]
 
@@ -208,10 +208,10 @@ project = "owner/name"
 `[[issues.tracker]]` is an array of tables, like `[[server]]` and
 `[[fleet-followers]]`, because the configuration points at the **locations of
 the issue tracking repos** — plural, and § "Repository Policy" is why there is
-more than one. A workspace with one repository has one entry; this repository
-has two in the checkout (`issues/`, 52 files; `platform/issues/`, 1 file) and a
-third outside it (`agent-harbor-pm`, which commit `fc307e787a` moved an issue
-to).
+more than one. A workspace with one repository has one entry. agent-harbor's
+own entry, `ah`, points at the `agent-harbor-pm` checkout of the workspace:
+agent-harbor files its issues there
+([Issue-Files.md § Repository Ownership](../ah-lib/specs/Issue-Files.md#repository-ownership)).
 
 ### Keys and their layers
 
@@ -238,15 +238,11 @@ ENV spellings replace dashes with underscores and keep the `AH_` prefix:
 `AH_ISSUES_FIX_NOW`, `AH_ISSUES_DEFAULT_TRACKER`. Flags on
 `ah agent issue new`: `--tracker`, `--fix-now` / `--no-fix-now`.
 
-**`issues.tracker[].dir` does not move the directory the substrate reads.**
-`issue.confirmed` resolves `issues/` from a constant —
-`pub const ISSUES_DIR: &str = "issues";`
-(`crates/ah-notification-routing/src/agent_session_producers.rs:803`), joined as
-`workspace.repo_root.join(ISSUES_DIR)` at `:1197`, with no configuration
-consulted. A tracker configured with a different `dir` can be filed into and
-searched, and **cannot be confirmed** until that constant becomes
-configuration-aware. Say that here rather than letting a reader discover it as a
-refusal.
+**Every reader resolves a files tracker's directory from its entry.**
+`issue.confirmed`, `ah lint` and `ah agent issue` read and write the directory
+that `repo` joined with `dir` names, never a fixed `issues/` under the code
+repository's root, so a record filed into a tracker can be confirmed there.
+☐ [ISSPM-M1](../milestones/2026-11-30-Issue-Records-To-PM-Repository.milestones.org)
 
 ### The measured caveat: a misspelled section is dropped in silence
 

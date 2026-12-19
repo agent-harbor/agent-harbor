@@ -2581,6 +2581,10 @@ pub struct AppState {
     /// that runs the answered ones (`crate::voice_engine`).
     pub voice_rings: Arc<crate::voice_engine::VoiceCalls>,
 
+    /// Waiting voice endpoint pairings and the signed requests' replay
+    /// window (`crate::voice_endpoints`); the registry itself is in `db`.
+    pub voice_endpoints: Arc<crate::voice_endpoints::VoiceEndpoints>,
+
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
 
@@ -3341,6 +3345,12 @@ pub struct AppState {
     /// started by an in-place hand-over opens it in the background
     /// ([`crate::deferred_capability`]); a request that needs it waits for it.
     pub sandbox_jobs: SandboxJobsSlot,
+
+    /// Live event capture of remote cloud sessions, one observer per remote
+    /// session (`specs/Cloud-Session-Event-Capture.md`, CACP-D3): the
+    /// installed capture drivers and the running capture loops behind
+    /// `POST /api/v1/cloud/sessions/attach`.
+    pub cloud_capture: std::sync::Arc<crate::cloud_capture::CloudCaptureRegistry>,
 
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///

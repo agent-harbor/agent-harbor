@@ -38,6 +38,8 @@ import {
   profileLine,
   type ExecutorCpu,
 } from '../../lib/fleet-summary/cpu-profile.js';
+import { format, t, tn } from '../../l10n';
+import { overloadedLabel, stateHeaderLabel } from './CpuProfile.jsx';
 
 export interface CpuBarsProps {
   executors: readonly ExecutorCpu[];
@@ -54,24 +56,75 @@ export interface CpuBarsProps {
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 const TABLE_ROWS = 50;
 
-/** The readout of a bar's machines: one by name, several as a range with their mean. */
+/**
+ * The readout of a bar's machines: one by name, several as a range with their
+ * mean. Each shape is one whole message, so a translation can reorder it.
+ */
 function describe(rows: readonly ExecutorCpu[], target: number): string {
   if (rows.length === 0) return '';
   const demands = rows.map(r => cpuDemand(r, target));
   const mean = (f: (d: (typeof demands)[number]) => number) =>
     demands.reduce((a, d) => a + f(d), 0) / demands.length;
-  const over = demands.filter(d => d.overloaded).length;
-  const name =
-    rows.length === 1
-      ? rows[0]!.executor
-      : `${rows[0]!.executor} to ${rows[rows.length - 1]!.executor} (${rows.length} machines)`;
-  const cores =
-    rows.length === 1
-      ? `${rows[0]!.cores} cores`
-      : `${rows.reduce((a, r) => a + r.cores, 0)} cores in all`;
-  return `${name}: load ${pct(mean(d => d.demand))}, busy ${pct(mean(d => d.util))}, pressure ${pct(mean(d => d.pressure))}, ${cores}${
-    over ? (rows.length === 1 ? ', overloaded' : `, ${over} overloaded`) : ''
-  }`;
+  const overloaded = demands.filter(d => d.overloaded).length;
+  const over = String(overloaded);
+  const load = pct(mean(d => d.demand));
+  const busy = pct(mean(d => d.util));
+  const pressure = pct(mean(d => d.pressure));
+  if (rows.length === 1) {
+    const machine = rows[0]!.executor;
+    const count = rows[0]!.cores;
+    return overloaded
+      ? format(
+          tn(
+            '{$machine}: load {$load}, busy {$busy}, pressure {$pressure}, {$count} cores, overloaded',
+            '{$machine}: load {$load}, busy {$busy}, pressure {$pressure}, {$count} cores, overloaded',
+            { count, machine, load, busy, pressure },
+            {
+              comment:
+                'machine: a host name; load, busy, pressure: percentages; count: its CPU cores',
+            },
+          ),
+        )
+      : format(
+          tn(
+            '{$machine}: load {$load}, busy {$busy}, pressure {$pressure}, {$count} cores',
+            '{$machine}: load {$load}, busy {$busy}, pressure {$pressure}, {$count} cores',
+            { count, machine, load, busy, pressure },
+            {
+              comment:
+                'machine: a host name; load, busy, pressure: percentages; count: its CPU cores',
+            },
+          ),
+        );
+  }
+  const first = rows[0]!.executor;
+  const last = rows[rows.length - 1]!.executor;
+  const count = rows.length;
+  // Strings, not numbers: MessageFormat 2 would group a number's digits.
+  const cores = String(rows.reduce((a, r) => a + r.cores, 0));
+  return overloaded
+    ? format(
+        tn(
+          '{$first} to {$last} ({$count} machines): load {$load}, busy {$busy}, pressure {$pressure}, {$cores} cores in all, {$over} overloaded',
+          '{$first} to {$last} ({$count} machines): load {$load}, busy {$busy}, pressure {$pressure}, {$cores} cores in all, {$over} overloaded',
+          { count, first, last, load, busy, pressure, cores, over },
+          {
+            comment:
+              'first, last: host names bounding a range of machines; count: the machines in it; load, busy, pressure: their mean percentages; cores: their CPU cores in all; over: how many are overloaded',
+          },
+        ),
+      )
+    : format(
+        tn(
+          '{$first} to {$last} ({$count} machines): load {$load}, busy {$busy}, pressure {$pressure}, {$cores} cores in all',
+          '{$first} to {$last} ({$count} machines): load {$load}, busy {$busy}, pressure {$pressure}, {$cores} cores in all',
+          { count, first, last, load, busy, pressure, cores },
+          {
+            comment:
+              'first, last: host names bounding a range of machines; count: the machines in it; load, busy, pressure: their mean percentages; cores: their CPU cores in all',
+          },
+        ),
+      );
 }
 
 export function CpuBars(props: CpuBarsProps): JSX.Element {
@@ -164,7 +217,9 @@ export function CpuBars(props: CpuBarsProps): JSX.Element {
         role="img"
         tabindex="0"
         aria-label={props.label}
-        aria-description={readout() ?? 'Use the left and right arrow keys to read each machine.'}
+        aria-description={
+          readout() ?? format(t`Use the left and right arrow keys to read each machine.`)
+        }
         width={box().w}
         height={h()}
         viewBox={`0 0 ${box().w} ${h()}`}
@@ -243,7 +298,7 @@ export function CpuBars(props: CpuBarsProps): JSX.Element {
       <Show when={readout()}>
         {text => (
           <div
-            class="pointer-events-none absolute bottom-full left-0 z-10 mb-1 max-w-full rounded-md border border-bdr-popup bg-surface-popup px-2 py-1 text-[11px] text-primary shadow-md"
+            class="pointer-events-none absolute bottom-full start-0 z-10 mb-1 max-w-full rounded-md border border-bdr-popup bg-surface-popup px-2 py-1 text-[11px] text-primary shadow-md"
             data-testid={props.testId ? `${props.testId}-readout` : undefined}
           >
             {text()}
@@ -251,25 +306,31 @@ export function CpuBars(props: CpuBarsProps): JSX.Element {
         )}
       </Show>
       <table class="sr-only">
-        <caption>Each machine's CPU now, the most loaded first</caption>
+        <caption>{format(t`Each machine's CPU now, the most loaded first`)}</caption>
         <thead>
           <tr>
-            <th>Machine</th>
-            <th>Load</th>
-            <th>Pressure</th>
-            <th>Cores</th>
-            <th>State</th>
+            <th>{format(t({ ctx: 'column header' })`Machine`)}</th>
+            <th>{format(t({ ctx: 'column header' })`Load`)}</th>
+            <th>{format(t({ ctx: 'column header' })`Pressure`)}</th>
+            <th>{format(t({ ctx: 'column header' })`Cores`)}</th>
+            <th>{stateHeaderLabel()}</th>
           </tr>
         </thead>
         <tbody>
           <For each={sortedRows()}>
             {r => (
               <tr>
-                <td>{r.e.executor}</td>
+                <td dir="ltr">{r.e.executor}</td>
                 <td>{pct(r.d.demand)}</td>
                 <td>{pct(r.d.pressure)}</td>
                 <td>{r.e.cores}</td>
-                <td>{!r.e.online ? 'offline' : r.d.overloaded ? 'overloaded' : 'online'}</td>
+                <td>
+                  {!r.e.online
+                    ? format(t({ ctx: 'machine state' })`offline`)
+                    : r.d.overloaded
+                      ? overloadedLabel()
+                      : format(t({ ctx: 'machine state' })`online`)}
+                </td>
               </tr>
             )}
           </For>

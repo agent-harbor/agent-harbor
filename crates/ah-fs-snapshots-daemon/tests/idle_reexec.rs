@@ -84,7 +84,19 @@ impl Case {
         let launcher_log = root.join("launcher.log");
         let daemon_log = root.join("daemon.log");
         let fuse_runtime = root.join("fuse-runtime");
-        let fuse_mount = root.join("fuse-mount");
+        // The daemon serves FUSE mount points only under its per-user root
+        // `<base>/<uid>` (`containment`), and the cases request them as this
+        // process's euid. The base and the per-user root are the daemon's
+        // and writable by nobody else, whatever the umask.
+        let user_root_base = root.join("run/agentharborfsd");
+        // SAFETY: geteuid has no preconditions.
+        let user_root = user_root_base.join(unsafe { libc::geteuid() }.to_string());
+        for dir in [&user_root_base, &user_root] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+        }
+        let fuse_mount = user_root.join("fuse-mount");
         for dir in [&fuse_runtime, &fuse_mount] {
             std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         }
@@ -152,6 +164,7 @@ wait "$child"
             .env("RUST_LOG", "info")
             .env("AGENTHARBORFS_FUSE_RUNTIME_DIR", &fuse_runtime)
             .env("AGENTHARBORFS_FUSE_HOST_BIN", &fuse_host)
+            .env("AGENTHARBORFSD_USER_ROOT", &user_root_base)
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID")
             .env_remove("LISTEN_FDNAMES")

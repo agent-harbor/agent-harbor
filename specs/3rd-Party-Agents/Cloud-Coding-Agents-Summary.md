@@ -1,267 +1,97 @@
-# Cloud Coding Agents — Research Summary
+# Cloud Coding Agents — Subscription Comparison & Integration Summary
 
-**Date**: 2026-01-26
-**Research Question**: Which coding agent services support cloud-based async task execution?
+> **Last verified**: 2026-12-14 _(supersedes the original 2026-01-26 survey)_. The Cursor / Grok Build managed VM was live-measured on **2026-12-15**. Other rows stay at their 2026-12-14 verification.
+> **Scope**: Every major LLM / coding-agent subscription that bundles **first-party managed cloud coding instances (VMs/containers)**, comparing virtualized hardware specs, quota drawdown mechanics, repository adaptation, multi-repository support, launch/config surfaces, version control of configuration, and how Agent Harbor's CLI/API + WebUI automation modules close remaining gaps.
 
-## Executive Summary
+## Subscriptions Covered (as of 2026-12-14; Cursor / Grok Build remeasured 2026-12-15)
 
-All five major coding agent services offer **cloud-based asynchronous task execution**, allowing users to delegate coding work that runs in remote environments. However, they differ significantly in their interfaces and integration approaches:
+| Subscription / Provider                                       | Cloud Coding Product                    | Status                                                          | Detailed Spec                                                    |
+| ------------------------------------------------------------- | --------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Google AI Pro / Ultra** (personal Google Account)           | **Antigravity Remote Agents**           | Active (live-probed 2026-12-14)                                 | [AntiGravity-Cloud.md](AntiGravity-Cloud.md)                     |
+| **Anthropic Claude Pro / Max / Ultra / Team / Enterprise**    | **Claude Code on the Web / Cloud**      | Active (`ah cloud` + `/v1/code/sessions`)                       | [Claude-Code-Web.md](Claude-Code-Web.md)                         |
+| **OpenAI ChatGPT Plus / Pro / Business / Enterprise / Edu**   | **OpenAI Codex Cloud**                  | Active                                                          | [OpenAI-Codex-Web.md](OpenAI-Codex-Web.md)                       |
+| **Cursor Pro / Pro+ / Ultra / Teams / Enterprise**            | **Cursor Cloud Agents**                 | Active (same VM live-probed 2026-12-15)                         | [Cursor-Cloud.md](Cursor-Cloud.md)                               |
+| **X Subscription unified** (account display: SuperGrok Heavy) | **Grok Build cloud agents**             | Active (live-probed 2026-12-15; same VM as Cursor Cloud Agents) | [Cursor-Cloud.md](Cursor-Cloud.md)                               |
+| **GitHub Copilot Pro / Pro+ / Business / Enterprise**         | **GitHub Copilot Coding / Cloud Agent** | Active                                                          | [GitHub-Copilot-Coding-Agent.md](GitHub-Copilot-Coding-Agent.md) |
 
-- **Jules** has the best CLI support for cloud tasks
-- **GitHub Copilot** uses native GitHub integration (issue assignment)
-- **Claude Code** is driven through `claude --cloud` and the `/v1/code/sessions` API ([Claude-Code-Web.md](Claude-Code-Web.md)); **Cursor and Codex** require browser automation for cloud task submission
-
-## Comparison Matrix
-
-| Service            | Cloud Async | CLI for Cloud Tasks     | Browser Automation | GitHub Integration | Notes                           |
-| ------------------ | ----------- | ----------------------- | ------------------ | ------------------ | ------------------------------- |
-| **Jules**          | ✅ Yes      | ✅ Yes (`jules remote`) | ❌ No              | ✅ OAuth           | **Best CLI support**            |
-| **GitHub Copilot** | ✅ Yes      | ⚠️ Delegate only        | ✅ Yes (API)       | ✅ Native (issues) | **Best GitHub integration**     |
-| **Cursor**         | ✅ Yes      | ⚠️ Handoff (`&`)        | ✅ Yes             | ✅ OAuth           | Cloud handoff via `&` prefix    |
-| **Claude Code**    | ✅ Yes      | ❌ No                   | ✅ Yes             | ✅ OAuth           | CLI start; HTTP list and events |
-| **Codex**          | ✅ Yes      | ❌ No                   | ✅ Yes             | ✅ OAuth + PR tags | Web UI + PR comments            |
-
-**Legend:**
-
-- ✅ Yes: Full support
-- ⚠️ Partial: Limited support (handoff only, not full management)
-- ❌ No: Not supported
-
-## Detailed Service Breakdown
-
-### 1. Jules (Google) - CLI Recommended
-
-**Cloud Interface**: <https://jules.google.com>
-**Cloud CLI**: `jules remote` commands
-**Documentation**: [Jules-Cloud.md](Jules-Cloud.md)
-
-**Why Jules is Best for CLI Integration:**
-
-- Dedicated `jules remote new` command for cloud task submission
-- `jules remote list` to view active tasks
-- `jules remote pull` to retrieve results
-- `--parallel` flag for concurrent tasks
-- Text output (structured parsing needed)
-
-**Example:**
-
-```bash
-jules remote new --repo zah/dotfiles-vim --session "Add plugin manager"
-```
-
-**Agent Harbor Strategy**: ✅ **Use CLI wrapper**
-
-- Spawn `jules remote` commands
-- Parse text output for session IDs
-- Poll for status and results
-- Most reliable integration path
+> **Subscriptions without bundled first-party cloud coding VMs (verified 2026-12-14):**
+>
+> - **Sourcegraph Amp** ([Amp.md](Amp.md)) & **OpenCode / OpenCode Go** ([OpenCode.md](OpenCode.md)): Server-stored threads or metered model gateways, without bundled subscription cloud coding VMs (run locally or on user-provisioned sandboxes).
+>
+> The local Grok Build CLI remains [Grok-Build.md](Grok-Build.md). Its cloud agents are the Cursor managed VM in the subscription table (live-measured 2026-12-15).
 
 ---
 
-### 2. GitHub Copilot - GitHub API Recommended
+## Master Comparison Matrix
 
-**Cloud Interface**: <https://github.com/features/copilot/agents>
-**Cloud Method**: GitHub issue assignment
-**Documentation**: [GitHub-Copilot-Coding-Agent.md](GitHub-Copilot-Coding-Agent.md)
+### 1. Virtualized Hardware Specs
 
-**Why GitHub API is Best:**
+| Product                                                                                | Virtualization / OS                                                   | vCPUs                                                                     | RAM                                                                | Disk                                                            | GPU                               | Selectable Specs?                              | Lifecycle / Cache                                                       |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------- | --------------------------------- | ---------------------------------------------- | ----------------------------------------------------------------------- |
+| **Antigravity Remote Agents** _(live-measured, Ultra, 2026-12-14; CPU/RAM 2026-12-16)_ | KVM microVM (`cloud-hypervisor`) · Ubuntu 24.04.5 LTS · Linux 6.18.65 | **4 vCPUs** (Xeon 2.30 GHz)                                               | **15 GiB** (+ 7 GiB swap)                                          | **98 GB** root overlay (~90 GB free) + `julesfs` virtiofs       | None                              | No                                             | Fresh VM per conversation; runs while offline                           |
+| **Claude Code on the Web** _(observed)_                                                | Ephemeral Linux VM · Ubuntu 24.04 LTS                                 | **~4 vCPUs**                                                              | **~16 GB**                                                         | **~30 GB**                                                      | None                              | No                                             | Pauses after minutes idle; setup cache ~7 days; ~5 min setup script cap |
+| **OpenAI Codex Cloud** _(published by tier)_                                           | Ephemeral Linux sandbox VM (`universal` image)                        | **2 vCPUs** (Plus) / **4 vCPUs** (Pro/Biz/Ent)                            | **8 GiB** (Plus) / **16 GiB** (Pro+)                               | **8 GiB** (Plus) / **32 GiB** (Pro+)                            | None                              | Tier-bound (Enterprise custom)                 | Cloned from published snapshot; VM state recoverable up to 7 days       |
+| **Cursor / Grok Build cloud** _(live-measured, unified SuperGrok Heavy, 2026-12-15)_   | KVM full virt · hostname `cursor` · Linux 6.12.115+ · x86_64          | **4 vCPUs** (Xeon family 6 model 143 stepping 8; no MHz line)             | **15.6 GiB** (MemTotal 16,387,312 kB; swap 0)                      | **254G** ext4 `/dev/vdc` (247G free at probe) + 1.0G `/dev/shm` | Not probed                        | Not remeasured (2026-12-14: No)                | Snapshot TTL not remeasured (2026-12-14: purged after 30 days idle)     |
+| **GitHub Copilot Coding Agent** _(documented)_                                         | GitHub Actions runner (`ubuntu-latest` / Windows / ARC)               | **2 vCPUs** (private) / **4 vCPUs** (public) / **up to 64+** (larger/ARC) | **8 GB** (private) / **16 GB** (public) / **256+ GB** (larger/ARC) | **14 GB** (default) / expanded SSD (larger/ARC)                 | Only on self-hosted / GPU runners | **Yes** (`runs-on:` in workflow or org policy) | Ephemeral per run                                                       |
 
-- Native GitHub integration via issue assignment
-- No browser automation needed
-- Programmatic API (GitHub REST/GraphQL)
-- Runs in GitHub Actions (transparent execution)
-- Progress via issue comments and workflow logs
+### 2. Limits & Quota Mechanics ("Does Cloud Draw Down Faster?")
 
-**Example:**
+| Product                         | Model Quota Surcharge for Cloud?                                                                                                                                          | Separate Compute / Runtime Limit?                                                                                                                     | Overages / BYOK Notes                                                                |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **Antigravity Remote Agents**   | **No** — same shared 5-hour & weekly plan quota (indirectly faster only due to Turbo unattended loops & `/swarm`)                                                         | **Yes** — separate daily **"remote agent environment time"** cap resetting **midnight PT** (exact hours undocumented)                                 | AI Credit Overages optional; **BYOK Gemini API keys do NOT apply to cloud sessions** |
+| **Claude Code on the Web**      | **No** — same unified Pro/Max/Ultra/Team/Enterprise plan quota (parallel cloud runs draw down proportionally faster)                                                      | **No** separate VM billing (subject to concurrency & ~5 min setup timeout)                                                                            | No extra VM fee; banked resets tracked by `ah cloud resets` (`CLD-M10`/`M11`)        |
+| **OpenAI Codex Cloud**          | **No** — same shared ChatGPT/Codex plan quota (autonomous loops consume more than single-turn chat; PR auto-review checks are free)                                       | **No** separate VM fee (bounded by task duration ~1–30 min & plan concurrency)                                                                        | Credits supported on eligible plans                                                  |
+| **Cursor / Grok Build cloud**   | **No VM/build fee** — billed at the model token rate from the included pool, then on-demand. The 2026-12-15 probe was one `grok-4.7` turn and recorded no VM-hour charge. | **Concurrency cap** (2026-12-14: ~8 concurrent on Pro) + required dashboard spend cap                                                                 | Pre-warm Builds are free (2026-12-14); unattended loops burn the token pool faster   |
+| **GitHub Copilot Coding Agent** | **No cloud multiplier** — billed in **GitHub AI Credits** / premium requests per session                                                                                  | **Yes** — consumes **GitHub Actions minutes** (free on public repos; metered on private repos, with larger-runner multipliers unless self-hosted/ARC) | Self-hosted/ARC avoids hosted Actions minutes                                        |
 
-```bash
-# Via GitHub API
-gh api repos/owner/repo/issues -f title="Task" -f assignees[]=copilot
-```
+### 3. Repo Adaptation, Multi-Repo & Configuration Version Control
 
-**Agent Harbor Strategy**: ✅ **Use GitHub API**
+| Product                         | Multi-Repo in One Session?                                                                                               | In-Repo (Version-Controlled) Config                                                                                                                                                                       | Account / Web-UI-Only Config                                                                                                                                                                   |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Antigravity Remote Agents**   | **Yes** (multi-repo projects; private repos in one project must share the same GitHub owner)                             | `.agents/environment.json` (`install`, `terminals`), `AGENTS.md`, `GEMINI.md`, `.agents/skills/`                                                                                                          | Project setup script (`env-setup.sh`), repo/Drive/file bindings, Network Secrets & env vars, personal skills, Marketplace plugins, automations, permission presets                             |
+| **Claude Code on the Web**      | **Yes** (multi-repo picker `+` in `claude.ai/code` & desktop app; GitHub native, `CCR_FORCE_BUNDLE=1` for local bundles) | `CLAUDE.md`, `.claude/settings.json` (`SessionStart` hooks), `.claude/skills/`                                                                                                                            | Named Cloud Environments, setup scripts, env vars/secrets, network access tier (`None`/`Trusted`/`Full`/`Custom` allowlists), scheduled routines                                               |
+| **OpenAI Codex Cloud**          | **Yes** (multiple GitHub/GitLab repos linked in a Cloud Environment)                                                     | `AGENTS.md`, `AGENTS.override.md` (hierarchical, 32 KiB cap)                                                                                                                                              | Published Cloud Environments (`ENV_ID`), repo links, setup scripts & snapshots, network proxy/allowlists/Tailscale, Network Secrets & Personal Vault                                           |
+| **Cursor / Grok Build cloud**   | **Yes** (**up to 300 repos** in a single unified multi-repo environment)                                                 | `.cursor/environment.json` (`install`, `build.dockerfile`, `image`, `snapshot`), `.cursor/Dockerfile`, `.cursor/rules/*.mdc`, `AGENTS.md`                                                                 | Dashboard Secrets (up to 1,000/env; also via Environments API), multi-repo env bindings, spend limits, API keys, snapshot force-rebuilds. Environment files were not remeasured on 2026-12-15. |
+| **GitHub Copilot Coding Agent** | **Single primary repo per PR** (cross-repo via submodules, setup checkout, or MCP)                                       | `.github/workflows/copilot-setup-steps.yml`, `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.github/agents/*.agent.md`, Enterprise `.github-private/managed-settings.json` | Repo Settings MCP JSON, firewall on/off & recommended-list toggles, org default runner policy, Actions secrets (`COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS` is CLI-scriptable via `gh`)      |
 
-- Create issue via GitHub API
-- Assign to `@copilot`
-- Monitor via issue comments and Actions API
-- Most GitHub-native approach
+### 4. Launch Surfaces & Agent Harbor Integration Architecture
 
----
-
-### 3. Cursor - Browser Automation Required
-
-**Cloud Interface**: <https://cursor.com/agents>
-**Cloud Method**: CLI handoff with `&` prefix or web UI
-**Documentation**: [Cursor-Cloud.md](Cursor-Cloud.md)
-
-**Why Browser Automation Needed:**
-
-- CLI `&` prefix hands off to cloud but doesn't provide full task management
-- No programmatic API for monitoring cloud tasks
-- Web interface required for status and results
-- Cloud sessions managed via web UI
-
-**Example:**
-
-```bash
-# CLI handoff (sends to cloud but requires web for monitoring)
-cursor-agent "& implement auth middleware"
-
-# Returns: Cloud session: https://cursor.com/agents/session/abc123
-# Must visit web UI to monitor progress
-```
-
-**Agent Harbor Strategy**: ⚠️ **Use browser automation**
-
-- Playwright to navigate cursor.com/agents
-- Submit task via DOM interaction
-- Poll for completion status
-- Extract PR URLs and results
+| Product                         | Native CLI for Cloud?                                                                                                     | Programmatic HTTP/gRPC API?                                                                                                               | Primary AH Integration Path                                                                                                                                                                                                                            | Remaining Gaps Closed by Agent Harbor WebUI Modules                                                                                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Antigravity Remote Agents**   | **Interactive TUI only** (`agy --remote-agent`, `/projects`, `/credentials`, `/plugin`; **no `--print`**)                 | Internal gRPC `aicode.googleapis.com` (no public REST docs)                                                                               | Interactive CLI wrapper + remote proxy support under [RLP-AREQ9](../Remote-LLM-Proxy.md#rlp-areq9-agys-cloud-remote-agents-aicodegoogleapiscom-and-remote-control-rpcs-are-served-by-the-remote-proxy) (interim workaround: `direct-agents = ["agy"]`) | OAuth linking (GitHub/Marketplace plugins), scheduled automations, Git Review UI & live previews, personal skill uploads, environment-time diagnostics                               |
+| **Claude Code on the Web**      | **Yes** (`claude --cloud` / `&`, `--teleport`, `/web-setup`)                                                              | **Yes** (`api.anthropic.com/v1/code/sessions` with full OAuth login; driven by `ah cloud` — [Claude-Code-Web.md](Claude-Code-Web.md))     | **`ah cloud`** (`claude --cloud` + `/v1/code/sessions` + `ah acp agent claude-web`) + WebUI automation                                                                                                                                                 | Cloud Environment CRUD (setup scripts, network allowlists, env vars/secrets), GitHub OAuth repair (`CLD-AREQ16`), browser-only auth/approval flows (`CLD-M15`), scheduled routines   |
+| **OpenAI Codex Cloud**          | **Yes** (`codex --cloud` / `codex exec --cloud --env`; `codex cloud` and `codex apply` removed 2026-12-02)                | None public                                                                                                                               | **`codex exec --cloud`** (ThreadService) + WebUI automation                                                                                                                                                                                            | Creating/editing/publishing Cloud Environments (obtaining `ENV_ID`, multi-repo bindings, snapshots), network allowlists/Tailscale, Network Secrets & Personal Vault, cloud PR button |
+| **Cursor / Grok Build cloud**   | **Handoff** (`agent --cloud` / `-c` / `&`) and unified **`grok cloud send --model`** (verified grok 2.0.21 on 2026-12-15) | **Yes** (`api.cursor.com/v0/agents` + Environments API). The grok login bearer is not that API key (401 on `GET /v1/models`, 2026-12-15). | **REST APIs + CLI** (`grok cloud send` or `agent --cloud`) + WebUI fallback                                                                                                                                                                            | Initial API key creation, GitHub/GitLab OAuth, dashboard spend-limit setup, clearing stale snapshots, cookie-only fallback without API key                                           |
+| **GitHub Copilot Coding Agent** | **Yes** (`gh` CLI, Copilot `/delegate`)                                                                                   | **Yes** (GitHub REST/GraphQL API)                                                                                                         | **GitHub API / `gh` CLI** + WebUI for settings                                                                                                                                                                                                         | Repo Settings MCP JSON editing, firewall toggle UI, org-level Copilot cloud agent / default runner enablement                                                                        |
 
 ---
 
-### 4. Claude Code - CLI and HTTP API
+## Agent Harbor Cloud WebUI Automation Modules
 
-**Cloud Interface**: <https://claude.ai/code>
-**Cloud Method**: `claude --cloud` (needs a pty and a full login), HTTP API under `/v1/code/sessions` for list, state, events and follow-ups
-**Documentation**: [Claude-Code-Web.md](Claude-Code-Web.md) (verified surface, `ah cloud` requirements)
+Every subscription above still keeps **some critical cloud configuration or lifecycle controls Web-UI-only** (especially environment creation, OAuth repo linking, network allowlists, secrets/vaults, spend caps, and multi-repo pickers). Agent Harbor closes those gaps using its dedicated browser-automation stack:
 
-**Agent Harbor Strategy**: ✅ **`ah cloud`** registry over the CLI and API; the browser covers only the first login and the GitHub connection of an account.
-
----
-
-### 5. OpenAI Codex - Browser Automation Required
-
-**Cloud Interface**: <https://chatgpt.com/codex>
-**Cloud Method**: Web UI or GitHub PR comments
-**Documentation**: [OpenAI-Codex-Web.md](OpenAI-Codex-Web.md)
-
-**Why Browser Automation Needed:**
-
-- No CLI support for cloud task submission
-- Web UI primary interface
-- PR comment tagging (`@codex`) is GitHub-only
-- Real-time logs or background execution modes
-
-**Example:**
-
-```
-# Web interface
-1. Navigate to chatgpt.com/codex
-2. Select workspace/environment
-3. Type task description
-4. Click "Code" button
-
-# GitHub PR comment (alternative)
-Comment: @codex add unit tests for auth
-```
-
-**Agent Harbor Strategy**: ⚠️ **Use browser automation** (or GitHub API for PR tagging)
-
-- Playwright to navigate chatgpt.com/codex
-- Select workspace dropdown
-- Type task and click "Code"
-- Monitor via log streaming or wait for diff view
-- Alternative: Use GitHub API for PR comment tagging
+- **The Electron automation host** (`electron-app/src/main/browser-automation/`): profile-bound automation (`agent-browser-profiles`), a hidden background `BrowserWindow` with CDP screencast handoff for interactive login or UI-drift intervention, and the site adapters with their design notes (`adapters/docs/`: `ChatGPT-Adapter.md`, `Claude-Adapter.md`, `Gemini-Adapter.md`, `Grok-Adapter.md`).
+- **`ah browser` & Browser Automation Specs** ([specs/Browser-Automation/README.md](../Browser-Automation/README.md), [Browser-Command.md](../Browser-Automation/Browser-Command.md)): General-purpose, profile-bound browser scripting CLI using Electron-hosted Chromium (with real-Chrome fallback for interactive OAuth acquisition where Google/Cloudflare block embedded frames).
+- **Recommended division of labor in Agent Harbor:**
+  1. **Use native APIs / CLIs wherever they exist** (`ah cloud` for Claude Code on the Web, `gh` / GitHub API for Copilot, `api.cursor.com` + Environments API or `grok cloud send` / `agent --cloud` for the Cursor / Grok Build VM, `codex exec --cloud` (or its ThreadService) for Codex task execution, `agy --remote-agent` for Antigravity).
+  2. **Use `ah browser` and the Electron automation host specifically to close the WebUI-only configuration and lifecycle gaps** tabulated above, rather than scraping what the CLI/API already provides cleanly.
+  3. **Put repo adaptation under version control whenever possible:** Commit `.agents/environment.json` (Antigravity), `.cursor/environment.json` + Dockerfile (Cursor), `.github/workflows/copilot-setup-steps.yml` (Copilot), and in-repo bootstrap scripts invoked by thin 1-line WebUI setup scripts or `SessionStart` hooks (Claude Code / Codex).
 
 ---
-
-## Implementation Recommendations
-
-### Phase 1: CLI-Based Integration (Fastest to Implement)
-
-**Implement:**
-
-1. ✅ **Jules via CLI** (`jules remote` commands)
-   - Wrapper around `jules remote new/list/pull`
-   - Text parsing for session IDs
-   - Polling for status
-
-2. ✅ **GitHub Copilot via GitHub API**
-   - Issue creation via API
-   - Assignment to `@copilot`
-   - Monitor via issue comments and Actions
-
-**Timeline**: 2-4 days per service
-**Reliability**: High (stable CLIs and APIs)
-**Maintenance**: Low (versioned APIs, less prone to breaking)
-
-### Phase 2: Browser Automation (More Complex)
-
-**Implement:** 3. ⚠️ **Cursor via Browser** (Playwright) 4. ⚠️ **Codex via Browser** (Playwright)
-
-**Timeline**: 4-8 days per service
-**Reliability**: Medium (UI changes can break selectors)
-**Maintenance**: High (requires selector updates)
-
-### Phase 3: Hardening (Production Readiness)
-
-**Apply to all services:**
-
-- Retry logic for transient failures
-- Anti-detection for browser automation
-- Error recovery and auth handling
-- Performance monitoring
-- Rate limit handling
-
-## Key Findings
-
-1. **Jules has the best CLI support** for cloud coding agents
-   - Dedicated `jules remote` commands
-   - No browser automation needed
-   - Recommended for initial implementation
-
-2. **GitHub Copilot has native integration** via GitHub
-   - Issue-based task assignment
-   - GitHub API for everything
-   - No browser automation needed
-   - Recommended for GitHub-heavy workflows
-
-3. **Cursor and Codex require browser automation**
-   - No programmatic APIs for cloud tasks
-   - Web UIs as primary interface
-   - Higher implementation complexity
-   - More maintenance overhead
-
-4. **All services support async cloud execution**
-   - Tasks run in remote VMs/containers
-   - Background operation while you continue work
-   - GitHub integration (OAuth or native)
-   - PR creation as deliverable
-
-## Next Steps
-
-Based on user's request to start with **Jules and Cursor** (already configured):
-
-1. **Jules**: Implement via CLI wrapper
-   - `jules remote new/list/pull` commands
-   - Text parsing for session management
-   - Estimated: 2-3 days
-
-2. **Cursor**: Implement via browser automation
-   - Playwright navigation to cursor.com/agents
-   - DOM interaction for task submission
-   - Polling for completion
-   - Estimated: 4-6 days
 
 ## Related Documentation
 
-### Cloud Service Docs
+### Cloud Service Integration Notes
 
-- [Jules-Cloud.md](Jules-Cloud.md) - Jules cloud async tasks
-- [GitHub-Copilot-Coding-Agent.md](GitHub-Copilot-Coding-Agent.md) - GitHub Copilot cloud agent
-- [Cursor-Cloud.md](Cursor-Cloud.md) - Cursor cloud handoff
-- [Claude-Code-Web.md](Claude-Code-Web.md) - Claude Code web interface
-- [OpenAI-Codex-Web.md](OpenAI-Codex-Web.md) - Codex web interface
+- [AntiGravity-Cloud.md](AntiGravity-Cloud.md) — Google Antigravity Remote Agents (Google AI Pro / Ultra)
+- [Claude-Code-Web.md](Claude-Code-Web.md) — Anthropic Claude Code on the Web / Cloud (`ah cloud`)
+- [OpenAI-Codex-Web.md](OpenAI-Codex-Web.md) — OpenAI Codex Cloud
+- [Cursor-Cloud.md](Cursor-Cloud.md) — Cursor Cloud Agents and Grok Build cloud agents (same managed VM; hardware live-measured 2026-12-15)
+- [GitHub-Copilot-Coding-Agent.md](GitHub-Copilot-Coding-Agent.md) — GitHub Copilot Coding / Cloud Agent
 
-### Local CLI Docs
+### Local CLI & Browser Automation Docs
 
-- [Gemini-CLI.md](Gemini-CLI.md) - Jules local CLI
-- [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md) - Copilot local CLI
-- [Cursor-CLI.md](Cursor-CLI.md) - Cursor local CLI
-- [Claude-Code.md](Claude-Code.md) - Claude Code local CLI
-- [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) - Codex local CLI
-
-### Parent Specs
-
-- [milestones/Cloud-Providers/](../../milestones/Cloud-Providers/) - Original milestone specs
+- [AntiGravity.md](AntiGravity.md) · [Claude-Code.md](Claude-Code.md) · [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) · [Cursor-CLI.md](Cursor-CLI.md) · [Grok-Build.md](Grok-Build.md) · [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md)
+- [specs/Browser-Automation/README.md](../Browser-Automation/README.md) · [specs/Browser-Automation/Browser-Command.md](../Browser-Automation/Browser-Command.md)
+- [specs/One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md)
+- [specs/Cloud-Session-Event-Capture.md](../Cloud-Session-Event-Capture.md) — Live structured event capture, attach (`session/load`), and WebUI SSE parity across all five cloud providers (`CACP-AREQ1..6`)

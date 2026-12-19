@@ -7061,6 +7061,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
             response_json: "\"Use SQLite.\"".to_string(),
             response_comment: None,
             responder_user_id: None,
+            deliverer: ah_rest_api_contract::SessionDeliverer::Human,
         },
     )
     .await;

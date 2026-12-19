@@ -180,7 +180,11 @@ pub fn render_metrics(status: &ProxyStatus) -> String {
         "Requests in flight to the local backend.",
         status.backends.iter().map(|b| (backend(&b.name), b.active_requests as f64)),
     );
-    text.finish()
+    let mut out = text.finish();
+    // The proxy's build, as `serve-remote` reports it too
+    // (`ah_build_info{component, version}`; specs/Versioning-Strategy.md).
+    out.push_str(&ah_domain_types::build_info_exposition("llm-proxy"));
+    out
 }
 
 /// The JSON response of an admin refusal.

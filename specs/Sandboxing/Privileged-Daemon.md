@@ -81,15 +81,16 @@ The check runs in the request dispatcher, before the handler is called, so a ref
 
 The rule applies to these requests, which are every `Request` variant whose payload carries a uid or gid:
 
-| Request                                | Identity fields            | What the daemon does as that identity                                                                                       |
-| -------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `LaunchAgentHarborFsSandbox`           | `uid`, `gid`               | Executes the sandboxed child after `setgid`/`setuid` (macOS).                                                               |
-| `RegisterDecisionToken`                | `run_as_uid`, `run_as_gid` | Binds a single-use elevation capability to the identity.                                                                    |
-| `MountAgentHarborFsFuse`               | `uid`, `gid`               | Chowns the runtime directory, tmpfs backstore and mount point, and runs the FUSE host (privileges dropped to the identity). |
-| `MountAgentHarborFsInterpose`          | `uid`, `gid`               | Chowns the runtime directory and runs `agentharborfs-daemon` as the identity.                                               |
-| `MountAgentHarborFsInterposeWithHints` | `uid`, `gid`               | As `MountAgentHarborFsInterpose`.                                                                                           |
+| Request                                | Identity fields            | What the daemon does as that identity                                                                 |
+| -------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `LaunchAgentHarborFsSandbox`           | `uid`, `gid`               | Executes the sandboxed child after `setgid`/`setuid` (macOS).                                         |
+| `RegisterDecisionToken`                | `run_as_uid`, `run_as_gid` | Binds a single-use elevation capability to the identity (root and the daemon's own user only, below). |
+| `MountAgentHarborFsFuse`               | `uid`, `gid`               | Gives the mount point to the identity and runs the FUSE host (privileges dropped to the identity).    |
+| `MountAgentHarborFsInterpose`          | `uid`, `gid`               | Gives the runtime directory to the identity and runs `agentharborfs-daemon` as the identity.          |
+| `MountAgentHarborFsInterposeWithHints` | `uid`, `gid`               | As `MountAgentHarborFsInterpose`.                                                                     |
+| `ResolveUserRoot`                      | `uid`, `gid`               | Makes and names the identity's per-user root (below); a peer without credentials is refused.          |
 
-`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
+`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. Both requests are further limited to root and the daemon's own user ([Elevation is armed only by the daemon's own user or root](#elevation-is-armed-only-by-the-daemons-own-user-or-root)). The other requests carry no caller-chosen identity. The owned and exact ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, `DeleteZfsOwned`, `DeleteZfsExact`, …) carry a `ZfsResourceIdentity` or a policy of AH labels, not a uid or gid; the labels select a resource but authorise nothing, and the daemon binds each such request to the peer's uid instead ([Owned ZFS resources belong to the uid that created them](#owned-zfs-resources-belong-to-the-uid-that-created-them)). The requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
 
 This is the rule the daemon has always stated for sandbox launches. Before 2026-12-01 it was applied only to `LaunchAgentHarborFsSandbox` and (uid only) `RegisterDecisionToken`; the FUSE and interpose mounts used the requested identity unchecked, so a peer able to open the socket could have the root daemon run a FUSE host as root or an interpose daemon as another user (`issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org`).
 
@@ -97,6 +98,80 @@ Clients therefore name an identity they hold. A non-root AgentHarborFS client na
 
 Per-principal scoping of the ZFS dataset allowlist by socket credentials is
 planned in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
+
+### Request paths are confined to a daemon-owned per-user root
+
+An authorised identity is not enough: the paths a request names decide _where_ root creates, changes owners and modes, unlinks and mounts. Every path the daemon acts on for a caller therefore lies under a directory the daemon owns, and the daemon acts on it through descriptors, never by a path it resolves again later (`crates/ah-fs-snapshots-daemon/src/containment.rs`). Before 2026-12, `MountAgentHarborFsFuse { mount_point: /etc }` had root `create_dir_all` and chown `/etc` to the caller, following symlinks, and an interpose socket hint of `/etc/shadow` had root unlink `/etc/shadow` and chown and chmod `/etc` to `0770`: one request from any peer was local root.
+
+**Layout.** Each uid has a **per-user root**, `<base>/<uid>/`:
+
+```text
+<base>/                  the daemon's, writable by no group or other
+  <uid>/                 the per-user root: made by the daemon, its own, 0755
+    fuse-runtime/        reserved: the daemon's FUSE runtime files for this uid
+    <anything else>      the caller's subtree: mount points, runtime directories, sockets
+```
+
+- `<base>` is `/run/agentharborfsd-users` for a root daemon on Linux and `/var/run/agentharborfsd-users` (that is, `/private/var/run`) on macOS, where the sealed system volume has no `/run` to make. The base is a sibling of the daemon's socket directory (`/run/agentharborfsd`, `0750` to the access group), never inside it, like the clone root `/run/agentharborfsd-clones`: a sandbox given the socket's directory sees no per-user root, and a user who may not enter the socket's directory still reaches its own paths. A root daemon makes its base `0711` (passed through, listed by nobody). An unprivileged daemon uses `$XDG_RUNTIME_DIR/agentharborfsd-users`, else `/run/user/<uid>/agentharborfsd-users` on Linux and `/tmp/ahfsd-<uid>` on macOS. The macOS base is short because a client's interpose socket, `<base>/<uid>/interpose-sessions/<pid>-<n>-<8 hex>/agentharborfs.sock`, must fit macOS's 104-byte `sun_path`, and `$TMPDIR/agentharborfsd` did not. A non-root daemon makes its base `0700`, and tightens an existing one of its own to `0700`. It refuses a base that belongs to another user, is a symlink, or is writable by a group or other. In the shared `/tmp`, another user who makes `/tmp/ahfsd-<uid>` first can only deny the daemon its mounts, never redirect them. `AGENTHARBORFSD_USER_ROOT` overrides the base (tests, development daemons). A base that is not the daemon's, or that a group or other may write, is refused, and so is a per-user root that is not the daemon's.
+- Every directory above the one handed to the caller is the daemon's and writable by no group or other, made `0755` by the daemon when missing, so the caller can rename or replace nothing on the way to its own directory. Only the last directory (a mount point, a runtime directory, the directory of a socket) becomes the caller's. A path below any directory that is not the daemon's (another uid's, or one already handed to the caller) is refused, and nothing of another uid is changed. Every such directory must also be on the per-user root's filesystem. The walk refuses to cross a mount (`RESOLVE_NO_XDEV` on Linux, and an `st_dev` comparison with the per-user root on every platform). A directory that is a mount point is refused even when it reports the daemon's uid and mode `0755`. Those values come from whoever serves that filesystem: a caller's own FUSE server, mounted with `allow_root` on a mount point the daemon handed it, could report them and then answer a name below it with a symlink to `/etc`. A caller's own directory that is already a mount point is refused just before the daemon would chown it and start the host on it. Nothing is given away or mounted over on a caller's mount.
+- The names the daemon keeps for itself in a per-user root (today `fuse-runtime`) are reserved: a path whose first component below the per-user root is one of them, in any ASCII case, is refused, so a caller can never have a directory of its own made inside the daemon's runtime directory.
+
+**What is confined.**
+
+- `MountAgentHarborFsFuse`: `mount_point`, made `0755` and given to the caller before each start of the host.
+- `MountAgentHarborFsInterpose`: the runtime directory (default `<per-user root>/interpose`) and the socket (default `agentharborfs.sock` in it); the directory is given to the caller `0770`.
+- `MountAgentHarborFsInterposeWithHints`: as above, with the `runtime_dir` and `socket_path` hints. A socket directly in the per-user root is refused (it lives in a directory of the caller's). A stale entry at the socket path is removed only when it is not a directory and is the caller's or the daemon's. A daemon that runs as the requester makes the socket as the requester's, and the supervisor leaves it alone. Otherwise, the supervisor gives the socket to the requester only when it is a socket with a single link that belongs to the requester or the daemon. It checks this before and after the change, and acts through an `O_PATH` descriptor on Linux. A caller who owns the directory could otherwise hard-link another socket in at that name, a root-owned one included where nothing like `fs.protected_hardlinks` prevents it, and have root give that socket away.
+
+The FUSE runtime directory (the host's config, mount point record, status, PID and log files, and a RamDisk backstore's tmpfs) is the daemon's own: `<per-user root>/fuse-runtime` for a requester other than the daemon's user, unless `AGENTHARBORFS_FUSE_RUNTIME_DIR` names one. The RamDisk tmpfs inside it is mounted owned by the requester and private to it (the `mode=0700`, `uid=` and `gid=` mount options), never given away by a later change of owner by path: the per-user roots are passed through by every local user, and a tmpfs root's default mode is `1777`. It is opened without following a symlink, kept only when it belongs to the daemon (`0755`), and every file in it is written through an `O_NOFOLLOW` descriptor and checked to be a regular file with one link. A `HostFs` backstore root is not made by the daemon. The host opens its store and makes what is missing with the rights it runs with. On Linux that is the requester's, because a root daemon drops the host's privileges to the requester. Where the host keeps the daemon's identity (macOS, whose macFUSE host keeps root), a `HostFs` or `Overlay` backstore is refused for every requester but root ("a HostFs or Overlay backstore needs a host that runs as the requester"); such a host would also read an overlay's lower root as root, past the permissions of the directories above it. Such a host would open the store, its lock file and its database as root by path, and would follow symlinks the requester planted in a directory of its own.
+
+**How a path is resolved and acted on.** A path must be absolute, hold no `.` or `..` component, and lie strictly below the per-user root; this lexical check runs in the request dispatcher, before the handler, so a refused request creates nothing, changes no owner or mode, and unlinks nothing. Each component is then resolved from the per-user root's descriptor with `openat2(2)` and `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS` on Linux 5.6 and later, and one component at a time with `O_NOFOLLOW` elsewhere, so a symlink anywhere in the path, or an escape from the root, is refused. Directories are made with `mkdirat(2)`, ownership and modes are set with `fchown(2)`/`fchmod(2)` on the opened directory, and a stale socket is removed with `unlinkat(2)` only after `fstatat(AT_SYMLINK_NOFOLLOW)` shows what it is.
+
+Before the supervisor unmounts a FUSE mount point by path (`fusermount -u`, `umount`), it walks the directories above the mount point again with the same checks. If they are no longer the daemon's, or no longer on the per-user root's filesystem, nothing is unmounted by path, and the failure is reported in the mount's status.
+
+**Refusals.** A refused path is answered with an `Error` that names the request, what the path was (for example `FUSE mount point`, `interpose socket path`), the path and the per-user root, and says why: outside the root or holding `.`/`..`, a symlink or non-directory component, a component of another uid, a group- or other-writable directory above it, or a directory the daemon keeps for itself. For example: `MountAgentHarborFsFuse refused: FUSE mount point /etc refused: it must be an absolute path strictly under the per-user root /run/agentharborfsd/1000 (no '.' or '..' components)`.
+
+**Btrfs subvolumes.** The Btrfs requests name paths in the Btrfs allowlist instead, refused with a `..` component and otherwise canonicalized and checked against it by the dispatcher, and every one needs the peer's credentials: a request whose peer could not be read is refused (it used to count as root's).
+
+- `CloneBtrfs`/`SnapshotBtrfs`: the source and the destination's directory are opened with no symlink anywhere in their paths; the source must be the caller's (or the caller root), and the destination's directory root's or the caller's. A root daemon creates the snapshot with the `BTRFS_IOC_SNAP_CREATE_V2` ioctl on the directory's descriptor, naming the leaf and passing the source's descriptor, after checking on that descriptor that the source is the root of a btrfs subvolume (older kernels would otherwise snapshot the subvolume that holds a plain directory); an entry already at the name, a symlink included, fails with `EEXIST`. A non-root daemon runs `btrfs subvolume snapshot` with its own rights on the `/proc/<daemon pid>/fd/<n>` paths of those descriptors. The clone is reached again through the directory's descriptor and given to the caller by a descriptor walk that changes symlinks as links and never leaves the clone's device (it used to be `chown -R <path>`).
+- `DeleteBtrfs`: the subvolume is opened with no symlink in its path, its owner checked on that descriptor (the caller's, or the caller root), and the descriptor kept open while the delete runs. The subvolume's id is read through the descriptor's `/proc/<daemon pid>/fd/<n>` path (`btrfs inspect-internal rootid`) and the subvolume is deleted by that id (`btrfs subvolume delete --subvolid`), so a caller who may write the parent cannot rename another user's subvolume into the checked name between the check and the delete. The delete never recurses (no `-R`): the kernel refuses a subvolume that still holds nested subvolumes, which may be other users'.
+
+**The interpose daemon.** A root supervisor runs `agentharborfs-daemon` as the requester, with the requester's gid as its only group (`setgroups([gid])`, no supplementary groups read from the user database, so a group the requester dropped is not handed back) and no capabilities: it never acts as root on the paths of a session. The Linux FUSE host is dropped the same way, keeping only `CAP_SYS_ADMIN`. A `snapshot.export` is served only on a connection bound to the snapshot's branch scope, materialised in a staging directory only that daemon can enter, handed over by a descriptor walk that never follows the export's symlinks, and renamed into the requester's own `0700` directory `<export root>/<uid>/` under an export root the daemon owns (`0711`).
+
+Clients learn the root with `ResolveUserRoot` (below) and place their paths
+beneath it: an on-demand FUSE mount at
+`<root>/agentharborfs[-<worktree>]-<workspace hash>`, an interpose session at
+`<root>/interpose-sessions/<session>/agentharborfs.sock`. A path an operator
+names explicitly (`AGENTHARBORFS_FUSE_MOUNT_POINT`, the interpose `_HINT`
+variables, `ah-fs-snapshots-daemonctl --mount-point/--socket-path/--runtime-dir`)
+is sent verbatim and refused unless it lies beneath the root.
+
+### Owned ZFS resources belong to the uid that created them
+
+The AH labels on a ZFS resource (`ah:owner`, `ah:branch`, `ah:lease-id`, `ah:lease-expires`, `ah:lifecycle`) are readable by every local user with `zfs get`, so a request that repeats them proves nothing about who sent it. The daemon therefore records the uid each resource was created for and compares it with the peer's kernel uid (`SO_PEERCRED` on Linux, `getpeereid(2)` on macOS):
+
+- **Recording.** Every dataset, snapshot and clone the daemon creates for `CreateZfsOwned`, `SnapshotZfsOwned` or `CloneZfsOwned` carries the user property `ah:owner-uid=<peer uid>`, passed with `-o` to the allocating `zfs create`, `zfs snapshot` or `zfs clone` together with the other AH properties, so no crash leaves a resource without it.
+- **Checking.** A request acts on an existing AH resource only when that resource's `ah:owner-uid` is set locally on it (source `local`) and equals the peer's uid, or the peer is root (uid 0). This covers adopting a resource on replay (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`), snapshotting an AH dataset, cloning from an AH snapshot, unmounting and destroying (`DeleteZfsOwned`, `UnmountZfsOwned`, `DeleteZfsExact`, `UnmountZfsExact`), renewing a lease (`RenewZfsLease`), and preparing a clone teardown (`PrepareZfsCloneTeardownExact`, which also requires it of each snapshot it deletes and of the clone it promotes). The check runs before any `zfs` command that changes, mounts or chowns anything, and a refusal is an `Error` naming the resource and the uid it belongs to.
+- **No recorded uid.** A value inherited from a parent dataset does not count: it says nothing about who created the resource. An AH resource with no locally set `ah:owner-uid`, such as one created before the daemon recorded it, is acted on only for root, except as the next rule allows; the refusal names the resource and the missing property.
+- **Resources made before the uid was recorded.** A non-root peer may still act on an AH resource with a locally set `ah:lifecycle` but no locally set `ah:owner-uid` in two cases: a filesystem that is not a clone (`origin` is `-`) and none of whose snapshots has a dependent clone (a clone promoted before the uid was recorded shows up that way), is mounted, and whose mounted root is owned by the peer's uid (the root must open with no symlink in its path, lie on a different device than its parent, and be ZFS on Linux); or a snapshot whose dataset has the peer's uid set locally. Legacy clones stay root's. The daemon records `ah:owner-uid` only after the request's identity check passes, and before it acts.
+- **No peer.** A request whose peer credentials could not be read is refused: there is no uid to record or to compare.
+- **Plain datasets.** A dataset or snapshot with no AH property at all, neither set nor inherited, such as the repository dataset a workspace snapshot is taken of, is not an AH resource. Snapshotting it, and cloning from a snapshot of it, are governed by the dataset allowlist alone.
+- `ConfirmZfsAbsentExact` changes nothing and is not restricted.
+
+When `CreateZfsOwned` gives a dataset's mounted root to the peer, it opens the mountpoint with no symlink in any component of its path (`openat2` with `RESOLVE_NO_SYMLINKS`, or an `O_NOFOLLOW` walk where `openat2` is unavailable) and chowns it by descriptor, so a symlink in a parent directory cannot redirect the root daemon's `fchown`.
+
+### Elevation is armed only by the daemon's own user or root
+
+`RegisterDecisionToken` arms a single-use elevation and `RunElevated` redeems it. The child of `RunElevated` runs outside any sandbox, in the daemon's namespaces, so the identity rule above is not enough: it lets every peer name its own uid, and a sandboxed agent holds the daemon socket as its user. Both requests are therefore served only to a peer whose kernel-reported uid is **0** or **the daemon's own effective uid**. Any other peer, and a peer whose credentials could not be read, gets `<request> refused: only root or the daemon's own user may arm or run an elevation`, and nothing is registered or spawned. For a root daemon this means root only; a daemon running as a user (development, tests) also serves that user, so an agent sandboxed as that user can still reach it, and such a daemon must not be carried into a sandbox.
+
+A registered token records the uid of the peer that registered it, and `RunElevated` redeems it only if that uid is root or the daemon's own user.
+
+The elevated child inherits nothing from the request that could steer it:
+
+- **Environment**: exactly `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`; `HOME`, `USER`, `LOGNAME` and `SHELL` from the password database entry of the target uid (only `HOME=/` when it has none); and the request's `TERM` when it is a plain terminal type (at most 64 letters, digits, `.`, `_`, `+` or `-`). The request's other `env` entries are discarded.
+- **Working directory**: the request's `workdir` (empty means `/`), only when it is absolute, holds no `.` or `..` component and is reached with no symlink in any component; the daemon opens it that way and the child enters it by descriptor (`fchdir`), so the path is not resolved again. Any other `workdir` is refused, before the token is spent; on macOS that includes paths through `/tmp`, `/var` and `/etc`, which are symlinks to `/private/...` (name the `/private` path).
+- **`argv[0]`**: the program, or the request's `AH_RUN_ELEVATED_ARG0` override when its file name is the program's file name (`ls` or `./ls` for `/usr/bin/ls`). Any other override is refused, since a multi-call binary chooses what it runs by that name and the token authorizes the program.
+
+A broker that runs as an ordinary user therefore cannot use a root daemon to run commands and must use its `sudo -n` backend (`Sudo-Broker.md` § "Privileged execution & the terminal illusion"). The broker does not yet choose that backend by itself when a root daemon's socket is present: `issues/2026-12-10-the-sudo-brokers-daemon-backend-asks-for-uid-0-which-the-daemon-refuses-so-approved-commands-fail-where-a-daemon-runs.org`. Tests: `crates/ah-fs-snapshots-daemon/tests/elevation_authority.rs`.
 
 ---
 
@@ -112,6 +187,8 @@ server → client:  hex_encode(ssz_encode(Response)) \n
 ```
 
 File descriptors (for PTY forwarding) are passed out‑of‑band via `SCM_RIGHTS` ancillary data on the Unix socket.
+
+The daemon serves requests concurrently and spawns children for some of them, so a descriptor received for one request must never reach a child spawned for another. Every descriptor the daemon receives is close-on-exec from the moment it exists in the daemon: on Linux it is received with `MSG_CMSG_CLOEXEC`; on other systems (macOS has no such flag) `FD_CLOEXEC` is set on it immediately after `recvmsg`. Copies the daemon makes for a child's stdio are made with `F_DUPFD_CLOEXEC`, and a PTY pair the daemon allocates is marked close-on-exec; the child's stdio is installed on 0, 1 and 2 with `dup2`, which clears the flag there.
 
 ### Request types
 
@@ -135,6 +212,16 @@ File descriptors (for PTY forwarding) are passed out‑of‑band via `SCM_RIGHTS
 | `StatusAgentHarborFsInterpose`         | Query interpose daemon status                  | macOS       |
 | `MountAgentHarborFsInterposeWithHints` | Mount interpose with socket/runtime hints      | macOS       |
 | `LaunchAgentHarborFsSandbox`           | Launch a sandboxed process (chroot + Seatbelt) | macOS       |
+| `ResolveUserRoot`                      | Name (and make) the caller's per-user root     | Linux/macOS |
+
+`ResolveUserRoot` carries the identity (`uid`, `gid`) the client will name in
+its mount requests; the daemon authorizes it like a mount request (a non-root
+peer may name only itself, a peer without credentials is refused), makes
+`<base>/<uid>` when missing (daemon-owned, 0755) and answers `SuccessWithPath`
+with it. It is the last selector of the `Request` union, so every earlier
+selector keeps its byte. A daemon that predates it cannot decode the request and
+closes the connection unanswered; a client takes that as "no per-user roots"
+and names the paths it named before containment, which such a daemon serves.
 
 ### Response types
 
@@ -157,9 +244,9 @@ All filesystem operations run as root (or via `sudo -n` fallback):
 
 ### ZFS / Btrfs snapshot operations
 
-- **ZFS**: `zfs list`, `zfs snapshot`, `zfs clone`, `zfs destroy -r`, `zfs set mountpoint=`, `zfs mount`, `zfs unmount`.
-- **Btrfs**: `btrfs subvolume snapshot`, `btrfs subvolume delete -R`, `btrfs subvolume show`.
-- **General**: `mkdir -p` for mount points, `chown -R` to set ownership to the requesting user.
+- **ZFS**: `zfs list`, `zfs snapshot`, `zfs clone`, `zfs destroy -r`, `zfs set mountpoint=`, `zfs mount`, `zfs unmount`, and `zfs set ah:owner-uid=<uid>` on a legacy AH resource once it has been adopted for the peer.
+- **Btrfs**: `btrfs subvolume snapshot`, `btrfs inspect-internal rootid` and `btrfs subvolume delete --subvolid` (never `-R`), `btrfs subvolume show`, each given `/proc/<daemon pid>/fd/<n>` paths of descriptors the daemon opened and checked ([Btrfs subvolumes](#request-paths-are-confined-to-a-daemon-owned-per-user-root)).
+- **General**: a clone's mount point is daemon-owned, under the ZFS mount root `/tmp/ah-zfs-clones`, and set by `zfs clone -o mountpoint=`; `CreateZfsOwned` keeps the dataset's inherited mountpoint, which is not checked against that root. The daemon gives the peer a mounted root only after checking it (the dataset reports `mounted=yes`, the path has no symlink in any component, and the directory is a mount root), with `fchown(2)` on that descriptor; a Btrfs clone is given to it by a descriptor walk that never follows a symlink; AgentHarborFS mount points and runtime directories are made and given to it by descriptor under its per-user root ([Request paths are confined to a daemon-owned per-user root](#request-paths-are-confined-to-a-daemon-owned-per-user-root)). Nothing runs `mkdir -p` or `chown -R` on a path a request names.
 
 ### AgentHarborFS mount operations
 
@@ -193,6 +280,8 @@ The daemon supports four PTY/stdio modes:
 | 3    | CLI creates PTY pair and sends slave FD via `SCM_RIGHTS` (preferred) |
 
 Mode 3 is preferred: the CLI retains the PTY master for interactive terminal I/O; the daemon only needs the slave FD for the workload's stdio. No relay loop runs in the daemon.
+
+Whatever the mode, the workload holds only its stdio after `execve`. Every child the daemon spawns, whether a request workload (the sandboxed workload, a `RunElevated` child), a supervised transport (the FUSE host, the interpose daemon) or a helper tool (`hdiutil`, `mount`, `zfs`, the launcher probe and the like), marks every descriptor from 3 up close-on-exec in the forked child before `execve`: `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` on Linux; otherwise `fcntl` with `FD_CLOEXEC` on each descriptor number below the open-file limit, capped at 65536. The step runs after stdio is installed and, for a workload, before the chroot and privilege drop. Together with received descriptors being close-on-exec from the start, no descriptor the daemon holds for one request reaches a child spawned for another (SEC-720). No descriptor above 2 is passed to a child on purpose; one that ever is must be named explicitly and have close-on-exec cleared after this step.
 
 ### 3. Fork and pre‑exec setup
 
@@ -288,14 +377,14 @@ If the daemon crashes:
 
 ### Input validation gaps
 
-- **Path traversal**: Paths received from clients are not canonicalized before use. Symlink resolution and `..` traversal are delegated to the underlying tools (`zfs`, `btrfs`, `chroot`). For `chroot`, the path is validated as an existing directory but not canonicalized.
+- **Path traversal**: AgentHarborFS mount points, runtime directories and sockets are confined to the caller's per-user root and resolved without following symlinks ([Request paths are confined to a daemon-owned per-user root](#request-paths-are-confined-to-a-daemon-owned-per-user-root)); ZFS mount points must canonicalize to a path under a ZFS mount root with no `..`; Btrfs paths are canonicalized, checked against the Btrfs allowlist, and then opened with no symlink in them. The remaining gap is the `LaunchAgentHarborFsSandbox` chroot path, which is validated as an existing directory but not canonicalized.
 - **UTF‑8 handling**: `String::from_utf8_lossy()` is used, which silently replaces invalid bytes rather than rejecting malformed input.
 - **No length limits**: Path strings have no explicit bounds checking beyond what the OS enforces.
 
 ### Recommendations
 
 1. **Socket permissions** — Restrict to a dedicated group in production (`0o770` with `agentharborfs` group). Requested identities are already authorised against the peer credentials ([Requested identities are authorised against the peer](#requested-identities-are-authorised-against-the-peer)).
-2. **Path canonicalization** — Canonicalize all paths before performing privileged operations (especially `chroot`). Reject paths containing `..` components or dangling symlinks.
+2. **Path canonicalization** — Confine the `LaunchAgentHarborFsSandbox` chroot path the way the mount paths are confined: reject `..` components and symlinks, and act on it through a descriptor.
 3. **Rate limiting** — Add connection rate limiting or per‑user concurrency caps to prevent resource exhaustion.
 4. **Orphan cleanup** — Implement a persistent session registry (e.g., PID file directory) so that a restarted daemon can detect and clean up orphaned sessions and chroot environments.
 5. **Audit logging** — Log all privileged operations with the requesting user's identity (from socket peer credentials) for security audit trails.
@@ -543,12 +632,15 @@ every `Request` variant without a wildcard arm and returns the datasets to
 check, or none. A new variant does not compile until it is classified.
 
 **The ownership rules are kept.** Scope is checked first and the owned-resource
-rules after it, unchanged: destructive and lease requests still act only on
-resources whose locally set `ah:owner` and `ah:lifecycle` match (and, for the
-exact requests, `ah:branch` and `ah:lease-id`). `ah:owner` names the
-deployment, not a principal, so two principals that share an entry can still
-tear down each other's owned resources in it. Principals with disjoint scopes
-cannot reach each other's resources at all.
+rules after it, unchanged: destructive and lease requests act only on resources
+whose locally set `ah:owner` and `ah:lifecycle` match (and, for the exact
+requests, `ah:branch` and `ah:lease-id`), and whose locally set `ah:owner-uid`
+is the principal's uid unless the principal is root
+([Owned ZFS resources belong to the uid that created them](#owned-zfs-resources-belong-to-the-uid-that-created-them)).
+`ah:owner` names the deployment and `ah:owner-uid` the principal, so two
+principals that share an entry cannot tear down each other's owned resources
+in it, and principals with disjoint scopes cannot reach each other's resources
+at all.
 
 **Unrestricted mode.** `--unrestricted`, which only a daemon built with the
 `dev-test-daemon` cargo feature accepts (a production build refuses to start
@@ -788,14 +880,6 @@ assertions and fake-daemon argument checks:
 - **Decision Needed:** Should flat entries also narrow their sibling rule from
   `<dataset>-…` to `<dataset>-ah_…`? That closes the same over-breadth for flat
   entries, but changes behaviour on existing hosts.
-
-- **Decision Needed:** Should the daemon record the creating principal on the
-  resources it creates (a locally set `ah:` property) and require that
-  principal for destructive requests, so principals that share an entry cannot
-  tear down each other's resources? Discard branches already do
-  (`ah:owner-uid`). Options: (a) extend `ah:owner-uid` to every owned resource
-  [recommended: one rule, and the sandbox principle multiplies the resources
-  principals share a pool with]; (b) discard branches only.
 
 - **Decision Needed:** Should a policy change apply without a restart (a policy
   file re-read on a signal), so that revoking access waits neither for the idle

@@ -325,6 +325,7 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -581,6 +582,7 @@ impl MockServerDependencies {
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -2578,6 +2580,7 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2815,6 +2818,7 @@ impl RealAgentDependencies {
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),

@@ -9,6 +9,9 @@
  */
 
 import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
+import type { FeedItem } from '@agent-harbor/webui-shared/lib/activity-feed/feed-items';
+import type { InspectedAntiHalting } from '../../components/task-details/AntiHaltingInspectorPanel';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { attachmentsNote, createComposerAttachments } from './composer-attachments';
 import { agentDisplayName, agentModelId } from '../../viewmodel/agent-display-name';
 import type { StepUpRequirement } from '../../lib/data-access';
@@ -160,6 +163,7 @@ import { buildStartingPointEvent } from '@agent-harbor/webui-shared/viewmodel/ta
 import { buildContractionPanel } from '@agent-harbor/webui-shared/viewmodel/task-details-contraction-vm';
 import { sessionUpgradeState } from '@agent-harbor/webui-shared/viewmodel/session-upgrade-state-vm';
 import {
+  isSessionlessTask,
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
 } from '../../viewmodel/task-details-task-scope-vm';
@@ -184,13 +188,20 @@ type RouteTaskSession = TaskSessionsResponse['sessions'][number] & {
 function taskSessionRoleTitle(role: string | null | undefined, index: number): string {
   switch (role) {
     case 'startup':
-      return 'Startup session';
+      return format(t`Startup session`);
     case 'implementation':
-      return 'Implementation session';
+      return format(t`Implementation session`);
     case 'continuation':
-      return 'Continuation session';
-    default:
-      return role || `Session ${index + 1}`;
+      return format(t`Continuation session`);
+    default: {
+      if (role) return role;
+      const number = index + 1;
+      return format(
+        t({
+          comment: "A task's session with no role, by its position (1, 2, …)",
+        })`Session ${number}`,
+      );
+    }
   }
 }
 
@@ -564,6 +575,9 @@ export function createTaskDetailsPageVM(
   // Click-to-open (M6): an unmodified file opened read-only in the sidebar from
   // an activity-text file link. Modified files open via the diff path instead.
   const [openedReadonlyFile, setOpenedReadonlyFile] = createSignal<OpenedReadonlyFile | null>(null);
+  const [inspectedAntiHalting, setInspectedAntiHalting] = createSignal<InspectedAntiHalting | null>(
+    null,
+  );
   const [diffError, setDiffError] = createSignal<string | null>(null);
   // Session-Analytics M4: recorded-changes browser panel (opened by the
   // "N changes recorded · S MB" chip) and a live footprint override applied
@@ -753,14 +767,6 @@ export function createTaskDetailsPageVM(
     return id;
   });
 
-  const taskScopedId = createMemo(() =>
-    resolveTaskScopedRouteId({
-      routeId: taskId(),
-      taskSessions: taskSessionsData.latest,
-      taskSessionsLoading: taskSessionsResolving(),
-    }),
-  );
-
   const [standaloneSessionData] = createResource(
     standaloneSessionId,
     async id => {
@@ -772,6 +778,30 @@ export function createTaskDetailsPageVM(
       }
     },
     clientOnlyResourceOptions,
+  );
+
+  // A task with no session yet (TDP-AREQ22, "A request with no session"): its page
+  // shows the task's open questions and an empty feed.
+  const sessionlessTask = createMemo(() =>
+    isSessionlessTask({
+      routeId: browserTaskId(),
+      taskSessions: taskSessionsData.latest,
+      taskSessionsLoading: taskSessionsResolving(),
+      standaloneSession: standaloneSessionData.latest,
+      standaloneSessionLoading: standaloneSessionData.loading,
+    }),
+  );
+
+  // The task-scoped reads (its questions, milestones, …) run for a task with
+  // sessions and for one with none; never for a standalone session's id.
+  const taskScopedId = createMemo(() =>
+    sessionlessTask()
+      ? browserTaskId()
+      : resolveTaskScopedRouteId({
+          routeId: taskId(),
+          taskSessions: taskSessionsData.latest,
+          taskSessionsLoading: taskSessionsResolving(),
+        }),
   );
 
   // The graph that decides which session is focused. The list's graph is left out once the
@@ -1112,7 +1142,7 @@ export function createTaskDetailsPageVM(
 
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
-      hasResolvedTask: task() != null,
+      hasResolvedTask: task() != null || sessionlessTask(),
       clientMounted: clientMounted(),
       taskSessionsLoading: taskSessionsResolving(),
       standaloneSessionId: standaloneSessionId(),
@@ -1238,7 +1268,8 @@ export function createTaskDetailsPageVM(
   const sessionFsSnapshotsData = createRelayedPanel(
     focusedSessionId,
     sessionId => services.api.listSessionFsSnapshots(sessionId),
-    error => relayedPanelErrorText(errorStatus(error), 'Failed to read the recorded changes'),
+    error =>
+      relayedPanelErrorText(errorStatus(error), format(t`Failed to read the recorded changes`)),
   );
 
   const scrubberTimeline = createMemo<ScrubberTimeline | null>(() => {
@@ -1324,10 +1355,19 @@ export function createTaskDetailsPageVM(
       status: (['planned', 'in_progress', 'completed', 'blocked'].includes(milestone.status)
         ? milestone.status
         : 'planned') as Milestone['status'],
-      deliverables: Array.from({ length: milestone.deliverables.total }, (_, index) => ({
-        text: `Deliverable ${index + 1} of ${milestone.deliverables.total}`,
-        done: index < milestone.deliverables.done,
-      })),
+      deliverables: Array.from({ length: milestone.deliverables.total }, (_, index) => {
+        const number = index + 1;
+        const total = milestone.deliverables.total;
+        return {
+          // The API sends counts only: the deliverables are named by their position.
+          text: format(
+            t({
+              comment: "A milestone's deliverable, by its position",
+            })`Deliverable ${number} of ${total}`,
+          ),
+          done: index < milestone.deliverables.done,
+        };
+      }),
     }));
   });
   const [showTaskProgress, setShowTaskProgress] = createSignal(options.progressOpen ?? false);
@@ -1485,7 +1525,7 @@ export function createTaskDetailsPageVM(
         }
         return null;
       } catch (error) {
-        setDiffError(describeApiError(error, 'Failed to inspect session diff'));
+        setDiffError(describeApiError(error, format(t`Failed to inspect session diff`)));
         return null;
       }
     },
@@ -1518,7 +1558,7 @@ export function createTaskDetailsPageVM(
       sessionFilesErrorText(errorStatus(error), task()?.labels, () =>
         relayedPanelErrorText(
           errorStatus(error),
-          describeApiError(error, 'Failed to inspect session files'),
+          describeApiError(error, format(t`Failed to inspect session files`)),
         ),
       ),
   );
@@ -1800,8 +1840,18 @@ export function createTaskDetailsPageVM(
     const base = response.baseSnapshot as Record<string, unknown> | undefined;
     const snapshot = response.snapshot as Record<string, unknown> | undefined;
     if (base?.['kind'] === 'git' && base?.['id'] === 'HEAD' && snapshot?.['kind'] === 'git') {
-      const target = typeof snapshot['id'] === 'string' ? snapshot['id'] : 'the current worktree';
-      return `Compared with HEAD and ${target}; dirty in-place sessions can include changes that existed before this session.`;
+      const target = snapshot['id'];
+      return typeof target === 'string'
+        ? format(
+            t({
+              comment: 'HEAD is the Git revision; target is the snapshot compared with it',
+            })`Compared with HEAD and ${target}; dirty in-place sessions can include changes that existed before this session.`,
+          )
+        : format(
+            t({
+              comment: 'HEAD is the Git revision',
+            })`Compared with HEAD and the current worktree; dirty in-place sessions can include changes that existed before this session.`,
+          );
     }
 
     return undefined;
@@ -1870,7 +1920,7 @@ export function createTaskDetailsPageVM(
           [path]: {
             ...current[path],
             loading: false,
-            error: describeApiError(error, 'Failed to load diff'),
+            error: describeApiError(error, format(t`Failed to load diff`)),
           },
         }));
       });
@@ -2104,7 +2154,7 @@ export function createTaskDetailsPageVM(
     } catch (error) {
       setFeedbackError({
         id: feedbackId,
-        message: describeApiError(error, 'The answer was not recorded'),
+        message: describeApiError(error, format(t`The answer was not recorded`)),
         response,
       });
       return false;
@@ -2295,7 +2345,7 @@ export function createTaskDetailsPageVM(
     } catch (error) {
       updateFilePreview(file.path, {
         loading: false,
-        error: error instanceof Error ? error.message : 'Failed to load file',
+        error: error instanceof Error ? error.message : format(t`Failed to load file`),
       });
     }
   };
@@ -2327,30 +2377,31 @@ export function createTaskDetailsPageVM(
     try {
       const moment = await services.api.getTerminalAt(sessionId, Date.now());
       const lines = moment.grid ?? [];
-      if (lines.length === 0) throw new Error('The terminal recorded no text');
+      // Shown as the export's error (`setExportError`, below).
+      if (lines.length === 0) throw new Error(format(t`The terminal recorded no text`));
       const text = terminalTranscriptText(lines);
       triggerConversationDownload(
         new Blob([text], { type: 'text/plain; charset=utf-8' }),
         `session-${sessionId.replace(/[^A-Za-z0-9._-]+/g, '_')}-terminal.txt`,
       );
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : 'Export failed');
+      setExportError(error instanceof Error ? error.message : format(t`Export failed`));
     } finally {
       setExportingFormat(null);
     }
   };
 
-  const handleConversationExport = async (format: ConversationExportDownloadFormat) => {
+  const handleConversationExport = async (exportFormat: ConversationExportDownloadFormat) => {
     const sessionId = focusedSessionId();
     if (!sessionId || exportingFormat() != null) return;
 
-    setExportingFormat(format);
+    setExportingFormat(exportFormat);
     setExportError(null);
     try {
-      const document = await services.api.exportConversationDocument(sessionId, format);
+      const document = await services.api.exportConversationDocument(sessionId, exportFormat);
       triggerConversationDownload(document.blob, document.filename);
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : 'Export failed');
+      setExportError(error instanceof Error ? error.message : format(t`Export failed`));
     } finally {
       setExportingFormat(null);
     }
@@ -2482,7 +2533,9 @@ export function createTaskDetailsPageVM(
         formatAgentLabel(taskSessionAgent(session)) ?? taskSessionRoleTitle(session.role, index)
       );
     }
-    return focusedAgentLabel() ?? 'The agent';
+    return (
+      focusedAgentLabel() ?? format(t({ comment: 'Who asks a question, when unknown' })`The agent`)
+    );
   };
 
   // Ctrl+M ("Message manager"): opens the popup and focuses its textarea.
@@ -2661,7 +2714,12 @@ export function createTaskDetailsPageVM(
   const documentsSearchSource: SearchSource = {
     id: 'documents',
     items: 'documents',
-    label: 'Docs',
+    // A getter: the label is worded in the locale shown when it is read.
+    get label() {
+      return format(
+        t({ comment: "The search box's kind of hit: the workspace's documents" })`Docs`,
+      );
+    },
     search: async request => {
       const path = workspacePath();
       if (!path) return [];
@@ -2897,6 +2955,15 @@ export function createTaskDetailsPageVM(
     modifiedFilesEmptyState,
     navigate,
     openedReadonlyFile,
+    inspectedAntiHalting,
+    setInspectedAntiHalting,
+    inspectAntiHalting: (item: FeedItem) => {
+      const sid = focusedSessionId();
+      if (!sid || !item.antiHalting) return;
+      setInspectedAntiHalting({ sessionId: sid, itemId: item.id, info: item.antiHalting });
+      setFilesVisible(true);
+    },
+    subprocessActions: services.subprocesses,
     pendingBranchPoint,
     pendingFeedbackCount,
     pendingFeedbackItems,
@@ -2968,6 +3035,7 @@ export function createTaskDetailsPageVM(
     task,
     taskDetailsLayout,
     taskDetailsResolving,
+    sessionlessTask,
     taskId,
     terminalGrid,
     terminalLinkSpans,

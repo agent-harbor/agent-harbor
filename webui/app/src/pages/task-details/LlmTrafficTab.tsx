@@ -14,7 +14,14 @@
 import { createResource, createSignal, Show, type JSX } from 'solid-js';
 
 import type { LlmTrafficAvailability } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { trafficButtonState, type TrafficAvailabilityCheck } from '~/viewmodel/llm-traffic-vm';
+
+/** The tab's name: the session's LLM traffic. */
+const llmTabName = t({
+  comment:
+    "The view switch's tab of the session's LLM traffic (after GUI and TUI); an abbreviation usually kept as is",
+})`LLM`;
 
 export interface LlmTrafficTabProps {
   sessionId: string;
@@ -54,12 +61,12 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           role="tab"
           aria-selected={props.selected}
           class={props.class}
-          title="The session's LLM requests and responses"
+          title={format(t`The session's LLM requests and responses`)}
           data-testid={testId()}
           onClick={() => props.onSelect()}
         >
           {/* "LLM" (the operator, 2026-11-23: "Let's shorter RAW LLM to just LLM"; was GUI | TUI | RAW LLM). */}
-          LLM
+          {format(llmTabName)}
         </button>
       }
     >
@@ -85,12 +92,12 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           }
         }}
       >
-        LLM
+        {format(llmTabName)}
         <span
           id={tooltipId()}
           role="tooltip"
           hidden={!tooltipOpen()}
-          class="popup-surface absolute left-0 top-full z-50 mt-1 w-72 whitespace-normal px-2 py-1.5 text-left text-xs font-normal leading-[1.4] text-primary"
+          class="popup-surface absolute start-0 top-full z-50 mt-1 w-72 whitespace-normal px-2 py-1.5 text-start text-xs font-normal leading-[1.4] text-primary"
         >
           {state().tooltip}
         </span>

@@ -1,0 +1,1044 @@
+msgid ""
+msgstr ""
+"Language: \n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"X-L10N-Format: messageformat-2\n"
+
+#. reason: why the action conflicted, a sentence
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:218
+msgid "{$reason} The card now shows it as it is; act again if you still agree."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1135
+msgid "No initiative"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeed.tsx:194
+msgid "Task list navigation"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:125
+msgid "Click to edit"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:383
+msgctxt "AREQ stage"
+msgid "proposed"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:797
+msgctxt "verification entry"
+msgid "added"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:671
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:672
+msgid "Spec changes"
+msgstr ""
+
+#. reason: the error, as reported
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:451
+msgid "Changes unavailable: {$reason}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:970
+msgid "Filter by status"
+msgstr ""
+
+#. deleted: a number of files
+#: webui/app/src/components/changes-sidebar/spec-renderers/spec-kinds.ts:121
+msgid "{$deleted} deleted"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:414
+msgctxt "verification status"
+msgid "Passing"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/registry.tsx:82
+msgctxt "spec document kind"
+msgid "Milestones"
+msgstr ""
+
+#. strategy: the loop type identifier
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:149
+msgid "Strategy: {$strategy}"
+msgstr ""
+
+#. count: the number of sessions; active: the active session short ID, or "none"
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:155
+msgid "Sessions: {$count} total, active {$active}"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:324
+msgctxt "share scope"
+msgid "Snapshot"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/SelectionComment.tsx:322
+msgid "Comment on the selection"
+msgstr ""
+
+#. modified: a number of files
+#: webui/app/src/components/changes-sidebar/spec-renderers/spec-kinds.ts:120
+msgid "{$modified} modified"
+msgstr ""
+
+#. added: a number of files
+#: webui/app/src/components/changes-sidebar/spec-renderers/spec-kinds.ts:119
+msgid "{$added} added"
+msgstr ""
+
+#. adds a comment on the selected text
+#: webui/app/src/components/changes-sidebar/SelectionComment.tsx:314
+msgid "+ Comment"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/catalog-edits.ts:237
+msgid "The feature is gone from the catalog."
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:163
+msgid "Get started by creating a new task."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/catalog-edits.ts:171
+msgid "This feature’s file is not known, so it cannot be edited here."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:428
+msgctxt "milestone status"
+msgid "Superseded"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:633
+msgid "Comment to the Manager in a new conversation: on the selected text, or on the whole AREQ"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/spec-document.ts:69
+msgid "the session file route is not available"
+msgstr ""
+
+#. loaded: the sessions shown so far; count: every session
+#: webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:112
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{Loaded the newest {$loaded} of {$count} session}}\n"
+"* {{Loaded the newest {$loaded} of {$count} sessions}}"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:295
+msgctxt "verb"
+msgid "Copy"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:630
+msgid "Comment to the Manager in the conversation it came from: on the selected text, or on the whole AREQ"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:618
+msgid "Reject"
+msgstr ""
+
+#: webui/app/src/components/task-feed/FleetLaunchNotices.tsx:22
+msgid "Sessions launched on the fleet"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:755
+msgctxt "milestone verification entries"
+msgid "Verification"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:463
+msgid "Show less"
+msgstr ""
+
+#. time to live of a share link
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:332
+msgid "TTL"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:190
+msgctxt "AREQ change"
+msgid "removed"
+msgstr ""
+
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:145
+msgctxt "elapsed time"
+msgid "now"
+msgstr ""
+
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:116
+msgctxt "task phase"
+msgid "research"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:467
+msgctxt "collapse text"
+msgid "less"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:463
+msgid "Show the whole text"
+msgstr ""
+
+#. filter syntax help: keep "?", "#branch", "@agent", "!status" and "-" as written
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:976
+msgid "Type ? for the keys; #branch, @agent, !status; - excludes."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:157
+msgid "Some files could not be read"
+msgstr ""
+
+#. short for Requirements
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:59
+msgctxt "changes tab, short"
+msgid "Reqs"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:303
+msgctxt "share scope"
+msgid "Scope"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-query.ts:71
+msgctxt "filter key"
+msgid "File path"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1118
+msgid "Group undelivered by"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:295
+msgid "Copied"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:640
+msgctxt "verb"
+msgid "Comment"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:972
+msgid "Filter by branch"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ui-actions.ts:158
+msgid "The computer this session runs on is not connected. Nothing was changed."
+msgstr ""
+
+#. project: a project name
+#: webui/app/src/components/changes-sidebar/spec-renderers/FeatureCatalogRenderer.tsx:57
+msgid "{$project} features"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1123
+msgid "By stage"
+msgstr ""
+
+#. an age in days, abbreviated
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:370
+msgid "{$days}d"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesTabBar.tsx:296
+msgid "Changes categories"
+msgstr ""
+
+#. ids: a list of AREQ IDs
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:313
+msgid "Removes {$ids}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:64
+msgctxt "changes tab"
+msgid "Implementation Details"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:583
+msgid "Filter implementation details… Type ? for help"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:184
+msgid "Share URL copied to clipboard."
+msgstr ""
+
+#. method: an HTTP method; path: a REST route; status: an HTTP status code
+#: webui/app/src/components/changes-sidebar/changes-api.ts:344
+msgid "{$method} {$path} failed with {$status}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:939
+msgctxt "filter value"
+msgid "Any"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1058
+msgid "No AREQ changes in this scope."
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeed.tsx:176
+msgid "Task feed"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:585
+msgid "Filter tests… Type ? for help"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:176
+msgctxt "branch stage"
+msgid "landing"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:171
+msgid "New conversation"
+msgstr ""
+
+#. reqs: short for requirements
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:576
+msgid "Filter reqs… Type ? for help"
+msgstr ""
+
+#. iteration: the loop iteration number
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:197
+msgid "Iteration {$iteration}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangedFilesPanel.tsx:143
+msgid "Unpin file list"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:848
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:851
+msgid "Implementation details"
+msgstr ""
+
+#. Enter and Esc are keys
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:378
+msgid "Enter saves · Esc cancels"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:952
+msgid "Branch (the Manager's scope)"
+msgstr ""
+
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:124
+msgctxt "task phase"
+msgid "completed"
+msgstr ""
+
+#. reason: the network error, as reported
+#: webui/app/src/components/changes-sidebar/ui-actions.ts:309
+msgid "The server could not be reached ({$reason}). The change may not have been made; retrying is safe."
+msgstr ""
+
+#. session: a session ID
+#: webui/app/src/components/task-feed/FleetLaunchNotices.tsx:50
+msgid "session {$session}"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:189
+msgid "Failed to copy share URL."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:391
+msgctxt "AREQ stage"
+msgid "reviewed"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:29
+msgctxt "milestone change"
+msgid "changed"
+msgstr ""
+
+#. (@) is the filter shorthand
+#: webui/app/src/components/changes-sidebar/changes-query.ts:57
+msgid "Session working on it (@)"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:389
+msgctxt "AREQ stage"
+msgid "implemented"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:371
+msgid "AREQ title"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-query.ts:68
+msgid "Milestone id or title"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:84
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} milestone changed}}\n"
+"* {{{$count} milestones changed}}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:69
+msgid "The milestones file could not be read."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1179
+msgid "No changes in this category."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:609
+msgid "Approve"
+msgstr ""
+
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:118
+msgctxt "task phase"
+msgid "planning"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:170
+msgid "Sending to the Manager is not available"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:172
+msgctxt "branch stage"
+msgid "working"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:54
+msgctxt "changes tab"
+msgid "Code"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/spec-kinds.ts:125
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} file changed}}\n"
+"* {{{$count} files changed}}"
+msgstr ""
+
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:122
+msgctxt "task phase"
+msgid "review"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:577
+msgid "Filter requirements… Type ? for help"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:331
+msgid "Prose changes, no AREQ changed"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:439
+msgid "AREQ text"
+msgstr ""
+
+#. short for Implementation Details
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:66
+msgctxt "changes tab, short"
+msgid "Impl."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1124
+msgid "By initiative"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:587
+msgid "Filter code… Type ? for help"
+msgstr ""
+
+#. prompt: the draft task prompt
+#: webui/app/src/components/task-feed/TaskFeed.tsx:113
+msgid "Selected draft: {$prompt}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:446
+msgctxt "file status"
+msgid "deleted"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:579
+msgid "Filter specs… Type ? for help"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/FeatureCatalogRenderer.tsx:54
+msgctxt "feature catalog"
+msgid "Features"
+msgstr ""
+
+#. opens a spec document
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:703
+msgid "Open ›"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:137
+msgctxt "document view"
+msgid "Diff"
+msgstr ""
+
+#. an age in minutes, abbreviated
+#. an elapsed time in minutes, abbreviated
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:376
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:73
+msgid "{$minutes}m"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangedFilesPanel.tsx:143
+msgid "Pin file list"
+msgstr ""
+
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:120
+msgctxt "task phase"
+msgid "implementation"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:121
+msgid "Document view"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:141
+msgid "Inbox order"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1100
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1112
+msgid "Undelivered"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:186
+msgctxt "AREQ change"
+msgid "added"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:140
+msgid "No sessions match the selected filter."
+msgstr ""
+
+#. (!) is the filter shorthand for status
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:969
+msgid "Status (!)"
+msgstr ""
+
+#. category: a changes tab label
+#: webui/app/src/components/changes-sidebar/ChangesTabBar.tsx:264
+msgid "Changes category: {$category}"
+msgstr ""
+
+#. document: a spec file path
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:690
+msgid "Open {$document}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:385
+msgctxt "AREQ stage"
+msgid "approved"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:122
+msgid "Filter sessions by status"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:188
+msgctxt "AREQ change"
+msgid "modified"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:878
+msgid "Key source files"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:419
+msgid "Filter the changes"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:424
+msgctxt "milestone status"
+msgid "Completed"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:113
+msgid "All repos"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/milestones-source.ts:130
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} deliverable done}}\n"
+"* {{{$count} deliverables done}}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:80
+msgid "This session:"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-query.ts:65
+msgctxt "filter key"
+msgid "Repository"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:142
+msgid "No snapshot identifier is available for this task."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:390
+msgctxt "AREQ state"
+msgid "stuck"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:182
+msgid "Loading the document…"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangedFilesPanel.tsx:285
+msgid "Show the changed files"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeed.tsx:114
+msgid "Selected draft: New task"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ui-actions.ts:213
+msgid "The agent is writing this file right now. Nothing was changed; try again."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1054
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1055
+msgid "In this scope"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:128
+msgid "Show more"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1214
+msgid "Wide blast radius"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:582
+msgid "Filter details… Type ? for help"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:202
+msgctxt "a file to show"
+msgid "File"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:422
+msgctxt "milestone status"
+msgid "In progress"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:140
+msgctxt "sort order"
+msgid "Newest"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ui-actions.ts:229
+msgid "The session’s machine did not answer in time: the change may or may not have been made. Retrying is safe."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:956
+msgid "Group changes by"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:468
+msgctxt "expand text"
+msgid "more"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:654
+msgid "Regarding the whole AREQ"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1038
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1040
+msgid "Needs your approval"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangedFilesPanel.tsx:242
+msgid "No files match the current filters."
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:57
+msgid "Clipboard API is not available."
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:286
+msgid "Create URL"
+msgstr ""
+
+#. back to the list of spec documents
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:110
+msgid "Specs"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:69
+msgid "Clipboard copy command was rejected."
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:135
+msgid "Order the sessions"
+msgstr ""
+
+#. ids: a list of AREQ IDs
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:309
+msgid "Adds {$ids}"
+msgstr ""
+
+#. executor: an executor ID
+#: webui/app/src/components/task-feed/FleetLaunchNotices.tsx:45
+msgid "executor {$executor}"
+msgstr ""
+
+#. "agents" is a branch name
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:395
+msgctxt "AREQ stage"
+msgid "merged into agents"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:467
+msgid "Loading changes…"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:387
+msgctxt "AREQ stage"
+msgid "planned"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:959
+msgctxt "group by"
+msgid "Milestone"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:98
+msgid "Task filters"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:118
+msgid "This task does not have an AgentHarborFS branch or snapshot to share."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:442
+msgctxt "file status"
+msgid "added"
+msgstr ""
+
+#. reason: the error, as reported
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:189
+msgid "The document could not be loaded: {$reason}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/spec-document.ts:66
+msgid "not readable and the record has no patch"
+msgstr ""
+
+#. strategy: the loop type identifier
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:175
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$strategy} · {$count} session}}\n"
+"* {{{$strategy} · {$count} sessions}}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/registry.tsx:58
+msgid "The file was deleted by this session."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:420
+msgctxt "milestone status"
+msgid "Planned"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:328
+msgid "New spec file"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:271
+msgid "Share task"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:286
+msgid "Creating..."
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:161
+msgid "No tasks"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:330
+msgid "Spec file removed"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:321
+msgctxt "share scope"
+msgid "Branch"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:276
+msgid "Close share dialog"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:416
+msgctxt "verification status"
+msgid "Failing"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:753
+msgid "Tests by milestone"
+msgstr ""
+
+#. time: a compact age such as 3d or 5h
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:539
+msgid "{$time} in stage"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:426
+msgctxt "milestone status"
+msgid "Partially completed"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:26
+msgctxt "milestone change"
+msgid "new"
+msgstr ""
+
+#. prompt: the task prompt
+#: webui/app/src/components/task-feed/TaskFeed.tsx:121
+msgid "Selected task: {$prompt}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:455
+msgid "Changed files"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesTabBar.tsx:125
+msgctxt "changes sidebar tabs"
+msgid "Changes"
+msgstr ""
+
+#. now: the value the file has (a priority or status as written)
+#: webui/app/src/components/changes-sidebar/spec-renderers/catalog-edits.ts:233
+msgid "Changed after your edit was saved: the file has {$now} now."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:418
+msgctxt "verification status"
+msgid "Pending"
+msgstr ""
+
+#. phase: the task phase name
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:144
+msgid "Phase: {$phase}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangedFilesPanel.tsx:215
+msgid "no diff in the record"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:106
+msgid "Removed milestones"
+msgstr ""
+
+#. an elapsed time in seconds, abbreviated
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:70
+msgid "{$seconds}s"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ui-actions.ts:159
+msgid "The machine running this session cannot be reached. Nothing was changed."
+msgstr ""
+
+#. (!) is the filter shorthand
+#: webui/app/src/components/changes-sidebar/changes-query.ts:61
+msgid "AREQ stage, milestone or test status (!)"
+msgstr ""
+
+#. an elapsed time in hours and minutes, abbreviated
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:78
+msgid "{$hours}h {$remainder}m"
+msgstr ""
+
+#. an age in hours, abbreviated
+#. a duration in hours, abbreviated
+#. an elapsed time in hours, abbreviated
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:374
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:337
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:82
+msgid "{$hours}h"
+msgstr ""
+
+#. server: the connected server name
+#: webui/app/src/components/task-feed/FleetLaunchNotices.tsx:39
+msgid "Started on {$server}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/milestones-source.ts:138
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} deliverable added}}\n"
+"* {{{$count} deliverables added}}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:138
+msgctxt "document view"
+msgid "Source"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:58
+msgctxt "changes tab"
+msgid "Requirements"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:408
+msgid "Click to expand"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:135
+msgctxt "document view"
+msgid "Rendered"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/registry.tsx:75
+msgctxt "spec document kind"
+msgid "Feature catalog"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:53
+msgctxt "changes tab"
+msgid "Tests"
+msgstr ""
+
+#. status: an HTTP status code
+#: webui/app/src/components/changes-sidebar/ui-actions.ts:190
+msgid "The server answered {$status}."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:92
+msgid "Next steps:"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:400
+msgctxt "AREQ stage"
+msgid "shipped"
+msgstr ""
+
+#. details: how many were added, modified and deleted
+#: webui/app/src/components/changes-sidebar/spec-renderers/spec-kinds.ts:129
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} file changed: {$details}}}\n"
+"* {{{$count} files changed: {$details}}}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:398
+msgctxt "AREQ stage"
+msgid "landed on mainline"
+msgstr ""
+
+#: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:141
+msgid "No branch identifier is available for this task."
+msgstr ""
+
+#. numbers of verification entries in each state
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:762
+msgid "{$failing} failing · {$pending} pending · {$passing} passing · {$added} added by these changes"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/registry.tsx:100
+msgctxt "spec document kind"
+msgid "Text"
+msgstr ""
+
+#. ids: a list of AREQ IDs
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:311
+msgid "Changes {$ids}"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:711
+msgid "wide blast radius"
+msgstr ""
+
+#. Enter, Shift+Enter and Esc are keys
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:447
+msgid "Enter saves · Shift+Enter new line · Esc cancels"
+msgstr ""
+
+#. numbers of verification entries in each state
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:767
+msgid "{$failing} failing · {$pending} pending · {$passing} passing"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:174
+msgctxt "branch stage"
+msgid "waiting for review"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:948
+msgid "Group by"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:444
+msgctxt "file status"
+msgid "modified"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:52
+msgctxt "changes tab"
+msgid "Specs"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx:108
+msgid "Removed by this session"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/changes-vm.ts:430
+msgctxt "milestone status"
+msgid "Blocked"
+msgstr ""
+
+#: webui/app/src/components/task-feed/FleetLaunchNotices.tsx:46
+msgid "the server's choice"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/AreqCard.tsx:516
+msgctxt "an AREQ with no ID yet"
+msgid "new"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:1045
+msgid "No AREQ is waiting for your approval."
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/spec-renderers/milestones-source.ts:141
+msgctxt "milestone change"
+msgid "renamed"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:420
+msgid "Filter options"
+msgstr ""
+
+#: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:108
+msgctxt "no active session"
+msgid "none"
+msgstr ""
+
+#. (#) is the filter shorthand for branch
+#: webui/app/src/components/changes-sidebar/changes-query.ts:54
+msgid "Branch (#)"
+msgstr ""
+
+#: webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:960
+msgctxt "group by"
+msgid "Commit"
+msgstr ""
+
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:103
+msgid "Filter sessions by repository"
+msgstr ""

@@ -232,7 +232,7 @@ pub struct CommonAgentFlags {
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
     /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
-    /// Cursor (cloud-cursor). Gemini cloud variant is available as Jules.
+    /// Cursor (cloud-cursor).
     /// Errors for agents without cloud variants.
     #[arg(long)]
     pub cloud: bool,
@@ -1081,10 +1081,8 @@ impl CommonAgentFlags {
                 AgentSoftware::Codex => AgentSoftware::CloudCodex,
                 AgentSoftware::Copilot => AgentSoftware::CloudCopilot,
                 AgentSoftware::CursorCli => AgentSoftware::CloudCursor,
-                // Jules is the cloud variant of Gemini
-                AgentSoftware::Gemini => AgentSoftware::CloudJules,
                 other => anyhow::bail!(
-                    "--cloud is not supported for {}. Agents with cloud variants: Codex, Copilot, Cursor, Gemini (as Jules)",
+                    "--cloud is not supported for {}. Agents with cloud variants: Codex, Copilot, Cursor",
                     other.display_name()
                 ),
             }
@@ -1235,6 +1233,8 @@ impl CommonAgentFlags {
                 ..Default::default()
             },
             proxy_note: None,
+            agent_config_probed_version: Default::default(),
+            agent_config_experiment_flag: Default::default(),
             launch_prompt_recorder: None,
             notification_section_follow_up: None,
             adopted_session_row: None,
@@ -3249,11 +3249,17 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
-    fn cloud_flag_maps_gemini_to_jules() {
+    fn cloud_flag_errors_for_gemini() {
+        // Gemini has no cloud variant: the one it had was retired with the
+        // service (specs/Cloud-Environments.md, CENV-AREQ6).
         let mut flags = default_flags();
         flags.cloud = true;
-        let args = flags.into_agent_start_args(AgentSoftware::Gemini).unwrap();
-        assert_eq!(args.agent, AgentSoftware::CloudJules);
+        let Err(err) = flags.into_agent_start_args(AgentSoftware::Gemini) else {
+            panic!("--cloud on Gemini was accepted");
+        };
+        let err = err.to_string();
+        assert!(err.contains("--cloud is not supported for"), "{err}");
+        assert!(err.ends_with("Codex, Copilot, Cursor"), "{err}");
     }
 
     #[test]

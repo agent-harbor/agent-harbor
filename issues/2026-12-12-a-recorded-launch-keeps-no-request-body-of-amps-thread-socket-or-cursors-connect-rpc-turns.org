@@ -1,0 +1,94 @@
+#+TITLE: A recorded launch keeps no request body of Amp's thread socket or Cursor's Connect RPC turns
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-12
+  :resolved: 2026-12-15
+  :observed_in: arch (x86-64 Linux), agent-harbor =sac= at =9995ac788bef= (=origin/agents= =85f75290d06f= plus two local commits) and the SAC-M8 changes of 2026-12-12; Amp 0.0.1794369644, Cursor CLI 2026.11.10-731fb78
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=tee_request_record=, =release_plaintext_exchange=); =crates/ah-cli/tests/agent_config_sac_m8.rs= (=request_bodies=)
+  :END:
+
+* Observed
+
+  Since LRC-AREQ8 (=5659ebf3528a=, 2026-12-11) the capture writes its
+  per-request =plaintext/= files only when request fixtures are asked for,
+  and removes each exchange's files once its events went to a connected
+  recorder. Every SAC-M8 launch is recorded, so a run ends with an empty
+  =plaintext/= whatever it asks for (=.result/sac-m8-final/claude-1.log=,
+  run =af7ee8b5=: no =plaintext/=, a =requests.jsonl= of two metadata lines).
+
+  The matrix now asks for fixtures (=AH_REQUEST_FIXTURES=1=) and reads the
+  request log (=requests.jsonl=), which then keeps each inference request
+  whole. That covers the HTTP JSON wires and, with the 2026-12-12 change,
+  Codex's Responses WebSocket turns. It does not cover:
+
+  - *Amp*: its turns go over the thread-actor WebSocket
+    (=/actors/gateway/threadActor/websocket/=), which is not an inference
+    endpoint for the capture (=traffic_capture::inference_endpoint_family=),
+    so the request log gets no line at all (no =requests.jsonl= is written).
+  - *Cursor CLI*: its turn is =aiserver.v1.BidiService/BidiAppend=, a
+    gzip-coded protobuf, also not an inference endpoint; its request-log
+    lines are the analytics calls with ={}= bodies.
+
+  In the full matrix of 2026-12-12 (=.result/sac-m8-final/full-matrix.log=,
+  started 13:14:37Z, exit 100) both rows fail on "no captured request
+  carries the rule (SACM8RULE4K)" (Amp also "no model request was
+  captured"). On 2026-12-09 both passed, read from =plaintext/= (Amp's
+  marker was in exchange 0005, the socket; Cursor's in the =BidiAppend=
+  bodies, decoded from gzip and a hex payload field).
+
+* Expected
+
+  - =specs/LLM-Request-Capture.md= LRC-AREQ8, Observation: "the same session
+    with fixtures asked for keeps every request body in =requests.jsonl=,
+    byte for byte".
+  - SAC-M8 (=milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=)
+    asserts on the model request each installed agent sent, read from the
+    capture; =specs/Shared-Agent-Configuration/README.md= § SAC-M8.
+
+* Notes
+
+  - Not a harness defect: no record the capture keeps for a recorded launch
+    holds these bodies. HD-AREQ5's AHR traffic capture
+    (=record-llm-traffic-in-ahr=) stores Responses-WebSocket turns but no
+    other socket's frames, and no body that is not text after decoding, so
+    it covers neither row either. The stand-in's own request log does not
+    log Cursor's or Amp's model turns.
+  - A decision is needed (the operator decided LRC-AREQ8's open choices on
+    2026-12-10), for example: (a) with fixtures asked for, the request log
+    records every request to the agent's provider hosts, not only inference
+    endpoints, a body that is not JSON as bytes (e.g. base64); (b) with
+    fixtures asked for, the =plaintext/= writer keeps a recorded session's
+    exchanges (within the cap); (c) the matrix reports these two rows as not
+    checkable. Until then the two rows fail in the matrix, by name.
+
+* Resolution (2026-12-15, SAC-M8)
+
+  The operator chose (b) on 2026-12-13 (relayed by sac-mgr): "keep plaintext
+  when fixtures are on". LRC-AREQ8's "Recovery bodies only while a reader may
+  need them" now has the fixtures exception: a session with request fixtures
+  keeps its =plaintext/= files, within the cap, after the recorder has the
+  events (=specs/LLM-Request-Capture.md=). The files are written with the
+  redaction of § "Captured Data Model".
+
+  - =llm_api_proxy::capture_dir::launch_plaintext_artifacts= sets the
+    capture wrapper's writer: capped, and removing recorded exchanges only
+    when =--request-fixtures= was not given; =raw-tls-mitm-launch= calls it.
+  - Regression test:
+    =capture_dir_bounded::a_recorded_session_with_fixtures_keeps_its_redacted_plaintext=
+    (=crates/llm-api-proxy/tests/capture_dir_bounded.rs=): a recorded
+    session with fixtures keeps every request body and its heads carry the
+    =Authorization= marker, never the bearer; the same session without
+    fixtures removes them.
+  - The SAC-M8 harness reads the request log's bodies, then the =plaintext/=
+    bodies the log does not hold (=request_bodies= in
+    =crates/ah-cli/tests/agent_config_sac_m8.rs=, decoding gzip, zstd and
+    hex payloads as on 2026-12-09).
+  - Verified: the matrix on gpu-server-002, 2026-12-15 (=AH_SAC_M8_AGENTS=
+    every row but Copilot CLI; 30 run, 30 passed, exit 0; log
+    =gpu-server-002:~/sac-verify/logs-1215/matrix3.log=, evidence
+    =~/sac-verify/evidence-1215/matrix3/468c73e9-72d7-4848-9923-a7837f0b73d4/=).
+    Amp and Cursor CLI passed in all three tests. Amp's rule was in one of
+    its kept =plaintext/= bodies (it wrote no =requests.jsonl=); Cursor
+    CLI's was in its gzip-coded =BidiAppend= bodies.

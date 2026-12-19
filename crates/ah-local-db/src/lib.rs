@@ -15,6 +15,7 @@ pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
+pub mod captcha_ledger;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
@@ -58,6 +59,9 @@ pub mod executor_policy;
 pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+/// Extension setup plans and their operation records (VA-I4).
+pub mod extension_setup;
+pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fork_sessions;
 pub mod group_commit;
@@ -69,6 +73,8 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+/// Inbound agent policies (Inbound-Agent-Policies M0).
+pub mod inbound_policies;
 pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
@@ -96,6 +102,7 @@ pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod secret_file;
+pub mod session_connector_records;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
@@ -131,6 +138,8 @@ pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod voice_call_records;
+/// The voice endpoint registry (Voice-Apps.md § Pairing and signed requests).
+pub mod voice_endpoints;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -368,6 +377,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The captcha spend ledger on the server (AQ12).
+pub use captcha_ledger::{
+    CaptchaCapKind, CaptchaLedgerStore, CaptchaReservationRequest, CaptchaReserveOutcome,
+    CaptchaSettleOutcome, CaptchaSpend, CaptchaSuspension,
+};
 /// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
 pub use claude_reset_claims::{
     NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
@@ -443,6 +457,10 @@ pub use pending_drafts::{
 
 pub use approval_front_ends::{
     ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
+/// The fleet balance history: samples and waste events (FBAL-M4).
+pub use fleet_balance_history::{
+    BalanceRollupRow, BalanceSampleRow, FleetBalanceHistory, WasteRow,
 };
 /// The Fleet Balance remedies, their snoozes and standing rules (FBAL-M4).
 pub use fleet_remedies::{
@@ -650,6 +668,11 @@ pub use safety_action_store::{
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
 pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 
+pub use extension_setup::{ExtensionSetupStore, SetupPlanRow, SetupPlanState, SetupRecordRow};
+pub use session_connector_records::{
+    RecordInsert, SessionConnectorRecordContent, SessionConnectorRecordRow,
+    SessionConnectorRecordStore, SessionRegistrationTokenStore, TokenRegistration,
+};
 /// Agent Session Supervision M1 durable obligation, launch, claim, recovery,
 /// continuation, and executor-assignment persistence.
 pub use session_obligations::{
@@ -658,14 +681,14 @@ pub use session_obligations::{
     ContinuationAdmissionResult, ContinuationApproval, ContinuationEffectIds, ExecutionAdoption,
     ExecutionIdentity, ForkAdmission, HOSTED_SESSION_SUPERVISION_LEDGER_TABLES,
     InstructionConsumption, LaunchFence, LaunchFenceAbsenceProof, LaunchModelSelection,
-    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities, NewRecoveryEvidence, NewSessionObligation,
-    ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof, RecoveryAttempt,
-    RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch, RecoveryStatusUpdate,
-    RedactedLaunchCapsule, ReplacementAbsenceBoundary, ReplacementExecutionAbsence,
-    ReplacementRunnerRetirement, ReplacementStopConfirmation, RunnerReportRecording,
-    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
-    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
-    StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
+    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdRecording, NativeSessionIdentities,
+    NewRecoveryEvidence, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, ReplacementAbsenceBoundary,
+    ReplacementExecutionAbsence, ReplacementRunnerRetirement, ReplacementStopConfirmation,
+    RunnerReportRecording, RuntimePayloadClassification, SessionObligation,
+    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
+    StartEffects, StartPhase, StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
     WORKSPACE_RESERVATION_LEDGER_ENV, ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
@@ -689,6 +712,7 @@ pub use telemetry_badges::{
     PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
     badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
+pub use voice_endpoints::{PinOutcome, VoiceEndpointRow, VoiceEndpointStore};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue
@@ -736,7 +760,9 @@ pub use shards::{
 /// The explicit write-coordination mode of a deployment and one replica's
 /// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
-pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
+pub use daemon_channels::{
+    DaemonChannelOwner, DaemonChannelStore, HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES,
+};
 pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
 pub use restore_barriers::RestoreBarrierStore;
 

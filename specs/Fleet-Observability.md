@@ -629,6 +629,8 @@ introspection's. `server` is the catalog name (bounded by the catalog), and
 | `ah_hub_direct_sessions`                       | gauge       | `status`                                                                                  | hub       |
 | `ah_hub_direct_registrations_total`            | counter     | `outcome`, `reason`                                                                       | hub       |
 | `ah_hub_recording_appends_total`               | counter     | `outcome`, `reason`                                                                       | hub       |
+| `ah_hub_recording_appended_events_total`       | counter     | `kind` (session event kind, `undecoded`, or record type: `pty_data`, …)                   | hub       |
+| `ah_hub_recording_appended_event_bytes_total`  | counter     | `kind` (as above; agent event payload bytes)                                              | hub       |
 | `ah_hub_daemon_channels`                       | gauge       | —                                                                                         | hub       |
 | `ah_hub_daemon_channel_late_replies_total`     | counter     | `kind` (the request kind: `prompt`, `files`, `logs`, …)                                   | hub       |
 | `ah_hub_executors`                             | gauge       | `presence`                                                                                | hub       |
@@ -689,6 +691,16 @@ a collector's Prometheus exporter or remote write yields the names below
 unchanged.
 
 **Balance** (hub; daemon without a server):
+
+> **Note (2026-12-15, amended 2026-12-16):** FBAL-M4 implements part of this
+> table as chosen in
+> [Balance-Model.md → Interfaces, Metrics](Fleet-Balance/Balance-Model.md#interfaces),
+> choices of 2026-12-13, 2026-12-15 and 2026-12-16, which differ from this
+> section until it is reconciled: `ah_fleet_balance_waiting_on_operator` is
+> labelled `{pool}` only (the sum of the kinds), not `pool`, `kind`; only a
+> single-user hub renders the balance metrics, not a daemon without a server;
+> an unknown supply has no series; and a pool that disappears from the
+> snapshot has no series, rather than reading 0.
 
 | Metric                                       | Type      | Unit          | Labels                                                                      | HELP                                                                                                        |
 | -------------------------------------------- | --------- | ------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |

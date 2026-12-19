@@ -2261,6 +2261,7 @@ async fn e2e_kimi_code_key_check_reads_the_membership_answers_limit_headers() {
             status: 401,
             headers: Vec::new(),
             account: None,
+            body: None,
         }),
     });
     let refused = collector.collect(&account, &ctx()).await.expect_err("refused");

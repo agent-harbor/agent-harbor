@@ -8,6 +8,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { AdminDashboardPageView } from '../../pages/admin/AdminDashboardPageView';
 import { createAdminDashboardPageVM } from '../../pages/admin/admin-dashboard-page-vm';
@@ -17,7 +18,7 @@ export default function AdminDashboard() {
   const vm = createAdminDashboardPageVM(useAdminApi());
   return (
     <>
-      <Title>Dashboard - Agent Harbor Admin</Title>
+      <Title>{format(t`Dashboard - Agent Harbor Admin`)}</Title>
       <AdminDashboardPageView vm={vm} />
     </>
   );

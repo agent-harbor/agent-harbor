@@ -16,6 +16,7 @@ export const STAND_IN_FEEDBACK_TEMPLATES: Readonly<Record<string, string>> = {
   'fb-layout-variants': 'compare-designs',
   'fb-migration-confirm': 'confirm-diff-diagram',
   'fb-release-demo': 'notice-video',
+  'fb-log-retention': 'portable-decision',
 };
 
 /** The URL path the kit is served under in Storybook (the files of assets/feedback-kit/). */

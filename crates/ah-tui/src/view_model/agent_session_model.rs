@@ -137,12 +137,37 @@ pub struct OutputModal {
     pub body: String,
 }
 
+/// How many cards the last render showed in the timeline. Atomic so the view
+/// model stays `Sync` while the view records it through a shared reference;
+/// a clone copies the value.
+#[derive(Debug, Default)]
+struct ShownCards(std::sync::atomic::AtomicUsize);
+
+impl ShownCards {
+    fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self, cards: usize) {
+        self.0.store(cards, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Clone for ShownCards {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(self.get()))
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentSessionViewModel {
     title: String,
     activity: Vec<AgentActivityRow>,
     scroll: usize,
     viewport_rows: usize,
+    /// How many cards the last render showed in the timeline: what a screen
+    /// step (PageUp, PageDown) moves by ([`Self::screen_cards`]).
+    shown_cards: ShownCards,
     auto_follow: bool,
     fork_index: Option<usize>,
     show_fork_tooltip: bool,
@@ -305,6 +330,22 @@ pub struct AgentSessionViewModel {
     verbosity: u8,
     /// The groups the reader expanded, by their first member's index.
     expanded_groups: std::collections::HashSet<usize>,
+    /// The cards the reader opened in place (AAT-AREQ2), by row index.
+    opened_cards: std::collections::HashSet<usize>,
+    /// Each finished tool's output, by its execution id, for its card's body.
+    tool_outputs: std::collections::HashMap<String, String>,
+    /// The tasks the agent gave its sub-agents (a `Task`'s prompt, a
+    /// `spawn_agent`'s message): a recording also carries each as the
+    /// sub-agent's first user turn, which the native client shows on the
+    /// tool, not as the user's (AAT-AREQ5).
+    sub_agent_tasks: std::collections::HashSet<String>,
+    /// What a tool's card shows of its input before its output: a written
+    /// file, an edit's text, a sub-agent's task (AAT-AREQ4).
+    tool_previews: std::collections::HashMap<String, String>,
+    /// An instant of the view model's clock and the wall-clock time it
+    /// stands for, from which a card's header shows its time (`HH:MM`).
+    /// `None`: no card shows a time.
+    wall_anchor: Option<(std::time::Instant, std::time::SystemTime)>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -316,6 +357,9 @@ pub enum AgentSessionMouseAction {
     Expand(usize),
     /// Stop button on a running tool card
     Stop(usize),
+    /// Click on a card's header row: open or close the card in place
+    /// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ2).
+    ToggleCard(usize),
     /// Fork tooltip click between cards (target index represents insert position)
     ForkHere(usize),
     /// Footer switch affordance click — flip to the native SessionViewer TUI
@@ -409,6 +453,7 @@ impl AgentSessionViewModel {
             activity,
             scroll: 0,
             viewport_rows,
+            shown_cards: ShownCards::default(),
             auto_follow: true,
             fork_index: None,
             show_fork_tooltip: false,
@@ -457,6 +502,11 @@ impl AgentSessionViewModel {
             launch_prompt_notice: None,
             verbosity: initial_verbosity(),
             expanded_groups: Default::default(),
+            opened_cards: Default::default(),
+            tool_outputs: Default::default(),
+            sub_agent_tasks: Default::default(),
+            tool_previews: Default::default(),
+            wall_anchor: None,
         }
     }
 
@@ -710,8 +760,94 @@ impl AgentSessionViewModel {
         }
     }
 
+    /// Remove the user's card whose text is `content` (the newest such),
+    /// keeping every index-keyed state on the rows it was on.
+    fn drop_user_row(&mut self, content: &str) {
+        if content.is_empty() {
+            return;
+        }
+        let Some(at) = self.activity.iter().rposition(|row| {
+            matches!(row, AgentActivityRow::UserInput { content: text, .. } if text.trim() == content)
+        }) else {
+            return;
+        };
+        self.activity.remove(at);
+        let shift = |index: usize| if index > at { index - 1 } else { index };
+        self.opened_cards =
+            self.opened_cards.iter().filter(|i| **i != at).map(|i| shift(*i)).collect();
+        self.expanded_groups =
+            self.expanded_groups.iter().filter(|i| **i != at).map(|i| shift(*i)).collect();
+        self.selected = match self.selected {
+            Some(i) if i == at => None,
+            other => other.map(shift),
+        };
+        self.clamp_scroll();
+    }
+
     /// Process a raw SessionEvent (from ACP/SSE) and update the view model.
     pub fn handle_session_event(&mut self, event: &SessionEvent) -> bool {
+        // A tool's output, which its card's body shows (AAT-AREQ2, AAT-AREQ4:
+        // the native clients show it, not only its last line).
+        if let SessionEvent::ToolResult {
+            tool_name,
+            tool_execution_id,
+            tool_output,
+            ..
+        } = event
+        {
+            let body = tool_output_display(tool_name, tool_output);
+            if !body.trim().is_empty() {
+                let shown = match self.tool_previews.get(tool_execution_id) {
+                    Some(preview) => format!("{preview}\n{body}"),
+                    None => body,
+                };
+                self.tool_outputs.insert(tool_execution_id.clone(), shown);
+            }
+        }
+        if let SessionEvent::ToolUse {
+            tool_name,
+            tool_args,
+            tool_execution_id,
+            ..
+        } = event
+        {
+            if let Some(preview) = tool_input_preview(tool_name, tool_args) {
+                self.tool_outputs.insert(tool_execution_id.clone(), preview.clone());
+                self.tool_previews.insert(tool_execution_id.clone(), preview);
+            }
+            // A sub-agent's first turn the recording stamped before the
+            // tool that gave it is that tool's, not the user's.
+            for key in ["prompt", "message"] {
+                if let Some(task) = tool_args.get(key).and_then(|v| v.as_str()) {
+                    self.drop_user_row(task.trim());
+                }
+            }
+            for key in ["prompt", "message"] {
+                if let Some(task) = tool_args.get(key).and_then(|v| v.as_str()) {
+                    if !task.trim().is_empty() {
+                        self.sub_agent_tasks.insert(task.trim().to_string());
+                    }
+                }
+            }
+        }
+        if let SessionEvent::UserInput { content, .. } = event {
+            // A background task's notification is shown under its task, as
+            // Claude Code shows `Agent "…" finished` (AAT-AREQ5).
+            if let Some((tool_use_id, summary)) =
+                crate::view_model::task_execution::task_notification(content)
+            {
+                let output = self.tool_outputs.entry(tool_use_id).or_default();
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&summary);
+                return true;
+            }
+            // A sub-agent's task is shown on the tool that gave it.
+            if self.sub_agent_tasks.contains(content.trim()) {
+                return false;
+            }
+        }
         // Also handle ContextFiles events to populate the sidebar
         if let SessionEvent::ContextFiles {
             kind,
@@ -849,7 +985,7 @@ impl AgentSessionViewModel {
 
     pub fn scroll_down(&mut self, delta: usize) {
         self.clamp_scroll();
-        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.max_scroll();
         self.scroll = (self.scroll + delta).min(max_scroll);
         if self.scroll == max_scroll {
             self.auto_follow = true;
@@ -898,7 +1034,7 @@ impl AgentSessionViewModel {
     /// returns an empty range, and the viewport goes blank (the "overscroll"
     /// bug observed in Codex sessions).
     fn clamp_scroll(&mut self) {
-        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.max_scroll();
         if self.scroll > max_scroll {
             self.scroll = max_scroll;
         }
@@ -942,10 +1078,34 @@ impl AgentSessionViewModel {
         // member's index, which the view draws as the group's card.
         let display = self.display_indices();
         // Defensively clamp scroll to avoid empty ranges when activity shrank.
-        let max_scroll = display.len().saturating_sub(self.viewport_rows);
+        let max_scroll = display.len().saturating_sub(self.screen_cards());
         let scroll = self.scroll.min(max_scroll);
         let end = (scroll + self.viewport_rows).min(display.len());
         display[scroll..end].to_vec()
+    }
+
+    /// How many cards a screen step (PageUp, PageDown) moves by: the cards
+    /// the last render showed, or `viewport_rows` before a render reported
+    /// them. A card takes two terminal rows or more, so a step of
+    /// `viewport_rows` cards would skip the cards between two screens.
+    pub fn screen_cards(&self) -> usize {
+        match self.shown_cards.get() {
+            0 => self.viewport_rows.max(1),
+            shown => shown.min(self.viewport_rows).max(1),
+        }
+    }
+
+    /// Record how many cards the render just showed in the timeline area
+    /// (see [`Self::screen_cards`]). Called by the view with a shared
+    /// reference, as it renders from one.
+    pub fn record_shown_cards(&self, cards: usize) {
+        self.shown_cards.set(cards);
+    }
+
+    /// The largest scroll offset: one screen of cards from the end, so the
+    /// screen steps reach every card.
+    fn max_scroll(&self) -> usize {
+        self.display_len().saturating_sub(self.screen_cards())
     }
 
     /// How many rows the presentation shows: what the scroll counts.
@@ -1012,6 +1172,13 @@ impl AgentSessionViewModel {
         self.verbosity
     }
 
+    /// Set the presentation level (AFP-AREQ4), clamped to the levels there are.
+    pub fn set_verbosity(&mut self, level: u8) {
+        let count = crate::view_model::activity_presentation::level_count().max(1);
+        self.verbosity = level.min(count - 1);
+        self.expanded_groups.clear();
+    }
+
     /// `keys:cycle-verbosity`: Summary, Default, Detailed, Everything, again.
     pub fn cycle_verbosity(&mut self) {
         let count = crate::view_model::activity_presentation::level_count().max(1);
@@ -1032,6 +1199,81 @@ impl AgentSessionViewModel {
             self.expanded_groups.insert(group.first);
         }
         true
+    }
+
+    /// The output of the tool execution `id`, when it finished with some.
+    pub fn tool_output(&self, id: &str) -> Option<&str> {
+        self.tool_outputs.get(id).map(String::as_str)
+    }
+
+    /// Whether the card of row `index` is open (AAT-AREQ2).
+    pub fn is_card_open(&self, index: usize) -> bool {
+        self.opened_cards.contains(&index)
+    }
+
+    /// Open the card of row `index` in place, or close it if open; a
+    /// collapsed group's card opens as its members (AFP-AREQ1). Returns
+    /// whether the card is open afterwards.
+    pub fn toggle_card(&mut self, index: usize) -> bool {
+        if self.toggle_group_of(index) {
+            return self.group_of(index).is_some_and(|group| group.expanded);
+        }
+        if !self.opened_cards.remove(&index) {
+            self.opened_cards.insert(index);
+            return true;
+        }
+        false
+    }
+
+    /// Collapse the expanded group that holds row `index`; returns whether
+    /// one was expanded.
+    pub fn collapse_group_at(&mut self, index: usize) -> bool {
+        match self.group_of(index) {
+            Some(group) if group.expanded => self.expanded_groups.remove(&group.first),
+            _ => false,
+        }
+    }
+
+    /// Open every card and expand every group: the whole session at once,
+    /// as the information-parity proof reads it
+    /// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ4).
+    pub fn open_all_cards(&mut self) {
+        use crate::view_model::activity_presentation::PresentedRow;
+        for row in self.presented_rows() {
+            if let PresentedRow::Group(group) = row {
+                self.expanded_groups.insert(group.first);
+            }
+        }
+        self.opened_cards.extend(0..self.activity.len());
+    }
+
+    /// Close the card of row `index`; returns whether it was open.
+    pub fn close_card(&mut self, index: usize) -> bool {
+        self.opened_cards.remove(&index)
+    }
+
+    /// Anchor the cards' times: `at` on the view model's clock is the
+    /// wall-clock `wall`. A replay anchors its recording's first record.
+    pub fn set_wall_anchor(&mut self, at: std::time::Instant, wall: std::time::SystemTime) {
+        self.wall_anchor = Some((at, wall));
+    }
+
+    /// Whether the cards' times are anchored ([`Self::set_wall_anchor`]).
+    pub fn has_wall_anchor(&self) -> bool {
+        self.wall_anchor.is_some()
+    }
+
+    /// The time `HH:MM` (local) an instant of the view model's clock stands
+    /// for; `None` without a wall anchor.
+    pub fn wall_time_label(&self, at: std::time::Instant) -> Option<String> {
+        let (anchor, wall) = self.wall_anchor?;
+        let time = if at >= anchor {
+            wall.checked_add(at - anchor)?
+        } else {
+            wall.checked_sub(anchor - at)?
+        };
+        let local: chrono::DateTime<chrono::Local> = time.into();
+        Some(local.format("%H:%M").to_string())
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &AgentActivityRow> {
@@ -1752,6 +1994,13 @@ impl AgentSessionViewModel {
                     action: ControlAction::Stop,
                 })
             }
+            ToggleCard(idx) => {
+                self.selected = Some(idx);
+                self.auto_follow = false;
+                self.focus = FocusArea::Timeline;
+                self.toggle_card(idx);
+                Some(AgentSessionMsg::RedrawRequested)
+            }
             ForkHere(idx) => {
                 self.set_fork_index(Some(idx));
                 self.show_fork_tooltip = true;
@@ -1916,7 +2165,7 @@ impl AgentSessionViewModel {
         &mut self,
         key: ratatui::crossterm::event::KeyEvent,
     ) -> Option<AgentSessionMsg> {
-        use ratatui::crossterm::event::KeyCode;
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
         // The sudo approval dialog (M4) takes priority over all other input
         // while present: route every key into it. A final decision emits a
@@ -1997,6 +2246,32 @@ impl AgentSessionViewModel {
                 _ => {
                     // Fall through to normal key handling for special keys
                 }
+            }
+        }
+
+        // On the timeline, `Space` opens or closes the selected card as
+        // `Enter` does, and `y` copies it (AAT-AREQ1, AAT-AREQ2).
+        if matches!(self.focus, FocusArea::Timeline | FocusArea::Control(_))
+            && !self.search_active
+            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        {
+            match key.code {
+                KeyCode::Char(' ') => {
+                    if let Some(idx) = self.selected {
+                        self.auto_follow = false;
+                        self.toggle_card(idx);
+                        return Some(AgentSessionMsg::RedrawRequested);
+                    }
+                }
+                KeyCode::Char('y') => {
+                    if let Some(idx) = self.selected {
+                        return Some(AgentSessionMsg::ActivateControl {
+                            index: idx,
+                            action: ControlAction::Copy,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -2095,39 +2370,24 @@ impl AgentSessionViewModel {
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ScrollDownOneScreen => {
-                self.scroll_down(self.viewport_rows.max(1));
-                self.move_selection_down(self.viewport_rows.max(1));
+                self.scroll_down(self.screen_cards());
+                self.move_selection_down(self.screen_cards());
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ScrollUpOneScreen => {
                 self.auto_follow = false;
-                self.scroll_up(self.viewport_rows.max(1));
-                self.move_selection_up(self.viewport_rows.max(1));
+                self.scroll_up(self.screen_cards());
+                self.move_selection_up(self.screen_cards());
                 Some(AgentSessionMsg::RedrawRequested)
             }
-            KeyboardOperation::MoveToNextField => {
+            // The cards have no control box (AAT-AREQ1): `Tab` moves between
+            // the timeline and the Instructions Card, when it is shown.
+            KeyboardOperation::MoveToNextField | KeyboardOperation::MoveToPreviousField => {
                 self.focus = match self.focus {
-                    FocusArea::Timeline => FocusArea::Control(ControlFocus::Copy),
-                    FocusArea::Control(ControlFocus::Copy) => {
-                        FocusArea::Control(ControlFocus::Expand)
+                    FocusArea::Timeline | FocusArea::Control(_) if self.show_task_entry => {
+                        FocusArea::Instructions
                     }
-                    FocusArea::Control(ControlFocus::Expand) => FocusArea::Instructions,
-                    FocusArea::Control(ControlFocus::Stop) => {
-                        FocusArea::Control(ControlFocus::Copy)
-                    }
-                    FocusArea::Instructions => FocusArea::Timeline,
-                };
-                Some(AgentSessionMsg::RedrawRequested)
-            }
-            KeyboardOperation::MoveToPreviousField => {
-                self.focus = match self.focus {
-                    FocusArea::Timeline => FocusArea::Instructions,
-                    FocusArea::Instructions => FocusArea::Control(ControlFocus::Expand),
-                    FocusArea::Control(ControlFocus::Expand) => {
-                        FocusArea::Control(ControlFocus::Copy)
-                    }
-                    FocusArea::Control(ControlFocus::Copy)
-                    | FocusArea::Control(ControlFocus::Stop) => FocusArea::Timeline,
+                    _ => FocusArea::Timeline,
                 };
                 Some(AgentSessionMsg::RedrawRequested)
             }
@@ -2163,9 +2423,14 @@ impl AgentSessionViewModel {
                     }
                 }
                 match self.focus {
-                    FocusArea::Control(focus) => self.build_control_activation(focus),
-                    FocusArea::Timeline => {
-                        self.focus = FocusArea::Control(ControlFocus::Copy);
+                    // `Enter` on the selected card opens it in place, or
+                    // closes it (AAT-AREQ2).
+                    FocusArea::Control(_) | FocusArea::Timeline => {
+                        if let Some(idx) = self.selected {
+                            self.focus = FocusArea::Timeline;
+                            self.auto_follow = false;
+                            self.toggle_card(idx);
+                        }
                         Some(AgentSessionMsg::RedrawRequested)
                     }
                     FocusArea::Instructions => Some(AgentSessionMsg::TaskEntry(
@@ -2182,6 +2447,13 @@ impl AgentSessionViewModel {
                 if self.search_active {
                     self.cancel_search_mode();
                     return Some(AgentSessionMsg::RedrawRequested);
+                }
+                // `Escape` closes the selected card when it is open
+                // (AAT-AREQ2), before it leaves the view.
+                if let Some(idx) = self.selected {
+                    if self.close_card(idx) || self.collapse_group_at(idx) {
+                        return Some(AgentSessionMsg::RedrawRequested);
+                    }
                 }
                 Some(AgentSessionMsg::QuitRequested)
             }
@@ -2256,17 +2528,6 @@ impl AgentSessionViewModel {
         key: ratatui::crossterm::event::KeyEvent,
     ) -> Option<KeyboardOperation> {
         self.resolve_operation(key)
-    }
-
-    fn build_control_activation(&self, focus: ControlFocus) -> Option<AgentSessionMsg> {
-        self.selected.map(|idx| AgentSessionMsg::ActivateControl {
-            index: idx,
-            action: match focus {
-                ControlFocus::Copy => ControlAction::Copy,
-                ControlFocus::Expand => ControlAction::Expand,
-                ControlFocus::Stop => ControlAction::Stop,
-            },
-        })
     }
 
     fn row_text(row: &AgentActivityRow) -> String {
@@ -2656,4 +2917,73 @@ mod presentation_navigation_tests {
         assert_eq!(model.selected, Some(42));
         assert_eq!(model.visible_indices(), vec![21, 22, 42]);
     }
+}
+
+/// A tool's output as its card shows it: without the framing an agent puts
+/// around a command's output (Codex's `Chunk ID:` … `Output:` header), and at
+/// most 400 lines.
+/// What a tool's card shows of its input before its output, as the native
+/// clients show it (AAT-AREQ4): a written file's lines, numbered (Claude
+/// Code's `Write`); an edit's removed and added text (`Edit`); a sub-agent's
+/// whole task (Claude Code's `Task`, Codex's `spawn_agent`).
+pub fn tool_input_preview(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| args.get(key).and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty());
+    match tool_name {
+        "Write" => text("content").map(|content| {
+            content
+                .lines()
+                .enumerate()
+                .map(|(i, line)| format!("{}\t{line}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        "Edit" => {
+            let old = text("old_string").unwrap_or_default();
+            let new = text("new_string")?;
+            let mut lines: Vec<String> = old.lines().map(|line| format!("- {line}")).collect();
+            lines.extend(new.lines().map(|line| format!("+ {line}")));
+            Some(lines.join("\n"))
+        }
+        "Task" | "Agent" => text("prompt").map(|prompt| prompt.trim_end().to_string()),
+        "spawn_agent" => text("message").map(|message| message.trim_end().to_string()),
+        _ => None,
+    }
+}
+
+/// A tool's output as its card shows it: [`tool_output_body`], except that
+/// the recorder's own `protocol tool result accepted for snapshot`
+/// acknowledgement is no output, and a Codex `spawn_agent`'s JSON reply reads
+/// as Codex shows it, `Spawned <id> (<nickname>)`.
+pub fn tool_output_display(tool_name: &str, output: &str) -> String {
+    if output.trim() == "protocol tool result accepted for snapshot" {
+        return String::new();
+    }
+    if tool_name == "spawn_agent" {
+        if let Ok(reply) = serde_json::from_str::<serde_json::Value>(output.trim()) {
+            if let Some(id) = reply.get("agent_id").and_then(|v| v.as_str()) {
+                return match reply.get("nickname").and_then(|v| v.as_str()) {
+                    Some(nickname) => format!("Spawned {id} ({nickname})"),
+                    None => format!("Spawned {id}"),
+                };
+            }
+        }
+    }
+    tool_output_body(output)
+}
+
+pub fn tool_output_body(output: &str) -> String {
+    const MAX_LINES: usize = 400;
+    let lines: Vec<&str> = output.lines().collect();
+    let framed = lines.first().is_some_and(|first| first.trim_start().starts_with("Chunk ID:"));
+    let start = if framed {
+        lines.iter().position(|line| line.trim() == "Output:").map_or(0, |at| at + 1)
+    } else {
+        0
+    };
+    lines[start.min(lines.len())..]
+        .iter()
+        .take(MAX_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
 }

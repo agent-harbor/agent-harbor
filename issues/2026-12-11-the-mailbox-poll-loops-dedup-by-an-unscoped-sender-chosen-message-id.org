@@ -1,0 +1,59 @@
+#+TITLE: The Email Channel's mailbox poll loops deduplicate by the sender-chosen Message-ID, unscoped by install, and keep the claim when a dispatch fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc
+  :area: crates/ah-rest-server/src/email_inbound.rs
+  :END:
+
+* Observed
+
+  =spawn_mailbox_poll_loop= and =run_one_poll_cycle= claim
+  =chat_webhook_deliveries= with the message's own =Message-ID= as the
+  delivery id (the table's whole primary key), before dispatching, and never
+  release the claim. The =Message-ID= is chosen by whoever sends the mail.
+  So a message that arrives first with a given =Message-ID= — a forged one,
+  in any install's mailbox — makes every later message with that id be
+  marked seen and never dispatched, in every install; one message copied to
+  two tenants' bot mailboxes reaches only the first; and a dispatch that
+  fails after the claim is never retried.
+
+  The relay webhook's path (=dispatch_raw_email=) no longer does this: it
+  keys the claim by install and the SHA-256 of the raw message, and
+  releases it when the dispatch fails.
+
+  The poll loops' keys also share one namespace with the relay webhook's
+  (=email-relay:<install>:sha256:…= and =email-relay:<install>:message-id:…=):
+  a polled message whose =Message-ID= is =<email-relay:7:sha256:…>= claims
+  exactly the key a relay delivery of install 7 would claim, and the relay
+  then takes that delivery for a duplicate. Prefixing the poll keys (for
+  example =email-poll:=) was considered and not done in passing: the keys
+  are live dedup state, and a message a poll loop has dispatched but left
+  unseen (a successful dispatch to an agent does not mark it seen) would be
+  dispatched again under the new key after the upgrade. The fix belongs
+  with the rekeying above, which has the same migration question.
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Delivery
+  dedup" (proposed 2026-12-11) describes the relay webhook only. Not
+  specified for the poll loops. Proposed: the same rule — a key no other
+  message can take, scoped by install, released on failure.
+
+* Evidence
+
+  Inferred from the code: both loops build =dedup_key= from
+  =parsed.message_id= and call =record_if_new= before =dispatch=.
+
+* Suggested direction
+
+  Route both loops through =dispatch_verified_email= with the relay's key
+  (or the IMAP UID plus UIDVALIDITY, scoped by install). The cutover
+  guide's § 4.3 query, which looks the delivery up by its =Message-ID=, has
+  to change with it.
+
+* Related
+
+  =issues/2026-12-11-the-mailgun-token-store-is-per-process-so-a-replay-to-another-replica-is-accepted.org=.

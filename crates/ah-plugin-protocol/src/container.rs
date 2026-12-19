@@ -26,6 +26,7 @@ use crate::messages::{
     BoxSize, ContributionEventParams, ContributionOpenParams, ContributionResizeParams,
     EventPayload,
 };
+use crate::palette::{ColorDepth, Glyphs, PluginTheme, ThemeBase};
 use serde_json::{Map, Value};
 
 /// One open panel contribution and its current host-allocated box.
@@ -64,11 +65,14 @@ pub struct PanelContainer {
     focus: usize,
     scope: Scope,
     time_range: String,
-    theme: String,
+    theme: PluginTheme,
 }
 
 impl PanelContainer {
     /// Create a container occupying `area`, with initial scope/time-range/theme.
+    /// `theme` names the base (`"light"` is light, anything else dark); the
+    /// rung and glyphs start at `truecolor` and `unicode` until
+    /// [`set_theme`](Self::set_theme) says otherwise.
     pub fn new(
         area: Rect,
         scope: Scope,
@@ -81,7 +85,11 @@ impl PanelContainer {
             focus: 0,
             scope,
             time_range: time_range.into(),
-            theme: theme.into(),
+            theme: PluginTheme {
+                base: ThemeBase::from_name(&theme.into()),
+                depth: ColorDepth::TrueColor,
+                glyphs: Glyphs::Unicode,
+            },
         }
     }
 
@@ -124,7 +132,7 @@ impl PanelContainer {
             box_size,
             scope: Some(self.scope.as_str().to_string()),
             time_range: Some(self.time_range.clone()),
-            theme: Some(self.theme.clone()),
+            theme: Some(self.theme.base.as_str().to_string()),
             session: None,
             view: None,
             extra: Map::new(),
@@ -224,11 +232,12 @@ impl PanelContainer {
         self.broadcast("timeRange", "timeRange", Value::String(tr))
     }
 
-    /// Change the container theme, delivering a `theme` event to all panels.
-    pub fn set_theme(&mut self, theme: impl Into<String>) -> Vec<ContributionEventParams> {
-        let t = theme.into();
-        self.theme = t.clone();
-        self.broadcast("theme", "theme", Value::String(t))
+    /// Change the container theme, delivering a `theme` event to all panels,
+    /// with the value `{ base, depth, glyphs }`
+    /// (`specs/Design-System/UI-Kit.md` § "`ah-tui-kit`: the TUI side").
+    pub fn set_theme(&mut self, theme: PluginTheme) -> Vec<ContributionEventParams> {
+        self.theme = theme;
+        self.broadcast("theme", "theme", theme.to_value())
     }
 
     /// The current scope.
@@ -241,9 +250,9 @@ impl PanelContainer {
         &self.time_range
     }
 
-    /// The current theme.
-    pub fn theme(&self) -> &str {
-        &self.theme
+    /// The current theme: its base, rung and glyph set.
+    pub fn theme(&self) -> PluginTheme {
+        self.theme
     }
 
     /// Deliver an event of `event_type` (with `name`/`value`) to every open panel.

@@ -22,7 +22,6 @@ use crate::{acp::AcpGateway, config::ServerConfig, error::ServerError};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::HeaderValue,
     middleware::from_fn,
     routing::{delete, get, patch, post, put},
 };
@@ -204,6 +203,19 @@ pub struct Server {
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
 }
 
+/// Keeps the chat-bot supervisor alive for as long as the server serves.
+/// Dropping it (when `serve` ends) aborts the supervisor's workers.
+enum BotSupervisorGuard {
+    /// Started before `serve` (a real-hosted deployment), or not at all.
+    Started {
+        _handle: Option<ah_bot_manager::BotSupervisorHandle>,
+    },
+    /// Starting, or started, in a task beside `serve`, which holds the handle.
+    Starting {
+        _task: crate::channel_inbound::AbortOnDrop,
+    },
+}
+
 /// A server that has been bound to a socket but not yet started serving.
 ///
 /// This intermediate state allows callers to discover the actual bound address
@@ -244,9 +256,9 @@ pub struct BoundServer {
     session_tokens: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
     app: Router,
     acp_gateway: Option<AcpGateway>,
-    /// Supervisor handle started right before `serve()` begins so its
-    /// per-bot workers have the freshly-bound REST server already up.
-    bot_supervisor: Option<ah_bot_manager::BotSupervisorHandle>,
+    /// The chat-bot supervisor ([`BotSupervisorGuard`]), started once the
+    /// listener is bound so its per-bot workers reach a live REST server.
+    bot_supervisor: BotSupervisorGuard,
     /// Phase S.4 follow-on: handle on the AppState slot holding the
     /// Scheduled-Tasks Runner's `shutdown_tx`.  Cloned from the
     /// upstream [`Server::pending_state`] at bind time so the
@@ -571,6 +583,17 @@ impl Server {
         if start_unported_global_supervisors && state.email_dispatcher.is_none() {
             state.email_dispatcher =
                 Some(crate::email_inbound::production_email_dispatcher(&state));
+        }
+
+        // Email Channel relay webhooks validate their install's relay secret
+        // on every request and refuse a weak one; say so at start-up, so an
+        // operator finds such an install before its mail waits at the
+        // provider. A log only: it never blocks start-up.
+        {
+            let installs = Arc::clone(&state.chat_org_installs);
+            tokio::spawn(async move {
+                crate::handlers::email_relay::log_unusable_relay_installs(&installs).await;
+            });
         }
 
         if start_unported_global_supervisors {
@@ -1267,15 +1290,23 @@ impl Server {
             },
         );
         let compression = compression_layer();
+        // CORS answers only the origins the Origin check accepts from another
+        // origin (crate::host_guard::origin_policy: the configured origins,
+        // and any loopback one with `enable_cors`), so no preflight from a
+        // foreign page succeeds.
+        let cors_origins = std::sync::Arc::new(crate::host_guard::origin_policy(config));
+        let allowed_origin = tower_http::cors::AllowOrigin::predicate(move |origin, _parts| {
+            origin.to_str().is_ok_and(|origin| cors_origins.accepts_listed(origin))
+        });
         let cors = {
             if config.enable_cors {
-                CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
+                CorsLayer::new()
+                    .allow_origin(allowed_origin)
+                    .allow_methods(Any)
+                    .allow_headers(Any)
             } else {
                 CorsLayer::new()
-                    .allow_origin(vec![
-                        HeaderValue::from_static("http://localhost:3000"),
-                        HeaderValue::from_static("http://127.0.0.1:3000"),
-                    ])
+                    .allow_origin(allowed_origin)
                     .allow_methods([
                         axum::http::Method::GET,
                         axum::http::Method::POST,
@@ -1431,6 +1462,12 @@ impl Server {
             app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
         }
 
+        // The JSON-body routes that read a raw body refuse any other media
+        // type (crate::json_body_guard), whatever the request's origin.
+        app = app.layer(axum::middleware::from_fn(
+            crate::json_body_guard::json_body_guard,
+        ));
+
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
         // forced-RLS hosted serving cell) onto the assembled app, then wrap the
         // WHOLE app with the M15-G1 front-door layer. The platform router's
@@ -1461,8 +1498,20 @@ impl Server {
             // return-target. The return-target signing key is DERIVED from the JWT
             // secret (validated non-empty above) via the front-door KDF, so no
             // separate secret needs provisioning.
+            // The Origin check (crate::host_guard; a multi-tenant deployment
+            // has no Host check): a WebUI cookie is an ambient credential.
+            // Inside the front door, which redirects alias hosts first.
+            app = crate::host_guard::guard(app, config);
             let front_door = hosted_front_door_config(config);
             app = ah_platform_api::front_door::front_door_layer(front_door, app);
+        } else {
+            // Every listener serving this application (REST, TLS, the
+            // token-only session listener) of a single-user server refuses a
+            // host it does not answer to, and a browser request from another
+            // origin, before any route or other middleware
+            // (crate::host_guard; a multi-tenant deployment's front door owns
+            // its host policy).
+            app = crate::host_guard::guard(app, config);
         }
 
         app
@@ -1582,6 +1631,16 @@ impl Server {
                 "/manager/urgent-calls/:call_id/respond",
                 post(handlers::voice_rings::respond_urgent_call),
             )
+            // The inbox voice mode (VCP-M1f; `crate::voice_inbox_mode`).
+            .route(
+                "/voice/inbox-mode",
+                post(handlers::voice_inbox_mode::start_inbox_mode)
+                    .delete(handlers::voice_inbox_mode::stop_inbox_mode),
+            )
+            .route(
+                "/manager/inbox-items/:item_id/brief",
+                get(handlers::voice_inbox_mode::get_inbox_item_brief),
+            )
             .route("/voice/rings", get(handlers::voice_rings::list_rings))
             .route(
                 "/voice/call-records",
@@ -1596,6 +1655,32 @@ impl Server {
             .route(
                 "/voice/surfaces/:surface_id",
                 put(handlers::voice_rings::declare_surface),
+            )
+            // Voice endpoint pairing and the registry (VA-I1; Voice-Apps.md §
+            // "Pairing and signed requests"). The endpoint's own two routes
+            // bypass tenant resolution (`is_endpoint_request`).
+            .route(
+                handlers::voice_endpoints::PAIRINGS_ROUTE,
+                post(handlers::voice_endpoints::start_pairing)
+                    .get(handlers::voice_endpoints::list_pairings),
+            )
+            .route(
+                handlers::voice_endpoints::PAIRING_ROUTE,
+                get(handlers::voice_endpoints::pairing_status)
+                    .delete(handlers::voice_endpoints::cancel_pairing),
+            )
+            .route(
+                handlers::voice_endpoints::CONFIRM_ROUTE,
+                post(handlers::voice_endpoints::confirm_pairing),
+            )
+            .route(
+                handlers::voice_endpoints::ENDPOINTS_ROUTE,
+                get(handlers::voice_endpoints::list_endpoints),
+            )
+            .route(
+                handlers::voice_endpoints::ENDPOINT_ROUTE,
+                patch(handlers::voice_endpoints::update_endpoint)
+                    .delete(handlers::voice_endpoints::unpair_endpoint),
             )
             // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
             .route(
@@ -1696,6 +1781,20 @@ impl Server {
             .route(
                 "/extensions/:name/grants/revoke",
                 post(handlers::extension_install::revoke_grant),
+            )
+            // An Extension's setup plan (VA-I4; Extensions.md § "The setup
+            // plan and its operations").
+            .route(
+                handlers::extension_setup::PLANS_ROUTE,
+                post(handlers::extension_setup::submit_plan),
+            )
+            .route(
+                handlers::extension_setup::APPLY_ROUTE,
+                post(handlers::extension_setup::apply_operation),
+            )
+            .route(
+                handlers::extension_setup::SETUP_ROUTE,
+                get(handlers::extension_setup::get_setup),
             )
             // Extension management (EX5): info, remove, publish.
             .route(
@@ -2142,6 +2241,11 @@ impl Server {
             // registers so its handoffs' views can be served the same way
             // (`crate::handoff_hosts`, "A person's terminal command").
             .merge(terminal_handoff_host_routes())
+            // The captcha ledger (Browser-Command.md § "Solving a captcha",
+            // step 5): the daemon's browser helpers reserve and settle here,
+            // attested by their registration's key; an administrator
+            // re-enables a suspended solver.
+            .merge(captcha_ledger_routes())
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
             .route(
@@ -2536,6 +2640,13 @@ impl Server {
                 post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
             )
             .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            // M8 E2b: a session's launcher registers the session's connector
+            // record, authenticated by the single-use registration token in
+            // its body alone (tenant-exempt; 404 on a multi-tenant server).
+            .route(
+                handlers::session_connector_records::ROUTE,
+                post(handlers::session_connector_records::register_session_connector_record),
+            )
             .route(
                 "/proposals/:id/approve",
                 post(handlers::proposals::approve_proposal),
@@ -2764,6 +2875,12 @@ impl Server {
                 "/sessions/:id/prompt",
                 post(crate::manager_consent::guarded::prompt_session),
             )
+            // An operator's tool appends a pointer to the session's channel,
+            // without a turn (ANC-AREQ8).
+            .route(
+                "/sessions/:id/notifications",
+                post(handlers::session_notifications::notify_session),
+            )
             .route(
                 "/sessions/:id/delivery-operations/:operation_id",
                 get(handlers::sessions::get_session_delivery),
@@ -2911,6 +3028,17 @@ impl Server {
             .route(
                 "/sessions/:id/commands/:command_id/pty",
                 get(handlers::session_commands::stream_pty),
+            )
+            // Anti-Halting Interactive Subprocess Terminal UI: list backgrounded
+            // subprocesses and attach a bidirectional WebSocket terminal
+            // (reusing the exact JSON/binary protocol of `/sessions/:id/terminal`).
+            .route(
+                "/sessions/:id/subprocesses",
+                get(handlers::session_commands::list_subprocesses),
+            )
+            .route(
+                "/sessions/:id/subprocesses/:command_id/terminal",
+                get(handlers::session_commands::stream_subprocess_terminal),
             )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
@@ -4003,6 +4131,10 @@ impl Server {
             // or a scripted source). Paths are
             // `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
             .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
+            .route(
+                "/fleet/balance/history",
+                get(handlers::fleet_balance::get_balance_history),
+            )
             .route("/fleet/events", get(handlers::fleet_balance::fleet_events))
             // Fleet Balance remedies (Remedies.md § REST; FBAL-M4): the
             // list, one record and its dismissal. Accept is FBAL-M5's.
@@ -4296,6 +4428,17 @@ impl Server {
             .merge(matrix_appservice_routes)
             .merge(permalink_routes)
             .nest("/", openapi_routes);
+
+        // `GET /metrics`: this server's `ah_build_info` series, on a server
+        // that names its component (the per-user daemon;
+        // `ServerConfig::build_info_component`). A hub serves its metrics on
+        // the separate `--metrics-listen` listener instead.
+        if let Some(component) = config.build_info_component {
+            router = router.route(
+                "/metrics",
+                get(move || async move { handlers::health::build_info_metrics(component) }),
+            );
+        }
 
         // Notification-Routing A.1: prepare the sub-router; it is merged
         // into the main router after `with_state(state)` below (it is
@@ -4676,6 +4819,38 @@ impl Server {
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
+        //
+        // Its start scans the channels table. Everywhere but a real-hosted
+        // deployment it runs beside `serve` instead of before it: the
+        // daemon publishes its PID file without waiting for `serve`, and
+        // while that query waited on a busy database (a daemon recorded
+        // under a tracer) the REST port accepted connections and answered
+        // none, not even `GET /api/v1/healthz`, which reads no database. A
+        // start failure there only disables the chat dispatcher, as it did.
+        // A real-hosted deployment refuses to start without its workers, so
+        // it still awaits the scan here.
+        if !is_real_hosted(&self.config) {
+            let config = self.config.clone();
+            let state = self.pending_state.clone();
+            let handler = self.pending_handler.clone();
+            let starting = tokio::spawn(async move {
+                // Never `Err` off real-hosted: a failure is logged, `None`.
+                let supervisor =
+                    start_bot_supervisor_from_state(&config, &state, handler).await.ok().flatten();
+                // Held until `serve` ends and aborts this task, which drops
+                // the handle and with it every per-bot worker.
+                let _supervisor = supervisor;
+                std::future::pending::<()>().await;
+            });
+            return self.finish_bind_with_supervisor(
+                listener,
+                session_listener,
+                session_listener_slot,
+                BotSupervisorGuard::Starting {
+                    _task: crate::channel_inbound::AbortOnDrop(starting),
+                },
+            );
+        }
         let bot_supervisor = match start_bot_supervisor_from_state(
             &self.config,
             &self.pending_state,
@@ -4683,7 +4858,9 @@ impl Server {
         )
         .await
         {
-            Ok(supervisor) => supervisor,
+            Ok(supervisor) => BotSupervisorGuard::Started {
+                _handle: supervisor,
+            },
             Err(primary) => {
                 let hosted_cell = self.hosted_cell.take();
                 let product_pools = self.stop_product_tasks_and_pools();
@@ -4696,7 +4873,23 @@ impl Server {
                 .await);
             }
         };
+        self.finish_bind_with_supervisor(
+            listener,
+            session_listener,
+            session_listener_slot,
+            bot_supervisor,
+        )
+    }
 
+    /// The rest of [`Self::finish_bind`], once the bot supervisor is started
+    /// or starting.
+    fn finish_bind_with_supervisor(
+        mut self,
+        listener: TcpListener,
+        session_listener: Option<TcpListener>,
+        session_listener_slot: crate::data_auth::SessionListenerSlot,
+        bot_supervisor: BotSupervisorGuard,
+    ) -> ServerResult<BoundServer> {
         // Feedback delivery recovery: deliver the feedback requests a stopped
         // server committed but never delivered on their origin channel, and
         // settle the deliveries it was interrupted making
@@ -5610,6 +5803,36 @@ fn named_starting_point_routes() -> Router<AppState> {
         )
 }
 
+/// The captcha ledger's routes, relative to `/api/v1`
+/// (`crate::captcha_ledger`). Built here, not in `build_app`'s route chain
+/// (see [`ServerFuture`]).
+#[inline(never)]
+fn captcha_ledger_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/browser-helpers/captcha-reservations",
+            post(crate::captcha_ledger::post_reservation),
+        )
+        .route(
+            "/browser-helpers/captcha-settlements",
+            post(crate::captcha_ledger::post_settlement),
+        )
+        .route(
+            "/captcha-solvers/:provider/reenable",
+            post(crate::captcha_ledger::post_reenable),
+        )
+        // AQ13: a daemon of the organization forwards its helpers'
+        // reservations and settlements here, with its own credential.
+        .route(
+            "/captcha-ledger/reservations",
+            post(crate::captcha_ledger::post_hub_reservation),
+        )
+        .route(
+            "/captcha-ledger/settlements",
+            post(crate::captcha_ledger::post_hub_settlement),
+        )
+}
+
 /// The routes a person's terminal command registers its handoff view
 /// with, relative to `/api/v1` (`crate::handoff_hosts`, "A person's
 /// terminal command"; `crate::handoff_view_proxy::register_terminal_host`).
@@ -5863,6 +6086,17 @@ fn cloud_session_routes() -> Router<AppState> {
         .route(
             "/cloud-sessions/:id",
             get(handlers::cloud_sessions::get_cloud_session),
+        )
+        // Live event capture of an existing remote session, by id or URL
+        // (`specs/Cloud-Session-Event-Capture.md` CACP-AREQ2): the capture
+        // feeds an ordinary session's `/sessions/:id/events`.
+        .route(
+            "/cloud/sessions/attach",
+            post(handlers::cloud_capture::attach_cloud_session),
+        )
+        .route(
+            "/cloud/sessions/detach",
+            post(handlers::cloud_capture::detach_cloud_session),
         )
 }
 
@@ -6699,6 +6933,147 @@ mod tests {
             .expect("attach pre-bound listener without rebinding");
         log.record(&format!("bound_addr={}", bound.local_addr()));
         assert_eq!(bound.local_addr(), expected_addr);
+    }
+
+    /// A channel store whose supervisor scan never returns, standing in for a
+    /// session database that is write-locked or whose pool waits (a daemon
+    /// recorded under a tracer). Everything else is delegated.
+    struct StalledSupervisorScan(std::sync::Arc<dyn ah_bot_manager::ChannelStore>);
+
+    #[async_trait::async_trait]
+    impl ah_bot_manager::ChannelStore for StalledSupervisorScan {
+        async fn create(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            params: &ah_bot_manager::CreateChannelParams,
+        ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+            self.0.create(tenant, params).await
+        }
+        async fn get(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<Option<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError>
+        {
+            self.0.get(tenant, id).await
+        }
+        async fn list(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<Vec<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError> {
+            self.0.list(tenant).await
+        }
+        async fn update(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            update: &ah_bot_manager::ChannelUpdate,
+        ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+            self.0.update(tenant, id, update).await
+        }
+        async fn delete(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.delete(tenant, id).await
+        }
+        async fn set_token(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            plaintext: Option<&str>,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.set_token(tenant, id, plaintext).await
+        }
+        async fn reveal_token(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<Option<String>, ah_bot_manager::ChannelStoreError> {
+            self.0.reveal_token(tenant, id).await
+        }
+        async fn list_for_supervisor(
+            &self,
+        ) -> Result<Vec<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError>
+        {
+            std::future::pending().await
+        }
+        async fn set_last_error(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            reason: &str,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.set_last_error(tenant, id, reason).await
+        }
+        async fn list_stats(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<Vec<ah_bot_manager::ChannelStats>, ah_bot_manager::ChannelStoreError> {
+            self.0.list_stats(tenant).await
+        }
+        async fn find_by_webhook_secret(
+            &self,
+            secret: &str,
+        ) -> Result<Option<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError>
+        {
+            self.0.find_by_webhook_secret(secret).await
+        }
+        async fn count_branded_bots_for_tenant(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<u32, ah_bot_manager::ChannelStoreError> {
+            self.0.count_branded_bots_for_tenant(tenant).await
+        }
+    }
+
+    /// Regression (recorded-daemon runs, 2026-11-26): the daemon spawns
+    /// `bind_with_listener(..).serve()` and publishes its PID file without
+    /// waiting for it, but `bind` awaited the chat-bot supervisor's initial
+    /// scan of the channels table before `serve` began. While that query
+    /// waited on a busy database, the REST port accepted connections and
+    /// answered nothing, not even `GET /api/v1/healthz`, which reads no
+    /// database. Liveness must not wait on the database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn healthz_answers_while_the_bot_supervisor_scan_waits_on_the_database() {
+        let mut log =
+            TestLog::new("healthz_answers_while_the_bot_supervisor_scan_waits_on_the_database");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener address");
+        let config = ServerConfig {
+            bind_addr: addr,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let mut state = deps.into_state();
+        state.channel_store = std::sync::Arc::new(StalledSupervisorScan(std::sync::Arc::clone(
+            &state.channel_store,
+        )));
+        let server = Server::with_state(config, state).await.expect("server");
+
+        // As the daemon runs it (`ah_cli::daemon::runtime`).
+        let serving = tokio::spawn(async move {
+            let bound = server.bind_with_listener(listener).await?;
+            bound.serve_with_shutdown(std::future::pending()).await
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("http client");
+        let answer = client.get(format!("http://{addr}/api/v1/healthz")).send().await;
+        log.record(&format!("healthz answer: {answer:?}"));
+        serving.abort();
+
+        let response = answer.expect("healthz answers while the supervisor scan is stalled");
+        assert!(
+            response.status().is_success(),
+            "healthz status {}",
+            response.status()
+        );
     }
 
     #[tokio::test]

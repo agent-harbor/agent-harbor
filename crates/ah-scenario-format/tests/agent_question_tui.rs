@@ -1467,7 +1467,10 @@ fn codex_adapts_across_sizes() {
 
 /// Claude `AskUserQuestion`: `❯` cursor on the first option, indented siblings.
 fn claude_adapts_across_sizes() {
-    let frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n  Other\n";
+    // With the key footer every real picker draws: the recognizer needs it
+    // (or a rule above the question) as proof that the picker is on screen.
+    let frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n  Other\n\n\
+                 Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} Esc to cancel\n";
     let question = parse_question(
         r#"  - agentQuestion:
       questions:
@@ -1589,7 +1592,8 @@ fn test_native_tui_recognizer_per_supported_agent() {
     use RecognizerVerdict::*;
     // Faithfully-rendered frames per recognizer family.
     let codex_frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n";
-    let claude_frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n";
+    let claude_frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n\n\
+                        Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} Esc to cancel\n";
     // Qwen's ask_user_question: boxed, NUMBERED `❯ N.` picker.
     let qwen_frame = "│ Which auth method?          │\n│ \u{276f} 1. JWT (Recommended)   │\n│   2. Session cookies        │\n";
     let radio_frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
@@ -2816,4 +2820,158 @@ fn test_codex_plan_approval_without_its_plan_heading_has_no_detail() {
     );
     assert_eq!(recognized.prompt, "Implement this plan?");
     assert_eq!(recognized.context.detail, None);
+}
+
+// ------------------------------------------------------------------------
+// Claude Code transcript rows are never a question (operator, 2026-12-18,
+// R94): a message submitted into an idle session is echoed in the transcript
+// as `❯ <text>` with its wrapped rows indented under it, and the row above it
+// is whatever ended the previous turn. Before the picker branches required
+// positive proof (their own key footer or top rule, and no live composer
+// below), that echo read as a cursor and two options under a "prompt".
+// ------------------------------------------------------------------------
+
+const CLAUDE_COMPOSER: &str = "\
+────────────────────────────────────────────────────────────────────────────────
+❯ \n\
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 3 background tasks · ← 1 agent · ↓ to manage
+";
+
+/// The transcript of an idle Claude Code session: `above` (the row that ended
+/// the previous turn), then a submitted, wrapped message, then the agent's
+/// reply and its turn footer.
+fn claude_echoed_message(above: &str) -> String {
+    format!(
+        "\
+⏺ The fixture commit is ready and waits for its turn in the queue.
+
+{above}
+
+❯ [agent message from a peer session, not typed by the operator] peer -> lane:
+  done before it ran. The queued step will commit the change with the same
+  neutral body and nothing else changed; it has not started yet.
+
+⏺ The queued step now uses the requested commit message.
+
+✻ Worked for 2s · done 5:41 AM
+
+"
+    )
+}
+
+/// The five turn-ending rows measured above echoed messages in live sessions,
+/// each reported as a parked `native-question` with that row as its prompt.
+const CLAUDE_TURN_ENDING_ROWS: [&str; 5] = [
+    "✻ Worked for 4s · done Monday 4:36 AM",
+    "  ⎿  You've hit your weekly limit · resets Dec 18 at 8pm (UTC)",
+    "✻ Worked for 0s · done 10:57 AM",
+    "✻ Sautéed for 0s · done 12:54 AM",
+    "⏺ 6 background shell command tasks didn't finish before the previous session ended. Task ids: b1, b2, b3.",
+];
+
+#[test]
+fn claude_echoed_message_under_a_turn_footer_is_no_question() {
+    for above in CLAUDE_TURN_ENDING_ROWS {
+        let frame = format!("{}{CLAUDE_COMPOSER}", claude_echoed_message(above));
+        let parser = render_sized(&frame, 120, 40);
+        assert_eq!(
+            recognize(QuestionAgent::Claude, parser.screen()),
+            None,
+            "a transcript echo under {above:?} was recognized as a question"
+        );
+    }
+}
+
+/// The same echo with no composer on screen at all (scrolled, or a partial
+/// repaint the rolling window could not rebuild): the missing dialog footer
+/// alone refuses it.
+#[test]
+fn claude_echoed_message_without_a_composer_is_no_question() {
+    for above in CLAUDE_TURN_ENDING_ROWS {
+        let frame = claude_echoed_message(above);
+        let parser = render_sized(&frame, 120, 40);
+        assert_eq!(
+            recognize(QuestionAgent::Claude, parser.screen()),
+            None,
+            "an unframed transcript echo under {above:?} was recognized"
+        );
+    }
+}
+
+/// A submitted message that is itself a numbered list, under a live
+/// composer: the numbered picker branch must not take it either.
+#[test]
+fn claude_echoed_numbered_list_is_no_question() {
+    let frame = format!(
+        "\
+✻ Worked for 4s · done Monday 4:36 AM
+
+❯ 1. rebase the branch
+  2. rerun the focused tests
+
+⏺ Rebasing now.
+
+{CLAUDE_COMPOSER}"
+    );
+    let parser = render_sized(&frame, 120, 40);
+    assert_eq!(recognize(QuestionAgent::Claude, parser.screen()), None);
+}
+
+/// A composer whose rules a partial repaint lost: its typed text and the
+/// mode line under it read as a cursor row and an option. The mode line is no
+/// dialog footer, so there is no question.
+#[test]
+fn claude_composer_without_its_rules_is_no_question() {
+    let frame = "\
+✻ Sautéed for 14m 37s · done 4:37 AM
+
+❯ start the third backlog survey now
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent
+";
+    let parser = render_sized(frame, 120, 40);
+    assert_eq!(recognize(QuestionAgent::Claude, parser.screen()), None);
+}
+
+/// The genuine pickers keep being recognized next to the negatives above:
+/// the legacy unnumbered layout (its own footer under it) and the numbered
+/// one (its top rule and footer), each prompt read whole.
+#[test]
+fn claude_genuine_pickers_still_carry_their_prompt_and_options() {
+    let legacy = golden_parser("claude_single_choice");
+    let question = recognize(QuestionAgent::Claude, legacy.screen()).expect("legacy picker");
+    assert_eq!(question.prompt, "Which auth method?");
+    assert_eq!(
+        choice_labels(&question),
+        ["JWT (Recommended)", "Session cookies", "Other"]
+    );
+    let numbered = claude_picker(" ☐ Auth");
+    assert_eq!(
+        numbered.prompt,
+        "Which authentication method should I implement?"
+    );
+}
+
+/// An agent's own message that ends in a question, its last row wrapped and
+/// indented under its `⏺`, with a message the user submitted after it: the
+/// row is plain text, not a transcript mark, so only the missing dialog frame
+/// (no key footer under the options, no rule above the prompt) refuses it.
+/// With no composer on screen, nothing else would.
+#[test]
+fn claude_agent_question_text_above_an_echo_is_no_picker() {
+    let frame = "\
+⏺ The four decisions are listed above with their trade-offs.
+  With those details, which of the four decisions do you approve?
+
+❯ approve the first two; hold the third and fourth until the
+  survey reports back on the hosts
+";
+    for (cols, rows) in [(80, 24), (120, 40)] {
+        let parser = render_sized(frame, cols, rows);
+        assert_eq!(
+            recognize(QuestionAgent::Claude, parser.screen()),
+            None,
+            "{cols}x{rows}"
+        );
+    }
 }

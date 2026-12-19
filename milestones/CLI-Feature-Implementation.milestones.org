@@ -1723,6 +1723,20 @@
     - tests/unified-e2e/src/evidence.rs
     - Justfile (new target)
 
+** LEGACY-M25: MVP legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/MVP.md][MVP historical record]].
+
+*** Deliverables
+    - [ ] Retain unresolved CLI task/time-travel/sandbox acceptance and full-PRD items where still applicable. Existing TUI, WebUI and release plans own their respective UI and release follow-ups; legacy MVP completion checkboxes stay as historical evidence.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * References
   - [[file:../specs/CLI.md][CLI.md]] — Target command surface
   - [[file:../specs/Semantic-Index.md][Semantic-Index.md]] — Search backend specification

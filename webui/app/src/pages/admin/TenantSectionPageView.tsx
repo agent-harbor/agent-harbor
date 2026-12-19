@@ -12,6 +12,8 @@
 import { A } from '@solidjs/router';
 import { For, Match, Switch, type JSX } from 'solid-js';
 
+import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
+
 import { ApiKeyManager, QuotaEditor, UsageChart } from '../../components/admin';
 import { AdminBreadcrumb } from './AdminBreadcrumb';
 import type { TenantSectionPageVM } from './tenant-section-page-vm';
@@ -22,14 +24,15 @@ export function TenantSectionPageView(props: { vm: TenantSectionPageVM }): JSX.E
     <div class="space-y-6">
       <AdminBreadcrumb
         items={[
-          { label: 'Tenants', href: '/admin/tenants' },
-          { label: vm().tenantName(), href: `/admin/tenants/${vm().tenantId()}` },
-          { label: vm().sectionLabel },
+          { label: t`Tenants`, href: '/admin/tenants' },
+          // Already formatted by the viewmodel (or the tenant's own name).
+          { label: verbatim(vm().tenantName()), href: `/admin/tenants/${vm().tenantId()}` },
+          { label: verbatim(vm().sectionLabel) },
         ]}
       />
 
       <div class="border-b border-bdr">
-        <nav class="-mb-px flex space-x-8" aria-label="Tabs">
+        <nav class="-mb-px flex space-x-8" aria-label={format(t`Tabs`)}>
           <For each={vm().tabs()}>
             {tab => (
               <A

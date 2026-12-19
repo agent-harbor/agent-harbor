@@ -31,13 +31,14 @@
 import { For, Show, createEffect, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
+import { format, t } from '../../l10n';
 import {
   anchoredPopupPosition,
   anchoredPopupStyle,
   followAnchor,
   type AnchoredPopupPosition,
 } from '../../lib/popup-position.js';
-import { HALTS_POPUP_TITLE } from '../../viewmodel/halts-popup-vm.js';
+import { haltsPopupTitle } from '../../viewmodel/halts-popup-vm.js';
 import type {
   TaskHealthChips as TaskHealthChipsVM,
   HealthChipNavIntent,
@@ -157,7 +158,7 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
           data-testid={props.chips.haltsPrevented.testId}
           data-nav-target={props.chips.haltsPrevented.nav.target}
           data-nav-route={props.chips.haltsPrevented.nav.route}
-          title="Show what the halts prevented were (the halts popup)"
+          title={format(t`Show what the halts prevented were (the halts popup)`)}
           aria-label={props.chips.haltsPrevented.label}
           aria-haspopup="dialog"
           aria-expanded={haltsOpen()}
@@ -182,7 +183,7 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
               style={anchoredPopupStyle(position())}
             >
               <h3 id={`${popupId}-title`} class="popup-section-label px-0 pb-1">
-                {HALTS_POPUP_TITLE}
+                {haltsPopupTitle()}
               </h3>
               <For each={props.chips.haltsPrevented.popupRows}>
                 {row => (
@@ -196,9 +197,9 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
                           row.kind === 'heading'
                             ? 'mt-1 font-semibold text-heading'
                             : row.kind === 'leaf'
-                              ? `tabular-nums text-heading ${row.headed ? 'pl-3' : ''}`
+                              ? `tabular-nums text-heading ${row.headed ? 'ps-3' : ''}`
                               : row.kind === 'note'
-                                ? 'popup-item-meta pl-3'
+                                ? 'popup-item-meta ps-3'
                                 : 'text-muted'
                         }
                       >
@@ -233,7 +234,7 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
           data-testid={props.chips.changesRecorded.testId}
           data-nav-target={props.chips.changesRecorded.nav.target}
           data-nav-route={props.chips.changesRecorded.nav.route}
-          title="Manage recorded changes and reclaim disk space"
+          title={format(t`Manage recorded changes and reclaim disk space`)}
           aria-label={props.chips.changesRecorded.label}
           onClick={() => props.onActivate(props.chips.changesRecorded.nav)}
         >

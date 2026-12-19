@@ -74,6 +74,13 @@ export const ThinkingAssistantActivity: Story = {
   },
 };
 
+export const ThinkingAssistantActivityClean: Story = {
+  args: {
+    ...ThinkingAssistantActivity.args,
+    prototype: false,
+  },
+};
+
 export const CascadeListening: Story = {
   args: { state: 'listening', talker: 'cascade', timings: [] },
 };
@@ -86,5 +93,12 @@ export const Ended: Story = {
     decisions: [
       { turn: 3, text: 'Wait for infra#2492 to land and deploy through the host config.' },
     ],
+  },
+};
+
+export const EndedClean: Story = {
+  args: {
+    ...Ended.args,
+    prototype: false,
   },
 };

@@ -28,7 +28,7 @@ whose class is `unrecognized` or `unreadable`:
 
 ```text
 ah: error: the daemon database ~/.local/share/agent-harbor/daemon.sqlite has a migration history this build does not recognize; it is not used and nothing was written to it:
-ah:   missing from this build: 20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3-dev+1a2b3c4d5.agents (release, 2026-10-28, channel release))
+ah:   missing from this build: 20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3 (release, 2026-10-28, channel release))
 ah:   modified: 20261027000300 (applied: session_prompt_snapshots; this build: imported_sessions_recording_generation)
 ah:   back-dated: 20261027000200
 ah: sessions, account selection and everything else that needs this database fail until it is repaired:
@@ -58,7 +58,7 @@ by the next CLI command:
 ```text
 ah: the daemon database ~/.local/share/agent-harbor/daemon.sqlite was created under retired genesis 20260921000001 and has been reset to genesis 20261027000001
 ah:   original kept unchanged in ~/.local/share/agent-harbor/quarantine/20261027T081500Z-daemon.sqlite/ (daemon.sqlite, daemon.sqlite-wal)
-ah:   imported 1243 of 1243 sessions, 88 of 88 account-limit windows; 0 tables failed; 1 table not in this schema (see `ah health`)
+ah:   imported 1243 of 1243 sessions, 88 of 88 account-limit windows; 0 rows refused; 1 table not in this schema (see `ah health`)
 ah:   builds older than genesis 20261027000001 cannot open the new database
 ```
 
@@ -145,10 +145,10 @@ state** section, one entry per store, plus the build:
 - per store: path, identity stamp, class, evidence (offending versions or the
   retired genesis), mode (`read-write`, `shared`, `unavailable`), for `ahead`
   the newest `applied_by`, and the newest import (reason, source, quarantine,
-  time, counts, failures, consumers still pending);
+  time, counts, refused rows by table and reason, consumers still pending);
 - status: `ok` for `current` and `ahead`, including after a reset whose import
-  had no failures; `warn` while sharing, while a consumer's import is pending,
-  when the newest import of the store has failed tables, or for a packaged
+  refused no row; `warn` while sharing, while a consumer's import is pending,
+  when the newest import of the store refused rows, or for a packaged
   dev build beside release state ([dev state notice](#dev-state-notice));
   `error` for an
   unavailable store. The suggested action names the exact command

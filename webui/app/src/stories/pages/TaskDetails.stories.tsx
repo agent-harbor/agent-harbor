@@ -26,6 +26,7 @@ import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageVie
 import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import {
   agentsTaskDetailsFixture,
+  antiHaltingTaskDetailsFixture,
   defaultTaskDetailsFixture,
   haltsPopupTaskDetailsFixture,
   type TaskDetailsFixture,
@@ -150,6 +151,16 @@ export const HaltsPopup: Story = {
     await userEvent.click(await screen.findByTestId('task-health-chip-halts-prevented'));
     await expect(await screen.findByTestId('halts-popup')).toBeVisible();
   },
+};
+
+/**
+ * Real Task Details session feed with Anti-Halting Monitor interventions mixed
+ * naturally alongside standard tool-use rows: timeout extension, L2 deadlock
+ * diagnosis with evidence, recovery confirmation, and a live interactive
+ * subprocess prompt backed by `<TerminalPanel>`.
+ */
+export const AntiHaltingSession: Story = {
+  render: () => page(antiHaltingTaskDetailsFixture()),
 };
 
 /**

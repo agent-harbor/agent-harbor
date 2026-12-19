@@ -1,0 +1,41 @@
+#+TITLE: Disabling the agent-iteration and BPF-debug sudoers drop-ins needs a built daemonctl, and nothing removes leftover ones
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 646a67ed1d (branch ahfix-b/sec-dev-sudoers)
+  :area: scripts/manage-agent-iteration-sudoers.sh, scripts/manage-bpf-debug-sudoers.sh
+  :kind: usability
+  :severity: low
+  :source: review-ahsec-dev-sudoers-root-owned-scripts, finding F9
+  :END:
+
+* Observed
+
+  Both installers look for =ah-fs-snapshots-daemonctl= under the target
+  directory and exit 1 when it is missing, before they dispatch the action
+  (=manage-agent-iteration-sudoers.sh= around line 73, dispatch at the end of
+  the file; =manage-bpf-debug-sudoers.sh= around line 59). daemonctl is only
+  needed to derive the workspace identifier.
+
+  So after =cargo clean=, or once the worktree is gone, =disable= can remove
+  neither the drop-in (=/etc/sudoers.d/ah-agent-iteration-<id>=,
+  =/etc/sudoers.d/ah-bpf-debug-<id>=) nor the root-owned copies
+  (=/usr/local/libexec/agent-harbor/{iteration,bpf-debug}-<id>/=). Nothing
+  lists or removes leftover drop-ins of worktrees that no longer exist.
+
+  This matters more than usual here: a machine that ran an older =enable=
+  keeps the older drop-in, which names files in the checkout and is a
+  passwordless root shell for every process running as the developer, until
+  someone runs =enable= or =disable= again from the fixed branch.
+
+* Expected
+
+  - =disable= accepts the workspace identifier as an argument and needs no
+    daemonctl then.
+  - =disable --all= removes every =ah-agent-iteration-*= / =ah-bpf-debug-*=
+    drop-in and its install directory (after the same ownership checks
+    =ah_uninstall_root_owned= makes), and lists what it removed.
+  - The landing of the fixed branch announces that machines with the old
+    drop-ins installed must re-run =enable= or =disable=.

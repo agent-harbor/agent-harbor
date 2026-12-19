@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/agent_activity/command_trace_e2e.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  pipeline-first-fail                                            ║
-║                                                                                ║
-║     ╭───────────╮                                        ╭───┬───┬───────╮     ║
-║   ╭─┤ YOU WROTE ├────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰───────────╯                                        ╰───┴───┴───────╯ │   ║
-║   │ Run a pipeline that fails early                                        │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ RAN cat ├──────────────────────────────────────────┤ ❐ │ ▼ │ 00:00 ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ $ cat missing.txt 0B | sort | uniq                                     │   ║
-║   │ cat: missing.txt: No such file or directory                            │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║ Agent Activity  pipeline-first-fail  · Default                                 ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
+║   YOU WROTE Run a pipeline that fails early                                    ║
 ║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║   RAN cat $ cat missing.txt 0B | sort | uniq                           00:00   ║
+║     cat: missing.txt: No such file or directory                                ║
+║    ╭──────────╮                                                                ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                             │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

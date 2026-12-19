@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Turn the agent-request fixtures into a reliable, low-noise record of third-party agents' tool definitions: re-record a fixture ONLY when the tool definitions materially change (not on volatile system-prompt/sampling/ordering churn), consolidate the scattered agent-requests directories into one canonical location with a single capture command and clear commit guidance, and use the fixtures to track the agents' question tools that feed the agentQuestion design.
-  :related_specs: [[file:../specs/Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:Scenario-Format.status.md][Scenario Format Status]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]]
+  :related_specs: [[file:../specs/Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:../docs/archive/milestone-status/Scenario-Format.md][Scenario Format Status]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]]
   :END:
 
   Today fixtures live in several =agent-requests/= directories and =save_agent_request=

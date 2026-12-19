@@ -270,6 +270,23 @@ pub trait OnboardingBackend: Send + Sync {
     ) -> anyhow::Result<crate::onboard::BrowserMigrationResult> {
         crate::onboard::migrate_browser_cookies(source)
     }
+
+    /// Import existing third-party agent sessions from the user's machine on
+    /// onboarding completion for the selected canonical `agents`
+    /// (`SessionFileAgent::as_str()`).
+    ///
+    /// `local_server_url` is the loopback base URL of the local REST server
+    /// serving `POST /api/v1/sessions/import`, when known by the handler.
+    /// The default is a no-op for test doubles and backends without local
+    /// session import support.
+    async fn import_third_party_sessions(
+        &self,
+        agents: &[String],
+        local_server_url: Option<&str>,
+    ) -> anyhow::Result<crate::onboard::SessionImportTriggerSummary> {
+        let _ = (agents, local_server_url);
+        Ok(crate::onboard::SessionImportTriggerSummary::default())
+    }
 }
 
 #[cfg(test)]

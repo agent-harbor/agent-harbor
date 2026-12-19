@@ -8,7 +8,7 @@
 
 **Last Updated**: 2026-12-02 (section 0; sections 1 onward date from 2026-01-25)
 
-Which features an adapter supports is declared by the adapter itself: its supported-feature list in the Electron code, and the Supported Features table of each adapter design in `crates/cloud-providers/docs/`. This matrix describes how each service exposes a feature; where it and an adapter's declaration disagree, the declaration governs and this matrix is corrected.
+Which features an adapter supports is declared by the adapter itself: its supported-feature list in the Electron code, and the Supported Features table of each adapter design in this directory (`*-Adapter.md`). This matrix describes how each service exposes a feature; where it and an adapter's declaration disagree, the declaration governs and this matrix is corrected.
 
 ---
 
@@ -16,7 +16,7 @@ Which features an adapter supports is declared by the adapter itself: its suppor
 
 ### 0. `ah ask` reasoning and research controls as observed on 2026-12-02
 
-Live probes with the managed profiles (details and selectors in each `*.status.md`, section
+Live probes with the managed profiles (details and selectors in each historical `*.design.md`, section
 "Live UI state (observed 2026-12-02)"). This supersedes rows 1 and 2 below for the four
 browser-automated services where they disagree.
 
@@ -774,13 +774,13 @@ Based on feature complexity and user value:
 
 ## References
 
-- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) - Overall export architecture
-- [Browser-Automation-Development-Guide.md](../../../docs/Browser-Automation-Development-Guide.md) - Exploration workflow
-- Service-specific status files:
-  - [ChatGPT.status.md](ChatGPT.status.md)
-  - [Claude.status.md](Claude.status.md)
-  - [Gemini.status.md](Gemini.status.md)
-  - [Grok.status.md](Grok.status.md)
-  - [DeepSeek.status.md](DeepSeek.status.md)
-  - [ChatZAI.status.md](ChatZAI.status.md)
-  - [Kimi.status.md](Kimi.status.md)
+- [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) - Overall export architecture
+- [Browser-Automation-Development-Guide.md](../../../../../../docs/Browser-Automation-Development-Guide.md) - Exploration workflow
+- Current [Cloud Sessions milestones](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10) and historical service designs:
+  - [ChatGPT.design.md](ChatGPT.design.md)
+  - [Claude.design.md](Claude.design.md)
+  - [Gemini.design.md](Gemini.design.md)
+  - [Grok.design.md](Grok.design.md)
+  - [DeepSeek.design.md](DeepSeek.design.md)
+  - [ChatZAI.design.md](ChatZAI.design.md)
+  - [Kimi.design.md](Kimi.design.md)
