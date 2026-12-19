@@ -586,7 +586,7 @@ The selector runs on the server, which serves the ordered inbox with each item's
 priority, boost reasons, deadline and explanation (`GET /api/v1/inbox`). The WebUI
 and the TUI render that order rather than computing their own.
 
-A stopped session can be **boosted** for one of two reasons:
+An item can be **boosted** for one of three reasons:
 
 - **Cache warm** — its state is `warm` and its stake is at least `boost-threshold`
   (default 25,000 token equivalents, or 10 seconds of prefill for local inference).
@@ -594,18 +594,34 @@ A stopped session can be **boosted** for one of two reasons:
 - **Recent** — it stopped less than `recency-window` ago (default 10 minutes). The
   boost lasts until the stop time plus the window. This applies on every surface,
   including `neutral` and `unknown` ones.
+- **Agent asked** — the agent that raised the item asked for it when it created the
+  request (`priorityBoost`, with an optional `boostReason`;
+  [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
+  It belongs to that one request, not to its session, holds while the request is
+  pending whatever the agent's state, and has no deadline. Whoever triages the
+  request before the user (a manager agent) may clear it; only the user can raise a
+  session to `urgent`.
+
+The cache and recency reasons apply to a stopped session's item. The three reasons
+are one discrete step together, never more: an item with several reasons is raised
+one level.
 
 Each boost has an end time, called its **deadline** below; a session with both
 reasons uses the later one. The selector orders the inbox as follows:
 
+0. **Live blocking questions first** (IP-AREQ-R94 below). A `blocked_question`
+   whose agent process is running now (`blockingLive`) comes before every other
+   item, whatever its level.
 1. **Effective priority.** It starts as the session's priority level. A boost raises
    it one level, from `low` to `normal` or from `normal` to `high`, for an item whose
-   agent is stopped (see [Inbox Items](#inbox-items)). The boost never reaches
-   `urgent`, which stays the user's own. A `high` session that qualifies keeps its
-   level and is marked boosted.
+   agent is stopped (see [Inbox Items](#inbox-items)) or whose request the agent
+   asked to boost. The boost never reaches `urgent`, which stays the user's own. A
+   `high` session that qualifies keeps its level and is marked boosted; an `urgent`
+   one is not marked.
 2. Higher effective priority first.
 3. Within one level, boosted items first, earliest deadline first, so the cache or
-   the memory closest to fading is used first.
+   the memory closest to fading is used first. An item boosted only because its
+   agent asked has no deadline and follows the timed ones.
 4. Then items whose agent is stopped before async feedback requests (the current
    rule).
 5. Then the larger stake first.
@@ -617,6 +633,43 @@ ones, and is configurable. An item whose cache has less time left than the reach
 margin is `expiring`, loses its cache boost, and is shown as "cache likely to expire
 before you finish". The selector stops pushing the user toward a cache that cannot
 be saved.
+
+### Live blocking questions
+
+#### IP-AREQ-R94: a question a running agent is blocked on leads the inbox [status:approved]
+
+_Approved 2026-12-18 by the operator (Ledger R94): "answering a native question
+unblocks the delivery of notifications"._
+
+A `blocked_question` item carries `blockingLive: true` when its session's
+status is `running`: the agent's process is alive and stopped on the question,
+and an answer unblocks it at once, along with the notifications queued for it.
+Every other status (`stopped`, `interrupted`, `paused`, `completed`, `failed`,
+`cancelled`, …) gives `false`. A question parked by an agent that has exited
+stays in the inbox (it outlives its agent,
+[Session-Activity-States.md](Session-Activity-States.md#a-question-outlives-its-agent)),
+but below every live one.
+
+- **Order.** Rule 0 of [Order](#order): live blocking questions come first,
+  above an `urgent` item and an async feedback request; among themselves the
+  other rules order them. The explanation starts "Running agent blocked on it".
+  The fleet merge applies the same rule first, by the items' `blockingLive`.
+- **The question itself.** The item carries `questionPayload` when the
+  server recorded the agent's question event: `kind`, `prompt`, `options`
+  (each with the `id` an answer may name in `optionIds`), `multiSelect`, and
+  `native` (the agent drew it in its own terminal and the recorder types the
+  answer). The server keeps the latest question per session from the live
+  events; after a restart it reads a live blocking question's event once.
+- **Filtering.** `GET /api/v1/inbox?live_blocking=true` and
+  `ah inbox list --live-blocking` list only these items, with their positions
+  in the whole order.
+- **Answering.** `ah inbox answer <item> <text>` and
+  `POST /api/v1/sessions/{id}/feedback/{request}/respond` type the answer;
+  the recorder's confirmation resumes the session, which ends the item.
+  Through a daemon the answer for a connected server's item goes to that
+  server; on a hub, the answer for a session a daemon runs goes to that
+  daemon over its reverse stream (`questionAnswer`), which checks the question
+  is still held there.
 
 ### Stability
 
@@ -633,6 +686,7 @@ Every item shows why it is where it is, in one line, for example:
 - "High priority · cache warm, 3:12 left"
 - "Normal priority, raised · stopped 2 minutes ago"
 - "Normal priority · cache cold"
+- "Normal priority, raised · agent asked: unblocks three lanes"
 - "Low priority · request-billed plan, timing does not matter"
 
 The countdown is shown for `exact` and `estimated` confidence. A `learned` estimate
@@ -640,10 +694,13 @@ is shown as "likely warm" without seconds.
 
 The line is the level (", raised" when a boost lifted it), then what places the
 item, joined by " · ": the cache's state (nothing for an `unknown` surface or a
-working agent), and "stopped … ago" while the recency boost holds. An item with
+working agent), "stopped … ago" while the recency boost holds, and "agent asked"
+(with ": " and the request's `boostReason`, at most 160 characters, when it gave
+one) while the agent's boost holds. An item with
 neither says how long it has waited ("waiting 2 hours"), and an async feedback
 request says "agent still working". No line contains a currency, a price, a cost,
-a token count or the stake.
+a token count or the stake in the selector's own words; a `boostReason` is the
+agent's words, shown as given.
 
 ### Notifications
 
@@ -768,9 +825,28 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   on its task's page, where the parts that need a session (the activity feed, the
   instructions composer, the terminal) are empty or absent and its form works as usual.
   _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
+  ✓ (ah-manager-questions q8, built with the item; _Approved 2026-12-11 by ZK (q8: async feedback inbox listing)._):
+  - **A request the session is held on is listed once.** A blocking question that
+    arrived as a feedback request is parked under the request's id
+    ([Agent-Question-Automation.md → Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)),
+    so the session's wait already lists it as a `blocked_question` whose `requestId`
+    names it. That request is not listed again as an `async_feedback` item.
+  - **Two items of one session never share an id.** When a request's
+    `<sessionId>@<createdAt ms>` is already the id of another item of that session
+    (its wait, or a request created in the same millisecond), the later one's
+    milliseconds move forward one at a time until the id is free, as for the session's
+    other items. The id keeps its form, so `item_session` still reads the session.
+  - **A request past its `expiresAt` is not listed**, even before it is marked
+    `expired`: it has expired, and an answer to it is refused.
+  - **It is listed where its request is stored.** A server lists the requests it
+    holds, and a fleet's inbox carries them as any other item. An item whose agent
+    keeps working is not a waiting session, so it does not count as one where the
+    server counts its waiting sessions.
+
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
   ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
 - **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
@@ -800,7 +876,7 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   (it is not part of the response), so the merged order cannot be recomputed
   from scratch. It is a merge of the servers' lists, each already in its
   server's order: repeatedly take the best of the lists' first items, by rules
-  1 to 4 and 6 of [Order](#order) as the items show them (`effectivePriority`,
+  0 to 4 and 6 of [Order](#order) as the items show them (`blockingLive`, `effectivePriority`,
   `boost` and its `deadline`, `kind`: stopped before async feedback,
   `enteredAt`), and on a tie the local item, then servers by name.
   Comparing only the lists' first items keeps each server's order intact and
@@ -827,7 +903,9 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   to its server, as for the server's sessions on the merged session list.
   As implemented: opening works (the merged session list and the session page
   serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
-  of a fleet session) is the server's own, sent with the catalog entry's
+  of a fleet session) is the server's own, as is an answer to a held
+  question (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, relayed
+  with the server's answer body), sent with the catalog entry's
   credential and answered with the server's session plus its origin labels;
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable. An item with no `session`
@@ -1306,7 +1384,9 @@ test and its harness.
 - **Claude Code status line.** Launch-settings unit tests, and a real Claude Code
   in the native TUI harness behind the proxy, asserting that `expires_at` reaches
   the estimate and outranks the capture.
-- **Selector.** Unit tests of the ordering rules; a REST test of
+- **Selector.** Unit tests of the ordering rules, including the agent-asked boost
+  (one level, never `urgent`, after timed boosts, not stacked with the others, its
+  reason in the line); a REST test of
   `GET /api/v1/inbox`; WebUI view-model tests with a test clock, a scenario test,
   and a Playwright test against the mock server asserting the order, the
   explanation lines, the countdown, that no money is shown, and that the visible

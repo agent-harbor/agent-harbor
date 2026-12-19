@@ -21,15 +21,17 @@
 import { A } from '@solidjs/router';
 import { For, Match, Show, Switch, createMemo, type JSX } from 'solid-js';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
 import { CardList, CardListSkeleton } from '../../components/browse-page/CardList';
 import { NOTE_STATUSES, type NoteStatus } from '../../lib/notes/notes-api';
 import type { NoteRow, NotesPageVM } from './notes-page-vm';
 
-const STATUS_LABEL: Record<NoteStatus, string> = {
-  unreviewed: 'Unreviewed',
-  reviewed: 'Reviewed',
-  all: 'All',
+const STATUS_LABEL: Record<NoteStatus, Msg> = {
+  unreviewed: t({ ctx: 'notes filter' })`Unreviewed`,
+  reviewed: t({ ctx: 'notes filter' })`Reviewed`,
+  all: t({ ctx: 'notes filter' })`All`,
 };
 
 // Controls are 44 px tall on a touch screen (WUI-PHONE-AREQ1's touch targets).
@@ -65,6 +67,7 @@ function NoteLines(props: { note: NoteRow; region: Region }): JSX.Element {
         {context => (
           <A
             href={context()}
+            dir="ltr"
             class="min-w-0 truncate rounded underline focus-ring"
             onClick={own}
             data-testid={id('context')}
@@ -88,13 +91,23 @@ function NoteText(props: { note: NoteRow; region: Region }): JSX.Element {
       when={props.note.failure === null}
       fallback={
         <p class="text-[13px] text-status-error" data-testid={id('failed')}>
-          Couldn't transcribe this note{props.note.failure ? `: ${props.note.failure}` : '.'}
+          {(() => {
+            const reason = props.note.failure;
+            return reason
+              ? format(
+                  t({
+                    comment: 'reason is the transcription error the server reported',
+                  })`Couldn't transcribe this note: ${reason}`,
+                )
+              : format(t`Couldn't transcribe this note.`);
+          })()}
         </p>
       }
     >
       <p
         class="whitespace-pre-line text-[13px] leading-snug text-primary"
         classList={{ 'line-clamp-3': props.region === 'item' }}
+        dir="auto"
         data-testid={id('transcript')}
       >
         {props.note.transcript}
@@ -114,7 +127,7 @@ function NoteControls(props: { note: NoteRow; region: Region; vm: NotesPageVM })
           when={note().audioUrl}
           fallback={
             <span class="text-xs text-muted" data-testid={id('no-audio')}>
-              Audio no longer kept
+              {format(t`Audio no longer kept`)}
             </span>
           }
         >
@@ -124,7 +137,7 @@ function NoteControls(props: { note: NoteRow; region: Region; vm: NotesPageVM })
               preload="none"
               src={url()}
               class="h-8 max-w-full"
-              aria-label="Play the note"
+              aria-label={format(t`Play the note`)}
               onClick={own}
               data-testid={id('audio')}
             />
@@ -143,12 +156,12 @@ function NoteControls(props: { note: NoteRow; region: Region; vm: NotesPageVM })
               }}
               data-testid={id('delete')}
             >
-              Delete
+              {format(t({ ctx: 'verb' })`Delete`)}
             </button>
           }
         >
           <span class="text-xs text-primary" role="alert">
-            Delete this note and its audio?
+            {format(t`Delete this note and its audio?`)}
           </span>
           <button
             type="button"
@@ -159,7 +172,7 @@ function NoteControls(props: { note: NoteRow; region: Region; vm: NotesPageVM })
             }}
             data-testid={id('delete-confirm')}
           >
-            Delete
+            {format(t({ ctx: 'verb' })`Delete`)}
           </button>
           <button
             type="button"
@@ -170,14 +183,21 @@ function NoteControls(props: { note: NoteRow; region: Region; vm: NotesPageVM })
             }}
             data-testid={id('delete-cancel')}
           >
-            Keep
+            {format(t({ ctx: 'verb' })`Keep`)}
           </button>
         </Show>
       </div>
       <Show when={props.vm.deleteError(note().id)}>
         {reason => (
           <p class="text-xs text-status-error" role="alert" data-testid={id('delete-error')}>
-            Could not delete this note: {reason()}
+            {(() => {
+              const detail = reason();
+              return format(
+                t({
+                  comment: 'detail is the error that stopped the delete',
+                })`Could not delete this note: ${detail}`,
+              );
+            })()}
           </p>
         )}
       </Show>
@@ -202,14 +222,20 @@ function Contents(props: { vm: NotesPageVM }): JSX.Element {
   return (
     <section
       class="flex h-full min-h-0 flex-col overflow-y-auto"
-      aria-label="Contents"
+      aria-label={format(t`Contents`)}
       data-testid="notes-contents"
     >
       <Show
         when={vm.focused()}
         fallback={
           <Show when={vm.state() === 'ready' && vm.notes().length > 0}>
-            <p class="px-4 py-3 text-xs text-secondary">Select a note, or move with j and k.</p>
+            <p class="px-4 py-3 text-xs text-secondary">
+              {format(
+                t({
+                  comment: 'j and k are keyboard keys and stay as they are',
+                })`Select a note, or move with j and k.`,
+              )}
+            </p>
           </Show>
         }
       >
@@ -219,7 +245,9 @@ function Contents(props: { vm: NotesPageVM }): JSX.Element {
             data-testid="notes-contents-note"
             data-note-id={note().id}
           >
-            <h2 class="text-base font-semibold leading-snug text-heading">Note</h2>
+            <h2 class="text-base font-semibold leading-snug text-heading">
+              {format(t({ ctx: 'noun' })`Note`)}
+            </h2>
             <NoteLines note={note()} region="contents" />
             <NoteText note={note()} region="contents" />
             <NoteControls note={note()} region="contents" vm={vm} />
@@ -238,13 +266,13 @@ export function NotesPageView(props: { vm: NotesPageVM }): JSX.Element {
   const center = (
     <section
       class="flex min-h-0 min-w-0 flex-1 flex-col"
-      aria-label="Notes"
+      aria-label={format(t`Notes`)}
       data-testid="notes-page-center"
       data-state={vm.state()}
     >
       {/* One toolbar row: which notes, and Record a note. */}
       <div class="flex min-h-12 flex-none flex-wrap items-center gap-2 border-b border-bdr-subtle px-inset-panel py-2">
-        <div class="flex flex-1 flex-wrap gap-1" role="group" aria-label="Which notes">
+        <div class="flex flex-1 flex-wrap gap-1" role="group" aria-label={format(t`Which notes`)}>
           <For each={NOTE_STATUSES}>
             {status => (
               <button
@@ -258,7 +286,7 @@ export function NotesPageView(props: { vm: NotesPageVM }): JSX.Element {
                 onClick={() => vm.choose(status)}
                 data-testid={`notes-status-${status}`}
               >
-                {STATUS_LABEL[status]}
+                {format(STATUS_LABEL[status])}
               </button>
             )}
           </For>
@@ -268,7 +296,7 @@ export function NotesPageView(props: { vm: NotesPageVM }): JSX.Element {
           class={`${control} btn-primary`}
           data-testid="notes-record"
         >
-          Record a note
+          {format(t`Record a note`)}
         </A>
       </div>
 
@@ -284,7 +312,14 @@ export function NotesPageView(props: { vm: NotesPageVM }): JSX.Element {
               data-testid="notes-error"
             >
               <p class="text-[13px] text-status-error">
-                Could not read the notes: {vm.loadError()}
+                {(() => {
+                  const detail = vm.loadError() ?? '';
+                  return format(
+                    t({
+                      comment: 'detail is the error that stopped the read',
+                    })`Could not read the notes: ${detail}`,
+                  );
+                })()}
               </p>
               <button
                 type="button"
@@ -292,7 +327,7 @@ export function NotesPageView(props: { vm: NotesPageVM }): JSX.Element {
                 onClick={() => vm.reload()}
                 data-testid="notes-retry"
               >
-                Retry
+                {format(t`Retry`)}
               </button>
             </div>
           </Match>
@@ -310,7 +345,7 @@ export function NotesPageView(props: { vm: NotesPageVM }): JSX.Element {
           keys={vm.keys()}
           selected={vm.selected()}
           idPrefix="notes"
-          label="Notes"
+          label={format(t`Notes`)}
           testId="notes-list"
           cardTestId="notes-item"
           hidden={!listed()}
@@ -329,9 +364,9 @@ export function NotesPageView(props: { vm: NotesPageVM }): JSX.Element {
   return (
     <BrowsePageFrame
       shell={vm}
-      title="Notes"
+      title={format(t`Notes`)}
       testId="notes"
-      rightToggleLabel="Toggle the note's contents sidebar"
+      rightToggleLabel={format(t`Toggle the note's contents sidebar`)}
       center={center}
       contents={<Contents vm={vm} />}
     />

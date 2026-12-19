@@ -14,7 +14,8 @@
  * - Chat history management
  * - Chat export and sharing
  *
- * @see ChatGPT.status.md for the full design specification and milestones
+ * @see ../docs/ChatGPT.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import type { ElementHandle, Frame } from 'playwright';

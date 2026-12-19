@@ -8,11 +8,13 @@
  * record the calls.
  */
 
+import type { SessionImportSelection } from '../components/onboarding/session-import-settings';
 import type { OnboardingPageServices } from '../pages/onboarding/services';
 
 export interface StandInOnboarding extends OnboardingPageServices {
   created: Array<{ name: string; slug: string; plan?: string }>;
   invited: Array<{ email: string; role: string }>;
+  completedImports: SessionImportSelection[];
 }
 
 export function createStandInOnboardingServices(
@@ -20,9 +22,14 @@ export function createStandInOnboardingServices(
 ): StandInOnboarding {
   const created: StandInOnboarding['created'] = [];
   const invited: StandInOnboarding['invited'] = [];
+  const completedImports: StandInOnboarding['completedImports'] = [];
   return {
     created,
     invited,
+    completedImports,
+    completeOnboarding: async selection => {
+      completedImports.push({ enabled: selection.enabled, agents: [...selection.agents] });
+    },
     api: {
       createOrg: async data => {
         if (options.slugTaken) throw new Error(`The slug '${data.slug}' is taken`);

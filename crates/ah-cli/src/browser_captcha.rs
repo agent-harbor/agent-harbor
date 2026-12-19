@@ -19,43 +19,40 @@
 //! 2. the run is the daemon's browser host for an agent session (the session
 //!    id comes from the daemon, [`crate::browser::daemon_hosted_run`]; a
 //!    person's `ah browser` at the terminal has no session and no grant);
-//! 3. a provider is configured (`[captcha-solver]`, none by default;
-//!    `ah_config_types::captcha_solver`), and its secret, if it names one,
-//!    is in the vault;
-//! 4. the session holds the captcha capability for the site, from its own
-//!    grant in the daemon's database
-//!    (`ah_rest_server::handlers::session_capabilities::reserve_captcha_cover`,
-//!    which records the attempt as a use of the grant), with no cancel
-//!    window;
-//! 5. the provider's monthly cap has room for the most one solve may cost
-//!    ([`SpendLedger::reserve`]: the check and the reservation are one step
-//!    under an exclusive lock, so concurrent helpers cannot overshoot).
+//! 3. to 5. the server that holds the session's grant (the daemon that
+//!    started this helper) decides the rest in one call and reserves the
+//!    solve (`ah_rest_server::captcha_ledger::reserve_solve`, through
+//!    [`LedgerClient`]): a provider is configured in its layers and not
+//!    suspended, the session holds the captcha capability for the site with
+//!    no cancel window, and the month's spend leaves room under the
+//!    organization's cap and the requesting user's, checked and reserved in
+//!    one transaction on the ledger every daemon of the organization spends
+//!    through. A server that cannot be reached refuses (`cap_unavailable`):
+//!    nothing is spent unreserved. The provider's secret, if it names one,
+//!    is read from this helper's vault.
 //!
-//! Then the provider is called once; the cost it reports replaces the
-//! reservation ([`SpendLedger::settle`]). Otherwise the answer says why, and
+//! Then the provider is called once; the cost it reports settles the
+//! reservation on the server, once ([`LedgerClient::settle`]). Otherwise the answer says why, and
 //! the host hands the page to the person (`requestHumanAttention`, kind
 //! `captcha`), as for any challenge (BRW-AREQ2).
 //!
 //! The provider's secret and the solution are never logged.
 
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_config_types::captcha_solver::{CaptchaSolverAdapter, CaptchaSolverConfig};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 /// The host-to-CLI request a script's `ah.solveCaptcha` sends.
 pub(crate) const HOST_REQUEST_SOLVE_CAPTCHA: &str = "solveCaptcha";
-/// The spend ledger's file, beside the daemon's database.
-pub(crate) const SPEND_LEDGER_FILE: &str = "browser-captcha-spend.json";
-/// The lock that serializes the ledger's check-and-reserve across helpers.
-const SPEND_LEDGER_LOCK_FILE: &str = "browser-captcha-spend.lock";
+/// How long one call to the ledger may take.
+const LEDGER_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest answer read from a provider.
 const MAX_PROVIDER_ANSWER_BYTES: usize = 1024 * 1024;
 /// The longest solution passed back to the script.
@@ -241,203 +238,112 @@ impl CaptchaSolverProvider for HttpCaptchaProvider {
 }
 
 // ---------------------------------------------------------------------------
-// The spend ledger
+// The ledger on the server
 // ---------------------------------------------------------------------------
 
-/// The monthly spend of each provider, persisted beside the daemon's
-/// database ([`SPEND_LEDGER_FILE`]), keyed by provider and currency, then by
-/// calendar month (UTC, `YYYY-MM`). A solve reserves the most it may cost
-/// before the provider is called, and [`Self::settle`] replaces that with
-/// what the provider reported, so a crash or an unknown cost leaves the
-/// reservation counted: the cap errs on the side of spending less.
-#[derive(Debug, Clone)]
-pub(crate) struct SpendLedger {
-    path: PathBuf,
-    lock_path: PathBuf,
+pub(crate) use ah_rest_server::captcha_ledger::{
+    ReservationAnswer, ReservedProvider, SettlementAnswer,
+};
+
+/// The daemon's captcha ledger, as this helper reaches it: its URL
+/// (`AH_CAPTCHA_LEDGER_URL`) and the id and key the daemon registered this
+/// helper with, which attest every call (`ah_rest_server::captcha_ledger`).
+#[derive(Clone)]
+pub(crate) struct LedgerClient {
+    url: String,
+    helper_id: String,
+    key: Arc<Zeroizing<Vec<u8>>>,
+    org_id: String,
+    session_id: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LedgerFile {
-    #[serde(default)]
-    providers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, MonthSpend>>,
+impl std::fmt::Debug for LedgerClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LedgerClient")
+            .field("url", &self.url)
+            .field("helper_id", &self.helper_id)
+            .finish_non_exhaustive()
+    }
 }
 
-/// One provider's spend in one month.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MonthSpend {
-    /// Spent and reserved, in minor units.
-    pub spent_minor: u64,
-    /// Solves attempted (reserved).
-    pub attempts: u64,
-}
-
-/// A reservation [`SpendLedger::settle`] settles.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Reservation {
-    key: String,
-    month: String,
-    reserved_minor: u64,
-}
-
-/// Why [`SpendLedger::reserve`] refused.
-#[derive(Debug)]
-pub(crate) enum ReserveError {
-    /// The month's spend plus the reservation would pass the cap.
-    CapReached { spent_minor: u64, cap_minor: u64 },
-    /// The ledger could not be read, locked or written: no solve (an
-    /// unreadable ledger is not an empty one).
-    Ledger(anyhow::Error),
-}
-
-impl SpendLedger {
-    /// The ledger beside the daemon database `database`.
-    pub fn beside(database: &Path) -> Self {
-        let dir = database.parent().unwrap_or_else(|| Path::new("."));
+impl LedgerClient {
+    /// A client of the ledger at `url` for `session_id` of `org_id`, its
+    /// calls attested with `key` under registration `helper_id`.
+    pub fn new(url: &str, helper_id: &str, key: &[u8], org_id: &str, session_id: &str) -> Self {
         Self {
-            path: dir.join(SPEND_LEDGER_FILE),
-            lock_path: dir.join(SPEND_LEDGER_LOCK_FILE),
+            url: url.trim_end_matches('/').to_string(),
+            helper_id: helper_id.to_string(),
+            key: Arc::new(Zeroizing::new(key.to_vec())),
+            org_id: org_id.to_string(),
+            session_id: session_id.to_string(),
         }
     }
 
-    fn key(provider: &str, currency: &str) -> String {
-        format!("{provider}:{currency}")
+    /// This helper's client: `None` outside a daemon-hosted run, or when the
+    /// daemon gave it no ledger URL or registration.
+    pub fn from_environment(org_id: &str, session_id: Option<&str>) -> Option<Self> {
+        let url = std::env::var(ah_rest_server::captcha_ledger::LEDGER_URL_ENV).ok()?;
+        let (id, key) = crate::browser_handoff::daemon_host_attestation_key()?;
+        Some(Self::new(&url, id, key, org_id, session_id?))
     }
 
-    fn month(at: DateTime<Utc>) -> String {
-        format!("{:04}-{:02}", at.year(), at.month())
-    }
-
-    /// Hold the ledger's exclusive lock (`flock`/`LockFileEx` through `fs2`)
-    /// while `f` reads and rewrites it.
-    fn with_ledger<T>(&self, f: impl FnOnce(&mut LedgerFile) -> Result<(T, bool)>) -> Result<T> {
-        if let Some(dir) = self.lock_path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        let body = serde_json::to_vec(body)?;
+        let mac = ah_notification_routing::session_handoff::host_attestation(
+            &self.key,
+            &self.org_id,
+            &self.session_id,
+            &ah_rest_server::captcha_ledger::request_message(path, &body),
+        );
+        let client = reqwest::Client::builder()
+            .timeout(LEDGER_CALL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let response = client
+            .post(format!("{}{path}", self.url))
+            .header(
+                ah_rest_server::captcha_ledger::HELPER_ID_HEADER,
+                &self.helper_id,
+            )
+            .header(ah_rest_server::captcha_ledger::HELPER_MAC_HEADER, mac)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .with_context(|| format!("reaching the captcha ledger at {}", self.url))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            bail!(
+                "the captcha ledger answered {status}: {}",
+                text.chars().take(300).collect::<String>()
+            );
         }
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock_path)
-            .with_context(|| format!("opening {}", self.lock_path.display()))?;
-        fs2::FileExt::lock_exclusive(&lock)
-            .with_context(|| format!("locking {}", self.lock_path.display()))?;
-        let mut ledger = match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("{} is not a spend ledger", self.path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => LedgerFile::default(),
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", self.path.display()));
-            }
-        };
-        let (value, changed) = f(&mut ledger)?;
-        if changed {
-            write_private(&self.path, &serde_json::to_vec_pretty(&ledger)?)?;
-        }
-        drop(lock);
-        Ok(value)
+        response.json().await.context("reading the captcha ledger's answer")
     }
 
-    /// Reserve `amount_minor` of `provider`'s cap for this month, if the
-    /// month's spend leaves room for it under `cap_minor`.
-    pub fn reserve(
+    /// Reserve a solve of `site` for attempt `attempt_id`.
+    pub async fn reserve(&self, site: &str, attempt_id: &str) -> Result<ReservationAnswer> {
+        self.post(
+            ah_rest_server::captcha_ledger::RESERVATIONS_PATH,
+            &json!({ "site": site, "attemptId": attempt_id }),
+        )
+        .await
+    }
+
+    /// Settle `reservation_id` with `cost_minor` (`None`: no report).
+    pub async fn settle(
         &self,
-        provider: &str,
-        currency: &str,
-        cap_minor: u64,
-        amount_minor: u64,
-        now: DateTime<Utc>,
-    ) -> std::result::Result<Reservation, ReserveError> {
-        let key = Self::key(provider, currency);
-        let month = Self::month(now);
-        let mut refused = None;
-        let reserved = self
-            .with_ledger(|ledger| {
-                let spend = ledger
-                    .providers
-                    .entry(key.clone())
-                    .or_default()
-                    .entry(month.clone())
-                    .or_default();
-                if spend.spent_minor.saturating_add(amount_minor) > cap_minor {
-                    refused = Some(spend.spent_minor);
-                    return Ok((false, false));
-                }
-                spend.spent_minor += amount_minor;
-                spend.attempts += 1;
-                Ok((true, true))
-            })
-            .map_err(ReserveError::Ledger)?;
-        if !reserved {
-            return Err(ReserveError::CapReached {
-                spent_minor: refused.unwrap_or_default(),
-                cap_minor,
-            });
+        reservation_id: &str,
+        cost_minor: Option<u64>,
+        attempt_id: &str,
+    ) -> Result<SettlementAnswer> {
+        let mut body = json!({ "reservationId": reservation_id, "attemptId": attempt_id });
+        if let Some(cost) = cost_minor {
+            body["costMinor"] = json!(cost);
         }
-        Ok(Reservation {
-            key,
-            month,
-            reserved_minor: amount_minor,
-        })
+        self.post(ah_rest_server::captcha_ledger::SETTLEMENTS_PATH, &body).await
     }
-
-    /// Replace `reservation` with `cost_minor`, what the provider charged
-    /// (`None`: unknown, the reservation stays spent). A cost above the
-    /// reservation is recorded as reported: the ledger counts what was
-    /// charged.
-    pub fn settle(&self, reservation: &Reservation, cost_minor: Option<u64>) -> Result<()> {
-        let Some(cost) = cost_minor else {
-            return Ok(());
-        };
-        self.with_ledger(|ledger| {
-            let spend = ledger
-                .providers
-                .entry(reservation.key.clone())
-                .or_default()
-                .entry(reservation.month.clone())
-                .or_default();
-            spend.spent_minor = spend
-                .spent_minor
-                .saturating_sub(reservation.reserved_minor)
-                .saturating_add(cost);
-            Ok(((), true))
-        })
-    }
-
-    /// `provider`'s spend in the month of `at` (the tests read it back).
-    #[cfg(test)]
-    pub fn spend(&self, provider: &str, currency: &str, at: DateTime<Utc>) -> Result<MonthSpend> {
-        let key = Self::key(provider, currency);
-        let month = Self::month(at);
-        self.with_ledger(|ledger| {
-            Ok((
-                ledger
-                    .providers
-                    .get(&key)
-                    .and_then(|months| months.get(&month))
-                    .cloned()
-                    .unwrap_or_default(),
-                false,
-            ))
-        })
-    }
-}
-
-/// Write `bytes` to `path` owner-only, through a temporary file renamed over
-/// it, so a crash never leaves half a ledger.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-        std::io::Write::write_all(&mut file, bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -460,8 +366,13 @@ pub(crate) enum HandOffReason {
     NoCapability,
     /// The covering grant has a cancel window.
     CancelWindow,
-    /// The provider's monthly cap is spent.
+    /// The provider is suspended for the organization after an overcharge.
+    ProviderSuspended,
+    /// A monthly cap is spent.
     CapReached,
+    /// The server's ledger could not be reached: nothing is spent
+    /// unreserved.
+    CapUnavailable,
     /// The provider failed.
     SolverFailed,
     /// The request was malformed.
@@ -478,7 +389,9 @@ impl HandOffReason {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::NoCapability => "no_capability",
             Self::CancelWindow => "cancel_window",
+            Self::ProviderSuspended => "provider_suspended",
             Self::CapReached => "cap_reached",
+            Self::CapUnavailable => "cap_unavailable",
             Self::SolverFailed => "solver_failed",
             Self::Invalid => "invalid_request",
         }
@@ -536,10 +449,14 @@ fn default_type() -> CaptchaType {
     CaptchaType::Token
 }
 
-/// The configured provider and its configuration (`Ok(None)`: none, the
-/// default), or why it is unavailable (a message that names no secret).
-pub(crate) type ConfiguredProvider =
-    std::result::Result<Option<(CaptchaSolverConfig, Arc<dyn CaptchaSolverProvider>)>, String>;
+/// Builds the provider the server reserved a solve for, with its secret from
+/// this helper's vault ([`provider_from_reservation`]; tests substitute a
+/// fixture). `Err`: a message that names no secret.
+pub(crate) type ProviderFactory = Arc<
+    dyn Fn(&ReservedProvider) -> std::result::Result<Arc<dyn CaptchaSolverProvider>, String>
+        + Send
+        + Sync,
+>;
 
 /// What [`decide`] needs from the run.
 #[derive(Clone)]
@@ -548,13 +465,15 @@ pub(crate) struct CaptchaContext {
     /// person's `ah browser` at the terminal.
     pub session_id: Option<String>,
     pub org_id: String,
-    /// The daemon's database (grants; the ledger lives beside it).
+    /// The daemon's database (the grant's audit trail of each outcome).
     pub database: PathBuf,
     /// The profile's site modes; `None` refuses every site.
     pub site_policy: Option<agent_browser_profiles::SitePolicy>,
-    /// The provider and its configuration; `Err` when the configuration is
-    /// invalid or its secret unreadable (the message names no secret).
-    pub provider: ConfiguredProvider,
+    /// The daemon's captcha ledger; `None`: it cannot be reached
+    /// (`cap_unavailable`).
+    pub ledger: Option<LedgerClient>,
+    /// Builds the provider a reservation names.
+    pub provider_for: ProviderFactory,
 }
 
 impl std::fmt::Debug for CaptchaContext {
@@ -567,39 +486,31 @@ impl std::fmt::Debug for CaptchaContext {
     }
 }
 
-/// The provider of this process's configuration: `[captcha-solver]` of the
-/// layers that may name one, its secret read from the vault. `Ok(None)`: no
-/// provider (the default).
-pub(crate) fn configured_provider() -> ConfiguredProvider {
-    let config = crate::config::load_config(None, None, None)
-        .map_err(|error| format!("the configuration could not be loaded: {error:#}"))?;
-    let layers = config.effective.layers();
-    let resolved =
-        ah_config_types::captcha_solver::resolve_captcha_solver(layers.iter().map(|layer| {
-            (
-                ah_config_types::policy_floor::ScopeRef::new(
-                    layer.scope.tag.as_str(),
-                    layer.scope.tier,
-                ),
-                &layer.document,
-            )
-        }))?;
-    for ignored in &resolved.ignored {
-        tracing::warn!(target: "ah_audit", event = "captcha_solver_config_ignored", "{ignored}");
+/// The provider a reservation names, as the server configures it, with its
+/// secret (`credential = "vault:<name>"`) read from this helper's vault.
+pub(crate) fn provider_from_reservation(
+    reserved: &ReservedProvider,
+) -> std::result::Result<Arc<dyn CaptchaSolverProvider>, String> {
+    if reserved.adapter != "http" {
+        return Err(format!(
+            "the solver's adapter {} is not known here",
+            reserved.adapter
+        ));
     }
-    let Some(config) = resolved.config else {
-        return Ok(None);
-    };
-    let secret = match &config.credential {
+    let secret = match &reserved.credential {
         None => None,
-        Some(reference) => {
+        Some(name) => {
+            let reference = ah_config_types::data_sources::endpoints::CredentialReference::parse(
+                &format!("vault:{name}"),
+            )
+            .map_err(|why| format!("the solver's credential: {why}"))?;
             let dir = crate::agent::repo_llm_policy::process_credentials_config()
                 .and_then(|c| c.storage_dir().map_err(anyhow::Error::from))
                 .map_err(|error| format!("the credential store: {error:#}"))?;
             let resolver =
                 ah_rest_server::endpoint_brokers::VaultEndpointCredentials::from_environment(dir);
             let secret = ah_rest_server::endpoint_brokers::EndpointCredentials::resolve(
-                &resolver, reference,
+                &resolver, &reference,
             )?;
             let raw = Zeroizing::new(
                 String::from_utf8(secret.expose().to_vec())
@@ -608,17 +519,14 @@ pub(crate) fn configured_provider() -> ConfiguredProvider {
             Some(Zeroizing::new(secret_value(&raw)))
         }
     };
-    let provider: Arc<dyn CaptchaSolverProvider> = match config.adapter {
-        CaptchaSolverAdapter::Http => Arc::new(
-            HttpCaptchaProvider::new(
-                &config.url,
-                secret,
-                Duration::from_secs(config.timeout_secs),
-            )
-            .map_err(|error| format!("{error:#}"))?,
-        ),
-    };
-    Ok(Some((config, provider)))
+    Ok(Arc::new(
+        HttpCaptchaProvider::new(
+            &reserved.url,
+            secret,
+            Duration::from_secs(reserved.timeout_secs),
+        )
+        .map_err(|error| format!("{error:#}"))?,
+    ))
 }
 
 /// The secret of a vault service credential: its `secret` field when the
@@ -723,19 +631,75 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
                 .to_string(),
         );
     };
-    // 3. The provider.
-    let (config, provider) = match &context.provider {
-        Ok(Some(found)) => found.clone(),
-        Ok(None) => {
+    // 3. to 5. The server: the provider, the session's grant and the caps,
+    // decided and reserved in one call.
+    let Some(ledger) = context.ledger.clone() else {
+        return refuse(
+            context,
+            &site,
+            &attempt_id,
+            HandOffReason::CapUnavailable,
+            "the daemon's captcha ledger is not reachable from this run".to_string(),
+        );
+    };
+    let answer = match ledger.reserve(&site, &attempt_id).await {
+        Ok(answer) => answer,
+        Err(error) => {
             return refuse(
                 context,
                 &site,
                 &attempt_id,
-                HandOffReason::NoProvider,
-                "no captcha solver is configured".to_string(),
+                HandOffReason::CapUnavailable,
+                format!("the captcha ledger could not reserve the solve: {error:#}"),
             );
         }
+    };
+    let (reservation_id, grant_id, reserved) = match answer {
+        ReservationAnswer::Reserved {
+            reservation_id,
+            grant_id,
+            provider,
+            ..
+        } => (reservation_id, grant_id, provider),
+        ReservationAnswer::Refused {
+            reason, message, ..
+        } => {
+            let reason = match reason.as_str() {
+                "no_provider" => HandOffReason::NoProvider,
+                "provider_suspended" => HandOffReason::ProviderSuspended,
+                "no_capability" => HandOffReason::NoCapability,
+                "cancel_window" => HandOffReason::CancelWindow,
+                "cap_reached" => HandOffReason::CapReached,
+                "cap_unavailable" => HandOffReason::CapUnavailable,
+                _ => HandOffReason::ProviderUnavailable,
+            };
+            return refuse(context, &site, &attempt_id, reason, message);
+        }
+    };
+    let settle = |cost: Option<u64>| {
+        let ledger = ledger.clone();
+        let reservation_id = reservation_id.clone();
+        let attempt_id = attempt_id.clone();
+        async move {
+            match ledger.settle(&reservation_id, cost, &attempt_id).await {
+                Ok(answer) => Some(answer),
+                Err(error) => {
+                    // The reservation stays counted: the ledger errs on
+                    // spending less.
+                    tracing::warn!(
+                        attempt_id = %attempt_id,
+                        "could not settle a captcha solve's cost: {error:#}"
+                    );
+                    None
+                }
+            }
+        }
+    };
+    let provider = match (context.provider_for)(&reserved) {
+        Ok(provider) => provider,
         Err(why) => {
+            // Not called: nothing was charged.
+            settle(Some(0)).await;
             return refuse(
                 context,
                 &site,
@@ -745,141 +709,17 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
             );
         }
     };
-    // 4. The session's own grant.
-    let cover = match grant_cover(context, &session_id, &site, &attempt_id).await {
-        Ok(cover) => cover,
-        Err(error) => {
-            return refuse(
-                context,
-                &site,
-                &attempt_id,
-                HandOffReason::NoCapability,
-                format!("the session's grants could not be read: {error:#}"),
-            );
-        }
-    };
-    use ah_rest_server::handlers::session_capabilities::CaptchaCover;
-    let grant_id = match cover {
-        CaptchaCover::Covered { grant_id } => grant_id,
-        // The workspace policy settled it: its record carries the use and
-        // the solve's audit (APR-AREQ9).
-        CaptchaCover::CoveredByPolicy { policy_id, .. } => policy_id,
-        CaptchaCover::Denied { reason } => {
-            return refuse(
-                context,
-                &site,
-                &attempt_id,
-                HandOffReason::NoCapability,
-                reason,
-            );
-        }
-        CaptchaCover::NotGranted => {
-            return refuse(
-                context,
-                &site,
-                &attempt_id,
-                HandOffReason::NoCapability,
-                format!("the session holds no captcha capability for {site}"),
-            );
-        }
-        CaptchaCover::HasCancelWindow {
-            grant_id,
-            window_seconds,
-        } => {
-            return refuse(
-                context,
-                &site,
-                &attempt_id,
-                HandOffReason::CancelWindow,
-                format!(
-                    "the capability that covers the session's captcha ({grant_id}) has a cancel \
-                     window of {window_seconds} s, which a captcha cannot wait for"
-                ),
-            );
-        }
-    };
-    // 5. The monthly cap: check and reserve in one locked step.
-    let ledger = SpendLedger::beside(&context.database);
-    let reserved = {
-        let ledger = ledger.clone();
-        let config = config.clone();
-        tokio::task::spawn_blocking(move || {
-            ledger.reserve(
-                &config.provider,
-                &config.currency,
-                config.monthly_cap_minor,
-                config.max_cost_per_solve_minor,
-                Utc::now(),
-            )
-        })
-        .await
-        .unwrap_or_else(|error| Err(ReserveError::Ledger(anyhow!("the ledger task: {error}"))))
-    };
-    let reservation = match reserved {
-        Ok(reservation) => reservation,
-        Err(ReserveError::CapReached {
-            spent_minor,
-            cap_minor,
-        }) => {
-            tracing::warn!(
-                target: "ah_audit",
-                event = "captcha_spend_cap_reached",
-                attempt_id = %attempt_id,
-                session_id = %session_id,
-                provider = %config.provider,
-                spent_minor,
-                cap_minor,
-                reserve_minor = config.max_cost_per_solve_minor,
-                currency = %config.currency,
-                "a captcha solver's monthly cap has no room for another solve"
-            );
-            record_on_grant(
-                context,
-                &grant_id,
-                &attempt_id,
-                "refused: the monthly cap is spent",
-            )
-            .await;
-            return refuse(
-                context,
-                &site,
-                &attempt_id,
-                HandOffReason::CapReached,
-                format!(
-                    "the solver's monthly cap is spent ({spent_minor} of {cap_minor} {} minor \
-                     units)",
-                    config.currency
-                ),
-            );
-        }
-        Err(ReserveError::Ledger(error)) => {
-            record_on_grant(
-                context,
-                &grant_id,
-                &attempt_id,
-                "refused: the spend ledger failed",
-            )
-            .await;
-            return refuse(
-                context,
-                &site,
-                &attempt_id,
-                HandOffReason::ProviderUnavailable,
-                format!("the spend ledger is unavailable: {error:#}"),
-            );
-        }
-    };
     tracing::info!(
         target: "ah_audit",
         event = "captcha_solve_attempted",
         attempt_id = %attempt_id,
         session_id = %session_id,
         grant_id = %grant_id,
-        provider = %config.provider,
+        provider = %reserved.provider,
         site = %site,
         page_url = %page_url,
         site_key = params.site_key.as_deref().unwrap_or("-"),
-        reserved_minor = config.max_cost_per_solve_minor,
+        reserved_minor = reserved.max_cost_per_solve_minor,
         "a captcha was sent to the solver"
     );
     let challenge = CaptchaChallenge {
@@ -895,14 +735,18 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
         Ok(answer) => Some(answer.cost_minor),
         Err(failure) => failure.cost_minor,
     };
-    let settled = {
-        let ledger = ledger.clone();
-        let reservation = reservation.clone();
-        tokio::task::spawn_blocking(move || ledger.settle(&reservation, cost)).await
-    };
-    if !matches!(settled, Ok(Ok(()))) {
-        // The reservation stays counted: the ledger errs on spending less.
-        tracing::warn!(attempt_id = %attempt_id, "could not settle a captcha solve's cost");
+    if settle(cost).await.is_some_and(|answer| answer.overcharged) {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "captcha_overcharged",
+            attempt_id = %attempt_id,
+            session_id = %session_id,
+            provider = %reserved.provider,
+            cost_minor = ?cost,
+            max_cost_minor = reserved.max_cost_per_solve_minor,
+            "a captcha solver charged more than max-cost-per-solve-minor; it is suspended for \
+             the organization until an administrator re-enables it"
+        );
     }
     match solved {
         Ok(answer) => {
@@ -912,10 +756,10 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
                 attempt_id = %attempt_id,
                 session_id = %session_id,
                 grant_id = %grant_id,
-                provider = %config.provider,
+                provider = %reserved.provider,
                 site = %site,
                 cost_minor = answer.cost_minor,
-                currency = %config.currency,
+                currency = %reserved.currency,
                 "a captcha solver solved a captcha"
             );
             record_on_grant(
@@ -924,7 +768,7 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
                 &attempt_id,
                 &format!(
                     "solved by {} for {} {} minor units",
-                    config.provider, answer.cost_minor, config.currency
+                    reserved.provider, answer.cost_minor, reserved.currency
                 ),
             )
             .await;
@@ -939,7 +783,7 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
                 attempt_id = %attempt_id,
                 session_id = %session_id,
                 grant_id = %grant_id,
-                provider = %config.provider,
+                provider = %reserved.provider,
                 site = %site,
                 cost_minor = ?failure.cost_minor,
                 detail = %failure.message,
@@ -980,29 +824,6 @@ fn tenant(context: &CaptchaContext) -> Result<ah_local_db::TenantContext> {
     ))
 }
 
-async fn grant_cover(
-    context: &CaptchaContext,
-    session_id: &str,
-    site: &str,
-    attempt_id: &str,
-) -> Result<ah_rest_server::handlers::session_capabilities::CaptchaCover> {
-    let database = open_database(context).await?;
-    let tenant = tenant(context)?;
-    // The registry the daemon's server resolves the policy under, built the
-    // way the server builds it at start (from the connectors its Extension
-    // store serves): the workspace policy and the organization cap may name
-    // connector keys, and a cap key the registry does not know fails the cap
-    // closed (APR-AREQ9). This process has no server state to borrow it from.
-    let registry = ah_rest_server::handlers::connector_catalog::load_capability_registry()
-        .await?
-        .current();
-    ah_rest_server::handlers::session_capabilities::reserve_captcha_cover(
-        &database, &tenant, &registry, session_id, site, attempt_id,
-    )
-    .await
-    .map_err(|error| anyhow!("{error}"))
-}
-
 async fn record_on_grant(context: &CaptchaContext, grant_id: &str, attempt_id: &str, detail: &str) {
     let (Ok(database), Ok(tenant)) = (open_database(context).await, tenant(context)) else {
         tracing::warn!(attempt_id = %attempt_id, "could not record a captcha solve on its grant");
@@ -1014,82 +835,88 @@ async fn record_on_grant(context: &CaptchaContext, grant_id: &str, attempt_id: &
     .await;
 }
 
+// ---------------------------------------------------------------------------
+// `ah browser captcha-solver`
+// ---------------------------------------------------------------------------
+
+/// `ah browser captcha-solver`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct CaptchaSolverArgs {
+    #[command(subcommand)]
+    pub command: CaptchaSolverCommand,
+}
+
+/// The `captcha-solver` subcommands.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum CaptchaSolverCommand {
+    /// Re-enable a provider an overcharge suspended for the organization
+    /// (Browser-Command.md § "Solving a captcha", "Re-enabling a suspended
+    /// provider"); needs the person's `org.change` grant
+    Reenable {
+        /// The provider's name, as `[captcha-solver] provider` names it
+        provider: String,
+        /// The month (`YYYY-MM`, UTC); this month when absent
+        #[arg(long, value_name = "YYYY-MM")]
+        month: Option<String>,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl CaptchaSolverArgs {
+    /// Run the subcommand against the local daemon, with the credential it
+    /// mints for this command on its control socket.
+    pub async fn run(self, global_json: bool) -> Result<()> {
+        match self.command {
+            CaptchaSolverCommand::Reenable {
+                provider,
+                month,
+                json,
+            } => {
+                let client = crate::data_access_cmd::DaemonUiClient::connect().await?;
+                let body = month.map(|month| json!({ "month": month }));
+                let path = format!(
+                    "/api/v1/captcha-solvers/{}/reenable",
+                    urlencoding::encode(&provider)
+                );
+                let (status, answer) = client
+                    .request(
+                        reqwest::Method::POST,
+                        &path,
+                        body.as_ref().or(Some(&json!({}))),
+                    )
+                    .await?;
+                if !status.is_success() {
+                    bail!(
+                        "{}",
+                        answer
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("the daemon answered {status}"))
+                    );
+                }
+                let mut out = std::io::stdout();
+                if json || global_json {
+                    writeln!(out, "{}", serde_json::to_string_pretty(&answer)?)?;
+                } else {
+                    writeln!(
+                        out,
+                        "re-enabled the captcha solver {provider} for {}",
+                        answer["month"].as_str().unwrap_or("this month")
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_ledger_reserves_within_the_cap_and_settles_the_reported_cost() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = SpendLedger::beside(&dir.path().join("daemon.sqlite"));
-        let now = Utc::now();
-        let first = ledger.reserve("p", "USD", 300, 200, now).expect("room for one");
-        ledger.settle(&first, Some(150)).unwrap();
-        assert_eq!(
-            ledger.spend("p", "USD", now).unwrap(),
-            MonthSpend {
-                spent_minor: 150,
-                attempts: 1
-            }
-        );
-        match ledger.reserve("p", "USD", 300, 200, now) {
-            Err(ReserveError::CapReached {
-                spent_minor: 150,
-                cap_minor: 300,
-            }) => {}
-            other => panic!("past the cap: {other:?}"),
-        }
-        // Another provider, currency or month has its own spend.
-        ledger.reserve("q", "USD", 300, 200, now).expect("another provider");
-        ledger.reserve("p", "EUR", 300, 200, now).expect("another currency");
-        let next_month = now + chrono::Duration::days(32);
-        ledger.reserve("p", "USD", 300, 200, next_month).expect("next month");
-        // An unknown cost leaves the reservation spent.
-        let unknown = ledger.reserve("r", "USD", 300, 200, now).unwrap();
-        ledger.settle(&unknown, None).unwrap();
-        assert_eq!(ledger.spend("r", "USD", now).unwrap().spent_minor, 200);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(dir.path().join(SPEND_LEDGER_FILE))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-    }
-
-    #[test]
-    fn concurrent_reservations_never_pass_the_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join("daemon.sqlite");
-        let now = Utc::now();
-        let granted: usize = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..16)
-                .map(|_| {
-                    let ledger = SpendLedger::beside(&database);
-                    scope.spawn(move || ledger.reserve("p", "USD", 1000, 100, now).is_ok())
-                })
-                .collect();
-            handles.into_iter().map(|h| usize::from(h.join().unwrap())).sum()
-        });
-        assert_eq!(granted, 10, "exactly the cap's worth of reservations");
-        assert_eq!(
-            SpendLedger::beside(&database).spend("p", "USD", now).unwrap().spent_minor,
-            1000
-        );
-    }
-
-    #[test]
-    fn an_unreadable_ledger_refuses_rather_than_starts_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(SPEND_LEDGER_FILE), b"not json").unwrap();
-        let ledger = SpendLedger::beside(&dir.path().join("daemon.sqlite"));
-        assert!(matches!(
-            ledger.reserve("p", "USD", 1000, 100, Utc::now()),
-            Err(ReserveError::Ledger(_))
-        ));
-    }
+    use std::path::Path;
 
     /// A provider that must never be called.
     struct NeverCalled;
@@ -1104,17 +931,9 @@ mod tests {
         }
     }
 
-    fn context(dir: &Path, session: Option<&str>, modes: Value, provider: bool) -> CaptchaContext {
-        let config = CaptchaSolverConfig {
-            provider: "fixture".into(),
-            adapter: CaptchaSolverAdapter::Http,
-            url: "http://127.0.0.1:9/solve".into(),
-            credential: None,
-            currency: "USD".into(),
-            monthly_cap_minor: 1000,
-            max_cost_per_solve_minor: 100,
-            timeout_secs: 5,
-        };
+    /// A run's context. `ledger`: a ledger URL nothing listens on (the
+    /// server is down), or none at all.
+    fn context(dir: &Path, session: Option<&str>, modes: Value, ledger: bool) -> CaptchaContext {
         CaptchaContext {
             session_id: session.map(str::to_string),
             org_id: "default".into(),
@@ -1122,12 +941,9 @@ mod tests {
             site_policy: Some(
                 agent_browser_profiles::SitePolicy::from_config(Some(&modes)).unwrap(),
             ),
-            provider: Ok(provider.then(|| {
-                (
-                    config,
-                    Arc::new(NeverCalled) as Arc<dyn CaptchaSolverProvider>,
-                )
-            })),
+            ledger: ledger
+                .then(|| LedgerClient::new("http://127.0.0.1:9", "0a", &[7; 32], "default", "s")),
+            provider_for: Arc::new(|_| Ok(Arc::new(NeverCalled) as Arc<dyn CaptchaSolverProvider>)),
         }
     }
 
@@ -1138,11 +954,11 @@ mod tests {
         }
     }
 
-    /// Before any grant is read: an operator-only or read-only site, a
-    /// person's run (no session) and no provider all hand off, and nothing
-    /// reaches a provider or the ledger.
+    /// Before the server is asked: an operator-only or read-only site and a
+    /// person's run (no session) hand off; a run whose ledger cannot be
+    /// reached refuses `cap_unavailable`; none reaches a provider.
     #[tokio::test]
-    async fn site_modes_session_and_provider_are_checked_before_any_spend() {
+    async fn site_modes_session_and_ledger_are_checked_before_any_spend() {
         let dir = tempfile::tempdir().unwrap();
         let modes = json!({ "default": "agent", "sites": [
             { "site": "ops.example.invalid", "mode": "operator-only" },
@@ -1169,25 +985,99 @@ mod tests {
                 "no_session",
             ),
             (
-                "no provider",
+                "no ledger",
                 context(dir.path(), Some("s"), modes.clone(), false),
                 "shop.example.invalid",
-                "no_provider",
+                "cap_unavailable",
+            ),
+            (
+                "the server cannot be reached",
+                context(dir.path(), Some("s"), modes.clone(), true),
+                "shop.example.invalid",
+                "cap_unavailable",
             ),
         ] {
             let decision = decide(&ctx, &params(host)).await;
             assert_eq!(reason(&decision), expected, "{label}");
         }
-        assert!(
-            !dir.path().join(SPEND_LEDGER_FILE).exists(),
-            "nothing was reserved"
-        );
         let decision = decide(
             &context(dir.path(), Some("s"), modes, true),
             &json!({ "type": "image", "pageUrl": "https://shop.example.invalid/" }),
         )
         .await;
         assert_eq!(reason(&decision), "invalid_request");
+    }
+
+    fn agent_site() -> Value {
+        json!({ "default": "agent", "sites": [] })
+    }
+
+    fn solve_params() -> Value {
+        json!({ "type": "token", "site_key": "k", "pageUrl": "https://shop.example.invalid/login" })
+    }
+
+    /// AQ12: with the daemon's server stopped (nothing listens on the
+    /// ledger's address), a solve is refused `cap_unavailable` and the
+    /// provider is not called: nothing is spent unreserved.
+    #[tokio::test]
+    async fn captcha_reservation_refuses_when_the_server_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let stopped = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stopped.local_addr().unwrap().port();
+        drop(stopped);
+        let mut ctx = context(dir.path(), Some("s"), agent_site(), false);
+        ctx.ledger = Some(LedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "0a",
+            &[7; 32],
+            "default",
+            "s",
+        ));
+        let decision = decide(&ctx, &solve_params()).await;
+        assert_eq!(reason(&decision), "cap_unavailable");
+    }
+
+    /// One HTTP answer `body` to the first request on a loopback port.
+    async fn answer_once(body: Value) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 16 * 1024];
+            let _ = stream.read(&mut buffer).await;
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        url
+    }
+
+    /// The server's refusal reaches the script as its reason, and the
+    /// provider is not called: a suspended provider sends the page to the
+    /// person (`provider_suspended`), as does a spent cap.
+    #[tokio::test]
+    async fn the_servers_refusal_hands_the_captcha_to_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        for (server_reason, expected) in [
+            ("provider_suspended", "provider_suspended"),
+            ("cap_reached", "cap_reached"),
+            ("no_capability", "no_capability"),
+            ("something_new", "provider_unavailable"),
+        ] {
+            let url = answer_once(json!({
+                "outcome": "refused", "reason": server_reason, "message": "m"
+            }))
+            .await;
+            let mut ctx = context(dir.path(), Some("s"), agent_site(), false);
+            ctx.ledger = Some(LedgerClient::new(&url, "0a", &[7; 32], "default", "s"));
+            let decision = decide(&ctx, &solve_params()).await;
+            assert_eq!(reason(&decision), expected, "{server_reason}");
+        }
     }
 
     #[test]

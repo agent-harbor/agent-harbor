@@ -21,6 +21,7 @@
  */
 
 import { createSignal, onCleanup, onMount, For, Show } from 'solid-js';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { TENANT_HEADER, tenantEventSourceInit, withTenantParam } from './tenant';
 
 const INBOX_STATE_EVENT = 'plugin.inbox.state';
@@ -125,6 +126,27 @@ const URGENCY_CLASS: Record<string, string> = {
   low: 'chip-neutral',
 };
 
+/** The urgency chip's words; an urgency this client does not know is shown as sent. */
+const URGENCY_LABEL: Record<string, Msg> = {
+  critical: t({ comment: "A plugin inbox item's urgency." })`critical`,
+  high: t({ comment: "A plugin inbox item's urgency." })`high`,
+  normal: t({ comment: "A plugin inbox item's urgency." })`normal`,
+  low: t({ comment: "A plugin inbox item's urgency." })`low`,
+};
+
+/** The source badge: the plugin that raised the item, or the agent. */
+function sourceBadge(card: InboxCard): string {
+  if (!card.isPlugin) {
+    return format(
+      t({ ctx: 'source', comment: 'An inbox item raised by an agent, not a plugin.' })`agent`,
+    );
+  }
+  const source = card.source;
+  return format(
+    t({ comment: 'An inbox item raised by a plugin; the placeholder is its id.' })`plugin · ${source}`,
+  );
+}
+
 export interface PluginInboxListProps {
   /** The host-ordered cards to show; nothing renders while it is empty. */
   cards: InboxCard[];
@@ -140,7 +162,9 @@ export interface PluginInboxListProps {
 export function PluginInboxList(props: PluginInboxListProps) {
   return (
     <Show when={props.cards.length > 0}>
-      <h2 class="text-[10px] font-bold uppercase tracking-wider text-muted">Input Required</h2>
+      <h2 class="text-[10px] font-bold uppercase tracking-wider text-muted">
+        {format(t`Input Required`)}
+      </h2>
       <div class="flex flex-col gap-2" data-testid="plugin-inbox-list">
         <For each={props.cards}>
           {card => (
@@ -154,13 +178,19 @@ export function PluginInboxList(props: PluginInboxListProps) {
             >
               <div class="mb-1 flex items-center gap-1.5">
                 <span class={`chip ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}>
-                  {card.urgency}
+                  {URGENCY_LABEL[card.urgency]
+                    ? format(URGENCY_LABEL[card.urgency]!)
+                    : card.urgency}
                 </span>
                 <span class="chip chip-neutral" data-testid="plugin-inbox-source-badge">
-                  {card.isPlugin ? `plugin · ${card.source}` : 'agent'}
+                  {sourceBadge(card)}
                 </span>
               </div>
-              <p class="text-[11px] leading-relaxed text-primary" data-testid="plugin-inbox-title">
+              <p
+                class="text-[11px] leading-relaxed text-primary"
+                data-testid="plugin-inbox-title"
+                dir="auto"
+              >
                 {card.title}
               </p>
               <Show when={card.actions.length > 0}>
@@ -173,6 +203,7 @@ export function PluginInboxList(props: PluginInboxListProps) {
                         data-ah-inbox-action={action.id}
                         data-ah-inbox-action-kind={action.kind}
                         onClick={() => props.onAction(card, action)}
+                        dir="auto"
                       >
                         {action.label}
                       </button>

@@ -145,6 +145,9 @@ pub fn session_event_to_notification(
         ApiSessionEvent::OverloadResume(evt) => {
             agent_chunk(&format!("[overload resume] {}", evt.summary()))
         }
+        ApiSessionEvent::AntiHalting(evt) => {
+            agent_chunk(&format!("[anti-halting] {}", evt.display_summary()))
+        }
         // A supervision record (Agent Session Supervision §10.1): noted.
         ApiSessionEvent::SessionSupervision(evt) => {
             agent_chunk(&format!("[supervision] {}", bytes_to_string(&evt.phase)))
@@ -1439,9 +1442,9 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         }),
         // The two hand-over events' own wire form is the metadata: it is what
         // the inbox reads, and none of it is withheld.
-        ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => {
-            serde_json::to_value(event).unwrap_or(Value::Null)
-        }
+        ApiSessionEvent::CommandHandedToPerson(_)
+        | ApiSessionEvent::CommandReturned(_)
+        | ApiSessionEvent::AntiHalting(_) => serde_json::to_value(event).unwrap_or(Value::Null),
         // A supervision record carries nothing withheld (§10.1 keeps process
         // ids, commands and paths out of it): its wire form is passed on.
         ApiSessionEvent::SessionSupervision(_) => {

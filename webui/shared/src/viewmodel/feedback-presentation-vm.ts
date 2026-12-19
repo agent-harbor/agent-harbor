@@ -10,6 +10,7 @@
  * their own visual attachments) also offers its candidates side by side.
  */
 
+import { format, t } from '../l10n';
 import { annotationReferenceSize } from './feedback-annotation-vm';
 
 /** An attachment as the request carries it (`MediaAttachment`). */
@@ -107,7 +108,7 @@ export function feedbackPresentedItems<A extends PresentedAttachment>(
       key: 'form',
       kind: 'form',
       src: request.contentUrl,
-      caption: 'The agent’s form',
+      caption: format(t`The agent’s form`),
       reference: { ...FORM_REFERENCE_SIZE },
     });
   }

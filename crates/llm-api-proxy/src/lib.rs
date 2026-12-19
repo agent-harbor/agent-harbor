@@ -5,6 +5,7 @@ pub mod account_cache;
 pub mod account_cache_simulator;
 pub mod account_limits;
 pub mod admin;
+pub mod agent_config_delivery;
 pub mod anti_halting;
 pub mod backends;
 pub mod breakage_outbox;
@@ -37,6 +38,7 @@ pub mod daemon_access;
 pub mod device_ca;
 pub mod error;
 pub mod expected_events;
+pub mod launch_health;
 pub mod log_events;
 /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`): a production
 /// part of the proxy, off unless a launch enables it.
@@ -67,6 +69,7 @@ pub mod pattern_backstop;
 pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
+pub mod question_rewrite;
 pub mod rate_limit_wait;
 pub mod remote;
 pub mod request_log;

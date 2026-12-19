@@ -57,9 +57,9 @@ Per-milestone reports referenced below:
 
 - [SC15-NixOS-Incus-E2E.md](SC15-NixOS-Incus-E2E.md)
 - [SC16-Stabilization-Report.md](SC16-Stabilization-Report.md) §"SC17–SC26 reconciliation"
-- [Cloud-VM-Adapters.status.md](../milestones/Cloud-VM-Adapters.status.md)
+- [Cloud-VM-Adapters.status.md](../docs/archive/milestone-status/Cloud-VM-Adapters.md)
 - [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md)
-- [Nix-Devcontainer/Devcontainer-Design.status.md](../milestones/Nix-Devcontainer/Devcontainer-Design.status.md)
+- [Nix-Devcontainer/Devcontainer-Design.status.md](../docs/archive/milestone-status/Nix-Devcontainer/Devcontainer-Design.md)
 - [Project-VM-Recipes.md](Project-VM-Recipes.md)
 - `tests/sc15-incus/SC27-LIVE-VERIFICATION.md`
 - `packaging/devcontainers/SC28-LIVE-VERIFICATION.md`
@@ -514,12 +514,12 @@ flavour whose base image carries the agentharborfs-daemon bake.
 - [SC16-Stabilization-Report.md](SC16-Stabilization-Report.md) §"SC17–
   SC26 reconciliation" — the per-milestone closeout sweep this index
   consolidates.
-- [Cloud-VM-Adapters.status.md](../milestones/Cloud-VM-Adapters.status.md) — per-
+- [Cloud-VM-Adapters.status.md](../docs/archive/milestone-status/Cloud-VM-Adapters.md) — per-
   adapter shipped / planned matrix the §6 + §7 live lanes target.
 - [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) §4 + §5 — per-
   cloud distribution table and `build_image` op contract this index's
   §5.3 references.
-- [Nix-Devcontainer/Devcontainer-Design.status.md](../milestones/Nix-Devcontainer/Devcontainer-Design.status.md)
+- [Nix-Devcontainer/Devcontainer-Design.status.md](../docs/archive/milestone-status/Nix-Devcontainer/Devcontainer-Design.md)
   — devcontainer deliverable status (5 = CI pipeline deferred; tracked
   here under §5).
 - [Accumulated-Followups.md](Accumulated-Followups.md) — companion

@@ -1,0 +1,56 @@
+#+TITLE: The Message-ID re-verification removes the domain's other DKIM-Signature fields, so a signature that signs DKIM-Signature fails it and the message keeps only the byte dedup key
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc (with the uncommitted email-relay authentication unit)
+  :area: crates/ah-bot-manager/src/adapters/email/dkim.rs
+  :END:
+
+* Observed
+
+  =verify_dkim_detailed_with_resolver= reports a signed =Message-ID= (the
+  second delivery-dedup key of the relay webhook) only when a verifying
+  signature of the sender's domain lists =Message-ID= in =h==. When only
+  some of the domain's signatures list it, it removes the domain's other
+  =DKIM-Signature= fields from the parsed header list
+  (=parsed.headers.retain=) and verifies again, to learn whether one of
+  those that list it verifies.
+
+  A signature may list =DKIM-Signature= in its own =h== tag, covering the
+  other signature fields above it (RFC 6376 §5.4 allows signing any field,
+  and §5.4.2 selects the instances bottom-up). Removing those fields changes
+  what such a signature hashes, so it fails the second verification
+  although it verified the message as received. The message is still a
+  =Pass=, but =signed_message_id= is =None=: it is deduplicated by its bytes
+  only, and a replay of it with a header added (a =/unbind=, say) is
+  dispatched again — the case the =Message-ID= key exists to stop.
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Delivery
+  dedup" (proposed 2026-12-11): a message whose verifying signature of its
+  From domain lists =Message-ID= in =h== is also deduplicated by that
+  =Message-ID=. A legitimate signature that also signs =DKIM-Signature= is
+  such a signature, and is not exempted.
+
+* Evidence
+
+  Inferred from the code: =retain= keeps a =DKIM-Signature= field of the
+  domain only when its own tags list =message-id=, and
+  =verify_signatures_for_domain= then hashes the reduced header list.
+
+* Suggested direction
+
+  Verify each of the domain's signatures that list =Message-ID= on its own
+  without altering the header list. =cfdkim= 0.3 exposes no per-signature
+  verification (=verify_email_with_resolver= reports only that some
+  signature of the domain verified), so this needs one — upstream, or in a
+  fork the workspace pins — returning which signature verified. Until then,
+  a test whose signature signs =DKIM-Signature= should pin the current
+  behaviour (byte key only) so the gap stays visible.
+
+* Related
+
+  =issues/2026-12-11-the-mailbox-poll-loops-dedup-by-an-unscoped-sender-chosen-message-id.org=.

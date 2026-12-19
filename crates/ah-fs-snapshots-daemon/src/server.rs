@@ -13,6 +13,7 @@ use crate::operations::{
     handle_zfs_list_snapshots, handle_zfs_renew_lease, handle_zfs_snapshot_owned,
     handle_zfs_unmount_exact, handle_zfs_unmount_owned,
 };
+use crate::supervisor_process::daemon_command;
 use crate::types::{
     AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
     AgentHarborFsInterposeMountRequest, Request, Response,
@@ -26,7 +27,6 @@ use std::sync::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant, timeout};
@@ -133,18 +133,139 @@ impl Drop for ReceivedFdGuard {
     }
 }
 
+/// Receive one chunk of a client request together with the descriptors
+/// passed with it as `SCM_RIGHTS`.
+///
+/// SECURITY (SEC-720): the daemon serves requests concurrently and spawns
+/// children for some of them, so a descriptor received for one request must
+/// never reach a child spawned for another: it would hand that child a
+/// terminal, pipe or file of another (possibly another user's) request.
+/// Every received descriptor is therefore close-on-exec from the moment it
+/// exists in this process:
+///
+/// - Linux receives with `MSG_CMSG_CLOEXEC`, so the kernel installs the
+///   descriptors close-on-exec atomically.
+/// - Other Unix systems (macOS has no `MSG_CMSG_CLOEXEC`) set `FD_CLOEXEC`
+///   on each descriptor right after `recvmsg`.
+///
+/// In addition, every child the daemon spawns (request workloads,
+/// supervised transports and helper tools) is created with
+/// `daemon_command` or `daemon_std_command` (`supervisor_process.rs`),
+/// whose `pre_exec` hook marks every descriptor above 2 close-on-exec in
+/// the child before `execve`.
+#[cfg(unix)]
+fn recv_request_chunk(
+    fd: std::os::unix::io::RawFd,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, ReceivedFdGuard)> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::io::IoSliceMut;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = MsgFlags::empty();
+
+    // `fd_count` is encoded as a u8 in the wire protocol. Sizing for its full
+    // range keeps a malformed request from forcing MSG_CTRUNC and making
+    // received descriptors uninspectable.
+    let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; u8::MAX as usize]);
+    let mut iov = [IoSliceMut::new(&mut *buf)];
+    let msg =
+        recvmsg::<()>(fd, &mut iov, Some(&mut cmsg_space), flags).map_err(std::io::Error::from)?;
+    let bytes = msg.bytes;
+    let mut batch = ReceivedFdGuard::new(Vec::new());
+    for cmsg in msg.cmsgs().map_err(std::io::Error::from)? {
+        if let ControlMessageOwned::ScmRights(fds) = cmsg {
+            batch.extend(fds);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    for &received in batch.as_slice() {
+        // SAFETY: `received` was just installed in this process by recvmsg
+        // and is owned by `batch`; F_SETFD changes only its descriptor flags.
+        // On failure `batch` closes every received descriptor.
+        if unsafe { libc::fcntl(received, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((bytes, batch))
+}
+
+/// Mark `fd` close-on-exec.
+#[cfg(unix)]
+fn set_fd_cloexec(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: F_SETFD changes only the descriptor flags of `fd`; an invalid
+    // descriptor yields -1 with errno set.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Mark both ends of a PTY pair the daemon allocated close-on-exec.
+///
+/// SECURITY (SEC-720): openpty(3) does not set close-on-exec; the master
+/// lives as long as the session and neither end may reach a child spawned
+/// for another request.
+#[cfg(unix)]
+fn mark_pty_cloexec(pty: &nix::pty::OpenptyResult) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    set_fd_cloexec(pty.master.as_raw_fd())?;
+    set_fd_cloexec(pty.slave.as_raw_fd())
+}
+
+/// Duplicate a received descriptor for a child's stdio.
+///
+/// SECURITY (SEC-720): the copy is close-on-exec (`F_DUPFD_CLOEXEC`), so
+/// a child spawned concurrently for another request cannot inherit it while
+/// it waits in this request's `Command`. The child it is meant for still
+/// gets it: in the child, std copies each stdio descriptor onto 0, 1 or 2
+/// with `dup2`, and `dup2` clears `FD_CLOEXEC` on the target (std's own
+/// stdio pipes rely on this, they are created close-on-exec too); a source
+/// that already is 0, 1 or 2 is first moved above 2 by std. See `do_exec` and
+/// `Stdio::to_child_stdio` in
+/// <https://github.com/rust-lang/rust/blob/1.94.1/library/std/src/sys/process/unix/unix.rs>
+/// and
+/// <https://github.com/rust-lang/rust/blob/1.94.1/library/std/src/sys/process/unix/common.rs>;
+/// tokio's `Command` hands its stdio to std's.
 #[cfg(unix)]
 fn duplicate_fd_for_child(
     fd: std::os::unix::io::RawFd,
 ) -> std::io::Result<std::os::unix::io::RawFd> {
-    // SAFETY: dup has no Rust-level aliasing requirements; it returns a fresh
-    // descriptor or -1 with errno set.
-    let duped = unsafe { libc::dup(fd) };
+    // SAFETY: F_DUPFD_CLOEXEC has no Rust-level aliasing requirements; it
+    // returns a fresh descriptor or -1 with errno set.
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(duped)
     }
+}
+
+/// The stdin, stdout and stderr of a child whose terminal is the PTY slave
+/// `slave_fd`, which this takes ownership of: stdin is `slave_fd` itself,
+/// stdout and stderr are close-on-exec copies of it
+/// ([`duplicate_fd_for_child`]), so none of the three can reach a child
+/// spawned concurrently for another request. On error every descriptor,
+/// `slave_fd` included, is closed.
+#[cfg(unix)]
+fn pty_slave_stdio_for_child(
+    slave_fd: std::os::unix::io::RawFd,
+) -> std::io::Result<[std::fs::File; 3]> {
+    use std::os::unix::io::FromRawFd;
+
+    // SAFETY: the caller hands over ownership of `slave_fd`, and the copies
+    // are fresh descriptors owned by nothing else; each is closed once, when
+    // its `File` drops.
+    let stdin = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let stdout = duplicate_fd_for_child(slave_fd)?;
+    let stdout = unsafe { std::fs::File::from_raw_fd(stdout) };
+    let stderr = duplicate_fd_for_child(slave_fd)?;
+    let stderr = unsafe { std::fs::File::from_raw_fd(stderr) };
+    Ok([stdin, stdout, stderr])
 }
 
 #[cfg(unix)]
@@ -158,7 +279,7 @@ fn duplicate_fds_for_child(
             Ok(duped) => out.push(duped),
             Err(err) => {
                 for duped in out {
-                    // SAFETY: descriptors in `out` were created by dup above.
+                    // SAFETY: descriptors in `out` were created above.
                     unsafe {
                         libc::close(duped);
                     }
@@ -359,6 +480,10 @@ pub(crate) struct ElevationCapability {
     pub canonical_command: Vec<u8>,
     pub run_as_uid: u32,
     pub run_as_gid: u32,
+    /// The kernel-reported uid of the peer that registered the token. A
+    /// token is redeemed only if this is root or the daemon's own user
+    /// (`elevation::registrant_may_arm`).
+    pub registered_by_uid: u32,
 }
 
 /// In-memory, single-use capability table mapping a `decision_token` to the
@@ -424,6 +549,13 @@ impl DecisionTokenTable {
                 if cap.run_as_uid != run_as_uid || cap.run_as_gid != run_as_gid {
                     return Err(
                         "RunElevated refused: decision_token does not authorize this identity"
+                            .to_string(),
+                    );
+                }
+                if !crate::elevation::registrant_may_arm(cap.registered_by_uid) {
+                    return Err(
+                        "RunElevated refused: decision_token was not registered by root or the \
+                         daemon's own user"
                             .to_string(),
                     );
                 }
@@ -523,6 +655,26 @@ fn refuse_unauthorized_identity(
         "Rejected request naming an identity the peer does not hold"
     );
     Some(Response::error(msg))
+}
+
+/// Log and answer a request whose path lies outside the caller's per-user
+/// root, or is reached through a symlink (`containment`). The answer is boxed
+/// so the `Result`s carrying it stay small (`clippy::result_large_err`).
+fn refuse_uncontained_path(
+    request_name: &str,
+    requested_uid: u32,
+    peer_cred: Option<PeerCred>,
+    error: &dyn std::fmt::Display,
+) -> Box<Response> {
+    warn!(
+        operation = "request_path_refused",
+        request = request_name,
+        requested_uid,
+        peer_uid = ?peer_cred.map(|c| c.uid),
+        reason = %error,
+        "Rejected a request path outside the caller's per-user root"
+    );
+    Box::new(Response::error(format!("{request_name} refused: {error}")))
 }
 
 /// Confirm the daemon can actually assume `requested_uid` for a `RunElevated`
@@ -1466,8 +1618,6 @@ async fn handle_client(
         "Handling new client connection"
     );
 
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
-    use std::io::IoSliceMut;
     use std::os::unix::io::AsRawFd;
 
     // Capture peer credentials before any reads. Used by privileged
@@ -1584,26 +1734,7 @@ async fn handle_client(
             }
 
             let recv_result = socket.try_io(Interest::READABLE, || {
-                // `fd_count` is encoded as a u8 in the wire protocol. Sizing
-                // for its full range keeps a malformed request from forcing
-                // MSG_CTRUNC and making received descriptors uninspectable.
-                let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; u8::MAX as usize]);
-                let mut iov = [IoSliceMut::new(&mut buf[..])];
-                let msg = recvmsg::<()>(
-                    socket.as_raw_fd(),
-                    &mut iov,
-                    Some(&mut cmsg_space),
-                    MsgFlags::empty(),
-                )
-                .map_err(std::io::Error::from)?;
-                let bytes = msg.bytes;
-                let mut batch = ReceivedFdGuard::new(Vec::new());
-                for cmsg in msg.cmsgs().map_err(std::io::Error::from)? {
-                    if let ControlMessageOwned::ScmRights(fds) = cmsg {
-                        batch.extend(fds);
-                    }
-                }
-                Ok((bytes, batch))
+                recv_request_chunk(socket.as_raw_fd(), &mut buf[..])
             });
 
             match recv_result {
@@ -1751,6 +1882,10 @@ pub struct DaemonState {
     /// renewal that validated a target cannot race deletion between validation
     /// and `zfs set`, and deletion cannot race an in-flight replay adoption.
     zfs_mutations: Mutex<()>,
+    /// The base of the per-user roots (`containment`): every mount point,
+    /// runtime directory and socket path a request names must lie under
+    /// `<base>/<uid>` of the uid it runs as.
+    user_root_base: std::path::PathBuf,
 }
 
 impl DaemonState {
@@ -1827,6 +1962,7 @@ impl DaemonState {
             unrestricted,
             decision_tokens: DecisionTokenTable::default(),
             zfs_mutations: Mutex::new(()),
+            user_root_base: crate::containment::user_root_base_from_env(),
         }
     }
 
@@ -2022,7 +2158,11 @@ impl DaemonState {
     ///
     /// A path is allowed if it equals an allowed prefix, or starts with an
     /// allowed prefix followed by `/`.
-    fn validate_btrfs_path(&self, path: &str) -> Result<(), String> {
+    /// Validate a Btrfs path against the allowlist and return the canonical
+    /// path that was checked: the handlers act on exactly that path, opened
+    /// with no symlink in it (SEC-351), never on the request's
+    /// literal path resolved again later.
+    fn validate_btrfs_path(&self, path: &str) -> Result<PathBuf, String> {
         // SECURITY: the previous lexical `starts_with` check let
         // `/allowed/../../etc` slip through and then ran
         // `btrfs subvolume delete/snapshot` (as root) on the traversed
@@ -2047,7 +2187,7 @@ impl DaemonState {
             // No allowlist: fail closed in production unless explicitly
             // opted into unrestricted mode.
             if self.unrestricted {
-                return Ok(());
+                return Ok(canonicalize_best_effort(requested));
             }
             return Err(unrestricted_required_msg("Btrfs path", path));
         }
@@ -2064,7 +2204,7 @@ impl DaemonState {
             let allowed_path = std::path::Path::new(allowed);
             let canon_allowed = canonicalize_best_effort(allowed_path);
             if canon_requested == canon_allowed || canon_requested.starts_with(&canon_allowed) {
-                return Ok(());
+                return Ok(canon_requested);
             }
         }
 
@@ -2196,7 +2336,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_snapshot_owned(source_str, snapshot_str, identity).await
+                handle_zfs_snapshot_owned(source_str, snapshot_str, identity, peer_cred).await
             }
             Request::CreateZfsOwned((dataset, identity)) => {
                 let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS dataset") {
@@ -2225,7 +2365,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_clone_owned(snapshot_str, clone_str, identity).await
+                handle_zfs_clone_owned(snapshot_str, clone_str, identity, peer_cred).await
             }
             Request::DeleteZfsOwned((target, policy)) => {
                 let target_str = match decode_zfs_wire_target(target, "owned ZFS delete target") {
@@ -2236,7 +2376,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_delete_owned(target_str, policy).await
+                handle_zfs_delete_owned(target_str, policy, peer_cred).await
             }
             Request::UnmountZfsOwned((dataset, policy)) => {
                 let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS unmount target")
@@ -2248,7 +2388,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_unmount_owned(dataset_str, policy).await
+                handle_zfs_unmount_owned(dataset_str, policy, peer_cred).await
             }
             Request::RenewZfsLease(request) => {
                 for target in &request.targets {
@@ -2263,7 +2403,7 @@ impl DaemonState {
                     }
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_renew_lease(request).await
+                handle_zfs_renew_lease(request, peer_cred).await
             }
             Request::DeleteZfsExact((target, policy)) => {
                 let target = match String::from_utf8(target) {
@@ -2278,7 +2418,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_delete_exact(target, policy).await
+                handle_zfs_delete_exact(target, policy, peer_cred).await
             }
             Request::UnmountZfsExact((target, policy)) => {
                 let target = match String::from_utf8(target) {
@@ -2293,7 +2433,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_unmount_exact(target, policy).await
+                handle_zfs_unmount_exact(target, policy, peer_cred).await
             }
             Request::PrepareZfsCloneTeardownExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS teardown target") {
@@ -2304,7 +2444,10 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                crate::operations::handle_zfs_prepare_clone_teardown_exact(target, policy).await
+                crate::operations::handle_zfs_prepare_clone_teardown_exact(
+                    target, policy, peer_cred,
+                )
+                .await
             }
             Request::ConfirmZfsAbsentExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS absence target") {
@@ -2320,31 +2463,48 @@ impl DaemonState {
             Request::CloneBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&source_str) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_clone(source_str, destination_str, peer_cred).await
+                let source_path = match self.validate_btrfs_path(&source_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                let destination_path = match self.validate_btrfs_path(&destination_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                handle_btrfs_clone(
+                    source_path.to_string_lossy().into_owned(),
+                    destination_path.to_string_lossy().into_owned(),
+                    peer_cred,
+                )
+                .await
             }
             Request::SnapshotBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&source_str) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_snapshot(source_str, destination_str, peer_cred).await
+                let source_path = match self.validate_btrfs_path(&source_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                let destination_path = match self.validate_btrfs_path(&destination_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                handle_btrfs_snapshot(
+                    source_path.to_string_lossy().into_owned(),
+                    destination_path.to_string_lossy().into_owned(),
+                    peer_cred,
+                )
+                .await
             }
             Request::DeleteBtrfs(target) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&target_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_delete(target_str).await
+                let target_path = match self.validate_btrfs_path(&target_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                // SECURITY: only the subvolume's owner (or root) may delete
+                // it (SEC-351).
+                handle_btrfs_delete(target_path.to_string_lossy().into_owned(), peer_cred).await
             }
             Request::QgroupShowBtrfs(path) => {
                 let path_str = String::from_utf8_lossy(&path).to_string();
@@ -2376,7 +2536,14 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
-                self.handle_mount_agentharborfs_fuse(req, &session_id).await
+                // SECURITY: the mount point must lie under the caller's
+                // per-user root; `mount_point: /etc` made the daemon chown
+                // /etc to the caller (`containment`).
+                let mount_point = match self.contain_fuse_mount_point(&req, peer_cred) {
+                    Ok(mount_point) => mount_point,
+                    Err(refusal) => return *refusal,
+                };
+                self.handle_mount_agentharborfs_fuse(req, mount_point, &session_id).await
             }
             Request::UnmountAgentHarborFsFuse(mount_point) => {
                 self.handle_unmount_agentharborfs_fuse(&mount_point).await
@@ -2395,9 +2562,19 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                let user_root = match self.contain_interpose_paths(
+                    "MountAgentHarborFsInterpose",
+                    &req,
+                    None,
+                    peer_cred,
+                ) {
+                    Ok(user_root) => user_root,
+                    Err(refusal) => return *refusal,
+                };
                 self.do_mount_agentharborfs_interpose(
                     req,
                     None,
+                    user_root,
                     self.log_level().to_string(),
                     self.log_to_file(),
                     self.log_dir(),
@@ -2414,9 +2591,22 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                // SECURITY: the runtime directory and socket must lie under
+                // the caller's per-user root; `socket_path: /etc/shadow`
+                // unlinked /etc/shadow and chowned /etc (`containment`).
+                let user_root = match self.contain_interpose_paths(
+                    "MountAgentHarborFsInterposeWithHints",
+                    &req,
+                    Some(&hints),
+                    peer_cred,
+                ) {
+                    Ok(user_root) => user_root,
+                    Err(refusal) => return *refusal,
+                };
                 self.do_mount_agentharborfs_interpose(
                     req,
                     Some(hints),
+                    user_root,
                     self.log_level().to_string(),
                     self.log_to_file(),
                     self.log_dir(),
@@ -2429,6 +2619,29 @@ impl DaemonState {
             }
             Request::StatusAgentHarborFsInterpose(socket) => {
                 self.handle_status_agentharborfs_interpose(&socket).await
+            }
+            Request::ResolveUserRoot(req) => {
+                // SECURITY: a peer learns, and has the daemon make, only the
+                // per-user root of an identity it holds, as for a mount
+                // request. A peer without credentials is refused outright:
+                // it could otherwise make roots for the daemon's own uid.
+                if peer_cred.is_none() {
+                    warn!(
+                        operation = "requested_identity_denied",
+                        request = "ResolveUserRoot",
+                        requested_uid = req.uid,
+                        "Rejected a per-user root request from a peer without credentials"
+                    );
+                    return Response::error(
+                        "ResolveUserRoot refused: peer credentials unavailable".to_string(),
+                    );
+                }
+                if let Some(refusal) =
+                    refuse_unauthorized_identity("ResolveUserRoot", req.uid, req.gid, peer_cred)
+                {
+                    return refusal;
+                }
+                self.handle_resolve_user_root(req.uid, req.gid)
             }
             Request::LaunchAgentHarborFsSandbox(req) => {
                 // SECURITY: the trampoline accepts arbitrary argv/uid/gid
@@ -2461,9 +2674,21 @@ impl DaemonState {
             Request::RegisterDecisionToken(reg) => {
                 // SECURITY: only a peer that is the daemon's own euid (the
                 // broker runs in-process as the same user the daemon serves) or
-                // a root peer may register elevation capabilities. A stray
-                // unprivileged client must not be able to mint a token for an
-                // identity it does not already control.
+                // a root peer may register elevation capabilities
+                // (`elevation::authorize_elevation_peer`). Any other peer, a
+                // sandboxed agent holding the socket among them, would
+                // otherwise arm an unsandboxed run of its own command.
+                if let Err(msg) =
+                    crate::elevation::authorize_elevation_peer("RegisterDecisionToken", peer_cred)
+                {
+                    warn!(
+                        operation = "register_decision_token_denied",
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected RegisterDecisionToken from a peer that may not arm an elevation"
+                    );
+                    return Response::error(msg);
+                }
                 if let Some(refusal) = refuse_unauthorized_identity(
                     "RegisterDecisionToken",
                     reg.run_as_uid,
@@ -2478,11 +2703,29 @@ impl DaemonState {
                         canonical_command: reg.canonical_command,
                         run_as_uid: reg.run_as_uid,
                         run_as_gid: reg.run_as_gid,
+                        // `peer_cred` is `Some` here: the check above refuses
+                        // an unverified peer.
+                        registered_by_uid: peer_cred.map_or(u32::MAX, |c| c.uid),
                     },
                 );
                 Response::success()
             }
             Request::RunElevated(req) => {
+                // SECURITY: only root or the daemon's own user may redeem an
+                // elevation, so a token that leaks into a sandbox is useless
+                // there (`elevation::authorize_elevation_peer`).
+                if let Err(msg) =
+                    crate::elevation::authorize_elevation_peer("RunElevated", peer_cred)
+                {
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected RunElevated from a peer that may not run an elevation"
+                    );
+                    return Response::error(msg);
+                }
                 // Authorize by the broker-minted single-use decision_token, not
                 // the raw peer uid: the broker owns sudo policy. The token must
                 // already be registered (RegisterDecisionToken) and bound to
@@ -2513,6 +2756,18 @@ impl DaemonState {
                         requested_uid = req.run_as_uid,
                         reason = %msg,
                         "Rejected RunElevated: caller-supplied canonical command diverged from argv"
+                    );
+                    return Response::error(msg);
+                }
+                // Check the working directory before the single-use token is
+                // spent, so a refused workdir does not burn an approved token
+                // (the handler opens it again the same way).
+                if let Err(msg) = crate::elevation::open_elevated_cwd(&req.workdir) {
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        reason = %msg,
+                        "Rejected RunElevated: working directory not usable"
                     );
                     return Response::error(msg);
                 }
@@ -2589,9 +2844,81 @@ impl DaemonState {
     async fn handle_mount_agentharborfs_fuse(
         &self,
         request: AgentHarborFsFuseMountRequest,
+        mount_point: crate::containment::ContainedPath,
         session_id: &str,
     ) -> Response {
-        handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
+        handle_mount_agentharborfs_fuse(self.fuse_manager(), request, mount_point, session_id).await
+    }
+
+    /// The per-user root of `uid` (`<base>/<uid>`, made when missing).
+    fn user_root(
+        &self,
+        uid: u32,
+        gid: u32,
+    ) -> Result<crate::containment::UserRoot, crate::containment::ContainError> {
+        crate::containment::UserRoot::open(&self.user_root_base, uid, gid)
+    }
+
+    /// Answer `ResolveUserRoot` for an identity already authorised: make the
+    /// per-user root of `uid` when missing (daemon-owned, 0755) and name it,
+    /// so the client places its mount points and interpose sockets where
+    /// the containment of its later requests accepts them.
+    fn handle_resolve_user_root(&self, uid: u32, gid: u32) -> Response {
+        match self.user_root(uid, gid) {
+            Ok(root) => {
+                debug!(
+                    operation = "resolve_user_root",
+                    uid,
+                    user_root = %root.path().display(),
+                    "Resolved the per-user root"
+                );
+                Response::success_with_path(root.path().to_string_lossy().into_owned())
+            }
+            Err(error) => {
+                warn!(
+                    operation = "resolve_user_root",
+                    uid,
+                    error = %error,
+                    "Could not open the per-user root"
+                );
+                Response::error(format!("ResolveUserRoot failed: {error}"))
+            }
+        }
+    }
+
+    /// Contain the FUSE mount point `req` names under the caller's per-user
+    /// root and check what exists of it, or answer the refusal. Nothing is
+    /// created, chowned or chmodded outside the root.
+    fn contain_fuse_mount_point(
+        &self,
+        req: &AgentHarborFsFuseMountRequest,
+        peer_cred: Option<PeerCred>,
+    ) -> Result<crate::containment::ContainedPath, Box<Response>> {
+        const REQUEST: &str = "MountAgentHarborFsFuse";
+        let contained = self.user_root(req.uid, req.gid).and_then(|root| {
+            let path = root.contain_bytes("FUSE mount point", &req.mount_point)?;
+            path.check()?;
+            Ok(path)
+        });
+        contained.map_err(|error| refuse_uncontained_path(REQUEST, req.uid, peer_cred, &error))
+    }
+
+    /// Contain the runtime directory and socket of an interpose mount (the
+    /// hints, or their defaults) under the caller's per-user root, or answer
+    /// the refusal. Nothing is created, chowned or unlinked outside the root.
+    pub(crate) fn contain_interpose_paths(
+        &self,
+        request_name: &str,
+        req: &AgentHarborFsInterposeMountRequest,
+        hints: Option<&AgentHarborFsInterposeMountHints>,
+        peer_cred: Option<PeerCred>,
+    ) -> Result<crate::containment::UserRoot, Box<Response>> {
+        let user_root = self
+            .user_root(req.uid, req.gid)
+            .map_err(|error| refuse_uncontained_path(request_name, req.uid, peer_cred, &error))?;
+        crate::interpose_manager::check_hint_containment(&user_root, hints)
+            .map_err(|error| refuse_uncontained_path(request_name, req.uid, peer_cred, &error))?;
+        Ok(user_root)
     }
 
     async fn handle_unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
@@ -2602,10 +2929,12 @@ impl DaemonState {
         handle_status_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_mount_agentharborfs_interpose(
         &self,
         request: AgentHarborFsInterposeMountRequest,
         hints: Option<AgentHarborFsInterposeMountHints>,
+        user_root: crate::containment::UserRoot,
         log_level: String,
         log_to_file: bool,
         log_dir: &std::path::Path,
@@ -2616,6 +2945,7 @@ impl DaemonState {
             .mount(
                 request,
                 hints,
+                user_root,
                 &log_level,
                 log_to_file,
                 log_dir,
@@ -2845,7 +3175,7 @@ impl DaemonState {
             );
         }
 
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = daemon_command(&argv[0]);
         // tokio::process::Command exposes arg0 as an inherent method (no CommandExt
         // import needed); mirrors the handle_run_elevated path below.
         #[cfg(unix)]
@@ -2906,38 +3236,28 @@ impl DaemonState {
                     slave_fd
                 ),
             );
-            unsafe {
-                let slave_stdout_fd = libc::dup(slave_fd);
-                let slave_stderr_fd = libc::dup(slave_fd);
-                if slave_stdout_fd < 0 || slave_stderr_fd < 0 {
-                    libc::close(slave_fd);
-                    if slave_stdout_fd >= 0 {
-                        libc::close(slave_stdout_fd);
+            let [slave_stdin, slave_stdout, slave_stderr] =
+                match pty_slave_stdio_for_child(slave_fd) {
+                    Ok(stdio) => stdio,
+                    Err(err) => {
+                        return Response::error(format!(
+                            "failed to duplicate sandbox PTY stdio fd: {err}"
+                        ));
                     }
-                    if slave_stderr_fd >= 0 {
-                        libc::close(slave_stderr_fd);
-                    }
-                    return Response::error(format!(
-                        "failed to duplicate sandbox PTY stdio fd: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_fd,
-                )));
-                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stdout_fd,
-                )));
-                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stderr_fd,
-                )));
-            }
+                };
+            cmd.stdin(std::process::Stdio::from(slave_stdin))
+                .stdout(std::process::Stdio::from(slave_stdout))
+                .stderr(std::process::Stdio::from(slave_stderr));
             // No PTY master relay needed here - CLI owns the master and handles the relay
         } else if use_pty {
             // stdio_mode == 2: Daemon creates PTY pair locally.
             // This is the fallback when the CLI cannot send FDs via SCM_RIGHTS.
             match nix::pty::openpty(None, None) {
                 Ok(pty) => {
+                    // SECURITY (SEC-720): see `mark_pty_cloexec`.
+                    if let Err(err) = mark_pty_cloexec(&pty) {
+                        return Response::error(format!("failed to set up sandbox PTY: {err}"));
+                    }
                     let master_file: std::fs::File = pty.master.into();
                     let master_fd_raw = master_file.as_raw_fd();
                     pty_master_fd = Some(master_fd_raw);
@@ -2947,22 +3267,20 @@ impl DaemonState {
                     pty_writer = Some(w);
 
                     let slave_file: std::fs::File = pty.slave.into();
-                    let slave_stdout_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
-                    let slave_stderr_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
+                    // `File::try_clone` duplicates with F_DUPFD_CLOEXEC.
+                    let (slave_stdout, slave_stderr) =
+                        match (slave_file.try_clone(), slave_file.try_clone()) {
+                            (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+                            (Err(err), _) | (_, Err(err)) => {
+                                return Response::error(format!(
+                                    "failed to duplicate sandbox PTY stdio fd: {err}"
+                                ));
+                            }
+                        };
 
-                    cmd.stdin(std::process::Stdio::from(
-                        slave_file.try_clone().unwrap_or_else(|_| unsafe {
-                            std::fs::File::from_raw_fd(libc::dup(slave_file.as_raw_fd()))
-                        }),
-                    ))
-                    .stdout(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stdout_fd)
-                    }))
-                    .stderr(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stderr_fd)
-                    }));
+                    cmd.stdin(std::process::Stdio::from(slave_file))
+                        .stdout(std::process::Stdio::from(slave_stdout))
+                        .stderr(std::process::Stdio::from(slave_stderr));
                 }
                 Err(err) => {
                     append_log(
@@ -3023,6 +3341,13 @@ impl DaemonState {
             }
         }
         let log_file_for_preexec = log_file.clone();
+
+        // SECURITY (SEC-720): `daemon_command` registered the hook that
+        // marks every descriptor above 2 close-on-exec as `cmd`'s first
+        // hook, so it runs before the chroot/setuid/seatbelt hook below,
+        // while the child is still unconfined; std runs every hook after
+        // its `dup2` of the stdio, so the stdio is untouched. The workload
+        // is handed nothing above 2 on purpose.
 
         if apply_chroot && !chroot_path.is_empty() {
             let chroot_c = match CString::new(chroot_path.clone()) {
@@ -3860,8 +4185,37 @@ impl DaemonState {
                 true
             }
         });
-
-        let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
+        // SECURITY: the child runs outside any sandbox, so the request does
+        // not steer it: its argv[0] may only name the authorised program, its
+        // environment is the daemon's (`elevated_child_env`), and its working
+        // directory is the requested one only when that is absolute and
+        // reached with no symlink in any component (`open_elevated_cwd`); the
+        // child enters it by descriptor.
+        let arg0_override = match crate::elevation::bound_arg0(&argv[0], arg0_override.as_deref()) {
+            Ok(arg0) => arg0,
+            Err(msg) => {
+                warn!(
+                    operation = "run_elevated_denied",
+                    requested_uid = request.run_as_uid,
+                    reason = %msg,
+                    "Rejected RunElevated: argv[0] override does not name the program"
+                );
+                return Response::error(msg);
+            }
+        };
+        let env = crate::elevation::elevated_child_env(request.run_as_uid, &env);
+        let cwd = match crate::elevation::open_elevated_cwd(&request.workdir) {
+            Ok(cwd) => cwd,
+            Err(msg) => {
+                warn!(
+                    operation = "run_elevated_denied",
+                    requested_uid = request.run_as_uid,
+                    reason = %msg,
+                    "Rejected RunElevated: working directory not usable"
+                );
+                return Response::error(msg);
+            }
+        };
         let uid = request.run_as_uid;
         let gid = request.run_as_gid;
         let stdio_mode = request.stdio_mode;
@@ -3873,7 +4227,7 @@ impl DaemonState {
         let daemon_uid = unsafe { libc::geteuid() };
         let daemon_gid = unsafe { libc::getegid() };
 
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = daemon_command(&argv[0]);
         if let Some(arg0) = arg0_override.as_deref() {
             cmd.arg0(arg0);
         }
@@ -3916,39 +4270,25 @@ impl DaemonState {
                     return Response::error(format!("failed to duplicate PTY slave fd: {err}"));
                 }
             };
-            // SAFETY: slave_fd is a valid PTY slave received via SCM_RIGHTS;
-            // dup'ing yields independent owned descriptors for stdout/stderr.
-            unsafe {
-                let slave_stdout_fd = libc::dup(slave_fd);
-                let slave_stderr_fd = libc::dup(slave_fd);
-                if slave_stdout_fd < 0 || slave_stderr_fd < 0 {
-                    libc::close(slave_fd);
-                    if slave_stdout_fd >= 0 {
-                        libc::close(slave_stdout_fd);
+            let [slave_stdin, slave_stdout, slave_stderr] =
+                match pty_slave_stdio_for_child(slave_fd) {
+                    Ok(stdio) => stdio,
+                    Err(err) => {
+                        return Response::error(format!("failed to duplicate PTY stdio fd: {err}"));
                     }
-                    if slave_stderr_fd >= 0 {
-                        libc::close(slave_stderr_fd);
-                    }
-                    return Response::error(format!(
-                        "failed to duplicate PTY stdio fd: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_fd,
-                )));
-                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stdout_fd,
-                )));
-                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stderr_fd,
-                )));
-            }
+                };
+            cmd.stdin(std::process::Stdio::from(slave_stdin))
+                .stdout(std::process::Stdio::from(slave_stdout))
+                .stderr(std::process::Stdio::from(slave_stderr));
         } else if use_pty {
             // Daemon-owned PTY (mode 2): allocate a pair, give the slave to the
             // child and relay the master over the session socket.
             match nix::pty::openpty(None, None) {
                 Ok(pty) => {
+                    // SECURITY (SEC-720): see `mark_pty_cloexec`.
+                    if let Err(err) = mark_pty_cloexec(&pty) {
+                        return Response::error(format!("failed to set up PTY: {err}"));
+                    }
                     let master_file: std::fs::File = pty.master.into();
                     pty_master_fd = Some(master_file.as_raw_fd());
                     let master_async = tokio::fs::File::from_std(master_file);
@@ -3957,23 +4297,19 @@ impl DaemonState {
                     pty_writer = Some(w);
 
                     let slave_file: std::fs::File = pty.slave.into();
-                    // SAFETY: slave_file owns a valid PTY slave fd; dup yields
-                    // independent owned descriptors for stdout/stderr.
-                    let slave_stdout_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
-                    let slave_stderr_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
-                    cmd.stdin(std::process::Stdio::from(
-                        slave_file.try_clone().unwrap_or_else(|_| unsafe {
-                            std::fs::File::from_raw_fd(libc::dup(slave_file.as_raw_fd()))
-                        }),
-                    ))
-                    .stdout(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stdout_fd)
-                    }))
-                    .stderr(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stderr_fd)
-                    }));
+                    // `File::try_clone` duplicates with F_DUPFD_CLOEXEC.
+                    let (slave_stdout, slave_stderr) =
+                        match (slave_file.try_clone(), slave_file.try_clone()) {
+                            (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+                            (Err(err), _) | (_, Err(err)) => {
+                                return Response::error(format!(
+                                    "failed to duplicate PTY stdio fd: {err}"
+                                ));
+                            }
+                        };
+                    cmd.stdin(std::process::Stdio::from(slave_file))
+                        .stdout(std::process::Stdio::from(slave_stdout))
+                        .stderr(std::process::Stdio::from(slave_stderr));
                 }
                 Err(_) => {
                     cmd.stdin(std::process::Stdio::piped())
@@ -3995,8 +4331,23 @@ impl DaemonState {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        if !workdir.is_empty() {
-            cmd.current_dir(&workdir);
+        // SECURITY (SEC-720): the child keeps only its stdio: the first
+        // hook of `cmd`, registered by `daemon_command`, marks every
+        // descriptor above 2 close-on-exec. The child is handed nothing
+        // above 2 on purpose: `cwd` below is used by `fchdir` before
+        // `execve`, and close-on-exec does not close it.
+        // Enter the checked working directory through its descriptor, so no
+        // path is resolved again in the child. `cwd` lives until the spawn.
+        let cwd_fd = cwd.as_raw_fd();
+        // SAFETY: the closure runs in the forked child before `execve` and
+        // calls only fchdir(2), which is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(cwd_fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
 
         // Privilege transition (NO drop to a sandbox; we become the requested
@@ -4672,6 +5023,144 @@ mod server_lifecycle_tests {
         assert!(
             eof_result.is_ok(),
             "attached descriptor leaked; {failure_context}"
+        );
+    }
+
+    /// The `FD_CLOEXEC` flag of a descriptor in this process.
+    fn is_cloexec(fd: std::os::unix::io::RawFd) -> bool {
+        // SAFETY: F_GETFD only reads the descriptor flags of `fd`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "F_GETFD({fd}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    /// Audit SEC-720, layer 1: a descriptor a client passes with SCM_RIGHTS is
+    /// close-on-exec as soon as the daemon holds it, so a child spawned for
+    /// another request cannot inherit it.
+    #[test]
+    fn contain_fd_received_descriptor_is_close_on_exec() {
+        let log_path = unique_test_log("contain-fd-received-descriptor-is-close-on-exec");
+        let (receiver, sender) = StdUnixStream::pair().expect("create Unix socket pair");
+        let passed: OwnedFd = std::fs::File::open("/dev/null").expect("open /dev/null").into();
+        // The client sends the frame and its descriptors in one sendmsg
+        // (`send_request_with_fds_inner` in client.rs).
+        send_frame_with_fd(&sender, b"request", &passed);
+
+        let mut buf = [0_u8; 64];
+        let (bytes, received) =
+            recv_request_chunk(receiver.as_raw_fd(), &mut buf).expect("receive request chunk");
+        let fds = received.as_slice().to_vec();
+        let cloexec: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let diagnostics = format!("bytes={bytes}\nfds={fds:?}\ncloexec={cloexec:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert_eq!(&buf[..bytes], b"request", "{failure_context}");
+        assert_eq!(
+            fds.len(),
+            1,
+            "the descriptor was not received; {failure_context}"
+        );
+        assert!(
+            cloexec[0],
+            "a received descriptor is inheritable by any child the daemon spawns; {failure_context}"
+        );
+    }
+
+    /// Audit SEC-720, layer 2: the copy of a received descriptor made for a
+    /// child's stdio is close-on-exec until std copies it onto 0/1/2 in
+    /// that child.
+    #[test]
+    fn contain_fd_duplicate_for_child_is_close_on_exec() {
+        use std::os::fd::FromRawFd;
+
+        let log_path = unique_test_log("contain-fd-duplicate-for-child-is-close-on-exec");
+        let original = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let duped = duplicate_fd_for_child(original.as_raw_fd()).expect("duplicate descriptor");
+        // SAFETY: `duped` is a fresh descriptor owned by nothing else.
+        let duped = unsafe { OwnedFd::from_raw_fd(duped) };
+        let cloexec = is_cloexec(duped.as_raw_fd());
+        let diagnostics = format!("duped={duped:?}\ncloexec={cloexec}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert!(
+            cloexec,
+            "a stdio copy waiting for one child is inheritable by any other; {failure_context}"
+        );
+    }
+
+    /// Audit SEC-720: the three stdio descriptors made from a PTY slave in
+    /// stdio mode 3 (`pty_slave_stdio_for_child`) are all close-on-exec until
+    /// std copies them onto 0/1/2 in the child they are meant for.
+    #[test]
+    fn contain_fd_pty_slave_stdio_copies_are_close_on_exec() {
+        let log_path = unique_test_log("contain-fd-pty-slave-stdio-copies-are-close-on-exec");
+        let slave = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let slave_fd = duplicate_fd_for_child(slave.as_raw_fd()).expect("duplicate stand-in");
+        drop(slave);
+        let stdio = pty_slave_stdio_for_child(slave_fd).expect("make PTY stdio");
+        let fds: Vec<std::os::unix::io::RawFd> =
+            stdio.iter().map(|file| file.as_raw_fd()).collect();
+        let cloexec: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let diagnostics = format!("slave_fd={slave_fd}\nfds={fds:?}\ncloexec={cloexec:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+        // The `File`s close the three descriptors.
+        drop(stdio);
+
+        assert_eq!(
+            fds[0], slave_fd,
+            "stdin is the slave itself; {failure_context}"
+        );
+        assert!(
+            fds[1] != fds[0] && fds[2] != fds[0] && fds[1] != fds[2],
+            "stdout and stderr must be independent copies; {failure_context}"
+        );
+        assert!(
+            cloexec.iter().all(|flag| *flag),
+            "a PTY stdio copy waiting for one child is inheritable by any other; \
+             {failure_context}"
+        );
+    }
+
+    /// Audit SEC-720: `mark_pty_cloexec` makes both ends of a PTY pair the
+    /// daemon allocates with openpty(3) close-on-exec. The flag is cleared
+    /// first, so the test does not depend on what openpty does by itself.
+    #[test]
+    fn contain_fd_openpty_pair_is_marked_close_on_exec() {
+        let log_path = unique_test_log("contain-fd-openpty-pair-is-marked-close-on-exec");
+        let pty = nix::pty::openpty(None, None).expect("allocate PTY pair");
+        let fds = [pty.master.as_raw_fd(), pty.slave.as_raw_fd()];
+        for fd in fds {
+            // SAFETY: F_SETFD changes only the descriptor flags of `fd`,
+            // which `pty` owns.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+            assert_eq!(
+                rc,
+                0,
+                "clear FD_CLOEXEC on {fd}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let cleared: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let result = mark_pty_cloexec(&pty);
+        let marked: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let diagnostics =
+            format!("fds={fds:?}\ncleared={cleared:?}\nresult={result:?}\nmarked={marked:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert!(result.is_ok(), "mark_pty_cloexec failed; {failure_context}");
+        assert_eq!(
+            cleared,
+            [false, false],
+            "the flag was not cleared; {failure_context}"
+        );
+        assert_eq!(
+            marked,
+            [true, true],
+            "an end of the daemon's PTY pair is inheritable by any child; {failure_context}"
         );
     }
 
@@ -5708,7 +6197,8 @@ exit 99
                     "zfs-renewal-race".to_string(),
                     Vec::new(),
                     ActiveSessions::new(),
-                    None,
+                    // Root: the fence, not the creator-uid rule, is under test.
+                    Some(PeerCred::new(0, 0)),
                 )
                 .await
         });
@@ -5805,7 +6295,7 @@ exit 99
                     "zfs-delete-race".to_string(),
                     Vec::new(),
                     ActiveSessions::new(),
-                    None,
+                    Some(PeerCred::new(0, 0)),
                 )
                 .await
         });
@@ -6478,6 +6968,7 @@ mod idle_exit_tests {
                 canonical_command: b"true".to_vec(),
                 run_as_uid: 0,
                 run_as_gid: 0,
+                registered_by_uid: 0,
             },
         );
         let (mut server, _socket, _kept) = socket_activated(temp.path(), state);
@@ -6648,6 +7139,7 @@ mod idle_reexec_tests {
                 canonical_command: b"true".to_vec(),
                 run_as_uid: 0,
                 run_as_gid: 0,
+                registered_by_uid: 0,
             },
         );
         let (server, _socket, request) = self_bound(temp.path(), state.clone());

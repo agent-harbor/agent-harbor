@@ -52,6 +52,8 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         budget: None,
         server: server.map(str::to_string),
         server_origin: None,
+        task_id: None,
+        task_title: None,
         request_id: None,
         manager: None,
         manager_role: None,
@@ -63,6 +65,8 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         note: None,
         last_message: None,
         manager_disposition: None,
+        blocking_live: false,
+        question_payload: None,
         rotation: None,
     }
 }

@@ -152,10 +152,31 @@ credentials reauth`). The rejection is remembered for that refresh token,
   session too, so a launch fails before agy starts. A login with no
   recorded OAuth client has the code of a rejection but its own message, and
   sends no grant (§ Where the OAuth client comes from, Q51).
+- **Scopes** (RLP-AREQ9). agy's cloud Remote Agents need the OAuth scope
+  `https://www.googleapis.com/auth/aicode`, which agy asks for at sign-in
+  (1.5.18) and an older login was not granted. Google names the granted
+  scopes in every refresh answer; the proxy keeps them with the access
+  token. While they lack `auth/aicode`, a request to
+  `aicode.googleapis.com` is refused `403`
+  `remote_proxy_google_login_scope_missing`, naming the account, the scope
+  and the fix (sign in with a current agy and re-import the login on the
+  proxy host), before anything is forwarded, and the refresh logs the same
+  warning on the proxy host. The login keeps serving its other hosts.
+  Forwarded, the request would meet Google's refusal, which agy answers by
+  signing its placeholder login out. Before the first refresh the scopes
+  are unknown and Google decides.
 - **Hosts.** The access token is presented, as `Authorization: Bearer` in
   place of the placeholder, to agy's Cloud Code hosts
   (`cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`,
-  `businessaicode.googleapis.com`) and to agy's **identity host**
+  `businessaicode.googleapis.com`), to agy's cloud Remote Agents host
+  `aicode.googleapis.com`
+  ([RLP-AREQ9](Remote-LLM-Proxy.md#rlp-areq9-agys-cloud-remote-agents-aicodegoogleapiscom-and-remote-control-rpcs-are-served-by-the-remote-proxy);
+  `agy --remote-agent`'s HTTP/2 gRPC calls, the paths in
+  [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)
+  "Path allowlist"; like the Cloud Code hosts it is relayed for every
+  session, and it is an optional CA host: a CA generated before RLP-AREQ9
+  refuses it with `remote_proxy_ca_rotation_required` and keeps serving the
+  rest until `serve-remote rotate-ca`), and to agy's **identity host**
   `www.googleapis.com` for its user-info lookup only: `GET
 /oauth2/v2/userinfo` (or `/oauth2/v3/userinfo`). agy 1.4.5 refuses to
   start without it ("Eligibility check failed: failed to fetch user info:

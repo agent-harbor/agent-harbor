@@ -6,7 +6,8 @@
 //! Normative text: Auto-Daemonization.md §_Activity and idle shutdown_ ("Tray
 //! traffic"). The tray's activity stream, its feedback poll and the fleet
 //! popup's reads (the balance snapshot and the fleet event stream, amended
-//! 2026-12-07 by agent-upgrades for FBAL-M3) must not keep the per-user daemon
+//! 2026-12-07 by agent-upgrades for FBAL-M3; the offered remedies, FBAL-M4)
+//! must not keep the per-user daemon
 //! awake. The Background Process sends [`TRAY_CLIENT_HEADER`] with
 //! [`TRAY_CLIENT_VALUE`] on exactly those read-only requests, and the REST
 //! server's activity middleware honours the tag only for them (see
@@ -29,5 +30,10 @@ pub const TRAY_FEEDBACK_PATH: &str = "/api/v1/feedback-deliveries";
 pub const TRAY_FLEET_BALANCE_PATH: &str = crate::fleet_balance::FLEET_BALANCE_PATH;
 
 /// The fleet popup's stream (Server-Sent Events), carrying the `balance`
-/// event.
+/// and `remedy` events.
 pub const TRAY_FLEET_EVENTS_PATH: &str = crate::fleet_balance::FLEET_EVENTS_PATH;
+
+/// The fleet popup's remedies list (`?status=offered`, the projection with
+/// no prices; FBAL-M4). Only the list is tray traffic, not one record
+/// (`/{id}`, which carries prices) or a dismissal.
+pub const TRAY_FLEET_REMEDIES_PATH: &str = crate::fleet_remedies::FLEET_REMEDIES_PATH;

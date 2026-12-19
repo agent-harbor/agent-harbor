@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/agent_activity/command_trace_e2e.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  cmd-sequence                                                   ║
+║ Agent Activity  cmd-sequence  · Default                                        ║
 ║                                                                                ║
+║   YOU WROTE Run git commands                                                   ║
 ║                                                                                ║
+║   USED 3 TOOLS git status, git log --oneline -3, +1  3 rows                ▸   ║
 ║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ RAN git ├──────────────────────────────────────────┤ ❐ │ ▼ │ 00:00 ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ $ git diff --stat                                                      │   ║
-║   │ Completed                                                              │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║   RAN git $ git diff --stat                                            00:00   ║
+║     Completed                                                                  ║
+║    ╭──────────╮                                                                ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                             │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

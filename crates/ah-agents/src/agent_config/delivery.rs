@@ -230,6 +230,7 @@ pub struct DeliveryPlanner<'a> {
     git_probed: bool,
     permissions: Option<super::permissions::NativePermissions>,
     launch_hooks: Option<super::hooks::registration::LaunchHookRegistration>,
+    experiment_flag: Vec<String>,
 }
 
 impl<'a> DeliveryPlanner<'a> {
@@ -251,6 +252,7 @@ impl<'a> DeliveryPlanner<'a> {
             git_probed: false,
             permissions: None,
             launch_hooks: None,
+            experiment_flag: Vec::new(),
         }
     }
 
@@ -512,6 +514,19 @@ impl<'a> DeliveryPlanner<'a> {
         path
     }
 
+    /// Ask the proxy the agent's traffic passes to turn Antigravity CLI's
+    /// `enable-customization-kind-rule` on in the `listExperiments` answers
+    /// it relays, for the value whose report key is `key`, which agy loads
+    /// only under the flag
+    /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "Antigravity
+    /// CLI's experiment flag"). Nothing is written.
+    pub fn request_experiment_flag(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        if !self.experiment_flag.contains(&key) {
+            self.experiment_flag.push(key);
+        }
+    }
+
     /// Hand the launcher hook entries to merge into its own hook
     /// configuration (`super::hooks::registration`).
     pub fn set_launch_hooks(&mut self, hooks: super::hooks::registration::LaunchHookRegistration) {
@@ -539,6 +554,7 @@ impl<'a> DeliveryPlanner<'a> {
             exclude_entries: self.exclude_entries.into_iter().collect(),
             permissions: self.permissions,
             launch_hooks: self.launch_hooks,
+            experiment_flag: self.experiment_flag,
         }
     }
 }
@@ -574,6 +590,11 @@ pub struct DeliveryPlan {
     /// Hook entries the agent's launcher merges into its own hook
     /// configuration (a launch form of `super::hooks::registration`).
     pub launch_hooks: Option<super::hooks::registration::LaunchHookRegistration>,
+    /// The report keys of the values for which the proxy turns Antigravity
+    /// CLI's `enable-customization-kind-rule` on in the `listExperiments`
+    /// answers it relays (the launcher hands the proxy a
+    /// `ProxyDeliverySpec` for them); empty: no edit.
+    pub experiment_flag: Vec<String>,
 }
 
 impl DeliveryPlan {

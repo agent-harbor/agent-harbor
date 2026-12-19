@@ -66,12 +66,19 @@ function setup(
 }
 
 describe('the new-conversation page (WHOME-AREQ1)', () => {
-  it('shows the tree, an empty chat with the input, and the changes sidebar', async () => {
+  it('shows the tree, fleet heading with the normal composer, no initial fired list, and the fleet sidebar', async () => {
     setup();
     expect(await screen.findByTestId('left-sidebar')).toBeTruthy();
-    expect(screen.getByTestId('home-new-conversation')).toBeTruthy();
+    const intro = screen.getByTestId('home-new-conversation');
+    expect(intro.querySelector('h1')?.textContent).toBe('What should your fleet work on?');
     expect(screen.getByTestId('instructions-input')).toBeTruthy();
-    expect(screen.getByTestId('home-changes-sidebar')).toBeTruthy();
+    // No inline "Send & stay" button on InstructionsCard (normal composer).
+    expect(screen.queryByRole('button', { name: /send & stay/i })).toBeNull();
+    // No empty "Sent from this page" section before any backgrounded task is fired.
+    expect(screen.queryByTestId('home-fired')).toBeNull();
+    // Right sidebar displays the live Fleet dashboard on the new-conversation page.
+    expect(screen.getByTestId('home-fleet-sidebar')).toBeTruthy();
+    expect(screen.queryByTestId('home-changes-sidebar')).toBeNull();
   });
 
   it('names no model or repository in the input (WHOME-AREQ4)', async () => {
@@ -424,10 +431,20 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(panel.className).not.toMatch(/(^|\s)hidden(\s|$)/);
   });
 
-  it('marks the changes column as a landmark', async () => {
-    setup();
+  it('marks the right sidebar as Fleet on a new conversation and Changes inside a conversation', async () => {
+    const { setConversationId } = setup();
     await screen.findByTestId('left-sidebar');
-    expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
+    expect(screen.getByRole('complementary', { name: 'Fleet' })).toBeTruthy();
+    expect(
+      screen.getByTestId('task-details-right-sidebar-toggle').getAttribute('aria-label'),
+    ).toContain('Toggle the fleet sidebar');
+    setConversationId('conv-areq-ledger');
+    await waitFor(() =>
+      expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy(),
+    );
+    expect(
+      screen.getByTestId('task-details-right-sidebar-toggle').getAttribute('aria-label'),
+    ).toContain('Toggle the changes sidebar');
   });
 });
 
@@ -619,16 +636,18 @@ describe('robustness (review of increment 1)', () => {
     expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe('');
   });
 
-  describe('the changes sidebar (WHOME-AREQ6)', () => {
-    it('shows the changes sidebar over its service, in the Manager scope of the open conversation', async () => {
+  describe('the right sidebar (WHOME-AREQ6)', () => {
+    it('shows the fleet sidebar on a new conversation and switches to the changes sidebar inside a conversation', async () => {
       const changes = createMockChangesApi();
       const managerChanges = vi.spyOn(changes, 'managerChanges');
       const { setConversationId } = setup({ changes });
+      expect(await screen.findByTestId('home-fleet-sidebar')).toBeTruthy();
+      expect(screen.queryByTestId('changes-sidebar')).toBeNull();
+      setConversationId('conv-areq-ledger');
       const sidebar = await screen.findByTestId('changes-sidebar');
       expect(sidebar.getAttribute('data-scope')).toBe('manager');
+      expect(screen.queryByTestId('home-fleet-sidebar')).toBeNull();
       expect(screen.queryByTestId('home-changes-placeholder')).toBeNull();
-      await waitFor(() => expect(managerChanges).toHaveBeenCalledWith(undefined));
-      setConversationId('conv-areq-ledger');
       await waitFor(() => expect(managerChanges).toHaveBeenCalledWith('conv-areq-ledger'));
     });
   });

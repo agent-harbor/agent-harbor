@@ -16,6 +16,7 @@
 
 import { RouteSectionProps, useLocation } from '@solidjs/router';
 import { Title, Meta } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { AppShell } from '~/components/layout/AppShell';
 import { SectionTabsPage, activeSectionItem } from '~/components/layout/SectionTabsPage';
@@ -32,13 +33,13 @@ export default function PortalLayout(props: RouteSectionProps) {
 
   return (
     <>
-      <Title>Agent Harbor Portal</Title>
-      <Meta name="description" content="Tenant self-service portal for Agent Harbor" />
+      <Title>{format(t`Agent Harbor Portal`)}</Title>
+      <Meta name="description" content={format(t`Tenant self-service portal for Agent Harbor`)} />
 
       <HostedAuthGate>
-        <AppShell title={active()?.name ?? 'Portal'}>
+        <AppShell title={active()?.name ?? format(t`Portal`)}>
           <SectionTabsPage
-            label="Portal"
+            label={format(t`Portal`)}
             sections={sections()}
             isActive={item => item === active()}
             contentId="portal-main"

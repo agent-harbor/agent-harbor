@@ -180,7 +180,6 @@ fn refused(response: &Response) -> RefusalCode {
 /// @spec specs/Interactive-Login-Requests.md#apr-areq14-the-linux-decision-helper-lives-inside-ah-key-custodys-broker-statusapproved
 #[test]
 fn a_decision_key_is_created_once_and_only_its_public_half_leaves() {
-    use std::os::unix::fs::PermissionsExt as _;
     let fixture = fixture(true);
     let created = create(&fixture, "codetracer");
     let Response::DecisionKey(public_key) = &created else {
@@ -203,10 +202,17 @@ fn a_decision_key_is_created_once_and_only_its_public_half_leaves() {
     );
 
     let file = fixture.keys_dir.join("codetracer.key");
-    let mode = std::fs::metadata(&file).expect("key file").permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "the key file is the broker's alone");
-    let dir_mode = std::fs::metadata(&fixture.keys_dir).expect("dir").permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).expect("key file").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the key file is the broker's alone");
+        let dir_mode =
+            std::fs::metadata(&fixture.keys_dir).expect("dir").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+    ah_key_custody::owner_only::open(&file).expect("the key file is owner-only");
+    ah_key_custody::owner_only::check_dir(&fixture.keys_dir).expect("so is its directory");
 
     assert_eq!(
         refused(&create(&fixture, "codetracer")),
@@ -320,6 +326,78 @@ fn unknown_deleted_and_malformed_names_sign_nothing() {
         stray.is_empty(),
         "no file outside the keys directory: {stray:?}"
     );
+}
+
+/// Make `path` readable by everyone: `chmod` on Unix, `icacls` on Windows.
+fn broaden(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if path.is_dir() { 0o755 } else { 0o644 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .status()
+            .expect("icacls");
+        assert!(status.success(), "icacls: {status}");
+    }
+}
+
+/// A key file someone made looser is refused and not read: nothing is
+/// signed and polkit is not asked. It can still be deleted. A key directory
+/// made looser is refused when the service starts, not tightened again.
+///
+/// @tag ah-key-custody approvals security
+/// @spec specs/Interactive-Login-Requests.md#apr-areq14-the-linux-decision-helper-lives-inside-ah-key-custodys-broker-statusapproved
+#[test]
+fn a_looser_key_file_or_directory_is_refused() {
+    let fixture = fixture(true);
+    create(&fixture, "codetracer");
+    // The vacuity guard: the same key signs while it is owner-only.
+    assert!(
+        matches!(sign(&fixture, "codetracer", b"m"), Response::Signature(_)),
+        "an owner-only key signs"
+    );
+    let asked = fixture.person.asked.lock().unwrap().len();
+    let signed = *fixture.tpm.signed.lock().unwrap();
+
+    broaden(&fixture.keys_dir.join("codetracer.key"));
+    let answer = sign(&fixture, "codetracer", b"m");
+    assert_eq!(refused(&answer), RefusalCode::InspectionFailed);
+    let Response::Refused(refusal) = &answer else {
+        unreachable!()
+    };
+    assert!(refusal.detail.contains("owner-only"), "{}", refusal.detail);
+    assert_eq!(
+        fixture.person.asked.lock().unwrap().len(),
+        asked,
+        "polkit not asked"
+    );
+    assert_eq!(
+        *fixture.tpm.signed.lock().unwrap(),
+        signed,
+        "nothing signed"
+    );
+
+    let delete = Request::DecisionDelete {
+        name: "codetracer".to_string(),
+    };
+    assert_eq!(fixture.service.handle(4242, &delete), Response::Done);
+
+    broaden(&fixture.keys_dir);
+    let again = DecisionService::new(
+        &fixture.keys_dir,
+        Box::new(FakeTpm::default()),
+        Box::new(FakePerson::answering(true)),
+    );
+    let Err(error) = again else {
+        panic!("a looser key directory was accepted");
+    };
+    assert!(ah_key_custody::owner_only::is_looser(&error), "{error}");
 }
 
 /// The decision requests and answers survive the wire, and a request carries

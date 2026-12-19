@@ -93,6 +93,8 @@ import {
   type FleetCpuView,
 } from '@agent-harbor/webui-shared/lib/ui-settings';
 
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import type { FleetPulseServices } from './fleet-pulse-services';
 
 /** The strip's window: the last hour. */
@@ -288,10 +290,10 @@ export interface FleetPulseVM {
   now(): number;
 }
 
-const FACTOR_WORD: Record<string, string> = {
-  inference: 'Inference',
-  compute: 'Compute',
-  backlog: 'Backlog',
+const FACTOR_WORD: Record<string, Msg> = {
+  inference: t({ comment: 'A binding resource in the strip: inference quota' })`Inference`,
+  compute: t({ comment: 'A binding resource in the strip: machine capacity' })`Compute`,
+  backlog: t({ comment: 'A binding resource in the strip: work ready to start' })`Backlog`,
 };
 
 /**
@@ -487,16 +489,30 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const target = formatRate(f.targetTokensPerSec);
     const detail =
       position === 'idle'
-        ? 'idle: no active sessions'
+        ? format(t`idle: no active sessions`)
         : position === 'stalled'
-          ? 'stalled: sessions active, no tokens'
+          ? format(t`stalled: sessions active, no tokens`)
           : percent === null
-            ? 'no target set'
+            ? format(t`no target set`)
             : position === 'above'
-              ? `above target: ${percent}% of ${target}`
+              ? format(
+                  t({
+                    comment: '{$percent} is a whole percentage, {$target} a compact rate ("3.9k")',
+                  })`above target: ${percent}% of ${target}`,
+                )
               : position === 'below'
-                ? `below target: ${percent}% of ${target}`
-                : `on target: ${percent}% of ${target}`;
+                ? format(
+                    t({
+                      comment:
+                        '{$percent} is a whole percentage, {$target} a compact rate ("3.9k")',
+                    })`below target: ${percent}% of ${target}`,
+                  )
+                : format(
+                    t({
+                      comment:
+                        '{$percent} is a whole percentage, {$target} a compact rate ("3.9k")',
+                    })`on target: ${percent}% of ${target}`,
+                  );
     return {
       rate: f.tokensPerSec,
       target: f.targetTokensPerSec,
@@ -535,11 +551,13 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const balanceWord = createMemo(() => {
     const p = pool();
     if (!p) return null;
-    if (p.state === 'balanced') return 'Balanced';
-    if (p.state === 'unknown') return 'Unknown';
+    if (p.state === 'balanced')
+      return format(t({ comment: 'The fleet has no bottleneck' })`Balanced`);
+    if (p.state === 'unknown')
+      return format(t({ comment: "The fleet's bottleneck is not known" })`Unknown`);
     return p.state
       .split('+')
-      .map(r => FACTOR_WORD[r] ?? r)
+      .map(r => (FACTOR_WORD[r] ? format(FACTOR_WORD[r]!) : r))
       .join(' + ');
   });
 
@@ -551,19 +569,33 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       : null;
   });
   const responseStat = createMemo(() => {
-    const t = responseTimes();
-    if (t.state === 'ready' && t.value.median_seconds !== null) {
-      const text = fmtDuration(t.value.median_seconds);
+    const times = responseTimes();
+    if (times.state === 'ready' && times.value.median_seconds !== null) {
+      const text = fmtDuration(times.value.median_seconds);
+      const count = times.value.count;
+      const hours = Math.round(times.value.window_seconds / 3600);
       return {
         text,
         kind: 'median' as const,
-        detail: `you answer in ${text} (median of ${t.value.count} in ${Math.round(t.value.window_seconds / 3600)} h)`,
+        detail: format(
+          tn(
+            'you answer in {$text} (median of {$count} in {$hours} h)',
+            'you answer in {$text} (median of {$count} in {$hours} h)',
+            { count, text, hours },
+          ),
+        ),
       };
     }
     const oldest = oldestWaitSeconds();
     if (oldest !== null) {
       const text = fmtDuration(oldest);
-      return { text, kind: 'oldest' as const, detail: `the longest has waited ${text}` };
+      return {
+        text,
+        kind: 'oldest' as const,
+        detail: format(
+          t({ comment: '{$text} is a short duration ("12m")' })`the longest has waited ${text}`,
+        ),
+      };
     }
     return null;
   });
@@ -585,34 +617,77 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
 
   const header = createMemo(() => {
     const f = latest();
-    if (!f) return activityState() === 'unavailable' ? 'Fleet activity unavailable' : 'Connecting…';
+    if (!f)
+      return activityState() === 'unavailable'
+        ? format(t`Fleet activity unavailable`)
+        : format(t`Connecting…`);
     const parts: string[] = [];
     // The machines as the CPU tile counts them (one source): "on 6 machines",
     // "on 5 of 6 machines" while some are offline.
     const n = executorCounts();
-    parts.push(
-      n
-        ? `${f.activeAgents} working on ${n.online === n.total ? '' : `${n.online} of `}${n.total} machine${n.total === 1 ? '' : 's'}`
-        : `${f.activeAgents} working`,
-    );
-    parts.push(`${formatRate(f.tokensPerSec)} tok/s`);
-    const b = burn();
-    if (b?.percent != null) parts.push(`${b.percent}% of target`);
-    const w = services.waiting();
-    if (w && w.sessions > 0) parts.push(`${w.sessions} waiting on you`);
-    let line = parts.join(' · ');
-    if (f.degraded) line += ' · this machine only (fleet reporting unavailable)';
-    return line;
+    const active = f.activeAgents;
+    if (!n) parts.push(format(tn('{$active} working', '{$active} working', { active })));
+    else {
+      const total = n.total;
+      const online = n.online;
+      parts.push(
+        online === total
+          ? format(
+              tn(
+                '{$active} working on {$total} machine',
+                '{$active} working on {$total} machines',
+                {
+                  total,
+                  active,
+                },
+              ),
+            )
+          : format(
+              tn(
+                '{$active} working on {$online} of {$total} machine',
+                '{$active} working on {$online} of {$total} machines',
+                { total, active, online },
+              ),
+            ),
+      );
+    }
+    const rate = formatRate(f.tokensPerSec);
+    parts.push(format(t({ comment: '{$rate} is a compact rate ("3.4k")' })`${rate} tok/s`));
+    const percent = burn()?.percent;
+    if (percent != null)
+      parts.push(format(t({ comment: '{$percent} is a whole percentage' })`${percent}% of target`));
+    const waiting = services.waiting()?.sessions ?? 0;
+    if (waiting > 0)
+      parts.push(format(tn('{$waiting} waiting on you', '{$waiting} waiting on you', { waiting })));
+    if (f.degraded) parts.push(format(t`this machine only (fleet reporting unavailable)`));
+    return parts.join(' · ');
   });
 
   /** The CPU in words: the three loads now, and overload. */
   const cpuWords = createMemo(() => {
     const n = cpuNow();
     if (!n || n.mean === null)
-      return executorCpu().state === 'loading' ? 'fleet CPU loading' : 'fleet CPU not reported';
-    return `fleet CPU load ${fmtLoad(n.mean)} on average, highest ${fmtLoad(n.max!)}, lowest ${fmtLoad(n.min!)}, against the ideal ${fmtLoad(CPU_TARGET)}${
-      n.overloaded > 0 ? `, ${n.overloaded} overloaded` : ''
-    }`;
+      return executorCpu().state === 'loading'
+        ? format(t`fleet CPU loading`)
+        : format(t`fleet CPU not reported`);
+    const mean = fmtLoad(n.mean);
+    const highest = fmtLoad(n.max!);
+    const lowest = fmtLoad(n.min!);
+    const ideal = fmtLoad(CPU_TARGET);
+    const overloaded = n.overloaded;
+    return overloaded > 0
+      ? format(
+          tn(
+            'fleet CPU load {$mean} on average, highest {$highest}, lowest {$lowest}, against the ideal {$ideal}, {$overloaded} overloaded',
+            'fleet CPU load {$mean} on average, highest {$highest}, lowest {$lowest}, against the ideal {$ideal}, {$overloaded} overloaded',
+            { overloaded, mean, highest, lowest, ideal },
+          ),
+        )
+      : format(
+          t({
+            comment: 'CPU loads as percentages ("62%")',
+          })`fleet CPU load ${mean} on average, highest ${highest}, lowest ${lowest}, against the ideal ${ideal}`,
+        );
   });
 
   const stripLabel = createMemo(() => {
@@ -620,26 +695,59 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const f = latest();
     const state = activityState();
     if (!f)
-      parts.push(state === 'unavailable' ? 'fleet activity unavailable' : 'fleet activity loading');
+      parts.push(
+        state === 'unavailable'
+          ? format(t`fleet activity unavailable`)
+          : format(t`fleet activity loading`),
+      );
     else {
-      parts.push(`${f.activeAgents} working session${f.activeAgents === 1 ? '' : 's'}`);
+      const working = f.activeAgents;
+      parts.push(
+        format(tn('{$working} working session', '{$working} working sessions', { working })),
+      );
       const w = services.waiting();
-      if (w) parts.push(`${w.sessions} waiting for your input`);
+      if (w) {
+        const waiting = w.sessions;
+        parts.push(
+          format(
+            tn('{$waiting} waiting for your input', '{$waiting} waiting for your input', {
+              waiting,
+            }),
+          ),
+        );
+      }
       const r = responseStat();
       if (r) parts.push(r.detail);
       const b = burn();
-      if (b) parts.push(`burning ${b.rateText} tokens per second, ${b.detail}`);
-      if (state === 'disconnected') parts.push('feed reconnecting');
+      if (b) {
+        const rate = b.rateText;
+        const detail = b.detail;
+        parts.push(
+          format(
+            t({
+              comment:
+                '{$rate} is a compact rate ("3.4k"), {$detail} how it compares with the target',
+            })`burning ${rate} tokens per second, ${detail}`,
+          ),
+        );
+      }
+      if (state === 'disconnected') parts.push(format(t`feed reconnecting`));
     }
     const count = executorLabel();
     if (count) parts.push(count);
     parts.push(cpuWords());
-    return `Fleet: ${parts.join('; ')}. Open the fleet overview`;
+    const summary = parts.join('; ');
+    return format(
+      t({
+        comment:
+          "The strip's accessible name; {$summary} lists every glance value, separated by semicolons",
+      })`Fleet: ${summary}. Open the fleet overview`,
+    );
   });
 
   const readBalance = async () => {
     const fail = (e: unknown) => ({ state: 'error', message: String(e) }) as const;
-    const [b, r, c, t, n] = await Promise.all([
+    const [b, r, c, times, n] = await Promise.all([
       services.balance().catch(fail),
       services.remedies().catch(fail),
       services.executorCpu().catch(fail),
@@ -653,7 +761,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     setExecutorCpu(prev => (c.state === 'error' && prev.state === 'ready' ? prev : c));
     if (c.state === 'ready')
       setCpuStats(prev => addCpuStats(prev, [cpuStat(c.value, c.asOf)], STRIP_WINDOW_MS));
-    setResponseTimes(prev => (t.state === 'error' && prev.state === 'ready' ? prev : t));
+    setResponseTimes(prev => (times.state === 'error' && prev.state === 'ready' ? prev : times));
   };
   void readBalance();
   if (services.pollMs > 0) {
@@ -894,14 +1002,18 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       setOpen(false);
       // An inline remedy is accepted first; the server answers where to go
       // (the away-hours remedy: its Manager conversation).
+      // A remedy without a page (`href: null`) opens nothing.
       if (!remedy.runs_inline) {
-        services.navigate(remedy.href);
+        if (remedy.href) services.navigate(remedy.href);
         return;
       }
       void services
         .acceptRemedy(remedy)
         .catch(e => ({ state: 'error' as const, message: String(e) }))
-        .then(r => services.navigate(r.state === 'ready' ? r.value.href : remedy.href));
+        .then(r => {
+          const href = r.state === 'ready' ? r.value.href : remedy.href;
+          if (href) services.navigate(href);
+        });
     },
     navigate(path) {
       setOpen(false);

@@ -29,6 +29,7 @@
  * view subscribes and renders `state`.
  */
 
+import { format, t, tn } from '../l10n';
 import type {
   SessionUsageContext,
   SessionUsageCostRow,
@@ -41,10 +42,12 @@ import {
   API_EQUIVALENT_TOOLTIP,
   APPROXIMATE_MARK,
   REAL_COST_TOOLTIP,
+  apiEquivalentTooltip,
   formatMicroUsd,
   formatTokenCount,
   formatWindow,
   labelledFigure,
+  realCostTooltip,
   selectedFigure,
   type CostFigure,
 } from './cost-figures';
@@ -117,7 +120,45 @@ export function costText(summary: SessionUsageSummary, figure: CostFigure): stri
 
 /** `$4.20/h` or `~$4.20/h`: the spending rate in `figure`. */
 export function rateText(summary: SessionUsageSummary, figure: CostFigure): string {
-  return `${mark(summary, figure)}${formatMicroUsd(rateMicroUsdPerHour(summary, figure))}/h`;
+  const amount = `${mark(summary, figure)}${formatMicroUsd(rateMicroUsdPerHour(summary, figure))}`;
+  return format(
+    t({
+      comment: 'A spending rate per hour. amount: a dollar figure such as $4.20 or ~$4.20',
+    })`${amount}/h`,
+  );
+}
+
+/** The accessible name of the cost chip; `apiRate` adds the basis of an API-rate figure. */
+function costChipAriaLabel(amount: string, apiRate: boolean): string {
+  return apiRate
+    ? format(
+        t({
+          comment:
+            'Accessible name of the session cost chip. amount: the chip text, e.g. $0.61 API',
+        })`Session cost ${amount} (API-rate equivalent), open the cost breakdown`,
+      )
+    : format(
+        t({
+          comment: 'Accessible name of the session cost chip. amount: the chip text, e.g. $0.61',
+        })`Session cost ${amount}, open the cost breakdown`,
+      );
+}
+
+/** The accessible name of the spending-rate chip; `apiRate` adds the basis of an API-rate figure. */
+function rateChipAriaLabel(amount: string, apiRate: boolean): string {
+  return apiRate
+    ? format(
+        t({
+          comment:
+            'Accessible name of the spending-rate chip. amount: the chip text, e.g. $2.49/h API',
+        })`Spending rate ${amount} (API-rate equivalent), open the cost breakdown`,
+      )
+    : format(
+        t({
+          comment:
+            'Accessible name of the spending-rate chip. amount: the chip text, e.g. ~$2.49/h',
+        })`Spending rate ${amount}, open the cost breakdown`,
+      );
 }
 
 /**
@@ -137,25 +178,34 @@ export function statusChips(
   // shown (WUI-AREQ1); the real figure needs no label.
   const cost = labelledFigure(costText(summary, figure), figure);
   const rate = labelledFigure(rateText(summary, figure), figure);
-  const basis = figure === 'api-equivalent' ? ' (API-rate equivalent)' : '';
+  const apiRate = figure === 'api-equivalent';
   const percent = summary.context?.percent ?? 0;
   return [
     {
       id: 'cost',
       text: cost.text,
       title: cost.title,
-      ariaLabel: `Session cost ${cost.text}${basis}, open the cost breakdown`,
+      ariaLabel: costChipAriaLabel(cost.text, apiRate),
     },
     {
       id: 'rate',
       text: rate.text,
       title: rate.title,
-      ariaLabel: `Spending rate ${rate.text}${basis}, open the cost breakdown`,
+      ariaLabel: rateChipAriaLabel(rate.text, apiRate),
     },
     {
       id: 'context',
-      text: `${percent}% ctx`,
-      ariaLabel: `Context ${percent}% used, open the context usage`,
+      text: format(
+        t({
+          comment: 'The context chip. percent: whole percent of the context window used',
+        })`${percent}% ctx`,
+      ),
+      ariaLabel: format(
+        t({
+          comment:
+            'Accessible name of the context chip. percent: whole percent of the context window used',
+        })`Context ${percent}% used, open the context usage`,
+      ),
       fraction: Math.min(1, Math.max(0, percent / 100)),
     },
   ];
@@ -229,8 +279,41 @@ export interface CostPopup {
   notes: string[];
 }
 
-/** The heading of the cost popup's per-model breakdown. */
+/**
+ * The heading of the cost popup's per-model breakdown, in English. Display
+ * code gets the heading in the current locale from {@link breakdownHeading}.
+ */
 export const BY_MODEL_HEADING = 'By model';
+
+/** The cost popup's breakdowns. */
+type Breakdown = 'model' | 'role' | 'kind' | 'account';
+
+/**
+ * A breakdown's heading in `figure`: as is in the real figure, labelled
+ * `(API-equivalent)` in the other, so an API-rate figure is never unlabelled.
+ * Each variant is a whole message, so a translation words the label its way.
+ */
+function breakdownHeading(breakdown: Breakdown, figure: CostFigure): string {
+  const real = figure === 'real';
+  switch (breakdown) {
+    case 'model':
+      return real
+        ? format(t({ ctx: 'cost breakdown' })`By model`)
+        : format(t({ ctx: 'cost breakdown' })`By model (API-equivalent)`);
+    case 'role':
+      return real
+        ? format(t({ ctx: 'cost breakdown' })`By role`)
+        : format(t({ ctx: 'cost breakdown' })`By role (API-equivalent)`);
+    case 'kind':
+      return real
+        ? format(t({ ctx: 'cost breakdown' })`By token kind`)
+        : format(t({ ctx: 'cost breakdown' })`By token kind (API-equivalent)`);
+    case 'account':
+      return real
+        ? format(t({ ctx: 'cost breakdown' })`By account`)
+        : format(t({ ctx: 'cost breakdown' })`By account (API-equivalent)`);
+  }
+}
 
 /**
  * The cost popup without its own per-model breakdown, for a page that shows
@@ -242,71 +325,123 @@ export function withoutByModel(popup: CostPopup): CostPopup {
     ...popup,
     breakdowns: popup.breakdowns.filter(
       section =>
-        section.heading !== inFigure(BY_MODEL_HEADING, 'real') &&
-        section.heading !== inFigure(BY_MODEL_HEADING, 'api-equivalent'),
+        section.heading !== breakdownHeading('model', 'real') &&
+        section.heading !== breakdownHeading('model', 'api-equivalent'),
     ),
   };
 }
 
 function figureName(figure: CostFigure): string {
-  return figure === 'real' ? 'Real cost' : `${API_EQUIVALENT_LABEL} cost`;
+  return figure === 'real'
+    ? format(t({ ctx: 'cost figure' })`Real cost`)
+    : format(t({ ctx: 'cost figure' })`API-equivalent cost`);
 }
 
 function figureTitle(figure: CostFigure): string {
-  return figure === 'real' ? REAL_COST_TOOLTIP : API_EQUIVALENT_TOOLTIP;
-}
-
-/**
- * A breakdown's heading in `figure`: as is in the real figure, labelled
- * `(API-equivalent)` in the other, so an API-rate figure is never unlabelled.
- */
-function inFigure(heading: string, figure: CostFigure): string {
-  return figure === 'real' ? heading : `${heading} (${API_EQUIVALENT_LABEL})`;
+  return figure === 'real' ? realCostTooltip() : apiEquivalentTooltip();
 }
 
 /** How a role is named in the breakdown (§ Cost popup: main conversation, subagents, compaction, auxiliary calls). */
 function roleLabel(role: string): string {
   switch (role) {
     case 'main':
-      return 'Main conversation';
+      return format(t({ ctx: 'cost role' })`Main conversation`);
     case 'subagent':
-      return 'Subagents';
+      return format(t({ ctx: 'cost role' })`Subagents`);
     case 'compaction':
-      return 'Compaction';
+      return format(t({ ctx: 'cost role' })`Compaction`);
     default:
-      return 'Auxiliary calls';
+      return format(t({ ctx: 'cost role' })`Auxiliary calls`);
   }
 }
 
-function requestsText(count: number): string {
-  return `${count} request${count === 1 ? '' : 's'}`;
+/** The popup note of a summary that may be missing requests (cost and context popups). */
+function partialNote(): string {
+  return format(t`Partial: some requests may be missing`);
+}
+
+/** The popup note of a summary with an estimated response (cost and context popups). */
+function estimatedNote(): string {
+  return format(t`Estimated: a response stream was cut`);
 }
 
 /** The basis lines of a figure (§ Cost popup: "each with its basis"). */
 function basisLines(summary: SessionUsageSummary, figure: CostFigure): string[] {
-  if (figure === 'api-equivalent') return [`list prices, table ${summary.priceTableVersion}`];
+  if (figure === 'api-equivalent') {
+    const version = summary.priceTableVersion;
+    return [
+      format(
+        t({
+          comment: 'The basis of the API-equivalent figure. version: the price table version',
+        })`list prices, table ${version}`,
+      ),
+    ];
+  }
   const basis = summary.cost.byBasis;
   const lines: string[] = [];
   if (basis.apiKey > 0) {
-    lines.push(`API key: real = API-equivalent (${requestsText(basis.apiKey)})`);
+    const count = basis.apiKey;
+    lines.push(
+      format(
+        tn(
+          'API key: real = API-equivalent ({$count} request)',
+          'API key: real = API-equivalent ({$count} requests)',
+          { count },
+          { comment: 'count: the requests made with an API key' },
+        ),
+      ),
+    );
   }
   if (basis.planWithoutEstimate > 0) {
-    lines.push(`subscription: no plan cost yet (${requestsText(basis.planWithoutEstimate)})`);
+    const count = basis.planWithoutEstimate;
+    lines.push(
+      format(
+        tn(
+          'subscription: no plan cost yet ({$count} request)',
+          'subscription: no plan cost yet ({$count} requests)',
+          { count },
+          { comment: 'count: the subscription requests whose plan cost is not known yet' },
+        ),
+      ),
+    );
   }
-  if (basis.unknown > 0) lines.push(`account not known (${requestsText(basis.unknown)})`);
+  if (basis.unknown > 0) {
+    const count = basis.unknown;
+    lines.push(
+      format(
+        tn(
+          'account not known ({$count} request)',
+          'account not known ({$count} requests)',
+          { count },
+          { comment: 'count: the requests whose account is not known' },
+        ),
+      ),
+    );
+  }
   // Every request has one basis; the rest were served on a plan with a plan-cost estimate.
   const planEstimate = summary.requests - basis.apiKey - basis.planWithoutEstimate - basis.unknown;
   if (planEstimate > 0) {
-    lines.push(`subscription: share of the plan price (${requestsText(planEstimate)})`);
+    const count = planEstimate;
+    lines.push(
+      format(
+        tn(
+          'subscription: share of the plan price ({$count} request)',
+          'subscription: share of the plan price ({$count} requests)',
+          { count },
+          { comment: 'count: the subscription requests costed as a share of the plan price' },
+        ),
+      ),
+    );
   }
   if (basis.planWithoutEstimate > 0 || basis.unknown > 0) {
-    lines.push(`${APPROXIMATE_MARK}: API-equivalent where no real cost is known`);
+    // `~` is APPROXIMATE_MARK, the mark this line explains.
+    lines.push(format(t`~: API-equivalent where no real cost is known`));
   }
   return lines;
 }
 
 function groupRows(
-  heading: string,
+  breakdown: Breakdown,
   rows: SessionUsageCostRow[],
   figure: CostFigure,
   summary: SessionUsageSummary,
@@ -314,8 +449,8 @@ function groupRows(
   title?: (key: string) => string | undefined,
 ): PopupSection {
   return {
-    heading: inFigure(heading, figure),
-    ...(figure === 'api-equivalent' ? { title: API_EQUIVALENT_TOOLTIP } : {}),
+    heading: breakdownHeading(breakdown, figure),
+    ...(figure === 'api-equivalent' ? { title: apiEquivalentTooltip() } : {}),
     rows: rows.map(row => {
       const tooltip = title?.(row.key);
       return {
@@ -324,7 +459,24 @@ function groupRows(
         ...(tooltip ? { title: tooltip } : {}),
       };
     }),
-    emptyNote: 'No requests yet',
+    emptyNote: format(t`No requests yet`),
+  };
+}
+
+/** The lineage row: the cost of the earlier sessions the conversation continues. */
+function lineageRow(count: number, value: string): PopupRow {
+  return {
+    label: format(
+      tn(
+        'Lineage ({$count} earlier session)',
+        'Lineage ({$count} earlier sessions)',
+        { count },
+        {
+          comment: 'count: the earlier sessions this conversation continues',
+        },
+      ),
+    ),
+    value,
   };
 }
 
@@ -356,16 +508,21 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
 
   const kinds = summary.cost.byKind;
   const kindRows: Array<[string, number, boolean]> = [
-    ['Uncached input', kinds.uncachedInput, true],
-    ['Cache reads', kinds.cacheRead, true],
-    ['5-minute cache writes', kinds.cacheWrite5m, true],
-    ['1-hour cache writes', kinds.cacheWrite1h, true],
-    ['Cache writes', kinds.cacheWriteDefault, false],
-    ['Output', kinds.output, true],
-    ['Web searches', kinds.webSearch, false],
-    ['Reported by the provider', summary.cost.providerReportedMicroUsd, false],
+    [format(t({ ctx: 'token kind' })`Uncached input`), kinds.uncachedInput, true],
+    [format(t({ ctx: 'token kind' })`Cache reads`), kinds.cacheRead, true],
+    [format(t({ ctx: 'token kind' })`5-minute cache writes`), kinds.cacheWrite5m, true],
+    [format(t({ ctx: 'token kind' })`1-hour cache writes`), kinds.cacheWrite1h, true],
+    [format(t({ ctx: 'token kind' })`Cache writes`), kinds.cacheWriteDefault, false],
+    [format(t({ ctx: 'token kind' })`Output`), kinds.output, true],
+    [format(t({ ctx: 'token kind' })`Web searches`), kinds.webSearch, false],
+    [
+      format(t({ ctx: 'token kind' })`Reported by the provider`),
+      summary.cost.providerReportedMicroUsd,
+      false,
+    ],
   ];
 
+  const minutes = summary.rate.windowMinutes;
   const history =
     shown === 'real'
       ? summary.rate.history.realMicroUsdPerHour
@@ -373,12 +530,20 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
 
   const notes: string[] = [];
   if (summary.unpricedRequests > 0) {
+    const count = summary.unpricedRequests;
     notes.push(
-      `${requestsText(summary.unpricedRequests)} not priced (model not in the price table)`,
+      format(
+        tn(
+          '{$count} request not priced (model not in the price table)',
+          '{$count} requests not priced (model not in the price table)',
+          { count },
+          { comment: 'count: the requests whose model has no price' },
+        ),
+      ),
     );
   }
-  if (summary.partial) notes.push('Partial: some requests may be missing');
-  if (summary.estimated) notes.push('Estimated: a response stream was cut');
+  if (summary.partial) notes.push(partialNote());
+  if (summary.estimated) notes.push(estimatedNote());
 
   // The saving is the real figure's: a `~` real figure makes it approximate too.
   const savedMicroUsd = summary.cost.apiEquivalentMicroUsd - summary.cost.realMicroUsd;
@@ -386,10 +551,12 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
     formatMicroUsd(Math.abs(savedMicroUsd)) === formatMicroUsd(0)
       ? null
       : {
-          label: savedMicroUsd > 0 ? 'Saved vs API rates' : 'Cost more than API rates',
+          label:
+            savedMicroUsd > 0 ? format(t`Saved vs API rates`) : format(t`Cost more than API rates`),
           value: `${mark(summary, 'real')}${formatMicroUsd(Math.abs(savedMicroUsd))}`,
-          title:
-            'The API-equivalent cost minus the real cost: what the subscriptions saved against API rates.',
+          title: format(
+            t`The API-equivalent cost minus the real cost: what the subscriptions saved against API rates.`,
+          ),
         };
 
   return {
@@ -397,14 +564,17 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
     figures,
     savings,
     lineage: lineage
-      ? {
-          label: `Lineage (${lineage.sessions} earlier session${lineage.sessions === 1 ? '' : 's'})`,
-          value: `${mark(summary, shown)}${formatMicroUsd(lineageMicroUsd)}`,
-        }
+      ? lineageRow(lineage.sessions, `${mark(summary, shown)}${formatMicroUsd(lineageMicroUsd)}`)
       : null,
-    lineageNote: lineage?.partial ? 'partial: an earlier session’s cost could not be read' : null,
+    lineageNote: lineage?.partial
+      ? format(t`partial: an earlier session’s cost could not be read`)
+      : null,
     rate: {
-      heading: `Spending rate (last ${summary.rate.windowMinutes} min)`,
+      heading: format(
+        t({
+          comment: 'minutes: the length of the window the spending rate is measured over',
+        })`Spending rate (last ${minutes} min)`,
+      ),
       rows: [shown, other].map(figure => ({
         label: figureName(figure),
         value: rateText(summary, figure),
@@ -414,18 +584,18 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
     },
     breakdowns: [
       // A model by its name, the full id in the tooltip (assets/model-names.json).
-      groupRows(BY_MODEL_HEADING, summary.cost.byModel, shown, summary, modelLabel, modelTooltip),
-      groupRows('By role', summary.cost.byRole, shown, summary, roleLabel),
+      groupRows('model', summary.cost.byModel, shown, summary, modelLabel, modelTooltip),
+      groupRows('role', summary.cost.byRole, shown, summary, roleLabel),
       {
-        heading: inFigure('By token kind', 'api-equivalent'),
-        title: API_EQUIVALENT_TOOLTIP,
+        heading: breakdownHeading('kind', 'api-equivalent'),
+        title: apiEquivalentTooltip(),
         // The provider's single-lifetime writes, the searches and the provider's
         // own dollars appear only when there are any.
         rows: kindRows
           .filter(([, microUsd, always]) => always || microUsd > 0)
           .map(([label, microUsd]) => ({ label, value: formatMicroUsd(microUsd) })),
       },
-      groupRows('By account', summary.cost.byAccount, shown, summary),
+      groupRows('account', summary.cost.byAccount, shown, summary),
     ],
     notes,
   };
@@ -452,8 +622,14 @@ export interface ContextUsagePopup {
 
 /** The window the occupancy is against: `1M`, with `(model unknown)` for the default window. */
 function windowText(context: SessionUsageContext): string {
-  const text = formatWindow(context.window.tokens);
-  return context.window.source === 'default' ? `${text} (model unknown)` : text;
+  const size = formatWindow(context.window.tokens);
+  return context.window.source === 'default'
+    ? format(
+        t({
+          comment: 'size: a context window size such as 1M, assumed because the model is unknown',
+        })`${size} (model unknown)`,
+      )
+    : size;
 }
 
 function percentOrUnknown(percent: number | undefined): string {
@@ -464,8 +640,8 @@ function percentOrUnknown(percent: number | undefined): string {
 export function contextUsagePopup(summary: SessionUsageSummary): ContextUsagePopup {
   const context = summary.context;
   const notes: string[] = [];
-  if (summary.partial) notes.push('Partial: some requests may be missing');
-  if (summary.estimated) notes.push('Estimated: a response stream was cut');
+  if (summary.partial) notes.push(partialNote());
+  if (summary.estimated) notes.push(estimatedNote());
   const compactions = (context?.compactions ?? []).map((compaction, index) => ({
     label: `#${index + 1}`,
     value: `${percentOrUnknown(compaction.beforePercent)} → ${percentOrUnknown(compaction.afterPercent)}`,
@@ -475,26 +651,34 @@ export function contextUsagePopup(summary: SessionUsageSummary): ContextUsagePop
   }
   const written =
     context.cacheWrite5mTokens + context.cacheWrite1hTokens + context.cacheWriteDefaultTokens;
+  const percent = context.percent;
+  const windowSize = windowText(context);
+  const tokens = formatTokenCount(context.tokens);
   return {
-    occupancy: `${context.percent}% of ${windowText(context)} (${formatTokenCount(context.tokens)} tokens)`,
+    occupancy: format(
+      t({
+        comment:
+          'Context occupancy. percent: whole percent used; windowSize: the window size, e.g. 1M; tokens: the token count, already formatted',
+      })`${percent}% of ${windowSize} (${tokens} tokens)`,
+    ),
     model: context.model ? modelLabel(context.model) : context.model,
     modelId: context.model,
     // Each part's count and its share of the occupied tokens, as the TUI shows them.
     tokens: [
       {
-        label: 'Cached',
+        label: format(t({ ctx: 'context tokens' })`Cached`),
         value: `${formatTokenCount(context.cacheReadTokens)} (${context.cacheReadPercent}%)`,
       },
       {
-        label: 'Written',
+        label: format(t({ ctx: 'context tokens' })`Written`),
         value: `${formatTokenCount(written)} (${context.cacheWritePercent}%)`,
       },
       {
-        label: 'Uncached',
+        label: format(t({ ctx: 'context tokens' })`Uncached`),
         value: `${formatTokenCount(context.uncachedInputTokens)} (${context.uncachedInputPercent}%)`,
       },
       {
-        label: 'Output',
+        label: format(t({ ctx: 'context tokens' })`Output`),
         value: `${formatTokenCount(context.outputTokens)} (${context.outputPercent}%)`,
       },
     ],
@@ -661,7 +845,7 @@ export class StatusChipsVM {
         if (generation !== this.generation) return;
         this.update({
           showRealCost: previous,
-          preferenceError: `Could not save Show real cost: ${errorText(error)}`,
+          preferenceError: preferenceErrorText(errorText(error)),
         });
       }
     });
@@ -695,6 +879,15 @@ export class StatusChipsVM {
     this.current = { ...this.current, ...patch };
     for (const listener of [...this.listeners]) listener();
   }
+}
+
+/** The words for a refused write of the preference; `reason` is the server's or the browser's. */
+function preferenceErrorText(reason: string): string {
+  return format(
+    t({
+      comment: 'reason: why saving failed, as the server or browser said it (English)',
+    })`Could not save Show real cost: ${reason}`,
+  );
 }
 
 function errorText(error: unknown): string {

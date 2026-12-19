@@ -9,13 +9,14 @@
  */
 
 import type { JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { SupportTicketForm } from '../../components/portal';
 import { HostedOnlyRoute } from '../../components/platform/HostedOnlyRoute';
 
 export function PortalSupportPageView(): JSX.Element {
   return (
-    <HostedOnlyRoute areaLabel="Support tickets">
+    <HostedOnlyRoute areaLabel={format(t`Support tickets`)}>
       <SupportTicketForm />
     </HostedOnlyRoute>
   );

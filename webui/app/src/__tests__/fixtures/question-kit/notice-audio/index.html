@@ -1,0 +1,63 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Portable fixture: a notice with an audio clip (specs/Agent-Feedback.md
+AFB-AREQ7, § The portable subset). The clip is a file of the content
+directory, with a data: fallback, so a FastHTML client with its audio module
+plays it natively. Used by webui/app/src/__tests__/question-kit.test.ts.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Startup chime regression</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <script src="/api/v1/feedback-client.js"></script>
+  </head>
+  <body>
+    <form class="ah-stack">
+      <div>
+        <h2 data-ah-title>Does the new startup chime sound right?</h2>
+        <p class="ah-muted">
+          The mixer change resamples the chime from 44.1 kHz to 48 kHz. Listen to both takes.
+        </p>
+      </div>
+
+      <figure>
+        <audio controls preload="metadata">
+          <source src="files/chime-before.ogg" type="audio/ogg" />
+          <source src="files/chime-before.mp3" type="audio/mpeg" />
+        </audio>
+        <figcaption>Before the change</figcaption>
+      </figure>
+
+      <figure>
+        <audio controls preload="none" src="files/chime-after.ogg"></audio>
+        <figcaption>After the change</figcaption>
+      </figure>
+
+      <figure>
+        <audio controls muted loop>
+          <source
+            src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
+            type="audio/wav"
+          />
+        </audio>
+        <figcaption>A silent loop, inline</figcaption>
+      </figure>
+
+      <fieldset>
+        <legend>Verdict</legend>
+        <label><input type="radio" name="verdict" value="ship" data-ah-required /> Ship it</label>
+        <label><input type="radio" name="verdict" value="redo" /> Resample again</label>
+      </fieldset>
+      <label>Note <textarea name="note" rows="2"></textarea></label>
+
+      <div class="ah-actions">
+        <button type="submit" class="ah-btn-primary" data-ah-submit>Send</button>
+      </div>
+    </form>
+  </body>
+</html>

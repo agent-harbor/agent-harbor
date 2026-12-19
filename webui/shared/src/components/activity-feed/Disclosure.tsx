@@ -12,6 +12,7 @@
 
 import type { JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import { modelTooltip, pipelineKindOf, type FeedItem } from '../../lib/activity-feed/feed-items.js';
 import type { Expansion, ExpansionLevel } from './expansion.js';
 
@@ -24,7 +25,8 @@ export function hasOpenContent(item: FeedItem): boolean {
     (item.command ?? '').includes('\n') ||
     // FST-B-44: a sub-agent opens to its prompt and its whole response.
     (item.subagentPrompt ?? '') !== '' ||
-    item.kind === 'question'
+    item.kind === 'question' ||
+    item.kind === 'anti-halting'
   );
 }
 
@@ -34,16 +36,38 @@ export function nextLevel(item: FeedItem, level: ExpansionLevel): ExpansionLevel
   return ((level + 1) % 4) as ExpansionLevel;
 }
 
-const NEXT_LABEL: Record<ExpansionLevel, string> = {
-  0: 'Collapse',
-  1: 'Expand',
-  2: 'Show details',
-  3: 'Show raw event',
-};
+/** "Expand": a row's disclosure and context menu (formatted at call time). */
+export const expandLabel = () => format(t({ ctx: 'verb: open a feed row' })`Expand`);
+
+/** "Collapse": a row's disclosure and context menu (formatted at call time). */
+export const collapseLabel = () => format(t({ ctx: 'verb: close a feed row' })`Collapse`);
+
+/** The label of the disclosure press that goes to `level`. */
+function levelLabel(level: ExpansionLevel): string {
+  switch (level) {
+    case 0:
+      return collapseLabel();
+    case 1:
+      return expandLabel();
+    case 2:
+      return format(t`Show details`);
+    case 3:
+      return format(t`Show raw event`);
+  }
+}
 
 /** What the disclosure's next press shows (its label and tooltip). */
 export function disclosureLabel(item: FeedItem, level: ExpansionLevel): string {
-  return NEXT_LABEL[nextLevel(item, level)];
+  return levelLabel(nextLevel(item, level));
+}
+
+/** The disclosure's accessible name on a row with a model mark: `Show details · Sonnet 4.5`. */
+function labelWithModel(action: string, model: string): string {
+  return format(
+    t({
+      comment: 'action: what the button does (Expand, Show details); model: the model name',
+    })`${action} · ${model}`,
+  );
 }
 
 /**
@@ -62,7 +86,7 @@ export function disclosureText(
   const mark = item.showMark && item.model ? modelTooltip(item) : '';
   if (!mark) return { label, title: label };
   const friendly = mark.split('\n')[0]!;
-  return { label: `${label} · ${friendly}`, title: `${label}\n${mark}` };
+  return { label: labelWithModel(label, friendly), title: `${label}\n${mark}` };
 }
 
 /**
@@ -123,10 +147,10 @@ export function FeedDisclosure(props: FeedDisclosureProps) {
     oneLevel() ? (level() === 0 ? 1 : 0) : nextLevel(props.item, level());
   const text = () => {
     if (!oneLevel()) return disclosureText(props.item, level());
-    const label = level() === 0 ? 'Expand' : 'Collapse';
+    const label = level() === 0 ? expandLabel() : collapseLabel();
     const mark = props.item.showMark && props.item.model ? modelTooltip(props.item) : '';
     return mark
-      ? { label: `${label} · ${mark.split('\n')[0]!}`, title: `${label}\n${mark}` }
+      ? { label: labelWithModel(label, mark.split('\n')[0]!), title: `${label}\n${mark}` }
       : { label, title: label };
   };
   return (
@@ -144,16 +168,21 @@ export function FeedDisclosure(props: FeedDisclosureProps) {
       }}
     >
       {props.children ?? (
-        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-          <path
-            d="M4.5 2.5 8 6l-3.5 3.5"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
+        // The chevron points to the inline end at rest: mirrored in right to left
+        // layouts. The mirror is on a wrapper so it composes after the CSS
+        // rotation of the open state (still pointing down).
+        <span class="inline-flex rtl:-scale-x-100">
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path
+              d="M4.5 2.5 8 6l-3.5 3.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </span>
       )}
     </button>
   );

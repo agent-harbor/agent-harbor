@@ -67,16 +67,17 @@ other services are untouched; `llm-serve` stays stopped.
 ## Measured (2026-10-20)
 
 Inputs: "Yes, go ahead." (1.3 s), "Harbor, ask the PA to move my meeting
-with Zahary to Thursday." (3.7 s), a 7.2 s sentence, and a 4.5 s one in a
-male voice. Numbers are warm runs.
+with [a first name] to Thursday." (3.7 s), a 7.2 s sentence, and a 4.5 s one
+in a male voice. The first name is an uncommon one, so the WER column below
+notes which models misspelt it. Numbers are warm runs.
 
 **gpu** (from the Mac over the LAN; ping 3.3 ms min / 6.4 ms avg, TCP
 connect 7–10 ms; NetBird 4.5 / 47 ms avg, jittery):
 
-| STT model      | 1.3 s  | 3.7 s       | 7.2 s       | 4.5 s       | WER                          |
-| -------------- | ------ | ----------- | ----------- | ----------- | ---------------------------- |
-| large-v3-turbo | 0.30 s | 0.32–0.38 s | 0.38–0.41 s | 0.31–0.38 s | 0 except "Zahary" → "Zahiri" |
-| large-v3       | 0.33 s | 0.48 s      | 0.67 s      | 0.55 s      | 0 (all four exact)           |
+| STT model      | 1.3 s  | 3.7 s       | 7.2 s       | 4.5 s       | WER                                |
+| -------------- | ------ | ----------- | ----------- | ----------- | ---------------------------------- |
+| large-v3-turbo | 0.30 s | 0.32–0.38 s | 0.38–0.41 s | 0.31–0.38 s | 0 except the first name (misspelt) |
+| large-v3       | 0.33 s | 0.48 s      | 0.67 s      | 0.55 s      | 0 (all four exact)                 |
 
 "Harbor" and "PA" were right everywhere. Server-side inference is about a
 third of each request for turbo (0.27–0.35 s for the 7.2 s file); the rest
@@ -96,12 +97,12 @@ streams and is 3–5× faster, hence the separate TTS container.
 **local** (M1 Pro 16 GB, measured while the machine was swapping hard:
 34 of 35 GB swap in use, 55–80 % of CPU time in the kernel):
 
-|                        | result                                                                                                      |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------- |
-| STT Whisper small      | 0.56 s best for the 7.2 s file, typically 1–8 s, up to 56 s while paging; WER 0 except "Zahary" → "Zachary" |
-| STT Whisper turbo-q4   | 0.83 s best for 7.2 s, same paging spikes; "Zahary" → "Zahari"                                              |
-| TTS Kokoro (mlx-audio) | first byte 2.3–15 s, RTF 0.27–4 under paging                                                                |
-| TTS Pocket (mlx-audio) | first byte 0.10–0.84 s, RTF 0.25–0.5                                                                        |
+|                        | result                                                                                                           |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| STT Whisper small      | 0.56 s best for the 7.2 s file, typically 1–8 s, up to 56 s while paging; WER 0 except the first name (misspelt) |
+| STT Whisper turbo-q4   | 0.83 s best for 7.2 s, same paging spikes; the first name misspelt                                               |
+| TTS Kokoro (mlx-audio) | first byte 2.3–15 s, RTF 0.27–4 under paging                                                                     |
+| TTS Pocket (mlx-audio) | first byte 0.10–0.84 s, RTF 0.25–0.5                                                                             |
 
 These are the machine's state, not the models': the same Whisper small.en
 and Kokoro measured 0.23 s per 4 s utterance and 0.12–0.2 s to first audio

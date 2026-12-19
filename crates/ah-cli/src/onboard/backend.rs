@@ -78,6 +78,8 @@ pub struct CliOnboardingBackend<'a> {
     /// The outcome of the last vault pull after sign-in. The pull runs on a
     /// background task, so the status endpoint reads it from here.
     vault_sync: Arc<Mutex<Option<VaultSyncSummary>>>,
+    /// Loopback base URL of the local REST server hosting this backend, when known.
+    local_server_url: Option<String>,
 }
 
 impl<'a> CliOnboardingBackend<'a> {
@@ -85,6 +87,7 @@ impl<'a> CliOnboardingBackend<'a> {
         Self {
             config: ConfigSource::Borrowed(config),
             vault_sync: Arc::default(),
+            local_server_url: None,
         }
     }
 
@@ -94,6 +97,20 @@ impl<'a> CliOnboardingBackend<'a> {
         CliOnboardingBackend {
             config: ConfigSource::Reload,
             vault_sync: Arc::default(),
+            local_server_url: None,
+        }
+    }
+
+    /// Like [`Self::reloading`], carrying the loopback URL of the local REST
+    /// server so post-onboarding third-party session import registers sessions
+    /// directly into the running workspace server.
+    pub fn reloading_for_server(
+        local_server_url: impl Into<String>,
+    ) -> CliOnboardingBackend<'static> {
+        CliOnboardingBackend {
+            config: ConfigSource::Reload,
+            vault_sync: Arc::default(),
+            local_server_url: Some(local_server_url.into()),
         }
     }
 
@@ -713,6 +730,99 @@ impl OnboardingBackend for CliOnboardingBackend<'_> {
         }
         Ok(result)
     }
+
+    async fn import_third_party_sessions(
+        &self,
+        agents: &[String],
+        local_server_url: Option<&str>,
+    ) -> Result<ah_core::onboard::SessionImportTriggerSummary> {
+        use clap::ValueEnum as _;
+
+        if agents.is_empty() {
+            return Ok(ah_core::onboard::SessionImportTriggerSummary::default());
+        }
+
+        let mut parsed_agents = Vec::with_capacity(agents.len());
+        let mut normalized_ids = Vec::with_capacity(agents.len());
+        for raw in agents {
+            let agent = crate::session_file_cmd::SessionFileAgent::value_variants()
+                .iter()
+                .copied()
+                .find(|candidate| candidate.as_str() == raw)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unsupported third-party session import agent '{raw}'")
+                })?;
+            parsed_agents.push(agent);
+            normalized_ids.push(agent.as_str().to_string());
+        }
+
+        let target_url =
+            self.local_server_url.clone().or_else(|| local_server_url.map(str::to_owned));
+
+        let agents_for_task = parsed_agents.clone();
+        let target_for_task = target_url.clone();
+        let handle = tokio::spawn(async move {
+            crate::session_import_upload::run_upload_for_onboarding(
+                target_for_task.as_deref(),
+                agents_for_task,
+            )
+            .await
+        });
+
+        // Wait briefly so typical/small machines finish synchronously before
+        // onboarding hands off to the workspace view, while large machines with
+        // hundreds of sessions continue seamlessly in the background without
+        // timing out the completion request.
+        const SYNC_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+        match tokio::time::timeout(SYNC_GRACE, handle).await {
+            Ok(Ok(Ok(report))) => {
+                use crate::session_import_upload::SessionAction;
+                let count = |action| report.actions.get(&action).copied().unwrap_or_default();
+                let imported = count(SessionAction::Created)
+                    + count(SessionAction::Appended)
+                    + count(SessionAction::Reimported)
+                    + count(SessionAction::Resumed);
+                let skipped = count(SessionAction::Unchanged) + count(SessionAction::Excluded);
+                let failed = report.failed();
+                Ok(ah_core::onboard::SessionImportTriggerSummary {
+                    triggered: true,
+                    in_progress: false,
+                    imported,
+                    skipped,
+                    failed,
+                    agents: normalized_ids,
+                    error: None,
+                })
+            }
+            Ok(Ok(Err(err))) => Ok(ah_core::onboard::SessionImportTriggerSummary {
+                triggered: false,
+                in_progress: false,
+                imported: 0,
+                skipped: 0,
+                failed: 0,
+                agents: normalized_ids,
+                error: Some(format!("{err:#}")),
+            }),
+            Ok(Err(join_err)) => Ok(ah_core::onboard::SessionImportTriggerSummary {
+                triggered: false,
+                in_progress: false,
+                imported: 0,
+                skipped: 0,
+                failed: 0,
+                agents: normalized_ids,
+                error: Some(format!("session import task failed: {join_err}")),
+            }),
+            Err(_elapsed) => Ok(ah_core::onboard::SessionImportTriggerSummary {
+                triggered: true,
+                in_progress: true,
+                imported: 0,
+                skipped: 0,
+                failed: 0,
+                agents: normalized_ids,
+                error: None,
+            }),
+        }
+    }
 }
 
 impl CliOnboardingBackend<'_> {
@@ -848,6 +958,7 @@ fn agent_kind_for_import(agent: &str) -> Result<AgentKind> {
         AgentSoftware::Opencode => Ok(AgentKind::Opencode),
         AgentSoftware::Copilot => Ok(AgentKind::Copilot),
         AgentSoftware::Amp => Ok(AgentKind::Amp),
+        AgentSoftware::Muse => Ok(AgentKind::Muse),
         _ => anyhow::bail!("{agent} has no local credential import"),
     }
 }
@@ -1137,6 +1248,26 @@ mod vault_sync_tests {
         assert!(
             check.iter().any(|(svc, status)| svc == "Claude" && status.is_authenticated()),
             "materialized profile must verify as authenticated for Claude: {check:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn onboarding_session_import_catalog_matches_session_file_agents() {
+        use clap::ValueEnum as _;
+        use std::collections::BTreeSet;
+
+        let cli_ids: BTreeSet<&str> = crate::session_file_cmd::SessionFileAgent::value_variants()
+            .iter()
+            .map(|agent| agent.as_str())
+            .collect();
+        let catalog_ids: BTreeSet<&str> = ah_core::onboard::THIRD_PARTY_SESSION_IMPORT_AGENTS
+            .iter()
+            .map(|agent| agent.id)
+            .collect();
+        assert_eq!(
+            catalog_ids, cli_ids,
+            "THIRD_PARTY_SESSION_IMPORT_AGENTS in ah-core must match SessionFileAgent variants 1-to-1"
         );
     }
 }

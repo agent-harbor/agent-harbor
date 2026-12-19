@@ -28,6 +28,7 @@ import { For, Show, createEffect, createSignal, onCleanup, onMount } from 'solid
 
 import type { AccountPickerRow, AccountPickerVM } from '../../viewmodel/account-picker-vm.js';
 import { Modal } from './Modal.js';
+import { format, t } from '../../l10n';
 
 export interface AccountPickerDialogProps {
   /** The picker's state; the parent creates it and feeds it the endpoint's answer. */
@@ -133,8 +134,14 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
 
   return (
     <Modal
-      title={`Account · ${agent}`}
-      ariaLabel={`Choose an account for ${agent}`}
+      title={format(
+        t({ comment: 'agent: the coding agent the account is for' })`Account · ${agent}`,
+      )}
+      ariaLabel={format(
+        t({
+          comment: 'agent: the coding agent the account is for',
+        })`Choose an account for ${agent}`,
+      )}
       onClose={() => props.vm.dismiss()}
       closeOnEscape={false}
       size="sm"
@@ -144,13 +151,16 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
       bodyClass="flex flex-col"
       footerStart={
         <Show when={read(() => props.vm.confirming === null)}>
-          <kbd class="kbd">↑↓</kbd> Move
+          <kbd class="kbd">↑↓</kbd> {format(t({ ctx: 'key hint' })`Move`)}
           <span class="mx-2">•</span>
-          <kbd class="kbd">Enter</kbd> Choose
+          <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Enter`)}</kbd>{' '}
+          {format(t({ ctx: 'key hint' })`Choose`)}
           <span class="mx-2">•</span>
-          <kbd class="kbd">Tab</kbd> Filter / list
+          <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Tab`)}</kbd>{' '}
+          {format(t({ ctx: 'key hint' })`Filter / list`)}
           <span class="mx-2">•</span>
-          <kbd class="kbd">Esc</kbd> Close
+          <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Esc`)}</kbd>{' '}
+          {format(t({ ctx: 'key hint' })`Close`)}
         </Show>
       }
     >
@@ -159,7 +169,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
           ref={filterRef}
           type="text"
           role="combobox"
-          aria-label="Filter accounts"
+          aria-label={format(t`Filter accounts`)}
           aria-expanded="true"
           aria-autocomplete="list"
           aria-controls={listId}
@@ -170,7 +180,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
           data-testid="account-picker-filter"
           autocomplete="off"
           spellcheck={false}
-          placeholder="Type to search accounts..."
+          placeholder={format(t`Type to search accounts...`)}
           value={read(() => props.vm.filter)}
           onInput={event => props.vm.setFilter(event.currentTarget.value)}
           onFocus={() => props.vm.setFocus('filter')}
@@ -185,7 +195,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
           class="px-5 py-6 text-sm text-muted"
           data-testid="account-picker-loading"
         >
-          Loading accounts...
+          {format(t`Loading accounts...`)}
         </div>
       </Show>
       <Show when={read(() => props.vm.status) === 'error'}>
@@ -199,12 +209,12 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
       </Show>
       <Show when={read(() => props.vm.isEmpty)}>
         <div class="px-5 py-6 text-sm text-muted" data-testid="account-picker-empty">
-          No accounts.
+          {format(t`No accounts.`)}
         </div>
       </Show>
       <Show when={read(() => props.vm.hasNoMatch)}>
         <div class="px-5 py-6 text-sm text-muted" data-testid="account-picker-no-match">
-          No matching account.
+          {format(t`No matching account.`)}
         </div>
       </Show>
 
@@ -212,7 +222,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
         ref={listRef}
         id={listId}
         role="listbox"
-        aria-label="Accounts"
+        aria-label={format(t`Accounts`)}
         tabindex="-1"
         data-testid="account-picker-list"
         onFocus={() => props.vm.setFocus('list')}
@@ -267,7 +277,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
         {confirmation => (
           <div
             role="group"
-            aria-label="Confirm the choice"
+            aria-label={format(t`Confirm the choice`)}
             data-testid="account-picker-confirm"
             class="px-5 py-4 text-sm"
           >
@@ -289,7 +299,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
                 class="btn btn-primary"
                 onClick={() => props.vm.confirm()}
               >
-                Confirm
+                {format(t({ ctx: 'verb' })`Confirm`)}
               </button>
               <button
                 type="button"
@@ -298,7 +308,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
                 class="btn btn-secondary"
                 onClick={() => props.vm.back()}
               >
-                Back
+                {format(t({ ctx: 'go back' })`Back`)}
               </button>
             </div>
           </div>

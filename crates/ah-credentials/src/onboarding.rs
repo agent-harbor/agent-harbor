@@ -1266,6 +1266,7 @@ mod tests {
                     status: 401,
                     headers: Vec::new(),
                     account: Some("kimi-code".into()),
+                    body: None,
                 },
             )]
             .into_iter()
@@ -1320,6 +1321,7 @@ mod tests {
                 status: 400,
                 headers: Vec::new(),
                 account: None,
+                body: None,
             }),
         });
 

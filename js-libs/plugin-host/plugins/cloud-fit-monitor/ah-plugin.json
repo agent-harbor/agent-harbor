@@ -1,0 +1,102 @@
+{
+  "id": "cloud-fit-monitor",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web", "tui"],
+  "contributes": {
+    "panels": [
+      { "id": "cloud-fit", "title": "Cloud fit", "minSize": { "w": 40, "h": 3 }, "span": "row" }
+    ],
+    "inboxItems": [
+      {
+        "id": "cloud-fit-needs",
+        "kinds": ["cloud-fit.over-target", "cloud-fit.regressed", "cloud-fit.needs-measurement"]
+      }
+    ]
+  },
+  "options": [
+    {
+      "key": "repos",
+      "type": "json",
+      "label": "Repositories",
+      "description": "Repositories listed even before they are measured, by their https URL. The repository state fetcher keeps them fetched, so their measurements are judged against the branch tip.",
+      "default": [],
+      "schema": {
+        "type": "array",
+        "items": { "type": "string", "format": "repository-url", "pattern": "^https://[^\\s@]+$" }
+      }
+    },
+    {
+      "key": "tiers",
+      "type": "json",
+      "label": "Cloud tiers",
+      "description": "The VM envelopes verdicts are computed for. Default: the cloud coding agents' hardware table of 2026-12-15.",
+      "schema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["id", "name", "vcpu", "ramGiB", "diskGiB"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "vcpu": { "type": "number", "exclusiveMinimum": 0 },
+            "ramGiB": { "type": "number", "exclusiveMinimum": 0 },
+            "swapGiB": { "type": "number", "minimum": 0 },
+            "diskGiB": { "type": "number", "exclusiveMinimum": 0 },
+            "note": { "type": "string", "maxLength": 128 },
+            "billing": { "type": "string", "maxLength": 512 }
+          }
+        }
+      }
+    },
+    {
+      "key": "target-tiers",
+      "type": "json",
+      "label": "Target tiers",
+      "description": "Tier ids a repository should fit. A repository that does not fit one raises an inbox item; the first is selected when the panel opens.",
+      "default": [],
+      "schema": { "type": "array", "items": { "type": "string" } }
+    },
+    {
+      "key": "headroom",
+      "type": "int",
+      "default": 10,
+      "label": "Headroom (percent)",
+      "description": "A fit that uses more than 100 minus this percent of a tier's disk or RAM is shown as fits-with-tuning (0 to 50)."
+    },
+    {
+      "key": "stale-after",
+      "type": "duration",
+      "default": "14d",
+      "label": "Stale after",
+      "description": "A measurement older than this is stale."
+    },
+    {
+      "key": "stale-after-commits",
+      "type": "int",
+      "default": 50,
+      "label": "Stale after commits",
+      "description": "A measurement whose commit is more than this many commits behind its branch tip is stale."
+    },
+    {
+      "key": "regression-threshold",
+      "type": "int",
+      "default": 10,
+      "label": "Regression threshold (percent)",
+      "description": "Growth of a figure over the measurement at an earlier commit that raises a regression item."
+    },
+    {
+      "key": "refresh-interval",
+      "type": "duration",
+      "default": "5m",
+      "label": "Refresh interval",
+      "description": "How often the spool and the branch tips are read (at least 1m). A new spool file is read at once."
+    }
+  ],
+  "capabilities": {
+    "timeseries": true,
+    "storage": ["dir"],
+    "repositories": ["read"]
+  }
+}

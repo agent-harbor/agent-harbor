@@ -20,6 +20,8 @@
 
 import { For, Show } from 'solid-js';
 
+import { format, t } from '../../l10n';
+
 import type {
   BadgeTheme,
   BadgeWindow,
@@ -135,10 +137,11 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
   return (
     <div class="max-w-4xl space-y-6" data-testid="telemetry-badge">
       <div>
-        <h2 class="text-lg font-bold text-heading">Public Badge</h2>
+        <h2 class="text-lg font-bold text-heading">{format(t`Public Badge`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Publish a badge of your Agent Harbor activity for a GitHub README. It is off by default,
-          and each category stays private until you turn it on.
+          {format(
+            t`Publish a badge of your Agent Harbor activity for a GitHub README. It is off by default, and each category stays private until you turn it on.`,
+          )}
         </p>
       </div>
 
@@ -151,7 +154,7 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
         fallback={
           <Show when={!props.loadError}>
             <p class="text-sm text-muted" data-testid="telemetry-badge-loading">
-              Loading badge settings…
+              {format(t`Loading badge settings…`)}
             </p>
           </Show>
         }
@@ -167,10 +170,10 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
             <>
               {/* Badge settings form */}
               <section class={card} data-testid="telemetry-badge-form">
-                <h3 class={heading}>Badge</h3>
+                <h3 class={heading}>{format(t`Badge`)}</h3>
                 <div class="space-y-4">
                   <Toggle
-                    label="Publish my badge"
+                    label={format(t`Publish my badge`)}
                     checked={draft().enabled}
                     testId="telemetry-badge-enabled"
                     onChange={enabled => edit({ enabled })}
@@ -178,12 +181,18 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
 
                   <div class="grid gap-4 sm:grid-cols-3">
                     <label class="flex flex-col gap-1">
-                      <span class={note}>Handle</span>
+                      <span class={note}>{format(t`Handle`)}</span>
                       <input
                         type="text"
                         class={field}
                         value={draft().handle}
-                        placeholder="your-handle"
+                        placeholder={format(
+                          t({
+                            comment:
+                              'an example GitHub handle: lower-case letters, digits and hyphens, no spaces',
+                          })`your-handle`,
+                        )}
+                        dir="ltr"
                         autocomplete="off"
                         spellcheck={false}
                         maxLength={39}
@@ -192,7 +201,7 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                       />
                     </label>
                     <label class="flex flex-col gap-1">
-                      <span class={note}>Default window</span>
+                      <span class={note}>{format(t`Default window`)}</span>
                       <select
                         class={`${field} cursor-pointer`}
                         value={draft().default_window}
@@ -207,7 +216,7 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                       </select>
                     </label>
                     <label class="flex flex-col gap-1">
-                      <span class={note}>Default theme</span>
+                      <span class={note}>{format(t`Default theme`)}</span>
                       <select
                         class={`${field} cursor-pointer`}
                         value={draft().default_theme}
@@ -224,15 +233,17 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                   </div>
 
                   <Toggle
-                    label="Count only forge-verified pull requests"
+                    label={format(t`Count only forge-verified pull requests`)}
                     checked={draft().require_forge_verified_commits}
                     testId="telemetry-badge-forge-verified"
-                    note="Pull requests a forge webhook did not confirm merged count nowhere on the badge."
+                    note={format(
+                      t`Pull requests a forge webhook did not confirm merged count nowhere on the badge.`,
+                    )}
                     onChange={value => edit({ require_forge_verified_commits: value })}
                   />
 
                   <fieldset data-testid="telemetry-badge-categories">
-                    <legend class={`mb-2 ${note}`}>Show on the badge</legend>
+                    <legend class={`mb-2 ${note}`}>{format(t`Show on the badge`)}</legend>
                     <div class="grid gap-2 sm:grid-cols-2">
                       <For each={VISIBILITY_CATEGORIES}>
                         {category => (
@@ -259,11 +270,11 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                       data-testid="telemetry-badge-save"
                       onClick={() => props.onSave()}
                     >
-                      {props.saving ? 'Saving…' : 'Save'}
+                      {props.saving ? format(t`Saving…`) : format(t({ ctx: 'verb' })`Save`)}
                     </button>
                     <Show when={props.savedNotice}>
                       <span class="text-sm text-status-success" data-testid="telemetry-badge-saved">
-                        Saved
+                        {format(t({ ctx: 'save status' })`Saved`)}
                       </span>
                     </Show>
                   </div>
@@ -275,13 +286,14 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
 
               {/* Live preview of the saved badge */}
               <section class={card} data-testid="telemetry-badge-preview">
-                <h3 class={heading}>Preview</h3>
+                <h3 class={heading}>{format(t({ ctx: 'noun' })`Preview`)}</h3>
                 <Show
                   when={previews()}
                   fallback={
                     <p class={note} data-testid="telemetry-badge-preview-disabled">
-                      The preview appears once the badge is enabled and saved; a disabled badge
-                      serves only the "unavailable" card.
+                      {format(
+                        t`The preview appears once the badge is enabled and saved; a disabled badge serves only the "unavailable" card.`,
+                      )}
                     </p>
                   }
                 >
@@ -290,13 +302,13 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                       <img
                         class="w-full max-w-3xl"
                         src={paths().dark}
-                        alt="Your badge, dark theme"
+                        alt={format(t`Your badge, dark theme`)}
                         data-testid="telemetry-badge-preview-dark"
                       />
                       <img
                         class="w-full max-w-3xl"
                         src={paths().light}
-                        alt="Your badge, light theme"
+                        alt={format(t`Your badge, light theme`)}
                         data-testid="telemetry-badge-preview-light"
                       />
                     </div>
@@ -306,12 +318,12 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
 
               {/* README embed snippet */}
               <section class={card} data-testid="telemetry-badge-embed">
-                <h3 class={heading}>Embed in a README</h3>
+                <h3 class={heading}>{format(t`Embed in a README`)}</h3>
                 <Show
                   when={snippet()}
                   fallback={
                     <p class={note} data-testid="telemetry-badge-snippet-missing">
-                      Choose a handle and save to get the embed snippet.
+                      {format(t`Choose a handle and save to get the embed snippet.`)}
                     </p>
                   }
                 >
@@ -319,6 +331,7 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                     <div class="space-y-2">
                       <pre
                         class="overflow-x-auto rounded-lg border border-bdr bg-surface-hover p-3 font-mono text-xs text-primary"
+                        dir="ltr"
                         data-testid="telemetry-badge-snippet"
                       >
                         {text()}
@@ -330,14 +343,14 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                           data-testid="telemetry-badge-copy"
                           onClick={() => props.onCopy(text())}
                         >
-                          Copy
+                          {format(t({ ctx: 'verb' })`Copy`)}
                         </button>
                         <Show when={props.copy.phase === 'copied'}>
                           <span
                             class="text-xs text-status-success"
                             data-testid="telemetry-badge-copied"
                           >
-                            Copied
+                            {format(t`Copied`)}
                           </span>
                         </Show>
                         <Show when={props.copy.phase === 'failed' ? props.copy.message : null}>
@@ -359,16 +372,17 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
 
               {/* Included organizations */}
               <section class={card} data-testid="telemetry-badge-orgs">
-                <h3 class={heading}>Included organizations</h3>
+                <h3 class={heading}>{format(t`Included organizations`)}</h3>
                 <p class={`mb-3 ${note}`}>
-                  Your badge counts your sessions in every organization listed here unless you hide
-                  it or the organization opted out. Changes apply when you save.
+                  {format(
+                    t`Your badge counts your sessions in every organization listed here unless you hide it or the organization opted out. Changes apply when you save.`,
+                  )}
                 </p>
                 <Show
                   when={orgRows().length > 0}
                   fallback={
                     <p class={note} data-testid="telemetry-badge-orgs-empty">
-                      No organization has sessions of yours yet.
+                      {format(t`No organization has sessions of yours yet.`)}
                     </p>
                   }
                 >
@@ -383,20 +397,24 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                           data-former-member={row.formerMember ? 'true' : 'false'}
                         >
                           <div class="min-w-0">
-                            <p class="font-mono text-sm break-all text-primary">{row.orgId}</p>
+                            <p class="font-mono text-sm break-all text-primary" dir="ltr">
+                              {row.orgId}
+                            </p>
                             <p class={note} data-testid="telemetry-badge-org-status">
                               {orgStatusLabel(row.status)}
                             </p>
                             <Show when={row.formerMember}>
                               <p class={note} data-testid="telemetry-badge-org-former-note">
-                                You are no longer a member of this organization. Your sessions there
-                                still count unless you hide it or it opts out.
+                                {format(
+                                  t`You are no longer a member of this organization. Your sessions there still count unless you hide it or it opts out.`,
+                                )}
                               </p>
                             </Show>
                             <Show when={!row.actionEnabled}>
                               <p class={note} data-testid="telemetry-badge-org-opted-out-note">
-                                This organization opted out of badges, so its sessions never count
-                                on any badge.
+                                {format(
+                                  t`This organization opted out of badges, so its sessions never count on any badge.`,
+                                )}
                               </p>
                             </Show>
                           </div>
@@ -407,7 +425,9 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                             title={
                               row.actionEnabled
                                 ? undefined
-                                : 'The organization opted out of badges; it cannot be shown.'
+                                : format(
+                                    t`The organization opted out of badges; it cannot be shown.`,
+                                  )
                             }
                             data-testid="telemetry-badge-org-toggle"
                             data-action={row.action}
@@ -417,7 +437,9 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                               )
                             }
                           >
-                            {row.action === 'hide' ? 'Hide' : 'Show'}
+                            {row.action === 'hide'
+                              ? format(t({ ctx: 'verb' })`Hide`)
+                              : format(t({ ctx: 'verb' })`Show`)}
                           </button>
                         </li>
                       )}

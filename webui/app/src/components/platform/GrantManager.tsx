@@ -51,6 +51,8 @@
  */
 
 import { For, Show, createMemo, createSignal, onMount, type JSX } from 'solid-js';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
+
 import { PlatformOnly } from './PlatformOnly';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
@@ -108,11 +110,37 @@ export function missingBoundThings(grant: ThirdPartyGrant): ConsentedBindingId[]
 /** Render a canonical JSON value compactly. */
 function renderValue(value: unknown): string {
   if (typeof value === 'string') return value;
-  if (value === null || value === undefined) return '(none)';
+  if (value === null || value === undefined) return format(t`(none)`);
   if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
     return value.join(', ');
   }
   return JSON.stringify(value);
+}
+
+function loadErrorText(error: string): string {
+  return format(
+    t({ comment: 'error is the network or server error' })`Could not load your grants: ${error}`,
+  );
+}
+
+/** The grant's id, epoch and status (`active`, `suspended`, `revoked`): identifiers, shown as data. */
+function grantMetaText(id: string, epoch: number, status: string): string {
+  return format(
+    t({
+      comment: 'id is the grant id; epoch a number; status the platform status identifier',
+    })`${id} · epoch ${epoch} · ${status}`,
+  );
+}
+
+/** The refusal of a grant whose payload misses some bound things (their ids are data). */
+function incompleteText(count: number, missing: string): string {
+  return format(
+    tn(
+      'Agent Harbor could not load {$count} of the six things this grant covers ({$missing}), so they are not shown. Revoking is still safe; deciding to keep this grant is not, because you would be judging it from a partial list.',
+      'Agent Harbor could not load {$count} of the six things this grant covers ({$missing}), so they are not shown. Revoking is still safe; deciding to keep this grant is not, because you would be judging it from a partial list.',
+      { count, missing },
+    ),
+  );
 }
 
 export interface GrantManagerProps {
@@ -178,23 +206,24 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
   }
 
   return (
-    <PlatformOnly feature="thirdPartyGrants" featureLabel="Third-party grants">
+    <PlatformOnly feature="thirdPartyGrants" featureLabel={format(t`Third-party grants`)}>
       <section class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`} data-testid="grant-manager">
-        <h2 class="mb-1 text-sm font-semibold text-heading">Third-party access</h2>
+        <h2 class="mb-1 text-sm font-semibold text-heading">{format(t`Third-party access`)}</h2>
         <p class="mb-4 text-xs text-muted">
-          Sites you have allowed to run agents on your Agent Harbor account. You can revoke any of
-          them here at any time, without asking the site.
+          {format(
+            t`Sites you have allowed to run agents on your Agent Harbor account. You can revoke any of them here at any time, without asking the site.`,
+          )}
         </p>
 
         <Show when={error()}>
           <p class="text-xs text-danger" data-testid="grant-manager-error">
-            Could not load your grants: {error()}
+            {loadErrorText(error() ?? '')}
           </p>
         </Show>
 
         <Show when={grants().length === 0 && !error()}>
           <p class="text-xs text-muted" data-testid="grant-manager-empty">
-            No sites currently have access to your account.
+            {format(t`No sites currently have access to your account.`)}
           </p>
         </Show>
 
@@ -208,9 +237,11 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
               >
                 <header class="mb-2 flex items-start justify-between gap-4">
                   <div>
-                    <div class="text-sm font-semibold text-heading">{grant.client_id}</div>
+                    <div class="text-sm font-semibold text-heading" dir="ltr">
+                      {grant.client_id}
+                    </div>
                     <div class="text-[10px] text-muted">
-                      {grant.grant_id} · epoch {grant.epoch} · {grant.status}
+                      {grantMetaText(grant.grant_id, grant.epoch, grant.status)}
                     </div>
                   </div>
                   <button
@@ -220,7 +251,7 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
                     disabled={revoking() === grant.grant_id || grant.status === 'revoked'}
                     onClick={() => void revoke(grant.grant_id)}
                   >
-                    {revoking() === grant.grant_id ? 'Revoking…' : 'Revoke'}
+                    {revoking() === grant.grant_id ? format(t`Revoking…`) : format(t`Revoke`)}
                   </button>
                 </header>
 
@@ -229,8 +260,9 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
                     class="mb-2 text-xs text-secondary"
                     data-testid={`grant-reconsent-${grant.grant_id}`}
                   >
-                    This grant is suspended: one of the terms below changed, and it will not work
-                    again until you consent to the new terms.
+                    {format(
+                      t`This grant is suspended: one of the terms below changed, and it will not work again until you consent to the new terms.`,
+                    )}
                   </p>
                 </Show>
 
@@ -246,10 +278,7 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
                       class="text-xs text-danger"
                       data-testid={`grant-incomplete-${grant.grant_id}`}
                     >
-                      Agent Harbor could not load {missing().length} of the six things this grant
-                      covers ({missing().join(', ')}), so they are not shown. Revoking is still
-                      safe; deciding to keep this grant is not, because you would be judging it from
-                      a partial list.
+                      {incompleteText(missing().length, missing().join(', '))}
                     </p>
                   }
                 >
@@ -257,11 +286,15 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
                     <For each={grant.bound}>
                       {row => (
                         <div data-testid={`grant-${grant.grant_id}-${row.binding}`}>
-                          <dt class="text-[11px] font-semibold text-heading">{row.title}</dt>
-                          <dd class="text-[10px] text-muted">{row.explanation}</dd>
+                          <dt class="text-[11px] font-semibold text-heading" dir="auto">
+                            {row.title}
+                          </dt>
+                          <dd class="text-[10px] text-muted" dir="auto">
+                            {row.explanation}
+                          </dd>
                           <For each={Object.entries(row.values ?? {})}>
                             {([name, value]) => (
-                              <dd class="text-[11px] text-secondary">
+                              <dd class="text-[11px] text-secondary" dir="ltr">
                                 <span class="text-muted">{name}:</span> {renderValue(value)}
                               </dd>
                             )}

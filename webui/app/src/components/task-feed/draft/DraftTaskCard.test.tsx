@@ -327,9 +327,10 @@ describe('M8: Draft Card Component Tests', () => {
       const controlsRow = container.querySelector('.flex.flex-wrap.items-center');
       expect(controlsRow).toBeTruthy();
 
-      // Go button is inside a ml-auto wrapper div that right-aligns it
+      // Go button is inside an ms-auto wrapper div that aligns it to the end
+      // (the right in a left-to-right locale; specs/Localization.md § Right-to-left layouts)
       const goButton = screen.getByRole('button', { name: 'Create task' });
-      const wrapper = goButton.closest('.ml-auto');
+      const wrapper = goButton.closest('.ms-auto');
       expect(wrapper).toBeTruthy();
     });
   });
@@ -499,8 +500,10 @@ describe('M8: Draft Card Component Tests', () => {
 
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
-      // SaveStatus positioned absolutely in lower-right corner
-      const indicator = container.querySelector('.absolute.right-3.bottom-2');
+      // SaveStatus positioned absolutely in the lower end corner (lower right
+      // in a left-to-right locale)
+      const indicator = container.querySelector('.absolute.end-3.bottom-2');
+
       expect(indicator).toBeTruthy();
 
       // Should contain SaveStatus component

@@ -15,6 +15,7 @@ import { createSignal, Show, onMount } from 'solid-js';
 import type { Quotas, QuotasRequest } from '~/services/admin/types';
 import { AdminApiError } from '~/services/admin/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { useAdminApi } from '~/services/admin/context';
 
 export interface QuotaEditorProps {
@@ -76,7 +77,8 @@ export function QuotaEditor(props: QuotaEditorProps) {
   const [quotas, setQuotas] = createSignal<Quotas | null>(props.initialData ?? null);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [saving, setSaving] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
+  // A message, formatted when shown; the API's own error text is carried verbatim.
+  const [error, setError] = createSignal<Msg | null>(null);
   const [success, setSuccess] = createSignal(false);
 
   // Form state - use strings for inputs, including "unlimited"
@@ -104,7 +106,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       initializeForm(data);
     } catch (err) {
       console.error('Failed to fetch quotas:', err);
-      setError(err instanceof Error ? err.message : 'Failed to load quotas');
+      setError(err instanceof Error ? verbatim(err.message) : t`Failed to load quotas`);
     } finally {
       setLoading(false);
     }
@@ -159,32 +161,32 @@ export function QuotaEditor(props: QuotaEditorProps) {
   /**
    * Validate form values.
    */
-  function validateForm(): string | null {
+  function validateForm(): Msg | null {
     if (!unlimitedRequests()) {
       const value = parseInt(maxRequestsPerDay(), 10);
       if (isNaN(value) || value < 0) {
-        return 'Max requests per day must be a non-negative number';
+        return t`Max requests per day must be a non-negative number`;
       }
     }
 
     if (!unlimitedStorage()) {
       const value = parseStorageValue(maxStorageBytes());
       if (value === null || value < 0) {
-        return 'Invalid storage value. Use format like "10GB" or "500MB"';
+        return t`Invalid storage value. Use format like "10GB" or "500MB"`;
       }
     }
 
     if (!unlimitedSessions()) {
       const value = parseInt(maxConcurrentSessions(), 10);
       if (isNaN(value) || value < 0) {
-        return 'Max concurrent sessions must be a non-negative number';
+        return t`Max concurrent sessions must be a non-negative number`;
       }
     }
 
     if (!unlimitedExecutors()) {
       const value = parseInt(maxExecutors(), 10);
       if (isNaN(value) || value < 0) {
-        return 'Max executors must be a non-negative number';
+        return t`Max executors must be a non-negative number`;
       }
     }
 
@@ -236,9 +238,9 @@ export function QuotaEditor(props: QuotaEditorProps) {
     } catch (err) {
       console.error('Failed to update quotas:', err);
       if (err instanceof AdminApiError) {
-        setError(err.message);
+        setError(verbatim(err.message));
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to update quotas');
+        setError(err instanceof Error ? verbatim(err.message) : t`Failed to update quotas`);
       }
     } finally {
       setSaving(false);
@@ -261,20 +263,22 @@ export function QuotaEditor(props: QuotaEditorProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h2 class="text-lg font-medium text-heading">Resource Quotas</h2>
+        <h2 class="text-lg font-medium text-heading">{format(t`Resource Quotas`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Configure resource limits for this tenant. Leave unchecked for unlimited.
+          {format(t`Configure resource limits for this tenant. Leave unchecked for unlimited.`)}
         </p>
       </div>
 
       {/* Error Message */}
       <Show when={error()}>
-        <div
-          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
-          role="alert"
-        >
-          {error()}
-        </div>
+        {message => (
+          <div
+            class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
+            role="alert"
+          >
+            {format(message())}
+          </div>
+        )}
       </Show>
 
       {/* Success Message */}
@@ -283,7 +287,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
           class="rounded-lg border border-status-success/30 bg-status-success-bg p-4 text-sm text-status-success-text"
           role="status"
         >
-          Quotas updated successfully!
+          {format(t`Quotas updated successfully!`)}
         </div>
       </Show>
 
@@ -291,7 +295,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       <Show when={loading()}>
         <div class="flex items-center justify-center py-8">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-secondary">Loading quotas...</span>
+          <span class="ms-2 text-secondary">{format(t`Loading quotas...`)}</span>
         </div>
       </Show>
 
@@ -303,7 +307,9 @@ export function QuotaEditor(props: QuotaEditorProps) {
               {/* Max Requests Per Day */}
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <label class="block text-sm font-medium text-primary">Max Requests Per Day</label>
+                  <label class="block text-sm font-medium text-primary">
+                    {format(t`Max Requests Per Day`)}
+                  </label>
                   <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
                       type="checkbox"
@@ -311,7 +317,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       onChange={e => setUnlimitedRequests(e.currentTarget.checked)}
                       class="rounded border-bdr text-brand"
                     />
-                    <span>Unlimited</span>
+                    <span>{format(t`Unlimited`)}</span>
                   </label>
                 </div>
                 <input
@@ -320,18 +326,20 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   onInput={e => setMaxRequestsPerDay(e.currentTarget.value)}
                   disabled={unlimitedRequests()}
                   min="0"
-                  placeholder="e.g., 10000"
+                  placeholder={format(t`e.g., 10000`)}
                   class="input block w-full px-3"
                 />
                 <p class="text-xs text-secondary">
-                  Maximum number of API requests allowed per day (UTC).
+                  {format(t`Maximum number of API requests allowed per day (UTC).`)}
                 </p>
               </div>
 
               {/* Max Storage */}
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <label class="block text-sm font-medium text-primary">Max Storage</label>
+                  <label class="block text-sm font-medium text-primary">
+                    {format(t`Max Storage`)}
+                  </label>
                   <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
                       type="checkbox"
@@ -339,7 +347,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       onChange={e => setUnlimitedStorage(e.currentTarget.checked)}
                       class="rounded border-bdr text-brand"
                     />
-                    <span>Unlimited</span>
+                    <span>{format(t`Unlimited`)}</span>
                   </label>
                 </div>
                 <input
@@ -347,11 +355,11 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   value={maxStorageBytes()}
                   onInput={e => setMaxStorageBytes(e.currentTarget.value)}
                   disabled={unlimitedStorage()}
-                  placeholder="e.g., 10GB, 500MB"
+                  placeholder={format(t`e.g., 10GB, 500MB`)}
                   class="input block w-full px-3"
                 />
                 <p class="text-xs text-secondary">
-                  Maximum storage quota. Use units like KB, MB, GB, or TB.
+                  {format(t`Maximum storage quota. Use units like KB, MB, GB, or TB.`)}
                 </p>
               </div>
 
@@ -359,7 +367,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
                   <label class="block text-sm font-medium text-primary">
-                    Max Concurrent Sessions
+                    {format(t`Max Concurrent Sessions`)}
                   </label>
                   <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
@@ -368,7 +376,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       onChange={e => setUnlimitedSessions(e.currentTarget.checked)}
                       class="rounded border-bdr text-brand"
                     />
-                    <span>Unlimited</span>
+                    <span>{format(t`Unlimited`)}</span>
                   </label>
                 </div>
                 <input
@@ -377,18 +385,20 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   onInput={e => setMaxConcurrentSessions(e.currentTarget.value)}
                   disabled={unlimitedSessions()}
                   min="0"
-                  placeholder="e.g., 5"
+                  placeholder={format(t`e.g., 5`)}
                   class="input block w-full px-3"
                 />
                 <p class="text-xs text-secondary">
-                  Maximum number of sessions that can run simultaneously.
+                  {format(t`Maximum number of sessions that can run simultaneously.`)}
                 </p>
               </div>
 
               {/* Max Executors */}
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <label class="block text-sm font-medium text-primary">Max Executors</label>
+                  <label class="block text-sm font-medium text-primary">
+                    {format(t`Max Executors`)}
+                  </label>
                   <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
                       type="checkbox"
@@ -396,7 +406,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       onChange={e => setUnlimitedExecutors(e.currentTarget.checked)}
                       class="rounded border-bdr text-brand"
                     />
-                    <span>Unlimited</span>
+                    <span>{format(t`Unlimited`)}</span>
                   </label>
                 </div>
                 <input
@@ -405,10 +415,12 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   onInput={e => setMaxExecutors(e.currentTarget.value)}
                   disabled={unlimitedExecutors()}
                   min="0"
-                  placeholder="e.g., 10"
+                  placeholder={format(t`e.g., 10`)}
                   class="input block w-full px-3"
                 />
-                <p class="text-xs text-secondary">Maximum number of executor instances.</p>
+                <p class="text-xs text-secondary">
+                  {format(t`Maximum number of executor instances.`)}
+                </p>
               </div>
             </div>
           </div>
@@ -420,13 +432,13 @@ export function QuotaEditor(props: QuotaEditorProps) {
               onClick={handleReset}
               class="rounded-md border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover focus:outline-none focus-ring"
             >
-              Reset
+              {format(t`Reset`)}
             </button>
             <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                <div class="me-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
-              {saving() ? 'Saving...' : 'Save Quotas'}
+              {saving() ? format(t`Saving...`) : format(t`Save Quotas`)}
             </button>
           </div>
         </form>

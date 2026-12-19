@@ -1,0 +1,77 @@
+#+TITLE: A hand-over to the same build, from the daemon the per-user unit runs, leaves no daemon running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: fleet pin =ee80ab75f9= (0.6.22), a NixOS executor whose system switch was re-run three times on an unchanged generation
+  :area: =ah server activate-installed-version= (=crates/ah-cli/src/daemon/upgrade.rs=, =handover.rs=, the successor's start), =nix/nixos-modules/ah-user-daemon.nix= (the user activation step that runs it)
+  :END:
+
+* Observed
+
+  - The host's system switch kept failing in an unrelated activation step,
+    so the deployment's pull agent re-ran =switch-to-configuration= on the
+    generation the host already had, three times in two hours. Each re-run
+    ran the user activation, which calls
+    =ah server activate-installed-version= with the installed fleet-server
+    package. That is the same store path the running daemon was started
+    from.
+  - Each time, the running daemon was the one =agent-harbor-daemon.service=
+    started. Each time, the hand-over ended with no daemon:
+
+    #+begin_example
+    nixos-activation-start: Error: successor daemon pid <S> exited with status exit status: 1
+      after predecessor daemon pid <P> was told to drain, before taking over
+      ~/.local/state/agent-harbor/server.pid (last phase failed-after-commit (the successor
+      stopped after commit before publishing its PID file)); no daemon is running; the next
+      `ah` command starts a fresh daemon; ...
+    agent-harbor-daemon.service: Consumed ... CPU time over ... wall clock time
+    #+end_example
+
+    The unit then stays =inactive=. Nothing starts it again, and nothing
+    on a server host runs the "next =ah= command", so the host has no
+    daemon until someone starts the unit by hand (15 to 45 minutes in the
+    three cases).
+  - The successor's own log, from the drain request to its exit (all within
+    about 220 ms):
+
+    #+begin_example
+    13:42:57.194Z INFO ah_cli::daemon::upgrade: requesting daemon hot-upgrade drain old_pid=<P>
+    13:42:57.298Z INFO ah_cli::daemon::upgrade: predecessor daemon released its PID file and instance lock but has not exited; taking over and watching it
+    13:42:57.299Z INFO ... step="taking the instance lock the predecessor released"
+    13:42:57.323Z INFO ah_cli::agent::reconciler: M6: coordinated upgrade — published successor version ... version=0.6.22 window_secs=120 drain_secs=120
+    13:42:57.371Z INFO ... step="local resource reconciler (background)"
+    13:42:57.417Z WARN ah_cli::daemon::serve: failed to remove daemon runtime-root live reference reference_id=daemon-<S> error=GC root `.../nix-gcroots/daemon-<fleet-server>` does not point at immutable runtime `/nix/store/...-agent-harbor-cli-0.6.22`
+    #+end_example
+
+    The successor logs no error saying why it stopped. Its startup log ends
+    before the step a normal start logs next ("binding the REST listener and
+    building the REST stack"). At that moment the predecessor had been
+    told to drain but had not exited, so it plausibly still held the REST
+    port. That is a hypothesis, not verified.
+  - The successor ran in a transient =agent-harbor-activate-installed-version-<pid>.scope=,
+    not under the unit. So even a successful hand-over would have moved the
+    daemon out of the unit and its =EnvironmentFile= (see Related).
+
+* Expected
+
+  - A hand-over to the build that is already running is a no-op: the
+    activation sees the same installed version and leaves the daemon alone.
+  - A successor that fails after the predecessor was told to drain logs why,
+    and the hand-over leaves a daemon running: it lets the predecessor
+    resume, or starts the unit when the predecessor was unit-owned. It
+    should not end with "no daemon is running" on a host where no client will
+    start one.
+
+* Related
+
+  - metacraft-labs/infra#2652: the deployment-side trigger (a re-run
+    switch on an unchanged generation, caused by a secret that does not
+    decrypt). The full timeline is there.
+  - =2026-12-09-a-session-scope-daemon-replaces-the-unit-daemon-at-boot-and-the-declared-vault-join-loses-its-passphrase.org=:
+    the other way the unit loses its daemon, and why that breaks the
+    declared vault join.
+  - =2026-11-04-the-hand-over-successor-dies-with-the-agent-session-that-ran-home-switch.org=:
+    a different hand-over failure (the successor dies with the caller's
+    process tree).

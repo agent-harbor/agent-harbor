@@ -55,6 +55,8 @@ const DAEMON_KEY: &str = "al40-invented-daemon-key-3f9a";
 const CALLER_COOKIE: &str = "ah_webui_session=al40-invented-caller-cookie-81bd";
 /// A server the caller names; nothing may reach it or name it upstream.
 const OTHER_TARGET: &str = "al40-elsewhere.invalid";
+/// A `Host` the daemon answers (a loopback name) naming another address.
+const ANSWERED_OTHER_HOST: &str = "localhost:9";
 const HUB_ACCOUNT: &str = "claude:al40-hub-account";
 const HUB_DEVICE: &str = "a40f0000000000000000000000000003";
 
@@ -288,7 +290,10 @@ async fn e2e_al40_the_relay_forwards_no_caller_credential_and_no_target() {
         http.get(format!("{}/api/v1/account-limits{path}", daemon.rest_url))
             .header(reqwest::header::AUTHORIZATION, &caller_token)
             .header(reqwest::header::COOKIE, CALLER_COOKIE)
-            .header(reqwest::header::HOST, OTHER_TARGET)
+            // A host the daemon answers that is not its address: the view
+            // does not follow what the request names. (A host it does not
+            // answer to is refused before any handler; SEC-858.)
+            .header(reqwest::header::HOST, ANSWERED_OTHER_HOST)
     };
 
     // The list: the hub's view, whatever the request names.

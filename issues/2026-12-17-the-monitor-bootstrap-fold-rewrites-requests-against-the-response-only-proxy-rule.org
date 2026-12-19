@@ -1,0 +1,68 @@
+#+TITLE: The proxy's first-response monitor bootstrap rewrites requests, against the rule that the proxy intervenes only in LLM responses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-17
+  :observed_in: agent-harbor =agents= at =9b2829936bc= (spec reading; found while designing SAC-M16's proxy delivery)
+  :area: =specs/Agent-Notification-Channel.md= § "Proxy first-response monitor bootstrap" ("What the provider is sent: the fold"); its implementation in =crates/llm-api-proxy=
+  :END:
+
+* Observed
+
+  =specs/Agent-Notification-Channel.md= § "Proxy first-response monitor
+  bootstrap" has the proxy synthesise a first response that starts
+  =ah agent notifications=. Every later request is then rewritten before it
+  goes upstream ("the fold"):
+  - the synthetic assistant turn is removed;
+  - its =tool_result= is replaced with a plain =[Agent Harbor]= note in the
+    user turn;
+  - neighbouring user turns are merged;
+  - a =cache_control= marker is moved.
+
+  The provider therefore receives a different conversation from the one the
+  agent holds.
+
+* Expected
+
+  The operator's rule for every proxy intervention, given 2026-12-16 with
+  the SAC-M16 decisions and relayed by sac-mgr. It is recorded as SAC-AREQ10
+  in SAC-M16's spec amendment to
+  =specs/Shared-Agent-Configuration/README.md=, which is pending approval
+  and not yet on =agents=:
+
+  #+begin_quote
+  Please note that the correct type of intervention at the proxy level is
+  only modifying the LLM responses before reaching the 3-rd party agent. You
+  should assume that the memory of the 3-party agent harness is determined
+  by the LLM responses that went to it and once it sees a response, the
+  proxy cannot modify the seen prefix. The proxy should prefer to inject
+  file read tool calls with correct paths instead of injecting the contents
+  of paths directly in the response. This is better because the path becomes
+  part of the agent context and if the LLM brain later decides to modify the
+  file, it knows which file to edit.
+  #+end_quote
+
+  The fold is request rewriting, so the monitor bootstrap must be realigned
+  with this rule. How is a design decision for that spec's owners:
+  - the section records the fold's reasons: a synthetic assistant turn
+    lacks the provider's signed thinking block, and the model must not take
+    text it never wrote for its own;
+  - a response-only design has to answer both of those.
+
+  The operator ruled (2026-12-17, relayed by sac-mgr) that this is filed as
+  an issue and that SAC-M16 does not change it.
+
+* Evidence
+
+  - =specs/Agent-Notification-Channel.md= at =9b2829936bc=, § "Proxy
+    first-response monitor bootstrap", paragraph "What the provider is sent:
+    the fold".
+
+* Related
+
+  - =specs/Shared-Agent-Configuration/Proxy-Delivery.md= (SAC-M16, pending
+    approval): its proxy delivery is modelled on the bootstrap's start and
+    hand-over, without the fold.
+  - =milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=,
+    SAC-M16.

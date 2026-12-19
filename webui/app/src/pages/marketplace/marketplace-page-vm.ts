@@ -8,14 +8,15 @@
  */
 
 import { createSignal } from 'solid-js';
+import { t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 import type { MarketplaceServices } from './services';
 
 export type MarketplaceTab = 'extensions' | 'department-connectors';
 
-export const MARKETPLACE_TABS: ReadonlyArray<{ id: MarketplaceTab; label: string }> = [
-  { id: 'extensions', label: 'Extensions' },
-  { id: 'department-connectors', label: 'Department Connectors' },
+export const MARKETPLACE_TABS: ReadonlyArray<{ id: MarketplaceTab; label: Msg }> = [
+  { id: 'extensions', label: t({ comment: 'A Marketplace tab.' })`Extensions` },
+  { id: 'department-connectors', label: t`Department Connectors` },
 ];
 
 export interface MarketplacePageVM {

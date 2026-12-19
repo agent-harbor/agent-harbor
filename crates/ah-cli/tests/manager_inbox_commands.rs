@@ -159,6 +159,8 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         budget: None,
         server: None,
         server_origin: None,
+        task_id: None,
+        task_title: None,
         request_id: request_id.map(str::to_string),
         manager: None,
         manager_role: None,
@@ -170,6 +172,8 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         note: None,
         last_message: None,
         manager_disposition: None,
+        blocking_live: false,
+        question_payload: None,
         rotation: None,
     }
 }

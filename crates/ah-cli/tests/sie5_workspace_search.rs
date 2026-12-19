@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! SIE5 (`milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org`):
-//! `ah search` inside a Reprobuild workspace searches every repository of it
-//! (SI-AREQ4, `specs/Semantic-Index.md` § Workspace Search).
+//! `ah search` inside a Reprobuild workspace searches the workspace's
+//! first-party repositories (SI-AREQ4, SEC-965, `specs/Semantic-Index.md`
+//! § Workspace Search). The `repro` these tests run lists no repository as
+//! first-party, so a search in the workspace covers the repository it runs
+//! in; the listing's `first_party` mark is covered by `ah-cli`'s unit tests
+//! (`search::tests`).
 //!
 //! # Mocks
 //!
@@ -80,10 +84,15 @@ const SPECS: &[(&str, &str)] = &[
         "tools/gamma/specs/Tides.md",
         "# Tides\n\n## Tables\n\nTide tables are published daily for the estuary.\n",
     ),
+    (
+        "third-party/delta/specs/Charts.md",
+        "# Charts\n\n## Soundings\n\nSoundings of the lamp moorings are charted in fathoms.\n",
+    ),
 ];
 
-/// A Reprobuild workspace of `alpha`, `beta` and `gamma` (at
-/// `tools/gamma`), each with one spec, in the manifest layout of
+/// A Reprobuild workspace of `alpha`, `beta`, `gamma` (at `tools/gamma`)
+/// and `delta` (at `third-party/delta`), each with one spec, in the manifest
+/// layout of
 /// `reprobuild-pm/spec/Workspace-Manifests.md`. With `project` naming a
 /// project the manifests do not define, `repro` cannot list it.
 fn fixture_workspace(root: &Path, project: &str) {
@@ -102,7 +111,7 @@ fn fixture_workspace(root: &Path, project: &str) {
         (
             "projects/fixture.toml".into(),
             "schema = \"reprobuild.workspace.project.v1\"\n\n\
-             member_repos = [\"alpha\", \"beta\", \"gamma\"]\n\n[project]\nname = \"fixture\"\n"
+             member_repos = [\"alpha\", \"beta\", \"gamma\", \"delta\"]\n\n[project]\nname = \"fixture\"\n"
                 .into(),
         ),
         (
@@ -116,6 +125,7 @@ fn fixture_workspace(root: &Path, project: &str) {
         ("alpha", "alpha"),
         ("beta", "beta"),
         ("gamma", "tools/gamma"),
+        ("delta", "third-party/delta"),
     ] {
         manifests.push((
             format!("repos/{name}.toml"),
@@ -175,68 +185,90 @@ fn places(results: &[serde_json::Value]) -> Vec<(Option<String>, String)> {
         .collect()
 }
 
+/// SEC-965: a workspace whose listing marks no repository first-party is
+/// searched as the repository the search runs in. No other repository's
+/// text, and no `third-party/` checkout's, is in its results, and the
+/// search says why on stderr.
 #[test]
-fn sie5_ah_search_spans_the_workspace_and_names_repositories() {
-    let log = Log::new("sie5_ah_search_spans_the_workspace_and_names_repositories");
+fn sec965_ah_search_in_a_workspace_without_first_party_marks_searches_this_repository() {
+    let log = Log::new(
+        "sec965_ah_search_in_a_workspace_without_first_party_marks_searches_this_repository",
+    );
     let dir = tempfile::tempdir().unwrap();
     let (workspace, home) = (dir.path().join("w"), dir.path().join("home"));
     fixture_workspace(&workspace, "fixture");
+    // Negative control: the listing does name all four repositories.
+    let listed = std::process::Command::new("repro")
+        .args([
+            "ws",
+            "repos",
+            "list",
+            "--enabled",
+            "--json",
+            "--workspace-root",
+        ])
+        .arg(&workspace)
+        .env("HOME", &home)
+        .reliable_output()
+        .unwrap();
+    log.command("repro ws repos list --enabled --json", &listed);
+    let listing = String::from_utf8_lossy(&listed.stdout);
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        assert!(
+            listing.contains(&format!("\"{name}\"")),
+            "{name} in {listing}"
+        );
+    }
 
-    // From inside one repository, a query reaches all three.
     let output = ah_search(
         &home,
-        &workspace.join("alpha/specs"),
+        &workspace.join("alpha"),
         &["--mode", "keyword", "--format", "json", QUERY],
     );
-    log.command("ah search --format json (in alpha/specs)", &output);
-    let places = places(&json_results(&output));
-    for expected in [
-        ("alpha", "specs/Lighthouse.md"),
-        ("beta", "specs/Harbour.md"),
-        ("gamma", "specs/Tides.md"),
-    ] {
-        assert!(
-            places.contains(&(Some(expected.0.into()), expected.1.into())),
-            "{expected:?} is among {places:?}"
-        );
-    }
-
-    // The indexes are in the user cache, one per repository, and no
-    // checkout was written to.
+    log.command("ah search --format json (in alpha)", &output);
+    assert_eq!(
+        places(&json_results(&output)),
+        vec![(None, "specs/Lighthouse.md".to_string())]
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "note: searching this repository only: the workspace lists no checked-out \
+             repository as first-party"
+        ),
+        "{stderr}"
+    );
+    // No index was made of any other repository.
     let cache = home.join(".cache/agent-harbor/semantic-index");
-    let mut indexes: Vec<String> = std::fs::read_dir(&cache)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".db"))
-        .collect();
-    indexes.sort();
-    assert_eq!(indexes.len(), 3, "{indexes:?}");
-    for (index, name) in indexes.iter().zip(["alpha-", "beta-", "gamma-"]) {
-        assert!(index.starts_with(name), "{indexes:?}");
-    }
-    for repo in ["alpha", "beta", "tools/gamma"] {
-        assert!(
-            !workspace.join(repo).join(".ah").exists(),
-            "{repo} was written to"
-        );
-    }
+    let indexes: Vec<String> = std::fs::read_dir(&cache)
+        .map(|dir| {
+            dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".db"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(indexes.is_empty(), "{indexes:?}");
+}
 
-    // The text output names the repository of each result.
+/// SEC-965: `ah search` run inside a `third-party/` checkout of the
+/// workspace refuses, rather than searching that checkout.
+#[test]
+fn sec965_ah_search_refuses_a_third_party_checkout() {
+    let log = Log::new("sec965_ah_search_refuses_a_third_party_checkout");
+    let dir = tempfile::tempdir().unwrap();
+    let (workspace, home) = (dir.path().join("w"), dir.path().join("home"));
+    fixture_workspace(&workspace, "fixture");
     let output = ah_search(
         &home,
-        &workspace.join("beta"),
-        &["--mode", "keyword", QUERY],
+        &workspace.join("third-party/delta"),
+        &["--mode", "keyword", "--format", "json", QUERY],
     );
-    log.command("ah search (in beta)", &output);
-    assert!(output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout);
-    for location in [
-        "alpha: specs/Lighthouse.md#lamp",
-        "beta: specs/Harbour.md#moorings",
-        "gamma: specs/Tides.md#tables",
-    ] {
-        assert!(text.contains(location), "{location} in:\n{text}");
-    }
+    log.command("ah search --format json (in third-party/delta)", &output);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("third-party/"), "{stderr}");
+    assert!(!workspace.join("third-party/delta/.ah").exists());
 }
 
 #[test]

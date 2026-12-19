@@ -5,6 +5,7 @@ default model: (none)
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | unsupported | unverified: never run: a ZCode probe may open its GUI
   effort | unsupported | unverified: Session-Settings.md does not list ZCode's reasoning effort
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | unsupported | ZCode has no ignore file and no path-scoped deny rule

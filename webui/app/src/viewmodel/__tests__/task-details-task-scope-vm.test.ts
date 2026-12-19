@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TaskSessionsResponse } from '~/lib/api';
 import {
+  isSessionlessTask,
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
 } from '../task-details-task-scope-vm';
@@ -127,5 +128,50 @@ describe('isTaskDetailsRouteResolving', () => {
         focusedSessionSettled: false,
       }),
     ).toBe(true);
+  });
+});
+
+// TDP-AREQ22, "A request with no session": the server answers the task-sessions
+// read with no sessions both for a task with none and for a standalone
+// session's id; only the session read tells them apart.
+describe('isSessionlessTask', () => {
+  const settled = {
+    routeId: 'task-1',
+    taskSessions: taskSessions([]),
+    taskSessionsLoading: false,
+    standaloneSessionLoading: false,
+  };
+
+  it('is a task with no session when the route id is no session', () => {
+    expect(isSessionlessTask({ ...settled, standaloneSession: null })).toBe(true);
+  });
+
+  it('is a standalone session when the route id resolves as one', () => {
+    expect(isSessionlessTask({ ...settled, standaloneSession: { id: 'task-1' } })).toBe(false);
+  });
+
+  it('decides nothing while either read is in flight', () => {
+    expect(isSessionlessTask({ ...settled, standaloneSession: undefined })).toBe(false);
+    expect(
+      isSessionlessTask({ ...settled, standaloneSession: null, standaloneSessionLoading: true }),
+    ).toBe(false);
+    expect(
+      isSessionlessTask({ ...settled, standaloneSession: null, taskSessionsLoading: true }),
+    ).toBe(false);
+  });
+
+  it('is not a task with no session once the task has sessions, or is not found', () => {
+    expect(
+      isSessionlessTask({
+        ...settled,
+        standaloneSession: null,
+        taskSessions: taskSessions([
+          { id: 'session-1', status: 'running', started_at: '2026-06-26T00:00:00Z' },
+        ]),
+      }),
+    ).toBe(false);
+    expect(isSessionlessTask({ ...settled, standaloneSession: null, taskSessions: null })).toBe(
+      false,
+    );
   });
 });

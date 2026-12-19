@@ -7,6 +7,7 @@
 
 import { Show, type JSX } from 'solid-js';
 import type { SessionRole } from '../../viewmodel/session-breadcrumbs-vm.js';
+import { format, t } from '../../l10n';
 import { ROLE_COLOR, ROLE_GLYPH, ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 
 export interface AgentAvatarProps {
@@ -150,6 +151,25 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
     !props.hideStatus &&
     (!compact() || ['running', 'failed', 'paused'].includes(props.agent.status));
   const dotPx = () => Math.max(6, Math.round(metrics().box * 0.28));
+  // The tooltip and accessible name, when the caller gives no `name`.
+  const defaultTitle = () => {
+    const role = label();
+    const agentLabel = props.agent.label;
+    return format(
+      t({
+        comment: 'role: the agent role (Manager, Reviewer, ...); agentLabel: the session label',
+      })`${role} - ${agentLabel}`,
+    );
+  };
+  const defaultName = () => {
+    const role = label();
+    const agentLabel = props.agent.label;
+    return format(
+      t({
+        comment: 'role: the agent role (Manager, Reviewer, ...); agentLabel: the session label',
+      })`Switch to ${role}: ${agentLabel}`,
+    );
+  };
 
   return (
     <button
@@ -161,8 +181,8 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
         ${props.isSelected ? 'ring-2 ring-brand' : 'ring-2 ring-surface-page'}
       `}
       style={avatarDiscStyle(color(), size())}
-      title={props.name ?? `${label()} - ${props.agent.label}`}
-      aria-label={props.name ?? `Switch to ${label()}: ${props.agent.label}`}
+      title={props.name ?? defaultTitle()}
+      aria-label={props.name ?? defaultName()}
       aria-pressed={props.pressed}
       data-testid={props.testId ?? `agent-avatar-${props.agent.id}`}
       data-role={props.agent.role}
@@ -173,7 +193,7 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
       <Show when={showStatus()}>
         <span
           class={`
-            absolute -right-0.5 -bottom-0.5 rounded-full ring-2 ring-surface-page
+            absolute -end-0.5 -bottom-0.5 rounded-full ring-2 ring-surface-page
             ${isRunning() ? 'animate-pulse motion-running [animation-duration:calc(var(--motion-duration-cycle)*3)]' : ''}
           `}
           style={{

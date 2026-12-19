@@ -411,12 +411,35 @@ export function setupWizardIpcHandlers(): void {
     }
   });
 
+  // Persist third-party session import preference from Advanced settings
+  ipcMain.handle(
+    'wizard:set-session-import',
+    async (_, sessionImport: { enabled: boolean; agents: string[] }) => {
+      try {
+        stateManager.updateState({
+          sessionImport: {
+            enabled: Boolean(sessionImport?.enabled),
+            agents: Array.isArray(sessionImport?.agents) ? [...sessionImport.agents] : [],
+          },
+        });
+        return { success: true, state: stateManager.getState() };
+      } catch (error) {
+        console.error('[wizard] Failed to save session import settings:', error);
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        };
+      }
+    },
+  );
+
   // Mark wizard as complete
   ipcMain.handle('wizard:complete', async () => {
     try {
-      await apiClient.complete();
+      const sessionImport = stateManager.getState()?.sessionImport;
+      const result = await apiClient.complete(sessionImport);
       stateManager.markComplete();
-      return { success: true };
+      return { success: true, result };
     } catch (error) {
       console.error('[wizard] Failed to mark wizard complete:', error);
       return {

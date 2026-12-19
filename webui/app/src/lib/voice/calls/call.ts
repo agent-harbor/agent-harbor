@@ -19,6 +19,8 @@
 
 import { createSignal, onCleanup, type Accessor } from 'solid-js';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 /** The call states of Voice-Channel.md, as the engine names them. */
 export type CallState =
   | 'connecting'
@@ -106,6 +108,27 @@ function confidenceOf(value: unknown): { level?: string; turns?: number[] } {
 /** What the user does with a verdict (WCALL-AREQ5). */
 export type CallVerdictAction = 'confirm' | 'discard';
 
+/**
+ * The item an inbox voice mode call is on (specs/Voice-Channel.md § The Inbox
+ * Voice Mode; WCALL-AREQ6's "Item 1 of N"), as the engine announces it: `n`
+ * of `of`, 1-based.
+ */
+export interface CallItem {
+  n: number;
+  of: number;
+  title: string;
+}
+
+/** "Item k of N: <title>", as the panel and the bar show an inbox call's item. */
+export function callItemLabel(item: CallItem): string {
+  const { n, of, title } = item;
+  return format(
+    t({
+      comment: 'n of total: the item’s place in the inbox voice mode call; title: the item’s title',
+    })`Item ${n} of ${of}: ${title}`,
+  );
+}
+
 /** A frame of the call's event stream, read and checked. */
 export type CallEvent =
   | { event: 'state'; state: CallState }
@@ -115,6 +138,7 @@ export type CallEvent =
   | ({ event: 'readback' } & CallReadback)
   | ({ event: 'decision' } & CallDecision)
   | ({ event: 'verdict' } & CallVerdict)
+  | ({ event: 'item' } & CallItem)
   | { event: 'ended'; reason: string };
 
 const STATES: readonly string[] = [
@@ -158,8 +182,8 @@ const num = (value: unknown) =>
  * Reads one frame of the call's event stream from its SSE event name and
  * data, or `null` for a frame that is not a call event (an unknown name,
  * data that is not JSON, or a frame missing what the panel needs). Events
- * the panel does not show yet (`open`, `item`, `item_done`: the inbox voice
- * mode) are `null` too.
+ * the panel does not show yet (`open`, `item_done`: the inbox voice mode) are
+ * `null` too.
  */
 export function parseCallEvent(name: string, data: string): CallEvent | null {
   let body: unknown;
@@ -236,6 +260,22 @@ export function parseCallEvent(name: string, data: string): CallEvent | null {
         confidenceTurns: confidence.turns,
       };
     }
+    case 'item': {
+      const n = num(body['n']);
+      const of = num(body['of']);
+      const title = text(body['title']);
+      if (
+        n === undefined ||
+        of === undefined ||
+        title === undefined ||
+        !Number.isInteger(n) ||
+        !Number.isInteger(of) ||
+        n < 1 ||
+        n > of
+      )
+        return null;
+      return { event: 'item', n, of, title };
+    }
     case 'ended': {
       const reason = text(body['reason']);
       return reason ? { event: 'ended', reason } : null;
@@ -254,6 +294,7 @@ export const CALL_EVENT_NAMES = [
   'readback',
   'decision',
   'verdict',
+  'item',
   'ended',
 ] as const;
 
@@ -288,6 +329,8 @@ export interface CallVM {
   readbacks: Accessor<CallReadback[]>;
   decisions: Accessor<CallDecision[]>;
   verdicts: Accessor<CallVerdict[]>;
+  /** The item an inbox voice mode call is on; undefined for any other call. */
+  item: Accessor<CallItem | undefined>;
   /** Why the call ended; undefined while it lasts. */
   endedReason: Accessor<string | undefined>;
   /** Seconds since the answer, whole. */
@@ -326,6 +369,7 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
   const [readbacks, setReadbacks] = createSignal<CallReadback[]>([]);
   const [decisions, setDecisions] = createSignal<CallDecision[]>([]);
   const [verdicts, setVerdicts] = createSignal<CallVerdict[]>([]);
+  const [item, setItem] = createSignal<CallItem | undefined>();
   const [endedReason, setEndedReason] = createSignal<string | undefined>();
   const [elapsedSecs, setElapsed] = createSignal(0);
   const [hangingUp, setHangingUp] = createSignal(false);
@@ -395,6 +439,11 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
         keepVerdict(verdict);
         return;
       }
+      case 'item': {
+        const { event: _e, ...current } = frame;
+        setItem(current);
+        return;
+      }
       case 'ended':
         end(frame.reason);
         return;
@@ -418,6 +467,7 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
     readbacks,
     decisions,
     verdicts,
+    item,
     endedReason,
     elapsedSecs,
     hangingUp,
@@ -458,42 +508,38 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
 }
 
 /** The call state's words (Voice-Channel.md's states). */
+const CALL_STATE_LABELS: Record<CallState, Msg> = {
+  connecting: t`Connecting`,
+  listening: t`Listening`,
+  user_speaking: t`You're speaking`,
+  thinking: t`Thinking`,
+  speaking: t`Speaking`,
+  interrupted: t`Interrupted`,
+  reconnecting: t`Reconnecting`,
+  ended: t`Call ended`,
+  error: t({ ctx: 'call state' })`Error`,
+};
+
+/** The call state's words, in the current locale. */
 export function callStateLabel(state: CallState): string {
-  switch (state) {
-    case 'connecting':
-      return 'Connecting';
-    case 'listening':
-      return 'Listening';
-    case 'user_speaking':
-      return "You're speaking";
-    case 'thinking':
-      return 'Thinking';
-    case 'speaking':
-      return 'Speaking';
-    case 'interrupted':
-      return 'Interrupted';
-    case 'reconnecting':
-      return 'Reconnecting';
-    case 'ended':
-      return 'Call ended';
-    case 'error':
-      return 'Error';
-  }
+  return format(CALL_STATE_LABELS[state]);
 }
 
-/** Why a call ended, in words. */
+/** Why a call ended, in words, in the current locale. */
 export function endedReasonText(reason: string): string {
   switch (reason) {
     case 'user_requested':
-      return 'You hung up.';
+      return format(t`You hung up.`);
     case 'client_closed':
-      return 'The call ended when this page closed.';
+      return format(t`The call ended when this page closed.`);
     case 'engine_unavailable':
-      return 'The call could not be connected.';
+      return format(t`The call could not be connected.`);
     case 'declined':
-      return 'The call was declined.';
+      return format(t`The call was declined.`);
     default:
-      return `The call ended (${reason}).`;
+      return format(
+        t({ comment: 'reason is the server end-reason identifier' })`The call ended (${reason}).`,
+      );
   }
 }
 

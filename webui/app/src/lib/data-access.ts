@@ -18,6 +18,8 @@
  * a cookie on a state-changing request.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 /** The problem type of a read that needs a step-up. */
 export const STEP_UP_REQUIRED_PROBLEM = 'https://docs.example.com/errors/step-up-required';
 /** The problem type of a step-up that did not verify. */
@@ -80,8 +82,11 @@ async function stepUpFailure(response: Response): Promise<StepUpResult> {
   } catch {
     body = null;
   }
+  const status = response.status;
   const detail =
-    typeof body?.detail === 'string' ? body.detail : `the daemon answered ${response.status}`;
+    typeof body?.detail === 'string'
+      ? body.detail
+      : format(t({ comment: 'status: the HTTP status code' })`the daemon answered ${status}`);
   return { ok: false, reason: detail, lockedOut: body?.type === STEP_UP_LOCKED_OUT_PROBLEM };
 }
 
@@ -153,7 +158,7 @@ export async function stepUpWithPasskey(
   credentials: CredentialsContainer | undefined = globalThis.navigator?.credentials,
 ): Promise<StepUpResult> {
   if (!credentials) {
-    return { ok: false, reason: 'this browser has no passkey support', lockedOut: false };
+    return { ok: false, reason: format(t`this browser has no passkey support`), lockedOut: false };
   }
   const challengeResponse = await fetcher('/api/v1/auth/step-up/passkey/challenge', {
     method: 'POST',
@@ -178,9 +183,18 @@ export async function stepUpWithPasskey(
       },
     })) as PublicKeyCredential | null;
   } catch (error) {
-    return { ok: false, reason: `the passkey prompt failed: ${String(error)}`, lockedOut: false };
+    const detail = String(error);
+    return {
+      ok: false,
+      reason: format(
+        t({
+          comment: 'detail: the error the browser reported, verbatim',
+        })`the passkey prompt failed: ${detail}`,
+      ),
+      lockedOut: false,
+    };
   }
-  if (!assertion) return { ok: false, reason: 'no passkey was used', lockedOut: false };
+  if (!assertion) return { ok: false, reason: format(t`no passkey was used`), lockedOut: false };
   const response = assertion.response as AuthenticatorAssertionResponse;
   return postStepUp(fetcher, {
     method: 'passkey',
@@ -251,10 +265,10 @@ export function auditPrincipalLabel(record: DataSourceAuditRecord): string {
 export function stepUpMethodLabel(method: StepUpMethod): string {
   switch (method) {
     case 'os-user-presence':
-      return 'Confirm on this computer (Touch ID, password or Windows Hello)';
+      return format(t`Confirm on this computer (Touch ID, password or Windows Hello)`);
     case 'passkey':
-      return 'Use a passkey';
+      return format(t`Use a passkey`);
     case 'history-passphrase':
-      return 'History passphrase';
+      return format(t`History passphrase`);
   }
 }

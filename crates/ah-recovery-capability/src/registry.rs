@@ -1094,8 +1094,8 @@ fn cloud_entry(software: AgentSoftware) -> RecoveryCapability {
         s("a follow-up message whose acknowledgement was lost"),
     ];
     entry.sources = vec![s(
-        "Agent-Session-Supervision.md §6 baseline: Cloud Codex, Copilot, \
-                            Cursor, and Jules",
+        "Agent-Session-Supervision.md §6 baseline: Cloud Codex, Copilot \
+                            and Cursor",
     )];
     entry
 }
@@ -1164,7 +1164,6 @@ fn build_entries() -> Vec<RecoveryCapability> {
         cloud_entry(AgentSoftware::CloudCodex),
         cloud_entry(AgentSoftware::CloudCopilot),
         cloud_entry(AgentSoftware::CloudCursor),
-        cloud_entry(AgentSoftware::CloudJules),
     ]
 }
 

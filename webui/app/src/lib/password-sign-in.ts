@@ -13,6 +13,8 @@
  * this hub, which the page shows.
  */
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 /** The hub's password sign-in route, same-origin in the browser. */
 export const PASSWORD_SESSION_ROUTE = '/api/v1/auth/password/session';
 
@@ -126,16 +128,29 @@ export function isInsecureRemoteOrigin(url: URL): boolean {
  * unit are joined by a no-break space, so a narrow screen never splits them.
  */
 export function throttledMessage(seconds: number, until?: string): string {
+  // Both messages hold a literal no-break space (U+00A0) between the number
+  // and its unit, since t`…` text cannot carry the \u00a0 escape.
+  /* eslint-disable no-irregular-whitespace */
   return until
-    ? `Too many attempts. Try again in ${seconds}\u00a0s, until ${until}.`
-    : `Too many attempts. Try again in ${seconds}\u00a0s.`;
+    ? format(
+        t({
+          comment:
+            'seconds: a countdown in whole seconds; until: a local clock time such as 14:05. Keep the no-break space before "s".',
+        })`Too many attempts. Try again in ${seconds} s, until ${until}.`,
+      )
+    : format(
+        t({
+          comment: 'seconds: a countdown in whole seconds. Keep the no-break space before "s".',
+        })`Too many attempts. Try again in ${seconds} s.`,
+      );
+  /* eslint-enable no-irregular-whitespace */
 }
 
 /**
  * The second line of a throttled attempt. An operator read a lockout as a
  * forgotten password; the wait is the throttle's, and the password is as it was.
  */
-export const THROTTLED_PASSWORD_UNCHANGED = 'Your password was not changed.';
+export const THROTTLED_PASSWORD_UNCHANGED: Msg = t`Your password was not changed.`;
 
 /** Waits this long or longer name the time they end. */
 export const THROTTLE_END_TIME_FROM_SECONDS = 60;
@@ -161,13 +176,24 @@ export function passwordSignInMessage(outcome: PasswordSignInOutcome): string {
       return '';
     case 'ticket':
       return '';
-    case 'refused':
-      return 'The password was not recognized. If the hub has no password yet, run `ah server set-password` on the hub.';
+    case 'refused': {
+      // The command is shown in backquotes, as code, and never translated.
+      const command = `\`${DEFAULT_SET_PASSWORD_COMMAND}\``;
+      return format(
+        t({
+          comment: 'command: the shell command that sets the password, verbatim',
+        })`The password was not recognized. If the hub has no password yet, run ${command} on the hub.`,
+      );
+    }
     case 'not-set':
-      return 'No password is set on this hub yet.';
+      return format(t`No password is set on this hub yet.`);
     case 'throttled':
       return throttledMessage(outcome.retryAfterSeconds);
-    case 'failed':
-      return `Sign-in failed (HTTP ${outcome.status}).`;
+    case 'failed': {
+      const status = outcome.status;
+      return format(
+        t({ comment: 'status: the HTTP status code' })`Sign-in failed (HTTP ${status}).`,
+      );
+    }
   }
 }

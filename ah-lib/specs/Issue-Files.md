@@ -177,15 +177,16 @@ distinguishes the two artifacts. A file's kind is its location.
 ## File Naming and Location
 
 ```text
-<repo-root>/issues/YYYY-MM-DD-<kebab-case-slug>.org
+<tracker-repo>/issues/YYYY-MM-DD-<kebab-case-slug>.org
 ```
 
-- The directory is `issues/` at the **repository root**, and it is what makes a
-  file an issue. The substrate resolves it without consulting configuration:
-  `pub const ISSUES_DIR: &str = "issues";`
-  (`crates/ah-notification-routing/src/agent_session_producers.rs:803`), joined
-  as `workspace.repo_root.join(ISSUES_DIR)` (`:1197`). A project that moves the
-  directory loses `issue.confirmed`.
+- The directory is the tracker's, and it is what makes a file an issue: the
+  files backend's `repo` joined with its `dir` (`issues` by default), as
+  `[[issues.tracker]]` configures it
+  ([Agentic-Issue-Tracking.md § Configuration](../../specs/Agentic-Issue-Tracking.md#configuration)).
+  Every reader and writer resolves it there, `ah agent issue`, `ah lint` and
+  the `issue.confirmed` substrate alike, and a file anywhere else is not an
+  issue. ☐ [ISSPM-M1](../../milestones/2026-11-30-Issue-Records-To-PM-Repository.milestones.org)
 - **`YYYY-MM-DD` is the filing date**, ISO 8601, and it is specified because it
   is part of the identity rather than decoration. It makes a directory listing a
   timeline; it is what lets git history serve as the archive after the file is
@@ -234,9 +235,11 @@ would otherwise have sent it to `issues/`.
 
 ## Repository Ownership
 
-A workspace may contain more than one repository with its own `issues/`
-directory. At `3ebbf93ae8` this repository has two: `issues/` (52 files) and
-`platform/issues/` (1 file).
+A workspace may reach more than one tracker. **agent-harbor files its issues
+in `agent-harbor-pm/issues/`**, like every other family, and `ah agent issue`
+and this format target that repository. ☐ The records still in agent-harbor's
+own `issues/` move there under
+[ISSPM-M2](../../milestones/2026-11-30-Issue-Records-To-PM-Repository.milestones.org).
 
 **The owning repository is the one that owns the software the defect is in.** The
 rule is the guide's:
@@ -251,24 +254,17 @@ makes it checkable:
 
 1. **The `Observed in` cell names the owning repository**, not the tree the agent
    was working in. Its first token is the repository name.
-2. **An issue whose `Observed in` repository has its own `issues/` directory
-   reachable from the same workspace is mis-filed** if it does not live in that
-   directory. This is mechanically decidable: resolve the first token of
-   `Observed in` against the workspace's repository set, and compare the
-   resulting root to the file's own repository root.
+2. **An issue lives in the tracker that owns its `Observed in` repository**
+   (`[[issues.tracker]]`, `owns`), and a file in any other tracker's directory
+   is mis-filed. This is mechanically decidable: resolve the first token of
+   `Observed in` against the workspace's repository set, find the tracker that
+   owns it, and compare that tracker's directory to the file's.
 3. **A defect spanning two repositories gets one file in each**, cross-referenced
    under `* Related`, each describing only its own half. Neither file's
    `Observed in` names the other repository.
 4. **Where a project separates specifications from implementation**, the specs
    repository owns an issue whose `Expected` is a specification defect, because
    that is where the expectation lives.
-
-Measured at `3ebbf93ae8`: the leading token of `Observed in` is `agent-harbor`
-in 47 of 52 files and `platform` in 5. `platform/issues/` exists. So **5 of 52
-are mis-filed by rule 2** — the destination exists, the rule is written down, and
-nothing resolves it for the agent. A further 2 files are observed in
-`agent-harbor` but name a `platform` commit parenthetically, so a naive grep for
-`platform` in the row returns 7 and must not be read as 7 mis-filings.
 
 ## The Repository Policy
 

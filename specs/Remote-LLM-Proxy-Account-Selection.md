@@ -101,13 +101,16 @@ Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
 > [§ Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
 > when an account has credentials on several devices, selection also reads
 > the merged limits of the other devices (the limit view the custodian's sync
-> writes for the proxy: a limited window with a future reset excludes the
-> account in selection, in the switch's alternates and in the wait-out's
-> earliest release), live load counts the sessions every device reports for
-> the account (while the view is fresh), and switching and wait-out never
-> treat another credential of the same account as an alternate: the
-> candidates are accounts. Affinity stays to the account. Not yet: a
-> workstation's own `load` reports.
+> writes for the proxy: account-wide plan windows are reconciled symmetrically
+> per `(window_kind, "")` between the proxy's limit book and the limit view so
+> the strictly later observation wins — a limited window with a future reset
+> excludes the account in selection, in the switch's alternates and in the
+> wait-out's earliest release, and a strictly newer non-limiting reading from
+> either source clears a stale hold on that window), live load counts the
+> sessions every device reports for the account (while the view is fresh), and
+> switching and wait-out never treat another credential of the same account as
+> an alternate: the candidates are accounts. Affinity stays to the account.
+> Not yet: a workstation's own `load` reports.
 
 In order; the first that applies wins:
 
@@ -700,17 +703,43 @@ accounts stayed healthy and selected while refusing every request
 Serves: RLP-AREQ1.
 
 - The **limit book** (in memory, per proxy process) keeps, per account, the
-  latest windows parsed from the limit headers of every response the proxy
-  serves (the AL2 header table, `ah_account_limits::parse_limit_headers`).
-  It is the selection's `LimitSnapshotSource` (`five_hour_risk`,
+  latest windows parsed from the limit headers of every non-refused response
+  the proxy serves (the AL2 header table, `ah_account_limits::parse_limit_headers`),
+  together with per-window timestamped holds (keyed by account-wide plan window
+  plus a windowless back-off slot, each carrying its observation time and
+  `until_ms`). It is the selection's `LimitSnapshotSource` (`five_hour_risk`,
   `weekly_pressure`, `new_window_bonus`) and the switcher's cached reset.
-- A time-bounded limit marks the account **limited** until its reset; a
-  limit without reset and an account-level `403` (the body names a
-  suspension, billing or the subscription) mark it backed off for five
-  minutes. Selection treats both as a hard exclusion (step 4). A `401` marks
-  nothing here: it is evidence for account health, and only an
-  **unhealthy** account is excluded, until it recovers
-  ([§ Account health](#account-health)).
+- An account's active hold (`limited_until`) is the maximum active `until_ms`
+  across its hold slots, reconciled as later observations arrive:
+  - A time-bounded limit from window headers holds each exhausted account-wide
+    plan window (`scope == ""` and `ah_account_limits::is_plan_limit`) in its
+    own slot; non-plan (`overage`) and model-scoped windows never hold the
+    account. A body-only or `Retry-After`-only limit, a limit without reset,
+    and an account-level `403` (the body names a suspension, billing or the
+    subscription; five-minute back-off) hold the windowless slot.
+  - On any non-refused response (not `401` or `403`), each account-wide plan
+    window reading whose upstream request started strictly after that window
+    slot's recorded time clears the slot when `status != limited` (or its reset
+    has already passed), or supersedes its `until_ms` when `status == limited`
+    with a future reset (shortening or extending the window independently
+    without clearing sibling plan windows that remain limited). An out-of-order
+    in-flight response whose request started at or before a newer hold was
+    recorded neither clears the hold nor overwrites newer window readings.
+  - Only a `2xx` answer from a known LLM inference endpoint whose request
+    started strictly after a windowless hold was recorded clears that
+    windowless slot; `200` answers without limit headers on non-inference
+    endpoints (such as `/api/event_logging/v2/batch`, `/api/oauth/profile`, or
+    `/v1/models`) clear no hold.
+  - In `account_limited_until`, each account-wide plan window compares the
+    limit book's hold against the custodian's synced `LimitView` symmetrically
+    by observation timestamp (Q86), so a strictly newer `LimitView` reading
+    clears or updates a stale local per-window hold just as a strictly newer
+    local reading overrides a stale `LimitView` limit.
+  - Selection treats both limit holds and back-offs as a hard exclusion
+    (step 4). A `401` marks nothing here: it is evidence for account health,
+    and only an **unhealthy** account is excluded, until it recovers
+    ([§ Account health](#account-health)); account health remains independent
+    of quota-limit clearing.
 - The registry's health telemetry (`next_verify_after`, `expires_at`,
   `consecutive_failures`) applies through `score_account` unchanged.
 - The book is not persisted: a restarted proxy starts empty. Reporting it to
@@ -1061,11 +1090,14 @@ the same rule with the same state machine
 
 Local mode uses the default thresholds (3 minutes, two `401`s), keeps its
 records in memory only (no health file; `ah credentials status` shows the
-remote proxy host's) and has no second channel. It does not recognise the
+remote proxy host's) and has no second channel. The switcher does not recognise the
 organization refusal yet ([§ The organization refusal](#the-organization-refusal)
 is the remote proxy's): there its `401` form counts as any `401`, and its
 `403` form is passed on to the agent (the local switcher's own error
-classification reads it as a request-level `403`).
+classification reads it as a request-level `403`). A local launch's capture
+proxy does recognise it: it records the refusal on the device, and local
+selection then excludes the account
+([Credentials-Management.md § Accounts their organization refuses](Credentials-Management.md#accounts-their-organization-refuses)).
 
 ### The second channel
 

@@ -55,11 +55,11 @@ OPTIONS:
   --json                       Print the result as JSON (below).
 
 EXIT CODES:
-  0   Nothing to repair, or every selected store repaired with every
-      table imported.
+  0   Nothing to repair, or every selected store repaired with no row
+      refused.
   1   Unexpected error (I/O, SQLite); the original is back in place or
       complete in quarantine, as the output says.
-  2   Repaired, but at least one table failed to import or was skipped;
+  2   Repaired, but at least one row was refused or a table was skipped;
       the details are in the output and in REASON.json.
   3   A store is held by another process (or the daemon did not stop);
       nothing was changed for it.
@@ -73,17 +73,17 @@ followed by the per-table import table:
 ```text
 daemon database  ~/.local/share/agent-harbor/daemon.sqlite
   class        unrecognized
-  missing      20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3-dev+1a2b3c4d5.agents (release, 2026-10-28, channel release))
+  missing      20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3 (release, 2026-10-28, channel release))
   quarantine   ~/.local/share/agent-harbor/quarantine/20261029T081500Z-daemon.sqlite/
-  table                       read  inserted  kept  failed
-  sessions                    1243      1243     0       0
-  account_limit_windows         88        88     0       0
+  table                       read  inserted  kept  refused
+  sessions                    1243      1243     0        0
+  account_limit_windows         88        88     0        0
   not imported: feedback_relay_v2 (unknown table), sessions.experimental_flag (unknown column)
 state database   ~/.local/state/agent-harbor/state.db
   class        current (nothing to do)
 ```
 
-`--json` prints `{"stores":[{"store","path","class","evidence":[{"version","kind","applied_by","applied_at"}],"action","quarantine","import":{"tables":[{"name","read","inserted","kept","failed","error"}],"not_imported":[...]}}]}`;
+`--json` prints `{"stores":[{"store","path","class","evidence":[{"version","kind","applied_by","applied_at"}],"action","quarantine","import":{"tables":[{"name","read","inserted","kept","refused","refusals":[{"reason","rows"}]}],"not_imported":[...]}}]}`;
 `action` is one of `none`, `repaired`, `would_repair`, `held`, `refused`.
 
 Repair has no `--stop-daemon` flag: it only acts on a store the daemon cannot
@@ -136,9 +136,11 @@ ARGUMENTS:
   FILE                         Path to the source database's main file.
 
 EXIT CODES:
-  0   Every table with an import policy imported without failures.
+  0   Every row of every table with an import policy was imported or
+      kept; none was refused.
   1   Unexpected error, or FILE is not a readable SQLite database.
-  2   At least one table failed to import.
+  2   At least one row was refused (counted per table and reason;
+      the other rows are imported).
   3   The target store is held by another process.
   4   The target store is owned by another channel, or is not usable
       (`unrecognized`, `unreadable`, or `retired` and not yet reset);
@@ -198,7 +200,7 @@ Local state
                    missing from this build: 20261028000100; modified: 20261027000300
                    → ah db repair --store daemon
   state database   ~/.local/state/agent-harbor/state.db       current  read-write   ok
-                   reset 2026-10-27 from retired genesis 20260921000001; original in ~/.local/state/agent-harbor/quarantine/20261027T081500Z-state.db/ (0 tables failed)
+                   reset 2026-10-27 from retired genesis 20260921000001; original in ~/.local/state/agent-harbor/quarantine/20261027T081500Z-state.db/ (0 rows refused)
 ```
 
 With `--json` the section is `local_state` as specified there.

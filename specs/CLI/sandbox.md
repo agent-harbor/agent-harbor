@@ -141,13 +141,13 @@ OVERRIDES (every launching command; applied over the profile under its
   ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
   On a Linux host the `local` backend enforces the path classes, a
   restricted `host-view`, `mode`, an egress allowlist, brokered egress and the
-  `pids`/`memory`/`cpu` limits, and `ah sandbox` enforces `tmpfs-size`. It
-  refuses, with `sandbox_field_not_enforced`, each value it does not
-  enforce, naming the field and the value: `allow-containers no`,
-  `allow-vms no`, `debug no`, a `mmap-exec` policy other than `allow` and a
-  `mmap-exec` allowlist on both `ah sandbox` and `ah agent start`, and on
-  `ah agent start` any `tmpfs-size` other than the default (half the
-  resolved `memory-max`). The defaults are always admitted, and so is
+  `pids`/`memory`/`cpu` limits, and both `ah sandbox` and `ah agent start`
+  enforce `tmpfs-size` (default: half the resolved `memory-max`) and both
+  values of `allow-containers`. It refuses, with
+  `sandbox_field_not_enforced`, each value it does not enforce, naming the
+  field and the value: `allow-vms no`, `debug no`, a `mmap-exec` policy
+  other than `allow` and a `mmap-exec` allowlist on both `ah sandbox` and
+  `ah agent start`. The defaults are always admitted, and so is
   `allow-kvm yes`. Both values of `allow-escape` are admitted, though no
   launcher reads it. It refuses an `io-max` throttle and a `confinement`
   profile (which runs only through the grant router). The refusal applies
@@ -256,7 +256,7 @@ as `ah sandbox` documents them.
 - `--allow-network <BOOL>`:
   Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
 - `--allow-containers <BOOL>`:
-  Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): it does not stop the workload from creating user namespaces.
+  Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, under both `ah sandbox` and `ah agent start` (with the launchers built on it), `yes` exposes the host's `/dev/fuse` and lets the workload create user namespaces, as a rootless runtime needs, and `no` hides `/dev/fuse` and denies the workload, and everything it starts, the creation of any namespace: `unshare -U` fails, and `unshare(2)` or `clone(2)` with a `CLONE_NEW*` flag fails with `EPERM` ([Local-Sandboxing-on-Linux § 9](../Sandboxing/Local-Sandboxing-on-Linux.md#9-nested-virtualization-optional-capability)). Nothing else the workload may do changes with it: `ptrace`, for one, follows `--debug`.
 - `--allow-vms <BOOL>`:
   Permit nested virtual machine workloads inside the sandbox using user-mode networking. Defaults to the profile's `vm` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): no launcher reads it.
 - `--docker-api <BOOL>` `[status:approved]`:
@@ -264,7 +264,7 @@ as `ah sandbox` documents them.
 - `--allow-kvm <BOOL>`:
   Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). `[status:approved]`, offered once the host-`/dev` exposure is fixed ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)). Off unless the profile, the configuration or this flag turns it on (`sandbox.allow-kvm` defaults to `false`); it implies `--allow-vms yes`. With `no`, `/dev/kvm` is hidden, and opening it in the sandbox fails. Today `no` hides nothing ([Local-Sandboxing-on-Linux § 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusproposed)). Neither value exposes `vhost` or `vsock` devices. For `--via-daemon` jobs, an omitted value means `no`.
 - `--allow-nested-sandbox <BOOL>` `[status:proposed]`:
-  Let the workload start its own `ah sandbox` (Linux, default `no`; an `ah sandbox` flag, not one of the shared override flags, since no other launching command offers nesting). The sandbox delegates a cgroup subtree below its own limits, in a cgroup namespace of its own, with a writable `cgroup2` at `/sys/fs/cgroup`; an `ah` inside detects it and uses it instead of the user manager, and its limits stay within this sandbox's ([Local-Sandboxing-on-Linux § 31](../Sandboxing/Local-Sandboxing-on-Linux.md#31-nested-sandboxes-statusproposed)). Only the outer sandbox's creator can allow it; there is no configuration key or environment variable. Without it, an `ah sandbox` inside fails, naming this flag. On a host whose cgroup v2 hierarchy is not mounted with `nsdelegate`, and on macOS and Windows, `yes` is refused. With `--via-daemon` it is forwarded as the job's `sandbox.allowNestedSandbox`.
+  Let the workload start its own `ah sandbox` (Linux, default `no`; an `ah sandbox` flag, not one of the shared override flags, since no other launching command offers nesting). The sandbox delegates a cgroup subtree below its own limits, in a cgroup namespace of its own, with a writable `cgroup2` at `/sys/fs/cgroup`; an `ah` inside detects it and uses it instead of the user manager, and its limits stay within this sandbox's ([Local-Sandboxing-on-Linux § 31](../Sandboxing/Local-Sandboxing-on-Linux.md#31-nested-sandboxes-statusproposed)). Only the outer sandbox's creator can allow it; there is no configuration key or environment variable. Without it, an `ah sandbox` inside fails, naming this flag. On a host whose cgroup v2 hierarchy is not mounted with `nsdelegate`, with `--allow-containers no` (a nested sandbox starts by creating the user namespace it denies), and on macOS and Windows, `yes` is refused; the refusal under `--allow-containers no` exits `2` (`sandbox_keys_conflict`) before anything starts. With `--via-daemon` it is forwarded as the job's `sandbox.allowNestedSandbox`.
 - `--seccomp <BOOL>`:
   Accepted for compatibility and has no effect: seccomp-based file access
   gating is the dynamic mode (`--mode dynamic`), which enables it
@@ -293,7 +293,7 @@ as `ah sandbox` documents them.
 - `--blacklist <PATH>`:
   Explicitly block/hide paths inside the sandbox view. Added to the platform-default blacklists (`~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, etc.).
 - `--tmpfs-size <SIZE>`:
-  Size ceiling for isolated `/tmp` tmpfs mount (e.g., `256m`, `1G`, `2G`). `ah sandbox` applies it. `ah agent start` (and the launchers built on it) refuses a value other than the default with exit code `2` (`sandbox_field_not_enforced`), since its `/tmp` keeps a fixed size.
+  Size ceiling for isolated `/tmp` tmpfs mount (e.g., `256m`, `1G`, `2G`; `0` mounts no private `/tmp`). Defaults to half the resolved `memory-max`. `ah sandbox` and `ah agent start` (with the launchers built on it) both apply it.
 - `--branch <BRANCH_ID>`:
   Attach to an existing AgentHarborFS branch instead of provisioning a fresh one, allowing persistent branch state across sandbox invocations.
 - `--agentharborfs-socket <PATH>`:

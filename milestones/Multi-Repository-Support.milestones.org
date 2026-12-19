@@ -1,0 +1,30 @@
+#+TITLE: Multi Repository Support Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review the retained gaps against the current implementation and verify the remaining acceptance cases.
+  :last_updated: 2026-12-14
+  :current_milestone: LEGACY-M27
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Carry forward the unresolved multi repository support work from the historical tracker.
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone file requirements]]
+  :END:
+
+* Milestones
+
+** LEGACY-M27: Multi Repository Support legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Multi-Repository-Support.md][Multi Repository Support historical record]].
+
+*** Deliverables
+    - [ ] Retain the unfinished local registry, remote provider/OAuth, repository and branch UI integration, and migration/scale/test acceptance in phases 4–8. Repository-state fetching and account routing plans already own their narrower features; preserve user-facing repo selection, branch and provider work separately.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

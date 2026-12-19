@@ -1221,8 +1221,7 @@ mod tests {
             // Browser-automation agents: no CLI adapter drives them.
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => None,
+            | AgentSoftware::CloudCursor => None,
         }
     }
 

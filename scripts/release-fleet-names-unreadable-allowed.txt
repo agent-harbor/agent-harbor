@@ -1,0 +1,21 @@
+# Files that look compressed or encrypted, hold no `agent-harbor` string, and
+# are allowed in a published artifact anyway, because they are not built
+# from Agent Harbor's sources: no fleet host name can reach them.
+# scripts/check-release-fleet-names.py reads this file; every other such file
+# fails the check. Keep it short and give each entry its reason. See
+# issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org.
+#
+# One Python regular expression per line, matched against the whole of the
+# file's base name (case-sensitive). Measured on the published 0.6.17
+# MSI, NSIS installer, DMG and Electron .deb, which hold no others.
+
+# Chromium's resource bundles, prebuilt in every Electron distribution
+# (https://www.electronjs.org/docs/latest/tutorial/application-packaging
+# puts the application in app.asar, which reads in the clear). The MSI's
+# cabinets name them with a `_f` suffix.
+chrome_(?:100|200)_percent\.pak(?:_f)?
+resources\.pak(?:_f)?
+
+# The MSI database's MsiFileHash table: MD5 hashes of the installed files
+# (https://learn.microsoft.com/en-us/windows/win32/msi/msifilehash-table).
+!MsiFileHash

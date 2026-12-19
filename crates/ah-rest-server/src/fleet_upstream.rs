@@ -238,6 +238,25 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// POST `body` to `path` of `server`'s captcha ledger
+    /// (`crate::captcha_ledger`, AQ13), over the daemon's connection with
+    /// the catalog entry's credential and this machine's device id
+    /// (`X-AH-Device-Id`), and return the answer. A daemon with no
+    /// connection to `server` answers [`FleetUpstreamError::Unavailable`]:
+    /// the caller refuses `cap_unavailable`, never reserves locally.
+    async fn captcha_ledger_post(
+        &self,
+        server: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (path, body);
+        Err(FleetUpstreamError::Unavailable {
+            server: server.to_string(),
+            detail: "this daemon has no connection to it".to_string(),
+        })
+    }
+
     /// `server`'s inbox (its `GET /api/v1/inbox`), read over the daemon's
     /// connection with the catalog entry's credential, for the merged inbox
     /// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
@@ -378,6 +397,24 @@ pub trait FleetUpstream: Send + Sync {
         request: &SessionPromptRequest,
     ) -> Result<SessionPromptResponse, FleetUpstreamError> {
         let _ = (session_id, request);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Send `server` an answer to the question its session `session_id`
+    /// holds under `request_id` (its
+    /// `POST /api/v1/sessions/{id}/feedback/{request}/respond`), as the
+    /// daemon's own answer route does for a fleet session: the owner checks
+    /// that the question is still held and types the answer. Its body
+    /// (`accepted`, or `accepted: false` with a `reason`) is relayed as it
+    /// answered; an error status is a refusal, relayed.
+    async fn respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (session_id, request_id, request);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

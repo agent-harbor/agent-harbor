@@ -13,16 +13,111 @@
 //!
 //! See `specs/Plugin-Framework.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ah_plugin_protocol::container::{PanelContainer, Scope};
 use ah_plugin_protocol::messages::{
     BoxSize, ContributionEventParams, ContributionOpenParams, ContributionResizeParams,
 };
+use ah_plugin_protocol::palette::{ColorDepth, FramePalette, Glyphs, PluginTheme, ThemeBase};
 use ah_plugin_protocol::slot::PlacedSlot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+
+use crate::theme::Theme;
+
+/// The colour rung plugin frames are drawn at under `theme`
+/// (`specs/TUI-Color-Theme.md` TCT-AREQ4). The one place the TUI's fallback
+/// ladder plugs in: the ladder's detection (`NO_COLOR`, `[tui]
+/// color_depth`, terminfo) is not built in `ah-tui` yet, so today a
+/// `terminal` theme (TCT-AREQ2) is `16` and every other theme `truecolor`.
+pub fn plugin_color_depth(theme: &Theme) -> ColorDepth {
+    if theme.terminal_palette {
+        ColorDepth::Ansi16
+    } else {
+        ColorDepth::TrueColor
+    }
+}
+
+/// The glyph set plugins are told to draw with (TCT-AREQ4). The TUI has no
+/// ASCII mode yet, so this is `unicode`; the `[tui] glyphs` setting plugs in
+/// here.
+pub fn plugin_glyphs(_theme: &Theme) -> Glyphs {
+    Glyphs::Unicode
+}
+
+/// Whether `theme` is light: its page colour's relative luminance is above
+/// one half (an RGB theme), or it is the light `terminal` mapping.
+fn theme_is_light(theme: &Theme) -> bool {
+    match theme.bg {
+        Color::Rgb(r, g, b) => {
+            // Rec. 709 luma of the sRGB channels, 0..=1; precise enough to
+            // tell a light page from a dark one.
+            let luma =
+                (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0;
+            luma > 0.5
+        }
+        // The `terminal` themes: the light mapping's surface is colour 7.
+        _ => theme.terminal_palette && theme.surface == Color::Gray,
+    }
+}
+
+/// The value of the `theme` contribution event for `theme`:
+/// `{ base, depth, glyphs }` (`specs/Design-System/UI-Kit.md`
+/// § "`ah-tui-kit`: the TUI side").
+pub fn plugin_theme(theme: &Theme) -> PluginTheme {
+    PluginTheme {
+        base: if theme_is_light(theme) {
+            ThemeBase::Light
+        } else {
+            ThemeBase::Dark
+        },
+        depth: plugin_color_depth(theme),
+        glyphs: plugin_glyphs(theme),
+    }
+}
+
+/// The palette a plugin frame is composited with under `theme` at `depth`:
+/// TCT-AREQ2's role mapping read the other way, so index `i` is drawn in the
+/// colour of the role the `terminal` theme paints with index `i`
+/// (`specs/Design-System/UI-Kit.md` § Palette parity). The dark or light
+/// mapping follows the theme's base. Indices TCT-AREQ2 gives no TUI role take
+/// the nearest status role (magenta the warning, cyan the primary), and a
+/// bright index its normal one's role. Bright black (8) is the muted text as
+/// a foreground and the raised surface as a background.
+pub fn plugin_frame_palette(theme: &Theme, depth: ColorDepth) -> FramePalette {
+    let light = theme_is_light(theme);
+    let (black, white, bright_white) = if light {
+        (theme.text, theme.surface, theme.surface_raised)
+    } else {
+        (theme.surface, theme.text, theme.text)
+    };
+    let table = |bright_black: Color| -> [Color; 16] {
+        let normal = [
+            black,
+            theme.error,
+            theme.success,
+            theme.warning,
+            theme.primary,
+            theme.warning,
+            theme.primary,
+            white,
+        ];
+        let mut out = [Color::Reset; 16];
+        out[..8].copy_from_slice(&normal);
+        out[8..].copy_from_slice(&normal);
+        out[8] = bright_black;
+        out[15] = bright_white;
+        out
+    };
+    FramePalette::new(
+        depth,
+        table(theme.muted),
+        table(theme.surface_raised),
+        theme.text,
+    )
+}
 
 /// Composite a plugin's ANSI terminal frame into `area` of `buf`.
 ///
@@ -30,17 +125,23 @@ use ratatui::style::{Color, Modifier, Style};
 /// plugin surface is never exposed. When true, the ANSI frame is VT-parsed into a
 /// virtual terminal sized to `area` and composited into the box; a plugin can
 /// never draw outside its `Rect`.
+///
+/// The frame's 16 ANSI colours are drawn in the theme's roles at `palette`'s
+/// rung ([`plugin_frame_palette`]).
 pub fn composite_plugin_tui_frame(
     enabled: bool,
     ansi: &[u8],
     area: Rect,
     buf: &mut Buffer,
     default_bg: Color,
+    palette: &FramePalette,
 ) {
     if !enabled {
         return;
     }
-    ah_plugin_protocol::compositor::composite_ansi_into_rect(ansi, area, buf, default_bg);
+    ah_plugin_protocol::compositor::composite_ansi_into_rect_with(
+        ansi, area, buf, default_bg, palette,
+    );
 }
 
 /// The Analytics screen's **live** plugin-panel container on the TUI.
@@ -67,6 +168,13 @@ pub struct LivePluginPanels {
     /// The box last reported to the host per contribution id
     /// (`contribution/resize`), so an unchanged box is never resent.
     reported: HashMap<String, BoxSize>,
+    /// The contributions already sent the current `theme` event, so it is
+    /// sent once per contribution and again only when the theme changes.
+    themed: HashSet<String>,
+    /// Whether the screen has set the theme it draws with
+    /// ([`set_theme`](LivePluginPanels::set_theme)); no `theme` event is
+    /// sent before, since the container's initial theme is only a default.
+    theme_set: bool,
     /// Whether the screen has laid the container out ([`place`]) at least
     /// once. Until then its area is a placeholder, not a box to report.
     ///
@@ -86,6 +194,8 @@ impl LivePluginPanels {
             container: PanelContainer::new(area, scope, time_range, theme),
             frames: HashMap::new(),
             reported: HashMap::new(),
+            themed: HashSet::new(),
+            theme_set: false,
             placed: false,
         }
     }
@@ -201,19 +311,67 @@ impl LivePluginPanels {
         self.reported.clear();
     }
 
+    /// Set the theme the TUI draws with (`{ base, depth, glyphs }`). When it
+    /// differs from the last one, every contribution is due a new `theme`
+    /// event ([`take_theme_events`](Self::take_theme_events)).
+    pub fn set_theme(&mut self, theme: PluginTheme) {
+        if !self.theme_set || self.container.theme() != theme {
+            let _ = self.container.set_theme(theme);
+            self.themed.clear();
+            self.theme_set = true;
+        }
+    }
+
+    /// The `theme` contribution events still owed: one per contribution that
+    /// has a frame and has not been told the current theme, recorded as sent.
+    /// None before the screen first [sets the theme](Self::set_theme).
+    /// The value is `{ base, depth, glyphs }` (`specs/Design-System/UI-Kit.md`
+    /// § "`ah-tui-kit`: the TUI side"), so the plugin can pick its glyphs.
+    pub fn take_theme_events(&mut self) -> Vec<ContributionEventParams> {
+        if !self.theme_set {
+            return Vec::new();
+        }
+        let theme = self.container.theme();
+        let mut out = Vec::new();
+        for panel in self.container.panels() {
+            let id = &panel.contribution_id;
+            if !self.frames.contains_key(id) || self.themed.contains(id) {
+                continue;
+            }
+            self.themed.insert(id.clone());
+            out.push(theme.event(id.clone()));
+        }
+        out
+    }
+
+    /// Forget which contributions were sent the theme, so
+    /// [`take_theme_events`](Self::take_theme_events) sends it again (the
+    /// feed calls this on a new connection, as for the boxes).
+    pub fn forget_theme_events(&mut self) {
+        self.themed.clear();
+    }
+
     /// Render the container: the tab strip plus the focused panel's latest frame,
-    /// composited into the content `Rect`. No-op (nothing drawn) when disabled.
-    pub fn render(&self, enabled: bool, buf: &mut Buffer, default_bg: Color) {
+    /// composited into the content `Rect` with `palette` (the theme's roles at
+    /// its rung, [`plugin_frame_palette`]). No-op (nothing drawn) when disabled.
+    pub fn render(
+        &self,
+        enabled: bool,
+        buf: &mut Buffer,
+        default_bg: Color,
+        palette: &FramePalette,
+    ) {
         if !enabled {
             return;
         }
-        self.render_tab_strip(buf, default_bg);
+        let strip_bg = palette.background(default_bg);
+        self.render_tab_strip(buf, strip_bg);
 
         let content = self.container.content_rect();
         if let Some(id) = self.container.focused_id() {
             if let Some(ansi) = self.frames.get(id) {
-                ah_plugin_protocol::compositor::composite_ansi_into_rect(
-                    ansi, content, buf, default_bg,
+                ah_plugin_protocol::compositor::composite_ansi_into_rect_with(
+                    ansi, content, buf, default_bg, palette,
                 );
             }
         }
@@ -334,6 +492,108 @@ pub fn render_slot_into(
 mod tests {
     use super::*;
 
+    /// The `16` rung under the `terminal` theme: colours pass through.
+    fn pass_through() -> FramePalette {
+        plugin_frame_palette(
+            &Theme::terminal(crate::theme::TerminalBackground::Dark),
+            ColorDepth::Ansi16,
+        )
+    }
+
+    /// TCT-AREQ2 read the other way: each index's role, dark and light, and
+    /// bright black's foreground (muted) and background (raised surface).
+    #[test]
+    fn frame_palette_reads_the_terminal_mapping_the_other_way() {
+        let dark = Theme::solarized_dark();
+        let p = plugin_frame_palette(&dark, ColorDepth::TrueColor);
+        let roles = [
+            dark.surface,
+            dark.error,
+            dark.success,
+            dark.warning,
+            dark.primary,
+            dark.warning,
+            dark.primary,
+            dark.text,
+            dark.muted,
+            dark.error,
+            dark.success,
+            dark.warning,
+            dark.primary,
+            dark.warning,
+            dark.primary,
+            dark.text,
+        ];
+        assert_eq!(p.fg, roles);
+        let mut bg = roles;
+        bg[8] = dark.surface_raised;
+        assert_eq!(p.bg, bg);
+        assert_eq!(p.default_fg, dark.text);
+
+        let light = Theme::solarized_light();
+        let p = plugin_frame_palette(&light, ColorDepth::TrueColor);
+        assert_eq!(p.fg[0], light.text);
+        assert_eq!(p.fg[7], light.surface);
+        assert_eq!(p.fg[15], light.surface_raised);
+        assert_eq!(p.fg[8], light.muted);
+        assert_eq!(p.bg[8], light.surface_raised);
+        assert_eq!(p.fg[2], light.success);
+    }
+
+    /// The `theme` event is sent once per contribution with a frame, only
+    /// after the screen set the theme, again when it changes, and again
+    /// after the feed forgets (a new connection).
+    #[test]
+    fn theme_events_are_sent_once_per_contribution_and_theme() {
+        let mut panels =
+            LivePluginPanels::new(Rect::new(0, 0, 20, 5), Scope::Global, "24h", "dark");
+        panels.open("p:a");
+        panels.open("p:b");
+        panels.set_frame("p:a", b"A".to_vec());
+        assert!(
+            panels.take_theme_events().is_empty(),
+            "nothing before the screen sets the theme"
+        );
+
+        let dark = plugin_theme(&Theme::solarized_dark());
+        panels.set_theme(dark);
+        let sent = panels.take_theme_events();
+        assert_eq!(
+            sent.len(),
+            1,
+            "only the contribution with a frame: {sent:?}"
+        );
+        assert_eq!(sent[0].contribution_id, "p:a");
+        assert_eq!(sent[0].event.event_type, "theme");
+        assert_eq!(
+            sent[0].event.value,
+            Some(serde_json::json!({ "base": "dark", "depth": "truecolor", "glyphs": "unicode" }))
+        );
+        panels.set_theme(dark);
+        assert!(
+            panels.take_theme_events().is_empty(),
+            "an unchanged theme is not resent"
+        );
+
+        panels.set_frame("p:b", b"B".to_vec());
+        let sent = panels.take_theme_events();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].contribution_id, "p:b");
+
+        panels.set_theme(plugin_theme(&Theme::solarized_light()));
+        let sent = panels.take_theme_events();
+        assert_eq!(sent.len(), 2, "a new theme goes to every contribution");
+        assert_eq!(sent[0].event.value.as_ref().unwrap()["base"], "light");
+        assert!(panels.take_theme_events().is_empty());
+
+        panels.forget_theme_events();
+        assert_eq!(
+            panels.take_theme_events().len(),
+            2,
+            "resent after a reconnection"
+        );
+    }
+
     fn esc(s: &str) -> Vec<u8> {
         s.replace('~', "\u{1b}").into_bytes()
     }
@@ -348,6 +608,7 @@ mod tests {
             area,
             &mut buf,
             Color::Reset,
+            &pass_through(),
         );
         // Buffer remains blank because the framework is gated off.
         assert_eq!(buf[(0, 0)].symbol(), " ");
@@ -364,6 +625,7 @@ mod tests {
             area,
             &mut buf,
             Color::Reset,
+            &pass_through(),
         );
 
         let row0: String = (0..11).map(|c| buf[(c, 0)].symbol().to_string()).collect();
@@ -396,7 +658,7 @@ mod tests {
         panels.set_frame("plug:b", b"BBB".to_vec());
 
         let mut buf = Buffer::empty(area);
-        panels.render(true, &mut buf, Color::Reset);
+        panels.render(true, &mut buf, Color::Reset, &pass_through());
 
         // The tab strip (row 0) names both panels.
         let strip = row_text(&buf, 0, 20);
@@ -415,7 +677,7 @@ mod tests {
         panels.open("plug:a");
         panels.set_frame("plug:a", b"AAA".to_vec());
         let mut buf = Buffer::empty(area);
-        panels.render(false, &mut buf, Color::Reset);
+        panels.render(false, &mut buf, Color::Reset, &pass_through());
         // Gated off: the buffer stays blank.
         for y in 0..5 {
             assert_eq!(row_text(&buf, y, 20), "");

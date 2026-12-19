@@ -220,6 +220,10 @@ pub struct UnifiedServerConfig {
     /// Where the REST server serves `GET /metrics` (`--metrics-listen`);
     /// `None` serves no metrics (HHP-M1).
     pub metrics_listen: Option<std::net::SocketAddr>,
+    /// The `component` of the `ah_build_info` series the REST listener
+    /// serves at `GET /metrics` (`ah_rest_server::ServerConfig::build_info_component`):
+    /// `daemon` for the per-user daemon, `None` for every other server.
+    pub build_info_component: Option<&'static str>,
 }
 
 /// Read through `server_secrets::var`: the daemon took its secrets out of its
@@ -1505,6 +1509,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // so every writer set built in this process runs that work in a helper
     // process of this build's `ah` (`ah session-file writer-helper`).
     install_foreign_database_helpers();
+    // A sandboxed workload runs as the same user: on Windows, deny the
+    // sandbox SID access to this process and its threads before the daemon
+    // loads any key (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
+    // § 5.3.1). Fatal: a daemon a workload could open would hand it the keys.
+    #[cfg(windows)]
+    ah_sandbox_windows::state_hiding::protect_current_process().map_err(|e| {
+        anyhow::anyhow!(
+            "could not keep sandboxed workloads out of the daemon process ({e}); \
+             refusing to start"
+        )
+    })?;
     // SDS3 step 4: key `daemon.sqlite` before anything in this process opens
     // it, so the conversion's exclusivity check sees only other processes.
     key_daemon_database().await?;
@@ -1598,6 +1613,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         pid_file_written,
         exec_in_place: _,
         metrics_listen,
+        build_info_component,
     } = config;
 
     // The sessions a previous run left in the recordings directory, taken
@@ -2483,6 +2499,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
             metrics_listen,
+            build_info_component,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -2770,6 +2787,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     std::path::PathBuf::from(&lease_db_path),
                 )
                 .with_daemon_ports([bound.port(), session_bound.port()])
+                // Its helpers reserve and settle captcha solves on this
+                // daemon's ledger (`ah_rest_server::captcha_ledger`).
+                .with_ledger_url(format!(
+                    "http://{}",
+                    std::net::SocketAddr::new(
+                        if bound.ip().is_unspecified() {
+                            std::net::IpAddr::from([127, 0, 0, 1])
+                        } else {
+                            bound.ip()
+                        },
+                        bound.port(),
+                    )
+                ))
                 // The proxy of a handoff's view forwards only for a handoff
                 // one of these helpers raised (`ah_rest_server::handoff_hosts`).
                 .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
@@ -2817,8 +2847,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // registry or the fleet reconciler. Without this the endpoints exist
         // and refuse every call, which is exactly how they shipped until this
         // line was written.
+        let local_onboarding_url = format!(
+            "http://{}:{}",
+            if bound.ip().is_unspecified() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                bound.ip()
+            },
+            bound.port()
+        );
         state.onboarding = Some(std::sync::Arc::new(
-            crate::onboard::backend::CliOnboardingBackend::reloading(),
+            crate::onboard::backend::CliOnboardingBackend::reloading_for_server(
+                local_onboarding_url,
+            ),
         ));
 
         // SC2: when the caller provided a shared SVID issuer (e.g.
@@ -4018,6 +4059,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // `ah session attach` with no `--server`, through the same transport an
     // attach with `--server` uses, with the server's pooled credential.
     upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
+    // AQ13: and name this machine on the captcha ledger calls it forwards to
+    // the organization's ledger server (the device its sessions' mirrors
+    // name).
+    upstream = upstream.resolving_device_id(|| {
+        crate::daemon::account_limits_import::daemon_device_id().map_err(|err| format!("{err:#}"))
+    });
     // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
     // so the local WebUI launches on the fleet through this daemon.
     fleet_upstream.install(Arc::new(upstream.clone()));
@@ -5684,7 +5731,10 @@ async fn reconcile_persisted_sessions_at_startup(
                 },
             );
         }
-        let interrupted = mark_stale_persisted_running_sessions_interrupted(
+        let ah_server::session_adoption::StartupRowPass {
+            interrupted,
+            deferred,
+        } = mark_stale_persisted_running_sessions_interrupted(
             db.pool(),
             &tenant,
             aggregated_recordings,
@@ -5710,6 +5760,7 @@ async fn reconcile_persisted_sessions_at_startup(
             StartupSessionReconciliation {
                 left_running,
                 interrupted,
+                deferred,
                 replica_owned,
             },
         )
@@ -5743,6 +5794,12 @@ pub(crate) struct StartupSessionReconciliation {
     /// as the start's own interruption once the recording aggregator runs
     /// (`RecordingAggregator::mark_sessions_interrupted_by_startup`).
     pub(crate) interrupted: Vec<String>,
+    /// The sessions it left `running` undecided, in id order: their
+    /// recordings' latest status or exit lies further back than the start
+    /// reads (`ah_server::session_adoption::START_READ_BUDGET`). The recording
+    /// aggregator's start-up pass decides them from the whole recording
+    /// (`RecordingAggregator::defer_startup_judgement`).
+    pub(crate) deferred: Vec<String>,
     /// FHA-M8 (G1): the sessions this replica owns once it has adopted its
     /// expired peers' ones, including its own still within their grace;
     /// `None` on a single node, which owns every session. The recording
@@ -5752,6 +5809,9 @@ pub(crate) struct StartupSessionReconciliation {
 
 /// What the start's reconciliation leaves to the recording aggregator and the
 /// upstream once both run, before the accept loops start:
+/// - the sessions it left undecided are handed to the aggregator's start-up
+///   pass, which decides them from their whole recordings
+///   (`specs/Auto-Daemonization.md` § Adoption, step 1);
 /// - the sessions it interrupted are marked in their recordings as the start's
 ///   own interruption, so a recorder that registers for one later revives it
 ///   (G7, `RecordingAggregator::mark_sessions_interrupted_by_startup`);
@@ -5767,6 +5827,7 @@ async fn apply_startup_reconciliation(
         if !sessions.interrupted.is_empty() {
             aggregator.mark_sessions_interrupted_by_startup(&sessions.interrupted).await;
         }
+        aggregator.defer_startup_judgement(&sessions.deferred);
     }
     if let Some(upstream) = upstream {
         upstream.sessions_owed_at_start(&sessions.left_running);
@@ -5779,8 +5840,8 @@ async fn mark_stale_persisted_running_sessions_interrupted(
     recordings_dir: Option<&Path>,
     live_runner_sessions: &HashSet<String>,
     ended_at: &str,
-) -> Result<Vec<String>> {
-    let stopped = ah_server::session_adoption::interrupt_persisted_running_sessions(
+) -> Result<ah_server::session_adoption::StartupRowPass> {
+    let pass = ah_server::session_adoption::interrupt_persisted_running_sessions_at_start(
         pool,
         tenant,
         recordings_dir,
@@ -5789,7 +5850,16 @@ async fn mark_stale_persisted_running_sessions_interrupted(
     )
     .await
     .context("marking stale persisted running sessions interrupted")?;
-    for session_id in &stopped {
+    for session_id in &pass.deferred {
+        info!(
+            event = "daemon_startup_session_left_undecided",
+            session_id = %session_id,
+            pass = "persisted_rows",
+            reason = "its recording's latest status lies further back than the start reads",
+            "left a persisted session running for the recording aggregator's start-up pass to decide"
+        );
+    }
+    for session_id in &pass.interrupted {
         info!(
             event = "daemon_startup_session_marked_stale",
             session_id = %session_id,
@@ -5798,7 +5868,7 @@ async fn mark_stale_persisted_running_sessions_interrupted(
             "marked a stale persisted session interrupted"
         );
     }
-    Ok(stopped)
+    Ok(pass)
 }
 
 #[cfg(test)]
@@ -6231,6 +6301,7 @@ mod tests {
             pid_file_written: None,
             exec_in_place: false,
             metrics_listen: None,
+            build_info_component: None,
         };
 
         assert_send(run_unified_server(config));

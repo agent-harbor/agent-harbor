@@ -16,7 +16,7 @@ Cross-references: see [CLI.md](CLI.md) for the user-facing command surface, [San
 
 ```text
 agent-harbor/
-├─ Cargo.toml                    # [workspace] enumerating every crate under crates/, tests/, bins/
+├─ Cargo.toml                    # [workspace] enumerating every crate under crates/, tests/
 ├─ Cargo.lock
 ├─ .cargo/config.toml            # linker/rpath, per-target cfgs
 ├─ Justfile                      # primary task runner
@@ -62,8 +62,6 @@ agent-harbor/
 │     └─ ah-vault-sync/          # Blind relay + metadata authority for the E2E credential vault
 ├─ agent-harbor-public/          # GIT SUBMODULE — public-facing repo (README, docs site, OpenAPI, public ah-lib)
 ├─ crates/                       # All open-source Rust crates (see "Crate inventory" below)
-├─ bins/                         # Binary-only crates with their own packaging assets
-│  └─ cloud-worker/              # `cloud-worker` — browser-automation worker for cloud agents
 ├─ bin/                          # Hand-written shell entrypoints / launcher shims
 │  ├─ agent-task                 # ah agent-task launcher
 │  ├─ ah-fs-snapshots-daemon     # Wrapper exec'ing the Rust ah-fs-snapshots-daemon
@@ -166,8 +164,7 @@ agent-harbor/
 ├─ vendor/agent-client-protocol-schema/ # Vendored ACP schema crate (path dependency in Cargo.toml)
 ├─ spack/                        # Spack package definitions (experimental reprobuild integration)
 ├─ legacy/ruby/                  # Original Ruby implementation (frozen during the Rust migration)
-├─ codex-setup, copilot-setup, jules-setup, goose-setup, open-hands-setup, claude-code-setup # Cloud-agent provider helper scripts
-├─ common-pre-setup, common-setup-env, common-agent-instructions, common-materialize-extensions, common-post-setup # Shared helpers they source
+├─ common-materialize-extensions # Shell step that unpacks a delivered extension bundle on a remote executor
 └─ README.md, AGENTS.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
 ```
 
@@ -175,7 +172,7 @@ A handful of additional top-level directories (`.agentharborfs-runtime/`, `.agen
 
 ### Crate inventory (every workspace crate)
 
-The workspace contains **199 crates** under `crates/` (its members there, as `cargo metadata --no-deps` lists them). Four further crate directories under `crates/` are not members and are not counted: `ah-agent-claude`, `ah-agent-codex`, and `ah-tui-test` are commented out of `[workspace] members`, and `ah-acp-mock-client` is not listed there at all. The inventory still lists those four, each marked as not a workspace member. The workspace also includes the dedicated `bins/cloud-worker` binary, four of the commercial submodule's eight `platform/crates/*` crates (`ah-auth`, `ah-billing`, `ah-platform-api`, `ah-vault-sync`, which are members because `crates/*` depend on them by path; all eight belong to the submodule's own Cargo workspace, and the other four are not: no `crates/*` crate depends on `ah-admin-api`, `ah-migrate-hosted`, `ah-platform-access-point` or `ah-platform-analytics`. The first three are nonetheless built from this repository, as generated-only members overlaid into the Nix build source by `nix/packages.nix`; `ah-platform-analytics` is not built here at all), and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
+The workspace contains **197 crates** under `crates/` (its members there, as `cargo metadata --no-deps` lists them). Four further crate directories under `crates/` are not members and are not counted: `ah-agent-claude`, `ah-agent-codex`, and `ah-tui-test` are commented out of `[workspace] members`, and `ah-acp-mock-client` is not listed there at all. The inventory still lists those four, each marked as not a workspace member. The workspace also includes four of the commercial submodule's eight `platform/crates/*` crates (`ah-auth`, `ah-billing`, `ah-platform-api`, `ah-vault-sync`, which are members because `crates/*` depend on them by path; all eight belong to the submodule's own Cargo workspace, and the other four are not: no `crates/*` crate depends on `ah-admin-api`, `ah-migrate-hosted`, `ah-platform-access-point` or `ah-platform-analytics`. The first three are nonetheless built from this repository, as generated-only members overlaid into the Nix build source by `nix/packages.nix`; `ah-platform-analytics` is not built here at all), and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
 
 #### 1. CLI & front-end (`ah` binary surface)
 
@@ -428,11 +425,8 @@ Privilege and egress brokers (cross-platform):
 - `agent-browser-profiles` — Cross-platform discovery + validation of agent browser profiles.
 - `agent-browser-profiles-utils` — Health diagnostics, cookie verification, migration orchestration helpers.
 - `browser-credentials-migration` — Cross-browser cookie + credential extraction, conversion, and migration.
-- `cloud-automation-core` — Browser-automation primitives backed by an external Playwright driver subprocess; manages profile-bound sessions, auth state, progress reporting.
-- `cloud-providers` — Provider-specific adapter registry (codex, copilot, cursor, jules, …).
 - `ah-browser-detect` — Cross-platform browser installation and cookie-store discovery (executables, default browser, profiles, OSCrypt classification) for session acquisition.
 - `ah-automation-sessions` — Session lifecycle primitives shared by `ah browser` and `ah desktop`: process-tree ancestor walk, on-disk entity registry, attach handoff, idle reaping — see `specs/Automation-Session-Lifecycle.md`.
-- `bins/cloud-worker` — **Bin** browser-automation worker binary that consumes `cloud-automation-core` + `cloud-providers`.
 
 #### 22. Test scaffolding and tooling
 
@@ -617,18 +611,12 @@ Extra compile-time wins: unify dependency versions/features (consider a workspac
 
 See [CLI.md](CLI.md) for the command surface and [Sandbox-Profiles.md](Sandbox-Profiles.md) for isolation profiles.
 
-### Cloud setup scripts (paths preserved)
+### Cloud setup
 
-The following helper scripts remain at the repository root for backwards compatibility with existing tooling and docs:
-
-- `codex-setup`
-- `copilot-setup`
-- `jules-setup`
-- `goose-setup`
-- `open-hands-setup`
-- `claude-code-setup` (+ `claude-code-session-start`, its SessionStart hook; see [docs/Claude-Code-Cloud-Setup.md](../docs/Claude-Code-Cloud-Setup.md))
-
-They share setup logic through the `common-pre-setup`, `common-setup-env`, `common-agent-instructions`, `common-materialize-extensions`, and `common-post-setup` scripts beside them. They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
+A cloud environment's setup is rendered per service from `.agents/cloud-environments.toml`
+([Cloud-Environments.md](Cloud-Environments.md)); no per-service setup script lives at the
+repository root. `common-materialize-extensions` is the one shell step kept there: it unpacks a
+delivered extension bundle on a remote executor (`crates/ah-cli/src/agent/extensions_remote.rs`).
 
 ### Legacy Ruby
 

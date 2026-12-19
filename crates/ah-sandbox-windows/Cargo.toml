@@ -11,6 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-domain-types = { workspace = true }
 ah-proc-contain = { workspace = true }
 ah-sandbox = { workspace = true }
 ah-sandbox-supervisor-proto = { workspace = true }
@@ -18,6 +19,7 @@ ah-win-image = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -33,6 +35,7 @@ windows-sys = { version = "0.60", features = [
   "Win32_Security_Isolation",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Memory",

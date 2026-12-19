@@ -193,10 +193,10 @@ use ah_command_trace_proto::command_selection::{env_value, is_agent_harbor_progr
 pub(crate) use super::command_placement::StartMarks;
 use super::command_placement::{CommandPlacement, Placement, TracedStart};
 use ah_command_trace_server::anti_halting::{
-    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BehaviourEventForwarder,
-    BroadcastEventEmitter, CommandLaunch, EventEmitter, ForegroundDeliveryCapability, HangAction,
-    LadderEventForwarder, MonitorClock, ProcessTimeouts, RecoveryAction, ResolvedDelivery,
-    StallIncident, TestResult,
+    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, AntiHaltingTimelineContext,
+    BehaviourEventForwarder, BroadcastEventEmitter, CommandLaunch, EventEmitter,
+    ForegroundDeliveryCapability, HangAction, LadderEventForwarder, MonitorClock, ProcessTimeouts,
+    RecoveryAction, ResolvedDelivery, StallIncident, TestResult,
 };
 use ah_hang_diag::{HangDiagnosticEngine, StallConclusion, StallDelivery};
 use ah_notification_routing::AntiHaltingChannel;
@@ -381,6 +381,10 @@ pub struct LiveAntiHaltingSetup {
     /// Where the monitor publishes its open stall incidents, for a reader in
     /// the same process ([`OpenStallIncidents`]).
     open_incidents: OpenStallIncidents,
+    /// Whether to project detailed [`AntiHaltingEvent`] records onto
+    /// [`RecordedSessionEvent::AntiHalting`] timeline events on `session_events`
+    /// (enabled in production recorders for the Task Details session feed).
+    timeline_events: bool,
 }
 
 impl std::fmt::Debug for LiveAntiHaltingSetup {
@@ -425,7 +429,17 @@ impl LiveAntiHaltingSetup {
             takeover: None,
             takeover_harness: None,
             open_incidents: OpenStallIncidents::default(),
+            timeline_events: false,
         }
+    }
+
+    /// Enable or disable projecting detailed anti-halting diagnostic,
+    /// recovery, and interactive-backgrounding events onto
+    /// [`RecordedSessionEvent::AntiHalting`] on the `session_events` sink.
+    #[must_use]
+    pub fn with_timeline_events(mut self, enabled: bool) -> Self {
+        self.timeline_events = enabled;
+        self
     }
 
     /// The monitor's open stall incidents, readable while it runs.
@@ -1036,6 +1050,20 @@ impl EventEmitter for ConclusionTap {
     }
 }
 
+/// Forwards monitor events to [`LiveCommands`] so it can enrich and project
+/// them onto [`RecordedSessionEvent::AntiHalting`] for the session timeline.
+struct TimelineTap(mpsc::UnboundedSender<AntiHaltingEvent>);
+
+impl EventEmitter for TimelineTap {
+    fn emit(&self, event: AntiHaltingEvent) {
+        let _ = self.0.send(event);
+    }
+
+    fn is_active(&self) -> bool {
+        !self.0.is_closed()
+    }
+}
+
 /// One monitored command.
 struct LiveCommand {
     monitor: AntiHaltingMonitor,
@@ -1210,6 +1238,71 @@ struct OpenIncident {
     preexisting: HashSet<u64>,
 }
 
+/// Populate bounded timeline evidence fields from a persisted, already-redacted
+/// [`ah_hang_diag::HangEvidenceBundle`] JSON file. Failures are ignored so
+/// timeline enrichment never blocks or panics the monitor path.
+fn populate_evidence_from_bundle(path: &Path, ctx: &mut AntiHaltingTimelineContext) {
+    const MAX_BUNDLE_BYTES: u64 = 512 * 1024;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() > MAX_BUNDLE_BYTES {
+        return;
+    }
+    let Ok(raw) = std::fs::read(path) else {
+        return;
+    };
+    let Ok(bundle) = serde_json::from_slice::<ah_hang_diag::HangEvidenceBundle>(&raw) else {
+        return;
+    };
+    if ctx.command.is_empty() {
+        if let Some(cmd) = bundle.command.as_deref().filter(|s| !s.is_empty()) {
+            ctx.command = cmd.to_string();
+        }
+    }
+    ctx.confidence_bps =
+        (bundle.classification.confidence.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+    ctx.diagnostic_level = format!("{:?}", bundle.diagnostic_level);
+    let stdout_tail: Vec<String> = match bundle.output_sample.as_ref() {
+        Some(sample) if !sample.tail.is_empty() => {
+            sample.tail.iter().rev().take(12).rev().cloned().collect()
+        }
+        Some(sample) => sample.head.iter().rev().take(12).rev().cloned().collect(),
+        None => Vec::new(),
+    };
+    let process_tree: Vec<String> = bundle
+        .process_tree
+        .iter()
+        .take(16)
+        .map(|p| {
+            let cmd = if p.cmdline.is_empty() {
+                p.name().to_string()
+            } else {
+                p.cmdline.join(" ")
+            };
+            format!("PID {} (ppid {}): {:?} — {}", p.pid, p.ppid, p.state, cmd)
+        })
+        .collect();
+    let blocked_state = bundle.classification.evidence.join("; ");
+    let levels: Vec<String> = bundle
+        .levels
+        .iter()
+        .map(|l| format!("{:?}: {} ({}ms)", l.level, l.outcome, l.elapsed_ms))
+        .collect();
+    let evidence = serde_json::json!({
+        "diagnosisId": bundle.diagnosis_id,
+        "bundlePath": path.display().to_string(),
+        "degraded": bundle.degraded,
+        "blockedState": blocked_state,
+        "stdoutTail": stdout_tail,
+        "processTree": process_tree,
+        "levels": levels,
+    });
+    if let Ok(json) = serde_json::to_string(&evidence) {
+        ctx.evidence_json = json;
+    }
+}
+
 /// The session event a hand-over transition of the session's background
 /// manager is recorded as (ICH1 D0, `specs/Agent-Anti-Halting.md` §
 /// "Handing a command to a person"): `HandedOver` opens the inbox item
@@ -1324,7 +1417,9 @@ struct LiveCommands {
     emitter: Option<Arc<dyn EventEmitter>>,
     consumer: Option<tokio::task::JoinHandle<()>>,
     conclusions: mpsc::UnboundedReceiver<StallConclusion>,
+    timeline_rx: Option<mpsc::UnboundedReceiver<AntiHaltingEvent>>,
     session_events: Option<mpsc::UnboundedSender<RecordedSessionEvent>>,
+    timeline_events: bool,
     max_commands: usize,
     commands: HashMap<u64, LiveCommand>,
     /// Which traced processes are the agent's commands, and their trees: the
@@ -1430,6 +1525,7 @@ impl LiveCommands {
             takeover,
             takeover_harness: _,
             open_incidents,
+            timeline_events,
         } = setup;
         let engine = engine.unwrap_or_else(|| {
             Arc::new(HangDiagnosticEngine::for_current_platform(
@@ -1438,6 +1534,13 @@ impl LiveCommands {
         });
         let (tap, conclusions) = mpsc::unbounded_channel();
         let mut emitters: Vec<Arc<dyn EventEmitter>> = vec![Arc::new(ConclusionTap(tap))];
+        let timeline_rx = if timeline_events && session_events.is_some() {
+            let (tx, rx) = mpsc::unbounded_channel();
+            emitters.push(Arc::new(TimelineTap(tx)));
+            Some(rx)
+        } else {
+            None
+        };
         // M7's class-1 producer, attached to every monitor of the session.
         let mut ladder = None;
         // M12's: the behavioural detectors' conclusions and their
@@ -1594,7 +1697,9 @@ impl LiveCommands {
             emitter: Some(shared),
             consumer,
             conclusions,
+            timeline_rx,
             session_events,
+            timeline_events,
             max_commands,
             commands: HashMap::new(),
             incidents: VecDeque::new(),
@@ -2155,6 +2260,70 @@ impl LiveCommands {
                 (None, _) => {}
             }
         }
+        self.drain_timeline_events();
+    }
+
+    /// Project queued [`AntiHaltingEvent`]s into
+    /// [`RecordedSessionEvent::AntiHalting`] timeline events, enriched with
+    /// command context and bounded evidence summaries.
+    fn drain_timeline_events(&mut self) {
+        if !self.timeline_events {
+            return;
+        }
+        let Some(mut rx) = self.timeline_rx.take() else {
+            return;
+        };
+        let mut pending = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            pending.push(event);
+        }
+        self.timeline_rx = Some(rx);
+        let Some(events_tx) = self.session_events.clone() else {
+            return;
+        };
+        for event in pending {
+            let ctx = self.timeline_context_for(&event);
+            if let Some(projected) = event.to_timeline_session_event(&ctx) {
+                let _ = events_tx.send(projected);
+            }
+        }
+    }
+
+    fn timeline_context_for(&self, event: &AntiHaltingEvent) -> AntiHaltingTimelineContext {
+        let mut ctx = AntiHaltingTimelineContext::default();
+        if let Some(pid) = event.pid() {
+            if let Some(cmd) = self.commands.values().find(|c| c.pid == pid) {
+                if let Some(id) = cmd.monitor.active_command_id() {
+                    ctx.command_id = id.to_string();
+                }
+                ctx.command = cmd.args.join(" ");
+            }
+        }
+        match event {
+            AntiHaltingEvent::StallConcluded { conclusion, .. } => {
+                ctx.command_id = conclusion.subject.command_id.clone();
+                if let Some(path) = &conclusion.bundle_path {
+                    populate_evidence_from_bundle(path, &mut ctx);
+                }
+                #[cfg(unix)]
+                {
+                    if let Ok(key) = self.background.resolve(&conclusion.subject.command_id) {
+                        if self.background.has_terminal(key) {
+                            ctx.pty_attachable = true;
+                        }
+                    }
+                }
+            }
+            AntiHaltingEvent::StallReminded { reminder, .. } => {
+                ctx.command_id = reminder.diagnosis.subject.command_id.clone();
+                if let Some(path) = &reminder.diagnosis.bundle_path {
+                    populate_evidence_from_bundle(path, &mut ctx);
+                }
+                ctx.pty_attachable = reminder.background_managed;
+            }
+            _ => {}
+        }
+        ctx
     }
 
     /// Open an incident for every stall concluded since the last look.
@@ -2196,6 +2365,7 @@ impl LiveCommands {
             });
             self.publish_open_incidents();
         }
+        self.drain_timeline_events();
     }
 
     /// Republish the open incidents for readers outside this task
@@ -2495,13 +2665,49 @@ impl LiveCommands {
         }
         match reserved {
             Some(prepared) => {
+                let cmd_line = block.command.clone();
+                let classification = block.classification.clone();
+                let last_output = block.last_output.clone();
+                let rendered_block = block.render();
                 // Adopted under the id the block just printed, so every
                 // `ah agent …` command the agent was told to run resolves it.
                 let key = self.background.adopt_prepared_as(prepared, block.command, command_id);
                 // The classification the block printed is what an inbox item
                 // shows if the command is later handed to a person
                 // (`ah agent ask-user`).
-                self.background.set_classification(key, &block.classification);
+                self.background.set_classification(key, &classification);
+                if self.timeline_events {
+                    if let Some(events_tx) = &self.session_events {
+                        let has_terminal = self.background.has_terminal(key);
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        let evidence = serde_json::json!({
+                            "stdoutTail": last_output,
+                            "backgroundManaged": true,
+                        });
+                        let _ = events_tx.send(RecordedSessionEvent::anti_halting(
+                            ah_rest_api_contract::SessionAntiHaltingEvent {
+                                kind: b"interactive_backgrounded".to_vec(),
+                                command_id: command_id.as_bytes().to_vec(),
+                                pid,
+                                command: cmd_line.as_bytes().to_vec(),
+                                classification: classification.as_bytes().to_vec(),
+                                confidence_bps: 0,
+                                diagnostic_level: Vec::new(),
+                                summary: format!(
+                                    "Backgrounded stalled command to interactive PTY ({command_id})"
+                                )
+                                .into_bytes(),
+                                evidence_json: serde_json::to_vec(&evidence).unwrap_or_default(),
+                                recovery_action: b"backgrounded_interactive_pty".to_vec(),
+                                feedback: rendered_block.into_bytes(),
+                                pty_attachable: has_terminal,
+                                timestamp: now_ms,
+                            },
+                        ));
+                    }
+                }
                 true
             }
             None => self.adopt_unreserved(pid, command_id, block.command),

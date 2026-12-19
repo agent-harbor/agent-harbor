@@ -21,15 +21,17 @@
 
 import { For, type JSX } from 'solid-js';
 import type { ShareScope } from '~/lib/api';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import { PlatformOnly } from './PlatformOnly';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 const SCOPE_ORDER: ShareScope[] = ['org_members', 'signed_in', 'anyone_with_link'];
 
-const SCOPE_LABEL: Record<ShareScope, string> = {
-  org_members: 'People in your org',
-  signed_in: 'Signed-in users',
-  anyone_with_link: 'Anyone with the link',
+const SCOPE_LABEL: Record<ShareScope, Msg> = {
+  org_members: t`People in your org`,
+  signed_in: t`Signed-in users`,
+  anyone_with_link: t`Anyone with the link`,
 };
 
 export interface TenantSharePolicyEditorProps {
@@ -45,17 +47,17 @@ export interface TenantSharePolicyEditorProps {
 
 export function TenantSharePolicyEditor(props: TenantSharePolicyEditorProps): JSX.Element {
   return (
-    <PlatformOnly feature="sessionSharingPolicy" featureLabel="Tenant share policy">
+    <PlatformOnly feature="sessionSharingPolicy" featureLabel={format(t`Tenant share policy`)}>
       <div
         class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
         data-testid="tenant-share-policy-editor"
       >
         <div class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">
-          Tenant share policy
+          {format(t`Tenant share policy`)}
         </div>
 
         <label class="mb-1 block text-xs text-secondary">
-          Maximum audience any member may mint
+          {format(t`Maximum audience any member may mint`)}
         </label>
         <select
           class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
@@ -63,7 +65,7 @@ export function TenantSharePolicyEditor(props: TenantSharePolicyEditorProps): JS
           onInput={e => props.onChangeMaxScope?.(e.currentTarget.value as ShareScope)}
           data-testid="tenant-share-policy-max-scope"
         >
-          <For each={SCOPE_ORDER}>{s => <option value={s}>{SCOPE_LABEL[s]}</option>}</For>
+          <For each={SCOPE_ORDER}>{s => <option value={s}>{format(SCOPE_LABEL[s])}</option>}</For>
         </select>
 
         <label class="mt-3 flex items-center gap-2 text-xs text-secondary">
@@ -73,11 +75,12 @@ export function TenantSharePolicyEditor(props: TenantSharePolicyEditorProps): JS
             onChange={e => props.onToggleAnyoneWithLink?.(e.currentTarget.checked)}
             data-testid="tenant-share-policy-anyone-toggle"
           />
-          Allow "Anyone with the link" (explicit opt-in)
+          {format(t`Allow "Anyone with the link" (explicit opt-in)`)}
         </label>
         <p class="mt-2 text-[10px] text-muted">
-          The ceiling caps every share minted in this tenant. Enabling "Anyone with the link" is an
-          explicit opt-in and can be forbidden or TTL-limited by enterprise policy.
+          {format(
+            t`The ceiling caps every share minted in this tenant. Enabling "Anyone with the link" is an explicit opt-in and can be forbidden or TTL-limited by enterprise policy.`,
+          )}
         </p>
       </div>
     </PlatformOnly>

@@ -467,10 +467,22 @@
       # `ah-release` (below) is the release-channel output. Setting the
       # revision makes these derivations differ per commit, by design.
       flakeRevision = inputs.self.rev or inputs.self.dirtyRev or inputs.self.narHash;
+      # The commit a dev build's `ah_build_info` and `ah_hub_build_info`
+      # series name (specs/Versioning-Strategy.md § Build info metric):
+      # `self.rev` of a committed tree. Dev outputs only: a dev derivation
+      # already differs per commit (the checkout id above). A packaged
+      # (release-channel) build embeds no commit, by the operator's decision
+      # of 2026-11-04 (fleet builds bump the version instead;
+      # issues/2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart.org),
+      # so `withReleaseChannel` drops it.
+      sourceRevisionEnv = pkgs.lib.optionalAttrs (inputs.self ? rev) {
+        AH_BUILD_SOURCE_REVISION = inputs.self.rev;
+      };
       devChannelEnv = {
         AH_BUILD_CHANNEL = "dev";
         AH_BUILD_CHECKOUT_REVISION = flakeRevision;
-      };
+      }
+      // sourceRevisionEnv;
 
       # The release channel, shared by every release-channel output
       # (`ah-release`, `agent-harbor-release`, `agent-harbor-macos-app-release`)
@@ -495,13 +507,18 @@
             "release";
       };
       # `drv` (a workspace Rust derivation) built for the release channel. A
-      # release build has no checkout id, so a dev derivation's
-      # `AH_BUILD_CHECKOUT_REVISION` is dropped.
+      # release build has no checkout id and embeds no commit, so a dev
+      # derivation's `AH_BUILD_CHECKOUT_REVISION` and
+      # `AH_BUILD_SOURCE_REVISION` are dropped.
       withReleaseChannel =
         what: drv:
         drv.overrideAttrs (old: {
           env =
-            (builtins.removeAttrs (old.env or { }) [ "AH_BUILD_CHECKOUT_REVISION" ]) // releaseChannelEnv what;
+            (builtins.removeAttrs (old.env or { }) [
+              "AH_BUILD_CHECKOUT_REVISION"
+              "AH_BUILD_SOURCE_REVISION"
+            ])
+            // releaseChannelEnv what;
         });
 
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
@@ -2022,6 +2039,88 @@
       ah-portable-release = stripPortableAh "ah-portable-release" (
         withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl
       );
+
+      # The CodeTracer test kit (codetracer-pm spec/GUI/Agent-Harbor-Front-End.md,
+      # "Running the Agent Harbor suites in CI"): `mock-agent` and the e2e
+      # scenarios in one byte-reproducible tarball, which CodeTracer's CI
+      # fetches by sha256 without reading this repository. It carries no `ah`:
+      # CodeTracer takes `ah` from the published release tarball, because the
+      # dev-channel `ah` built here embeds internal host names and notes
+      # (agent-harbor-pm issue, 2026-12-12). `mock-agent` is a static musl
+      # build, so it runs without the Nix store.
+      # It links libseccomp through ah-core's sandbox, so it takes the same
+      # static inputs as `ah-musl` below.
+      mock-agent-musl = workspaceStaticRustPlatform.buildRustPackage {
+        pname = "mock-agent-musl";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        cargoBuildFlags = [
+          "--package"
+          "mock-agent"
+          "--bin"
+          "mock-agent"
+        ];
+        doCheck = false;
+        CARGO_BUILD_TARGET = muslRustTarget;
+        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+        nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+        buildInputs = with pkgs.pkgsStatic; [
+          libseccomp.dev
+          libseccomp.lib
+          openssl.dev
+          openssl.out
+        ];
+        PKG_CONFIG_ALL_STATIC = "1";
+        OPENSSL_STATIC = "1";
+        LIBSECCOMP_STATIC = "1";
+        OPENSSL_NO_VENDOR = "1";
+        meta = with pkgs.lib; {
+          description = "Agent Harbor's scenario-driven mock ACP agent (musl static build)";
+          license = licenses.agpl3Only;
+          mainProgram = "mock-agent";
+          platforms = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+        };
+      };
+      mock-agent-portable = pkgs.runCommand "mock-agent-portable" { } ''
+        mkdir -p $out/bin
+        cp ${mock-agent-musl}/bin/mock-agent $out/bin/mock-agent
+        chmod +w $out/bin/mock-agent
+        ${pkgs.stdenv.cc.bintools.bintools}/bin/strip --strip-all $out/bin/mock-agent
+        chmod -w $out/bin/mock-agent
+      '';
+      e2e-scenarios = pkgs.runCommand "agent-harbor-e2e-scenarios" { } ''
+        mkdir -p $out/share/e2e-scenarios
+        cp ${../tests/scenarios/e2e}/*.yaml $out/share/e2e-scenarios/
+      '';
+      ah-test-kit = pkgs.runCommand "ah-test-kit" { } ''
+        mkdir -p $out/bin $out/share
+        cp ${mock-agent-portable}/bin/mock-agent $out/bin/mock-agent
+        cp -r ${e2e-scenarios}/share/e2e-scenarios $out/share/e2e-scenarios
+        echo ${pkgs.lib.escapeShellArg flakeRevision} > $out/REVISION
+      '';
+      # Byte-reproducible from its commit (sorted names, mtime 0, owner 0,
+      # gzip -n), so a rebuild publishes the same sha256.
+      ah-test-kit-tarball =
+        pkgs.runCommand "ah-test-kit-tarball"
+          {
+            nativeBuildInputs = [
+              pkgs.gnutar
+              pkgs.gzip
+            ];
+          }
+          ''
+            mkdir -p $out work/ah-test-kit
+            cp -r ${ah-test-kit}/. work/ah-test-kit/
+            chmod -R u+w work
+            name=ah-test-kit-${pkgs.stdenv.hostPlatform.system}.tar.gz
+            tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              --format=gnu -C work -cf - ah-test-kit | gzip -n -9 > $out/$name
+            (cd $out && sha256sum $name > $name.sha256)
+          '';
 
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
@@ -3701,7 +3800,25 @@
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;
         appimage-runtime-aarch64 = appimageRuntime.runtimes.aarch64;
         appimage-toolset = appimageRuntime.toolset;
-        ah-background = linuxBackground.native;
+        # `.readBackCandidate` (never shipped, not built by any workflow) is
+        # ah-background with GNOME Shell put on the notification read-back
+        # allowlist, which ships empty (finding 138): the opt-in nixosTest
+        # ah-voice-read-back-desktop-test checks that candidate's action path
+        # with it, and only that run may justify a non-empty allowlist.
+        ah-background = linuxBackground.native // {
+          readBackCandidate = linuxBackground.mkNative (
+            linuxBackground.binary.overrideAttrs (old: {
+              pname = "agent-harbor-background-read-back-candidate";
+              doCheck = false;
+              postPatch = (old.postPatch or "") + ''
+                substituteInPlace crates/ah-background/src/notifications.rs \
+                  --replace-fail \
+                    'const ALLOWLISTED_SERVERS: &[(&str, &str)] = &[];' \
+                    'const ALLOWLISTED_SERVERS: &[(&str, &str)] = &[("gnome-shell", "GNOME")];'
+              '';
+            })
+          );
+        };
         ah-background-portable = linuxBackground.portable;
         ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;
         ah-background-portable-release = linuxBackground.mkPortable linuxBackgroundRelease;
@@ -3711,6 +3828,12 @@
         agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
         ah-portable = ah-portable;
         inherit ah-portable-release;
+        inherit
+          mock-agent-portable
+          e2e-scenarios
+          ah-test-kit
+          ah-test-kit-tarball
+          ;
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         inherit ah-fs-snapshots-daemon-portable-release;
         agent-harbor-fs = agent-harbor-fs;

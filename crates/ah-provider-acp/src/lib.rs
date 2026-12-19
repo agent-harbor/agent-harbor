@@ -83,6 +83,10 @@ pub struct ProviderError {
     pub kind: ErrorKind,
     pub code: String,
     pub message: String,
+    /// Structured detail for the client, sent as `data.details` (for a
+    /// `login_required` attach: the CDP handoff a person signs in through).
+    /// Boxed: a `Value` inline would make every `Result` of this error large.
+    pub details: Option<Box<Value>>,
 }
 
 impl ProviderError {
@@ -91,7 +95,14 @@ impl ProviderError {
             kind,
             code: code.into(),
             message: message.into(),
+            details: None,
         }
+    }
+
+    /// This error with structured `details` for the client.
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(Box::new(details));
+        self
     }
 
     pub fn invalid(code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -121,10 +132,14 @@ impl From<ProviderError> for Error {
             ErrorKind::NotFound => -32002,
             ErrorKind::Provider => PROVIDER_ERROR_CODE,
         };
+        let mut data = json!({"code": e.code, "message": e.message});
+        if let Some(details) = e.details {
+            data["details"] = *details;
+        }
         Error {
             code,
             message: e.message.clone(),
-            data: Some(json!({"code": e.code, "message": e.message})),
+            data: Some(data),
         }
     }
 }
@@ -242,14 +257,18 @@ impl Turn {
     /// Sends one `session/update`. A client that cannot be reached loses the
     /// update (logged): the provider session goes on regardless.
     pub async fn update(&self, update: SessionUpdate) {
-        let Some(port) = &self.port else { return };
-        let notification = SessionNotification {
+        self.updater().update(update).await;
+    }
+
+    /// A handle that keeps sending this session's updates after the request
+    /// this turn serves has returned: the live events of a session
+    /// `session/load` attached to (`specs/Cloud-Session-Event-Capture.md`
+    /// § Electron/CDP Attach & Live Observation Protocol). Not `Send`: it
+    /// lives on the connection's local task set.
+    pub fn updater(&self) -> SessionUpdater {
+        SessionUpdater {
             session_id: self.session_id.clone(),
-            update,
-            meta: None,
-        };
-        if let Err(error) = port.session_notification(notification).await {
-            tracing::warn!(?error, session = %self.session_id.0, "session/update not delivered");
+            port: self.port.clone(),
         }
     }
 
@@ -291,6 +310,33 @@ impl Turn {
         tokio::select! {
             _ = tokio::time::sleep(duration) => self.is_cancelled(),
             _ = wait_true(&mut cancel) => true,
+        }
+    }
+}
+
+/// See [`Turn::updater`].
+#[derive(Clone)]
+pub struct SessionUpdater {
+    session_id: SessionId,
+    port: Option<Rc<dyn ClientPort>>,
+}
+
+impl SessionUpdater {
+    /// The ACP session id the updates are for.
+    pub fn session_id(&self) -> &str {
+        &self.session_id.0
+    }
+
+    /// Sends one `session/update` (see [`Turn::update`]).
+    pub async fn update(&self, update: SessionUpdate) {
+        let Some(port) = &self.port else { return };
+        let notification = SessionNotification {
+            session_id: self.session_id.clone(),
+            update,
+            meta: None,
+        };
+        if let Err(error) = port.session_notification(notification).await {
+            tracing::warn!(?error, session = %self.session_id.0, "session/update not delivered");
         }
     }
 }
@@ -656,5 +702,10 @@ mod tests {
         assert_eq!(error.data.unwrap()["code"], "no_preflight");
         let error: Error = ProviderError::new(ErrorKind::AuthRequired, "login_expired", "x").into();
         assert_eq!(error.code, -32000);
+        assert!(error.data.unwrap().get("details").is_none());
+        let error: Error = ProviderError::new(ErrorKind::AuthRequired, "login_required", "x")
+            .with_details(json!({"handoff": {"kind": "cdp"}}))
+            .into();
+        assert_eq!(error.data.unwrap()["details"]["handoff"]["kind"], "cdp");
     }
 }

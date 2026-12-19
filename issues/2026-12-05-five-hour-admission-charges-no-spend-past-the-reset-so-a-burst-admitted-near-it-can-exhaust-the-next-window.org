@@ -67,3 +67,14 @@
   =git grep -n -i -E 'carry|carried|successor|next_window' 903a495b8a87 -- crates/ah-credentials/src/=
   finds no carry term in =admission.rs= (its only hit there, line 631, is a
   doc comment on reading content). Still not run.
+
+  2026-12-06, re-checked at =agents= =401229d95981= for spec-review batch
+  r31d001 (cluster account-selection-policy-s2), whose finding on the same
+  section held as stated and was recorded as a duplicate of this record:
+  =git grep -n -i "carry\|E_plus\|next_window\|successor" 401229d95981 -- crates/ah-credentials/src/admission.rs=
+  prints only line 631 (the doc comment on reading content), so =admit= still
+  has no carry term. The finding also proposed charging every later window a
+  session may outlive; an independent reader rejected that part: after the
+  reset the carried sessions are live sessions of the new window and are
+  tested through $E_i$, and a session spends at most $b_i W_5$ in any later
+  window, the quantity the carry test already charged. Still not run.
