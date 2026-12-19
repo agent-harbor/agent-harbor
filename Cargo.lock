@@ -2146,6 +2146,7 @@ dependencies = [
  "ah-domain-types",
  "ah-sandbox",
  "config-core",
+ "jsonschema 0.29.1",
  "libc",
  "schemars 0.8.22",
  "serde",

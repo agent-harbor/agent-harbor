@@ -935,6 +935,13 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `extension_setup_records`: each applied operation's before- and
 ///   after-values, and its revert or why it was left.
 ///
+/// Inbound agent policies (Inbound-Agent-Policies.md § "Data Model"; migration
+/// `20261217100000_inbound_agent_policies`): no hosted route reads or writes
+/// them yet, the policy routes coming with the configuration surface:
+///
+/// * `inbound_agent_policies`: each policy's match, template and version;
+/// * `inbound_session_audit`: each inbound event's resolution and session.
+///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
 /// `20261114000100_email_correspondence`), kept by the same server and no
@@ -1015,7 +1022,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 67] = [
+const UNSERVED_TENANT_TABLES: [&str; 69] = [
     "agents",
     "runtimes",
     "operations",
@@ -1070,6 +1077,8 @@ const UNSERVED_TENANT_TABLES: [&str; 67] = [
     "voice_endpoints",
     "extension_setup_plans",
     "extension_setup_records",
+    "inbound_agent_policies",
+    "inbound_session_audit",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
