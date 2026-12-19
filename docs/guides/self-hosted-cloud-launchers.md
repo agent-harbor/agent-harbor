@@ -18,14 +18,15 @@ engineering specification is
 Every launcher asks for an SSH public key and for the address range SSH is open
 to (there is no default: the hub never opens SSH to the world on its own), and
 opens TCP 80/443 and UDP 9443. After the VM boots, claim the hub from your
-workstation:
+workstation, at the name the hub's certificate covers: the public domain when
+you gave one, the hub's public address otherwise:
 
 ```bash
 # on the appliance (SSH in as the break-glass admin user)
 sudo ah server bootstrap-token
 
 # on your workstation: paste the token into a file only you can read
-ah login --server https://<address> --bootstrap-token-file <file>
+ah login --server https://<domain-or-address> --bootstrap-token-file <file>
 ```
 
 ## Launch buttons
@@ -130,6 +131,13 @@ terraform init && terraform apply \
 ```
 
 OpenTofu works the same with `tofu` in place of `terraform`.
+
+Every module's `hub_url` output is the URL to log in at: `https://` and the
+`public_domain` you set, or the hub's public address when you set none.
+
+```bash
+ah login --server "$(terraform output -raw hub_url)" --bootstrap-token-file <file>
+```
 
 ### Google Cloud with Infrastructure Manager
 

@@ -855,6 +855,16 @@ the step when the hub starts, so the hub's own run changes nothing: its units an
 All provider templates live under `packaging/cloud-launchers/` and are tested in CI for schema
 validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payload rendering.
 
+Every Terraform module has a `hub_url` output, the URL
+to log in at with `ah login --server`: `https://<public_domain>` when `public_domain` is set, and
+`https://<address>` otherwise. The address is the module's public-address output (`elastic_ip` on
+AWS, `external_ip` on GCP, `public_ip` on Azure, OCI, Hetzner and DigitalOcean), which is the
+address in both cases, because the domain's DNS record points at it. With a public domain the URL
+names what the ACME certificate covers (Mode 1); without one it names the address the internal CA's
+certificate carries (Mode 2). The OCI Resource Manager stack gives its module's `hub_url` as its own
+output.
+_Approved 2026-12-18 by ZK (Launchers M3 hub_url)._
+
 ### Recovering a hub onto a retained data volume
 
 The data volume outlives its instance and the launcher's own state (a deleted stack, a lost

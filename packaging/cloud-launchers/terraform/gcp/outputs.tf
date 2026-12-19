@@ -7,7 +7,8 @@ output "external_ip" {
 }
 
 output "hub_url" {
-  value = "https://${google_compute_address.hub.address}"
+  description = "URL to log in at: the name the hub's certificate covers, public_domain when set, the address otherwise."
+  value       = var.public_domain != "" ? "https://${var.public_domain}" : "https://${google_compute_address.hub.address}"
 }
 
 output "data_disk" {

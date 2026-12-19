@@ -7,7 +7,8 @@ output "public_ip" {
 }
 
 output "hub_url" {
-  value = "https://${oci_core_instance.hub.public_ip}"
+  description = "URL to log in at: the name the hub's certificate covers, public_domain when set, the address otherwise."
+  value       = var.public_domain != "" ? "https://${var.public_domain}" : "https://${oci_core_instance.hub.public_ip}"
 }
 
 output "data_volume" {

@@ -3167,6 +3167,133 @@ fn test_cloud_launcher_provider_minimums_are_the_validated_ones() {
     }
 }
 
+/// Each Terraform module's output that names the hub's public address, the
+/// one the operator points `public_domain`'s DNS record at.
+const ADDRESS_OUTPUTS: &[(&str, &str)] = &[
+    ("aws", "elastic_ip"),
+    ("gcp", "external_ip"),
+    ("azure", "public_ip"),
+    ("oci", "public_ip"),
+    ("hetzner", "public_ip"),
+    ("digitalocean", "public_ip"),
+];
+
+/// An HCL evaluation context in which `var.public_domain` is `public_domain`
+/// and the resource attribute `address_expr` reads (a plain traversal such as
+/// `aws_eip.hub.public_ip`) holds `address`. Only what the two outputs read is
+/// declared, so an output that reads anything else fails to evaluate.
+fn hub_url_context(
+    address_expr: &hcl::Expression,
+    address: &str,
+    public_domain: &str,
+) -> hcl::eval::Context<'static> {
+    let hcl::Expression::Traversal(t) = address_expr else {
+        panic!("the address output is not a resource attribute: {address_expr:?}");
+    };
+    let hcl::Expression::Variable(root) = &t.expr else {
+        panic!("the address output does not start at a resource type: {t:?}");
+    };
+    // Build the nested object from the leaf up: {hub = {public_ip = address}}.
+    let mut value = hcl::Value::from(address);
+    for op in t.operators.iter().rev() {
+        let hcl::TraversalOperator::GetAttr(name) = op else {
+            panic!("the address output uses an operator other than attribute access: {op:?}");
+        };
+        let mut obj = hcl::Map::new();
+        obj.insert(name.to_string(), value);
+        value = hcl::Value::Object(obj);
+    }
+    let mut ctx = hcl::eval::Context::new();
+    ctx.declare_var(root.to_string(), value);
+    let mut var = hcl::Map::new();
+    var.insert("public_domain".to_string(), hcl::Value::from(public_domain));
+    ctx.declare_var("var", hcl::Value::Object(var));
+    ctx
+}
+
+/// M3: every module's `hub_url` is the URL the hub's certificate covers,
+/// `https://<public_domain>` when it is set and `https://<address>` otherwise
+/// (spec § Provider-Specific 1-Click Launchers & IaC Modules, `hub_url`). The
+/// output expressions are evaluated with hcl-rs's evaluator, not compared as
+/// text, in both cases; the "not set" case uses the default `variables.tf`
+/// declares, so a module whose default stopped meaning "no domain" fails too.
+#[test]
+fn test_hub_url_names_the_public_domain_when_set() {
+    use hcl::eval::Evaluate;
+    const ADDRESS: &str = "203.0.113.7";
+    const DOMAIN: &str = "hub.example.com";
+    for &(cloud, address_output) in ADDRESS_OUTPUTS {
+        let outputs = tf::parse(&format!("terraform/{cloud}/outputs.tf"));
+        let variables = tf::parse(&format!("terraform/{cloud}/variables.tf"));
+        let default = tf::attr(
+            tf::labeled(&variables, "variable", &["public_domain"]).body(),
+            "default",
+        );
+        let hcl::Expression::String(default) = default else {
+            panic!("{cloud}: public_domain's default is not a string: {default:?}");
+        };
+        let address_expr = tf::attr(
+            tf::labeled(&outputs, "output", &[address_output]).body(),
+            "value",
+        );
+        let hub_url_expr = tf::attr(
+            tf::labeled(&outputs, "output", &["hub_url"]).body(),
+            "value",
+        );
+        let eval = |expr: &hcl::Expression, domain: &str| -> String {
+            let ctx = hub_url_context(address_expr, ADDRESS, domain);
+            match expr
+                .evaluate(&ctx)
+                .unwrap_or_else(|e| panic!("{cloud}: evaluating {expr:?}: {e}"))
+            {
+                hcl::Value::String(s) => s,
+                other => panic!("{cloud}: {expr:?} is not a string: {other:?}"),
+            }
+        };
+        assert_eq!(
+            eval(hub_url_expr, DOMAIN),
+            format!("https://{DOMAIN}"),
+            "{cloud}: hub_url with public_domain set"
+        );
+        assert_eq!(
+            eval(hub_url_expr, default),
+            format!("https://{ADDRESS}"),
+            "{cloud}: hub_url without public_domain (its default {default:?})"
+        );
+        // Control: the address output is the address whatever the domain.
+        for domain in [DOMAIN, default.as_str()] {
+            assert_eq!(
+                eval(address_expr, domain),
+                ADDRESS,
+                "{cloud}: {address_output} with public_domain {domain:?}"
+            );
+        }
+    }
+
+    // The OCI Resource Manager stack's root gives its module's `hub_url` as
+    // its own output (spec, same paragraph). Only `module.hub.hub_url` is
+    // declared, holding a sentinel, so a root output that reads anything else
+    // (another module output, a variable, a literal) fails to evaluate or
+    // returns something other than the sentinel.
+    const SENTINEL: &str = "sentinel://module.hub.hub_url";
+    let stack = tf::parse("oci/main.tf");
+    let stack_hub_url = tf::attr(tf::labeled(&stack, "output", &["hub_url"]).body(), "value");
+    let mut hub = hcl::Map::new();
+    hub.insert("hub_url".to_string(), hcl::Value::from(SENTINEL));
+    let mut module = hcl::Map::new();
+    module.insert("hub".to_string(), hcl::Value::Object(hub));
+    let mut ctx = hcl::eval::Context::new();
+    ctx.declare_var("module", hcl::Value::Object(module));
+    let got = stack_hub_url
+        .evaluate(&ctx)
+        .unwrap_or_else(|e| panic!("oci stack: evaluating hub_url {stack_hub_url:?}: {e}"));
+    assert_eq!(
+        got,
+        hcl::Value::from(SENTINEL),
+        "oci stack: hub_url is not module.hub.hub_url"
+    );
+}
+
 /// The command lines of a file as logical lines (backslash continuations
 /// joined). Comment lines are skipped unless `comments`, in which case their
 /// leading `#` is dropped (a command quoted in a YAML header comment).
