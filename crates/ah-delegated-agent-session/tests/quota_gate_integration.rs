@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ah_delegated_agent_session::audit_log_reaper::{ReaperSweepStats, run_for_tenant};
 use ah_delegated_agent_session::{
     BucketKind, EngagementDecision, EngagementGateway, EngagementRejectReason, InMemoryQuotaStore,
     InboundMetadata, OutboundDecision, OutboundDispatcher, OutboundReceipt, OutboundRejectReason,
@@ -698,4 +699,137 @@ fn sample_new_agent(org_id: &str, template_id: &str) -> NewDelegatedAgent {
         allow_lower_tier_sandbox: false,
         allow_wildcard_egress: false,
     }
+}
+
+// =====================================================================
+// 9. audit_log_reaper::run_for_tenant sweeps a whole tenant
+// =====================================================================
+
+/// Creates an agent of `org_id` with a 7-day audit retention window at
+/// `level`, holding `old` audit rows 60 days old plus one recent row.
+async fn seed_reaper_agent(
+    store: &DelegatedAgentsStore<'_>,
+    org_id: &str,
+    name: &str,
+    level: AuditLogLevel,
+    old: usize,
+) -> DelegatedAgent {
+    let template = store
+        .create_template(&NewWorkspaceTemplate {
+            org_id: org_id.into(),
+            name: format!("tpl-{name}"),
+            description: None,
+            components: vec![WorkspaceTemplateComponent::LiteralFile {
+                path: "AGENTS.md".into(),
+                content: "x".into(),
+                format: ContentFormat::Markdown,
+                mode: 0o644,
+            }],
+            ephemeral_dirs: vec![],
+            created_by_ah_user_id: "u".into(),
+        })
+        .await
+        .unwrap();
+    let mut new_agent = sample_new_agent(org_id, &template.id);
+    new_agent.name = name.into();
+    new_agent.audit_retention_days = 7;
+    new_agent.audit_log_level = level;
+    let agent = store.create_agent(&new_agent).await.unwrap();
+
+    let now = Utc::now();
+    let mut stamps = vec![now - chrono::Duration::days(60); old];
+    stamps.push(now);
+    for (row, ts) in stamps.into_iter().enumerate() {
+        store
+            .record_audit_log(&ah_local_db::NewAuditLogEntry {
+                delegated_agent_id: agent.id.clone(),
+                session_id: None,
+                ts,
+                kind: "outbound".into(),
+                payload: serde_json::json!({ "row": row }),
+                redactions_applied: None,
+            })
+            .await
+            .unwrap();
+    }
+    agent
+}
+
+/// Number of audit rows `agent_id` still has.
+async fn audit_rows(store: &DelegatedAgentsStore<'_>, agent_id: &str) -> usize {
+    let filter = ah_local_db::AuditLogFilter {
+        delegated_agent_id: agent_id.into(),
+        session_id: None,
+        since: None,
+        until: None,
+        kind: None,
+        limit: 100,
+        page_cursor: None,
+    };
+    store.list_audit_log(&filter).await.unwrap().entries.len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_log_reaper_sweeps_every_agent_of_the_tenant() {
+    let (db, _dir) = fresh_db().await;
+    let store = DelegatedAgentsStore::new(db.pool());
+    let full = seed_reaper_agent(&store, TENANT_A, "full", AuditLogLevel::FullTrace, 2).await;
+    let detailed =
+        seed_reaper_agent(&store, TENANT_A, "detailed", AuditLogLevel::Detailed, 1).await;
+    // Summary agents are left out: whether their expired rows are
+    // redacted in place or reaped is an open spec question (issue
+    // 2026-12-10-delegated-agent-audit-log-level-is-never-applied-...).
+    // Another tenant's agent is outside the sweep.
+    let other = seed_reaper_agent(&store, TENANT_B, "other", AuditLogLevel::FullTrace, 4).await;
+
+    let stats = run_for_tenant(db.pool(), TENANT_A, 7, Utc::now()).await.expect("sweep");
+
+    // The totals add up over every agent of the tenant: FullTrace and
+    // Detailed rows past retention are deleted.
+    assert_eq!(
+        stats,
+        ReaperSweepStats {
+            agents_visited: 2,
+            rows_deleted: 3,
+            rows_redacted: 0,
+            errors: 0,
+        }
+    );
+    assert_eq!(audit_rows(&store, &full.id).await, 1);
+    assert_eq!(audit_rows(&store, &detailed.id).await, 1);
+    assert_eq!(audit_rows(&store, &other.id).await, 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_log_reaper_counts_a_failed_agent_and_sweeps_the_rest() {
+    let (db, _dir) = fresh_db().await;
+    let store = DelegatedAgentsStore::new(db.pool());
+    let broken = seed_reaper_agent(&store, TENANT_A, "broken", AuditLogLevel::FullTrace, 1).await;
+    let healthy = seed_reaper_agent(&store, TENANT_A, "healthy", AuditLogLevel::FullTrace, 2).await;
+    // Every delete of the broken agent's rows fails, as on a corrupted row.
+    sqlx::query(&format!(
+        "CREATE TRIGGER reaper_test_failure BEFORE DELETE ON delegated_agent_audit_log \
+         WHEN OLD.delegated_agent_id = '{}' \
+         BEGIN SELECT RAISE(ABORT, 'injected prune failure'); END",
+        broken.id
+    ))
+    .execute(db.pool())
+    .await
+    .expect("install the failure trigger");
+
+    let stats = run_for_tenant(db.pool(), TENANT_A, 7, Utc::now())
+        .await
+        .expect("a per-agent failure must not abort the sweep");
+
+    assert_eq!(
+        stats,
+        ReaperSweepStats {
+            agents_visited: 2,
+            rows_deleted: 2,
+            rows_redacted: 0,
+            errors: 1,
+        }
+    );
+    assert_eq!(audit_rows(&store, &broken.id).await, 2);
+    assert_eq!(audit_rows(&store, &healthy.id).await, 1);
 }

@@ -2366,3 +2366,47 @@ async fn store_backed_draft_enqueuer_reports_its_tenant() {
     );
     assert_eq!(enqueuer.org_id(), TENANT);
 }
+
+/// `SessionReaper::run_once` reports how many sessions one sweep expired
+/// (the count the background loop logs), and a later sweep finds none.
+#[tokio::test]
+async fn reaper_run_once_reports_the_sessions_it_expired() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let past = Utc::now() - chrono::Duration::seconds(60);
+
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let key = format!("thread:mastodon:install-1:th-{i}");
+        let handle = h
+            .manager
+            .get_or_create_session(
+                &agent,
+                SessionLookupKey {
+                    delegated_agent_id: &agent.id,
+                    org_id: TENANT,
+                    scope_key: &key,
+                    provision_inputs: Some(inputs(&format!("th-{i}"))),
+                },
+            )
+            .await
+            .unwrap();
+        // Move the idle deadline into the past.
+        store.touch_session(&handle.session.id, past, past).await.unwrap();
+        ids.push(handle.session.id);
+    }
+
+    let reaper = SessionReaper::new(h.manager.clone());
+    assert_eq!(reaper.run_once().await, 2);
+    for id in &ids {
+        let session = store.get_session(id).await.unwrap().unwrap();
+        assert_eq!(session.state, SessionState::Expired);
+    }
+    assert_eq!(
+        reaper.run_once().await,
+        0,
+        "expired sessions are not reaped twice"
+    );
+}
