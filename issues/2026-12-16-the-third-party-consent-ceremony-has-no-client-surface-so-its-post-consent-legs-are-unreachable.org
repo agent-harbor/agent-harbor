@@ -10,6 +10,9 @@
 
 * Observed
 
+  *Read "The surface exists and is stubbed" at the foot first: this section's
+  claim that no client surface exists is too strong.*
+
   `POST /tp/{client_id}/consent/{tx}/assert` is implemented and tested against a
   real signed WebAuthn assertion, but *nothing in the product performs the
   ceremony that produces one*. Searched across the dev lane, the production
@@ -18,8 +21,10 @@
   - `ah-platform-dev-serve` serves the consent screen as a static
     `HtmlDocument` with *no* `<script>` anywhere in its surfaces, so the page
     never calls `navigator.credentials.get()`;
-  - `ah-platform-api` renders no consent HTML at all — it carries
-    `third_party/consent_copy.rs` (the text) and no page;
+  - `ah-platform-api` DOES render the page (see the correction above:
+    `authorization/consent_surface.rs`), with the form, the nonced script
+    element and the CSP already in place, and the script body left as a
+    comment;
   - the web UI's only `navigator.credentials.get` is
     `app/src/lib/passkey-sign-in.ts`, which is SIGN-IN.
     `components/platform/GrantManager.tsx` lists and revokes grants — its own
@@ -72,6 +77,33 @@
   - `platform/crates/ah-platform-dev-serve/tests/consent_assert_surface.rs`
     measures the surface with a genuine signature and passes, which is why the
     server side is not in question here.
+
+* The surface exists and is stubbed, not absent — corrected 2026-12-16 (second pass)
+
+  The title and the "Observed" section below overstate this. They were written
+  from a search of `ah-platform-dev-serve`'s own files, which carry no
+  `<script>` — but the lane does not render the page. The PRODUCTION library
+  does, and the lane forwards it verbatim:
+  `ah_platform_api::third_party::authorization::consent_surface::render_consent_surface`,
+  1023 lines.
+
+  That renderer emits the whole scaffolding of the ceremony:
+
+  #+begin_example
+  <form method="post" action="/tp/{client}/consent/{tx}/assert">
+  <button type="submit">Authorize</button></form>
+  <script nonce="{nonce}">/* WebAuthn user verification on this origin */</script>
+  #+end_example
+
+  So the form, its action, the script element and its CSP nonce are all present
+  and correct — the CSP admits script "by the nonce, never by `'self'`" — and
+  the script's BODY is a placeholder comment. The gap is one function body in a
+  surface that otherwise exists, not a missing surface.
+
+  Everything below still holds in substance: no ceremony runs, `consent/assert`
+  gets no assertion, and the post-consent legs are unreachable. But the fix is
+  far narrower than the title suggests, and a reader who believed the title
+  would go looking for a page to build.
 
 * The owner is already specified — corrected 2026-12-16
 
