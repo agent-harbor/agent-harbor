@@ -1,0 +1,35 @@
+#+TITLE: The cargo-test-catalog walk reads the removed bins/ directory, and its prebuild setup is refused by the focused-build guard
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agents @ f79b2f15fa
+  :area: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs (=discover_root_pgcrypto_mutation_targets=, =collect_rust_files=, =prebuild_nested_cargo_catalog_targets=); scripts/focused_test_targets.py
+  :END:
+
+* Observed
+
+  1. =discover_root_pgcrypto_mutation_targets= walks
+     =for directory in ["bins", "crates", "tests"]= and hands each to
+     =collect_rust_files=, which panics when =read_dir= fails. The
+     =bins/= directory was removed by 646d160f85 (CENV-M10), so
+     =e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=
+     panics with "failed to read …/bins" before it checks anything.
+
+  2. The test binary's nextest setup script,
+     =prebuild-nested-cargo-catalog-targets=
+     (=scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh=, which runs
+     the ignored =prebuild_nested_cargo_catalog_targets=), is refused by the
+     focused-build guard (=scripts/focused_test_targets.py=) unless
+     =AH_ALLOW_FULL_PACKAGE_BUILD=1= is set, so a focused run of the binary
+     needs that variable.
+
+* Expected
+
+  The catalog walk covers the source directories that exist, so the
+  authority-group test checks the nextest configuration instead of
+  panicking; a directory that no longer exists is not an error, or is
+  removed from the list. The binary's own setup script runs under the
+  focused-build guard without an override, or the override it needs is
+  documented beside the test.

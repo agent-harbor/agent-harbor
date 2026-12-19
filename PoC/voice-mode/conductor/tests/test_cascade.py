@@ -27,17 +27,21 @@ PCM_PER_CHAR = 480  # bytes of 24 kHz PCM16 the TTS stub returns per character (
 
 class Stubs:
     def __init__(self, heard="What failed?", reply="It was the test step. Let me check the rest.",
-                 tts_delay=0.0, chat_delay=0.0, sample=b"\x01\x00", chat_failures=0):
+                 tts_delay=0.0, chat_delay=0.0, sample=b"\x01\x00", chat_failures=0, stt_failures=0):
         """`sample`: the one 16-bit sample the TTS stub repeats; a loud one (b"\x00\x40")
         is audible to the conductor (its --audible-rms), the default is not."""
         self.heard, self.reply, self.sample = heard, reply, sample
         self.chat_failures = chat_failures  # the first N chat requests answer 500
+        self.stt_failures = stt_failures  # the first N transcription requests answer 503
         self.tts_delay, self.chat_delay = tts_delay, chat_delay
         self.stt_bodies, self.chat_bodies, self.tts_texts = [], [], []
 
     async def stt(self, request):
         data = await request.post()
         self.stt_bodies.append({k: (v if isinstance(v, str) else "<file>") for k, v in data.items()})
+        if self.stt_failures > 0:
+            self.stt_failures -= 1
+            return web.Response(status=503, text="speech service unavailable")
         return web.json_response({"text": self.heard})
 
     async def chat(self, request):

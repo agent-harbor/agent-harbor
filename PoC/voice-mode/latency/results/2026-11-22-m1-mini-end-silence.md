@@ -14,7 +14,7 @@ Threshold (pre-registered; approved 2026-11-22 by Zahary Karadjov): end_silence_
 
 **Picked: end_silence_ms = 1500** (smallest value with at most 1 early read-back(s) over the 44 turn-corpus pauses).
 
-Dictation corpus at the pick: 64/80 early read-backs (rate 0.800; the rule's rate on the turn corpus is 0.023). **It disagrees**: its own smallest value within that rate is none of the swept values. It does not change the pick.
+Dictation corpus at the pick: 64/80 early read-backs (rate 0.800; the rule allows at most a rate of 0.023 on the turn corpus). **It disagrees**: its own smallest value within that rate is none of the swept values. It does not change the pick.
 
 ## Early read-backs and extra wait per value
 

@@ -2453,7 +2453,8 @@ zero imposes nothing.
 supply: it keeps today's behavior for the account, and the reserve is computed on `granted`
 accounts only (conservative for the model, neutral for the others). A model with no `granted`
 account, no calibrated capacity ([Capacity units](#mas-forecast)) or no usable forecast has no
-plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note.
+plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note; the
+status surfaces report such a model as unplanned ([Observability](#mas-integration)), never as protected.
 
 _Research flag (2026-10-25, [C2, C3](#mas-research)): the map's `access` cannot say that a model is
 reachable only by paying usage credits (Claude Fable and the 1M-token context, by plan and seat) or
@@ -4600,7 +4601,10 @@ above, so a switching non-pinned session avoids holders.
 the pool, the hold per account and the floor, days to the next checkpoint, the cover $N_a$, the
 forecast $Q_{p50}/Q_{p90}$ against the demand so far this window, `confidence`, plan age, mode, and
 the last decisions (`ReserveProtected` and `ReserveBreached` counts), and `reserve_infeasible`
-or `reserve_underfunded` (holds drained below the floor by bound sessions) when raised. Metrics:
+or `reserve_underfunded` (holds drained below the floor by bound sessions) when raised. A scarce
+model with no plan is shown as `unplanned`, with the inputs it lacks (no `granted` account, no
+calibrated capacity, no usable forecast) and its pool, so its access is never shown as protected
+(`MAS-AREQ1`). Metrics:
 forecast coverage and pinball loss per model, breaches per day, and `model_cut_off` events (the
 outcome that `MAS-AREQ1` forbids). Audit events `reserve_plan_computed`, `reserve_hold_applied`,
 `reserve_breached` and `reserve_infeasible` carry model id, account id, amounts and plan epoch,
@@ -6560,7 +6564,11 @@ taken ahead of, the decisions OD-5 (admission on the binding window of 24 hours 
    - `ah accounts rotate`'s pick (`pick_claude_account`) ranks it on the same terms and reports
      its 5-hour state, not the superseded share.
 5. **Present and unknown.** `present`, and `unknown` with either reason (`no_evidence`,
-   `signals_disagree`), read exactly as before AL48 (row 1 of the decision table).
+   `signals_disagree`), read exactly as before AL48 (row 1 of the decision table), with one
+   exception at the admission stage: an `unknown` account that reports no window of 24 hours or
+   less, read or not, and has a weekly reading is gated on its weekly window (`MAS-INV31`,
+   [Weekly-window admission](#mas-weekly-admission)). An `unknown` account that reports a 5-hour
+   window keeps the 5-hour gate even while that window is unread.
 
 <a id="al48-sel-decisions"></a>
 
