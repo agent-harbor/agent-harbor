@@ -3678,8 +3678,10 @@ Serves: AAH-AREQ6. _Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expecta
 
 A session that makes no edit for `[anti_halting.edit_drought] after` (default 15 minutes)
 wakes its Manager with a "stalled task" wake
-([Manager-Agent.md § Triggers](Manager-Agent.md#triggers)). It is never an operator inbox
-item, and it never reaches the agent itself. It fires only while the session is not
+([Manager-Agent.md § Triggers](Manager-Agent.md#triggers)). For a session with a Manager it is
+never an operator inbox item; a session without one raises it in the operator's inbox
+([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)). It
+never reaches the agent itself. It fires only while the session is not
 waiting on the operator.
 
 - **An edit** is a successful file-edit tool call of the agent's (the progress counter of
@@ -3694,7 +3696,7 @@ waiting on the operator.
   2026-12-11), 99 of 537 sessions (18%) had a stretch of working time over two hours
   without an edit (a lower bound: edits there were counted from edit tools and a few shell
   forms), most of them monitoring and manager sessions. The operator set the first
-  notification at 15 minutes.
+  notification at 15 minutes, and confirmed it on 2026-12-19. _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._
 
 ```toml
 [anti_halting.edit_drought]

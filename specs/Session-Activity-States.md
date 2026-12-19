@@ -1794,19 +1794,29 @@ _Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T1
 keeps the session `waiting_on_background` until it fires (its delay is at
 most an hour), and the card says when.
 
-☐ **Pending, asked of the operator 2026-12-19:** wakeup turns that do not
-progress. On the corpus of NI-OD1, 31% of consecutive turns that a wakeup or
+☐ **Wakeup turns that do not progress.** _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._ On the corpus of NI-OD1, 31% of consecutive turns that a wakeup or
 a loop re-injection started (2,914 of 9,468) end with a report that repeats
 the previous one, and the operator answered 1% of them; 3,674 turn ends ask
 the operator in prose with no interactive question, and the operator
-answered 24%. The proposal: each such turn signals the session's Manager,
-whose decision agent (Claude Haiku 5.5, a fixed prompt, about $0.002 a
-check) reads the last turns and answers `waiting_on_operator` (raised to the
-inbox with its question), `stuck` (the Manager's) or `working` (dropped).
+answered 24%. Each such turn is an attention signal for the session's
+Manager, which already looks into a stalled session: a stall or halt wakes
+the session's Manager ([Manager-Agent.md § Triggers](Manager-Agent.md#triggers)),
+and the event fork it wakes investigates
+([FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+In front of that fork sits an optional, cheap pre-filter: a decision agent
+(Claude Haiku 5.5, a fixed prompt, about $0.002 a check) reads the last
+turns and answers `waiting_on_operator`, `stuck` or `working`. A `working`
+signal is dropped; the others wake the fork, the pre-filter's answer
+attached. The pre-filter decides only whether the fork is woken, never what
+is done: raising the session to the inbox is the fork's decision. It is
+turned on and off with `[manager.attention_pre_filter] enabled`; with it off,
+every attention signal wakes the fork. The operator (2026-12-19): "We can
+try this. Doesn't the spec already say that a manager fork would look into
+such sessions? I guess this may be an optional cheap pre-filter".
 
-☐ **Pending, asked of the operator 2026-12-19:** where the Manager's signals
-go for a session that has no Manager (the edit drought, `expect_input_by`
-and the attention signals above): nowhere, or the operator's inbox.
+☐ **A session without a Manager.** _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._ Its edit drought and
+its attention signals go to the operator's inbox, as an item of the session;
+with the pre-filter on, a `working` signal is dropped there too.
 
 ### NI-OD3: A bound on unobservable background work
 

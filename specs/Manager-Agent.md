@@ -1449,8 +1449,8 @@ passed `expect_input_by` are "stalled task" wakes (§ Triggers).
   measures that will be active during the session".
 - _Observed by:_ ☐ the expectations tests of NI-M10
   ([Needs-Input-Classifier milestones](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org)).
-- ☐ _Pending, asked of the operator 2026-12-19:_ where these wakes go for a session that
-  has no Manager
+- _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._ A session that has no Manager raises its edit drought in the
+  operator's inbox
   ([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)).
 - ☐ _Pending, not yet put to the operator:_ that each expectation is recorded in the
   Manager's journal; that a monitoring session, which makes no edits by design, is
