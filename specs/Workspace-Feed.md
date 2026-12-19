@@ -37,7 +37,9 @@ The wide feed is derived from facts the substrate records, not a new reporting
 obligation on other agents:
 
 - **sessions**: started, finished, slow, stalled, cancelled — the notification channel's
-  own kinds, plus the ones too routine to admit there;
+  own kinds, plus the ones too routine to admit there; ☐ and the hub's two Manager
+  wakes, `session.edit_drought` and `session.input_overdue` (_Approved 2026-12-19
+  by ZK (NI wake delivery)._; [Manager-Agent.md § Triggers](Manager-Agent.md#triggers));
 - **version control**: commits landing on tracked branches, branches created and
   merged, pushes;
 - **issues**: a file appearing in or disappearing from `issues/` (see

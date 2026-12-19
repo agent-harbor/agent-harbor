@@ -1436,7 +1436,8 @@ A Manager sets three expectations on a session it manages:
   [edit-drought detector](Agent-Anti-Halting.md#edit-drought-detector) is off for this
   session.
 - `expect_input_by <time>`: wake the Manager if the session has neither asked anything
-  nor finished by that time. It is a Manager wake, never an inbox item.
+  nor finished by that time. For a session with a Manager it is a Manager wake, never an
+  inbox item.
 
 Each is set through the REST API and `ah session expect ...`, shown on the session card,
 and cleared when the session ends. An edit drought and a
@@ -1449,9 +1450,11 @@ passed `expect_input_by` are "stalled task" wakes (§ Triggers).
   measures that will be active during the session".
 - _Observed by:_ ☐ the expectations tests of NI-M10
   ([Needs-Input-Classifier milestones](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org)).
-- ☐ _Pending, asked of the operator 2026-12-19:_ where these wakes go for a session that
-  has no Manager
-  ([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)).
+- _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._ A session that has no Manager raises its edit drought in the
+  operator's inbox
+  ([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)),
+  and its passed `expect_input_by` too, which only the operator's credentials set on such a
+  session. _Manager decision 2026-12-19, open to the operator's veto._
 - ☐ _Pending, not yet put to the operator:_ that each expectation is recorded in the
   Manager's journal; that a monitoring session, which makes no edits by design, is
   launched with `edit_drought off`; and whether the expectations survive a relaunch of the
@@ -3520,6 +3523,24 @@ deliver it to): unread routine events are delivered together, once per cache lif
 and an event of a kind listed as immediate above is delivered at once together with
 every other unread event. A fallback wake with nothing unread and no outstanding
 decision is skipped rather than delivered.
+
+☐ **How the edit drought and an overdue `expect_input_by` reach the Manager**
+(_Approved 2026-12-19 by ZK (NI wake delivery)._). Both are recorded as events of the
+workspace feed's session class, `session.edit_drought` and `session.input_overdue`
+([Workspace-Feed.md § What the feed carries](Workspace-Feed.md#what-the-feed-carries)).
+Each carries the feed event's own fields (its class and kind, the session ID as its
+artifact, the time the hub observed it), the Manager it is for, and its evidence: for
+an edit drought, the time of the session's last edit and the foreground command it
+runs; for an overdue session, its `expect_input_by` time. They take their place in the
+one workspace-ordered log beside commits and the Manager's journal items, and reach the
+Manager's baseline on its `ah agent notifications` stream as every feed event does, so
+no channel of their own is needed. Unlike a commit or a journal item, a wake is not
+news fed into the baseline. Both kinds are immediate fork triggers in the table above:
+when the stream delivers one, the baseline's host forks it between two notifications,
+with the wake as the fork's event prompt, and what the fork decides reaches later
+seeds as the journal entry it writes. The wake itself is never fed into the baseline.
+This relies on the baseline host forking between two notifications, which is itself
+still pending.
 
 ### Abstract `HeartbeatPolicy` Trait
 
