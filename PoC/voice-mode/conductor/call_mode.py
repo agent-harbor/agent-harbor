@@ -888,7 +888,7 @@ class CallConductor(Conductor):
                 self.emit({"type": "timing", "turn": 0, "what": "opening",
                            "secs": round(event["t"] - self.opening_from, 3),
                            "prepared": self._opening_was_prepared})
-                self._opening_was_prepared = False  # a later item's opening is made when it comes
+                self._opening_was_prepared = False  # the long arm's next opening is made when it comes
             elif kind in ("reply", "note"):
                 eos = (self.turns.get(turn) or {}).get("eos")
                 if eos:
