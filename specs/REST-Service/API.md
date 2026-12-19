@@ -892,9 +892,12 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   request names (its `Host` header, or the request target's authority under
   HTTP/2) before anything else: the REST listener, its TLS listener, the
   daemon's token-only session listener and the ACP WebSocket gateway. It
-  answers only a host that names it: an IP literal, `localhost` or a name
-  under `.localhost`, this machine's host name, the host of the configured
-  public base URL or canonical origin, the hosted front door's
+  answers only a host that names it: an IP literal, exactly `localhost` (a
+  name under it only when listed: not every browser or resolver keeps those
+  off DNS), this machine's host name on a request that came over the
+  server's own TLS (over plain HTTP a search domain or an outside resolver
+  could give that name to a page), the host of the configured public base
+  URL or canonical origin, the hosted front door's
   origin-ingress hosts (`AH_FRONT_DOOR_ORIGIN_HOSTS`), a name in
   `AH_TLS_SANS` (the names the hub's certificate covers), or a name listed
   in `AH_DAEMON_ALLOWED_HOSTS` (comma-separated). Any other host is answered
@@ -913,6 +916,41 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   request and its front door owns its host policy, so it does not apply
   this check. The metrics listener (`--metrics-listen`), which serves
   read-only counters to a collector, does not check the host.
+- **Origin**: every listener of the REST server (its REST and TLS
+  listeners, the daemon's session listener and the ACP gateway) in every
+  deployment (a WebUI cookie is an ambient credential in each) refuses,
+  with `403 Forbidden`, a request a
+  browser page of another origin sent that changes state (any method but
+  `GET`, `HEAD` and `OPTIONS`), upgrades to a WebSocket, asks for an event
+  stream, or is a `GET` with a side effect (a delivery operation marked
+  retrieved, the AREQ ledger recomputed, a chat integration's install flow
+  started). "Another origin" is any `Origin` but the request host's own
+  (over `http` or `https`, whatever scheme the listener itself serves, so
+  that a daemon behind a TLS-terminating proxy without a configured public
+  URL keeps its WebUI), the configured public base URL's and canonical
+  origin and those listed in `AH_DAEMON_ALLOWED_ORIGINS` (comma-separated);
+  `Origin: null`, which a sandboxed frame or a `file:`
+  or `data:` page sends, is always another origin. A request without
+  `Origin` whose `Sec-Fetch-Site` is `cross-site` or `same-site` (a
+  top-level navigation from another site sends no `Origin`) counts as one
+  too. A request with neither header is not a browser's (the CLI, the TUI,
+  an SDK, a server) and is not refused for it. Exempt are the routes that
+  authenticate a cross-site browser caller themselves: the browser-handoff
+  view's WebSocket (its sandboxed page sends `Origin: null` with a ticket)
+  and the SAML assertion consumer. CORS answers a preflight only from the
+  origins this check accepts; a server started with `--cors` (a development
+  and test switch, which the WebUI development server needs) also accepts
+  any loopback origin, never any origin, and a server without it accepts no
+  other loopback origin. As a
+  second wall, every route that parses a raw body as JSON (task creation
+  first) refuses a state-changing request whose body's media type is not
+  `application/json` or `application/*+json` with
+  `415 Unsupported Media Type`, whatever its origin and whether or not the
+  request declares its body's length, so no cross-site form or
+  `text/plain` POST reaches them. A
+  side-effecting `GET`'s query is read decoded, as its route reads it. The
+  checks are the shared `ah-http-guard` crate's, applied by those
+  listeners.
 - **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
@@ -2474,12 +2512,51 @@ session, obligation, workspace or process:
 }
 ```
 
+_Manager decision 2026-12-19, open to the operator's veto._ With
+`supervision.retain-one-off-keys` off, a locked vault does not refuse the
+creation: the key will not be held, so the task is created and the response
+warns `one-off-key-retention-disabled`.
+
 _Operator decision 2026-12-10._ On a device with no vault, or with
 `supervision.retain-one-off-keys` off, the task is created without retaining
 the key, and the `201 Created` response carries a warning that the session
-cannot recover unattended. The warning's shape (proposed: a `warnings` array
-of `{ "code": "one-off-key-not-retained", "message" }`) is pending the
-operator's review.
+cannot recover unattended.
+
+_Operator decisions 2026-12-18._ The warning is an entry of the response's
+`warnings` array:
+
+- `warnings` (optional): array of `{ "code", "message" }`. `code` is
+  `one-off-key-not-retained` on a device with no vault, and
+  `one-off-key-retention-disabled` when `supervision.retain-one-off-keys` is
+  off; `message` is a sentence for the user.
+
+_Manager decisions 2026-12-19, open to the operator's veto._ The body leaves
+out `warnings` when there is nothing to warn about, so a creation with no
+one-off-key warning gets the body without the field. On a device with no
+vault and with `supervision.retain-one-off-keys` off, the only warning is
+`one-off-key-retention-disabled`, not `one-off-key-not-retained`.
+
+```json
+{
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+  "status": "queued",
+  "warnings": [
+    {
+      "code": "one-off-key-not-retained",
+      "message": "This device has no vault, so the session's one-off key is not held for recovery. The session cannot recover unattended."
+    }
+  ],
+  "links": {
+    "self": "/api/v1/sessions/01HVZ6K9T1...",
+    "events": "/api/v1/sessions/01HVZ6K9T1.../events",
+    "logs": "/api/v1/sessions/01HVZ6K9T1.../logs"
+  }
+}
+```
+
+A supervised launch's `SupervisedLaunchReply` carries the same warnings to
+the CLI, which prints each on stderr.
 
 #### Create Task / Session: the Manager's baseline conversation
 

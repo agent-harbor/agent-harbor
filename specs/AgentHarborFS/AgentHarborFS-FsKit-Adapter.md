@@ -88,6 +88,10 @@ Each operation runs under the identity of the process that made it ([AgentHarbor
 - The identity comes from FSKit's per-call `FSAuditToken`: `pid`, `pidversion`, `euid` and `egid`, with the process's supplementary groups. A token that cannot be read counts as no token.
 - The adapter registers the identity with the core without parent or branch inheritance (the branch comes from the path, § Branch Directory Model), and caches the registration under `(pid, pidversion)`, so a later process that reuses the PID is registered again.
 
+### Open Calls Belong to Their Caller
+
+An open is bound to the process that made it. A read or write is served for the process that makes the call, under that process's own identity and with the access mode it asked for; it is never served through an open that another process made, and a close ends only an open of the closing process. This is required behaviour of the adapter (SEC-984).
+
 ### Branch Directory Model
 
 The FSKit adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md)):

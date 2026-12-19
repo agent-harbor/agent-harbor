@@ -298,9 +298,16 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     // from `AH_USER_CONFIG_LOCATION`.
     KeyScopeEntry::host("user-config-location").admitting("AH_USER_CONFIG_LOCATION"),
     // The per-user daemon's own settings.
+    // The Active Proxy question rewrite (specs/Active-Proxy.md): read only from
+    // the host's own files, never from a repository, workspace or database layer.
+    KeyScopeEntry::host("active-proxy"),
     KeyScopeEntry::host("daemon"),
     KeyScopeEntry::host("daemon.idle-timeout-secs")
         .admitting("`ah server start --idle-timeout` flag"),
+    // Inbound agent policies set the posture of the sessions inbound
+    // messages start, which no repository chooses for itself
+    // (`specs/Inbound-Agent-Policies.md` § "Which layers define policies").
+    KeyScopeEntry::host("inbound_policy").org_scoped(),
     // The daemon's fleet balance model (Fleet-Balance/Balance-Model.md): one
     // balance per organization over every repository on the host, read from
     // the host layers including the daemon's environment.

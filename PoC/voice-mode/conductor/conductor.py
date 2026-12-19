@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""The conductor: runs the user's conversation with a speech-to-speech talker
-while the brain (an agent) thinks in parallel. See README.md and
-../conductor-design.md.
+"""The conductor: runs the user's conversation with a talker while the brain (an
+agent) thinks in parallel. See README.md and ../conductor-design.md.
 
-    mic ─► VAD + Smart Turn ─┬─► talker (Realtime WS) ─────────────► speaker
+The talker is the cascade (Whisper -> chat model -> Kokoro, cascade.CascadedTalker) by
+default, as for calls (Voice-Channel.md, the engine's talkers and its default; the
+operator after window 4b, 2026-11-28); a Realtime speech-to-speech talker such as
+MiniCPM-o (ws://...) is selectable and experimental, and so are the cloud ones.
+
+    mic ─► VAD + Smart Turn ─┬─► talker ───────────────────────────► speaker
                              │     ▲ brain notes   │ what it said
                              └─► STT ─► brain ◄────┘
 
@@ -42,6 +46,10 @@ CACHE = Path(os.environ.get("CONDUCTOR_CACHE", Path.home() / ".cache/agent-harbo
 # TALKER_INSTRUCTIONS lives in talker_prompts.py (standard library only), with
 # the call-brief variant; conductor.TALKER_INSTRUCTIONS still names it.
 
+DEFAULT_LLM_URL = "http://127.0.0.1:8080/v1"  # the cascade's chat model on this host (llama.cpp's server)
+DEFAULT_TTS_URL = "http://127.0.0.1:8772/v1"  # the cascade's Kokoro service on this host
+CASCADE_VOICE = "af_heart"
+
 SCREEN_CONTEXT = ("\n\nWhat is on the user's screen right now (a summary; refer to it when the user asks "
                   "about what they are looking at):\n{text}")
 CONTEXT_UPDATE = "[screen update] What is on the user's screen now:\n{text}"
@@ -52,13 +60,20 @@ def parse_args(argv=None):
     ap.add_argument("--config", help="TOML file whose keys are these options (dashes or underscores); "
                                      "flags given on the command line win")
     g = ap.add_argument_group("parts")
-    g.add_argument("--talker", default="ws://127.0.0.1:8770",
-                   help="ws://host:port (a Realtime-subset talker server), openai, or gemini (default %(default)s)")
+    g.add_argument("--talker", default="cascade",
+                   help="cascade (the default: --stt, --llm and --tts in a pipeline), ws://host:port (a "
+                        "Realtime-subset talker such as MiniCPM-o speech-to-speech; experimental), openai, or gemini")
+    g.add_argument("--llm", default=os.environ.get("VOICE_LLM_URL", DEFAULT_LLM_URL),
+                   help="the cascade's chat model, an OpenAI-compatible base URL: $VOICE_LLM_URL, else %(default)s")
+    g.add_argument("--llm-model", default="local-default", help="the cascade's chat model name (default %(default)s)")
+    g.add_argument("--tts", default=os.environ.get("VOICE_TTS_URL", DEFAULT_TTS_URL),
+                   help="the cascade's speech service (Kokoro), an OpenAI-compatible base URL: $VOICE_TTS_URL, "
+                        "else %(default)s")
     g.add_argument("--talker-dialect", choices=["subset", "ga"], default="subset",
                    help="Realtime dialect of a ws:// talker: subset (ours) or ga (OpenAI's current API)")
     g.add_argument("--talker-model", help="openai: Realtime model (gpt-realtime); gemini: Live model")
     g.add_argument("--openai-url", help="talk the OpenAI dialect to this URL instead of api.openai.com (testing)")
-    g.add_argument("--voice", help="talker voice name")
+    g.add_argument("--voice", help="talker voice name (the cascade's Kokoro voice: af_heart unless given)")
     g.add_argument("--talker-prefill", choices=["incremental", "commit"],
                    help="our talker only: session.x_prefill, when it prefills the user's audio (as it arrives, "
                         "or all at once on commit); the talker echoes it in session.updated when supported")
@@ -1346,8 +1361,25 @@ class Conductor:
         print(f"Peak RSS {rss:.0f} MiB; CPU {ru.ru_utime + ru.ru_stime:.1f} s over {wall:.1f} s wall", flush=True)
 
 
-async def run(args):
+def build_talker(args, instructions):
+    """The talker --talker names, constructed but not connected: the cascade by default
+    (its STT is --stt when that is a URL, else $VOICE_STT_URL, else the local speech
+    service, since the cascade transcribes over HTTP), or talkers.make_talker's."""
+    if args.talker == "cascade":
+        from cascade import CascadedTalker
+        from stt import DEFAULT_SPEECH_URL
+
+        stt_url = (args.stt if args.stt.startswith(("http://", "https://"))
+                   else os.environ.get("VOICE_STT_URL") or DEFAULT_SPEECH_URL)
+        return CascadedTalker(stt_url=stt_url, stt_model=args.stt_model, llm_url=args.llm, llm_model=args.llm_model,
+                              tts_url=args.tts, voice=args.voice or CASCADE_VOICE, instructions=instructions)
     from talkers import make_talker
+
+    return make_talker(args.talker, instructions=instructions, voice=args.voice, dialect=args.talker_dialect,
+                       openai_url=args.openai_url, model=args.talker_model, prefill=args.talker_prefill)
+
+
+async def run(args):
     from stt import make_stt
     from turns import TurnDetector
 
@@ -1358,8 +1390,7 @@ async def run(args):
     if context:
         instructions += SCREEN_CONTEXT.format(text=context)
     update_text = Path(args.context_update).read_text() if args.context_update else ""
-    talker = make_talker(args.talker, instructions=instructions, voice=args.voice, dialect=args.talker_dialect,
-                         openai_url=args.openai_url, model=args.talker_model, prefill=args.talker_prefill)
+    talker = build_talker(args, instructions)
     stt = make_stt(args.stt, args.stt_model)
     brain = None if args.brain == "none" else BrainClient(args.brain, args.name)
     if brain is not None and not await brain.check():

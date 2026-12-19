@@ -61,6 +61,33 @@ The following metadata is embedded at compile time via `build.rs`:
 | `BUILD_PROFILE`   | Cargo build profile                                                 | `debug`/`release`   |
 | `BUILD_TIMESTAMP` | Build date (YYYY-MM-DD)                                             | `2026-02-18`        |
 
+### Build info metric
+
+Every Agent Harbor component that serves Prometheus metrics reports the build
+it runs as one gauge sample, always `1`, so a dashboard can mark the moment a
+host moved to another build:
+
+| Component       | Series                                          | Where                                        |
+| --------------- | ----------------------------------------------- | -------------------------------------------- |
+| hub             | `ah_hub_build_info{version}`                    | the `--metrics-listen` listener              |
+| per-user daemon | `ah_build_info{component="daemon", version}`    | `GET /metrics` on its REST listener          |
+| LLM proxy       | `ah_build_info{component="llm-proxy", version}` | the proxy's `/metrics` (both admin surfaces) |
+
+The `version` label of a packaged (release-channel) build is the workspace
+version (`0.6.29`): a packaged build embeds no commit, and every fleet build
+bumps the version instead, so each pin reports its own value. A Nix dev build
+of a committed tree appends `+` and the first 12 hex digits of its commit
+(`0.6.29+0123456789ab`), from `AH_BUILD_SOURCE_REVISION`, which only the dev
+outputs set (to the flake's `self.rev`); the build fails when it is set to
+anything but a full lowercase git commit hash. A Cargo build, or a build of an
+uncommitted tree, reports the bare workspace version. The label never carries the build channel or the checkout
+id: those stay in `--version`, the PID file and the handshake.
+
+The daemon's `GET /metrics` route exists only on a server that names its
+component (`ServerConfig::build_info_component`, set by the per-user daemon);
+it needs no credential, like `/version`, and answers that one series. A hub
+does not serve it on its REST listener.
+
 ### Reproducible Builds
 
 When `SOURCE_DATE_EPOCH` is set (e.g., by Nix), the build timestamp uses that value

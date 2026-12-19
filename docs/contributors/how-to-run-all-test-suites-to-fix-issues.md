@@ -365,20 +365,11 @@ permanent spinner. The `just` target boots its own Storybook on port
 6099, waits for readiness, runs the suite, and kills the server on exit. Pass
 `--junit` for JUnit XML.
 
-This is the **only suite that exercises `webui/shared/dist`**, and that makes
-it worth running by hand even though nothing gates on it. Every other WebUI
-config — `webui/app/app.config.ts`, `webui/app/vitest.config.ts`,
-`webui/app/.storybook/main.ts` — aliases `@agent-harbor/webui-shared` to
-`webui/shared/src`, so unit, scenario, and E2E tests compile the shared package
-from source and are blind by construction to defects in its published build
-output. A concrete instance: `webui/shared/vite.config.ts` once lacked
-`vite-plugin-solid-svg`, so the `?component-solid` glob query in
-`Icon/iconsSources.ts` went unrecognized and every icon in `dist` was emitted as
-a `data:image/svg+xml,…` string rather than a component. Rendering one through
-`<Dynamic component={...}>` calls `document.createElement` with that string,
-which throws `The tag name provided (...) is not a valid name`. With the bug
-present the story suite reports **100 failed tests across 11 suites**; unit,
-scenario, and the app build all stay green.
+It renders every story, so it catches defects that unit and scenario tests do
+not reach. Like the other WebUI configs (`webui/app/app.config.ts`,
+`webui/app/vitest.config.ts`), `webui/app/.storybook/main.ts` aliases
+`@agent-harbor/webui-shared` to `webui/shared/src`: no WebUI suite renders the
+shared package's published `dist` output.
 
 It runs in CI as the required `storybook-tests` job in `webui-tests.yml`, and
 is part of `just webui-test-all`.
@@ -793,8 +784,7 @@ and nobody else can fetch it. Check out the intended (published) revision in
   `ah-rest-server::platform_submodule_api_surface_stays_in_sync` passes.
 - `just webui-test-unit`, `just webui-test-scenario`, and the E2E suite pass
   for product reasons (not via `continue-on-error`).
-- `just webui-test-storybook` passes — it is the only suite that renders the
-  shared package's published `dist` output, and it is a required CI job.
+- `just webui-test-storybook` passes (the required `storybook-tests` CI job).
 - `just electron-test-all` passes.
 - `just bench-nim` builds and runs its workload to completion.
 - Every fix has a root-cause explanation, and no assertion was weakened or

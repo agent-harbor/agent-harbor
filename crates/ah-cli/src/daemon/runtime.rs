@@ -220,6 +220,10 @@ pub struct UnifiedServerConfig {
     /// Where the REST server serves `GET /metrics` (`--metrics-listen`);
     /// `None` serves no metrics (HHP-M1).
     pub metrics_listen: Option<std::net::SocketAddr>,
+    /// The `component` of the `ah_build_info` series the REST listener
+    /// serves at `GET /metrics` (`ah_rest_server::ServerConfig::build_info_component`):
+    /// `daemon` for the per-user daemon, `None` for every other server.
+    pub build_info_component: Option<&'static str>,
 }
 
 /// Read through `server_secrets::var`: the daemon took its secrets out of its
@@ -1609,6 +1613,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         pid_file_written,
         exec_in_place: _,
         metrics_listen,
+        build_info_component,
     } = config;
 
     // The sessions a previous run left in the recordings directory, taken
@@ -2494,6 +2499,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
             metrics_listen,
+            build_info_component,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -6295,6 +6301,7 @@ mod tests {
             pid_file_written: None,
             exec_in_place: false,
             metrics_listen: None,
+            build_info_component: None,
         };
 
         assert_send(run_unified_server(config));

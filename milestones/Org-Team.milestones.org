@@ -562,7 +562,7 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =3413f0c244cb7f661c70e35283b33a46a86af97c=.
+      reviewed platform commit =bb4b31a1c9e79f932232b2ec17efaca1dd2e25b7=.
       (2026-12-01: the gitlink moves to =0d4f919c=, which renames the paid
       catalog's internal Extra names to Extension in the marketplace view
       model, page, stories and tests (M9g of the Status Row plan; the
@@ -944,7 +944,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-EpU56DoEXDe5kkXkUog9Elt1YqLtnDIlYPq3dLGbrvU== with lastModified =1797389833=.
+      reviewed platform lock NAR =sha256-JTRjcCdPopBbYQbcra0HOicXX6QNDdKPgwjrQjIaiAw== with lastModified =1797595570=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

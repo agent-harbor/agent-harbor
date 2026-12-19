@@ -133,6 +133,7 @@ pub mod inbox_upkeep;
 pub mod ingest_facts;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
+pub mod json_body_guard;
 pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;

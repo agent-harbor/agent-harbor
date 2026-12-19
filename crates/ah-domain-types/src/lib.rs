@@ -103,7 +103,10 @@ pub use agent::{
     remote_proxy_second_ca_hosts,
 };
 pub use auto_answer_timing::{AutoAnswerTiming, UnknownAutoAnswerTiming};
-pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID, display_version};
+pub use build_channel::{
+    BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID, SOURCE_REVISION,
+    build_info_exposition, build_info_version, display_version,
+};
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
     MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_ROUNDS_WITH_FINDINGS, MIN_SURVIVED_RE_REVIEWS,

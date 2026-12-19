@@ -24,6 +24,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::agent_harbor_state::{
     EnvLookup, SENSITIVE_CONFIG_DIR_NAMES, SENSITIVE_CREDENTIAL_DIR_NAMES, StatePlatform,
     agent_harbor_protected_config, agent_harbor_state_roots, xdg_state_roots,
@@ -346,6 +348,52 @@ fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
     if !out.iter().any(|p| same_path(p, &path)) {
         out.push(path);
     }
+}
+
+// The sandbox SID (SEC-699, SEC-761): one derivation for every holder of
+// Agent Harbor state that denies the sandbox.
+
+/// The identifier authority of the derived SIDs:
+/// `SECURITY_RESOURCE_MANAGER_AUTHORITY` (5-9), whose SIDs belong to no
+/// account and to no well-known group.
+const DERIVED_SID_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 9];
+
+/// A domain separator, so these SIDs never coincide with another derivation.
+const DERIVED_SID_CONTEXT: &[u8] = b"agent-harbor/windows-sandbox-sid/v1\0";
+
+/// The binary SID derived from `label`: `S-1-9-a-b-c-d`, the four
+/// sub-authorities the first 16 bytes of SHA-256 over the label.
+pub fn derived_sid(label: &str) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(DERIVED_SID_CONTEXT);
+    hasher.update(label.as_bytes());
+    let digest = hasher.finalize();
+    let mut sid = Vec::with_capacity(8 + 16);
+    sid.push(1); // revision
+    sid.push(4); // sub-authority count
+    sid.extend_from_slice(&DERIVED_SID_AUTHORITY);
+    sid.extend_from_slice(&digest[..16]);
+    sid
+}
+
+/// The SID every Windows sandbox token restricts to and every hidden path
+/// denies.
+pub fn hidden_sid() -> Vec<u8> {
+    derived_sid("hidden")
+}
+
+/// `sid` in the `S-1-…` string form, for messages.
+pub fn sid_string(sid: &[u8]) -> String {
+    if sid.len() < 8 {
+        return "S-?".to_string();
+    }
+    let authority = sid[2..8].iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+    let mut out = format!("S-{}-{authority}", sid[0]);
+    for chunk in sid[8..].chunks_exact(4) {
+        let value = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        out.push_str(&format!("-{value}"));
+    }
+    out
 }
 
 #[cfg(test)]

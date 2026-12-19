@@ -65,6 +65,12 @@ mod milestones;
 #[path = "../ah-config-types/src/fleet_balance.rs"]
 mod fleet_balance;
 
+// `[[inbound_policy]]` (Inbound-Agent-Policies M0) is included from its one
+// declaration: the file needs only `std`, `serde`, `serde_json` and `schemars`.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/inbound_policy.rs"]
+mod inbound_policy;
+
 // `[starting-points.<name>]` (Named Starting Points NSP1) is included from its
 // one declaration: the file needs only `std`, `serde` and `schemars`.
 #[allow(dead_code)]
@@ -1337,6 +1343,9 @@ mod schema {
         pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
+        // Mirrors `SchemaRoot::inbound_policy` (attributes included).
+        #[serde(default, rename = "inbound_policy")]
+        pub inbound_policy: Option<Vec<super::inbound_policy::InboundPolicyEntry>>,
         // Mirrors `SchemaRoot::fleet_balance` (attributes included).
         #[serde(default, rename = "fleet-balance")]
         pub fleet_balance: Option<super::fleet_balance::FleetBalanceConfig>,

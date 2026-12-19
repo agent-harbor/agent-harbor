@@ -81,6 +81,18 @@ variable "image_ocid" {
   default = ""
 }
 
+# The root must name the provider's source itself: a provider block whose local
+# name the root does not declare means hashicorp/oci, a different provider from
+# the module's oracle/oci, which then would not receive this region. The
+# version constraint stays in module/versions.tf, once.
+terraform {
+  required_providers {
+    oci = {
+      source = "oracle/oci"
+    }
+  }
+}
+
 provider "oci" {
   region = var.region
 }

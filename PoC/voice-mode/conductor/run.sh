@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # The conductor (README.md): mic -> VAD/Smart Turn -> talker + STT -> brain notes.
-#   ./run.sh                                  talker ws://127.0.0.1:8770, brain :8787, STT auto
+#   ./run.sh                                  the cascade (STT auto, --llm, --tts), brain :8787
+#   ./run.sh --talker ws://127.0.0.1:8770     a Realtime speech-to-speech talker (MiniCPM-o; experimental)
 #   ./run.sh --talker openai                  OpenAI Realtime (OPENAI_API_KEY)
 #   ./run.sh --talker gemini                  Gemini Live (the dev-credentials key file: ../keys/README.md)
 #   ./run.sh --fake-talker [...]              start fake_talker.py on a free port and use it

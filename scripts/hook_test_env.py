@@ -17,8 +17,8 @@ import os
 
 
 def scrubbed_git_env() -> dict[str, str]:
-    """The ambient environment with every `GIT_*` variable, and prek's skip
-    lists, removed.
+    """The ambient environment with every `GIT_*` variable, every
+    `PRE_COMMIT_*` variable and prek's skip lists removed.
 
     Load-bearing, and the reason is two defects the hook suites caused rather
     than caught. Git exports `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and
@@ -66,6 +66,18 @@ def scrubbed_git_env() -> dict[str, str]:
     signature of an inherited variable rather than a defect in what is tested.
     A fixture's prek run is governed by the fixture, never by the outer run.
 
+    `PRE_COMMIT_*` goes for the same reason again: prek exports the range it
+    checks to every hook (`PRE_COMMIT_FROM_REF`, `PRE_COMMIT_TO_REF`, and for
+    a push `PRE_COMMIT_REMOTE_*`), and a guard under test may read them.
+    `check_milestone_tracker_format.py` lists `PRE_COMMIT_TO_REF`'s tree when
+    it is set, so under `prek run --to-ref` or a pre-push hook its suite
+    handed the OUTER repository's commit to a fixture that does not contain
+    it: git exited 128 and three of four tests failed on a correct tree,
+    while a plain `git commit` (which sets no refs) passed. A test that needs
+    one of these variables sets it explicitly, after this scrub, as
+    `test_push_checks_the_target_tree` does. The whole namespace goes, not
+    the names seen so far, for the reason given for `GIT_*`.
+
     The name still says `git` because that is where the hazard was found; the
     contract is the whole ambient environment a hook suite must not pass on.
     """
@@ -73,5 +85,6 @@ def scrubbed_git_env() -> dict[str, str]:
     return {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("GIT_") and key not in ("SKIP", "PREK_SKIP")
+        if not key.startswith(("GIT_", "PRE_COMMIT_"))
+        and key not in ("SKIP", "PREK_SKIP")
     }

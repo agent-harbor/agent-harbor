@@ -73,6 +73,8 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+/// Inbound agent policies (Inbound-Agent-Policies M0).
+pub mod inbound_policies;
 pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
@@ -758,7 +760,9 @@ pub use shards::{
 /// The explicit write-coordination mode of a deployment and one replica's
 /// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
-pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
+pub use daemon_channels::{
+    DaemonChannelOwner, DaemonChannelStore, HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES,
+};
 pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
 pub use restore_barriers::RestoreBarrierStore;
 

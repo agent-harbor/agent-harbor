@@ -1,0 +1,52 @@
+#+TITLE: Hook suites inherit the outer prek's push refs, so =prek run --to-ref= fails a correct tree
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ origin/agents a144b64f48cb
+  :area: scripts/hook_test_env.py (=scrubbed_git_env=), scripts/test_check_milestone_tracker_format.py, scripts/hooks/check_milestone_tracker_format.py
+  :spec: =scripts/hook_test_env.py= docstring: a fixture's environment is governed by the fixture, never by the outer run
+  :severity: low
+  :kind: defect
+  :END:
+
+* Observed
+  =prek run --hook-stage pre-commit --from-ref <A> --to-ref <B>= over a
+  range that touches =.pre-commit-config.yaml= fails the
+  =verify-milestone-tracker-format= hook on a tree that has no
+  Markdown tracker under =milestones/=. Three of the suite's four tests
+  fail. Each reports that the guard exited 128 instead of 0 or 1, and
+  the fixture log reads =fatal: Not a valid object name <B>=.
+
+  The same four tests pass when run directly
+  (=python3 -m unittest scripts.test_check_milestone_tracker_format=), both
+  at =<B>= and at origin/agents. They also pass inside an ordinary
+  =git commit=. The failure repeats on every prek run with =--to-ref=.
+
+  Cause: prek exports the range it was given as =PRE_COMMIT_FROM_REF= and
+  =PRE_COMMIT_TO_REF= (and, for a push, =PRE_COMMIT_REMOTE_*=) to every
+  hook. =check_milestone_tracker_format.py= reads =PRE_COMMIT_TO_REF= to
+  decide which tree to list. Its suite builds a scratch repository and
+  starts the guard with =scrubbed_git_env()=. That helper removes the
+  =GIT_*= namespace, =SKIP= and =PREK_SKIP=, but not =PRE_COMMIT_*=. So the
+  guard is handed the OUTER repository's commit and asked to list it inside
+  a fixture repository that does not contain it.
+
+  Any other hook suite whose code under test reads a =PRE_COMMIT_*=
+  variable is exposed the same way. Such a suite fails only when the outer
+  run carries refs: a push, CI's ranged checks, or a manual =--to-ref=
+  re-run. That is the signature the helper's docstring already describes
+  for =SKIP=.
+
+* Expected
+  A hook suite's fixtures see only the =PRE_COMMIT_*= values the test sets
+  itself. =test_push_checks_the_target_tree= passes =PRE_COMMIT_TO_REF=
+  explicitly, which is the supported way. An outer run's refs never reach
+  a fixture, so the suite gives the same result under =git commit=, =prek
+  run --to-ref= and a pre-push hook.
+
+* Related
+  - commit 1550a24cd8d6 (=fix(hooks): a hook suite's own prek must not
+    inherit the outer SKIP=): the same class of defect, one variable
+    family over.
