@@ -71,10 +71,13 @@ class no signal observes:
 | --------------------------------- | ----------------------------------------- | -------------------------------------- |
 | `sub_agents`, `tool_executions`   | yes                                       | yes                                    |
 | `background`                      | yes                                       | no (captured and re-armed, LU-AREQ9)   |
-| `watchers`                        | yes ([NI-OD1](#ni-od1-monitors))          | no (LU-AREQ8)                          |
+| `watchers`                        | yes ([NI-OD1](#ni-od1-monitors))¹         | no (LU-AREQ8)                          |
 | `schedules` (pending)             | yes ([NI-OD2](#ni-od2-scheduled-wakeups)) | no                                     |
 | `queued_input` (T9)               | yes                                       | no                                     |
 | a class this agent cannot observe | **no**: read as empty                     | **yes**: read as not empty (OD-19 (c)) |
+
+¹ Except the notifications Monitor that Agent Harbor's proxy synthesised for
+the session ([NI-OD1](#ni-od1-monitors)).
 
 The asymmetry on unobservable classes is deliberate. A wrong `checkpoint`
 restarts an agent mid-work, so it errs toward waiting. A wrong
@@ -969,7 +972,13 @@ the main one) and keeps one ledger of tasks, keyed by task id:
 - **T2. Background command and watcher start.** A `toolUseResult` with
   `backgroundTaskId` starts a background command; the result of a `Monitor`
   tool call (`taskId`, `timeoutMs`, `persistent`) starts a watcher. An
-  auto-backgrounded command (the 2-minute limit) has the same shape.
+  auto-backgrounded command (the 2-minute limit) has the same shape. The one
+  exception is the notifications Monitor the LLM proxy synthesised in its
+  first-response bootstrap: the proxy records that tool call's id
+  ([Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)),
+  and the ledger leaves exactly the task that call started out of
+  `watchers` ([NI-OD1](#ni-od1-monitors)). A Monitor the agent armed itself
+  is a watcher, even one that runs `ah agent notifications`.
 - **T3. Schedule.** The result of `ScheduleWakeup` (`scheduledFor`, epoch
   ms) is pending until it fires (a `system` line of subtype
   `scheduled_task_fire`, which takes the oldest pending wakeup) or until
@@ -1763,18 +1772,41 @@ decides.
 
 ### NI-OD1: Monitors
 
-A Monitor's events resume the agent, and a non-persistent one ends by its
-deadline. **Proposed:** a running Monitor keeps a session out of the inbox
-(`waiting_on_background`), but does not block a checkpoint (LU-AREQ8
-unchanged). Alternative: a session whose only running work is Monitors
-needs input. On the corpus, the proposal has precision 0.85 against 0.28,
-at recall 0.43 against 0.52 (§ Evidence).
+_Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._ A running Monitor keeps a session out of
+the inbox (`waiting_on_background`) but does not block a checkpoint
+(LU-AREQ8 unchanged), except one Monitor: the notifications Monitor that
+Agent Harbor's proxy synthesised in its first-response bootstrap. The proxy
+records the id of that tool call, and the task ledger leaves exactly the
+task it started out of `watchers` (T2). A Monitor the agent armed itself
+still counts, even one that runs `ah agent notifications`.
+
+On a fleet host's Claude Code sessions (2026-11-12 to 2026-12-11: 628
+sessions, 22,233 turn ends with only Monitors running, the bootstrapped one
+left out), the Monitor itself resumed 83% of such waits and the operator 7%;
+of the waits not yet woken after 15 minutes, 94% and 5%. The alternative, a
+session whose only running work is Monitors needs input, has precision 0.28
+against the decision's 0.85 (§ Evidence).
 
 ### NI-OD2: Scheduled wakeups
 
-**Proposed:** a pending `ScheduleWakeup` keeps the session
-`waiting_on_background` until it fires (its delay is at most an hour), and
-the card says when. Alternative: a wakeup does not hide the session.
+_Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._ A pending `ScheduleWakeup` is work in flight
+([NI-OD8](#ni-od8-what-is-inbox-worthy-and-where-the-state-is-kept)): it
+keeps the session `waiting_on_background` until it fires (its delay is at
+most an hour), and the card says when.
+
+☐ **Pending, asked of the operator 2026-12-19:** wakeup turns that do not
+progress. On the corpus of NI-OD1, 31% of consecutive turns that a wakeup or
+a loop re-injection started (2,914 of 9,468) end with a report that repeats
+the previous one, and the operator answered 1% of them; 3,674 turn ends ask
+the operator in prose with no interactive question, and the operator
+answered 24%. The proposal: each such turn signals the session's Manager,
+whose decision agent (Claude Haiku 5.5, a fixed prompt, about $0.002 a
+check) reads the last turns and answers `waiting_on_operator` (raised to the
+inbox with its question), `stuck` (the Manager's) or `working` (dropped).
+
+☐ **Pending, asked of the operator 2026-12-19:** where the Manager's signals
+go for a session that has no Manager (the edit drought, `expect_input_by`
+and the attention signals above): nowhere, or the operator's inbox.
 
 ### NI-OD3: A bound on unobservable background work
 
