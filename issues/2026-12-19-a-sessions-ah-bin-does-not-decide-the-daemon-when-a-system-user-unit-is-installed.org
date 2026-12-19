@@ -1,0 +1,78 @@
+#+TITLE: A session's AH_BIN does not decide the daemon it runs under when a system-wide user unit is installed, so a newer user profile cannot carry a daemon fix
+
+* Issue
+  :PROPERTIES:
+  :status: open (the product decision below is pending)
+  :recorded: 2026-12-19
+  :observed_in: fleet hosts with the NixOS user-daemon module enabled; code and module read at agent-harbor =agents= @ 91f31e9068ef
+  :area: =nix/nixos-modules/ah-user-daemon.nix= (=systemd.user.services.agent-harbor-daemon=), =specs/Auto-Daemonization.md= § Version skew, =specs/Live-Upgrades.md= § Daemon replacement and § Viewer Upgrades (the current build), =crates/ah-cli/src/daemon/mod.rs= (=identity_executable=)
+  :END:
+
+* Observed
+
+  On fleet hosts, sessions run with =AH_BIN= set to the user's profile
+  launcher (=~/.nix-profile/bin/ah=), which =home-switch= moves to the newest
+  build. The daemon those sessions talk to runs the binary of the
+  system-wide user unit =/etc/systemd/user/agent-harbor-daemon.service=,
+  which the NixOS module installs from its own =package= (an older fleet-server
+  build). The unit sets =AH_BIN=${package}/bin/ah=, =AH_RUNTIME_ROOT= and an
+  =AH_ACTIVATION_STORE= of its own, and starts =ah server start
+  --no-access-point-loop --at-startup=.
+
+  So a daemon fix delivered through the user's profile never runs on such a
+  host until the system package moves, and nothing tells the user. Sessions
+  report the newer version while their daemon is the older one.
+
+  Why, from the specs and the module (read, not measured):
+
+  1. =specs/Auto-Daemonization.md= § Version skew: the CLI replaces a daemon
+     only when the major versions differ; "within a major version, forward
+     compatibility is required". A 0.6.29 session keeps a 0.6.2x daemon.
+  2. =specs/Live-Upgrades.md= defines the current build as the activation
+     store's =current.json= where there is one, else the user's stable
+     launcher. The unit's environment names an activation store, which the
+     NixOS module's activation fills from the system package. On these hosts
+     the system package is therefore the current build, whatever the user's
+     profile holds.
+  3. The unit restarts the daemon from its own =ExecStart= (=Restart=on-failure=),
+     so a crashed or replaced daemon comes back on the system binary.
+
+* Expected
+
+  Not specified. Two specs each name a source for "which build the daemon
+  runs", and neither says which wins when they disagree: the user's
+  launcher (=AH_BIN=, the stable launcher) or the system unit's package and
+  activation store. Options (the decision is the product owner's):
+
+  - (a) The session's =AH_BIN= decides: a session whose build is newer than
+    the serving daemon's replaces it, even within a major version.
+  - (b) The unit's package decides, but a session whose =AH_BIN= version
+    differs from the daemon's warns loudly at launch, and records both
+    versions on the session (=ah session show=, the hub's session list).
+  - (c) As (b), but the launch is refused.
+
+  Proposed: (b). Refusing (c) would block every launch on such a host, and
+  (a) would let any user profile replace a daemon the host's configuration
+  pins.
+
+* Tests that would show the fix (for (b))
+
+  - =a_session_newer_than_its_daemon_warns_and_records_both_versions=: a stand-in
+    daemon reporting version X serves; a session launched with =AH_BIN= of
+    version Y != X prints one warning naming both versions and where the
+    daemon's binary comes from, and the session's record carries both. A
+    session whose =AH_BIN= matches prints nothing and records one version.
+
+* Evidence
+
+  - The fleet's report: sessions with =AH_BIN=~/.nix-profile/bin/ah= under a
+    daemon running the system unit's older package.
+  - =nix/nixos-modules/ah-user-daemon.nix=: the unit's =environment=
+    (=AH_BIN=, =AH_RUNTIME_ROOT=, =AH_ACTIVATION_STORE=) and =ExecStart=.
+  - =specs/Auto-Daemonization.md= § Version skew; =specs/Live-Upgrades.md=
+    § Viewer Upgrades, "the current build".
+
+* Related
+
+  - =issues/2026-11-29-the-fleet-daemon-on-the-system-pin-grows-to-14-gb-in-5-hours-and-home-pcs-daemon-sits-above-its-soft-memory-limit.org=:
+    a daemon defect whose fix could not reach the hosts running the system pin.
