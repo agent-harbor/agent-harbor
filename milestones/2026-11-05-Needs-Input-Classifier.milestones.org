@@ -981,3 +981,66 @@
       negative_control: the organization refusal's 401 and a 200 on the same session are not marked
       falsifying_mutation: the injection's pass-through, the capture log, the relay mapping and the recorder's batch reading, each reverted, turned a test red
       status: passing (2026-12-11)
+
+** NI-M10: Monitors, wakeups, the edit drought and session expectations (operator decisions, 2026-12-18)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NI-M9
+   :END:
+
+   The operator's decisions of 2026-12-18 on NI-OD1 and NI-OD2, and the
+   detector and the per-session expectations his answer asked for. NI-M0
+   closes once the two items still pending are decided.
+
+*** Spec Changes
+    - spec: specs/Session-Activity-States.md
+      sections: Signals (T2); NI-OD1; NI-OD2; the blocking table
+      summary: A running Monitor keeps a session out of the inbox, except the notifications Monitor the proxy synthesised, which the ledger leaves out of watchers by its recorded tool-call id; a pending ScheduleWakeup is work in flight.
+      commits: c7610c2fa1
+      approval: approved 2026-12-18 by ZK (relayed by fm-mgr)
+    - spec: specs/Agent-Anti-Halting.md
+      sections: AAH-AREQ6; Edit Drought Detector
+      summary: No edit for [anti_halting.edit_drought] after (default 15m) wakes the session's Manager as a stalled task; it runs on the hub and is never an inbox item.
+      commits: c7610c2fa1
+      approval: approved 2026-12-18 by ZK (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ56; Triggers
+      summary: A Manager sets quiet_until, edit_drought off and expect_input_by on a session (REST and ah session expect, on the card, journalled, cleared at session end); an edit drought and a passed expect_input_by wake it.
+      commits: c7610c2fa1
+      approval: approved 2026-12-18 by ZK (relayed by fm-mgr)
+
+*** Deliverables
+    - [ ] The proxy records the tool-call id of the notifications Monitor it synthesises in its first-response bootstrap, and ClaudeTaskLedger (crates/ah-agent-activity/src/claude_ledger.rs, which today counts every Monitor) leaves exactly the task that call started out of watchers.
+    - [ ] A pending ScheduleWakeup counts as work in flight in the inbox's wait (NI-OD8), with its fire time on the card.
+    - [ ] The edit-drought detector on the hub: an edit is a successful file-edit tool call, the shim's FileWrite, a commit or a push; [anti_halting.edit_drought] after, default 15m; a stalled-task wake of the session's Manager, never an inbox item.
+    - [ ] Session expectations: quiet_until, edit_drought off and expect_input_by, through the REST API and ah session expect; shown on the session card, recorded in the Manager's journal, cleared at session end; a passed expect_input_by wakes the Manager.
+
+*** Verification
+    - test_name: the_bootstrapped_notifications_monitor_is_not_a_watcher
+      description: In crates/ah-agent-activity, a transcript whose Monitor call carries the recorded bootstrap tool-call id leaves the session's turn end needing input, as if nothing ran.
+      negative_control: an agent-armed Monitor running ah agent notifications, with any other id, is a watcher and keeps the session waiting_on_background
+      falsifying_mutation: ignoring the recorded id counts the bootstrapped Monitor again
+      status: pending
+    - test_name: a_pending_wakeup_is_work_in_flight
+      description: A session-state scenario where a turn ends with a ScheduleWakeup pending stays waiting_on_background until scheduled_task_fire, and its card carries the fire time.
+      status: pending
+    - test_name: an_edit_drought_wakes_the_manager_after_15_minutes
+      description: On the hub, a working session with no edit for 15 minutes raises one stalled-task wake for its Manager and no inbox item; an edit-tool write, a shim FileWrite, a commit and a push each reset it.
+      vacuity_guard: the wake reaches the Manager's trigger queue
+      negative_control: a session that edits every few minutes raises nothing
+      status: pending
+    - test_name: edit_drought_off_and_quiet_until_hold_the_wake
+      description: edit_drought off prevents the wake for that session only; quiet_until delays it to the time given and silences nothing else.
+      status: pending
+    - test_name: expect_input_by_wakes_the_manager
+      description: A session that has neither asked nor finished by expect_input_by wakes its Manager; one that asked or finished first does not.
+      status: pending
+    - test_name: session_expectations_are_journalled_shown_and_cleared
+      description: ah session expect and the REST route set each expectation; the session card shows it, the Manager's journal records it, and it is gone after the session ends.
+      status: pending
+
+*** Pending (put to the operator, 2026-12-18)
+    - The OD2 attention signals (repeated reports and prose waits) sent to the Manager's decision agent.
+    - Where the Manager's wakes go for a session that has no Manager.
+    - The edit drought's agent-proposed details (working time only, one wake per drought and its closure, what the wake says, a floor on lowering after).
+    - Whether expectations survive a relaunch.
