@@ -1934,11 +1934,13 @@ fn strip_ansi(text: &str) -> String {
 }
 
 /// specs/Fleet-Observability.md § 3.5: the forwarding proxy logs
-/// `llm_proxy_started` with its mode and address, and `llm_proxy_exposed` at
-/// WARN only when it listens beyond loopback, since it serves its provider key
-/// to any client. Its log is everything the process wrote.
+/// `llm_proxy_started` with its mode and address. Beyond loopback it runs only
+/// with client authentication (specs/Remote-LLM-Proxy.md RLP-AREQ10; the
+/// refusal without it is `tests/proxy_client_auth.rs`), so it is never
+/// warned about as `llm_proxy_exposed`. Its log is everything the process
+/// wrote.
 #[tokio::test]
-async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
+async fn the_proxy_logs_its_start_and_is_not_exposed_with_client_authentication() {
     let mut log = TestLog::new("proxy_logs_its_start_and_exposure");
     let logged = |dir: &Path| {
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
@@ -1981,15 +1983,29 @@ async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
     );
 
     let open = tempfile::tempdir().expect("tempdir");
-    let _open =
-        ForwardingProxy::start(&mut log, open.path(), &["--host".into(), "0.0.0.0".into()]).await;
+    let tokens = open.path().join("device-tokens");
+    std::fs::write(&tokens, "# no device yet\n").expect("token file");
+    let _open = ForwardingProxy::start(
+        &mut log,
+        open.path(),
+        &[
+            "--host".into(),
+            "0.0.0.0".into(),
+            "--token-verifier".into(),
+            format!("file:{}", tokens.display()),
+        ],
+    )
+    .await;
     let text = wait_for_start(open.path()).await;
-    let exposed: Vec<&str> =
-        text.lines().filter(|line| line.contains("llm_proxy_exposed")).collect();
-    log.line(format!("open start: {exposed:?}"));
+    let started = text.lines().filter(|line| line.contains("llm_proxy_started")).count();
+    log.line(format!("open start: {started} start line(s)"));
     log.check(
-        exposed.len() == 1 && exposed[0].contains("WARN") && exposed[0].contains("0.0.0.0:"),
-        "a proxy listening beyond loopback with a provider key is warned about once",
+        started == 1,
+        "a proxy beyond loopback with client authentication starts",
+    );
+    log.check(
+        !text.contains("llm_proxy_exposed"),
+        "a proxy with client authentication is not exposed",
     );
     log.check(
         !text.contains("invented-unused-default-provider-key"),

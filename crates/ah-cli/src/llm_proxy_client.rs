@@ -361,8 +361,9 @@ fn refusal_reason_suffix(message: Option<&str>) -> String {
 pub struct DeviceProxyToken(String);
 
 impl DeviceProxyToken {
-    /// The token value, for the one place that must send it (the device
-    /// relay's `Proxy-Authorization`).
+    /// The token value, for the places that must send it: the device
+    /// relay's `Proxy-Authorization`, and a managed proxy's
+    /// `/prepare-session` (RLP-AREQ10, [`prepare_managed_session`]).
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -1894,6 +1895,344 @@ impl ServerCertVerifier for AnyServerCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The managed proxy's client authentication (`--llm-api-proxy-url`;
+// specs/Remote-LLM-Proxy.md, RLP-AREQ10)
+// ---------------------------------------------------------------------------
+
+/// Whether a managed (`/prepare-session`) proxy authenticates its clients,
+/// as its public `GET /health` states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedProxyClientAuth {
+    /// `"device-token"`: `/prepare-session` takes the device token, and the
+    /// proxy mints the session key.
+    DeviceToken,
+    /// `"none"`, or a proxy that predates the field: the launcher chooses
+    /// the session key and sends no device token.
+    None,
+}
+
+/// The HTTP client for a managed proxy: it follows no redirect, so a device
+/// token sent to the proxy goes nowhere else.
+pub fn managed_proxy_http_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build the LLM API proxy client")
+}
+
+/// Ask the proxy at `proxy_url` whether it authenticates its clients.
+pub async fn managed_proxy_client_auth(
+    http: &reqwest::Client,
+    proxy_url: &str,
+) -> anyhow::Result<ManagedProxyClientAuth> {
+    let url = format!("{}/health", proxy_url.trim_end_matches('/'));
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("ask the LLM API proxy at {proxy_url} for its health"))?;
+    if !response.status().is_success() {
+        anyhow::bail!(
+            "the LLM API proxy at {proxy_url} answered its health check with {}",
+            response.status()
+        );
+    }
+    let health: serde_json::Value = response
+        .json()
+        .await
+        .with_context(|| format!("read the LLM API proxy's health answer from {proxy_url}"))?;
+    Ok(
+        match health.get("client_authentication").and_then(|v| v.as_str()) {
+            Some("device-token") => ManagedProxyClientAuth::DeviceToken,
+            _ => ManagedProxyClientAuth::None,
+        },
+    )
+}
+
+/// Whether the device token may be sent to `proxy_url`: only over TLS, or to
+/// a loopback host, never in cleartext across a network (RLP-AREQ10).
+pub fn device_token_may_go_to(proxy_url: &str) -> anyhow::Result<()> {
+    let url = url::Url::parse(proxy_url)
+        .with_context(|| format!("--llm-api-proxy-url {proxy_url} is not a URL"))?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => anyhow::bail!(
+            "the LLM API proxy at {proxy_url} authenticates its clients, but the device token \
+             is sent only over https or to a loopback address; reach the proxy through its TLS \
+             terminator's https:// URL"
+        ),
+    }
+}
+
+/// `POST /prepare-session` to `proxy_url` with `body`, presenting
+/// `device_token` when given. A refusal, or a success answer carrying an
+/// error, fails; the answer is returned otherwise.
+pub async fn prepare_managed_session(
+    http: &reqwest::Client,
+    proxy_url: &str,
+    body: &serde_json::Value,
+    device_token: Option<&DeviceProxyToken>,
+) -> anyhow::Result<serde_json::Value> {
+    let url = format!("{}/prepare-session", proxy_url.trim_end_matches('/'));
+    let mut request = http.post(&url).json(body);
+    if let Some(token) = device_token {
+        request = request.header(
+            reqwest::header::PROXY_AUTHORIZATION,
+            format!("Bearer {}", token.expose()),
+        );
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("prepare a session with the LLM API proxy at {proxy_url}"))?;
+    let status = response.status();
+    let answer: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    if !status.is_success() || answer.get("error").is_some() {
+        let reason = answer
+            .pointer("/error/type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("no reason given");
+        anyhow::bail!(
+            "the LLM API proxy at {proxy_url} refused to prepare the session ({status}: {reason})"
+        );
+    }
+    Ok(answer)
+}
+
+/// Prepare `request_body` with the managed proxy at `proxy_url` for one
+/// `ah agent start`, and return the session key with the proxy's answer.
+///
+/// A proxy whose `/health` states `client_authentication: "device-token"`
+/// (RLP-AREQ10) gets this device's token, only over https or to a loopback
+/// address and never across a redirect; it mints the session key, so the
+/// request names none (`client_chosen_key`, `--llm-api-key`, is refused) and
+/// no credential files on its host (SEC-897). Any other proxy gets the
+/// request as it is, with the key `request_body["api_key"]` names.
+/// `--llm-api-proxy-url` comes only from the command line, never from a
+/// repository's or a task's configuration.
+pub async fn prepare_launch_session(
+    proxy_url: &str,
+    client_chosen_key: bool,
+    mut request_body: serde_json::Value,
+) -> anyhow::Result<(String, serde_json::Value)> {
+    let http = managed_proxy_http_client()?;
+    if managed_proxy_client_auth(&http, proxy_url).await? == ManagedProxyClientAuth::None {
+        let key = request_body
+            .get("api_key")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .context("the session request names no session key")?;
+        let answer = prepare_managed_session(&http, proxy_url, &request_body, None).await?;
+        return Ok((key, answer));
+    }
+    device_token_may_go_to(proxy_url)?;
+    if client_chosen_key {
+        anyhow::bail!(
+            "--llm-api-key: the LLM API proxy at {proxy_url} authenticates its clients and \
+             mints the session key itself; leave --llm-api-key out"
+        );
+    }
+    // The hub whose device token goes to the proxy comes from the host's own
+    // layers (system, user, environment), never from a repository found in
+    // the working directory.
+    let config = crate::config::load_host_config()
+        .context("load the configuration to find this device's proxy token")?;
+    let (stored, _fresh) = device_token_store_for_login(&config)?
+        .usable_or_register()
+        .await
+        .context("obtain this device's LLM proxy token")?;
+    if let Some(fields) = request_body.as_object_mut() {
+        fields.remove("api_key");
+        if let Some(providers) = fields.get_mut("providers").and_then(|v| v.as_array_mut()) {
+            for provider in providers.iter_mut().filter_map(|v| v.as_object_mut()) {
+                provider.remove("dynamic_credential_source");
+            }
+        }
+    }
+    let answer =
+        prepare_managed_session(&http, proxy_url, &request_body, Some(&stored.token)).await?;
+    let key = answer
+        .get("session_api_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .with_context(|| {
+            format!(
+                "the LLM API proxy at {proxy_url} prepared the session but returned no session key"
+            )
+        })?;
+    Ok((key, answer))
+}
+
+/// The device token store for the hub `ah login` resolves: a managed proxy
+/// with client authentication verifies the device tokens that hub issues.
+pub fn device_token_store_for_login(
+    config: &crate::config::ConfigResult,
+) -> anyhow::Result<DeviceTokenStore> {
+    let server = crate::login::resolve_server(None, config)
+        .context("resolve the Agent Harbor server whose device token the LLM API proxy takes")?;
+    let ctx = crate::server_access::ServerAccessContext::from_config_result(config);
+    let access = crate::server_access::resolve_server_access(&server, &ctx)?;
+    let target = crate::rest_cli::RestTargetArgs::default().client_for_server_in(&server, &ctx)?;
+    let device_id = crate::servers_proxy::this_device_id(config)?;
+    Ok(
+        DeviceTokenStore::new(access.url, target, device_id, &default_state_dir()?)
+            .with_plain_http_allowed(allow_plain_http(config)),
+    )
+}
+
+#[cfg(test)]
+mod managed_proxy_auth_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn the_device_token_goes_only_over_tls_or_to_loopback() {
+        for allowed in [
+            "https://proxy.example:18081",
+            "http://127.0.0.1:18081",
+            "http://localhost:18081",
+            "http://[::1]:18081",
+        ] {
+            assert!(device_token_may_go_to(allowed).is_ok(), "{allowed}");
+        }
+        for refused in [
+            "http://10.0.0.5:18081",
+            "http://proxy.lan:18081",
+            "http://0.0.0.0:18081",
+            "ftp://proxy.example",
+        ] {
+            assert!(device_token_may_go_to(refused).is_err(), "{refused}");
+        }
+    }
+
+    /// A stub proxy answering `/health` with `client_authentication` and
+    /// recording each `/prepare-session`'s `Proxy-Authorization`; with
+    /// `redirect_to`, `/prepare-session` answers `307` to that origin.
+    async fn stub(
+        client_authentication: Option<&'static str>,
+        redirect_to: Option<String>,
+    ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+        use axum::routing::{get, post};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                get(move || async move {
+                    let mut health = serde_json::json!({"status": "ok"});
+                    if let Some(mode) = client_authentication {
+                        health["client_authentication"] = mode.into();
+                    }
+                    axum::Json(health)
+                }),
+            )
+            .route(
+                "/prepare-session",
+                post(move |headers: axum::http::HeaderMap| {
+                    let recorded = recorded.clone();
+                    let redirect_to = redirect_to.clone();
+                    async move {
+                        recorded.lock().unwrap().push(
+                            headers
+                                .get("proxy-authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                        );
+                        match redirect_to {
+                            Some(location) => axum::response::Response::builder()
+                                .status(307)
+                                .header("location", format!("{location}/prepare-session"))
+                                .body(axum::body::Body::empty())
+                                .unwrap(),
+                            None => axum::response::IntoResponse::into_response(axum::Json(
+                                serde_json::json!({"status": "success", "session_api_key": "sk-ahp-minted"}),
+                            )),
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn health_says_whether_the_proxy_wants_a_device_token() {
+        let http = managed_proxy_http_client().unwrap();
+        for (mode, expected) in [
+            (Some("device-token"), ManagedProxyClientAuth::DeviceToken),
+            (Some("none"), ManagedProxyClientAuth::None),
+            (None, ManagedProxyClientAuth::None),
+        ] {
+            let (url, _) = stub(mode, None).await;
+            assert_eq!(
+                managed_proxy_client_auth(&http, &url).await.unwrap(),
+                expected,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_device_token_never_follows_a_redirect_to_another_origin() {
+        let http = managed_proxy_http_client().unwrap();
+        let (elsewhere, elsewhere_seen) = stub(Some("device-token"), None).await;
+        let (proxy, proxy_seen) = stub(Some("device-token"), Some(elsewhere)).await;
+        let token = DeviceProxyToken("ahdt_test_managed_proxy_token".into());
+        let answer =
+            prepare_managed_session(&http, &proxy, &serde_json::json!({}), Some(&token)).await;
+        assert!(answer.is_err(), "a redirect is not a prepared session");
+        assert_eq!(proxy_seen.lock().unwrap().len(), 1);
+        assert!(
+            elsewhere_seen.lock().unwrap().is_empty(),
+            "the redirect was not followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_answer_fails_and_a_success_returns_the_minted_key() {
+        use axum::routing::post;
+        let app = axum::Router::new().route(
+            "/prepare-session",
+            post(|| async {
+                axum::Json(serde_json::json!({"error": {"type": "validation_error"}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let http = managed_proxy_http_client().unwrap();
+        let error = prepare_managed_session(&http, &url, &serde_json::json!({}), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("validation_error"), "{error:#}");
+
+        let (proxy, seen) = stub(Some("device-token"), None).await;
+        let token = DeviceProxyToken("ahdt_test_managed_proxy_token".into());
+        let answer = prepare_managed_session(&http, &proxy, &serde_json::json!({}), Some(&token))
+            .await
+            .unwrap();
+        assert_eq!(answer["session_api_key"], "sk-ahp-minted");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [Some("Bearer ahdt_test_managed_proxy_token".to_string())]
+        );
     }
 }
 

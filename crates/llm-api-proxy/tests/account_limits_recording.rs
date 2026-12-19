@@ -196,6 +196,9 @@ impl ProxyProcess {
                 "--api-key",
                 "invented-unused-default-provider-key",
             ])
+            // SEC-897: this test's databases live in temp dirs.
+            .arg("--session-path-root")
+            .arg(std::env::temp_dir())
             .env("RUST_LOG", "info,llm_api_proxy=debug")
             .stdout(std::fs::File::create(&stdout).expect("proxy stdout file"))
             .stderr(std::fs::File::create(dir.join("proxy.stderr")).expect("proxy stderr file"))

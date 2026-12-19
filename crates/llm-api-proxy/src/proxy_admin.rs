@@ -250,16 +250,28 @@ async fn admin_document(state: AdminState, headers: HeaderMap, document: Documen
     }
 }
 
-/// The public liveness answer.
-async fn health() -> Response {
-    axum::Json(serde_json::json!({ "status": "ok", "service": "proxy" })).into_response()
+/// The public liveness answer, with the proxy's client authentication
+/// (`"device-token"` or `"none"`, RLP-AREQ10) so a launcher knows whether to
+/// present a device token.
+async fn health(client_authentication: &'static str) -> Response {
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "service": "proxy",
+        "client_authentication": client_authentication,
+    }))
+    .into_response()
 }
 
 /// The admin routes: `/health` (public) and `/status` and `/metrics` (as
 /// `auth` decides), each also under `/.well-known/agent-harbor/`. Merge it
 /// into the proxy's router *after* [`refuse_admin_tokens`] was layered on
 /// the session routes, or serve it alone on an `--admin-listen` socket.
-pub fn admin_router(proxy: SharedProxy, auth: Arc<AdminAuth>) -> axum::Router {
+/// `client_authentication` is what `/health` reports.
+pub fn admin_router(
+    proxy: SharedProxy,
+    auth: Arc<AdminAuth>,
+    client_authentication: &'static str,
+) -> axum::Router {
     use axum::routing::get;
     let state = AdminState { proxy, auth };
     let document = |document: Document| {
@@ -267,8 +279,14 @@ pub fn admin_router(proxy: SharedProxy, auth: Arc<AdminAuth>) -> axum::Router {
         get(move |headers: HeaderMap| admin_document(state.clone(), headers, document))
     };
     axum::Router::new()
-        .route(crate::admin::HEALTH_PATH, get(health))
-        .route(WELL_KNOWN_HEALTH, get(health))
+        .route(
+            crate::admin::HEALTH_PATH,
+            get(move || health(client_authentication)),
+        )
+        .route(
+            WELL_KNOWN_HEALTH,
+            get(move || health(client_authentication)),
+        )
         .route(STATUS_PATH, document(Document::Status))
         .route(WELL_KNOWN_STATUS, document(Document::Status))
         .route(METRICS_PATH, document(Document::Metrics))

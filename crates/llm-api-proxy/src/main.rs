@@ -533,6 +533,75 @@ struct Cli {
 /// authentication is separate from every session credential: device tokens
 /// and session API keys never open it, and an admin token is refused on the
 /// session endpoints.
+/// `proxy`'s client authentication (specs/Remote-LLM-Proxy.md, RLP-AREQ10):
+/// the same device token verifier `serve-remote` takes, with the lifetime of
+/// the session keys the proxy mints for an authenticated device.
+#[derive(clap::Args, Debug, Clone)]
+struct ClientAuthArgs {
+    /// Verify clients' device tokens: `file:<FILE>` (`<sha256-hex> <device-id>`
+    /// lines) or `server:<URL>` (the Agent Harbor server's introspection).
+    #[arg(long = "token-verifier", value_name = "file:FILE|server:URL")]
+    token_verifier: Option<TokenVerifierSpec>,
+
+    /// The proxy's service token for `--token-verifier server:<URL>`: a
+    /// regular file owned by this user with no group or other permission bit.
+    #[arg(long = "server-service-token-file", value_name = "FILE")]
+    server_service_token_file: Option<PathBuf>,
+
+    /// An extra root certificate trusted for the server only.
+    #[arg(long = "server-ca-cert", value_name = "FILE")]
+    server_ca_cert: Option<PathBuf>,
+
+    /// Seconds a positive introspection answer is cached (0: ask every time).
+    #[arg(
+        long = "token-cache-ttl",
+        value_name = "SECONDS",
+        default_value_t = llm_api_proxy::remote::DEFAULT_TOKEN_CACHE_TTL.as_secs()
+    )]
+    token_cache_ttl: u64,
+
+    /// Seconds between re-verifications of the device tokens behind the
+    /// session keys, so a revoked device's keys end (0: never).
+    #[arg(
+        long = "token-revalidate-interval",
+        value_name = "SECONDS",
+        default_value_t = 30
+    )]
+    token_revalidate_interval: u64,
+
+    /// Where the server verifier keeps the tokens' last good answers
+    /// (decision Q117); required with `--token-verifier server:<URL>`.
+    #[arg(long = "state-dir", value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+
+    /// `none`: serve without client authentication. Accepted only by name,
+    /// and only on a loopback `--host`.
+    #[arg(long = "client-auth", value_name = "none", value_parser = ["none"])]
+    client_auth: Option<String>,
+
+    /// Seconds without use after which a session key ends.
+    #[arg(
+        long = "session-key-idle-ttl",
+        value_name = "SECONDS",
+        default_value_t = llm_api_proxy::client_auth::DEFAULT_SESSION_KEY_IDLE_TTL.as_secs()
+    )]
+    session_key_idle_ttl: u64,
+
+    /// A directory the paths a `/prepare-session` body names must lie beneath
+    /// (repeatable; SEC-897). Without one, the Agent Harbor directories of
+    /// this user.
+    #[arg(long = "session-path-root", value_name = "DIR")]
+    session_path_root: Vec<PathBuf>,
+
+    /// Seconds after minting at which a session key ends, used or not.
+    #[arg(
+        long = "session-key-max-ttl",
+        value_name = "SECONDS",
+        default_value_t = llm_api_proxy::client_auth::DEFAULT_SESSION_KEY_MAX_TTL.as_secs()
+    )]
+    session_key_max_ttl: u64,
+}
+
 #[derive(clap::Args, Debug, Clone, Default)]
 struct AdminArgs {
     /// How the admin surface authenticates: `disabled` (the default: the
@@ -848,6 +917,9 @@ enum Commands {
 
         #[command(flatten)]
         admin: AdminArgs,
+
+        #[command(flatten)]
+        client_auth: ClientAuthArgs,
     },
     /// Run a narrow raw TLS MITM listener for redirected HTTPS TCP connections.
     RawTlsMitm {
@@ -1813,6 +1885,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             llm_traffic,
             proxy_silence,
             admin,
+            client_auth,
         } => {
             run_proxy_server(
                 port,
@@ -1832,6 +1905,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 llm_traffic,
                 proxy_silence,
                 admin,
+                client_auth,
             )
             .await?;
         }
@@ -2466,12 +2540,138 @@ fn optional_interval(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// A device token verifier, and the hub client behind it when it asks a hub.
+type DeviceTokenVerification = (
+    Arc<dyn llm_api_proxy::remote::DeviceTokenVerifier>,
+    Option<Arc<llm_api_proxy::remote::ServerClient>>,
+);
+
+/// The device token verifier `spec` names, for `mode` (`serve-remote`, or
+/// `proxy`'s client authentication, RLP-AREQ10), and the server link when
+/// tokens are verified by the server: the same client introspects and, on
+/// `serve-remote`, pushes the CA fingerprint report. The server verifier
+/// keeps the tokens' last good answers in `state_dir` (decision Q117).
+fn build_device_token_verifier(
+    spec: TokenVerifierSpec,
+    server_service_token_file: Option<&FsPath>,
+    server_ca_cert: Option<&FsPath>,
+    token_cache_ttl: u64,
+    state_dir: &FsPath,
+    mode: &str,
+) -> Result<DeviceTokenVerification, Box<dyn std::error::Error>> {
+    use llm_api_proxy::remote::{
+        ServerClient, ServerIntrospectionVerifier, ServiceToken, StaticTokenVerifier,
+    };
+    match spec {
+        TokenVerifierSpec::File(token_file) => {
+            if server_service_token_file.is_some() {
+                return Err(
+                    "--server-service-token-file needs --token-verifier server:<URL>".into(),
+                );
+            }
+            let verifier = StaticTokenVerifier::from_file(&token_file)?;
+            if verifier.is_empty() {
+                tracing::warn!(
+                    mode,
+                    "device token file lists no tokens; every authenticated request will be refused"
+                );
+            }
+            Ok((Arc::new(verifier), None))
+        }
+        TokenVerifierSpec::Server(url) => {
+            let token_file = server_service_token_file.ok_or(
+                "--token-verifier server:<URL> requires --server-service-token-file (the token \
+                 is never accepted on the command line)",
+            )?;
+            // Display, not Debug: the error names the file and the required mode.
+            let service_token =
+                ServiceToken::read_file(token_file).map_err(|error| error.to_string())?;
+            let client = Arc::new(ServerClient::new(
+                &url,
+                service_token,
+                server_ca_cert,
+                llm_api_proxy::remote::server_verifier::DEFAULT_SERVER_TIMEOUT,
+            )?);
+            tracing::info!(
+                server = %url,
+                token_cache_ttl_secs = token_cache_ttl,
+                mode,
+                "device tokens are verified by server introspection"
+            );
+            let verifier = ServerIntrospectionVerifier::new(
+                client.clone(),
+                Duration::from_secs(token_cache_ttl),
+            )
+            .with_answers_file(
+                llm_api_proxy::remote::token_answers::AnswersFile::in_state_dir(state_dir),
+            );
+            Ok((Arc::new(verifier), Some(client)))
+        }
+    }
+}
+
+/// `proxy`'s client authentication from its flags and its `--host`
+/// (RLP-AREQ10): a token verifier, or none. A host that is not loopback is
+/// served only with a verifier; `--client-auth none` is for loopback only.
+fn resolve_client_auth(
+    host: &str,
+    args: ClientAuthArgs,
+) -> Result<Option<Arc<llm_api_proxy::client_auth::ClientAuth>>, Box<dyn std::error::Error>> {
+    let loopback = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let Some(spec) = args.token_verifier else {
+        if !loopback {
+            return Err(format!(
+                "proxy refuses to listen on {host} without client authentication: pass \
+                 --token-verifier (file:FILE or server:URL); --client-auth none is for a \
+                 loopback --host only"
+            )
+            .into());
+        }
+        if args.server_service_token_file.is_some() {
+            return Err("--server-service-token-file needs --token-verifier server:<URL>".into());
+        }
+        return Ok(None);
+    };
+    if args.client_auth.is_some() {
+        return Err("--client-auth none and --token-verifier exclude each other".into());
+    }
+    let state_dir = match (&spec, args.state_dir) {
+        (_, Some(dir)) => dir,
+        (TokenVerifierSpec::Server(_), None) => {
+            return Err(
+                "--token-verifier server:<URL> requires --state-dir (the tokens' last \
+                        good answers are kept there)"
+                    .into(),
+            );
+        }
+        // A file verifier keeps no answers.
+        (TokenVerifierSpec::File(_), None) => PathBuf::new(),
+    };
+    let (verifier, _) = build_device_token_verifier(
+        spec,
+        args.server_service_token_file.as_deref(),
+        args.server_ca_cert.as_deref(),
+        args.token_cache_ttl,
+        &state_dir,
+        "proxy",
+    )?;
+    let auth = llm_api_proxy::client_auth::ClientAuth::new(
+        verifier,
+        llm_api_proxy::client_auth::KeyLifetime {
+            idle: Duration::from_secs(args.session_key_idle_ttl.max(1)),
+            max: Duration::from_secs(args.session_key_max_ttl.max(1)),
+        },
+    );
+    // Without revalidation keys still expire when used; the sweep then runs
+    // only on use.
+    let _ = auth.spawn_maintenance(optional_interval(args.token_revalidate_interval));
+    Ok(Some(auth))
+}
+
 /// Run `serve-remote` until the process is stopped.
 async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::error::Error>> {
     use llm_api_proxy::remote::{
-        DeviceTokenVerifier, RegistrationPusher, RegistryCredentialSource, RemoteProxyConfig,
-        RemoteProxyServer, ServerClient, ServerIntrospectionVerifier, ServiceToken,
-        StaticTokenVerifier,
+        RegistrationPusher, RegistryCredentialSource, RemoteProxyConfig, RemoteProxyServer,
     };
 
     let state_dir = args.state_dir.ok_or("serve-remote requires --state-dir")?;
@@ -2490,53 +2690,14 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             );
         }
     };
-    // The server link, when tokens are verified by the server: the same
-    // client introspects and pushes the CA fingerprint report.
-    let mut server_client = None;
-    let verifier: Arc<dyn DeviceTokenVerifier> = match spec {
-        TokenVerifierSpec::File(token_file) => {
-            if args.server_service_token_file.is_some() {
-                return Err(
-                    "--server-service-token-file needs --token-verifier server:<URL>".into(),
-                );
-            }
-            let verifier = StaticTokenVerifier::from_file(&token_file)?;
-            if verifier.is_empty() {
-                tracing::warn!(
-                    "device token file lists no tokens; every proxied request will be refused"
-                );
-            }
-            Arc::new(verifier)
-        }
-        TokenVerifierSpec::Server(url) => {
-            let token_file = args.server_service_token_file.as_deref().ok_or(
-                "--token-verifier server:<URL> requires --server-service-token-file (the token \
-                 is never accepted on the command line)",
-            )?;
-            // Display, not Debug: the error names the file and the required mode.
-            let service_token =
-                ServiceToken::read_file(token_file).map_err(|error| error.to_string())?;
-            let client = Arc::new(ServerClient::new(
-                &url,
-                service_token,
-                args.server_ca_cert.as_deref(),
-                llm_api_proxy::remote::server_verifier::DEFAULT_SERVER_TIMEOUT,
-            )?);
-            tracing::info!(
-                server = %url,
-                token_cache_ttl_secs = args.token_cache_ttl,
-                "serve-remote verifies device tokens by server introspection"
-            );
-            server_client = Some(client.clone());
-            // The last good answers survive a restart (decision Q117).
-            Arc::new(
-                ServerIntrospectionVerifier::new(client, Duration::from_secs(args.token_cache_ttl))
-                    .with_answers_file(
-                        llm_api_proxy::remote::token_answers::AnswersFile::in_state_dir(&state_dir),
-                    ),
-            )
-        }
-    };
+    let (verifier, server_client) = build_device_token_verifier(
+        spec,
+        args.server_service_token_file.as_deref(),
+        args.server_ca_cert.as_deref(),
+        args.token_cache_ttl,
+        &state_dir,
+        "serve-remote",
+    )?;
     // Upstream credentials come from this host's own registry (never from
     // the requests). A configuration that does not load is a start failure,
     // not a proxy that later refuses everything.
@@ -6061,8 +6222,22 @@ async fn run_proxy_server(
     llm_traffic: LlmTrafficArgs,
     proxy_silence: ProxySilenceArgs,
     admin: AdminArgs,
+    client_auth_args: ClientAuthArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
+    // RLP-AREQ10: decided before anything binds, so a non-loopback bind
+    // without client authentication never serves.
+    // SEC-897: the roots the paths of a `/prepare-session` body must lie
+    // beneath, from the flags or this user's Agent Harbor directories.
+    let session_path_roots = if client_auth_args.session_path_root.is_empty() {
+        llm_api_proxy::session_paths::SessionPathRoots::for_current_user()
+    } else {
+        llm_api_proxy::session_paths::SessionPathRoots::new(
+            client_auth_args.session_path_root.clone(),
+        )
+    };
+    tracing::info!(roots = ?session_path_roots.roots(), "session path roots");
+    let client_auth = resolve_client_auth(&host, client_auth_args)?;
     // HD-AREQ5: resolved before anything binds, so a granted session that asks
     // for the traffic capture is refused rather than started without it. The
     // forwarding proxy has no trust-class flag: the class is the environment's.
@@ -6485,6 +6660,30 @@ async fn run_proxy_server(
     // refused on every session route above, and the admin routes (with the
     // public `/health`) are merged after that layer, outside the traffic
     // capture and CORS, so they are judged by the admin authentication alone.
+    // RLP-AREQ10: with client authentication, every session route takes a
+    // device token or a registered session key (llm_api_proxy::client_auth),
+    // judged after an admin token is refused and before any route runs.
+    let client_authentication = if client_auth.is_some() {
+        "device-token"
+    } else {
+        "none"
+    };
+    // SEC-897: every path a `/prepare-session` body names is checked before
+    // the route uses any; inside the client authentication, which runs first.
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        Arc::new(llm_api_proxy::session_paths::SessionPathPolicy {
+            roots: session_path_roots,
+            client_authentication: client_auth.is_some(),
+        }),
+        llm_api_proxy::session_paths::middleware,
+    ));
+    let app = match &client_auth {
+        Some(auth) => app.layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            llm_api_proxy::client_auth::middleware,
+        )),
+        None => app,
+    };
     let app = app
         .layer(axum::middleware::from_fn_with_state(
             admin_auth.clone(),
@@ -6493,6 +6692,7 @@ async fn run_proxy_server(
         .merge(llm_api_proxy::proxy_admin::admin_router(
             proxy.clone(),
             admin_auth.clone(),
+            client_authentication,
         ));
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
@@ -6512,7 +6712,11 @@ async fn run_proxy_server(
         let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
         let bound = admin_listener.local_addr()?;
         llm_api_proxy::admin::warn_if_exposed(&admin_auth, "proxy --admin-listen", &bound);
-        let admin_app = llm_api_proxy::proxy_admin::admin_router(proxy.clone(), admin_auth.clone());
+        let admin_app = llm_api_proxy::proxy_admin::admin_router(
+            proxy.clone(),
+            admin_auth.clone(),
+            client_authentication,
+        );
         tokio::spawn(async move {
             if let Err(error) = axum::serve(admin_listener, admin_app).await {
                 tracing::error!(%error, "the admin listener stopped");
@@ -6528,9 +6732,14 @@ async fn run_proxy_server(
     tracing::info!("Server listening on {}:{}", host, actual_port);
     let bound = SocketAddr::new(bind_host, actual_port);
     llm_api_proxy::log_events::log_started("proxy", &bound, admin_auth.is_enabled());
-    // The forwarding proxy has no client authentication: an unknown key is
-    // served with the configured provider key.
-    llm_api_proxy::log_events::warn_if_exposed("proxy", &bound, holds_provider_key, false);
+    // Beyond loopback the proxy runs only with client authentication
+    // (`resolve_client_auth`), so this warns only of a misconfiguration.
+    llm_api_proxy::log_events::warn_if_exposed(
+        "proxy",
+        &bound,
+        holds_provider_key,
+        client_auth.is_some(),
+    );
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the
@@ -6541,8 +6750,12 @@ async fn run_proxy_server(
         println!("[llm-api-proxy] Server listening on port {}", actual_port);
     }
 
-    // Run the server
-    axum::serve(listener, app).await?;
+    // Run the server, with each connection's peer for the refusal log.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

@@ -1535,6 +1535,9 @@ impl ManagedProxy {
                 "--api-key",
             ])
             .arg("sk-ant-unused-default-provider")
+            // SEC-897: this harness's ledgers and databases live in temp dirs.
+            .arg("--session-path-root")
+            .arg(std::env::temp_dir())
             .stdout(std::fs::File::create(&stdout_path).expect("proxy stdout file"))
             .stderr(std::fs::File::create(dir.join("managed-proxy.stderr")).expect("stderr file"))
             .kill_on_drop(true);

@@ -18,6 +18,7 @@ pub mod compaction;
 pub mod config;
 // Department SaaS Connectors M7c: the per-session SaaS connector egress
 // broker. Unix-only because `ah-credential-broker` is.
+pub mod client_auth;
 #[cfg(unix)]
 pub mod connector_broker;
 pub mod content_coding;
@@ -82,6 +83,7 @@ pub mod scenario;
 pub mod secret_fifo;
 pub mod secret_shielding;
 pub mod session_ledger_wire;
+pub mod session_paths;
 pub mod shielding_launch;
 /// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
 /// noticed, and the silence is classified by how its last exchange ended.

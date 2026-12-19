@@ -23,7 +23,6 @@ use uuid;
 
 use anyhow::Context;
 use base64::Engine as _;
-use reqwest::Client;
 
 use ah_executor_control_proto::{AgentCredentialEnv, AgentCredentialFile, AgentOutputFile};
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
@@ -13388,9 +13387,6 @@ impl AgentStartArgs {
         );
 
         // Prepare session with proxy using new API format
-        let client = Client::new();
-        let prepare_url = format!("{}/prepare-session", proxy_url.trim_end_matches('/'));
-
         let request_body = json!({
             "api_key": session_api_key,
             "providers": [
@@ -13418,26 +13414,14 @@ impl AgentStartArgs {
             // queued events to its responses (`null`: it does not).
             "proxy_note": self.proxy_note
         });
-
-        let response = client
-            .post(&prepare_url)
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to prepare proxy session: {}", e))?;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Proxy session preparation failed: {}",
-                error_text
-            ));
-        }
-
-        let response_body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to parse proxy response: {}", e))?;
+        // RLP-AREQ10: a proxy that authenticates its clients takes this
+        // device's token and mints the session key itself.
+        let (session_api_key, response_body) = crate::llm_proxy_client::prepare_launch_session(
+            proxy_url,
+            self.llm_api_key.is_some(),
+            request_body,
+        )
+        .await?;
 
         tracing::info!(
             primary_account = %credential_materials.primary_account_name,
