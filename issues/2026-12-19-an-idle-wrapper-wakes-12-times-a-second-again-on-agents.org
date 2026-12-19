@@ -1,0 +1,56 @@
+#+TITLE: An idle recorded wrapper wakes 12 times a second again on agents: the idle-wrapper budget of RA-M4 and RA-M4b fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agents at 50c4e46ac9
+  :area: crates/ah-tui (record.rs), crates/ah-cli/tests/idle_wrapper_wakeups.rs
+  :END:
+
+* Observed
+
+  =idle_wrapper_wakeups= (RA-M4 and RA-M4b of
+  =milestones/2026-11-25-Single-Instance-Work.milestones.org=) starts an
+  =ah claude= wrapper around a stand-in agent, lets the start-up pass, and counts
+  the wrapper's voluntary context switches per thread over 60 s. Its budget is
+  4.5 a second (the plan's target is 2).
+
+  On agents at =50c4e46ac9=, with nothing else applied, it measured 12.22 a
+  second and failed. Before, on agents at =1282cd7b81dc= (RA-M4b landed), it
+  measured 2.83 to 3.7 a second.
+
+  | thread           | 50c4e46ac9 (a second) | in the first run, merged with later work |
+  |------------------+-----------------------+------------------------------------------|
+  | ah-worker-3      | 5.07                  | 4.00                                     |
+  | ah-main          | 3.13                  | 3.12                                     |
+  | ah-worker-1      | 2.92                  | 0.00 (the work moved to worker-0, 4.00)  |
+  | ah-relay-watchd  | 1.00                  | 1.00                                     |
+  | ah-memory-guard  | 0.10                  | 0.10                                     |
+  | total            | 12.22                 | 12.22                                    |
+
+  The wrapper's recording grows only by the 15 s checkpoint heartbeat
+  (0.07 records a second, all one kind), so the wakeups are not recorded
+  events.
+
+* What is not yet known
+
+  Which of the 615 commits between =abedc20945= and =50c4e46ac9= added it. The
+  workers' 4 to 5 a second look like a 250 ms timer, and the relay watchdog's
+  1 a second is its one-second look the RA-M4b parking removed (it should sleep
+  while the loop is parked). Suspects, from the changes in the wrapper's crates:
+  =crates/ah-tui/src/record.rs= (=0ee5c0a88c= anti-halting events in the Task
+  Details feed, =5c1eb58eb3= the live usage feed passing on the hub's gap
+  markers), =native_tui_question_pipe.rs=, the plugin panel and feed views.
+  Nothing there reads as a timer, so the finding needs a bisection, not a
+  reading.
+
+* Next
+
+  1. =git bisect run= the test over the commits that touch the wrapper's
+     crates, between =1282cd7b81dc= (good) and =50c4e46ac9= (bad), under the
+     heavy-step lock.
+  2. Fix the cause on its own branch with the test as its red test, and keep
+     the budget at 4.5 until the 2 a second target is met.
+  3. If the whole-workspace gate runs this test, the failure blocks every
+     landing until it is fixed.
