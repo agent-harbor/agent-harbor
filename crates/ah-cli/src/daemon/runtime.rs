@@ -1436,6 +1436,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 }
 
 async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
+    // The runners' heartbeats held in memory (RA-M12): one ledger for the task
+    // executor's socket and the recording aggregator's, so both gate alike.
+    let runner_beats = std::sync::Arc::new(
+        ah_session_supervision::runner_beats::RunnerBeatLedger::new(std::time::Instant::now()),
+    );
     // Install shutdown handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send
     // SIGTERM to the test process within ~40 ms of spawning the daemon,
@@ -2685,6 +2690,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             per_host_database_path,
             runner_supervision,
             daemon_task_manager_socket,
+            runner_beats.clone(),
         )
         .await
         .context("constructing REST server dependencies")?;
@@ -4230,6 +4236,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // is dropped, in an embedding process) that a recorder disconnect from
     // then on stops no session (`RecordingAggregator::begin_shutdown`).
     let mut shutdown_aggregator: Option<AggregatorShutdownOnDrop> = None;
+
     let mut shutdown_direct_upstream: Option<ah_server::direct_upstream::DirectUpstream> = None;
     if task_manager_sock_path.is_some() {
         // One listener per task-manager socket (two for an `AH_HOME` daemon,
@@ -4397,6 +4404,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     None => startup_reconciliation_candidates.unwrap_or_default(),
                 },
             )
+            .with_runner_beats(runner_beats.clone())
             // FHA-M8 (G1): with peers, a restart within the lease gives the
             // replica's sessions one lease lifetime to reattach; this pass
             // must not judge them sooner.

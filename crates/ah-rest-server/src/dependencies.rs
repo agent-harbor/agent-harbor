@@ -5035,6 +5035,9 @@ struct BuildOptions {
     /// supervised runners its executor launches
     /// (`TaskExecutor::with_daemon_task_manager_socket`).
     daemon_task_manager_socket: Option<std::path::PathBuf>,
+    /// The daemon's one ledger of runner heartbeats, shared with its recording
+    /// aggregator (RA-M12); `None`: the executor keeps its own.
+    runner_beats: Option<std::sync::Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>>,
 }
 
 impl BuildOptions {
@@ -5050,6 +5053,7 @@ impl BuildOptions {
             runner_supervision: Default::default(),
             runner_units: false,
             daemon_task_manager_socket: None,
+            runner_beats: None,
         }
     }
 
@@ -5119,9 +5123,11 @@ impl DefaultServerDependencies {
         per_host_database_path: Option<String>,
         runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
         daemon_task_manager_socket: Option<std::path::PathBuf>,
+        runner_beats: std::sync::Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>,
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
         options.daemon_task_manager_socket = daemon_task_manager_socket;
+        options.runner_beats = Some(runner_beats);
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
@@ -5962,6 +5968,7 @@ impl DefaultServerDependencies {
             .with_runner_supervision(options.runner_supervision.clone())
             .with_runner_units(options.runner_units)
             .with_daemon_task_manager_socket(options.daemon_task_manager_socket.clone())
+            .with_runner_beats_if(options.runner_beats.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell
