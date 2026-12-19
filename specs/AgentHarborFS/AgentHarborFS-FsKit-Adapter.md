@@ -101,6 +101,8 @@ The adapter keeps one open record per FSKit open of a regular file. The caller o
 - The open records are the only store of open handles; `FSItem.userData` holds none. Reclaiming an item retires all its records.
 - Removing or renaming over an item retires none of its records: an item removed while open stays open for the identities that hold it, as POSIX requires for an unlinked open file, and their closes retire their records.
 
+_Approved 2026-12-19 by ZK (SEC-984 spec amendments)._
+
 ### Branch Directory Model
 
 The FSKit adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md)):
