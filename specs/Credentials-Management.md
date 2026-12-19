@@ -1631,6 +1631,8 @@ concurrency cap, doubling up only after every eligible account has taken at leas
 Hard exclusions remove a candidate from consideration entirely:
 
 - `AccountStatus != Active`, or an account standing other than `active` (`MAS-AREQ8`)
+- for a local launch, an account its organization refuses for the agent's subscription login
+  ([§ Accounts their organization refuses](#accounts-their-organization-refuses))
 - `concurrent_sessions >= max_concurrent_per_account` (default 2)
 - inside the health-probe back-off window (`telemetry.next_verify_after > now`)
 - past `telemetry.expires_at`
@@ -1748,8 +1750,13 @@ stored on this host`, `its credential is on other devices only`, `it is encrypte
 has no passphrase`, its status, the repository LLM policy) and that account's windows when
    known. A launch with no usable stored account says so and that the agent keeps its own login.
    A **routine** choice — one usable account, not at a limit, no account passed over and no
-   refresh made — has nothing to explain and is not printed, so the ordinary single-account launch
-   stays quiet. Every notice, routine or not, is appended to the session's durable event log as a
+   refresh made — has nothing to explain: it prints its first line only (`ah: claude accounts:
+starting on '<name>' (<state>).`), so the ordinary single-account launch still names the account
+   it runs on in one line. A remote-mode launch, whose account the proxy host chooses, prints that
+   one line too, naming the account the host bound (`ah: claude accounts: the remote LLM proxy
+started the session on '<name>'.`), as soon as the capture session is open. Without that line a
+   pane showed an agent's refusal with no way to tell which account had been chosen, so the
+   account could be neither named nor excluded. Every notice, routine or not, is appended to the session's durable event log as a
    log event whose message begins `account_selection:` (`account_selection:
 every_account_at_limit:` and level `warn` when the launch starts on an account at its limit,
    level `info` otherwise), which `ah session show`, the hub and the monitor read. A launch never
@@ -1785,6 +1792,55 @@ choosing (within 6s); the others count as unknown, not full`). An account known 
    `AgentStartArgs::refresh_stale_readings_before_selection`. Remote-mode launches choose on the
    proxy host and are not refreshed here, nor are host-home launches that keep the agent's own
    login.
+
+<a id="accounts-their-organization-refuses"></a>
+
+#### Accounts their organization refuses
+
+An organization can turn off Claude Code's subscription access for its accounts. The provider then
+answers every request on such an account's login with the **organization refusal**: a `401` or a
+`403` whose message says "OAuth authentication is currently not allowed for this organization".
+Claude Code shows it as "Your organization has disabled Claude subscription access for Claude
+Code" and stops. Nothing the agent or the fleet does gets past it, and it is not a limit: it has no
+reset. The remote proxy host has handled it since RLP-AREQ7
+([Remote-LLM-Proxy-Account-Selection.md § The organization refusal](Remote-LLM-Proxy-Account-Selection.md#the-organization-refusal)).
+A local launch did not: its automatic selection kept starting new sessions on the refused account,
+and nothing on the device recorded the refusal. These rules cover every local launch path that
+FC10 covers.
+
+1. **The capture proxy records the refusal.** The transparent capture proxy of a local launch
+   (`llm-api-proxy`'s MITM, started with `--credential-account` naming the launch's account) knows
+   which account the agent presents. On the first answer that is the organization refusal
+   (`ah_credentials::account_health::is_organization_refusal`, read from the decoded body), it
+   records the refusal for that account, keyed `<agent>:<name>`, in the device's credential store
+   (`--account-health-dir`, which the launcher passes with the store's directory). The record goes
+   in `launch-account-health.json`, in the health file format `ah-account-health/v1`, as the
+   remote proxy's record does: state `unhealthy`, cause `organization_refused`, class
+   `oauth_org_not_allowed`. Every capture proxy and launch on the device reads and rewrites that
+   file under its lock (`.launch-account-health.json.lock`), so concurrent sessions never lose a
+   record. It is a separate file from the remote proxy's `account-health.json`, which that proxy
+   rewrites whole from memory. The answer still reaches the agent, because a capture session has
+   no account to switch to. A store that cannot be written is logged and does not fail the
+   request.
+2. **Selection excludes a refused account.** A local launch treats an account that has a refusal
+   record in either file of its store (`launch-account-health.json`, or the remote proxy's
+   `account-health.json` when this host serves it) as not usable. This covers the implicit choice
+   among stored accounts, a continuation's re-bind and its fallback, a task's account hint and a
+   configured default. Unlike an account at a limit, a refused account is never the
+   every-account-at-limit fallback. The account notice of FC10 rule 5 names it with
+   `not usable here: its organization refuses the agent's subscription login (since <time>)`. An
+   account named with `--account` is still used, with a `warn` saying so: the person chose it.
+3. **The exclusion ends when the account is verified again.** The record holds until a successful
+   verification is recorded for the account after the latest refusal (`ah credentials verify`, a
+   re-authentication or a new login). Selection reads that verification from the registry, as the
+   remote proxy does (decision Q95). A successful answer to another endpoint never ends it.
+4. **Weekly limits stay FC10's.** An account known to be at its weekly limit is already skipped by
+   FC10 rule 1, and a limit met at start moves a one-shot launch. Accounts their organization
+   refuses do not change that.
+
+Implementation: `ah_credentials::account_health::{record_launch_organization_refusal,
+organization_refusals}`, `account_resolution::launch_usable_accounts`, and the MITM's
+`--account-health-dir`.
 
 The window component is consistent with this: a spent weekly quota is the floor of
 `weekly_pressure` (`log2` of zero clamped to −2), never the neutral 0 of "no telemetry".
