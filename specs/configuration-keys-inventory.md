@@ -933,8 +933,9 @@ Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26), §4
 
 Configuration keys:
 
-- `supervision.launch` (boolean, default `false`; scope `task`; flag `--supervised`) - Launch a
-  direct launcher's session through the daemon's supervised launch. Test:
+- `supervision.launch` (boolean, default `false`, target `true` on Linux (operator decision
+  2026-12-10); scope `task`; flags `--supervised`, `--unsupervised`) - Launch a direct
+  launcher's session through the daemon's supervised launch. Test:
   `supervised_cli_launch::tests::the_launch_key_is_read_as_a_boolean`
 - `supervision.report-spool` (boolean, default `false`; scope `host`; runner flag
   `--report-spool`) - Spool runner reports to disk
