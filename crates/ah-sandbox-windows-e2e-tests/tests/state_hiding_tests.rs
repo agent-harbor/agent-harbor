@@ -675,6 +675,129 @@ mod windows_tests {
         );
     }
 
+    /// An existing override place no launch recorded as created is not
+    /// taken for one, whatever it is called, even when it bears Agent
+    /// Harbor's own name: it is not hidden whole (the workload may still list
+    /// it), and only the entries the override names are hidden.
+    ///
+    /// Falsified by trusting an existing place by its name (it is then
+    /// hidden whole and the workload's listing is refused).
+    #[test]
+    #[serial]
+    fn an_existing_place_no_launch_created_is_the_users_whatever_its_name() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\agent-harbor");
+        let database = f.put(&db_dir.join("daemon.sqlite"), "SQLite format 3");
+        std::env::set_var("AH_DAEMON_DB_PATH", &database);
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &database);
+        assert_eq!(
+            f.probe(&hiding, "list", &db_dir),
+            ALLOWED,
+            "a place named agent-harbor that no launch created is not hidden whole"
+        );
+    }
+
+    /// What a launch recognises as a place it created is its own record (by
+    /// file ID, out of every workload's reach), not anything on the
+    /// directory: one made before the launch and given the entries a created
+    /// place carries, including a deny for a SID derived from Agent Harbor's
+    /// public labels, is still the user's and is left as it is (named in a
+    /// warning), not hidden whole as a place a launch created.
+    ///
+    /// Falsified by recognising a place by an entry on it (the forged place is
+    /// then hidden whole and the write below is refused).
+    #[test]
+    #[serial]
+    fn a_place_forged_to_look_created_is_left_as_the_users() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\db");
+        std::fs::create_dir_all(&db_dir).expect("the forged place");
+        // icacls refuses a SID no account maps to; .NET's Set-Acl takes it.
+        for label in ["override-place-v1", "hidden"] {
+            let sid = state_hiding::sid_string(&state_hiding::derived_sid(label));
+            let script = format!(
+                "$acl = Get-Acl -LiteralPath '{dir}'; \
+                 $sid = New-Object System.Security.Principal.SecurityIdentifier '{sid}'; \
+                 $acl.AddAccessRule((New-Object \
+                 System.Security.AccessControl.FileSystemAccessRule($sid, 'ReadData', 'Deny'))); \
+                 Set-Acl -LiteralPath '{dir}' -AclObject $acl",
+                dir = db_dir.display()
+            );
+            let status = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("run powershell");
+            assert!(status.success(), "forge a deny for {sid} with Set-Acl");
+        }
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let hiding = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&hiding, "write", &db_dir.join("notes.txt")),
+            ALLOWED,
+            "a forged place is not taken for one a launch created"
+        );
+    }
+
+    /// A place a launch created that is later replaced by another directory
+    /// under the same name is no longer recognised: the record holds the
+    /// created directory's file ID, which the replacement does not have.
+    ///
+    /// Falsified by recognising a recorded place by its path alone (the
+    /// replacement is then hidden whole and the write below is refused).
+    #[test]
+    #[serial]
+    fn a_created_place_replaced_under_its_name_is_not_recognised() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let _ = f.prepare(&[f.work()]);
+        // The user (this process) moves the created place away and makes a
+        // directory of their own under its name.
+        std::fs::rename(&db_dir, db_dir.with_file_name("db.old")).expect("move the place away");
+        std::fs::create_dir(&db_dir).expect("the replacement");
+        let hiding = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&hiding, "write", &db_dir.join("notes.txt")),
+            ALLOWED,
+            "the replacement is the user's"
+        );
+    }
+
+    /// The outermost directory a launch created above an override place
+    /// cannot be moved away and replaced, at the launch that created it and
+    /// at every later one: the directory holding it refuses the workload
+    /// deleting a child.
+    ///
+    /// Falsified by guarding only the place's immediate parent (the top
+    /// created level can then be renamed).
+    #[test]
+    #[serial]
+    fn the_outermost_created_level_cannot_be_moved_away() {
+        let f = Fixture::new();
+        let top = f.profile().parent().expect("scratch root").join("overrides");
+        let db_dir = top.join(r"a\b\db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let first = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&first, "rename", &top),
+            DENIED,
+            "move the top level away"
+        );
+        let later = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&later, "rename", &top),
+            DENIED,
+            "move the top level away at a later launch"
+        );
+        assert_eq!(
+            f.probe(&later, "rename", &top.join("a")),
+            DENIED,
+            "move a middle level away at a later launch"
+        );
+    }
+
     /// An override place the launch creates is hidden whole, so the database
     /// Agent Harbor creates there during the session is hidden from the
     /// moment it exists, not only from the next launch on.
@@ -773,12 +896,12 @@ mod windows_tests {
         );
     }
 
-    /// An override place an earlier launch created carries its marker, and a
+    /// An override place an earlier launch created is in its record, and a
     /// later launch hides it whole again (a file added between the launches
     /// with permissions of its own is hidden too).
     ///
-    /// Falsified by dropping the marker from the created place (the later
-    /// launch then leaves the place as the user's).
+    /// Falsified by not recording the created place (the later launch then
+    /// leaves the place as the user's).
     #[test]
     #[serial]
     fn an_override_place_an_earlier_launch_created_stays_hidden_whole() {

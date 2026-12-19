@@ -399,3 +399,35 @@ fn an_override_in_a_directory_the_workload_writes_is_reported_not_guarded() {
         );
     }
 }
+
+/// The override-place record lives in a state root hidden whole, and never
+/// in one holding a read-write carve-out, so no workload can reach it.
+///
+/// Falsified by taking the first hidden root regardless of the carve-outs
+/// (the record then lands in the root a grant opens to the workload).
+#[test]
+fn the_place_record_is_kept_where_no_workload_reaches() {
+    let plan = plan_for(&windows_env(&[]), &[], None);
+    let record = plan.place_record.as_deref().expect("a record place");
+    assert!(
+        plan.hidden_roots.iter().any(|r| strictly_inside(record, r)),
+        "{record:?} is not in a hidden root: {plan:?}"
+    );
+    let first = plan.hidden_roots[0].clone();
+    let grant = first.join("artifacts");
+    let granted = plan_for(&windows_env(&[]), std::slice::from_ref(&grant), None);
+    if let Some(record) = granted.place_record.as_deref() {
+        assert!(
+            !granted.read_write.iter().any(|w| {
+                record
+                    .parent()
+                    .is_some_and(|root| same_path(w, root) || strictly_inside(w, root))
+            }),
+            "{record:?} is in a root holding a carve-out: {granted:?}"
+        );
+        assert!(
+            granted.hidden_roots.iter().any(|r| strictly_inside(record, r)),
+            "{record:?} is not in a hidden root: {granted:?}"
+        );
+    }
+}

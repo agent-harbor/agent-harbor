@@ -223,9 +223,10 @@ mod windows_impl {
         CreateDirectoryW, CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
         FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetDriveTypeW,
-        GetVolumePathNameW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        FILE_ID_128, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumePathNameW,
+        OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -461,26 +462,25 @@ mod windows_impl {
         // Override places (the directory of an override file). A missing one
         // is created with its protection in the create call, every missing
         // level above it guarded, and hidden whole, so what Agent Harbor
-        // writes there later is hidden from its creation. One that exists is
-        // Agent Harbor's only when it carries the marker a launch puts on the
-        // places it creates; it is then hidden whole again. Any other one is
-        // left as it is and named in a warning on every launch; the entries
-        // the plan hides in it stay hidden.
-        let place_marker = override_place_marker();
-        let marker_ace = Ace {
-            allow: false,
-            sid: &place_marker,
-            mask: FILE_READ_DATA,
-            inheritance: NO_INHERITANCE,
-        };
+        // writes there later is hidden from its creation; each directory it
+        // creates is recorded by file ID where no workload reaches. One that
+        // exists is Agent Harbor's only when that record names it with the
+        // identity it has now; it is then hidden whole again. Any other one
+        // (whatever it is called or carries) is left as it is and named in a
+        // warning on every launch; the entries the plan hides in it stay
+        // hidden.
+        let mut record = PlaceRecord::load(plan.place_record.as_deref());
         for dir in &plan.override_dirs {
             match std::fs::symlink_metadata(dir) {
                 Err(_) => {
-                    changed_paths += create_override_place(dir, &hidden)?;
+                    let created = create_override_place(dir, &hidden)?;
+                    for level in &created {
+                        record.add(level)?;
+                    }
+                    changed_paths += created.len();
                 }
                 Ok(meta) if is_plain_dir(&meta) => {
-                    let (_sd, dacl) = security_of(dir, DACL_SECURITY_INFORMATION)?;
-                    if !has_explicit_ace(dacl, &marker_ace) {
+                    if !record.holds(dir)? {
                         tracing::warn!(
                             target: "ah::sandbox::windows",
                             dir = %dir.display(),
@@ -502,9 +502,12 @@ mod windows_impl {
                 }
             }
             changed_paths += usize::from(hide_path(dir, &hidden)?);
-            // And its parent, as a hidden entry's is, so the place cannot be
-            // moved away and replaced.
-            if let Some(parent) = dir.parent().filter(|p| p.parent().is_some()) {
+            // And the directory holding the outermost level a launch created
+            // for it (its parent when nothing above it was created), as a
+            // hidden entry's parent is, so neither the place nor a created
+            // level above it can be moved away and replaced.
+            let top = record.outermost(dir)?;
+            if let Some(parent) = top.parent().filter(|p| p.parent().is_some()) {
                 let parent_aces = [
                     Ace {
                         allow: false,
@@ -522,6 +525,7 @@ mod windows_impl {
                 changed_paths += usize::from(ensure_aces_here(parent, &parent_aces)?);
             }
         }
+        record.save(plan.place_record.as_deref())?;
 
         // Shallow paths first, so a parent's inherited entries reach a
         // child before the child's own are added.
@@ -879,12 +883,172 @@ mod windows_impl {
         ]
     }
 
-    /// The marker of an override place a launch created: a deny for a SID
-    /// nobody holds, put on the place in the call that creates it. A later
-    /// launch treats a place that carries it as Agent Harbor's own and hides
-    /// it whole again; one without it is the user's (named in a warning).
-    fn override_place_marker() -> Vec<u8> {
-        derived_sid("override-place-v1")
+    /// The identity of the directory at `path`: its volume's serial number
+    /// and its 128-bit file ID, read from a handle that does not follow a
+    /// reparse point, as `<serial>:<file id>` in hexadecimal. A directory
+    /// moved away and replaced by another under the same name has another
+    /// identity.
+    fn dir_identity(path: &Path) -> Result<String, HidingError> {
+        let wide = wide(path);
+        // SAFETY: `wide` is NUL-terminated; the handle is closed by `OwnedHandle`.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(HidingError::Os {
+                call: "CreateFileW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let handle = OwnedHandle::new(handle);
+        let mut info = FILE_ID_INFO {
+            VolumeSerialNumber: 0,
+            FileId: FILE_ID_128 {
+                Identifier: [0; 16],
+            },
+        };
+        // SAFETY: `info` is a FILE_ID_INFO of the size passed; the handle is open.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.raw(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(HidingError::Os {
+                call: "GetFileInformationByHandleEx",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let id: String = info.FileId.Identifier.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("{:016x}:{id}", info.VolumeSerialNumber))
+    }
+
+    /// The override-place record: each directory a launch created for an
+    /// override place (the place and every level above it it created), with
+    /// its [`dir_identity`]. It is kept in a state root hidden whole
+    /// ([`WindowsHidePlan::place_record`]), out of every workload's reach, so
+    /// it is the only thing that makes an existing directory Agent Harbor's:
+    /// nothing a workload can put on a directory it made does.
+    #[derive(Default)]
+    struct PlaceRecord {
+        entries: Vec<(PathBuf, String)>,
+        changed: bool,
+    }
+
+    impl PlaceRecord {
+        /// One line per directory: `<identity>\t<path>`.
+        fn load(record: Option<&Path>) -> Self {
+            let Some(record) = record else {
+                return Self::default();
+            };
+            let text = match std::fs::read_to_string(record) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    // Unreadable: no existing place is recognised, so each is
+                    // left as it is and warned about (never trusted).
+                    tracing::warn!(
+                        target: "ah::sandbox::windows",
+                        record = %record.display(),
+                        error = %error,
+                        "Windows sandbox: the record of created override places cannot be read"
+                    );
+                    String::new()
+                }
+            };
+            let entries = text
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .map(|(identity, path)| (PathBuf::from(path), identity.to_string()))
+                .collect();
+            Self {
+                entries,
+                changed: false,
+            }
+        }
+
+        /// Whether the directory at `path` is one a launch created: the
+        /// record names it with the identity it has now.
+        fn holds(&self, path: &Path) -> Result<bool, HidingError> {
+            let Some((_, identity)) = self.entries.iter().find(|(p, _)| same_path(p, path)) else {
+                return Ok(false);
+            };
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if is_plain_dir(&meta) => Ok(dir_identity(path)? == *identity),
+                _ => Ok(false),
+            }
+        }
+
+        /// Record the directory at `path`, which this launch just created.
+        fn add(&mut self, path: &Path) -> Result<(), HidingError> {
+            let identity = dir_identity(path)?;
+            self.entries.retain(|(p, _)| !same_path(p, path));
+            self.entries.push((path.to_path_buf(), identity));
+            self.changed = true;
+            Ok(())
+        }
+
+        /// The outermost directory a launch created for the override place
+        /// `dir`: `dir` itself, or the highest of the consecutive recorded
+        /// levels above it. The directory holding it must refuse the sandbox
+        /// deleting a child, or the whole chain could be moved away and
+        /// replaced.
+        fn outermost(&self, dir: &Path) -> Result<PathBuf, HidingError> {
+            let mut top = dir.to_path_buf();
+            for level in dir.ancestors().skip(1) {
+                if level.parent().is_none() || !self.holds(level)? {
+                    break;
+                }
+                top = level.to_path_buf();
+            }
+            Ok(top)
+        }
+
+        /// Write the record back when this launch added to it, as a whole new
+        /// file renamed over the old one. With no place for it, the created
+        /// places are not recognised by a later launch (which then leaves
+        /// them as they are and names them in a warning).
+        fn save(&self, record: Option<&Path>) -> Result<(), HidingError> {
+            if !self.changed {
+                return Ok(());
+            }
+            let Some(record) = record else {
+                tracing::warn!(
+                    target: "ah::sandbox::windows",
+                    "Windows sandbox: no hidden state root can keep the record of created \
+                     override places, so a later launch will not recognise them"
+                );
+                return Ok(());
+            };
+            let mut text = String::new();
+            for (path, identity) in &self.entries {
+                text.push_str(identity);
+                text.push('\t');
+                text.push_str(&path.to_string_lossy());
+                text.push('\n');
+            }
+            let staged = record.with_extension("tmp");
+            let os = |call: &'static str, error: std::io::Error| HidingError::Os {
+                call,
+                path: record.display().to_string(),
+                error,
+            };
+            std::fs::write(&staged, text).map_err(|e| os("write", e))?;
+            std::fs::rename(&staged, record).map_err(|e| os("rename", e))
+        }
     }
 
     /// Create the override place `dir` and every missing directory above it,
@@ -892,14 +1056,13 @@ mod windows_impl {
     /// passes without it: a missing level above `dir` refuses the sandbox new
     /// entries and denies it deleting itself or a child and changing its
     /// permissions ([`GUARD_DENY`], [`GUARD_CREATE_DENY`]); `dir` is hidden
-    /// whole ([`hidden_dir_aces`]) and carries [`override_place_marker`].
+    /// whole ([`hidden_dir_aces`]).
     /// Each level also grants the user and SYSTEM everything, so the place
     /// stays usable to Agent Harbor whether or not Windows merges the
-    /// parent's inheritable entries into an explicit descriptor. Returns how
-    /// many directories it created.
-    fn create_override_place(dir: &Path, hidden: &[u8]) -> Result<usize, HidingError> {
+    /// parent's inheritable entries into an explicit descriptor. Returns the
+    /// directories it created, outermost first.
+    fn create_override_place(dir: &Path, hidden: &[u8]) -> Result<Vec<PathBuf>, HidingError> {
         let user = current_user_sid()?;
-        let marker = override_place_marker();
         let missing: Vec<&Path> = dir
             .ancestors()
             .take_while(|level| std::fs::symlink_metadata(level).is_err())
@@ -922,12 +1085,6 @@ mod windows_impl {
             let mut aces: Vec<Ace<'_>> = usable.to_vec();
             if same_path(level, dir) {
                 aces.extend(hidden_dir_aces(hidden));
-                aces.push(Ace {
-                    allow: false,
-                    sid: &marker,
-                    mask: FILE_READ_DATA,
-                    inheritance: NO_INHERITANCE,
-                });
             } else {
                 aces.push(Ace {
                     allow: false,
@@ -944,7 +1101,7 @@ mod windows_impl {
             }
             create_dir_with_aces(level, &aces)?;
         }
-        Ok(missing.len())
+        Ok(missing.iter().rev().map(|level| level.to_path_buf()).collect())
     }
 
     /// Create the directory `path` whose DACL holds `aces` from the moment it
@@ -1070,25 +1227,24 @@ mod windows_impl {
                 Err(e) => return Err(e),
             }
         }
-        // Every override place that is Agent Harbor's (it carries the marker)
+        // Every override place that is Agent Harbor's (the record names it)
         // is hidden whole: it and each direct child deny the token every right.
-        let place_marker = override_place_marker();
-        let marker_ace = Ace {
-            allow: false,
-            sid: &place_marker,
-            mask: FILE_READ_DATA,
-            inheritance: NO_INHERITANCE,
-        };
+        let record = PlaceRecord::load(plan.place_record.as_deref());
         for dir in &plan.override_dirs {
-            let Ok(meta) = std::fs::symlink_metadata(dir) else {
-                continue;
-            };
-            if !is_plain_dir(&meta) {
-                continue;
-            }
-            let (_sd, dacl) = security_of(dir, DACL_SECURITY_INFORMATION)?;
-            if has_explicit_ace(dacl, &marker_ace) {
+            if record.holds(dir)? {
                 check_hidden_dir(&impersonation, plan, dir, hidden, &in_carve_out)?;
+                // Nor can the outermost level a launch created for it be moved
+                // away and replaced.
+                let top = record.outermost(dir)?;
+                if let Some(parent) = top.parent().filter(|p| p.parent().is_some()) {
+                    if access_granted(&impersonation, parent, FILE_DELETE_CHILD)? {
+                        return Err(HidingError::Unenforced {
+                            path: parent.display().to_string(),
+                            right: "delete a child",
+                            verdict: "still has",
+                        });
+                    }
+                }
             }
         }
         for dir in &plan.guarded_ancestors {

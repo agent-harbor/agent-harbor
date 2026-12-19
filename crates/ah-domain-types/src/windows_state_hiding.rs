@@ -85,10 +85,10 @@ pub struct WindowsHidePlan {
     pub kept_entry_by_entry: Vec<(PathBuf, &'static str)>,
     /// The directories of the override files (`AH_DAEMON_DB_PATH` and its
     /// companions, `AH_CHAT_HISTORY_KEY_FILE`) outside every hidden root. The
-    /// launcher creates a missing one and has it refuse new entries from the
-    /// workload, so no entry can be created there first; an existing one is
-    /// the user's directory and is left as it is (the launcher names it in a
-    /// warning when it is not one of Agent Harbor's own).
+    /// launcher creates a missing one hidden whole, so no entry can be
+    /// created there first, and records it ([`Self::place_record`]); an
+    /// existing one the record does not name is the user's directory and is
+    /// left as it is (the launcher names it in a warning).
     pub override_dirs: Vec<PathBuf>,
     /// Override entries whose directory the workload must be able to write
     /// (a drive or share root, the user's home or a directory holding it, the
@@ -97,7 +97,18 @@ pub struct WindowsHidePlan {
     /// missing entry is not protected from being created first. Named in a
     /// warning.
     pub unguarded_overrides: Vec<(PathBuf, &'static str)>,
+    /// Where the launcher records the override places it creates (by file
+    /// ID), so a later launch recognises only those as Agent Harbor's: a
+    /// file in the first state root hidden whole that holds no read-write
+    /// carve-out, out of every workload's reach. `None` when there is no
+    /// such root; a created place is then not recognised by a later launch,
+    /// which leaves it as it is and names it in a warning.
+    pub place_record: Option<PathBuf>,
 }
+
+/// The name of the override-place record in a hidden state root
+/// ([`WindowsHidePlan::place_record`]).
+pub const PLACE_RECORD_FILE: &str = "override-places-v1.txt";
 
 impl WindowsHidePlan {
     /// Every carve-out of the plan with its access: `true` for read-write.
@@ -269,6 +280,13 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
     plan.guarded_ancestors = guarded;
     plan.read_only = read_only;
     plan.read_write = read_write;
+    plan.place_record = plan
+        .hidden_roots
+        .iter()
+        .find(|root| {
+            !plan.read_write.iter().any(|w| same_path(w, root) || strictly_inside(w, root))
+        })
+        .map(|root| root.join(PLACE_RECORD_FILE));
     plan
 }
 
