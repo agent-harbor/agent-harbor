@@ -766,7 +766,10 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   JSON `SupervisedLaunchRequest` whose `task` is the body
   `POST /api/v1/tasks` takes, run on this host; its `providerKeys`, a
   name→value map left out when empty, carries the provider keys of §3.1
-  rule 3 "A key from the environment". The reply's result is a
+  rule 3 "A key from the environment". _Operator decisions 2026-12-22:_ a
+  request with `providerKeys` and an explicit `llmProvider.apiKey` is refused
+  with `invalid-request`; a sandboxed (sub-session) caller that sends
+  `providerKeys` is refused with `unauthorized`. The reply's result is a
   `SupervisedLaunchReply` (task id, session id, execution epoch, the parent
   session for a sub-session, the task creation's `warnings` (§3.1 rule 3),
   and the handle: the session id, the `ah`
