@@ -42,6 +42,26 @@ const PER_ACCOUNT_FAMILIES: [&str; 19] = [
     "account_windows_ended_total",
 ];
 
+/// The per-account gauges: recomputed from the vault at each scrape.
+const GAUGE_FAMILIES: [&str; 10] = [
+    "account_healthy",
+    "account_health_state",
+    "account_limited",
+    "account_window_utilization_ratio",
+    "account_window_reset_timestamp_seconds",
+    "account_live_sessions",
+    "account_live_sessions_by_idle",
+    "account_max_concurrent_sessions",
+    "account_unspent_ratio",
+    "account_hours_to_reset",
+];
+
+/// The loss counters: per account, exported only with a limit history source.
+const LOSS_FAMILIES: [&str; 2] = [
+    "account_unspent_limit_loss_ratio_total",
+    "account_windows_ended_total",
+];
+
 /// Families with an `account` label whose series exist per event, not per
 /// account: a label names what happened (a binding's reason, a refusal, a
 /// cause, the model or usage state of an exchange, a rate-limit resource), so
@@ -139,7 +159,7 @@ async fn scrape(proxy: &ProxyProcess, ca_pem: &str) -> Vec<Sample> {
 
 /// An account added while the proxy runs, and never used, appears on every
 /// per-account series: count series at 0 (healthy at 1), reading series at
-/// NaN. A removed account leaves them.
+/// NaN. A removed account leaves the gauges.
 #[tokio::test]
 async fn test_an_account_added_and_never_used_appears_on_every_per_account_series() {
     let mut log =
@@ -245,9 +265,13 @@ async fn test_an_account_added_and_never_used_appears_on_every_per_account_serie
         "the used account holds the one live session",
     );
     // Every per-account family names every account (a family with no sample
-    // at all names none and fails here).
+    // at all names none and fails here). The loss counters are exported only
+    // with the hub's limit history, which this proxy has none of: they are
+    // empty here, and tests/loss_metrics_export.rs shows them naming an
+    // account with no window read.
     let gaps: Vec<String> = PER_ACCOUNT_FAMILIES
         .iter()
+        .filter(|family| !LOSS_FAMILIES.contains(*family) || by_family.contains_key(**family))
         .filter_map(|family| {
             let named = by_family.get(*family).cloned().unwrap_or_default();
             let missing: Vec<_> = expected.difference(&named).collect();
@@ -281,16 +305,20 @@ async fn test_an_account_added_and_never_used_appears_on_every_per_account_serie
     }
 
     // Negative control: an account removed from the vault, never used,
-    // leaves every per-account series.
+    // leaves every per-account gauge (the gauges are recomputed from the vault
+    // at each scrape; a counter keeps its series for the life of the process,
+    // so `increase()` never sees one vanish).
     setup
         .remove_account(ah_credentials::AgentSoftware::Claude, "account-added")
         .await;
     let after = scrape(&proxy, &ca_pem).await;
     let removed = ("claude".to_string(), "account-added".to_string());
-    for (family, accounts) in accounts_by_family(&after) {
+    let by_family_after = accounts_by_family(&after);
+    for family in GAUGE_FAMILIES {
+        let named = by_family_after.get(family).cloned().unwrap_or_default();
         log.check(
-            !accounts.contains(&removed),
-            format!("{family} no longer names the removed account"),
+            !named.is_empty() && !named.contains(&removed),
+            format!("{family} still names the other accounts and no longer the removed one"),
         );
     }
 }

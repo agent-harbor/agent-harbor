@@ -83,13 +83,15 @@
 //!
 //! # Cardinality (LOSS-INV3)
 //!
-//! Seeding all seven series of an account-window (`expired`, `claimed`, five
-//! outcomes) would need 462 series for 33 accounts with a weekly and a 5-hour
-//! window, above the 400 of [LOSS-INV3](../../../../specs/Loss-Metrics.md#loss-invs).
-//! The seeds are therefore added in priority order, a whole level at a time,
-//! while the total stays within [`MAX_SERIES`]: at 66 account-windows six
-//! levels fit (396) and `claimed`, which no production source can produce yet,
-//! is the one left to be born on its first occurrence. The account-windows
+//! Every account served has its `weekly` and `rolling_5h` account-windows
+//! declared, read or not (OBS-AREQ22). Seeding all seven series of an
+//! account-window (`expired`, `claimed`, five outcomes) needs 560 series for
+//! 40 accounts, within the 1000 of
+//! [LOSS-INV3](../../../../specs/Loss-Metrics.md#loss-invs), which holds all
+//! seven levels for up to 71 account-windows. Past that, the seeds are added
+//! in priority order, a whole level at a time, while the total stays within
+//! [`MAX_SERIES`]; `claimed`, which no production source can produce yet, is
+//! the first left to be born on its first occurrence. The account-windows
 //! first declared in one scrape are granted the same number of levels, and keep
 //! them for the life of the process (a level is never taken back, so a series
 //! never flips off); account-windows that appear later are granted what the
@@ -402,10 +404,7 @@ impl FeedState {
     /// declared at 0 (LOSS-AREQ7), with the read counter and the refresh
     /// timestamp as they are now.
     fn current(&self, mut status: LossStatus, accounts: &[AccountStatus]) -> LossStatus {
-        status.born = self.grant(
-            &status.totals,
-            account_windows(accounts).map(|(.., window)| window).collect(),
-        );
+        status.born = self.grant(&status.totals, declared_windows(accounts));
         status.reads = Some(std::array::from_fn(|index| {
             self.reads[index].load(Ordering::Relaxed)
         }));
@@ -616,6 +615,25 @@ fn account_windows(
                 )
             })
     })
+}
+
+/// The account-windows declared at 0 (LOSS-AREQ7): every account-wide window
+/// read of `accounts`, and the `weekly` and `rolling_5h` windows of every
+/// account, read or not, so an account is on both families from the moment
+/// it is served (OBS-AREQ22).
+fn declared_windows(accounts: &[AccountStatus]) -> BTreeSet<AccountWindow> {
+    account_windows(accounts)
+        .map(|(.., window)| window)
+        .chain(accounts.iter().flat_map(|account| {
+            AT_RISK_CLASSES.into_iter().map(|class| {
+                (
+                    account.agent.clone(),
+                    account.account.clone(),
+                    class.label(),
+                )
+            })
+        }))
+        .collect()
 }
 
 /// Write the two ULL families into `text`, with the refresh timestamp and the
