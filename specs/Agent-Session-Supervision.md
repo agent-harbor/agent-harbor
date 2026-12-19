@@ -107,6 +107,45 @@ REST, ACP, GUI-automation, and cloud-job surfaces. Every surface must use the
 same library-owned admission and start transaction. A process launched directly
 through a vendor CLI, without AH enrollment, is outside this contract.
 
+**Surfaces that stay unmanaged.** The production launch inventory
+(`PRODUCTION_LAUNCH_INVENTORY`, `crates/ah-session-supervision/src/production_inventory.rs`)
+classifies every surface. A launch through a surface not yet admitted is
+unmanaged and claims no ledger row; its session row, once `stopped` or
+`interrupted`, is labelled `legacy_unmanaged` as SS-2 says.
+_Operator decisions 2026-12-10:_
+
+- **Unmanaged for now.** VM, in-VM and cloud-VM launches
+  (`RestVmOrContainerSession`, `InVmExecuteAgent`, `CloudVmOutbox`) and
+  `ah ask` / `ah research` (`AskOrResearchLocalAgent`).
+- **Which ledgers M4 admits.** Milestone M4 (deliverable 3) admits the
+  launches of a single-owner daemon and of a self-hosted daemon whose ledger
+  is PostgreSQL. A hosted server that runs no session itself waits for M5's
+  executor assignments; until then its launches stay unmanaged or
+  `legacy_unmanaged`, with no ledger row.
+- **Direct launchers** are supervised by default on Linux once §3.2
+  "Supervised by default" holds; until then, and when opted out, they are
+  unmanaged.
+
+_Operator decision 2026-12-19 (a manager decision of 2026-12-10, now
+operator-approved):_ the low-level spawn primitives, `AgentExecutor::spawn_agent_process_with_env` and
+`PtyRunningAgent::spawn`, start nothing without one of two witnesses: an
+`AttestedManagedLaunch` (the launch adapter committed the obligation and
+consumed the launch fence, §3.1 rule 4), or an
+`UnmanagedLaunch::declare(surface)` naming a surface the inventory classifies
+as unmanaged. Every unmanaged launch is therefore declared and attributed to
+an inventory surface.
+
+_Operator decisions 2026-12-19:_
+
+- **Container sessions.** The inventory's `RestVmOrContainerSession` covers
+  container sessions as well as VM sessions. Container sessions stay
+  unmanaged with it, since one handler serves both.
+- **Declaring a surface that may be managed.** A direct launch is managed by
+  default and unmanaged when opted out. `declare` accepts a surface whose
+  launch can be unmanaged (not yet routed, or managed only on request), and
+  refuses one the inventory classifies `Managed`, so a managed surface cannot
+  bypass admission by declaring itself unmanaged.
+
 ### SS-2: Remain open until proven terminal
 
 An obligation remains open while its desired state is `progressing`,
@@ -552,10 +591,32 @@ so no adapter invents its own:
      not name, before it allocates anything. That covers another session's id,
      an id no launch reserved and an obligation that is already terminal. A
      launcher whose ledger is not a SQLite file (PostgreSQL, or in memory)
-     cannot name it to another process. Its allocator accepts only an id that
-     the daemon's default database names, so such a server cannot allocate a
-     workspace this way until the hosted ledger path (milestone M4) gives the
-     allocator a way to reach that ledger.
+     cannot hand the allocator a file. _Operator decision 2026-12-19 (a
+     manager decision of 2026-12-10, now operator-approved):_ the allocator asks the launching server, over that
+     server's control socket, whether an open obligation in its ledger names
+     the branch id. The server answers from its ledger, and the allocator
+     allocates only when the answer is that one does; any other answer is
+     refused as above, before anything is allocated. Until this is built,
+     such a launcher's allocator accepts only an id that the daemon's
+     default database names, so it cannot allocate a workspace this way
+     (milestone M4, deliverable 3;
+     `issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org`).
+     _Operator decisions 2026-12-19:_
+     - _The request and its answer._ A read-only control request carrying
+       the branch id, answered with whether an open obligation names it and
+       the session that obligation belongs to. It changes nothing and may be
+       repeated without effect; it reserves nothing.
+     - _How the allocator finds the socket._ The launcher names it in the
+       allocator's environment, as it names a SQLite file with
+       `AH_WORKSPACE_RESERVATION_DB_PATH`, never on a command line.
+     - _Who may ask._ The control socket is owner-only (§3.2 "Callers").
+       The server answers only a peer the kernel attests outside every
+       sandbox and refuses a sandboxed peer, as a launch is refused; the
+       answer reveals only whether a named id is reserved.
+     - _A server that cannot be reached._ The allocator refuses before
+       allocating anything and does not fall back to the daemon's default
+       database; the obligation stays open and `planned`, as for a failed
+       allocator below.
    - Before the allocator runs, the adapter commits the obligation with a
      _provisional_ capsule: everything known without the workspace, with
      `workspaceBinding` = `provisional`, no arguments, and as working directory
@@ -773,8 +834,10 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   routes a direct launch through this request and then becomes its viewer
   (`--detach` prints the session id instead). Options the request cannot
   carry yet (arguments after `--`, `--server`, `--executor`, `--account`,
-  `--working-copy auto`) are refused, never dropped. Without it, a direct
-  launch is unchanged and stays unmanaged. The agent command a runner
+  `--working-copy auto`) are refused, never dropped, and never run unmanaged
+  instead. A direct launch that is not routed (the key `false` and no
+  `--supervised`, or an explicit unmanaged mode, "Supervised by default"
+  below) is unmanaged and claims no ledger row. The agent command a runner
   records is never routed again. _Amendment (M4 P3b review, 2026-11-26):_
   the request carries `--model`, `--cwd`, `--working-copy`, `--no-sandbox`
   and the prompt; every other launcher option is compared with its default
@@ -830,9 +893,64 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   request's task single-turn and without a terminal: a session created from
   a task keeps no output configuration, so its agent is launched
   non-interactive (Claude with `--print`) and no keystroke a viewer sends
-  reaches it. Whether a supervised direct launch is to be an interactive
-  terminal session, and how the request then carries that, is an open
-  question for the operator (milestone M4, deliverable 2).
+  reaches it. The target is an interactive session ("Supervised by default"
+  below).
+
+**Supervised by default.** _Operator decisions 2026-12-10._
+
+- **The target default.** On Linux, `ah <agent>` is supervised by default:
+  `supervision.launch` defaults to `true`
+  ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)).
+  macOS and Windows keep "Where no identity can be verified" below until
+  M4m and M4w.
+- **An interactive session.** The daemon runs a supervised direct launch as
+  an interactive PTY session whose output is retained, the kind of session
+  `POST /api/v1/sessions` creates, not as a single-turn task: its agent is
+  not launched `--non-interactive` (Claude not with `--print`), and the
+  keystrokes a viewer sends reach it.
+- **Until the default flips.** The default stays `false` until the request
+  carries every launcher option and the interactive session works. The
+  request is extended one option at a time, the most-used first. Until an
+  option is carried, a supervised launch that sets it is refused before
+  anything starts, as above; it is never run unmanaged instead.
+
+_Operator decisions 2026-12-19 (manager decisions of 2026-12-10, now
+operator-approved):_
+
+- **Opting out.** `supervision.launch = false`, or `--unsupervised` for one
+  launch, makes a direct launch unmanaged. `--no-record` and the passthrough
+  modes are explicit unmanaged modes: they are never routed, whatever the
+  key says.
+- **The Manager.** The task carries the launch's resolved `manager` block
+  (from `--auto-answer`, `AH_AUTO_ANSWER` or `[manager] auto-answer`, with
+  its timing), as `CreateTaskRequest.manager` does on `POST /api/v1/tasks`.
+  The daemon's Manager answers the session's waiting items under it, and the
+  runner-side native TUI auto-answer takes its grant from the task, not from
+  the launching process. Until the request carries the block, a grant
+  refuses the launch, as above.
+- **Workspace-layer settings.** The task carries every other setting the
+  launch resolves from layers the daemon's task does not see (the model and
+  the sandbox among them). A launch that resolved a setting the task cannot
+  carry is refused before anything starts; the setting is never dropped.
+- **The surface.** The obligation names the surface that launched it: the
+  `launch_surface_id` of a supervised direct launch names the direct
+  launcher, not `rest-task`.
+
+_Operator decisions 2026-12-19:_
+
+- **How the request asks for an interactive session.** The request keeps
+  the task body (the `manager` block and `completionCriteria` already ride
+  it) and adds a field asking the daemon to create the session as
+  `POST /api/v1/sessions` does. There is no second request shape.
+- **Which modes "the passthrough modes" are.** Each is named by its flag
+  in [CLI/direct-launchers.md](CLI/direct-launchers.md) before the default
+  flips.
+- **Conflicting requests.** `--supervised` together with `--unsupervised`,
+  or with an explicit unmanaged mode, refuses the launch before anything
+  starts, naming both flags; neither wins.
+- **The direct launcher's surface id.** `direct-cli`, after the inventory's
+  `DirectCliAgent` (SS-1 "Surfaces that stay unmanaged"), for every
+  `ah <agent>` launcher.
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
