@@ -278,7 +278,7 @@ async fn resolve_account_noting(
     let agent = &resolution_config.agent;
     // Credentials-Management.md § Accounts their organization refuses: read
     // once for every path below.
-    let refusals = store_organization_refusals(credentials_config);
+    let refusals = store_organization_refusals(credentials_config).await;
 
     // Priority 1: Explicit CLI flag
     if let Some(account_name) = &resolution_config.explicit_account {
@@ -734,7 +734,7 @@ pub(crate) async fn launch_usable_accounts(
     let mut usable = Vec::new();
     let mut unusable = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let refusals = store_organization_refusals(credentials_config);
+    let refusals = store_organization_refusals(credentials_config).await;
     for account in accounts {
         // MAS-AREQ8: an account whose standing is not `active` (disabled by
         // the operator, or by an automatic source) is never chosen, as one
@@ -804,14 +804,40 @@ fn pinned_refusal_message(account: &Account, reason: &str) -> String {
 
 /// The organization refusals recorded in the device's credential store
 /// (`specs/Credentials-Management.md` § Accounts their organization refuses,
-/// rule 2), by account id; none when the store has no directory.
-fn store_organization_refusals(
+/// rules 1 and 2), by account id, after importing the refusal markers its
+/// sandboxed sessions left. A store that cannot be resolved, a marker or
+/// launch record that is dropped, and a refusal file that cannot be read are
+/// each logged as a warning, never silently read as "no refusals".
+async fn store_organization_refusals(
     credentials_config: &CredentialsConfig,
 ) -> BTreeMap<String, AccountHealthRecord> {
-    credentials_config
-        .storage_dir()
-        .map(|dir| ah_credentials::account_health::organization_refusals(&dir))
-        .unwrap_or_default()
+    let dir = match credentials_config.storage_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            warn!(%error, "no credential store: organization refusals cannot be read");
+            return BTreeMap::new();
+        }
+    };
+    let now_ms = ah_credentials::account_health::health_now_ms();
+    match ah_credentials::account_health::import_organization_refusal_markers(&dir, now_ms).await {
+        Ok(import) => {
+            for account in &import.recorded {
+                warn!(
+                    account = %account,
+                    "a sandboxed session met its organization's refusal; recorded"
+                );
+            }
+            for why in &import.dropped {
+                warn!("organization refusal markers: dropped {why}");
+            }
+        }
+        Err(error) => warn!(%error, "could not import organization refusal markers"),
+    }
+    let (refusals, problems) = ah_credentials::account_health::organization_refusals_checked(&dir);
+    for problem in problems {
+        warn!("organization refusals: {problem}; read as no refusals");
+    }
+    refusals
 }
 
 /// Why `account` is not usable because its organization refuses the agent's
@@ -2558,6 +2584,45 @@ mod tests {
             message.contains("ah credentials verify pinned"),
             "{message}"
         );
+    }
+
+    /// Rule 2's configured-default branches: a default naming the refused
+    /// account, by its name or by an alias, is passed over like a hint, and
+    /// the launch starts on the other account.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_configured_default_its_organization_refuses_is_passed_over() {
+        for default in ["refused", "refused-alias"] {
+            let temp_dir = TempDir::new().unwrap();
+            let mut config = make_test_config(&temp_dir);
+            config.default_accounts.insert("claude".to_string(), default.to_string());
+            let registry = AccountRegistry::new(config.clone());
+            registry.load().await.ok();
+            let now = Utc::now();
+            let mut refused = make_account("refused", AgentSoftware::Claude, AccountStatus::Active);
+            refused.add_alias("refused-alias".to_string());
+            refused.last_used = now;
+            refused.created = now - chrono::Duration::hours(2);
+            let mut free = make_account("free", AgentSoftware::Claude, AccountStatus::Active);
+            free.last_used = now - chrono::Duration::hours(1);
+            free.created = now - chrono::Duration::hours(2);
+            for account in [&refused, &free] {
+                registry.add_account(account.clone()).await.unwrap();
+                write_test_credentials(&config, account).await;
+            }
+            registry.save().await.unwrap();
+            ah_credentials::account_health::record_launch_organization_refusal(
+                &config.storage_dir().unwrap(),
+                "claude:refused",
+                (now - chrono::Duration::minutes(5)).timestamp_millis(),
+            )
+            .await
+            .unwrap();
+            let resolved = resolve_account(&config, &fc10_resolution(no_limit_snapshots(), None))
+                .await
+                .unwrap();
+            assert_eq!(resolved_name(resolved), "free", "default {default:?}");
+        }
     }
 
     /// The refresh before selection asks for the accounts with a stale

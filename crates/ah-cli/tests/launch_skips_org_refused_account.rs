@@ -26,6 +26,11 @@
 //! a pin never fails over, so the launch must not start the agent, and must
 //! name the refusal and `ah credentials verify`.
 //!
+//! [`a_launch_that_records_no_limits_still_records_the_refusal`] repeats the
+//! first on a host whose daemon database does not exist before the launch,
+//! so the capture wrapper records no limits: the refusal must be recorded
+//! all the same.
+//!
 //! [`a_routine_launch_names_the_account_it_starts_on`] launches on a host
 //! with one stored account: a routine choice, which must still print the
 //! one line naming the account, so a pane says which account it runs on.
@@ -187,6 +192,43 @@ async fn a_launch_never_starts_again_on_an_account_its_organization_refused() {
             "{REFUSED_ACCOUNT}: not usable here: its organization refuses"
         )),
         "the notice named the refused account and why: {}",
+        host.diagnostics(&second)
+    );
+}
+
+/// Rule 1 on a launch whose capture wrapper records no limits (no daemon
+/// database before the launch): the refusal is recorded all the same, and
+/// the next launch starts on the other account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_that_records_no_limits_still_records_the_refusal() {
+    let mut host = Host::new_without_daemon_database(vec![
+        FixtureAccount {
+            name: REFUSED_ACCOUNT,
+            token: REFUSED_TOKEN,
+            used_ago: chrono::Duration::minutes(1),
+            reply: organization_refusal(),
+        },
+        free_account(),
+    ])
+    .await;
+    let first = host.launch(None).await;
+    assert_eq!(
+        first.statuses(),
+        vec![json!(403)],
+        "{}",
+        host.diagnostics(&first)
+    );
+    let records = launch_health_records(&host);
+    assert!(
+        records.keys().any(|id| id.ends_with(&format!(":{REFUSED_ACCOUNT}"))),
+        "the refusal was recorded without a limit recording: {records:?}; {}",
+        host.diagnostics(&first)
+    );
+    let second = host.launch(None).await;
+    assert_eq!(
+        second.statuses(),
+        vec![json!(200)],
+        "{}",
         host.diagnostics(&second)
     );
 }

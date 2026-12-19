@@ -3735,6 +3735,10 @@ pub struct LaunchAffinityState {
     /// runs on. Filled by `run` once the account's credential is projected;
     /// `None` records nothing.
     pub account_limits_recording: Option<crate::agent_launchers::AccountLimitsRecording>,
+    /// Where the capture wrapper records the organization refusal
+    /// ([`AgentStartArgs::account_health_for_launch`]), whatever the limit
+    /// recording; `None` records none.
+    pub account_health: Option<crate::agent_launchers::LaunchAccountHealth>,
     /// The control connection a sandboxed launch's connection-bound
     /// limit-ingest token lives on (milestone AL2c,
     /// [`LimitIngestLeaseConnection`]): held with the launch, so the daemon
@@ -6688,7 +6692,8 @@ impl AgentStartArgs {
         // to the daemon database, attributed to the launch's stored account.
         let recording = self.launch_affinity.account_limits_recording.as_ref();
         let proxy_args = crate::agent_launchers::with_account_limits_args(proxy_args, recording);
-        let proxy_args = crate::agent_launchers::with_account_health_args(proxy_args, recording);
+        let health = self.launch_affinity.account_health.as_ref();
+        let proxy_args = crate::agent_launchers::with_account_health_args(proxy_args, health);
         // AL2c: a sandboxed launch's recorder gets its ingest coordinates in
         // the wrapper's environment, set after the agent's own below.
         let mut account_limits_env = crate::agent_launchers::with_account_limits_env(
@@ -10506,6 +10511,10 @@ impl AgentStartArgs {
         self.launch_affinity.account_limits_recording = self
             .account_limits_recording_for_launch(agent_software, projected_account.as_deref())
             .await;
+        // Credentials-Management.md § Accounts their organization refuses:
+        // where the wrapper records the refusal, whatever the recording.
+        self.launch_affinity.account_health =
+            self.account_health_for_launch(agent_software, projected_account.as_deref());
         if self.remote_llm_proxy.is_some() {
             config = super::remote_llm_proxy::launch_config(config);
         }

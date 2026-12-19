@@ -3402,20 +3402,47 @@ pub struct AccountLimitsRecording {
     pub agent: AgentSoftware,
     /// The stored account the launch runs on.
     pub account: String,
-    /// The device's credential store, where a host wrapper records the
-    /// organization refusal ([`with_account_health_args`]). Resolved with
-    /// the recording, while the launch's environment still names the store
-    /// (`AH_HOME`): the launch scrubs it before the wrapper's command line is
-    /// built. `None` when it cannot be resolved.
-    pub credentials_dir: Option<PathBuf>,
+}
+
+/// Where a launch's capture wrapper records the organization refusal
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 1): the agent, the launch's stored account, and the store or marker
+/// it goes to. Independent of [`AccountLimitsRecording`]: a launch with no
+/// daemon database, no device id or a refused limit-ingest capability still
+/// records the refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchAccountHealth {
+    /// The agent whose account it is.
+    pub agent: AgentSoftware,
+    /// The stored account the launch runs on.
+    pub account: String,
+    /// Where the refusal goes.
+    pub target: LaunchHealthTarget,
+}
+
+/// Where [`LaunchAccountHealth`] puts the refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchHealthTarget {
+    /// The device's credential store, which a wrapper on the host writes.
+    Store(PathBuf),
+    /// A marker in the session's capture directory, which a sandboxed
+    /// wrapper writes; the launcher keeps a launch record of the session in
+    /// `credentials_dir`, outside the sandbox.
+    Marker {
+        /// The device's credential store.
+        credentials_dir: PathBuf,
+    },
 }
 
 /// The launch's credential store directory, from the environment as the
-/// launch resolves it (`AH_HOME`, else the configuration directory).
-fn launch_credentials_dir() -> Option<PathBuf> {
+/// launch resolves it (`AH_HOME`, else the configuration directory). Called
+/// while the launch's environment still names it.
+pub(crate) fn launch_credentials_dir() -> Option<PathBuf> {
     crate::agent::start::AgentStartArgs::credentials_config_from_env()
         .and_then(|config| config.storage_dir().map_err(anyhow::Error::from))
-        .inspect_err(|error| tracing::debug!(%error, "no credential store for refusals"))
+        .inspect_err(|error| {
+            tracing::warn!(%error, "no credential store: organization refusals are not recorded")
+        })
         .ok()
 }
 
@@ -3470,7 +3497,6 @@ impl AccountLimitsRecording {
         };
         Some(Self {
             sink: AccountLimitsSink::Database(database.to_path_buf()),
-            credentials_dir: launch_credentials_dir(),
             device_id,
             agent,
             account: account.to_string(),
@@ -3561,7 +3587,6 @@ impl AccountLimitsRecording {
         let capability = capability(qualified).await?;
         Some(Self {
             sink: AccountLimitsSink::SessionListener(capability),
-            credentials_dir: None,
             device_id,
             agent,
             account: account.to_string(),
@@ -3638,54 +3663,100 @@ pub(crate) fn with_account_limits_args(
     wrapper_args
 }
 
-/// Add `--account-health-dir=<credentials_dir>` to a transparent-capture
-/// wrapper command line already given the limit recorder's options
-/// ([`with_account_limits_args`]), so `llm-api-proxy` records the
-/// organization refusal the provider answers the launch's account's login
-/// with in the device's credential store (`specs/Credentials-Management.md`
-/// § Accounts their organization refuses, rule 1). It names the agent with
-/// the recorder's `--account-limits-agent`, and the account as the recorder
-/// attributes it.
+/// Add the organization refusal's options to a transparent-capture wrapper
+/// command line (`specs/Credentials-Management.md` § Accounts their
+/// organization refuses, rule 1), whatever its limit recording: the agent
+/// (`--account-health-agent`), the launch's stored account
+/// (`--credential-account`, unless the line already names an account,
+/// [`WRAPPER_ACCOUNT_OPTIONS`]) and where the refusal goes:
 ///
-/// Only a wrapper on the host (sinks [`AccountLimitsSink::Database`] and
-/// [`AccountLimitsSink::HostViaDaemon`]) gets it: a sandboxed wrapper cannot
-/// write the store. Without a `recording`, a store directory or the `--`
-/// that starts the child command, the line is returned unchanged. The store
-/// is the one the recording resolved ([`AccountLimitsRecording::credentials_dir`]):
-/// by the time the wrapper's command line is built the launch has scrubbed
-/// `AH_HOME` from its environment, so resolving it here would name another
-/// store. [`with_account_health_dir`] takes it as an argument.
+/// - [`LaunchHealthTarget::Store`]: `--account-health-dir=<store>`, which a
+///   wrapper on the host writes;
+/// - [`LaunchHealthTarget::Marker`]: `--organization-refusal-marker`, with
+///   which a sandboxed wrapper writes a marker in its `--out-dir`. The
+///   launcher first writes the session's launch record (that capture
+///   directory and the account) in the store, outside the sandbox: a marker
+///   counts only for the account that record names. When the record cannot
+///   be written, or the line has no `--out-dir`, the option is left out
+///   (a marker nothing would honour) and a warning says so.
+///
+/// Without `health` or the `--` that starts the child command, the line is
+/// returned unchanged. Every option is one `--option=value` token.
 pub(crate) fn with_account_health_args(
-    wrapper_args: Vec<String>,
-    recording: Option<&AccountLimitsRecording>,
-) -> Vec<String> {
-    let credentials_dir = recording.and_then(|recording| recording.credentials_dir.clone());
-    with_account_health_dir(wrapper_args, recording, credentials_dir.as_deref())
-}
-
-/// [`with_account_health_args`] with the store directory `credentials_dir`.
-pub(crate) fn with_account_health_dir(
     mut wrapper_args: Vec<String>,
-    recording: Option<&AccountLimitsRecording>,
-    credentials_dir: Option<&Path>,
+    health: Option<&LaunchAccountHealth>,
 ) -> Vec<String> {
-    let on_host = recording.is_some_and(|recording| {
-        matches!(
-            recording.sink,
-            AccountLimitsSink::Database(_) | AccountLimitsSink::HostViaDaemon { .. }
-        )
-    });
-    let (true, Some(credentials_dir)) = (on_host, credentials_dir) else {
+    let Some(health) = health else {
         return wrapper_args;
     };
     let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
         return wrapper_args;
     };
-    wrapper_args.insert(
-        separator,
-        format!("--account-health-dir={}", credentials_dir.to_string_lossy()),
-    );
+    let where_to = match &health.target {
+        LaunchHealthTarget::Store(credentials_dir) => {
+            format!("--account-health-dir={}", credentials_dir.to_string_lossy())
+        }
+        LaunchHealthTarget::Marker { credentials_dir } => {
+            let out_dir = wrapper_option_value(&wrapper_args[..separator], "--out-dir");
+            let account_id = ah_account_limits::account_id(
+                health.agent,
+                ah_domain_types::account_label(&health.account),
+            );
+            let recorded = out_dir.as_deref().map(|out_dir| {
+                ah_credentials::account_health::write_launch_capture_record(
+                    credentials_dir,
+                    Path::new(out_dir),
+                    &account_id,
+                )
+            });
+            match recorded {
+                Some(Ok(())) => "--organization-refusal-marker".to_string(),
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        %error,
+                        "could not write the session's launch record; its capture wrapper \
+                         records no organization refusal"
+                    );
+                    return wrapper_args;
+                }
+                None => {
+                    tracing::warn!(
+                        "the capture wrapper has no --out-dir; it records no organization \
+                         refusal"
+                    );
+                    return wrapper_args;
+                }
+            }
+        }
+    };
+    let names_an_account = wrapper_args[..separator].iter().any(|arg| {
+        WRAPPER_ACCOUNT_OPTIONS.iter().any(|option| {
+            arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    let mut inserted = vec![
+        where_to,
+        format!("--account-health-agent={}", health.agent.cli_arg()),
+    ];
+    if !names_an_account {
+        inserted.push(format!("--credential-account={}", health.account));
+    }
+    wrapper_args.splice(separator..separator, inserted);
     wrapper_args
+}
+
+/// The value of `option` among wrapper `options`, written as
+/// `--option value` or `--option=value`.
+fn wrapper_option_value(options: &[String], option: &str) -> Option<String> {
+    options.iter().enumerate().find_map(|(index, arg)| {
+        if arg == option {
+            options.get(index + 1).cloned()
+        } else {
+            arg.strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::to_string)
+        }
+    })
 }
 
 /// The wrapper environment of a sandboxed launch's limit recorder (sink (b),
@@ -5643,6 +5714,123 @@ mod tests {
         );
     }
 
+    /// `specs/Credentials-Management.md` § Accounts their organization
+    /// refuses, rule 1: every capture wrapper of a launch on a stored
+    /// account gets the refusal's options, whatever its limit recording. A
+    /// host wrapper writes the store; a sandboxed one writes a marker in its
+    /// `--out-dir`, for which the launcher first writes the session's launch
+    /// record in the store. Without a launch account health, or for a
+    /// sandboxed line with no `--out-dir`, the line is unchanged.
+    #[test]
+    fn every_capture_wrapper_on_a_stored_account_records_the_organization_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        let host = LaunchAccountHealth {
+            agent: AgentSoftware::Claude,
+            account: "work-fixture".to_string(),
+            target: LaunchHealthTarget::Store(store.clone()),
+        };
+
+        // ---- on the host, with no limit recording at all ----
+        // As a launch builds it: no daemon database, or a database and no
+        // device id, gives no recording and no limit options (AL2b)...
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        for (why, database) in [
+            ("no daemon database", None),
+            ("no device id", Some(&database)),
+        ] {
+            let recording = AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                database.map(PathBuf::as_path),
+                || None::<String>,
+            );
+            assert_eq!(recording, None, "{why}: no limit recording");
+            let limits_line = with_account_limits_args(wrapper_line(&[]), recording.as_ref());
+            assert_eq!(limits_line, wrapper_line(&[]), "{why}: no limit options");
+            // ...and the wrapper still records the refusal.
+            let line = with_account_health_args(limits_line, Some(&host));
+            for expected in [
+                format!("--account-health-dir={}", store.to_string_lossy()),
+                "--account-health-agent=claude".to_string(),
+                "--credential-account=work-fixture".to_string(),
+            ] {
+                assert!(
+                    wrapper_options(&line).contains(&expected.as_str()),
+                    "{why}: {expected}"
+                );
+            }
+        }
+        let line = with_account_health_args(wrapper_line(&[]), Some(&host));
+        let options = wrapper_options(&line);
+        for expected in [
+            format!("--account-health-dir={}", store.to_string_lossy()),
+            "--account-health-agent=claude".to_string(),
+            "--credential-account=work-fixture".to_string(),
+        ] {
+            assert!(options.contains(&expected.as_str()), "{expected}: {line:?}");
+        }
+        assert_eq!(&line[line.len() - 3..], ["--", "claude", "--print"]);
+        // A line that already names the account keeps its own.
+        let named = with_account_health_args(
+            wrapper_line(&["--credential-account=work-other"]),
+            Some(&host),
+        );
+        assert!(
+            !wrapper_options(&named).contains(&"--credential-account=work-fixture"),
+            "{named:?}"
+        );
+        assert_eq!(
+            with_account_health_args(wrapper_line(&[]), None),
+            wrapper_line(&[])
+        );
+
+        // ---- in a sandbox: a marker, and the launch record outside it ----
+        let sandboxed = LaunchAccountHealth {
+            target: LaunchHealthTarget::Marker {
+                credentials_dir: store.clone(),
+            },
+            ..host.clone()
+        };
+        let capture = dir.path().join("capture").join("session-a");
+        let mut sandbox_line = wrapper_line(&[]);
+        sandbox_line[2] = capture.to_string_lossy().into_owned(); // `--out-dir <capture>`
+        let line = with_account_health_args(sandbox_line.clone(), Some(&sandboxed));
+        let options = wrapper_options(&line);
+        assert!(
+            options.contains(&"--organization-refusal-marker"),
+            "{line:?}"
+        );
+        assert!(
+            options.iter().all(|option| !option.starts_with("--account-health-dir")),
+            "a sandboxed wrapper is never handed the store: {line:?}"
+        );
+        assert!(
+            options.contains(&"--credential-account=work-fixture"),
+            "{line:?}"
+        );
+        let record_path =
+            ah_credentials::account_health::launch_capture_record_path(&store, &capture);
+        let record: ah_credentials::account_health::LaunchCaptureRecord = serde_json::from_slice(
+            &std::fs::read(&record_path).expect("the launch record, in the store"),
+        )
+        .expect("a launch record");
+        assert_eq!(
+            (record.capture_dir.as_path(), record.account_id.as_str()),
+            (capture.as_path(), "claude:work-fixture")
+        );
+        // With no --out-dir there is nothing to name in a record: no marker.
+        let no_out_dir: Vec<String> = ["raw-tls-mitm-launch", "--", "claude"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        assert_eq!(
+            with_account_health_args(no_out_dir.clone(), Some(&sandboxed)),
+            no_out_dir
+        );
+    }
+
     /// Account Limits Dashboard AL2b: a launch on a stored account hands the
     /// capture wrapper all three `--account-limits-*` options and names the
     /// account, so `llm-api-proxy` builds its recorder and attributes every
@@ -5682,30 +5870,6 @@ mod tests {
             &line[line.len() - 3..],
             ["--", "claude", "--print"],
             "the child command is unchanged"
-        );
-
-        // ---- a host wrapper records organization refusals in the store ----
-        let store = dir.path().join("credentials");
-        let health = with_account_health_dir(line.clone(), Some(&recording), Some(&store));
-        let health_option = format!("--account-health-dir={}", store.to_string_lossy());
-        assert!(
-            wrapper_options(&health).contains(&health_option.as_str()),
-            "{health_option} is a wrapper option: {health:?}"
-        );
-        assert_eq!(
-            &health[health.len() - 3..],
-            ["--", "claude", "--print"],
-            "the child command is unchanged"
-        );
-        assert_eq!(
-            with_account_health_dir(line.clone(), None, Some(&store)),
-            line,
-            "no recording, no health option"
-        );
-        assert_eq!(
-            with_account_health_dir(line.clone(), Some(&recording), None),
-            line,
-            "no store, no health option"
         );
 
         // ---- a line that already names the account keeps its own ----
@@ -6025,15 +6189,6 @@ mod tests {
         assert!(
             line.iter().all(|arg| !arg.starts_with("--account-limits-database")),
             "never the database: {line:?}"
-        );
-        assert_eq!(
-            with_account_health_dir(
-                line.clone(),
-                Some(&recording),
-                Some(std::path::Path::new("/store/credentials"))
-            ),
-            line,
-            "a sandboxed wrapper cannot write the store and is not asked to"
         );
         assert!(
             line.iter().all(|arg| !arg.contains(token) && !arg.contains("41733")),

@@ -242,6 +242,17 @@ impl Host {
     /// A host with `accounts` stored in its registry, each with its invented
     /// credential, and a provider answering them as scripted.
     pub async fn new(accounts: Vec<FixtureAccount>) -> Self {
+        Self::new_with(accounts, true).await
+    }
+
+    /// [`Self::new`] on a host whose daemon database does not exist before
+    /// the launch, so the launch's capture wrapper records no limits
+    /// (`AccountLimitsRecording::for_launch` needs the database file).
+    pub async fn new_without_daemon_database(accounts: Vec<FixtureAccount>) -> Self {
+        Self::new_with(accounts, false).await
+    }
+
+    async fn new_with(accounts: Vec<FixtureAccount>, daemon_database: bool) -> Self {
         let dir = RunDir::new();
         let ah_home = dir.path().join("ah-home");
         let home = dir.path().join("home");
@@ -283,7 +294,9 @@ impl Host {
                 .expect("git");
             assert!(status.success(), "git {git:?} failed");
         }
-        migrated_daemon_database(&ah_home.join("daemon.sqlite")).await;
+        if daemon_database {
+            migrated_daemon_database(&ah_home.join("daemon.sqlite")).await;
+        }
         store_fixture_accounts(&ah_home, &accounts).await;
         let (claude, agent_out) = write_stand_in_claude(dir.path());
         let provider = Provider::start(&accounts).await;

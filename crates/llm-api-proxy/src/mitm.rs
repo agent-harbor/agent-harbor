@@ -3458,10 +3458,11 @@ fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: 
 /// provider's error envelope is a few hundred bytes.
 const REFUSAL_BODY_MAX: usize = 64 * 1024;
 
-/// Record the organization refusal, when `capture` is one, on the account
-/// its limits are attributed to ([`limit_attributed_account`]), in the
-/// device's credential store (`specs/Credentials-Management.md` § Accounts
-/// their organization refuses, rule 1). The refusal is read from `body`
+/// Record the organization refusal, when `capture` is one from the agent's
+/// own provider, on the launch's stored account (`--credential-account`):
+/// in the device's credential store, or, from a sandbox, as a marker in the
+/// capture directory (`specs/Credentials-Management.md` § Accounts their
+/// organization refuses, rule 1). The refusal is read from `body`
 /// decoded by the answer's `Content-Encoding` (`headers`). Awaited before
 /// the answer's capture is published, so the record is on disk before the
 /// agent, which stops at the refusal, ends the session. Nothing happens
@@ -3470,6 +3471,7 @@ async fn record_organization_refusal(
     context: &MitmProxyContext,
     active: Option<&ActiveAccountCredential>,
     capture: &MitmCapture,
+    inference_request: bool,
     headers: &http::HeaderMap,
     body: &[u8],
 ) {
@@ -3488,9 +3490,24 @@ async fn record_organization_refusal(
         tracing::debug!("an error answer's body could not be decoded for the refusal check");
         return;
     };
+    // The launch's stored account (`--credential-account`), never an active
+    // `--account-credential` profile's id, which may name no stored account
+    // (spec rule 1).
+    let account = context.cost_capture.attribution.credential_account.as_deref();
+    if account.is_none() {
+        if let Some(profile) = active {
+            tracing::warn!(
+                profile = %profile.id,
+                "an organization refusal on an account credential profile that names no stored \
+                 account; not recorded"
+            );
+        }
+    }
     recorder
         .observe(
-            limit_attributed_account(context, active),
+            account,
+            &capture.origin_host,
+            inference_request,
             capture.status,
             capture.local_answer,
             &decoded,
@@ -4485,6 +4502,7 @@ where
         &context,
         active_credential.as_ref(),
         &capture,
+        inference_endpoint,
         &headers,
         &response_summary,
     )
@@ -5051,6 +5069,7 @@ async fn handle_h2_request(
         &context,
         active_credential.as_ref(),
         &capture,
+        inference_endpoint,
         &headers,
         &response_summary,
     )

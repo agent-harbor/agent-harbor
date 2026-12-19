@@ -157,6 +157,53 @@ impl AgentStartArgs {
         }
     }
 
+    /// Where this launch's capture wrapper records the organization refusal
+    /// (`specs/Credentials-Management.md` § Accounts their organization
+    /// refuses, rule 1), whatever happens to its limit recording: a wrapper
+    /// on the host writes the device's credential store, a sandboxed one on
+    /// Linux or macOS writes a marker in its capture directory, which the
+    /// next launch imports. `None` without a capture wrapper, without a
+    /// stored account (`projected_account`), without a resolvable store, or
+    /// for a devcontainer or VM, whose wrapper's capture directory is not
+    /// this host's. Resolved while the launch's environment still names the
+    /// store (`AH_HOME`): it is scrubbed before the wrapper's command line is
+    /// built.
+    pub(super) fn account_health_for_launch(
+        &self,
+        agent_software: AgentSoftware,
+        projected_account: Option<&str>,
+    ) -> Option<crate::agent_launchers::LaunchAccountHealth> {
+        if !self.request_capture_should_wrap_agent(agent_software) {
+            return None;
+        }
+        let account = projected_account.map(str::trim).filter(|account| !account.is_empty())?;
+        let credentials_dir = crate::agent_launchers::launch_credentials_dir()?;
+        let target = match self.execution_target() {
+            ExecutionTarget::Host => {
+                crate::agent_launchers::LaunchHealthTarget::Store(credentials_dir)
+            }
+            ExecutionTarget::LocalSandbox
+                if cfg!(any(target_os = "linux", target_os = "macos")) =>
+            {
+                crate::agent_launchers::LaunchHealthTarget::Marker { credentials_dir }
+            }
+            target => {
+                tracing::debug!(
+                    agent = %agent_software,
+                    target = ?target,
+                    "organization refusals: this launch's capture directory is not this host's, \
+                     so its wrapper records none"
+                );
+                return None;
+            }
+        };
+        Some(crate::agent_launchers::LaunchAccountHealth {
+            agent: agent_software,
+            account: account.to_string(),
+            target,
+        })
+    }
+
     /// This device's id for the proxy's limit observations
     /// (`specs/Account-Limits-Dashboard.md` § Rank 1), or `None` when it
     /// cannot be resolved: the session then runs without passive limit
