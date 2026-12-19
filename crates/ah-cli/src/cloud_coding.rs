@@ -2382,6 +2382,13 @@ impl AutomationHostCommand {
     }
 }
 
+/// The params of an `observeSessionEvents` notification line, if `line` is
+/// one.
+fn observed_session_event(line: &str) -> Option<serde_json::Value> {
+    let notification = serde_json::from_str::<JsonRpcNotification>(line).ok()?;
+    (notification.method == "observeSessionEvents").then_some(notification.params?)
+}
+
 impl ElectronRpcClient {
     /// Spawn Electron in automation mode and create an RPC client.
     ///
@@ -2946,6 +2953,104 @@ impl ElectronRpcClient {
             timeout,
             "Timed out waiting for getThread response",
         )
+    }
+
+    /// Attach to an existing provider conversation (`attachSession`,
+    /// `specs/Cloud-Session-Event-Capture.md` § Electron/CDP Attach & Live
+    /// Observation Protocol): the host opens (or reuses) a hidden page bound
+    /// to the profile, verifies its login, and answers the conversation's
+    /// rendered history; it then streams `observeSessionEvents`
+    /// notifications. A notification that arrives before the answer is kept
+    /// and returned with it, so nothing between the history and the live
+    /// stream is lost.
+    ///
+    /// A signed-out profile is the host's `-32003` error whose `data` carries
+    /// `code: "login_required"` and the CDP handoff metadata; it is returned
+    /// as an [`AutomationRpcError`] like every other host error.
+    pub(crate) fn call_attach_session(
+        &mut self,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+        let id = self.send_rpc_request("attachSession", params)?;
+        let deadline = Instant::now() + timeout;
+        let mut early = Vec::new();
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timed out waiting for the attachSession response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited before answering attachSession");
+            };
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return Ok((result, early));
+            }
+            if let Some(params) = observed_session_event(&line) {
+                early.push(params);
+            }
+        }
+    }
+
+    /// The next `observeSessionEvents` notification's params, waiting at
+    /// most `tick`; `Ok(None)` when none arrived in that time. An exited host
+    /// is an error.
+    pub(crate) fn next_observed_session_event(
+        &mut self,
+        tick: Duration,
+    ) -> Result<Option<serde_json::Value>> {
+        let deadline = Instant::now() + tick;
+        loop {
+            match self.stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(line)) => {
+                    if let Some(params) = observed_session_event(&line) {
+                        return Ok(Some(params));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                Ok(Err(error)) => anyhow::bail!(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("Electron process exited while observing the session")
+                }
+            }
+        }
+    }
+
+    /// Stop observing an attached conversation (`detachSession`). The host
+    /// closes its hidden page when `close_page` is set; it never closes,
+    /// deletes or cancels the remote conversation. Late
+    /// `observeSessionEvents` notifications before the answer are dropped.
+    pub(crate) fn call_detach_session(
+        &mut self,
+        automation_session_id: &str,
+        close_page: bool,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let id = self.send_rpc_request(
+            "detachSession",
+            serde_json::json!({
+                "automationSessionId": automation_session_id,
+                "closePage": close_page,
+            }),
+        )?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timed out waiting for the detachSession response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited before answering detachSession");
+            };
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return Ok(result);
+            }
+        }
     }
 
     /// Fail closed unless the `sessionOpen` result confirms that the host

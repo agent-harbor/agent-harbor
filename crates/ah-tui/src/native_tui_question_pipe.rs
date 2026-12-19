@@ -2879,4 +2879,136 @@ mod tests {
         assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotDelivered);
         assert!(sink.lock().unwrap().is_empty(), "nothing typed");
     }
+
+    /// CRLF bytes of `frame` (LF line endings), as a terminal receives them.
+    fn crlf(frame: &str) -> Vec<u8> {
+        frame.replace('\n', "\r\n").into_bytes()
+    }
+
+    /// An idle Claude Code screen whose transcript echoes a submitted,
+    /// wrapped message under `above`, the composer drawn below it.
+    fn claude_idle_echo(above: &str) -> Vec<u8> {
+        crlf(&format!(
+            "⏺ The fixture commit is ready.\n\n{above}\n\n\
+❯ [agent message from a peer session] peer -> lane: done before it ran. The\n  \
+queued step will commit the change with the same neutral body.\n\n\
+⏺ Noted.\n\n✻ Worked for 2s · done 5:41 AM\n\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+❯ \n\
+────────────────────────────────────────────────────────────────────────────────\n  \
+⏵⏵ bypass permissions on · ← 1 agent · ↓ to manage\n"
+        ))
+    }
+
+    /// R94 (operator, 2026-12-18): the five turn-ending rows measured above
+    /// an echoed message in live sessions never park a `native-question`, in
+    /// either answering mode, and the screen is no question on screen for
+    /// TUI injection either.
+    #[test]
+    fn claude_transcript_rows_never_park_a_native_question() {
+        for above in [
+            "✻ Worked for 4s · done Monday 4:36 AM",
+            "  ⎿  You've hit your weekly limit · resets Dec 18 at 8pm (UTC)",
+            "✻ Worked for 0s · done 10:57 AM",
+            "✻ Sautéed for 0s · done 12:54 AM",
+            "⏺ 6 background shell command tasks didn't finish before the previous session ended.",
+        ] {
+            for auto_answer in [false, true] {
+                let (writer, sink) = shared_writer();
+                let mut pipe = RecorderQuestionPipe::new(
+                    QuestionAgent::Claude,
+                    writer,
+                    auto_answer,
+                    "sess-idle".to_string(),
+                    ScreenSize::new(120, 40),
+                );
+                pipe.observe(&claude_idle_echo(above));
+                assert!(!pipe.question_on_screen(), "{above}");
+                let events = pipe.on_settled_at(1000);
+                assert!(
+                    !events.iter().any(|event| matches!(event, SessionEvent::AgentQuestion(_))),
+                    "{above} (auto {auto_answer}) parked: {events:?}"
+                );
+                assert!(events.is_empty(), "{above}: {events:?}");
+                assert!(!pipe.is_parked());
+                assert!(sink.lock().unwrap().is_empty(), "nothing typed");
+            }
+        }
+    }
+
+    /// A genuine Claude `AskUserQuestion` picker with the proxy's tool-call
+    /// signal parks with the proxy's exact prompt and options, and the
+    /// question leaving the screen (the agent moved on) retires the park.
+    #[test]
+    fn claude_ask_user_question_parks_with_proxy_options_and_retires() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            false,
+            "sess-ask".to_string(),
+            ScreenSize::new(100, 30),
+        );
+        pipe.set_proxy_question(ProxyQuestion {
+            tool_use_id: "toolu_1".into(),
+            kind: SessionAgentQuestionKind::SingleChoice,
+            prompt: "Which authentication method should I implement?".into(),
+            options: ["JWT (Recommended)", "Sessions"]
+                .iter()
+                .enumerate()
+                .map(|(index, label)| SessionAgentQuestionOption {
+                    id: Some(format!("opt-{}", index + 1)),
+                    label: (*label).to_string(),
+                    description: None,
+                    preview: None,
+                    recommended: None,
+                    permission: None,
+                })
+                .collect(),
+        });
+        pipe.observe(&crlf(
+            "\
+❯ Add authentication to the API
+────────────────────────────────────────────────────────────────────────────────
+ ☐ Auth
+
+Which authentication method should I implement?
+
+❯ 1. JWT (Recommended)
+     Stateless bearer tokens
+  2. Sessions
+     Server-side session store
+  3. Type something.
+────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+",
+        ));
+        let events = pipe.on_settled_at(1000);
+        let question = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::AgentQuestion(question) => Some(question.clone()),
+                _ => None,
+            })
+            .expect("the picker parks");
+        assert_eq!(question.request, b"sess-ask:native-question:1");
+        let options: Vec<SessionAgentQuestionOption> =
+            serde_json::from_slice(&question.options_json).expect("options");
+        assert_eq!(
+            options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+            ["JWT (Recommended)", "Sessions"]
+        );
+        assert!(pipe.is_parked());
+        // The agent moves on: its picker is gone and the composer is back.
+        pipe.observe(b"\x1b[2J\x1b[H");
+        pipe.observe(&claude_idle_echo("✻ Worked for 4s · done Monday 4:36 AM"));
+        let events = pipe.on_settled_at(2000);
+        assert!(
+            matches!(events.as_slice(), [SessionEvent::SessionResumed(_)]),
+            "{events:?}"
+        );
+        assert!(!pipe.is_parked());
+    }
 }

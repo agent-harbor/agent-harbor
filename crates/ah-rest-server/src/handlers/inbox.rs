@@ -48,6 +48,11 @@ pub struct InboxReadQuery {
     /// carries where it is and where its next presses go, without moving it
     /// (`specs/REST-Service/API.md` § Inbox cursors).
     pub cursor: Option<String>,
+    /// `true`: only the questions a running agent is blocked on now
+    /// (`blockingLive`), in the same order and with the same positions
+    /// (`specs/Inbox-Prioritization.md` § "Live blocking questions").
+    #[serde(default)]
+    pub live_blocking: Option<bool>,
 }
 
 #[utoipa::path(
@@ -90,6 +95,9 @@ pub async fn get_inbox(
             &walk,
             &item_ids(&inbox),
         ));
+    }
+    if query.live_blocking == Some(true) {
+        inbox.items.retain(|item| item.blocking_live);
     }
     Ok(Json(inbox))
 }

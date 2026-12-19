@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-18
   :recorded: 2026-11-20
   :observed_in: agent-harbor spend-otel @ 8de5eeec541 (with the uncommitted Spend-Circuit-Breakers M5 round E tree)
   :area: crates/ah-rest-server/src/handlers/sessions.rs (chronologically_sorted_session_events, chronological_keys), crates/ah-llm-usage, crates/ah-badge-attribution, crates/ah-recorder
@@ -86,6 +87,37 @@
     events should move to milliseconds, as the lifecycle events did, is for
     the owners of those specs to decide. Not specified. Proposed: keep their
     unit and order them by their millisecond time.
+
+* Fix
+
+  This resolves the order of the paginated history,
+  =GET /api/v1/sessions/{id}/events/history= (=session_history_page=).
+
+  - =handlers::sessions::chronological_keys= keys every event other than the
+    seconds-era budget events by the millisecond time the history serves it
+    with (=session_event_timestamp_ms=). An event dated in whole seconds
+    sorts at the start of its second, among the millisecond events, and its
+    wire unit is unchanged, as proposed above. =LlmUsage= is ordered at the
+    start of its second rather than at its =completed_at_ms=, so the order
+    agrees with the time it is served with.
+  - A seconds-era approval or warning still takes the key of the event
+    stored next only when that key is a millisecond time of that event's
+    own. A seconds-dated event of the same second therefore does not move it
+    ahead of the trip it released.
+  - The history's =before= cursor and the reduced history
+    (=session_history.rs=) use the same keys, which are now milliseconds
+    throughout.
+  - A history drawn from one source alone (only SQL rows, or only a
+    recording) is kept in that store's order, which need not be time order.
+    =session_history_page= now stable-sorts it by the same keys before it
+    pages, so ties keep their stored order. Paged unsorted, a =before=
+    cursor could skip an event.
+
+  Tests (=crates/ah-rest-server/src/handlers/sessions_tests.rs=):
+  =seconds_dated_events_are_keyed_by_their_served_milliseconds=,
+  =a_seconds_dated_inventory_sample_is_ordered_after_the_events_it_follows=,
+  =a_seconds_era_approval_is_not_keyed_by_a_seconds_dated_event_stored_after_it=,
+  =the_history_cursor_pages_a_single_source_history_stored_out_of_time_order=.
 
 * Suggested direction
 

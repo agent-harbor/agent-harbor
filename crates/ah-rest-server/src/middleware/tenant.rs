@@ -647,6 +647,8 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || path == "/api/v1/readyz"
         || path == "/version"
         || path == "/api/v1/version"
+        // The per-user daemon's build series (`ServerConfig::build_info_component`)
+        || path == "/metrics"
         // OpenAPI documentation
         || path.starts_with("/docs/")
         || path == "/openapi.json"
@@ -2266,6 +2268,7 @@ mod tests {
         assert!(is_tenant_exempt_path("/api/v1/healthz"));
         assert!(is_tenant_exempt_path("/api/v1/readyz"));
         assert!(is_tenant_exempt_path("/api/v1/version"));
+        assert!(is_tenant_exempt_path("/metrics"));
         // OpenAPI documentation
         assert!(is_tenant_exempt_path("/docs/"));
         assert!(is_tenant_exempt_path("/docs/swagger"));

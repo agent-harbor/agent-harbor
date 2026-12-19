@@ -337,6 +337,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxBoost,
             InboxSessionSummary,
             InboxItem,
+            InboxQuestionPayload,
             InboxManagerComposing,
             InboxSecurityGate,
             InboxSecurityApproval,

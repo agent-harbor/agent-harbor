@@ -118,6 +118,13 @@ pub const ACCOUNT_HEALTH_FILE: &str = "account-health.json";
 /// The health file's `format`.
 pub const ACCOUNT_HEALTH_FORMAT: &str = "ah-account-health/v1";
 
+/// The device store's file of the organization refusals local launches met
+/// (`specs/Credentials-Management.md` § Accounts their organization
+/// refuses), in the [`ACCOUNT_HEALTH_FORMAT`]. Kept apart from
+/// [`ACCOUNT_HEALTH_FILE`], which the remote proxy rewrites whole from its
+/// memory and would drop a record another process added.
+pub const LAUNCH_ACCOUNT_HEALTH_FILE: &str = "launch-account-health.json";
+
 /// Longest failure class kept (the provider's error code, sanitized).
 const MAX_FAILURE_CLASS_LEN: usize = 64;
 
@@ -496,6 +503,15 @@ impl AccountHealthRecord {
     pub fn needs_operator(&self) -> bool {
         self.state == HealthState::Unhealthy
             && self.cause == Some(UnhealthyCause::OrganizationRefused)
+    }
+
+    /// Whether a successful verification at `verified_at_ms` ends this
+    /// organization refusal: it must postdate the latest refusal (the mark's
+    /// time), as [`AccountHealthBook::record_verified`] requires. `false`
+    /// for a record that is not a refusal in force.
+    pub fn refusal_ended_by_verification(&self, verified_at_ms: i64) -> bool {
+        self.needs_operator()
+            && verified_at_ms > self.unhealthy_at_ms.unwrap_or(self.first_failure_at_ms)
     }
 
     /// When this organization refusal began (Unix ms): the first refusal of
@@ -1025,10 +1041,527 @@ pub fn account_health_path(credentials_dir: &Path) -> PathBuf {
 /// Read the health file of `credentials_dir`. A missing file, one that does
 /// not parse or has another format, is `None`.
 pub fn read_account_health(credentials_dir: &Path) -> Option<AccountHealthFile> {
-    std::fs::read(account_health_path(credentials_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<AccountHealthFile>(&bytes).ok())
-        .filter(|file| file.format == ACCOUNT_HEALTH_FORMAT)
+    read_health_file(&account_health_path(credentials_dir))
+}
+
+/// The health file at `path`, as [`read_account_health`] reads it.
+fn read_health_file(path: &Path) -> Option<AccountHealthFile> {
+    read_health_file_checked(path).ok().flatten()
+}
+
+/// The health file at `path`: `Ok(None)` when there is none, `Err` with why
+/// (never the file's content) when it exists but cannot be read, does not
+/// parse or has another format.
+fn read_health_file_checked(path: &Path) -> Result<Option<AccountHealthFile>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{} cannot be read: {error}", path.display())),
+    };
+    let file = serde_json::from_slice::<AccountHealthFile>(&bytes).map_err(|_| {
+        format!(
+            "{} is not a health file (it does not parse)",
+            path.display()
+        )
+    })?;
+    if file.format != ACCOUNT_HEALTH_FORMAT {
+        return Err(format!(
+            "{} has the format {:?}, not {ACCOUNT_HEALTH_FORMAT}",
+            path.display(),
+            file.format
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// The launch health file's path in the store `credentials_dir`
+/// ([`LAUNCH_ACCOUNT_HEALTH_FILE`]).
+pub fn launch_account_health_path(credentials_dir: &Path) -> PathBuf {
+    credentials_dir.join(LAUNCH_ACCOUNT_HEALTH_FILE)
+}
+
+/// Record the organization refusal a local launch met on `account_id`
+/// (`<agent>:<name>`) at `now_ms` in the launch health file of
+/// `credentials_dir` (`specs/Credentials-Management.md` § Accounts their
+/// organization refuses, rule 1). The file is read, changed and replaced
+/// under its cross-process lock (`.launch-account-health.json.lock`), so
+/// the capture proxies of concurrent sessions never lose each other's
+/// records. Returns what the refusal did to the account's record.
+pub async fn record_launch_organization_refusal(
+    credentials_dir: &Path,
+    account_id: &str,
+    now_ms: i64,
+) -> crate::Result<HealthTransition> {
+    let path = launch_account_health_path(credentials_dir);
+    let _lock = crate::storage::lock_login_file(&path).await?;
+    let mut book = read_health_file(&path).map(AccountHealthBook::from_file).unwrap_or_default();
+    let transition =
+        book.record_organization_refusal(account_id, now_ms, &HealthSettings::default());
+    // Written whatever the transition: a repeated refusal moves the mark's
+    // time, which a verification has to postdate to end it.
+    crate::storage::atomic_write_private_file(
+        &path,
+        &serde_json::to_vec_pretty(&book.to_file(now_ms))?,
+    )
+    .await?;
+    Ok(transition)
+}
+
+/// The organization refusals in force on the device store `credentials_dir`,
+/// by account id: the refused records of the launch health file and of the
+/// remote proxy's health file, when this host serves one on the store
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 2). Where both hold one for an account, the later refusal is kept. A
+/// file that is missing or does not parse contributes nothing. Whether a
+/// later verification ended one is the caller's check
+/// ([`AccountHealthRecord::refusal_ended_by_verification`]), against the
+/// registry it reads.
+pub fn organization_refusals(credentials_dir: &Path) -> BTreeMap<String, AccountHealthRecord> {
+    organization_refusals_checked(credentials_dir).0
+}
+
+/// [`organization_refusals`], with why each file of the store that exists
+/// could not be read (rule 2: the caller warns, so a lost record is visible).
+pub fn organization_refusals_checked(
+    credentials_dir: &Path,
+) -> (BTreeMap<String, AccountHealthRecord>, Vec<String>) {
+    let mut refusals: BTreeMap<String, AccountHealthRecord> = BTreeMap::new();
+    let mut problems = Vec::new();
+    let files = [
+        launch_account_health_path(credentials_dir),
+        account_health_path(credentials_dir),
+    ];
+    let mut read = Vec::new();
+    for path in &files {
+        match read_health_file_checked(path) {
+            Ok(Some(file)) => read.push(file),
+            Ok(None) => {}
+            Err(problem) => problems.push(problem),
+        }
+    }
+    for record in read
+        .into_iter()
+        .flat_map(|file| file.accounts)
+        .filter(AccountHealthRecord::needs_operator)
+    {
+        let marked_at = |record: &AccountHealthRecord| record.unhealthy_at_ms.unwrap_or_default();
+        match refusals.get(&record.account_id) {
+            Some(kept) if marked_at(kept) >= marked_at(&record) => {}
+            _ => {
+                refusals.insert(record.account_id.clone(), record);
+            }
+        }
+    }
+    (refusals, problems)
+}
+
+/// The marker a sandboxed capture proxy writes into its own capture
+/// directory on the organization refusal (`specs/Credentials-Management.md`
+/// § Accounts their organization refuses, rule 1, "From a sandbox").
+pub const ORGANIZATION_REFUSAL_MARKER_FILE: &str = "organization-refusal.json";
+/// The marker's `format`.
+pub const ORGANIZATION_REFUSAL_MARKER_FORMAT: &str = "ah-organization-refusal/v1";
+/// The largest marker read; a larger file is dropped unread.
+pub const ORGANIZATION_REFUSAL_MARKER_MAX_BYTES: u64 = 1024;
+/// The store's directory of launch records: which account each sandboxed
+/// session's capture directory belongs to, written by the launcher outside
+/// the sandbox.
+pub const LAUNCH_CAPTURE_ACCOUNTS_DIR: &str = "launch-capture-accounts";
+/// A launch record's `format`.
+pub const LAUNCH_CAPTURE_RECORD_FORMAT: &str = "ah-launch-capture-account/v1";
+/// The largest launch record read.
+const LAUNCH_CAPTURE_RECORD_MAX_BYTES: u64 = 8 * 1024;
+
+/// What a sandboxed capture proxy writes on the organization refusal: the
+/// account it presented, when, and the provider host that answered. Nothing
+/// else: no body, no message, no credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationRefusalMarker {
+    /// [`ORGANIZATION_REFUSAL_MARKER_FORMAT`].
+    pub format: String,
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// When the refusal was met (Unix ms).
+    pub at_ms: i64,
+    /// The provider host that answered with it.
+    pub provider_host: String,
+}
+
+/// The launcher's record of a sandboxed session: its capture directory and
+/// the account it was launched with. Kept in the store, which the sandbox
+/// never sees, so a marker is checked against something the agent cannot
+/// write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchCaptureRecord {
+    /// [`LAUNCH_CAPTURE_RECORD_FORMAT`].
+    pub format: String,
+    /// The session's capture directory (absolute).
+    pub capture_dir: PathBuf,
+    /// `<agent>:<name>`.
+    pub account_id: String,
+}
+
+/// Whether `account_id` reads as an `<agent>:<name>` id of reasonable size.
+fn plausible_account_id(account_id: &str) -> bool {
+    account_id.len() <= 256
+        && account_id.split_once(':').is_some_and(|(agent, name)| {
+            !agent.is_empty() && !name.trim().is_empty() && !account_id.contains(['\n', '\r'])
+        })
+}
+
+/// Write `bytes` to `path` as a private file, replacing it atomically
+/// (synchronous: the capture proxy's and the launcher's small writes).
+fn write_private_file_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    let temp = dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    match written.and_then(|()| std::fs::rename(&temp, path)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
+/// Write the refusal marker of `account_id` into `capture_dir`
+/// ([`ORGANIZATION_REFUSAL_MARKER_FILE`]): what a sandboxed capture proxy
+/// does instead of writing the store it cannot reach.
+pub fn write_organization_refusal_marker(
+    capture_dir: &Path,
+    account_id: &str,
+    at_ms: i64,
+    provider_host: &str,
+) -> std::io::Result<()> {
+    let marker = OrganizationRefusalMarker {
+        format: ORGANIZATION_REFUSAL_MARKER_FORMAT.to_string(),
+        account_id: account_id.to_string(),
+        at_ms,
+        provider_host: provider_host.to_string(),
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(std::io::Error::other)?;
+    write_private_file_sync(&capture_dir.join(ORGANIZATION_REFUSAL_MARKER_FILE), &bytes)
+}
+
+/// The launch record's path in `credentials_dir` for `capture_dir`: named by
+/// a hash of the capture directory, so no path component of it is trusted.
+pub fn launch_capture_record_path(credentials_dir: &Path, capture_dir: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(capture_dir.as_os_str().as_encoded_bytes());
+    credentials_dir
+        .join(LAUNCH_CAPTURE_ACCOUNTS_DIR)
+        .join(format!("{}.json", &hex::encode(digest)[..32]))
+}
+
+/// Record, outside the sandbox, that the session capturing into
+/// `capture_dir` runs on `account_id`: the only account a marker in that
+/// directory may name.
+pub fn write_launch_capture_record(
+    credentials_dir: &Path,
+    capture_dir: &Path,
+    account_id: &str,
+) -> std::io::Result<()> {
+    // The directory as it resolves now, on the host, before the session
+    // starts: the import walks it without following any symbolic link, so a
+    // legitimate one in the path (macOS's `/var`) must be resolved here.
+    let capture_dir_resolved =
+        std::fs::canonicalize(capture_dir).unwrap_or_else(|_| capture_dir.to_path_buf());
+    let record = LaunchCaptureRecord {
+        format: LAUNCH_CAPTURE_RECORD_FORMAT.to_string(),
+        capture_dir: capture_dir_resolved,
+        account_id: account_id.to_string(),
+    };
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_private_file_sync(
+        &launch_capture_record_path(credentials_dir, capture_dir),
+        &bytes,
+    )
+}
+
+/// What [`import_organization_refusal_markers`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MarkerImport {
+    /// The account ids whose refusal a marker recorded.
+    pub recorded: Vec<String>,
+    /// Why each dropped marker or launch record was dropped (for a warning;
+    /// never a file's content).
+    pub dropped: Vec<String>,
+    /// Launch records removed because their capture directory is gone.
+    pub pruned: usize,
+}
+
+/// The bytes of the regular file `file` already opened, at most `max` of
+/// them: it is checked through its own descriptor (`fstat`), so nothing can
+/// be swapped in between the check and the read, and it is read through
+/// `take`, so no file yields more than `max + 1` bytes. `Err` with why for
+/// anything that is not a regular file (a FIFO, a device) or is larger.
+fn read_bounded_regular(file: std::fs::File, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("it is not a regular file (a FIFO, a device or a directory)".to_string());
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("it is larger than the {max}-byte cap"));
+    }
+    Ok(bytes)
+}
+
+/// Why opening a marker or record failed, in words for the warning.
+fn open_failure(error: &std::io::Error) -> String {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return "it is a symbolic link".to_string();
+    }
+    error.to_string()
+}
+
+/// A small regular file's bytes, at most `max` of them, opened without
+/// following a symbolic link or blocking on a FIFO, and read through the
+/// opened file ([`read_bounded_regular`]). For the store's launch records.
+fn read_small_regular_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path).map_err(|error| open_failure(&error))?;
+    read_bounded_regular(file, max)
+}
+
+/// Open the directory `path` (absolute) without following a symbolic link in
+/// ANY component: from `/`, each component is opened through the one before
+/// it with `O_DIRECTORY | O_NOFOLLOW`, so a sandbox-writable parent swapped
+/// for a link is refused rather than followed (`O_NOFOLLOW` alone covers only
+/// the last component). A `..` or `.` component is refused too.
+#[cfg(unix)]
+fn open_dir_no_symlinks(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !path.is_absolute() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open("/")?;
+    for component in path.components() {
+        let name = match component {
+            std::path::Component::RootDir => continue,
+            std::path::Component::Normal(name) => name,
+            _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        };
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: `dir` is an open directory and `name` a NUL-terminated
+        // component; the descriptor, when valid, is owned by the `File` below.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by `openat` and is owned nowhere else.
+        dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(dir)
+}
+
+/// Take the refusal marker out of `capture_dir`, a directory a sandboxed
+/// agent can write: `None` when there is none, else its bytes (at most
+/// `max`) or why it was refused. The directory is opened without following
+/// a symbolic link in any component of its path ([`open_dir_no_symlinks`]);
+/// the marker is opened through it with `O_NOFOLLOW` (a
+/// planted symbolic link is refused, never followed) and `O_NONBLOCK` (a
+/// FIFO in its place never blocks the open), checked and read through the
+/// opened file ([`read_bounded_regular`]), and removed through the
+/// directory's handle, whatever it turned out to be, so it is consumed once.
+#[cfg(unix)]
+fn take_marker(capture_dir: &Path, max: u64) -> Option<Result<Vec<u8>, String>> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let dir = match open_dir_no_symlinks(capture_dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        // A component that is a symbolic link fails with ELOOP, or with
+        // ENOTDIR where O_DIRECTORY is checked first (Linux).
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Some(Err(
+                "its directory has a symbolic link or a non-directory in its path".to_string(),
+            ));
+        }
+        Err(error) => return Some(Err(format!("its directory: {error}"))),
+    };
+    let name = std::ffi::CString::new(ORGANIZATION_REFUSAL_MARKER_FILE).expect("a file name");
+    // SAFETY: `dir` is an open directory and `name` a NUL-terminated name;
+    // the returned descriptor, when valid, is owned by the `File` below.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+        )
+    };
+    let read = if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return None;
+        }
+        Err(open_failure(&error))
+    } else {
+        // SAFETY: `fd` was just returned by `openat` and is owned nowhere else.
+        read_bounded_regular(unsafe { std::fs::File::from_raw_fd(fd) }, max)
+    };
+    // SAFETY: as for `openat`; flags 0 removes a non-directory entry.
+    unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    Some(read)
+}
+
+/// [`take_marker`] where the marker cannot be opened through a directory
+/// handle (no sandbox writes a marker there): by path, still bounded.
+#[cfg(not(unix))]
+fn take_marker(capture_dir: &Path, max: u64) -> Option<Result<Vec<u8>, String>> {
+    let path = capture_dir.join(ORGANIZATION_REFUSAL_MARKER_FILE);
+    std::fs::symlink_metadata(&path).ok()?;
+    let read = read_small_regular_file(&path, max);
+    let _ = std::fs::remove_file(&path);
+    Some(read)
+}
+
+/// Import the refusal markers of the store's sandboxed sessions into its
+/// launch health file (`specs/Credentials-Management.md` § Accounts their
+/// organization refuses, rule 1, "From a sandbox"). It walks the store's own
+/// launch records, never the capture root, so another store's markers are
+/// never touched. A marker counts only for the account its launch record
+/// names; it is then recorded and removed. One that is oversized, not a
+/// regular file, malformed or names another account is removed and reported
+/// in [`MarkerImport::dropped`]. A launch record whose capture directory is
+/// gone is removed. The whole import runs under the health file's lock, so
+/// each marker is consumed once even when launches import together.
+pub async fn import_organization_refusal_markers(
+    credentials_dir: &Path,
+    now_ms: i64,
+) -> crate::Result<MarkerImport> {
+    let mut report = MarkerImport::default();
+    let records_dir = credentials_dir.join(LAUNCH_CAPTURE_ACCOUNTS_DIR);
+    let entries = match std::fs::read_dir(&records_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(error) => return Err(error.into()),
+    };
+    let path = launch_account_health_path(credentials_dir);
+    let _lock = crate::storage::lock_login_file(&path).await?;
+    let mut book = match read_health_file_checked(&path) {
+        Ok(file) => file.map(AccountHealthBook::from_file).unwrap_or_default(),
+        Err(problem) => {
+            // Never replace a file that cannot be read: the markers wait.
+            report.dropped.push(problem);
+            return Ok(report);
+        }
+    };
+    for entry in entries.flatten() {
+        let record_path = entry.path();
+        if record_path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let record = read_small_regular_file(&record_path, LAUNCH_CAPTURE_RECORD_MAX_BYTES)
+            .and_then(|bytes| {
+                serde_json::from_slice::<LaunchCaptureRecord>(&bytes)
+                    .map_err(|_| "it does not parse".to_string())
+            })
+            .and_then(|record| {
+                (record.format == LAUNCH_CAPTURE_RECORD_FORMAT
+                    && plausible_account_id(&record.account_id)
+                    && record.capture_dir.is_absolute())
+                .then_some(record)
+                .ok_or_else(|| "its fields are not a launch record's".to_string())
+            });
+        let record = match record {
+            Ok(record) => record,
+            Err(why) => {
+                report.dropped.push(format!("launch record {}: {why}", record_path.display()));
+                let _ = std::fs::remove_file(&record_path);
+                continue;
+            }
+        };
+        if !record.capture_dir.is_dir() {
+            let _ = std::fs::remove_file(&record_path);
+            report.pruned += 1;
+            continue;
+        }
+        let marker_path = record.capture_dir.join(ORGANIZATION_REFUSAL_MARKER_FILE);
+        let Some(read) = take_marker(&record.capture_dir, ORGANIZATION_REFUSAL_MARKER_MAX_BYTES)
+        else {
+            continue;
+        };
+        let marker = read
+            .and_then(|bytes| {
+                serde_json::from_slice::<OrganizationRefusalMarker>(&bytes)
+                    .map_err(|_| "it does not parse".to_string())
+            })
+            .and_then(|marker| {
+                if marker.format != ORGANIZATION_REFUSAL_MARKER_FORMAT
+                    || marker.provider_host.is_empty()
+                    || marker.provider_host.len() > 253
+                {
+                    Err("its fields are not a marker's".to_string())
+                } else if marker.account_id != record.account_id {
+                    Err("it names another account than its session was launched with".to_string())
+                } else {
+                    Ok(marker)
+                }
+            });
+        match marker {
+            Ok(marker) => {
+                let at = marker.at_ms.clamp(0, now_ms);
+                book.record_organization_refusal(
+                    &marker.account_id,
+                    at,
+                    &HealthSettings::default(),
+                );
+                report.recorded.push(marker.account_id);
+            }
+            Err(why) => {
+                report.dropped.push(format!("refusal marker {}: {why}", marker_path.display()))
+            }
+        }
+    }
+    if !report.recorded.is_empty() {
+        crate::storage::atomic_write_private_file(
+            &path,
+            &serde_json::to_vec_pretty(&book.to_file(now_ms))?,
+        )
+        .await?;
+    }
+    Ok(report)
 }
 
 /// Write `file` into `credentials_dir` (mode `0600`, replaced atomically).
@@ -1841,5 +2374,328 @@ mod tests {
         assert_eq!(short_duration(190_000), "3m10s");
         assert_eq!(short_duration(45_000), "45s");
         assert_eq!(short_duration(3_720_000), "1h2m");
+    }
+
+    /// § Accounts their organization refuses, rule 1: concurrent capture
+    /// proxies each record their refusal in the launch health file, and
+    /// neither loses the other's; a repeated refusal moves the mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn launch_refusals_from_concurrent_sessions_are_all_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ids: Vec<String> = (0..8).map(|n| format!("claude:refused-{n}")).collect();
+        let tasks: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let (dir, id) = (dir.path().to_path_buf(), id.clone());
+                tokio::spawn(async move {
+                    record_launch_organization_refusal(&dir, &id, 10 * MIN).await
+                })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(
+                task.await.expect("task").expect("recorded"),
+                HealthTransition::BecameUnhealthy
+            );
+        }
+        let refusals = organization_refusals(dir.path());
+        assert_eq!(refusals.keys().cloned().collect::<Vec<_>>(), ids);
+        let again = record_launch_organization_refusal(dir.path(), &ids[0], 20 * MIN)
+            .await
+            .expect("recorded");
+        assert_eq!(again, HealthTransition::Unchanged);
+        let record = &organization_refusals(dir.path())[&ids[0]];
+        assert_eq!(record.unhealthy_at_ms, Some(20 * MIN));
+        assert_eq!(record.refused_since(), 10 * MIN);
+        assert_eq!(record.failure_class, ORGANIZATION_REFUSED_CLASS);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(launch_account_health_path(dir.path()))
+                .expect("the file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "the file is private");
+        }
+    }
+
+    /// Rule 2: the refusals in force come from both files of the store, the
+    /// later one kept where both name an account; an ordinary unhealthy
+    /// account (persistent `401`s) is not one, nor is an ended refusal.
+    #[tokio::test]
+    async fn the_refusals_in_force_read_both_files_of_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut remote = AccountHealthBook::new();
+        remote.record_organization_refusal("claude:both", 5 * MIN, &settings());
+        remote.record_organization_refusal("claude:remote-only", 5 * MIN, &settings());
+        remote.record_organization_refusal("claude:ended", 5 * MIN, &settings());
+        remote.record_verified("claude:ended", 6 * MIN);
+        for at in [MIN, 3 * MIN, 5 * MIN] {
+            remote.record_auth_failure("claude:plain-401", "authentication_error", at, &settings());
+        }
+        assert!(remote.is_unhealthy("claude:plain-401"));
+        write_account_health(dir.path(), &remote.to_file(7 * MIN))
+            .await
+            .expect("written");
+        record_launch_organization_refusal(dir.path(), "claude:both", 9 * MIN)
+            .await
+            .expect("recorded");
+
+        let refusals = organization_refusals(dir.path());
+        assert_eq!(
+            refusals.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["claude:both", "claude:remote-only"]
+        );
+        assert_eq!(refusals["claude:both"].unhealthy_at_ms, Some(9 * MIN));
+    }
+
+    /// Rule 1, "From a sandbox": a marker counts only for the account its
+    /// session's launch record names, is consumed once, and the import walks
+    /// the store's own launch records; anything else is dropped with a
+    /// reason (oversized, malformed, a symlink, another account), and a
+    /// record whose capture directory is gone is pruned.
+    #[tokio::test]
+    async fn refusal_markers_count_only_for_their_sessions_account_and_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        std::fs::create_dir_all(&store).expect("store");
+        let capture = |name: &str| {
+            let path = dir.path().join("capture").join(name);
+            std::fs::create_dir_all(&path).expect("capture dir");
+            path
+        };
+        let (own, other, big, bad, link, gone, stray) = (
+            capture("own"),
+            capture("other"),
+            capture("big"),
+            capture("bad"),
+            capture("link"),
+            capture("gone"),
+            capture("stray"),
+        );
+        for path in [&own, &other, &big, &bad, &link, &gone] {
+            write_launch_capture_record(&store, path, "claude:launched").expect("record");
+        }
+        write_organization_refusal_marker(&own, "claude:launched", 10 * MIN, "api.anthropic.com")
+            .expect("marker");
+        write_organization_refusal_marker(&other, "claude:victim", 10 * MIN, "api.anthropic.com")
+            .expect("marker");
+        std::fs::write(big.join(ORGANIZATION_REFUSAL_MARKER_FILE), vec![b' '; 2048]).expect("big");
+        std::fs::write(
+            bad.join(ORGANIZATION_REFUSAL_MARKER_FILE),
+            b"{\"format\":1}",
+        )
+        .expect("bad");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            own.join(ORGANIZATION_REFUSAL_MARKER_FILE),
+            link.join(ORGANIZATION_REFUSAL_MARKER_FILE),
+        )
+        .expect("symlink");
+        std::fs::remove_dir_all(&gone).expect("expire");
+        // A marker no launch record of this store names is another store's.
+        write_organization_refusal_marker(&stray, "claude:launched", 10 * MIN, "api.anthropic.com")
+            .expect("marker");
+
+        let import = import_organization_refusal_markers(&store, 20 * MIN).await.expect("import");
+        assert_eq!(import.recorded, ["claude:launched"]);
+        assert_eq!(
+            import.pruned, 1,
+            "the record of the expired capture directory"
+        );
+        let dropped = import.dropped.join("\n");
+        for why in ["another account", "byte cap", "does not parse"] {
+            assert!(dropped.contains(why), "{why}: {dropped}");
+        }
+        #[cfg(unix)]
+        assert!(dropped.contains("symbolic link"), "{dropped}");
+        let refusals = organization_refusals(&store);
+        assert_eq!(
+            refusals.keys().cloned().collect::<Vec<_>>(),
+            ["claude:launched"]
+        );
+        assert_eq!(refusals["claude:launched"].unhealthy_at_ms, Some(10 * MIN));
+        for path in [&own, &other, &big, &bad] {
+            assert!(
+                !path.join(ORGANIZATION_REFUSAL_MARKER_FILE).exists(),
+                "{path:?} consumed"
+            );
+        }
+        assert!(
+            stray.join(ORGANIZATION_REFUSAL_MARKER_FILE).exists(),
+            "another store's marker"
+        );
+        assert!(
+            dropped.lines().all(|line| !line.contains("claude:victim")),
+            "no content"
+        );
+
+        // Consumed once: a second import records nothing.
+        let again = import_organization_refusal_markers(&store, 30 * MIN).await.expect("import");
+        assert!(again.recorded.is_empty(), "{again:?}");
+    }
+
+    /// Rule 1, "From a sandbox": what the sandboxed agent can put in its
+    /// capture directory in place of a marker (a FIFO, a symbolic link to
+    /// `/dev/zero`, an oversized file) is refused without blocking or
+    /// reading without bound, each for its own reason, and removed. The
+    /// import runs on its own thread under a deadline: a read that blocked
+    /// would hang every launch's selection, which waits on this lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_is_a_fifo_a_device_link_or_oversized_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        std::fs::create_dir_all(&store).expect("store");
+        let capture = |name: &str| {
+            let path = dir.path().join("capture").join(name);
+            std::fs::create_dir_all(&path).expect("capture dir");
+            write_launch_capture_record(&store, &path, "claude:launched").expect("record");
+            path
+        };
+        let (fifo, device, big) = (capture("fifo"), capture("device"), capture("big"));
+        let fifo_marker = std::ffi::CString::new(
+            fifo.join(ORGANIZATION_REFUSAL_MARKER_FILE)
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .expect("a path");
+        // SAFETY: a NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(
+            unsafe { libc::mkfifo(fifo_marker.as_ptr(), 0o600) },
+            0,
+            "mkfifo"
+        );
+        std::os::unix::fs::symlink("/dev/zero", device.join(ORGANIZATION_REFUSAL_MARKER_FILE))
+            .expect("symlink");
+        std::fs::write(
+            big.join(ORGANIZATION_REFUSAL_MARKER_FILE),
+            vec![b'{'; 64 * 1024],
+        )
+        .expect("big");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let store_for_import = store.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let import = runtime.block_on(import_organization_refusal_markers(
+                &store_for_import,
+                20 * MIN,
+            ));
+            let _ = sender.send(import);
+        });
+        let import = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the import finished: no marker blocked it")
+            .expect("import");
+        assert!(import.recorded.is_empty(), "{import:?}");
+        let dropped = import.dropped.join("\n");
+        let reason = |capture: &Path| {
+            import
+                .dropped
+                .iter()
+                .find(|line| line.contains(&*capture.to_string_lossy()))
+                .cloned()
+                .unwrap_or_else(|| panic!("no reason for {capture:?}: {dropped}"))
+        };
+        assert!(reason(&fifo).contains("not a regular file"), "{dropped}");
+        assert!(reason(&device).contains("symbolic link"), "{dropped}");
+        assert!(reason(&big).contains("byte cap"), "{dropped}");
+        for path in [&fifo, &device, &big] {
+            assert!(
+                std::fs::symlink_metadata(path.join(ORGANIZATION_REFUSAL_MARKER_FILE)).is_err(),
+                "{path:?}: the entry is removed"
+            );
+        }
+    }
+
+    /// Rule 1, "From a sandbox": the capture directory is reached without
+    /// following a symbolic link in ANY component of its path. Here the
+    /// sandboxed agent swaps the session's parent directory for a link to a
+    /// directory of its own holding a marker for the same account: the
+    /// import refuses it, records nothing, and never touches that marker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_capture_directory_reached_through_a_symlinked_parent_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        std::fs::create_dir_all(&store).expect("store");
+        let parent = dir.path().join("cap");
+        let session = parent.join("session");
+        std::fs::create_dir_all(&session).expect("capture dir");
+        write_launch_capture_record(&store, &session, "claude:launched").expect("record");
+
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("session")).expect("the agent's directory");
+        write_organization_refusal_marker(
+            &elsewhere.join("session"),
+            "claude:launched",
+            10 * MIN,
+            "api.anthropic.com",
+        )
+        .expect("marker");
+        std::fs::rename(&parent, dir.path().join("cap-moved")).expect("move the parent away");
+        std::os::unix::fs::symlink(&elsewhere, &parent).expect("a symlinked parent");
+
+        let import = import_organization_refusal_markers(&store, 20 * MIN).await.expect("import");
+        assert!(import.recorded.is_empty(), "nothing recorded: {import:?}");
+        let dropped = import.dropped.join("\n");
+        assert!(dropped.contains("symbolic link"), "{dropped}");
+        assert!(
+            elsewhere.join("session").join(ORGANIZATION_REFUSAL_MARKER_FILE).exists(),
+            "the marker behind the link is never read or removed"
+        );
+    }
+
+    /// Rule 2: a refusal file that exists but cannot be read is reported,
+    /// never silently read as no refusals.
+    #[tokio::test]
+    async fn an_unreadable_refusal_file_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        record_launch_organization_refusal(dir.path(), "claude:a", 10 * MIN)
+            .await
+            .expect("record");
+        assert!(organization_refusals_checked(dir.path()).1.is_empty());
+        std::fs::write(launch_account_health_path(dir.path()), b"not json").expect("corrupt");
+        let (refusals, problems) = organization_refusals_checked(dir.path());
+        assert!(refusals.is_empty());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("does not parse"), "{problems:?}");
+        assert!(
+            !problems[0].contains("not json"),
+            "never the content: {problems:?}"
+        );
+        // A corrupt file is never replaced by an import: the markers wait.
+        let capture = dir.path().join("capture");
+        std::fs::create_dir_all(&capture).expect("capture");
+        write_launch_capture_record(dir.path(), &capture, "claude:a").expect("record");
+        write_organization_refusal_marker(&capture, "claude:a", 10 * MIN, "api.anthropic.com")
+            .expect("marker");
+        let import =
+            import_organization_refusal_markers(dir.path(), 20 * MIN).await.expect("import");
+        assert!(
+            import.recorded.is_empty() && !import.dropped.is_empty(),
+            "{import:?}"
+        );
+        assert!(
+            capture.join(ORGANIZATION_REFUSAL_MARKER_FILE).exists(),
+            "the marker waits"
+        );
+    }
+
+    /// Rule 3: only a verification after the latest refusal ends it.
+    #[test]
+    fn a_refusal_ends_only_by_a_verification_after_its_latest_mark() {
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 10 * MIN, &settings());
+        book.record_organization_refusal(ID, 20 * MIN, &settings());
+        let record = book.record(ID).expect("the record");
+        assert!(!record.refusal_ended_by_verification(5 * MIN));
+        assert!(!record.refusal_ended_by_verification(15 * MIN));
+        assert!(!record.refusal_ended_by_verification(20 * MIN));
+        assert!(record.refusal_ended_by_verification(20 * MIN + 1));
     }
 }

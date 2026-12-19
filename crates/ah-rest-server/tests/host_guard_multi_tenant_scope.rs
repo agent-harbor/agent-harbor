@@ -10,7 +10,8 @@
 //! (`middleware::tenant::resolve_tenant_from_request_credentials`, "Multi-tenant
 //! mode requires Bearer JWT token"). So a rebinding page's request, which
 //! names a foreign host and carries no credential, is refused there whatever
-//! host it names, on a state-changing route as on a read. No mocks: a real
+//! host it names, on a state-changing route as on a read; a browser request
+//! from another origin is refused before that (`403`). No mocks: a real
 //! multi-tenant `Server` on `127.0.0.1:0`, requests over raw TCP.
 
 use std::net::SocketAddr;
@@ -55,18 +56,28 @@ async fn a_multi_tenant_server_refuses_a_rebinding_pages_requests_without_a_cred
         let _ = bound.serve().await;
     });
     let hostile = format!("attacker.example:{}", addr.port());
-    // A state-changing request in the shape a page can send without a
-    // preflight (text/plain), and a read.
+    // A state-changing request without a credential, and a read: refused by
+    // the tenant middleware.
     let body = r#"{"prompt":"x","agent":{"type":"claude"}}"#;
-    let create = format!(
-        "POST /api/v1/tasks HTTP/1.1\r\nHost: {hostile}\r\nOrigin: https://attacker.example\r\n\
-         Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let create = |extra: &str| {
+        format!(
+            "POST /api/v1/tasks HTTP/1.1\r\nHost: {hostile}\r\n{extra}\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
     assert_eq!(
-        status_of(addr, create).await,
+        status_of(addr, create("")).await,
         401,
         "task creation without a credential"
+    );
+    // From a page of another origin it is refused before that (the Origin
+    // check applies to multi-tenant deployments too: a WebUI cookie is an
+    // ambient credential there).
+    assert_eq!(
+        status_of(addr, create("Origin: https://attacker.example\r\n")).await,
+        403,
+        "task creation from another origin"
     );
     let list =
         format!("GET /api/v1/sessions HTTP/1.1\r\nHost: {hostile}\r\nConnection: close\r\n\r\n");

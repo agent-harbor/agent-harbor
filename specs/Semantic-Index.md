@@ -1,7 +1,7 @@
 ---
 title: Semantic Index
 status: Draft
-last_updated: 2026-12-03
+last_updated: 2026-12-19
 ---
 
 # Semantic Index
@@ -156,7 +156,8 @@ Only configurations that can actually run are evaluated. Asking for hybrid or se
 - [sie3_embeddings.rs](../crates/ah-semantic-index/tests/sie3_embeddings.rs): hybrid search through an endpoint with its key, the keyword-only notice when the endpoint refuses connections, a repository's endpoint refused with nothing sent to it, a change of model re-embedding every chunk and comparing only vectors of the new model, the evaluation of SI-AREQ5 through the endpoint provider over this repository's specs, and (run explicitly) the recorded result of the offline default.
 - [semantic_index_floor.rs](../crates/ah-config-types/tests/semantic_index_floor.rs): the trusted-scope rule through the real configuration loader.
 - [sie5_workspace.rs](../crates/ah-semantic-index/tests/sie5_workspace.rs): one query over three repositories returns sections of each, named by repository and ordered by fused score; a document one repository links from another is listed once, under its own repository; a repository without vectors makes the query keyword-only and is named.
-- [sie5_workspace_search.rs](../crates/ah-cli/tests/sie5_workspace_search.rs): `ah search` in a Reprobuild workspace lists its repositories with the real `repro`, indexes each outside its checkout and names the repository of each result; outside a workspace it searches the one repository.
+- [sie5_workspace_search.rs](../crates/ah-cli/tests/sie5_workspace_search.rs): `ah search` in a Reprobuild workspace lists its repositories with the real `repro`; with no repository marked first-party it searches the one it runs in and says so, it refuses under `third-party/`, and outside a workspace it searches the one repository.
+- `crates/ah-cli/src/search.rs` tests (`sec965_*`): only entries marked first-party outside `third-party/` are searched; a third-party repository's text is in no result, whether its entry claims first-party or a searched repository links to its files.
 
 ## Architecture
 
@@ -336,13 +337,15 @@ Each chunk carries its section: the heading text, the anchor and the heading pat
 
 Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
 
-The scanner lists each document once, under its real path. A file reached through a symbolic link into the repository, such as `specs/Public` pointing back at `specs/`, is the file the link resolves to, and a directory is read once however many links reach it, so a link to an ancestor does not recurse. A file outside the repository reached through a link keeps the path it was found at, unless its real path is inside another repository of the workspace ([Workspace Search](#workspace-search)): it is then that repository's document, listed in its index only, and a directory inside another repository is not read. A file belongs to the repository whose root is the longest prefix of its real path, so a repository checked out inside another is its own. Directories are read in name order, so the listing does not depend on the filesystem.
+The scanner lists each document once, under its real path. A file reached through a symbolic link into the repository, such as `specs/Public` pointing back at `specs/`, is the file the link resolves to, and a directory is read once however many links reach it, so a link to an ancestor does not recurse. A file outside the repository reached through a link keeps the path it was found at, unless its real path is inside another repository of the workspace ([Workspace Search](#workspace-search)): it is then that repository's document, listed in its index only, and a directory inside another repository is not read. A file or directory inside a repository that is not searched, or under the workspace's `third-party/`, is not read at all. A file belongs to the repository whose root is the longest prefix of its real path, so a repository checked out inside another is its own. Directories are read in name order, so the listing does not depend on the filesystem.
 
 ### Workspace Search
 
 Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
 
-`ah search` run inside a Reprobuild workspace searches every repository of it. The workspace is the nearest directory at or above the directory `ah search` runs in that holds `repro-workspace.toml`, and its repositories are those `repro ws repos list --enabled --json` lists ([Reprobuild workspace CLI](https://github.com/metacraft-labs/reprobuild)), each under its name and checkout path, skipping one that is not checked out. Reprobuild owns the workspace's membership, so the index does not read its manifests itself. When the listing fails (no `repro` on `PATH`, a manifest error) or lists no repository, `ah search` prints `note: searching this repository only: <why>` on stderr and works as outside a workspace. Outside a workspace it searches the one repository, as before.
+`ah search` run inside a Reprobuild workspace searches the workspace's first-party repositories (SEC-965). The workspace is the nearest directory at or above the directory `ah search` runs in that holds `repro-workspace.toml`, and its repositories are those `repro ws repos list --enabled --json` lists ([Reprobuild workspace CLI](https://github.com/metacraft-labs/reprobuild)), each under its name and checkout path, skipping one that is not checked out. Reprobuild owns the workspace's membership, so the index does not read its manifests itself.
+
+A listed repository is searched only when its entry has `"first_party": true` and its checkout path is a plain relative path with no `third-party` component, at any depth. The field records where the repository comes from as the workspace's manifests declare it; an entry without it, or with `false`, is not searched. No scan reads into a repository that is not searched, or into the workspace's `third-party/`, even through a link from a searched one. When the listing fails (no `repro` on `PATH`, a manifest error), lists no repository, or marks none first-party, `ah search` prints `note: searching this repository only: <why>` on stderr and searches the repository it runs in alone, with the same exclusions. Run under a `third-party/` directory of the workspace, it refuses. Outside a workspace it searches the one repository, as before.
 
 Each repository keeps its own index, scanned from its own root ([Scanning](#scanning)). In a workspace the indexes live in the user cache, `<user cache>/agent-harbor/semantic-index/<repository>-<hash>.db`, where the hash is of the repository's real path, never in the checkouts, whose working trees the pre-push gate requires clean; `db-path` names the index of a search outside a workspace. Docset entries ([Integration with Local-Docs](#integration-with-local-docs)) belong to no repository: in a workspace they have an index of their own, labelled `docsets`. `ah search reindex` brings every index up to date, and a search builds any that is missing first. One embedding provider serves every index, so the model is loaded once and the query embedded once.
 

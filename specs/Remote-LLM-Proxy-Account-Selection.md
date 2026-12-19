@@ -1090,11 +1090,14 @@ the same rule with the same state machine
 
 Local mode uses the default thresholds (3 minutes, two `401`s), keeps its
 records in memory only (no health file; `ah credentials status` shows the
-remote proxy host's) and has no second channel. It does not recognise the
+remote proxy host's) and has no second channel. The switcher does not recognise the
 organization refusal yet ([§ The organization refusal](#the-organization-refusal)
 is the remote proxy's): there its `401` form counts as any `401`, and its
 `403` form is passed on to the agent (the local switcher's own error
-classification reads it as a request-level `403`).
+classification reads it as a request-level `403`). A local launch's capture
+proxy does recognise it: it records the refusal on the device, and local
+selection then excludes the account
+([Credentials-Management.md § Accounts their organization refuses](Credentials-Management.md#accounts-their-organization-refuses)).
 
 ### The second channel
 

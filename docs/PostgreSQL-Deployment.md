@@ -255,6 +255,9 @@ phase:
   retired pre-genesis migration chain (recognizable by its `_sqlx_migrations`
   table), applies the complete current product migration set, then runs the
   platform's authoritative migration. It is idempotent on a current database.
+  It never drops or resets the database of a deployment whose
+  `AH_DEPLOYMENT_ENVIRONMENT` is `production`
+  ([Local-State-Recovery.md § The lineage reset](../specs/Local-State-Recovery.md#the-lineage-reset)).
 
 The former `legacy-signed-context` and `schema-only-expansion` phases, the
 `ahpr-m01-legacy-signed-context-bridge` artifact, the rollout

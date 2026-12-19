@@ -1,0 +1,111 @@
+#+TITLE: The WebUI e2e harness starts its daemons outside the test-run binding, so a killed harness leaves one running for days
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: a fleet host, an =ah daemon serve= of agent-harbor-cli 0.6.22; code read at agent-harbor =agents= @ 91f31e9068ef (0.6.29)
+  :area: =webui/e2e-tests/shf-m14/fleet-harness.ts= (=startWorkstation=, =spawnAh=, =Proc=), =webui/e2e-tests/tests/task-details/e2e_task_details_terminal_view.spec.ts=, =crates/ah-cli/src/daemon/test_run_binding.rs=, =crates/ah-cli/src/daemon/idle.rs=
+  :related: [[file:2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org][2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host]], [[file:2026-11-12-fleet-harness-test-daemons-leak-a-rootless-podman-pause-process-per-test.org][2026-11-12-fleet-harness-test-daemons-leak-a-rootless-podman-pause-process-per-test]]
+  :END:
+
+* Observed
+
+  On a fleet host, an =ah daemon serve --idle-timeout 3600 --pid-file
+  /tmp/task-details-terminal-view-<random>/workstation/daemon.pid …= had run
+  for 9 days 11 hours. Its parent was pid 1: the WebUI e2e run that started
+  it (=e2e_task_details_terminal_view.spec.ts=) had died. All that time it
+  kept polling =zfs get … ah:owner,ah:branch,ah:lease-id,ah:lifecycle= over
+  every dataset on the host.
+
+  Why =--idle-timeout= did not end it, from the code (inferred: the
+  daemon's log was not read):
+
+  1. *A running session holds the daemon, as specified.* The test starts a
+     real session whose stand-in agent (=standInAgent=) draws its screen and
+     then loops on =os.read= of its terminal until end of file. That never
+     comes while the daemon holds the terminal. So the session stays
+     running, and "a session the daemon's own REST executor launched whose
+     agent process is still running" is activity
+     (=specs/Auto-Daemonization.md= § Activity and idle shutdown). The idle
+     watcher (=wait_until_idle=) treats the =a running session= hold as
+     activity on every poll. The daemon logs "daemon held up past its idle
+     timer" with that reason, so its own log would confirm this.
+  2. *The test-run binding never applies to this daemon.* A daemon ends with
+     its test run only when its environment says it belongs to one
+     (=test_run_binding.rs=, =specs/Auto-Daemonization.md= § Test-run
+     binding). It then watches the suite's owner process
+     (=AH_TEST_SUITE_OWNER_PID= and =AH_TEST_SUITE_OWNER_START_TIME=), and,
+     under =NEXTEST= or =AH_TEST_HARNESS=, its =AH_HOME= and pid-file
+     directory. =fleet-harness.ts= sets none of these. It passes the owner
+     variables through only when the run happened to start under
+     =scripts/run-test-suite.sh=, and a Playwright run started directly has
+     none. The same markers decide whether a daemon stays off the host's ZFS
+     (the 2026-11-05 issue), which is why this daemon polled it.
+  3. *Nothing stops the daemon when the harness dies.* =openSession= stops
+     it from =finally= blocks (=session.stop()=), and =Proc.stop= signals it
+     by pid. A harness that is itself killed runs neither. The test root is
+     removed only by that same =stop=, so even a home watch would not have
+     fired.
+
+  The same holds at =agents= @ 91f31e9068ef (0.6.29): =fleet-harness.ts=
+  still sets no harness marker or owner, and the stand-in agent is
+  unchanged.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § Test-run binding: a daemon started under
+  the test harness ends with its test run and with its test's home. That
+  covers every harness that starts daemons, the WebUI e2e harness included.
+  Concretely:
+
+  1. Every daemon =fleet-harness.ts= starts carries =AH_TEST_HARNESS=1= and
+     an owner identity for the Playwright process that started it (its pid
+     and start time, in the format =run-test-suite.sh= exports). When that
+     process dies, by =SIGKILL= included, the daemon shuts down within the
+     binding's poll interval. It also stays off the host's ZFS like every
+     other test daemon.
+  2. =--idle-timeout= keeps its specified meaning. With no connection, no
+     request in flight and no hold, the daemon exits after the window. A
+     running session still holds it.
+
+  Not specified, proposed: a daemon whose pid-file directory is removed
+  exits even outside the harness markers, when it was started with an
+  explicit =--pid-file=. Today that applies only under the harness.
+
+* Tests that would show the fix
+
+  - =a_webui_harness_daemon_ends_when_its_playwright_process_is_killed=: start a
+    daemon through =startWorkstation= from a child process, with a stand-in
+    session running, and =SIGKILL= that child. The daemon is gone within the
+    binding's poll interval plus its shutdown bound, and its session's agent
+    with it. A mutant harness that does not pass the owner identity fails.
+  - =a_daemon_with_no_activity_exits_at_its_idle_timeout=: =ah daemon serve
+    --idle-timeout 5= with a stand-in =zfs= on =PATH= that answers every
+    query, no client and no session, exits within about 10 s. A mutant in
+    which a background tick resets the idle timer (=DaemonActivity::touch=
+    from the dataset poll) fails. This guards against the observed symptom's
+    other explanation, and is expected to pass today (not measured).
+
+* Evidence
+
+  - The process observed on the fleet host: =ah daemon serve --idle-timeout
+    3600 --pid-file /tmp/task-details-terminal-view-*/workstation/daemon.pid …=
+    (0.6.22), parent pid 1, 9 days 11 h old, polling =zfs get= as quoted
+    above.
+  - Code read at =agents= @ 91f31e9068ef: =fleet-harness.ts= (=startWorkstation=
+    passes =--idle-timeout= and =--pid-file=; its environment filter removes
+    session variables and sets no harness marker), the spec file's
+    =standInAgent= and =openSession=, =daemon/idle.rs= (=wait_until_idle=),
+    =daemon/runtime.rs= (the =a running session= hold) and
+    =daemon/test_run_binding.rs=.
+  - =git grep -n "AH_TEST_HARNESS\|NEXTEST\|AH_TEST_SUITE" -- webui= finds
+    nothing.
+
+* Related
+
+  - =issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org=:
+    the binding this harness does not use, and why test daemons keep off
+    host ZFS.
+  - =issues/2026-11-12-fleet-harness-test-daemons-leak-a-rootless-podman-pause-process-per-test.org=:
+    another leak from the same harness.

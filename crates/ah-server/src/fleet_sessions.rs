@@ -320,6 +320,24 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// Answer the question `server`'s session `session_id` holds under
+    /// `request_id` (its `POST /api/v1/sessions/{id}/feedback/{request}/respond`)
+    /// over the pooled connection: an answer the daemon was sent for a fleet
+    /// session's inbox item.
+    pub async fn fleet_respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .respond_to_session_question(session_id, request_id, request)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// Follow `server`'s PTY stream of `session_id` through an elevation of
     /// the session: its PTY frames, until the elevation ends (the session's
     /// streams ended, or the server does not know it). The elevation lease

@@ -7,10 +7,13 @@
 # M3-M6). Nothing here touches a cloud, needs a credential or plans/applies
 # anything:
 #
-#   * `tofu init -backend=false` + `tofu validate` on every terraform/<cloud>
-#     module and on the OCI Resource Manager stack as stack.zip lays it out
-#     (oci/ plus terraform/oci as module/). `init` downloads the provider
-#     plugins from the public registry; that is the only network use.
+#   * `tofu init -backend=false -lockfile=readonly` + `tofu validate` on every
+#     terraform/<cloud> module and on the OCI Resource Manager stack as
+#     stack.zip lays it out (oci/ plus terraform/oci as module/). `init`
+#     downloads the provider plugins from the public registry; that is the only
+#     network use. Each download is pinned to the version and the checksums of
+#     the module's committed .terraform.lock.hcl (see the comment at
+#     tofu_validate).
 #   * `cfn-lint` on aws/cloudformation.yaml.
 #   * `bicep build` on azure/main.bicep, which must equal the committed
 #     azure/azuredeploy.json byte for byte (that file is compiler output).
@@ -23,18 +26,21 @@
 # renders every provider's document; `just validate-cloud-launchers` runs both.
 #
 # `--minimum-providers` runs a different, slower check instead of the steps
-# above: every terraform/<cloud> module (and the OCI stack root) is copied, each
-# `required_providers` constraint `>= X` is rewritten to the exact `= X` in the
-# copy, and `tofu init` + `tofu validate` run against that oldest release the
-# constraint admits. The default run validates against the NEWEST provider
-# release, so without this a declared minimum could name a release that lacks an
-# attribute the module uses and nobody would see it. The recorded minimums are
-# asserted by cloud_launchers_validation.rs (PROVIDER_MINIMUMS), which fails when
-# a constraint is edited without re-running this.
+# above: every terraform/<cloud> module (and the OCI stack's module/ as
+# stack.zip lays it out) is copied, each `required_providers` constraint `>= X`
+# is rewritten to the exact `= X` in the copy, and `tofu init` + `tofu
+# validate` run against that oldest release the constraint admits, pinned and
+# checksum-verified by its own lock file under provider-minimum-locks/. The
+# default run validates against the release the module's lock file pins (the
+# newest one when that lock was taken), so without this a declared minimum
+# could name a release that lacks an attribute the module uses and nobody would
+# see it. The recorded minimums are asserted by cloud_launchers_validation.rs
+# (PROVIDER_MINIMUMS), which fails when a constraint is edited without
+# re-running this.
 #
 # The tools come from the dev shell (nix/package-sets/tools.nix,
 # `cloudLauncherValidators`). Work happens in a temporary copy so no
-# .terraform directory or lock file lands in the repository.
+# .terraform directory lands in the repository and no lock file is rewritten.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,8 +89,58 @@ step() {
   fi
 }
 
+# Provider downloads are pinned by lock files. Each module's
+# .terraform.lock.hcl names one exact version per provider and the checksums of
+# its release zips, and `-lockfile=readonly` makes `init` refuse to select a
+# version other than the locked one or to accept a zip whose checksum differs
+# (a replaced release). A plugin cache entry whose contents differ from the
+# locked checksums is not used: `init` downloads the locked zip again and
+# verifies that instead. `init` still checks the registry's signed SHA256SUMS
+# too. A read-only init does NOT stop a provider
+# that the lock lacks altogether from being downloaded: OpenTofu 1.11 resolves
+# and installs the newest release first and only then refuses to record it. So
+# tofu_validate also runs `init` under a CLI configuration whose
+# provider_installation allows direct installation of exactly the providers the
+# lock names (https://opentofu.org/docs/cli/config/config-file/#explicit-installation-method-configuration);
+# any other provider has no installation method and fails before a download.
+# The locks cover linux_amd64, linux_arm64, darwin_amd64 and darwin_arm64, the
+# platforms this script runs on; on any other, `init` fails.
+#
+# The default locks pin the releases the default run validated on 2026-11-21
+# (aws 6.73.0, google 8.12.0, azurerm 5.14.0, oci 9.14.0, hcloud 1.70.2,
+# digitalocean 2.109.0). They were taken on 2026-12-19 by running, in a
+# temporary copy of terraform/<cloud> whose constraint was rewritten to
+# `= <version>`,
+#   tofu providers lock -platform=linux_amd64 -platform=linux_arm64 \
+#     -platform=darwin_amd64 -platform=darwin_arm64
+# which downloads each platform's zip, verifies it against the registry's
+# signed SHA256SUMS and records its checksums. To move a pin, do the same for
+# the new version, copy the lock file it writes over terraform/<cloud>'s and
+# re-run this script. The lock's `constraints` line then records that exact
+# version (`constraints = "<version>"`) rather than the module's `>=`
+# constraint; a read-only init accepts it (OpenTofu 1.11) because it checks the
+# locked `version` against the module's own constraint.
+#
+# tofu_validate <dir>: init from the lock file in <dir> (never write it), then
+# validate.
 tofu_validate() {
-  tofu -chdir="$1" init -backend=false -input=false -no-color >/dev/null &&
+  local lock="$1/.terraform.lock.hcl" locked cli_config
+  [ -f "$lock" ] || {
+    echo "$1: no .terraform.lock.hcl; providers are never resolved without one" >&2
+    return 1
+  }
+  # `provider "<address>" {` heads each entry of the lock file.
+  locked="$(sed -n 's/^provider "\([^"]*\)" {$/"\1",/p' "$lock" | tr -d '\n')"
+  # An empty `include` list is no restriction at all, so a lock naming no
+  # provider is refused here.
+  [ -n "$locked" ] || {
+    echo "$lock names no provider" >&2
+    return 1
+  }
+  cli_config="$(mktemp "$work/tofu-cli-XXXXXX.tfrc")" || return 1
+  printf 'provider_installation {\n  direct {\n    include = [%s]\n  }\n}\n' "$locked" >"$cli_config"
+  TF_CLI_CONFIG_FILE="$cli_config" \
+    tofu -chdir="$1" init -backend=false -input=false -no-color -lockfile=readonly >/dev/null &&
     tofu -chdir="$1" validate -no-color
 }
 
@@ -115,12 +171,24 @@ for src, minimum in found:
 PY
 }
 
+# The minimum run has its own lock files, provider-minimum-locks/<cloud>.terraform.lock.hcl,
+# one per module (the OCI stack's module uses oci's): the default lock pins a
+# newer release, which the rewritten `= X` constraint refuses. They are used
+# the same way, read-only, so this run downloads only the pinned, checksummed
+# oldest releases too. They were taken on 2026-12-19 with `tofu providers lock`
+# (the four platforms above) in a copy of each module whose constraint was
+# rewritten as pin_minimum does. When a declared minimum moves, re-take that
+# module's minimum lock the same way, then run this mode and update
+# PROVIDER_MINIMUMS in cloud_launchers_validation.rs.
+#
+# tofu_validate_minimum <module dir> <cloud>
 tofu_validate_minimum() {
   pins="$(pin_minimum "$1")" || return 1
   echo "oldest admitted release: $pins"
+  cp "$root/provider-minimum-locks/$2.terraform.lock.hcl" "$1/.terraform.lock.hcl" || return 1
   tofu_validate "$1" || return 1
-  # The version `init` really installed, from the lock file it wrote: proof the
-  # exact minimum was resolved rather than a newer release.
+  # The version the lock pinned and `init` installed: the read-only init fails
+  # unless it satisfies the rewritten `= X`, so this is the exact minimum.
   echo "installed: $(sed -n 's/^  version *= *"\(.*\)"/\1/p' "$1/.terraform.lock.hcl" | tr '\n' ' ')"
 }
 
@@ -132,12 +200,12 @@ if [ "$mode" = minimum-providers ]; then
     python3 -I "$copy/release/build_release_artifacts.py" --tag unreleased --out "$work/release" >/dev/null &&
       python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
         "$work/release/stack.zip" "$work/oci-stack" &&
-      tofu_validate_minimum "$work/oci-stack/module"
+      tofu_validate_minimum "$work/oci-stack/module" oci
   }
   step "tofu validate OCI stack.zip module at the declared provider minimum" stack_minimum
   for cloud in aws gcp azure oci hetzner digitalocean; do
     step "tofu validate terraform/$cloud at the declared provider minimum" \
-      tofu_validate_minimum "$copy/terraform/$cloud"
+      tofu_validate_minimum "$copy/terraform/$cloud" "$cloud"
   done
   if ((${#failures[@]})); then
     printf 'FAILED: %s\n' "${failures[@]}" >&2
@@ -151,11 +219,17 @@ for cloud in aws gcp azure oci hetzner digitalocean; do
   step "tofu validate terraform/$cloud" tofu_validate "$copy/terraform/$cloud"
 done
 
-# The OCI stack exactly as the release script builds it.
+# The OCI stack exactly as the release script builds it. Its root names the
+# provider's source (oracle/oci) but no version: the one version constraint is
+# module/versions.tf's, so terraform/oci's lock file is the root's too.
+# stack.zip carries that file only as module/.terraform.lock.hcl (every file of
+# terraform/oci goes into module/), where OpenTofu does not read it (only the
+# root directory's lock is read), so it is placed at the extracted root here.
 stack_zip() {
   python3 -I "$copy/release/build_release_artifacts.py" --tag unreleased --out "$work/release" >/dev/null &&
     python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
       "$work/release/stack.zip" "$work/oci-stack" &&
+    cp "$copy/terraform/oci/.terraform.lock.hcl" "$work/oci-stack/.terraform.lock.hcl" &&
     tofu_validate "$work/oci-stack"
 }
 step "tofu validate OCI stack.zip root" stack_zip

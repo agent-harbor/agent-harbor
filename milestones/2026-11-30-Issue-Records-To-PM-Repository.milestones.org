@@ -1,0 +1,88 @@
+#+TITLE: Issue Records to agent-harbor-pm Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: ISSPM-M1 first: the tracker configuration and the substrate resolve issues/ through the tracker entry, so the move does not break issue.confirmed. Platform's in-repo issues/ is out of scope until the operator says whether it moves too.
+  :last_updated: 2026-11-30
+  :current_milestone: ISSPM-M1
+  :executive_summary: Move agent-harbor's issue records from the in-repo issues/ to agent-harbor-pm/issues/, as the operator decided on 2026-11-30, with no deviation: ah agent issue, ah lint and the issue.confirmed substrate resolve the directory through the configured tracker, the records move in one commit per repository, and every link that names an in-repo record is repointed. Not started.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every agent-harbor issue record lives in agent-harbor-pm/issues/ and is private by default (PM-8); ah agent issue files, shows, confirms and lints records there; no document, milestone or code comment points at a record path that no longer exists.
+  :related_specs: [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]], [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]]
+  :END:
+
+  The specs define the behaviour; each milestone below says what has to exist
+  and how it is proven. Where this file and a spec disagree, the spec wins.
+
+  The decision: agent-harbor-pm =README.md= ("agent-harbor files its issues in
+  =agent-harbor-pm/issues/=, like every other family") and
+  [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md § Repository Ownership]].
+
+  Where things stand at =agents= =ec95903a28b=: =issues/= holds 1454 records;
+  440 files under =specs/=, =ah-lib/=, =milestones/= and =docs/= name a record
+  path; =ah lint= (=crates/ah-cli/src/lint.rs=, =ISSUES_DIR=) and the
+  =issue.confirmed= producer (=crates/ah-notification-routing/src/agent_session_producers.rs=,
+  =ISSUES_DIR= joined to the workspace's repository root) read a fixed
+  =issues/= under the repository root and consult no tracker configuration;
+  =lint/rules.rs= decides mis-filing from whether a repository has its own
+  =issues/=.
+
+  Not in scope: the platform repository's in-repo =issues/=. Whether it moves
+  too was not part of the decision and is put to the operator first.
+
+* Milestones
+
+** ISSPM-M1: Trackers resolve the issues directory
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md § Configuration]] and [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md § File Naming and Location]]: the files backend's directory is the tracker entry's =repo= joined with its =dir=, for every reader and writer.
+
+*** Deliverables
+    - [ ] =ah agent issue new=, =show= and =confirmed=, =ah lint= over issues, and the =issue.confirmed= producer resolve the directory through the configured tracker (=issues.default-tracker=, or the tracker whose =owns= matches), not from a constant under the repository root.
+    - [ ] Mis-filing (Issue-Files.md § Repository Ownership, rule 2) is decided from the tracker configuration, not from whether a repository has its own =issues/=.
+    - [ ] agent-harbor's repository configuration names agent-harbor-pm as the tracker of the =ah= entry (=repo= is the workspace path of the agent-harbor-pm checkout).
+    - [ ] Setup notes in =AGENTS.md=: an agent-harbor-pm checkout beside the agent-harbor checkout is required to file or confirm an issue.
+
+*** Verification
+    - test_name: issue_confirmed_resolves_the_tracker_directory
+      file: crates/ah-notification-routing/tests/ (beside the issue.confirmed producer tests)
+      description: A workspace whose tracker entry names a sibling repository; a record there is confirmed, and a record of the same name under the code repository's own issues/ is not read. Control: a tracker with repo = "." confirms as today
+      status: pending
+    - test_name: lint_reads_the_tracker_directory
+      file: crates/ah-cli/tests/ (beside the ah lint issue tests)
+      description: ah lint lints the records of the configured tracker directory and reports a record left under the code repository's issues/ as mis-filed
+      status: pending
+
+** ISSPM-M2: Move the records and repoint the links
+   :PROPERTIES:
+   :status: planned
+   :depends_on: ISSPM-M1
+   :complexity: medium
+   :END:
+
+*** Goal
+    The decision itself: every record of agent-harbor's in-repo =issues/= lives in =agent-harbor-pm/issues/=, history kept in git, and nothing points at the old paths.
+
+*** Deliverables
+    - [ ] One commit in agent-harbor-pm adding the records (same file names), and one commit on =agents= deleting them, each naming the other; records filed between the two commits are carried over by re-running the copy before the deletion lands.
+    - [ ] Every link to a record path in =specs/=, =ah-lib/=, =milestones/=, =docs/=, code comments and tests rewritten to the agent-harbor-pm location (a GitHub URL, since the record is no longer in the tree), by a script kept with the commit so the rewrite can be re-run on late links.
+    - [ ] The spec-review campaign's records (filed in-repo during 2026-11) are moved by the same commits; the campaign's ledgers that name record paths are updated by their owner.
+    - [ ] agent-harbor-pm =README.md= and =AGENTS.md= state the record format (=ah-lib/specs/Issue-Files.md=) and the lint command.
+
+*** Verification
+    - test_name: no record remains in the code repository
+      file: none (tree check)
+      description: git ls-tree origin/agents issues/ lists nothing, and agent-harbor-pm latest holds every record name that agents held before the move
+      status: pending
+    - test_name: no dangling record links
+      file: none (tree check)
+      description: git grep for in-repo record paths (issues/20YY-) over specs, ah-lib, milestones, docs and crates on agents finds only links into agent-harbor-pm
+      status: pending

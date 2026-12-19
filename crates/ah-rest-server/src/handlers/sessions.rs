@@ -4165,7 +4165,9 @@ pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>
 }
 
 /// The time each event of one session's history (the events of one store,
-/// in that store's order) is ordered by: its `timestamp`, except for the
+/// in that store's order) is ordered by, in milliseconds: the time it is
+/// served with ([`session_event_timestamp_ms`], which reads a `timestamp`
+/// in whole seconds as the start of its second), except for the
 /// spend circuit-breaker events (a trip, an approval, a soft warning)
 /// recorded before M5 round E, which carried whole seconds while every other
 /// lifecycle event carries milliseconds (`specs/Spend-Circuit-Breakers.md`
@@ -4204,24 +4206,47 @@ pub(crate) fn chronological_keys(events: &[SessionEvent]) -> Vec<u64> {
     let mut keys = vec![0; events.len()];
     let mut next_key: Option<u64> = None;
     for (index, event) in events.iter().enumerate().rev() {
-        let key = match event {
+        // The key, and whether a seconds-era budget event stored before
+        // this one may take it: only a millisecond time of this event's own.
+        let (key, in_second) = match event {
             SessionEvent::BudgetCircuitBreakerTripped(trip)
                 if trip.timestamp < SECONDS_TIMESTAMP_BOUND
                     && trip.timestamp == trip.tripped_at_ms / 1_000 =>
             {
-                trip.tripped_at_ms
+                (trip.tripped_at_ms, true)
             }
             SessionEvent::BudgetOverrideApproved(_) | SessionEvent::SpendWarning(_)
                 if event.timestamp() < SECONDS_TIMESTAMP_BOUND =>
             {
                 let second = event.timestamp().saturating_mul(1_000);
                 let last = second.saturating_add(999);
-                next_key.filter(|next| (second..=last).contains(next)).unwrap_or(last)
+                (
+                    next_key.filter(|next| (second..=last).contains(next)).unwrap_or(last),
+                    true,
+                )
             }
-            other => other.timestamp(),
+            // Every other event at the millisecond time it is served with
+            // ([`session_event_timestamp_ms`]): the events dated in whole
+            // seconds (the badge, usage and deep-research events, whose
+            // specs keep that unit) at the start of their second. Keyed by
+            // the raw seconds they sorted ahead of every millisecond event
+            // of the session, so the history's order disagreed with the
+            // times it serves (`specs/REST-Service/API.md` § "Paginated
+            // Event History";
+            // `issues/2026-11-20-session-events-dated-in-seconds-sort-ahead-of-every-millisecond-event-in-the-history.org`).
+            //
+            // Such a start of a second says nothing of where in that second
+            // a seconds-era approval stored before it came; taken, it would
+            // sort the approval before the trip of that second it released.
+            // So it is not offered to one, which falls to the end of its
+            // second as it did when these events were keyed by raw seconds.
+            other => (
+                session_event_timestamp_ms(other),
+                other.timestamp() >= SECONDS_TIMESTAMP_BOUND,
+            ),
         };
         keys[index] = key;
-        next_key = Some(key);
+        next_key = in_second.then_some(key);
     }
     keys
 }
@@ -17789,11 +17814,11 @@ struct HistoryPage {
     oldest_timestamp: u64,
 }
 
-/// The newest `limit` events of a chronologically sorted history that are
-/// older than `before` (milliseconds).
+/// The newest `limit` events of a session's history that are older than
+/// `before` (milliseconds), in the time order of [`chronological_keys`].
 ///
 /// The cursor is compared with the time the history is sorted by
-/// ([`chronological_keys`], read as milliseconds), not with each event's
+/// ([`chronological_keys`], in milliseconds), not with each event's
 /// served `timestamp`: a budget event recorded in whole seconds before M5
 /// round E is sorted at its millisecond time, and a cursor taken from the
 /// start of its second would skip the events sorted between that and it.
@@ -17809,11 +17834,17 @@ fn session_history_page(
     before: Option<u64>,
     limit: usize,
 ) -> HistoryPage {
-    let cursor_ms: Vec<u64> =
-        chronological_keys(&events).into_iter().map(event_timestamp_to_ms).collect();
-    let filtered: Vec<(SessionEvent, u64)> = events
+    // The keys are milliseconds already ([`chronological_keys`]).
+    let cursor_ms: Vec<u64> = chronological_keys(&events);
+    let mut keyed: Vec<(SessionEvent, u64)> = events.into_iter().zip(cursor_ms).collect();
+    // A history drawn from one source alone keeps that store's order
+    // ([`merge_session_event_sources`]), which need not be time order;
+    // paged in it, the cursor skips events. The sort is stable, so events of
+    // one key keep their stored order, and a history already interleaved
+    // ([`interleaved_by_store_keys`]) is left as it is.
+    keyed.sort_by_key(|(_, at)| *at);
+    let filtered: Vec<(SessionEvent, u64)> = keyed
         .into_iter()
-        .zip(cursor_ms)
         .filter(|(_, at)| before.is_none_or(|before| *at < before))
         .collect();
     let at = |index: usize| filtered[index].1;

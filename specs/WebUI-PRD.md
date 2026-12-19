@@ -3858,7 +3858,7 @@ It is disabled when nothing waits, but only for turning the mode on: while the m
 enabled, so it can always end the mode, even after the last item is answered. While on, both
 toggles show as pressed (`aria-pressed="true"`), in the on style of the status bar's other
 toggles, labelled or titled "Inbox by voice: on", and the bell dropdown's toggle mirrors the
-status bar's (☐ proposed by ux-home, 2026-12-14). Turning it on is the answer: the microphone
+status bar's (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._). Turning it on is the answer: the microphone
 is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
 item's title
 ([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
@@ -3934,6 +3934,15 @@ page with `?display=large`. A surface in it declares `screen = "large"`
 - **The call:** the state, the microphone state of the audio surface, the item ("Item 2 of 5:
   <title>"), and the last two spoken turns in large type. The assistant's activity and the
   timings are not shown.
+  - ☐ Below them, while the call lasts: **Mute** and **Hang up**, in that order. The focus
+    starts on **Mute**, so an OK pressed by mistake on a remote never ends the call. **Mute**
+    turns into **Unmute** while the microphone is muted.
+  - ☐ On a companion display they act on the call as the audio surface's own do: **Hang up**
+    ends the call, and **Mute** mutes the audio surface's microphone, through the hub
+    ([REST API → voice calls](REST-Service/API.md)). The microphone state shown is the audio
+    surface's, as the hub reports it.
+  - _Approved 2026-12-17 by ZK (large-screen Mute and Hang up): the operator chose Hang up and
+    Mute, with the focus on Mute._
 - **The verdict card** shows, in this order: the decision, largest; the conditions and
   follow-ups, with who acts; the open items; a low confidence, as a line above the decision.
   Below them: **Confirm**, **Change** and **Discard**.
@@ -3967,6 +3976,30 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   and polyfills, whose engine is a build setting, not a fixed device. It drops what that engine
   cannot run: audio, live updates beyond polling, and motion. It is not a separately written
   page.
+  - ☐ **Its URL is the call's own.** `/calls/{id}?display=large` loads both bundles: the main
+    one as a module script and the display-only page as a `nomodule` script
+    ([HTML → the `nomodule` attribute](https://html.spec.whatwg.org/multipage/scripting.html#attr-script-nomodule)).
+    A browser that runs module scripts ignores the second, and one too old to run them ignores
+    the first, so no browser detection is needed. The hub serves both from the same embedded
+    WebUI build.
+  - ☐ **A TV gets to a call by polling.** The TV keeps open a fixed URL,
+    `/display/{surfaceId}`, which declares the surface with `screen = "large"`, says "Waiting
+    for a call", and asks the hub every 2 s for a call shown on it
+    (`GET /api/v1/voice/surfaces/{surfaceId}/display`). When there is one it opens
+    `/calls/{id}?display=large`, and when that call is over it goes back to waiting. So
+    **Show on…** reaches a TV the same way it reaches a current browser.
+  - ☐ **On the call, it polls too:** the call's events every 2 s, and its verdicts once it has
+    ended. Confirm, Change and Discard work as on the companion display.
+  - ☐ **The first legacy target is Chromium 47**, the engine of webOS 3–4 and Tizen 3 TVs. It
+    is a setting of the WebUI build, so a later target changes the setting, not the page.
+    Chromium 47 has no `Proxy`, which cannot be polyfilled
+    ([MDN → Proxy, browser compatibility](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy#browser_compatibility)),
+    so the components the page shares do not use Solid stores.
+  - ☐ **Keys:** the arrows, OK, and the platform's Back key (webOS `keyCode` 461; Tizen 10009,
+    [Samsung → Remote control](https://developer.samsung.com/smarttv/develop/guides/user-interaction/remote-control.html)),
+    as WCALL-AREQ10 sets out.
+  - _Approved 2026-12-17 by ZK (old-TV display page): the operator chose the same URL,
+    polling, and the webOS 3–4 / Tizen 3 era (Chromium 47) as the first target._
 
 ### WCALL-AREQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
 
@@ -4004,6 +4037,8 @@ them, on hover, on a drag or on a double click.
     (for example webOS; LG, Magic Remote).
 - **Where focus starts.**
   - On a verdict card it starts on **Confirm**, so OK confirms, with Undo for 10 s.
+  - ☐ On a large-screen call it starts on **Mute**, never on **Hang up** (WCALL-AREQ9).
+    _Approved 2026-12-17 by ZK (large-screen Mute and Hang up)._
   - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1). A
     key press that began before the focus moved, or within 500 ms of the move, does not
     activate Answer.

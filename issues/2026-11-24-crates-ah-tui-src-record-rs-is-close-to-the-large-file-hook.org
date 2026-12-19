@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: closed
+  :closed: 2026-12-19
   :recorded: 2026-11-24
   :observed_in: agent-harbor =inbox6-acp-stdio= on =agents= =1220140190= (=record.rs= was 1046995 bytes there)
   :area: =crates/ah-tui/src/record.rs=; =.pre-commit-config.yaml= (=check-added-large-files=); =scripts/hooks/check-added-large-files.py=
@@ -38,3 +39,21 @@
   recorder (=execute=) are the largest two, and its inline test modules
   (=mod …_tests { … }=) can move to files under =record/= as
   =request_capture_record_tests.rs= did.
+
+* Resolution
+
+  Split on 2026-12-19 in =split-record-special= commit =97dfe343f5f5= (move-only).
+  =record.rs= was 1,045,732 bytes at its parent. Its two recorder
+  entry points moved, unchanged, to child modules and are re-exported at
+  their old paths:
+
+  | file | bytes |
+  |------+-------|
+  | =record.rs= | 622,630 |
+  | =record/tui_execute.rs= (=execute=) | 344,716 |
+  | =record/passthrough_execute.rs= (=execute_with_passthrough_api=) | 79,258 |
+
+  The same commit split =agentharborfs-test-helper/src/special.rs= (1,040,631 →
+  484,121 bytes) the same way, into =special/posix_conformance_ops.rs=
+  and =special/posix_error_matrix_ops.rs=. Reassembling each child into its
+  parent reproduces the original file byte for byte.

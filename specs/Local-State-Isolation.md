@@ -8,8 +8,8 @@ last_updated: 2026-10-25
 
 > **Status:** ☐ Planned. Milestones DBISO-M1 to DBISO-M11 in
 > [2026-10-24-Local-State-Isolation.milestones.org](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
-> DBISO-AREQ1, DBISO-AREQ9, DBISO-AREQ14 and DBISO-AREQ17 quote the
-> operator. The others are the planning agent's decomposition, which the
+> DBISO-AREQ1, DBISO-AREQ9, DBISO-AREQ14, DBISO-AREQ17 and DBISO-AREQ21
+> quote the operator. The others are the planning agent's decomposition, which the
 > operator accepted on 2026-10-25 ("OK, sounds good. I think I don't have
 > objections to the other open items as well"), together with the restated
 > wording of DBISO-AREQ9, DBISO-AREQ14 and DBISO-AREQ17. The operator
@@ -75,7 +75,7 @@ This spec makes that outcome impossible for a released build:
 ## Authoritative Requirements
 
 DBISO-AREQ1, DBISO-AREQ9, DBISO-AREQ14 and DBISO-AREQ17 come first and quote
-the operator. DBISO-AREQ2 to DBISO-AREQ8, DBISO-AREQ10 to DBISO-AREQ13 and
+the operator; so does DBISO-AREQ21, which follows DBISO-AREQ20. DBISO-AREQ2 to DBISO-AREQ8, DBISO-AREQ10 to DBISO-AREQ13 and
 DBISO-AREQ20 are the planning agent's decomposition of the operator's
 requirements, written from the root-cause investigation of 2026-10-24 and the
 operator's reviews of 2026-10-25, and accepted by the operator on 2026-10-25
@@ -305,6 +305,32 @@ documented ([Local-State-Recovery.md § Rollback across a flatten](Local-State-R
 Rationale: making old builds understand a new genesis would need a change to
 builds that already shipped. Observed: DBISO-M9's pre-flatten reset test runs
 the pre-flatten binary afterwards and checks that it refuses without writing.
+
+### DBISO-AREQ21: A production database is never flattened
+
+Operator requirement (2026-11-30), verbatim: "schema flattens are acceptable
+only during development. Once we reach production, the practice should be
+outlawed."
+
+Stated as an outcome: a production database keeps its lineage for as long as
+it exists. It reaches every later schema through forward migrations, and no
+build, tool, flag or variable resets it as `retired`. Two kinds of database
+are production. A hosted deployment's database is production because the
+deployment's configuration declares it so, not because of what the database
+holds, and the database keeps that record. The local stores of a released
+build (`daemon.sqlite`, `state.db`) are production once a production release
+of their lineage has shipped, on every machine that runs one. The flatten of
+DBISO-AREQ17 stays available only until the first production release of its
+lineage ships. From then on the lineage's PostgreSQL and SQLite roots are both
+listed in `production_geneses.toml`, and every store of that lineage, hosted
+or on a user's machine, moves only by forward migrations. Rationale: a flatten
+resets every database of the lineage it retires; a production database holds
+live tenant data, and a released build's local stores hold the user's own
+history, which a reset would leave only in a quarantined copy. Observed:
+`ah-migrate` refuses to reset a database of a production deployment, with no
+override; flatten registration refuses to retire a listed genesis; and the
+commit a production release ships from lists the SQLite root's genesis
+(DBISO-M10).
 
 ### Retired areqs
 
