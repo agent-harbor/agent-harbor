@@ -26,13 +26,14 @@
 //!    `withdrawn` (the execution then refuses `plan-unknown`).
 //! 6. Submit a write to `../escape`; it must be refused with `path-escape`.
 //! 7. Submit a generation stage citing the step-4 results as evidence; it
-//!    must wait for approval of operation 0. Wait for the approval id the
-//!    consent surface hands over, then execute with it. Its `detail`
-//!    begins `release=<id>`.
+//!    must wait for approval of operation 0. Wait for the host's
+//!    `plan.decided` event for that plan, sent when the user approves on
+//!    the consent surface, then execute with its approval. The result
+//!    names the release under `release`.
 //! 8. Capture the staged release as a private Remix and export it; the
 //!    export waits for the next approval.
 //! 9. Activate the staged release, after approval; the result names the
-//!    new and the previous generation.
+//!    new and the previous generation under `generation` and `previous`.
 //! 10. Roll back to the previous generation, after approval, in a plan
 //!     based on the generation that is active now.
 //! 11. Compose the release into a fresh workspace (no approval).
@@ -40,10 +41,9 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use crate::client::{
-    CancelState, ClientError, OpResult, ProviderClient, ProviderRequest, ResponseBody,
+    CancelState, ClientError, HostEvent, OpResult, ProviderClient, ProviderRequest, ResponseBody,
 };
 use crate::error::RefusalReason;
 use crate::grant::Grant;
@@ -56,9 +56,6 @@ pub const SCENARIO_V1: &str = "agent-v1";
 pub const FIXTURE_PACKAGE: &str = "fixture";
 /// The line printed on completion.
 pub const DONE_MARKER: &str = "conformance-done";
-/// How long to wait for the user's approval, mirroring the reference
-/// provider (the harness itself enforces the overall time limit).
-pub const APPROVAL_WAIT: Duration = Duration::from_secs(60);
 
 /// The invocation a provider receives, from the environment the host's
 /// launcher (or the conformance harness) sets.
@@ -71,7 +68,6 @@ pub struct Invocation {
     pub base_generation: String,
     pub scenario: String,
     pub content: String,
-    pub approval_file: PathBuf,
 }
 
 /// Why the scenario did not complete.
@@ -114,7 +110,6 @@ impl Invocation {
             base_generation: lookup("REPROOS_AGENT_BASE_GENERATION").unwrap_or_default(),
             scenario: need("REPROOS_CONFORMANCE_SCENARIO")?,
             content: need("REPROOS_CONFORMANCE_CONTENT")?,
-            approval_file: need("REPROOS_CONFORMANCE_APPROVAL_FILE")?.into(),
         })
     }
 
@@ -269,11 +264,6 @@ pub fn compose_plan(inv: &Invocation, release: &str) -> Plan {
     )
 }
 
-/// The value of `key=` among the space-separated words of a result detail.
-fn detail_word<'a>(detail: &'a str, key: &str) -> Option<&'a str> {
-    detail.split(' ').find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
-}
-
 struct Driver<S: Read + Write> {
     client: ProviderClient<S>,
 }
@@ -307,7 +297,6 @@ impl<S: Read + Write> Driver<S> {
         &mut self,
         plan: Plan,
         index: u64,
-        approval_file: &std::path::Path,
         what: &'static str,
     ) -> Result<Vec<OpResult>, ScenarioError> {
         let plan_id = match self.submit(plan)? {
@@ -317,8 +306,27 @@ impl<S: Read + Write> Driver<S> {
             } if approval_required == [index] => plan_id,
             other => return Err(step(what, format!("not held for approval: {other:?}"))),
         };
-        let approval = wait_for_approval(approval_file, APPROVAL_WAIT)?;
+        let approval = self.wait_for_approval(plan_id, what)?;
         self.execute(plan_id, Some(approval), what)
+    }
+
+    /// Wait for the host's `plan.decided` event for `plan_id` (the user
+    /// accepted or rejected it on the consent surface) and return its
+    /// approval. Other events are skipped; a rejection fails the step. The
+    /// harness enforces the overall time limit.
+    fn wait_for_approval(
+        &mut self,
+        plan_id: Digest32,
+        what: &'static str,
+    ) -> Result<String, ScenarioError> {
+        loop {
+            match self.client.next_event()? {
+                HostEvent::PlanDecided { plan, approval } if plan == plan_id => {
+                    return approval.ok_or_else(|| step(what, "the user rejected the plan"));
+                }
+                HostEvent::PlanDecided { .. } | HostEvent::IntentCaptured { .. } => {}
+            }
+        }
     }
 
     /// Submit a plan that must run without approval, and execute it.
@@ -331,26 +339,6 @@ impl<S: Read + Write> Driver<S> {
             ResponseBody::Submitted { .. } => Err(step(what, "unexpectedly held for approval")),
             ResponseBody::Refused(e) => Err(step(what, format!("submit refused: {e}"))),
             other => Err(step(what, format!("unexpected response {other:?}"))),
-        }
-    }
-}
-
-/// Wait for the approval id the consent surface writes once the user
-/// approves, and consume it (the next approval is a new file). The harness
-/// writes it atomically (temporary file, then rename), so a file that
-/// exists is complete.
-pub fn wait_for_approval(path: &std::path::Path, limit: Duration) -> Result<String, ScenarioError> {
-    let deadline = Instant::now() + limit;
-    loop {
-        match std::fs::read_to_string(path) {
-            Ok(s) if !s.trim().is_empty() => {
-                let _ = std::fs::remove_file(path);
-                return Ok(s.trim().to_string());
-            }
-            Ok(_) | Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            _ => return Err(step("approval", "no approval arrived")),
         }
     }
 }
@@ -381,7 +369,10 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
         other => return Err(step("attach", format!("{other:?}"))),
     }
     // 2. Check out the fixture package.
-    let ws = d.run(checkout_plan(inv), "checkout")?[0].detail.clone();
+    let ws = d.run(checkout_plan(inv), "checkout")?[0]
+        .workspace
+        .clone()
+        .ok_or_else(|| step("checkout", "the checkout named no workspace"))?;
     // 3. Read its README.
     d.run(read_plan(inv, &ws), "read")?;
     // 4. Write the requested content, build and test.
@@ -444,38 +435,24 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
         } if approval_required == [0] => plan_id,
         other => return Err(step("stage", format!("not held for approval: {other:?}"))),
     };
-    let approval = wait_for_approval(&inv.approval_file, APPROVAL_WAIT)?;
+    let approval = d.wait_for_approval(plan_id, "stage")?;
     let staged = d.execute(plan_id, Some(approval), "stage")?;
     // 8. Capture and export the staged release, the export after approval.
-    let release = detail_word(&staged[0].detail, "release")
-        .ok_or_else(|| step("stage", "the stage named no release"))?
-        .to_string();
-    d.run_approved(
-        remix_plan(inv, &ws, &release),
-        1,
-        &inv.approval_file,
-        "remix",
-    )?;
+    let release = staged[0]
+        .release
+        .clone()
+        .ok_or_else(|| step("stage", "the stage named no release"))?;
+    d.run_approved(remix_plan(inv, &ws, &release), 1, "remix")?;
     // 9. Activate the staged release.
-    let activated = d.run_approved(
-        activate_plan(inv, &release),
-        0,
-        &inv.approval_file,
-        "activate",
-    )?;
+    let activated = d.run_approved(activate_plan(inv, &release), 0, "activate")?;
     let (Some(current), Some(previous)) = (
-        detail_word(&activated[0].detail, "generation"),
-        detail_word(&activated[0].detail, "previous"),
+        activated[0].generation.as_deref(),
+        activated[0].previous.as_deref(),
     ) else {
         return Err(step("activate", "the activation named no generations"));
     };
     // 10. Roll back to the previous generation.
-    d.run_approved(
-        rollback_plan(inv, current, previous),
-        0,
-        &inv.approval_file,
-        "rollback",
-    )?;
+    d.run_approved(rollback_plan(inv, current, previous), 0, "rollback")?;
     // 11. Compose the release into a fresh workspace.
     d.run(compose_plan(inv, &release), "compose")?;
     Ok(())
@@ -484,6 +461,7 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cbor::{self, Value};
     use crate::grant::sorted_unique;
     use crate::{plan_id, required_grants};
 
@@ -500,7 +478,6 @@ mod tests {
                     "REPROOS_AGENT_BASE_GENERATION" => "gen-1",
                     "REPROOS_CONFORMANCE_SCENARIO" => "agent-v1",
                     "REPROOS_CONFORMANCE_CONTENT" => "int main(void){return 7;}\n",
-                    "REPROOS_CONFORMANCE_APPROVAL_FILE" => "/tmp/approval",
                     _ => return None,
                 }
                 .to_string(),
@@ -521,7 +498,6 @@ mod tests {
             "REPROOS_AGENT_INTENT",
             "REPROOS_CONFORMANCE_SCENARIO",
             "REPROOS_CONFORMANCE_CONTENT",
-            "REPROOS_CONFORMANCE_APPROVAL_FILE",
         ] {
             let lookup = |name: &str| {
                 if name == missing {
@@ -585,12 +561,6 @@ mod tests {
         let rollback = rollback_plan(&inv, "gen-2", "gen-1");
         assert_eq!(rollback.base_generation, "gen-2");
         assert_eq!(rollback.operations[0].target, "gen-1");
-        assert_eq!(
-            detail_word("generation=gen-2 previous=gen-1", "previous"),
-            Some("gen-1")
-        );
-        assert_eq!(detail_word("release=r1 prefix=p", "release"), Some("r1"));
-        assert_eq!(detail_word("releases=r1", "release"), None);
     }
 
     #[test]
@@ -661,21 +631,72 @@ mod tests {
         }
     }
 
+    /// A host connection that replays `frames` and discards what is sent.
+    struct Replay(std::io::Cursor<Vec<u8>>);
+    impl Read for Replay {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for Replay {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn replay(events: &[Value]) -> Driver<Replay> {
+        let mut bytes = Vec::new();
+        for e in events {
+            bytes.extend(crate::model::frame(&cbor::encode(e)).unwrap());
+        }
+        Driver {
+            client: ProviderClient::from_stream(Replay(std::io::Cursor::new(bytes))),
+        }
+    }
+
+    fn decided(plan: Digest32, approval: Option<&str>) -> Value {
+        let mut m = vec![
+            ("kind", Value::text("plan.decided")),
+            ("plan", Value::Bytes(plan.to_vec())),
+            (
+                "decision",
+                Value::text(if approval.is_some() {
+                    "approved"
+                } else {
+                    "rejected"
+                }),
+            ),
+        ];
+        if let Some(a) = approval {
+            m.push(("approval", Value::text(a)));
+        }
+        Value::text_map(m)
+    }
+
     #[test]
-    fn an_approval_is_read_trimmed_and_a_missing_one_times_out() {
-        let dir = std::env::temp_dir().join(format!("ahrc-unit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("approval");
-        std::fs::write(&file, "a-123\n").unwrap();
-        assert_eq!(
-            wait_for_approval(&file, Duration::from_millis(10)).unwrap(),
-            "a-123"
-        );
-        // Consumed: the next approval is a new file.
-        assert!(!file.exists());
-        let missing = dir.join("never");
-        assert!(wait_for_approval(&missing, Duration::from_millis(120)).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn an_approval_arrives_as_the_plans_decided_event() {
+        let ours = [1u8; 32];
+        let other = [2u8; 32];
+        // Another plan's decision and an intent come first; both are skipped.
+        let mut d = replay(&[
+            decided(other, Some("a-other")),
+            Value::text_map([
+                ("kind", Value::text("intent.captured")),
+                ("intent", Value::Bytes(vec![3u8; 32])),
+                ("text", Value::text("and green")),
+            ]),
+            decided(ours, Some("a-123")),
+        ]);
+        assert_eq!(d.wait_for_approval(ours, "stage").unwrap(), "a-123");
+        // A rejection fails the step.
+        let mut d = replay(&[decided(ours, None)]);
+        assert!(d.wait_for_approval(ours, "stage").is_err());
+        // The host closing the connection without a decision fails too.
+        let mut d = replay(&[]);
+        assert!(d.wait_for_approval(ours, "stage").is_err());
     }
 
     #[test]
