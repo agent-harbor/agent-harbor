@@ -1655,4 +1655,116 @@ mod tests {
         // recorder), but the publish-error path was exercised.
         assert!(notifier.recorded().is_empty());
     }
+
+    #[test]
+    fn bucket_kinds_use_the_stable_on_disk_tags() {
+        // These tags are written to `delegated_agent_outbound_counters`
+        // and must stay distinct so that hourly, daily, per-target and
+        // inbound counters never share a row.
+        assert_eq!(BucketKind::Hour.as_db_str(), "hour");
+        assert_eq!(BucketKind::Day.as_db_str(), "day");
+        assert_eq!(BucketKind::PerTargetDay.as_db_str(), "per-target-day");
+        assert_eq!(BucketKind::InboundHour.as_db_str(), "inbound-hour");
+    }
+
+    #[test]
+    fn quota_reject_reasons_use_the_stable_audit_tags() {
+        // The tag is the `reason` an auditor filters quota rejects by.
+        let cases = [
+            (
+                QuotaRejectReason::HourlyOutboundExceeded {
+                    limit: 1,
+                    current: 1,
+                },
+                "hourly_outbound_exceeded",
+            ),
+            (
+                QuotaRejectReason::DailyOutboundExceeded {
+                    limit: 1,
+                    current: 1,
+                },
+                "daily_outbound_exceeded",
+            ),
+            (
+                QuotaRejectReason::PerTargetDailyExceeded {
+                    target_key: "mastodon:account-42".into(),
+                    limit: 1,
+                    current: 1,
+                },
+                "per_target_daily_exceeded",
+            ),
+            (
+                QuotaRejectReason::InboundHourlyExceeded {
+                    limit: 1,
+                    current: 1,
+                },
+                "inbound_hourly_exceeded",
+            ),
+            (
+                QuotaRejectReason::MonthlyCostBudgetExhausted {
+                    limit_cents: 100,
+                    current_cents: 100,
+                },
+                "monthly_cost_budget_exhausted",
+            ),
+        ];
+        for (reason, tag) in cases {
+            assert_eq!(reason.reason_tag(), tag, "tag of {reason:?}");
+        }
+    }
+
+    #[test]
+    fn quota_reject_audit_payload_lets_an_auditor_reconstruct_the_cause() {
+        use serde_json::json;
+        let cases = [
+            (
+                QuotaRejectReason::HourlyOutboundExceeded {
+                    limit: 5,
+                    current: 6,
+                },
+                json!({"reason": "hourly_outbound_exceeded", "limit": 5, "current": 6}),
+            ),
+            (
+                QuotaRejectReason::DailyOutboundExceeded {
+                    limit: 50,
+                    current: 51,
+                },
+                json!({"reason": "daily_outbound_exceeded", "limit": 50, "current": 51}),
+            ),
+            (
+                QuotaRejectReason::PerTargetDailyExceeded {
+                    target_key: "mastodon:account-42".into(),
+                    limit: 3,
+                    current: 4,
+                },
+                json!({
+                    "reason": "per_target_daily_exceeded",
+                    "target_key": "mastodon:account-42",
+                    "limit": 3,
+                    "current": 4,
+                }),
+            ),
+            (
+                QuotaRejectReason::InboundHourlyExceeded {
+                    limit: 100,
+                    current: 101,
+                },
+                json!({"reason": "inbound_hourly_exceeded", "limit": 100, "current": 101}),
+            ),
+            (
+                QuotaRejectReason::MonthlyCostBudgetExhausted {
+                    limit_cents: 5000,
+                    current_cents: 5012,
+                },
+                json!({
+                    "reason": "monthly_cost_budget_exhausted",
+                    "limit_cents": 5000,
+                    "current_cents": 5012,
+                }),
+            ),
+        ];
+        for (reason, payload) in cases {
+            assert_eq!(reason.audit_payload(), payload, "payload of {reason:?}");
+        }
+    }
 }

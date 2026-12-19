@@ -116,3 +116,39 @@ impl TerminationReason {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `as_tag` is the stable on-disk tag of each termination reason
+    /// (`max_messages_reached` is also the tag the spec's session-lock
+    /// section names); payload-carrying variants tag the same whatever
+    /// they carry.
+    #[test]
+    fn termination_reason_tags_are_the_stable_on_disk_tags() {
+        let cases = [
+            (TerminationReason::TtlExpired, "ttl_expired"),
+            (TerminationReason::OperatorPaused, "operator_paused"),
+            (
+                TerminationReason::OperatorRequested {
+                    reason: Some("maintenance window".into()),
+                },
+                "operator_requested",
+            ),
+            (
+                TerminationReason::OperatorRequested { reason: None },
+                "operator_requested",
+            ),
+            (TerminationReason::AgentRevoked, "agent_revoked"),
+            (
+                TerminationReason::MaxMessagesReached,
+                "max_messages_reached",
+            ),
+            (TerminationReason::Failed("sandbox died".into()), "failed"),
+        ];
+        for (reason, tag) in cases {
+            assert_eq!(reason.as_tag(), tag, "tag of {reason:?}");
+        }
+    }
+}
