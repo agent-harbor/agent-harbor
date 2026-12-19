@@ -951,3 +951,54 @@ impl SessionManager {
         Ok(reaped_ids)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepted_handle() -> SessionHandle {
+        let now = Utc::now();
+        SessionHandle {
+            session: DelegatedAgentSession {
+                id: "session-1".into(),
+                delegated_agent_id: "agent-1".into(),
+                scope_key: "thread:mastodon:install-1:th-1".into(),
+                sandbox_handle: Vec::new(),
+                workspace_path: "/srv/sessions/session-1".into(),
+                executor_id: "executor-1".into(),
+                started_at: now,
+                last_activity_at: now,
+                expires_at: now + Duration::seconds(60),
+                message_count: 1,
+                state: SessionState::Active,
+            },
+            workspace: None,
+            sandbox: SandboxHandle {
+                id: "sandbox-1".into(),
+                workspace_path: PathBuf::from("/srv/sessions/session-1"),
+                kind: "stub".into(),
+            },
+            created: true,
+            prior_sessions_on_scope: 0,
+        }
+    }
+
+    /// `InboundOutcome::is_accepted` / `as_accepted` report the engagement
+    /// decision: an accepted inbound exposes its session handle, a
+    /// rejected one is not accepted and has none.
+    #[test]
+    fn inbound_outcome_reports_the_engagement_decision() {
+        let accepted = InboundOutcome::Accepted(accepted_handle());
+        assert!(accepted.is_accepted());
+        assert_eq!(
+            accepted.as_accepted().map(|handle| handle.session.id.as_str()),
+            Some("session-1")
+        );
+
+        let rejected = InboundOutcome::Rejected(EngagementRejectReason::BlockedAuthor {
+            author_id: "@spammer".into(),
+        });
+        assert!(!rejected.is_accepted());
+        assert!(rejected.as_accepted().is_none());
+    }
+}

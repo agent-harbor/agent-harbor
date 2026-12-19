@@ -941,4 +941,89 @@ mod tests {
             EngagementDecision::Reject(EngagementRejectReason::BlockedAuthor { .. })
         ));
     }
+
+    // --- accept(): the filter chain runs before the quota gate ---------
+
+    /// A gateway with a quota gate wired whose ledger and counters are
+    /// empty, so every quota check has headroom.
+    fn gateway_with_quota_gate(
+        filter: EngagementFilter,
+        w: Arc<TestAuditWriter>,
+    ) -> (
+        EngagementGateway,
+        Arc<crate::quota_gate::InMemoryQuotaStore>,
+    ) {
+        let store = Arc::new(crate::quota_gate::InMemoryQuotaStore::new());
+        let gate = Arc::new(crate::quota_gate::QuotaGate::new(store.clone()));
+        (
+            EngagementGateway::new(filter, w).with_quota_gate(gate),
+            store,
+        )
+    }
+
+    /// The inbound-hour counter the quota gate keeps for `agent`, summed
+    /// over the hour buckets between `before` and `after` (one bucket
+    /// unless the call straddled an hour boundary).
+    fn inbound_count(
+        store: &crate::quota_gate::InMemoryQuotaStore,
+        agent: &DelegatedAgent,
+        before: String,
+        after: String,
+    ) -> u64 {
+        let mut hours = vec![before];
+        if after != hours[0] {
+            hours.push(after);
+        }
+        hours
+            .iter()
+            .map(|hour| {
+                store.raw_counter(
+                    &agent.org_id,
+                    &agent.id,
+                    crate::quota_gate::BucketKind::InboundHour,
+                    hour,
+                )
+            })
+            .sum()
+    }
+
+    /// `accept` runs the filter chain first and a filter reject
+    /// short-circuits it (module docs, `accept` "Order" step 1): even
+    /// with a quota gate that has headroom wired, the inbound stays
+    /// rejected for the filter's reason and burns no inbound-hour slot.
+    #[tokio::test]
+    async fn accept_keeps_a_filter_reject_when_the_quota_gate_has_headroom() {
+        let mut agent = crate::test_support::sample_agent_with_scope(
+            ah_domain_types::delegated_agent::SessionScope::Thread,
+        );
+        agent.engagement_filter = EngagementFilter {
+            block_authors: vec!["@spammer".into()],
+            ..EngagementFilter::default()
+        };
+        let w = writer();
+        let (gw, store) = gateway_with_quota_gate(agent.engagement_filter.clone(), w.clone());
+
+        let before = crate::quota_gate::hour_bucket_key(Utc::now());
+        let decision = gw.accept(&agent, &empty_inbound("hello", "@spammer")).await;
+        let after = crate::quota_gate::hour_bucket_key(Utc::now());
+
+        match decision {
+            EngagementDecision::Reject(EngagementRejectReason::BlockedAuthor { author_id }) => {
+                assert_eq!(author_id, "@spammer");
+            }
+            other => panic!("a blocked author must stay rejected, got {other:?}"),
+        }
+        assert_eq!(
+            inbound_count(&store, &agent, before, after),
+            0,
+            "a filter reject must not consume an inbound-hour quota slot"
+        );
+        let entries = w.engagement_entries();
+        assert_eq!(
+            entries.len(),
+            1,
+            "exactly the filter's engagement_reject row"
+        );
+        assert_eq!(entries[0].reason_tag, "blocked_author");
+    }
 }
