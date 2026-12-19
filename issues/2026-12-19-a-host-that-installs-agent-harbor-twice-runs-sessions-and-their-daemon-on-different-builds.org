@@ -1,0 +1,79 @@
+#+TITLE: A host that installs Agent Harbor through home-manager and its system configuration runs sessions and their daemon on different builds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: fleet hosts with the NixOS user-daemon module enabled and a home-manager install of Agent Harbor beside it; modules read at agent-harbor =agents= @ 91f31e9068ef
+  :area: host configuration (the home-manager install, outside this repository), =nix/nixos-modules/ah-user-daemon.nix= (=systemd.user.services.agent-harbor-daemon=), =nix/home-manager-module.nix=, =specs/Auto-Daemonization.md= § Version skew
+  :END:
+
+* Observed
+
+  On these hosts Agent Harbor is installed twice:
+
+  - The system configuration installs the NixOS user-daemon module. Its
+    system-wide user unit =agent-harbor-daemon.service= runs the module's
+    own =package=. It sets =AH_BIN=${package}/bin/ah=, =AH_RUNTIME_ROOT= and
+    an =AH_ACTIVATION_STORE= of its own, and starts =ah server start
+    --no-access-point-loop --at-startup=.
+  - The user's home-manager configuration installs a second build as
+    =~/.nix-profile/bin/ah=. That build is newer, and =home-switch= moves it.
+
+  Sessions run with =AH_BIN=~/.nix-profile/bin/ah=. The daemon they talk to
+  runs the unit's older build. Within a major version the CLI keeps a
+  running daemon (=specs/Auto-Daemonization.md= § Version skew). The unit's
+  activation store also makes the system package the current build
+  (=specs/Live-Upgrades.md= § Viewer Upgrades). So a daemon fix shipped
+  through the user's profile never runs, and sessions report a version
+  their daemon does not have.
+
+* Expected
+
+  _Approved 2026-12-19 by ZK._ The product owner's decision:
+
+  #+begin_quote
+  Agent harbor should not be installed by home manager in my dotfiles. On
+  infra hosts it's installed in the system configuration. The same should be
+  true in my dotfiles. This is natural because agent harbor has a privileged
+  service (the fed snapshots daemon)
+  #+end_quote
+
+  So Agent Harbor has one install per host: in the system configuration
+  (the NixOS system, or nix-darwin), and none through home-manager. Sessions'
+  =AH_BIN= and the daemon unit then name the same build, and the skew cannot
+  arise. The privileged filesystem-snapshots daemon, which only the system
+  configuration can install, is part of that one install. The fix is
+  removing the home-manager install from the host configuration. That
+  configuration lives outside this repository and has its own owner.
+
+  A safety net, decided by the Manager and open to the product owner's veto:
+  if a skew does recur, a session whose =AH_BIN= version differs from the
+  serving daemon's prints one warning at launch. The warning names both
+  versions and where the daemon's binary comes from, and the session records
+  both (=ah session show=, the hub's session list). The launch is not refused.
+
+* Tests that would show the fix
+
+  - The host configuration: on a host built from it, =~/.nix-profile/bin/ah=
+    does not exist, and the =ah= on every session's =PATH= resolves to the
+    system package the daemon unit runs.
+  - The safety net, if kept:
+    =a_session_newer_than_its_daemon_warns_and_records_both_versions=. A
+    stand-in daemon reports version X. A session launched with an =AH_BIN=
+    of version Y != X prints one warning naming both, and its record
+    carries both. A matching session prints nothing and records one version.
+
+* Evidence
+
+  - The fleet's report: sessions with =AH_BIN=~/.nix-profile/bin/ah= running
+    under a daemon that runs the system unit's older package.
+  - =nix/nixos-modules/ah-user-daemon.nix=: the unit's =environment=
+    (=AH_BIN=, =AH_RUNTIME_ROOT=, =AH_ACTIVATION_STORE=) and =ExecStart=.
+  - =specs/Auto-Daemonization.md= § Version skew; =specs/Live-Upgrades.md=
+    § Viewer Upgrades ("the current build").
+
+* Related
+
+  - =issues/2026-11-29-the-fleet-daemon-on-the-system-pin-grows-to-14-gb-in-5-hours-and-home-pcs-daemon-sits-above-its-soft-memory-limit.org=:
+    a daemon defect whose fix could not reach the hosts that ran the system pin.
