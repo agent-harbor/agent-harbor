@@ -550,6 +550,9 @@ at create time with `400`, naming the key. A default is never refused. An
 executor without entries therefore still runs tasks at its defaults, and no
 task that sets a value.
 
+_This placement rule was proposed on 2026-12-18 while the report was specified,
+and awaits the operator's approval; the rest of this section is approved._
+
 **Shape.** `sandboxSettings` is an array of entries:
 
 - `launchPath`: `cli-local`, `rest-task`, `cloud-vm` or `remote` (above).

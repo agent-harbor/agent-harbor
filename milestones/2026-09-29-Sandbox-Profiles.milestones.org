@@ -1331,7 +1331,8 @@
       executor's default is placed only on an executor whose entry admits it,
       and is refused with =400= naming the key when none it may be placed on
       does (a pinned executor included); it is never placed by provisioning a
-      new cloud instance.
+      new cloud instance. (Proposed 2026-12-18; awaits the operator's
+      approval.)
     - [ ] =ah sandbox capabilities [--json]= prints the =cli-local= entries of
       its host and, with a server named, a =remote= entry for each of that
       server's verified =rest-task= and =cloud-vm= entries, with the signed
