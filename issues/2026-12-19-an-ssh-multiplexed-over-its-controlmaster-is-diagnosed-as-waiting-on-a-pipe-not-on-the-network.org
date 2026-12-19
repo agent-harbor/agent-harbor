@@ -1,0 +1,68 @@
+#+TITLE: An =ssh= multiplexed over its ControlMaster is diagnosed as waiting on a pipe, not on the network
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ 4e792f5b6a (code read); bundles from =ah= 0.6.17 on m4, 2026-12-18
+  :area: crates/ah-hang-diag/src/macos/l0_basic.rs (=blocked_reading=); the Linux L0/L1 readings of a Unix-socket wait
+  :END:
+
+* Observed
+
+  The fleet's =ssh= configuration multiplexes connections through a
+  ControlMaster (=ControlPath ~/.ssh/cm-%r@%h:%p=). A command such as
+  =fleet-campaign close m3 …= runs =ssh … m3.home.arpa bash -s=, whose only
+  socket is the Unix socket to the master
+  (=~/.ssh/cm-<user>@m3.home.arpa:22.<id>=); the master, outside
+  the command's tree, carries the TCP connection. While the remote command
+  works, the local tree is quiet: in bundle =bd1ddfa6= (m4, 2026-12-18 18:14)
+  the whole tree used 0 ms of CPU and made 0 system calls over 3.6 s.
+
+  The ladder focuses on the right process (pid 19148, the =ssh=) and then
+  calls it =WaitingForEvent= (60%): "holds 1 pipe(s) it could be reading from
+  (fds 0)". That pipe is the =bash -s= script on its standard input. The
+  socket it actually waits on is not mentioned.
+
+  Of the 2,731 bundles under =~/dotfiles/.ah/diagnostics/2026-12-18= (fleet
+  managers' sessions), 129 focus on an =ssh=. 56 of them are =WaitingForEvent=
+  with only a ControlMaster socket, and 31 with a TCP socket are =Network=.
+  The bundles came from an =ah= 0.6.17 recorder. On =origin/agents= 4e792f5b6a
+  the same reading follows from the code: =blocked_reading= returns =Network=
+  only for TCP sockets (=connecting_sockets=, =established_sockets=), and the
+  next rule (=readable_pipes=) matches the script pipe.
+
+* Expected
+
+  Not specified. Proposed: an =ssh= client whose wait is on its ControlMaster
+  socket is waiting on the network, the same as one with its own TCP
+  connection (§ "Network Hang Diagnosis (L3)"). It should read =Network=,
+  with evidence naming the master socket and the host, and the remediation
+  should be the network one ("check the remote host / the connection"), not
+  the pipe one. A Unix socket in general stays an event wait, since local IPC
+  uses it too. Only the =ssh= client, by its executable, and its
+  =ControlPath= socket are the network case.
+
+  This changes the label and the advice, not whether the command is
+  concluded. Whether a command that is waiting on a remote host counts as
+  working is a separate question for the operator
+  (=q-20261218T220115-5c403c=, AAH-AREQ3 counts only CPU time and file bytes).
+
+* Evidence
+
+  - Bundle =bd1ddfa6-bef9-481b-a2d2-a13ea251b343= (m4,
+    =~/dotfiles/.ah/diagnostics/2026-12-18/=): the tree, the =network= section
+    (one =Unix= socket, =remote= the =cm-…= path), the descriptors (0, 1 and 2
+    pipes, 3 the socket), the levels (L0 to L3 all =WaitingForEvent=), and the
+    evidence line about the pipe.
+  - The count above, made over the bundles' =process_tree=, =focus_pid= and
+    =network.sockets=.
+  - =crates/ah-hang-diag/src/macos/l0_basic.rs= =blocked_reading=, at
+    4e792f5b6a.
+
+* Related
+
+  - The operator's report of anti-halting false positives (2026-12-11); lane
+    =ah-fp= of =anti-halting-mgr=.
+  - [[file:2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org]]:
+    the takeovers these commands received in that session.

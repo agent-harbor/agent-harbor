@@ -87,7 +87,7 @@
     minutes. Observed (inferred from the cases above): an exit-130 completion
     first.
 
-* Further evidence: Linux, a session that was not resumed (traffic-index, 2026-11-06)
+** Further evidence: Linux, a session that was not resumed (traffic-index, 2026-11-06)
 
   Recorded by the =traffic-index= session on nixos-ci-bare-003 (Linux),
   Claude Code 2.1.312, =ah 0.6.16-dev (channel release)=, launched with
@@ -236,3 +236,94 @@
   =.ah-wrapped= program name was not recognised, so it was never released.
   It is released now. One part is still open: the classifier reads an idle
   async runtime's futex waits as a deadlock.
+
+* Amendment 2026-12-18: on current =agents= two causes remain, and each alone makes a backgrounded command foreground
+
+  Re-checked against =origin/agents= 4e792f5b6a (lane =ah-fp=, the
+  operator's question of 2026-12-11 about anti-halting false positives).
+  The 12-18 evidence (=anti-halting-mgr= on m4, exits 119 after about two
+  minutes) came from an =ah= 0.6.17 recorder, so it does not show today's
+  code; the two causes below were found in today's code and observed on
+  this host.
+
+  *Cause 1: the wording pin stops at 2.1.312.* =CLAUDE_CODE_BACKGROUND_REPORTS=
+  is still =("2.1.140", "2.1.312")=. The dev shell has pinned 2.1.322 since
+  cffd334524, the fleet runs 2.1.322 (m4's 12-18 trees show
+  =claude-code-2.1.322=), and the stream-tool capability record was
+  extended to 2.1.332 without this pin. So for 2.1.322 every
+  =run_in_background= command, and every command Claude Code backgrounds
+  at its own timeout, resolves as foreground.
+
+  *Cause 2: under the takeover transport the output file is not the
+  command's.* The shim starts =ah-command-relay= in the command's place; the
+  relay keeps the descriptors Claude Code gave it, forks a keeper, and the
+  keeper starts the shell on a pipe (=ah-command-relay= =stdio.rs=: "a
+  regular file becomes a pipe"). =BackgroundLaunch::names= compares the
+  reported file with descriptor 1 of the *shell* (=standard_output_is=),
+  which is that pipe. Measured on nixos-ci-bare-002 (Claude Code 2.1.322,
+  =ah= 0.6.26, this session's own =run_in_background= command
+  =sleep 300=): relay pid 2882788 fd 1 → =…/tasks/b7y51v3l6.output=, keeper
+  pid 2882798 fd 1 → =/dev/null=, shell fd 1 → =pipe:[79289072]=. A listing
+  that shows =/dev/null= on 0–2 and the file on descriptors 11 and 12 is the
+  keeper, which copies the agent's descriptors high (=keeper.rs= =plan=); the
+  relay above it still has the file on descriptor 1. The
+  takeover transport is installed for every Claude Code session
+  (=takeover_harness=), so this alone makes every backgrounded command
+  foreground, at any version.
+
+  With either cause, =ProcessTimeouts::resolve= sends the conclusion in-band
+  (=mode = "auto"=, Claude Code does not act during a foreground command),
+  and the relay accepts the takeover: a Bash-tool command whose standard
+  output is the task file is exactly the shape it takes over
+  (=check_claude_code_bash_tool=). In 2.1.322 a *foreground* Bash call's
+  standard output is a task file too (=…/tasks/bpi20zsi9.output=, observed),
+  so the relay cannot tell the two apart, and only the live monitor's
+  background report can.
+
+  *Seen again while fixing it* (same host and versions, 2026-12-19 00:14
+  EET): this session's =run_in_background= test run (=heavy-slot … just
+  test-rust-package-focused ah-agents …=, output redirected to a log) was
+  taken over about six minutes after it started, while it waited in
+  RunQuota's admission queue: =cmd-18f2788e81e83f71-66=, pid 3003141,
+  =CLASSIFICATION: unknown=. Claude Code reported the task "failed with exit
+  code 119"; the run kept going and wrote its result to the log. The same
+  session's =git log -S… -- issues/=, which Claude Code itself moved to the
+  background at its 120 s timeout ("Command did not complete within its
+  120s timeout and was moved to the background (ID: b2msyt4xi). Output is
+  being written to: …/tasks/b2msyt4xi.output"), was taken over afterwards
+  as well: =cmd-18f277fc8d43d062-2d=, pid 2824847,
+  =CLASSIFICATION: waiting_for_event=.
+
+  *Not reproduced on current code: Monitor-tool commands.* The relay
+  refuses them (=check_claude_code_bash_tool=: Claude Code's =Monitor= reads
+  its output "through pipes as it is written … never taken over") and runs
+  them in place. Observed: a =Monitor= =sleep 240= ran with
+  =AH_COMMAND_RELAY_IN_PLACE=1=, parent Claude Code, fd 1 a socket. Its stall
+  degrades to the queue. Whether a background command that only waits
+  should be concluded at all is an operator question
+  (=q-20261218T220115-5c403c=, promoted by =anti-halting-mgr= recommending
+  "not concluded"), not a defect against the current spec.
+
+  *Wording verified for 2.1.322.* The installed 2.1.312, 2.1.314, 2.1.316
+  and 2.1.322 builds carry the same templates ("…moved to the background
+  (ID: ${e}). Output is being written to: ${n}.", "Command running in
+  background with ID: …", "…after running for ${…}s. Output is being
+  written to: ${n}.", "…manually backgrounded by user with ID: …"). This
+  session's 2.1.322 reported both its timeout-backgrounded command and its
+  =run_in_background= command that way, each command's =AI_AGENT= being
+  =claude-code_2-1-322_agent=. 2.1.323–2.1.332 are not installed here and
+  stay unverified.
+
+  Fix (branch =ah-fp-bg-reports=): the pin moves to 2.1.322, and the output
+  file names a command when it is descriptor 1 of the command or of the
+  relay above it (at most the relay and its keeper; a parent that is not
+  the relay names nothing). Red test:
+  =test_a_claude_code_background_report_names_a_relayed_command_and_2_1_322=
+  (=crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=).
+
+  Still open after it: the next Claude Code release outside the pin brings
+  cause 1 back, and its cost is now a takeover, not a missed reminder. The
+  proposal above ("stop treating an unknown background status as
+  foreground once the takeover exists") and § "Interrupt only as a last
+  resort" (still ☐, so =resolve= has no =native_foreground_timeout=) are the
+  durable fixes; both change the spec and need an operator decision.

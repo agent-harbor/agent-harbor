@@ -68,6 +68,67 @@
      process is still making progress. If a timeout is kept, it should measure no progress
      (no CPU, no file or pipe activity), not wall time since the command was backgrounded.
 
+* Evidence
+
+** Observed again 2026-12-19: two working test runs killed by the 4 h timer
+
+  agent-harbor-cli 0.6.26, Claude Code 2.1.322, gpu-server-002, session
+  =a6fb5e19-6957-476d-8414-c80349f98c79= (lane =ah-fp=). Fleet config:
+  =[anti_halting.interactive_background] timeout = "4h"=. Times are local
+  (EET); the log lines are =~/.local/share/agent-harbor/agent-harbor.log=
+  (UTC).
+
+  Two =run_in_background= package test runs
+  (=build-slot.sh … -- just test-rust-package ah-hang-diag= and
+  =… ah-agents=), each waiting for a shared build slot, were concluded stalled
+  and taken over while they waited. Both were Claude Code background
+  commands, which should not have been taken over at all; that is
+  [[file:2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org]].
+  This issue's half: once taken over, each tree got its slot and then worked
+  for hours, and the timer killed it in the middle of that work, exactly 4 h
+  after the takeover.
+
+  | run          | takeover (command, pid)                        | class at takeover   | auto-terminated     |
+  |--------------+------------------------------------------------+---------------------+---------------------|
+  | ah-hang-diag | 12:40:21, =cmd-18f2a144b5097534-159=, 465511   | =waiting_for_event= | 16:40:21 (14:40:21Z) |
+  | ah-agents    | 13:39:40, =cmd-18f2a48205b98f4f-167=, 1597579  | =waiting_for_event= (=POLL=, =delivery=InBand=) | 17:39:42 (15:39:42Z) |
+
+  - Measured: both kills are =ah_background_proc::manager: auto-terminated an
+    expired taken-over background process tree … operation="cleanup_expired"=
+    followed by =live_anti_halting: auto-terminated a taken-over command left
+    without interaction for its interactive_background timeout=.
+  - Measured, the =ah-hang-diag= tree's written bytes (=bg_wchar=, 15–20 s
+    samples by anti-halting-mgr's recorder sampler,
+    =~/.local/state/anti-halting-mgr/recorder-diag/bg-episode-ah-fp-465511-124037/series.tsv=):
+    10.3 MB at 12:40:38, 5.0 GB at 13:00, 42 GB at 13:19, 67 GB at 13:40,
+    when the sampler's hour ended. Its log was still printing =Compiling …=
+    lines minutes before the kill. =wchar= counts pipe writes as well as
+    file writes; at the takeover it grew about 45 KB/s, while the run was
+    still queued.
+  - Measured: the =ah-agents= run was executing its tests when it was killed
+    (1448 of 2397 run; its log ends "Cancelling due to signal: 1 test still
+    running").
+  - Measured: between the takeover and the kill, the monitor re-diagnosed
+    each command every 30 min ("a concluded command is still running;
+    reminded") with categories =LOCK=, =POLL= and =????= while it compiled,
+    and none of those re-diagnoses counted the tree's CPU or writes as
+    progress.
+
+  Spec check: § "Implementation" (the manager's watchdog "terminates a tree
+  left without interaction for =[anti_halting.interactive_background]
+  timeout=") makes the timer interaction-based, so the kill follows that
+  paragraph as written. AAH-AREQ3 says a tree that gains CPU time or writes
+  file bytes is never concluded hung. The two disagree for a taken-over tree
+  that works on its own; this issue's Expected item 2 proposes the
+  progress-based reading, and the owner has not decided it.
+
+* Related
+
+  - [[file:2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org]]:
+    why these background commands were taken over in the first place.
+  - specs/Agent-Anti-Halting.md AAH-AREQ3; § "Implementation" (the
+    watchdog); =[anti_halting.interactive_background]=.
+
 * Why this matters for the fleet
 
   The fleet's agents are Claude Code sessions in ah-lite. They cannot tell a killed build from

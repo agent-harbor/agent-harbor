@@ -1,0 +1,45 @@
+#+TITLE: =sac_m14_codex_tiers= fails when the installed Codex 0.177.3 lists a model its recorded catalog lacks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ 4e792f5b6a (origin/agents); gpu-server-002; installed =codex-cli 0.177.3= (=/nix/store/0riicvdnsyiz9rv24ghncql5h37m2x7p-codex-0.177.3=)
+  :area: crates/ah-agents/tests/agent_config_sac_m14.rs; the recorded Codex model catalogs
+  :END:
+
+* Observed
+
+  =just test-rust-package ah-agents sac_m14_codex_tiers= fails on the base
+  commit and with lane =ah-fp='s change alike:
+
+  #+begin_example
+  thread 'sac_m14_codex_tiers' panicked at crates/ah-agents/tests/agent_config_sac_m14.rs:103:13:
+  the recorded catalog of Codex 0.177.3 differs from the installed binary's: recorded {"codex-auto-review", …
+  #+end_example
+
+  The installed 0.177.3 reports 15 catalog slugs and the recorded catalog 14.
+  The difference is one slug, present only in the installed binary's list:
+  =gpt-6.3-astra=. Nothing is missing from the installed list.
+
+* Expected
+
+  Not specified. Proposed: the test compares a recorded catalog with the
+  catalog of the same Codex version. Either the record is refreshed when the
+  vendor's 0.177.3 catalog gains a model, or the test reads a catalog that
+  cannot change under a fixed version. Not established here: whether
+  =gpt-6.3-astra= comes from the binary itself or from a model list Codex
+  caches from the network, which would make the test depend on the host's
+  cache.
+
+* Evidence
+
+  - The test log, =target/test-logs/ah-agents-sac-m14/sac_m14_codex_tiers-*.log=
+    (gpu-server-002, 2026-12-19): "installed Codex 0.177.3: … (15 catalog
+    slugs)", followed by the panic above.
+  - Base run: 4e792f5b6a with no local crate changes, the same failure
+    (lane =ah-fp=, 2026-12-19 22:0x EET).
+
+* Related
+
+  - [[file:2026-12-10-openai-codex-cli-spec-says-ah-discovers-codex-models-from-the-openai-models-api-but-ah-agent-models-never-calls-it.org]]

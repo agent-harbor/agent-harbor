@@ -1,0 +1,44 @@
+#+TITLE: =test_muse_snapshot_hook_fires_after_tool_use= sees no post-tool-use snapshot run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ 4e792f5b6a (origin/agents); gpu-server-002
+  :area: crates/ah-agents/src/muse.rs (tests); the =ah-snapshot= plugin's =post-tool-use-snapshot= hook
+  :END:
+
+* Observed
+
+  =just test-rust-package ah-agents test_muse_snapshot_hook_fires_after_tool_use=
+  fails on the base commit and with lane =ah-fp='s change alike:
+
+  #+begin_example
+  thread 'muse::tests::test_muse_snapshot_hook_fires_after_tool_use' panicked at crates/ah-agents/src/muse.rs:2561:13:
+  one completed plugin:ah-snapshot:post-tool-use-snapshot hook run: []
+  #+end_example
+
+  The test's log lists no snapshot invocation at all ("── snapshot
+  invocations ── / snapshot" with nothing after it).
+
+* Expected
+
+  The test's own assertion: one completed run of the =ah-snapshot= plugin's
+  =post-tool-use-snapshot= hook after the scripted tool use.
+
+  Cause not established. First suspect: the test ran inside an Agent Harbor
+  session (Claude Code under =ah= 0.6.26), whose command-trace shim was in the
+  environment. =spawn_injects_shim_and_redirect_env= fails in the same run
+  for that reason ([[file:2026-11-13-spawn-injects-shim-and-redirect-env-fails-when-the-test-runs-under-a-host-command-trace-shim.org]]).
+  A run outside any session would separate the two.
+
+* Evidence
+
+  - The test log under the run's =.aht-*/run-*/ah-agents-muse-test-logs/=
+    (gpu-server-002, 2026-12-19), its "FAILURE" line as quoted.
+  - Base run: 4e792f5b6a with no local crate changes, the same failure
+    (lane =ah-fp=, 2026-12-19 22:0x EET).
+
+* Related
+
+  - [[file:2026-11-13-spawn-injects-shim-and-redirect-env-fails-when-the-test-runs-under-a-host-command-trace-shim.org]]
