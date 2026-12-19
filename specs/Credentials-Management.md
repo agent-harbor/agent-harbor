@@ -1842,16 +1842,26 @@ FC10 covers.
      nothing else (no body, no message, no credential). Every local launch's selection first
      imports markers, walking the store's own launch records (never the capture root, so a marker
      another store's launch made is never touched): for each record it reads the marker in the
-     record's capture directory, if any. A marker is at most 1 KiB, parsed strictly, and honoured
-     only when it names the account id its launch record names; it is then recorded as above and
-     removed, the whole import under the file's lock, so each marker is consumed once. A marker
-     that is oversized, malformed or names another account is removed with a warning and records
-     nothing. A launch record whose capture directory no longer exists (it expired) is removed.
+     record's capture directory, if any. The marker is read through the file it opens, never by
+     path: the capture directory is opened without following a symbolic link, the marker is
+     opened through it without following one and without blocking (a FIFO in its place never
+     holds the import), checked to be a regular file on the opened descriptor, read up to 1 KiB
+     and one byte, and removed through the directory's handle. A marker is parsed strictly and
+     honoured only when it names the account id its launch record names; it is then recorded as
+     above and removed, the whole import under the file's lock, so each marker is consumed once. A
+     marker that is a symbolic link, not a regular file, oversized, malformed or names another
+     account is removed with a warning and records nothing. A launch record whose capture directory no longer exists (it expired) is removed.
    - **Accepted residual.** An agent inside the sandbox can write its own capture directory, so it
      can forge a marker. Since a marker counts only for the account its session was launched with,
      a forged one can at worst exclude that session's own account until it is verified again
      (rule 4); it can never exclude another account or touch a credential. A daemon ingest route
      for refusals, which the agent could not forge, is a follow-up.
+   - **Known residual of the provider check.** What makes an answer the account's provider's is
+     the proxy's classification of the request as one of the agent's inference requests on a host
+     its routes intercept. A launch whose route sends inference to a custom backend or a gateway
+     therefore records a refusal that backend answers with the provider's message. The sandboxed
+     path is covered by unit tests of the marker, the launch record and the proxy's writing, not
+     by an end-to-end sandboxed launch.
 2. **Selection excludes a refused account.** A local launch treats an account that has a refusal
    record in either file of its store (`launch-account-health.json`, or the remote proxy's
    `account-health.json` when this host serves it) as not usable. This covers the implicit choice
