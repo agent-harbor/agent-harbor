@@ -2201,6 +2201,9 @@ enum RecordedBranches {
 /// root reads none: root's own catalog is not the one that records the
 /// branches the snapshots daemon created for users.
 async fn recorded_branches() -> RecordedBranches {
+    // Windows has no root user, and its snapshots daemon does not record
+    // branches in another user's catalog.
+    #[cfg(unix)]
     if nix::unistd::geteuid().is_root() {
         tracing::warn!(
             "ah gc zfs-snapshots: running as root, which owns no user's branch catalog; \
@@ -4589,6 +4592,23 @@ mod zfs_gc_tests {
     #[cfg(unix)]
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Set a directory's modification time. Windows opens a directory only
+    /// with backup semantics, and sets its times only through a handle with
+    /// write access; Unix sets them through any handle.
+    fn set_dir_modified(dir: &std::path::Path, time: SystemTime) {
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+        };
+        #[cfg(not(windows))]
+        let handle = std::fs::File::open(dir);
+        handle.unwrap().set_modified(time).unwrap();
+    }
+
     /// One scripted answer to a `clones` query.
     type ClonesAnswer = std::result::Result<Vec<String>, String>;
 
@@ -5510,10 +5530,7 @@ exit 1
         let stale_dir = root.join(zfs_clone_mount_component("pool/stale-ah_clone_ah_2"));
         std::fs::create_dir_all(&fresh_dir).unwrap();
         std::fs::create_dir_all(&stale_dir).unwrap();
-        std::fs::File::open(&stale_dir)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
+        set_dir_modified(&stale_dir, SystemTime::now() - Duration::from_secs(3600));
 
         let reclaimed =
             sweep_orphaned_temporary_zfs_mountpoints_in(root, &[], ZFS_ORPHAN_MOUNTPOINT_MIN_AGE);
@@ -5544,7 +5561,7 @@ exit 1
         std::fs::create_dir_all(&orphan_dir).unwrap();
         let stale = SystemTime::now() - Duration::from_secs(3600);
         for dir in [&live_dir, &orphan_dir] {
-            std::fs::File::open(dir).unwrap().set_modified(stale).unwrap();
+            set_dir_modified(dir, stale);
         }
 
         let report = run_zfs_snapshot_gc(&default_zfs_gc_args(true), &runner).unwrap();

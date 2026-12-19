@@ -10,6 +10,10 @@
 //! TPM backend is tested against a software TPM in `decision_tpm.rs`.
 //!
 //! Run: `cargo nextest run -p ah-key-custody --test decision_keys`
+//!
+//! Unix only: on Windows the store refuses to start (its unit test
+//! `the_decision_key_store_refuses_to_start_on_windows`).
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

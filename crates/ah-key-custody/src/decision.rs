@@ -119,7 +119,28 @@ pub struct DecisionService {
 
 impl DecisionService {
     /// A service keeping its key files in `dir` (created `0700` if missing).
+    ///
+    /// On Windows it refuses to start ([`unsupported_on_this_platform`])
+    /// until owner-only protection of its key files exists there; the store
+    /// itself is retired (LAC-M7).
     pub fn new(
+        dir: &Path,
+        tpm: Box<dyn DecisionTpm>,
+        person: Box<dyn PersonCheck>,
+    ) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, tpm, person);
+            Err(unsupported_on_this_platform())
+        }
+        #[cfg(unix)]
+        {
+            Self::new_owner_only(dir, tpm, person)
+        }
+    }
+
+    #[cfg(unix)]
+    fn new_owner_only(
         dir: &Path,
         tpm: Box<dyn DecisionTpm>,
         person: Box<dyn PersonCheck>,
@@ -277,9 +298,31 @@ fn decode_key(text: &str) -> Option<StoredDecisionKey> {
     ))
 }
 
+/// The message of the error the decision key store refuses to start with on
+/// Windows.
+pub const UNSUPPORTED_ON_THIS_PLATFORM: &str =
+    "the decision key store is not supported on Windows yet";
+
+/// The error, of kind [`io::ErrorKind::Unsupported`], that the decision key
+/// store refuses with on Windows ([`UNSUPPORTED_ON_THIS_PLATFORM`]).
+pub fn unsupported_on_this_platform() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED_ON_THIS_PLATFORM)
+}
+
+/// Write `text` to `path` as a new `0600` file, refusing one that exists:
+/// written to a temporary file in `dir`, then hard-linked into place, which
+/// fails when `path` exists. Refuses on Windows
+/// ([`unsupported_on_this_platform`]).
+#[cfg(not(unix))]
+pub(crate) fn write_new(dir: &Path, path: &Path, text: &[u8]) -> io::Result<()> {
+    let _ = (dir, path, text);
+    Err(unsupported_on_this_platform())
+}
+
 /// Write `text` to `path` as a new `0600` file, refusing one that exists:
 /// written to a temporary file in `dir`, then hard-linked into place, which
 /// fails when `path` exists.
+#[cfg(unix)]
 pub(crate) fn write_new(dir: &Path, path: &Path, text: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -330,4 +373,63 @@ pub fn no_decision_service() -> Response {
         RefusalCode::NoTpm,
         "this custodian holds no decision keys (APR-AREQ14)",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A TPM and a polkit that are never reached: the service refuses
+    /// before it would use either.
+    struct Unreached;
+
+    impl DecisionTpm for Unreached {
+        fn create(&self) -> Result<StoredDecisionKey, Refusal> {
+            unreachable!("the decision key store refused to start")
+        }
+        fn sign(&self, _: &StoredDecisionKey, _: &[u8; 32]) -> Result<[u8; 64], Refusal> {
+            unreachable!("the decision key store refused to start")
+        }
+    }
+
+    impl PersonCheck for Unreached {
+        fn confirm(&self, _: i32, _: &str) -> Result<(), Refusal> {
+            unreachable!("the decision key store refused to start")
+        }
+    }
+
+    /// On Windows the store refuses to start, by name, and creates no key
+    /// directory or key file.
+    #[cfg(windows)]
+    #[test]
+    fn the_decision_key_store_refuses_to_start_on_windows() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("decision-keys");
+        let refused = DecisionService::new(&dir, Box::new(Unreached), Box::new(Unreached))
+            .err()
+            .expect("the store must refuse on Windows");
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(refused.to_string(), UNSUPPORTED_ON_THIS_PLATFORM);
+        assert!(
+            !dir.exists(),
+            "a refused store must create no key directory"
+        );
+        let written = write_new(parent.path(), &parent.path().join("key"), b"secret")
+            .expect_err("no key file may be written on Windows");
+        assert_eq!(written.kind(), io::ErrorKind::Unsupported);
+        assert!(!parent.path().join("key").exists());
+    }
+
+    /// On Unix the store starts and keeps its key directory `0700`.
+    #[cfg(unix)]
+    #[test]
+    fn the_decision_key_store_keeps_its_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("decision-keys");
+        DecisionService::new(&dir, Box::new(Unreached), Box::new(Unreached))
+            .expect("the store starts");
+        let mode = std::fs::metadata(&dir).expect("key directory").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 }

@@ -798,7 +798,10 @@ mod tests {
     #[test]
     fn claude_code_acp_starts_with_the_agreed_command_line() {
         let args = starter(ManagerAcpAgentKind::ClaudeCodeAcp).args("m-1");
-        let feed = r#"{"role":"host","state_dir":"/var/lib/ah/manager-acp-host/m-1"}"#;
+        // The state directory is joined with the host's separator.
+        let state_dir = std::path::Path::new("/var/lib/ah/manager-acp-host").join("m-1");
+        let feed = serde_json::json!({"role": "host", "state_dir": state_dir}).to_string();
+        let feed = feed.as_str();
         assert_eq!(
             args,
             [
@@ -851,14 +854,14 @@ mod tests {
         let at = args.iter().position(|arg| arg == "--acp-agent-cmd").expect("command");
         let command = AcpLaunchCommand::from_command_string(&args[at + 1]).expect("parses");
         assert_eq!(command.binary, std::path::Path::new("agy"));
+        // Joined with the host's separator.
+        let log = std::path::Path::new("/var/log/ah/manager-acp-host")
+            .join("m-4.agy.log")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             command.args,
-            [
-                "acp",
-                "--disable-telemetry",
-                "--log-file",
-                "/var/log/ah/manager-acp-host/m-4.agy.log"
-            ]
+            ["acp", "--disable-telemetry", "--log-file", log.as_str()]
         );
         assert_eq!(
             agy.agy_log("m-4"),
@@ -991,6 +994,8 @@ mod tests {
     /// stdin with an `initialize`-shaped result carrying the request's id:
     /// enough for the host to start and stop a process. A real agent would
     /// need a provider; what is tested is the launch's own bookkeeping.
+    // Unix only: the stand-in is a `/bin/sh` script.
+    #[cfg(unix)]
     fn answering_ah(dir: &Path) -> PathBuf {
         let ah = dir.join("ah");
         std::fs::write(
@@ -1011,6 +1016,7 @@ mod tests {
     /// A claude-code-acp process's feed state directory is made for it and
     /// removed once it has stopped (`specs/Manager-Agent.md` § The long-lived
     /// ACP agent host, "The wrapper's role").
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stopped_process_leaves_no_feed_state() {
         let dir = tempfile::tempdir().expect("tempdir");
