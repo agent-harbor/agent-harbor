@@ -550,6 +550,7 @@ class CallServer:
             warm["opening"] = "preparing" if chosen is not None and chosen.kind == "cascade" else "none"
             await self._tell(ring, {"type": "warming", "state": "preparing", "talker": ring.talker,
                                     "opening": warm["opening"]})
+        parts = None
         try:
             parts = await self.parts_factory(ring.kind, brief, ring.talker)
             parts.warm = warm
@@ -570,8 +571,15 @@ class CallServer:
             if announce or opening is not None:
                 await self._prepare_opening(ring, parts, warm, t0, note=opening)
             return parts
-        except Exception as e:
-            warm["error"] = f"{type(e).__name__}: {e}"[:300]
+        except BaseException as e:
+            if not isinstance(e, asyncio.CancelledError):
+                warm["error"] = f"{type(e).__name__}: {e}"[:300]
+            # Parts the factory made and nobody will get: a preparation released while it
+            # warmed (the user went back, the ring ended) or one that failed after the talker
+            # connected. A prepared talker holds a talker session until it is closed.
+            if parts is not None:
+                with contextlib.suppress(Exception):
+                    await parts.close()
             raise
         finally:
             warm["secs"] = round(time.monotonic() - t0, 3)
