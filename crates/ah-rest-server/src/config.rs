@@ -551,6 +551,12 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
+    /// The user configuration layer this server reads for its own user
+    /// (`crate::captcha_ledger::resolve_provider`: the user's own captcha
+    /// cap); `None` discovers it as every command does. An embedder that
+    /// serves another user's daemon names that user's file.
+    pub user_config_path: Option<std::path::PathBuf>,
+
     /// SDS5: the address of the token-only session listener, when the
     /// embedder binds and serves it itself (`ah daemon` through
     /// `BoundServer::with_session_listener`, `ah acp` through
@@ -566,6 +572,14 @@ pub struct ServerConfig {
     /// it to loopback or a network only the metrics collector reaches
     /// (`specs/CLI/server.md` `--metrics-listen`, HHP-M1).
     pub metrics_listen: Option<SocketAddr>,
+
+    /// The `component` label of the `ah_build_info` series this server
+    /// serves at `GET /metrics` on its own REST listener; `None` (the
+    /// default) serves no such route. The per-user daemon sets `daemon`, so
+    /// a collector on the same host reads which build it runs without a
+    /// listener of its own (`specs/Versioning-Strategy.md` § Build info
+    /// metric). The response is the one series and carries no credential.
+    pub build_info_component: Option<&'static str>,
 
     /// Path to SQLite database
     pub database_path: String,
@@ -1772,8 +1786,10 @@ impl Default for ServerConfig {
             DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
+            user_config_path: None,
             session_listener_addr: None,
             metrics_listen: None,
+            build_info_component: None,
             database_path,
             single_owner_postgres: false,
             replica: None,

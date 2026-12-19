@@ -100,6 +100,15 @@
   (both runs targeted the same Schema v2 =default= profile) or the code path
   that reached the Keychain.
 
+  Seen again on 2026-12-16 on m1-mini, installed =ah= 0.6.26-dev, from an
+  ssh login (=security show-keychain-info= answers "User interaction is not
+  allowed"). =ah browser-profiles import-cookies --profile <new profile>
+  --from "Chrome:Profile 1" --services chatgpt --non-interactive= exited 0
+  with "Imported 26 cookies (0 skipped)" and the same warning for all 26.
+  The target store held each value empty with a =v10= blob
+  (=encrypted_value= starting =763130=). =chatgpt.com/codex= in that profile
+  redirected to =/auth/login=. The profile was deleted afterwards.
+
 * Expected
 
   - =specs/Agent-Browsers/Agent-Browser-Profiles.md=, "Cookie Encryption and

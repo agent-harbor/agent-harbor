@@ -5961,6 +5961,408 @@
         "null"
       ]
     },
+    "inbound_policy": {
+      "default": null,
+      "items": {
+        "additionalProperties": false,
+        "description": "`[[inbound_policy]]`: one policy.",
+        "properties": {
+          "match": {
+            "additionalProperties": false,
+            "default": {},
+            "description": "The match dimensions; each left out is a wildcard.",
+            "properties": {
+              "binding_state": {
+                "description": "`bound_user`, `bound_room` or `unbound`.",
+                "enum": [
+                  "bound_user",
+                  "bound_room",
+                  "unbound"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "channel_type": {
+                "description": "The adapter class (`email`, `slack`, `telegram`, `github`, `voice`, ...).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "conversation_kind": {
+                "description": "`private`, `room` or `project_feed`.",
+                "enum": [
+                  "private",
+                  "room",
+                  "project_feed"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "endpoint": {
+                "description": "Voice only: a paired voice endpoint's id.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "grant_tier": {
+                "description": "The sender's highest matching org-context request category, or `none`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "input_mode": {
+                "description": "Voice only: `explicit` or `ambient`.",
+                "enum": [
+                  "explicit",
+                  "ambient"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "install_id": {
+                "description": "A specific `chat_org_installs` row.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "message_kind": {
+                "description": "`new_task`, `follow_up`, `feedback_answer` or `conversation`.",
+                "enum": [
+                  "new_task",
+                  "follow_up",
+                  "feedback_answer",
+                  "conversation"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "speaker_state": {
+                "description": "Voice only: `verified:<speaker>` or `unverified`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "name": {
+            "description": "The policy's name, unique within the organization.",
+            "type": "string"
+          },
+          "priority": {
+            "default": 0,
+            "description": "The tiebreaker between equally specific matches; higher wins.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "template": {
+            "additionalProperties": false,
+            "default": {},
+            "description": "The session template.",
+            "properties": {
+              "caps": {
+                "additionalProperties": false,
+                "description": "The session's limits.",
+                "properties": {
+                  "max_ahr_mb": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "max_budget_usd": {
+                    "format": "double",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "max_concurrent_per_source": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "max_wall_clock_minutes": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "consent_boundary": {
+                "description": "The `--auto-answer` categories permitted.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "credential_scope": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "description": "`credential_scope`'s keywords.",
+                        "oneOf": [
+                          {
+                            "description": "The workspace's own credential setting.",
+                            "enum": [
+                              "workspace_default"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "description": "Voice only: the entries the voice app's install grant lists.",
+                            "enum": [
+                              "install_grant"
+                            ],
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    ],
+                    "description": "`credential_scope`: entry names, or a keyword."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The credential-store entries the session may be given."
+              },
+              "delivery_rights": {
+                "anyOf": [
+                  {
+                    "description": "`delivery_rights`: a monotonic ladder, lowest first.",
+                    "oneOf": [
+                      {
+                        "description": "Respond in the channel.",
+                        "enum": [
+                          "reply_only"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Post summaries and links.",
+                        "enum": [
+                          "report"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Push branches and open pull requests.",
+                        "enum": [
+                          "push"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Merge.",
+                        "enum": [
+                          "merge"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How far the session's output may reach."
+              },
+              "egress_policy": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "description": "The keyword `\"workspace_default\"`, as a value of its own.",
+                        "enum": [
+                          "workspace_default"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "`egress_policy`. Left out, `model_provider` is `true` and `hosts` empty: the model provider only.",
+                        "properties": {
+                          "hosts": {
+                            "description": "Other hosts it may reach: `host.example` or `*.example`.",
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          },
+                          "model_provider": {
+                            "description": "Whether the session may reach its model provider (through its LLM proxy).",
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          }
+                        },
+                        "type": "object"
+                      }
+                    ],
+                    "description": "A field that is either its own value or `\"workspace_default\"`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session's network allowlist."
+              },
+              "executor_selector": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "description": "The keyword `\"workspace_default\"`, as a value of its own.",
+                        "enum": [
+                          "workspace_default"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "`executor_selector`.",
+                        "properties": {
+                          "pool": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "tags": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          }
+                        },
+                        "type": "object"
+                      }
+                    ],
+                    "description": "A field that is either its own value or `\"workspace_default\"`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The executor pool and tags the session may run on."
+              },
+              "manager_involvement": {
+                "anyOf": [
+                  {
+                    "description": "`manager_involvement`.",
+                    "oneOf": [
+                      {
+                        "description": "The Manager Agent triages the message first.",
+                        "enum": [
+                          "triage"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The session launches directly.",
+                        "enum": [
+                          "direct"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Whether the Manager Agent triages the message first."
+              },
+              "sandbox_profile": {
+                "description": "A sandbox profile's name, or `\"workspace_default\"`; `\"disabled\"` is refused.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "starting_point": {
+                "description": "A starting point's name, or `\"workspace_default\"`; refused with `workspace: \"none\"`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "description": "A workspace id, `\"none\"` (a conversation-only session) or `\"bound\"` (the workspace the conversation is bound to).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace_access": {
+                "description": "How the session may use the workspace; left out, read-only.",
+                "enum": [
+                  "read_only",
+                  "read_write"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "intents": {
       "additionalProperties": false,
       "description": "Minimal intents section for schema generation (mirrors `ah_config_types::intents::IntentsConfig`, field for field and with the same descriptions). Its one key is security-critical (`Ladder`).",
@@ -5999,6 +6401,22 @@
           },
           "type": [
             "object",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "l10n": {
+      "additionalProperties": false,
+      "description": "`[l10n]` (specs/Localization.md § Catalog providers).",
+      "properties": {
+        "dir": {
+          "type": [
+            "string",
             "null"
           ]
         }
@@ -6162,6 +6580,13 @@
       },
       "type": [
         "object",
+        "null"
+      ]
+    },
+    "locale": {
+      "description": "The interface language: a BCP 47 tag or `auto` (specs/Localization.md).",
+      "type": [
+        "string",
         "null"
       ]
     },

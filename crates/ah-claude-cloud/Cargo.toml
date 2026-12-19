@@ -16,12 +16,17 @@ repository.workspace = true
 # refreshes a login (CLD-AREQ6, CLD-AREQ13).
 
 [dependencies]
+# The service-neutral states and watcher (CENV-M4), re-exported as
+# `state::{CloudState, …}` and `watch`.
+ah-cloud-sessions = { workspace = true }
 # The per-account records of the CLD-M3 launcher (preflight results, usage
 # readings) and the secret patterns their text is fitted against.
 ah-domain-types = { workspace = true }
 # Child processes (git, `claude` probes) are read through it, never std's
 # `Command::output` (clippy.toml, #681).
 ah-process-output = { workspace = true }
+# The `CloudService` trait's async methods (object-safe, `dyn CloudService`).
+async-trait = { workspace = true }
 # `created_at` / `last_event_at` are RFC 3339 strings; the registry stores ms.
 chrono = { workspace = true }
 # The default config dir is `~/.claude`.

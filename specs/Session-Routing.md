@@ -1,7 +1,5 @@
 # Session Routing: Which Hub Gets a Session
 
-<!-- cspell:ignore omnibox -->
-
 > **Status:** ☐ Planned. Operator decisions of 2026-11-04. Implementation plan:
 > [2026-11-04-Session-Routing.milestones.org](../milestones/2026-11-04-Session-Routing.milestones.org).
 > It replaces "each upstream server this machine is connected to" in
@@ -59,8 +57,8 @@ Operator decision, 2026-11-04: a direct launcher (`ah claude` and the other
 [`ah <agent>`](CLI/direct-launchers.md) commands) launches the third-party
 agent directly and does none of this "manager" machinery unless it is
 launched with a manager role. The routing agent serves the composers that
-hand work to a manager: the GUI and TUI launchers, the CodeTracer omnibox,
-and launches with a manager role.
+hand work to a manager: the GUI and TUI launchers, the composer of a
+front-end built on Agent Harbor, and launches with a manager role.
 
 - _Rationale:_ the user states the work in the prompt; a person should not
   have to name a hub for every session, while a direct launch stays as direct
@@ -129,8 +127,8 @@ The routing agent runs on this machine, on the cheapest tier the operator
 configures ([Task-Orchestration-SDK.md](Task-Orchestration-SDK.md) tiers),
 as a one-shot selection, not a session of its own. What context besides the
 opening prompt it is given is each composer's: there is no general rule
-(operator decision, 2026-11-04). The CodeTracer omnibox, for one, adds a short
-description of what is on screen. Whatever it is given, the prompt that
+(operator decision, 2026-11-04). A front-end's composer may, for example, add a
+short description of what is on screen. Whatever it is given, the prompt that
 reaches the hub and the session's agent is the one the user typed.
 
 ### What a hub contributes
@@ -178,11 +176,10 @@ Serves SR-AREQ1, SR-AREQ2 and SR-AREQ4. Key events in the conventions of
 The routing agent's input and answer are never logged (the prompt is the
 user's free text).
 
-## Relation to the CodeTracer composer
+## Relation to front-end composers
 
-CodeTracer specifies a routing agent of the same shape for its omnibox:
-it enriches an instruction with a short description of what is on screen, picks one of three local targets (a UI-action agent, the window's
-active session, or Agent Harbor's manager agent), cites on-screen context only
-when relevant, and shows its decision so the operator can redirect it. When
-it hands work to Agent Harbor's manager agent, hub selection is this
-specification's.
+A front-end built on Agent Harbor may choose, in its own composer, where an
+instruction goes before Agent Harbor sees it: to one of its own targets, or
+to Agent Harbor's manager agent. That choice, and the context the front-end
+adds to it, are the front-end's to specify. Once an instruction is handed to
+Agent Harbor's manager agent, hub selection is this specification's.

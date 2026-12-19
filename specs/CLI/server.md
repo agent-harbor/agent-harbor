@@ -2583,7 +2583,7 @@ The `ah sandbox` command provides a seamless workflow for launching a process (e
 **Integration Points:**
 
 - **FS Snapshots**: Leverages the `ah-fs-snapshots-daemon` for sudo-less privileged operations
-- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md)
+- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Linux.md)
 - **TUI Dashboard**: Provides the interactive interface described in [TUI-PRD.md](../TUI-PRD.md)
 - **Security Model**: Maximum isolation by default with explicit opt-in for additional capabilities
 
@@ -2628,7 +2628,7 @@ See also: Local-Sandboxing-on-Linux.md for detailed semantics.
 > **Status: provisional / unverified.** This command exists in the
 > spec only. The injection mechanisms it relies on (`ptrace`
 > syscall interpose, `LD_PRELOAD` re-exec, PATH-wrap shim) and the
-> per-provider permission posture (Codex Cloud / Jules / GitHub
+> per-provider permission posture (Codex Cloud / Antigravity / GitHub
 > Coding Agent / Claude.ai Code / Cursor) have not been validated
 > end-to-end against any real provider sandbox. Operators MUST
 > NOT depend on it for production observability of managed-agent
@@ -2656,7 +2656,7 @@ DESCRIPTION
   lives in the attached parent, not in this CLI.
 
   Intended ONLY for invocation by agent processes running inside
-  a managed-agent sandbox (Class 3 executor; Codex Cloud / Jules
+  a managed-agent sandbox (Class 3 executor; Codex Cloud / Antigravity
   / GitHub Coding Agent / Claude.ai Code / Cursor hosted agents).
   Humans operating the CLI directly should not invoke this — for
   observing agent runs the user controls themselves, use
@@ -2969,7 +2969,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
    - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt` and no `--model`, runs no viewer and forwards no session events: the caller records the session from the ACP stream, and chooses each session's model itself (`session/set_model`), since `ah` opens no session to apply one to. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt` or `--model`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
-   - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
+   - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context. With a terminal, the session is shown in a pinned window ([TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager), TWK-AREQ2), its first view chosen by `--agent-ui-style`.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:
      - `--output-format`: Controls both TUI style and serialization format

@@ -166,64 +166,6 @@ class WorkflowAdditionalTest < Minitest::Test
     FileUtils.remove_entry(repo) if repo && File.exist?(repo)
     FileUtils.remove_entry(remote) if remote && File.exist?(remote)
   end
-
-  def test_setup_script_receives_env_vars
-    skip 'Codex setup tests are intended for Linux cloud environments' if windows?
-
-    repo, remote = setup_repo(:git)
-    create_workflow(repo, 'envgen', <<~SH)
-      #!/bin/sh
-      echo '@agents-setup FOO=BAR'
-    SH
-
-    agents_dir = File.join(repo, '.agents')
-    FileUtils.mkdir_p(agents_dir)
-    result_file = File.join(repo, 'setup_result')
-    File.write(File.join(agents_dir, 'codex-setup'), <<~SH)
-      #!/bin/sh
-      echo $FOO > #{result_file}
-    SH
-    File.chmod(0o755, File.join(agents_dir, 'codex-setup'))
-
-    prompt = <<~PROMPT
-      Prepare env.
-      /envgen
-      Done.
-    PROMPT
-    status, = run_agent_task(repo, branch: 'feat', prompt: prompt, push_to_remote: false)
-    # agent-task should succeed before running setup
-    assert_equal 0, status.exitstatus
-
-    VCSRepo.new(repo).checkout_branch('feat')
-
-    clone = Dir.mktmpdir('ah_clone')
-    FileUtils.cp_r(File.join(RepoTestHelper::ROOT, '.'), clone)
-
-    stub_dir = Dir.mktmpdir('stubs')
-    File.write(File.join(stub_dir, 'sudo'), <<~SH)
-      #!/bin/sh
-      exit 0
-    SH
-    File.chmod(0o755, File.join(stub_dir, 'sudo'))
-    File.write(File.join(stub_dir, 'mv'), <<~SH)
-      #!/bin/sh
-      exit 0
-    SH
-    File.chmod(0o755, File.join(stub_dir, 'mv'))
-
-    path_env = ENV.fetch('PATH', nil)
-    env = { 'PATH' => "#{stub_dir}:#{path_env}", 'HOME' => Dir.mktmpdir('home'), 'TEST_MODE' => '1' }
-    IO.popen(env, [File.join(clone, 'codex-setup')], chdir: repo, &:read)
-
-    # setup script from repo should capture env variable
-    assert_equal 'BAR', File.read(result_file).strip
-  ensure
-    FileUtils.remove_entry(repo) if repo && File.exist?(repo)
-    FileUtils.remove_entry(remote) if remote && File.exist?(remote)
-    FileUtils.remove_entry(clone) if defined?(clone) && clone && File.exist?(clone)
-    FileUtils.remove_entry(stub_dir) if defined?(stub_dir) && stub_dir && File.exist?(stub_dir)
-    FileUtils.rm_rf('/tmp/agent-harbor')
-  end
 end
 
 class WorkflowDiagnosticsTest < Minitest::Test

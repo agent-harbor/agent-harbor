@@ -1,0 +1,104 @@
+#+TITLE: The root test snapshots daemon gives the developer root through its socket API: a FUSE mount request chowns any directory, and a symlinked FUSE runtime directory is chowned
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 646a67ed1d (branch ahfix-b/sec-dev-sudoers, with its uncommitted F1-F8 fixes)
+  :area: crates/ah-fs-snapshots-daemon (server.rs, fuse_manager.rs, main.rs), scripts/manage-agent-iteration-sudoers.sh
+  :kind: security
+  :severity: high
+  :source: review-ahfix-b-sec-dev-sudoers-delta, finding D1 (pre-existing; read from the code, not reproduced)
+  :fixed_by: ahfix-e fsdaemon local-root unit (audit #349, #351, #361, #362), landing via cloud-land-4b
+  :END:
+
+* Observed
+
+  The agent-iteration sudoers drop-in lets any process running as the
+  developer run =sudo -n /usr/local/libexec/agent-harbor/iteration-<id>/ah-iteration-daemon start=
+  without a password. The ahfix-b/sec-dev-sudoers fixes make the *scripts*
+  that wrapper runs safe: root keeps its records in
+  =/run/agentharborfsd-iteration/<id>/=, does every step on a developer path
+  as the developer, and signals only the installed daemon binary's root
+  process. But the *root daemon* those scripts start is itself a
+  passwordless root grant, because the developer can reach its socket (it is
+  chowned to the owner of the socket's parent directory, mode 0660,
+  =server.rs:174-186=, =:991-1000=), and in dev mode (=AH_DEV_MODE=1=, which
+  the start script passes on with =--setenv=) it is default-open
+  (=server.rs:4262=). Two chains:
+
+  1. *Mount request for any mount point, no race.*
+     =MountAgentHarborFsFuse= is authorized on identity only: the peer uid
+     must equal the request's uid (=server.rs:2367-2380=). The mount point is
+     not validated (=operations.rs:536=, =fuse_manager.rs:239-298=). The
+     supervisor then calls =ensure_mountpoint(&mount_point, request.uid, request.gid)=
+     (=fuse_manager.rs:923=), which runs =create_dir_all= and
+     =libc::chown(path, uid, gid)= by name, following symlinks
+     (=fuse_manager.rs:1574-1590=). So, as the developer:
+
+     #+begin_example
+     ah-fs-snapshots-daemonctl --socket-path <sock> fuse mount --mount-point /etc --uid $(id -u) --gid $(id -g)
+     #+end_example
+
+     makes root give =/etc= to the developer, who then replaces
+     =/etc/shadow= or =/etc/sudoers.d/*=. It needs an installed FUSE host
+     (=FUSE_HOST.locate()= must succeed), which the root-owned copies ship.
+
+  2. *FUSE runtime directory through a symlink.* =FuseRuntimePaths::prepare=
+     runs =set_permissions(0755)= and =chown(root, request.uid, request.gid)=
+     on =AGENTHARBORFS_FUSE_RUNTIME_DIR= by name (=fuse_manager.rs:630-650=).
+     The wrapper pins that path inside the developer's
+     =/run/user/<uid>/...=. Replace =fuse-runtime= with =ln -s /etc=, run
+     =sudo -n <wrapper> start=: the start script's own mount request makes
+     the daemon chown =/etc= to the developer.
+
+  Further primitives of the same kind: the PID sidecar is written with
+  =std::fs::write(<socket>.pid.<pid>)= (=main.rs:162-163=), so symlinks
+  planted for predicted PIDs make root truncate a chosen file and write
+  digits into it; the FUSE host log is opened by root with create+append
+  through a name in the developer's directory (=fuse_manager.rs:1290=), and
+  that descriptor is handed to the FUSE host, which runs as the developer
+  (=:1295=).
+
+  Left as is in the scripts (lower): =prepare_mount_point_for_mount=
+  unmounts a stale mount as root by path, so an ancestor swapped for a
+  symlink could make root unmount another mount (denial of service, a race);
+  stop checks a PID, then signals it, without a pidfd (a microsecond window,
+  impractical; the spec prefers a stable process handle).
+
+* Consequence
+
+  Until the daemon side is fixed, the agent-iteration drop-in still gives
+  every process running as the developer passwordless root, through the
+  daemon's API rather than through the scripts. The scripts fix
+  (ahfix-b/sec-dev-sudoers) and the daemon fix together remove that path;
+  until both are on =agents=, the drop-in allows it. =enable=, the Justfile
+  recipe, the installer's header and
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= § Development Mode say so.
+
+* Fix (owned by another unit)
+
+  ahfix-e's fsdaemon local-root unit (audit #349, #351, #361, #362; landing
+  via cloud-land-4b) closes both chains in every mode, dev mode included:
+
+  - =contain_fuse_mount_point= runs unconditionally before the handler:
+    mount points only under =<base>/<uid>/=, daemon-owned, no symlinks.
+    Dev mode and =--unrestricted= relax only the ZFS/btrfs dataset
+    allowlists, not this;
+  - =FuseRuntimePaths::prepare= never chowns the runtime directory to the
+    requester, opens with =O_NOFOLLOW=, and accepts only a daemon-owned
+    directory.
+
+  That unit must keep covering dev mode (both chains above), since the dev
+  daemon is the one the drop-in starts. Once it is on =agents=, re-check the
+  PID sidecar and FUSE host log primitives, then close this issue.
+
+  Once both that unit and the scripts fix are on =agents=, the wrapper's own
+  start fails closed: the wrapper pins a FUSE mount point under the
+  developer's runtime directory, which the contained daemon refuses (it
+  accepts only =/run/agentharborfsd/<uid>/...=), and the start script creates
+  the FUSE runtime directory as the developer, which the daemon no longer
+  accepts (daemon-owned only). Follow-up: the wrapper pins both paths under
+  the daemon's per-user root and the start script stops creating the runtime
+  directory as the developer. Until then a root =start= exits 1 without its
+  mount; nothing is weakened.

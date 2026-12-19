@@ -203,3 +203,17 @@
 
 *** Key Source Files
     - crates/ah-config-types/tests/configuration_e2e.rs - Unified configuration test suite
+
+** LEGACY-M17: Configuration legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Configuration.md][Configuration historical record]].
+
+*** Deliverables
+    - [ ] Retain legacy integration and verification gaps for startup, UI, repository, browser, filesystem, network, execution and logging configuration. Code-first schemas, validation and conformance use the Org plan M1–M6; layer redesign is owned by Configuration System Reform CFG1–CFG7.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

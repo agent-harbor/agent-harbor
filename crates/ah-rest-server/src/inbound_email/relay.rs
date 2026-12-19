@@ -19,7 +19,14 @@
 //!    for that provider (runtime secrets, below) — Mailgun's HMAC over
 //!    `timestamp + token`, SendGrid's ECDSA signature of a Parse webhook
 //!    security policy, Postmark's HTTP Basic credentials — before anything in
-//!    the payload is used (`401` otherwise);
+//!    the payload is used (`401` otherwise). Mailgun's signature does not
+//!    cover the body, so a verified Mailgun token is also consumed in the
+//!    server's token store ([`InboundEmailApi::mailgun_replay_cache`]), for
+//!    the key that verified it and charged to the deployment's share: a
+//!    second request with the same token verified by the same key — on this
+//!    route or a per-install route that uses the same Mailgun account — is
+//!    refused `401` as a replay while its timestamp is in the ±300-second
+//!    window, with this body or any other (`503` while the share is full);
 //! 2. the **raw message** is taken from the payload (`body-mime`, `email`,
 //!    `RawEmail`). A payload with only parsed fields is refused `400`, naming
 //!    the provider setting: Agent Harbor verifies DKIM itself, which needs the
@@ -88,8 +95,8 @@ use ah_bot_manager::adapters::email::relay::sendgrid::{
     SENDGRID_SIGNATURE_HEADER, SENDGRID_TIMESTAMP_HEADER,
 };
 use ah_bot_manager::adapters::email::relay::{
-    MailgunVerifier, PostmarkAuth, RelayDelivery, RelayParseError, RelayProvider, mailgun_delivery,
-    parse_form_body, postmark_delivery, sendgrid_delivery,
+    MailgunReplayScope, MailgunVerifier, PostmarkAuth, RelayDelivery, RelayParseError,
+    RelayProvider, mailgun_delivery, parse_form_body, postmark_delivery, sendgrid_delivery,
 };
 
 use super::envelope::{EnvelopeRecipient, MAX_ENVELOPE_RECIPIENTS, check_source_recipient};
@@ -282,12 +289,19 @@ impl InboundEmailApi {
                         .to_string()
                 };
                 let key = self.relay.inner.mailgun_signing_key.as_deref().map(String::as_str);
-                MailgunVerifier::verify(
+                // Mailgun signs `timestamp + token` only, so the token is
+                // consumed (single use, bound to this body) before anything
+                // in the payload is used: a captured request cannot be
+                // replayed, with its own body or another (module
+                // documentation, step 1).
+                MailgunVerifier::verify_and_consume(
                     key.unwrap_or_default().as_bytes(),
                     &field("timestamp"),
                     &field("token"),
                     &field("signature"),
+                    &body,
                     Utc::now().timestamp(),
+                    self.mailgun_replay_cache().scope(MailgunReplayScope::Deployment),
                 )
                 .map_err(|err| unauthorized(source, &err))?;
                 mailgun_delivery(&parts).map_err(|err| malformed(source, err))?
@@ -444,8 +458,25 @@ fn multipart(
 
 fn unauthorized(source: &str, err: &RelayParseError) -> InboundRejection {
     // The verifier's reason is logged, never returned.
-    tracing::warn!(source, error = %err, "inbound email: relay request refused");
-    InboundRejection::Unauthorized("bad_signature")
+    match err {
+        RelayParseError::Replay(_) => {
+            tracing::warn!(source, error = %err, "inbound email: relay request refused as a replay");
+            InboundRejection::Unauthorized("replay")
+        }
+        // Not a replay and not a bad signature: the deployment key's share of
+        // the token store is full. Transient (`503`), so the provider retries
+        // once tokens age out.
+        RelayParseError::ReplayStoreFull(_) => {
+            tracing::warn!(source, error = %err, "inbound email: relay request deferred, the token store share is full");
+            InboundRejection::Unavailable(
+                "the webhook token store is full; retry later".to_string(),
+            )
+        }
+        _ => {
+            tracing::warn!(source, error = %err, "inbound email: relay request refused");
+            InboundRejection::Unauthorized("bad_signature")
+        }
+    }
 }
 
 fn malformed(source: &str, err: RelayParseError) -> InboundRejection {

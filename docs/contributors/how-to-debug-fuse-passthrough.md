@@ -149,17 +149,20 @@ that the `EIO` originates in the kernel rather than the adapter.
 ## Diagnostic recipe that pinned down the root cause
 
 The same chain of probes works for any future passthrough
-regression. Assuming `just enable-bpf-debug-on-daemon` is active:
+regression. Assuming `just enable-bpf-debug-on-daemon` is active (it
+installs a root-owned copy of `scripts/ah-tracefs-kprobe.sh` and prints its
+path; the passwordless rule names that copy, never the checkout's file):
 
 ```bash
-sudo scripts/ah-tracefs-kprobe.sh install fio  'r:fio fuse_file_io_open $retval'
-sudo scripts/ah-tracefs-kprobe.sh install fus  'r:fus fuse_inode_uncached_io_start $retval'
-sudo scripts/ah-tracefs-kprobe.sh install fcio 'r:fcio fuse_file_cached_io_open $retval'
-sudo scripts/ah-tracefs-kprobe.sh enable fio
-sudo scripts/ah-tracefs-kprobe.sh enable fus
-sudo scripts/ah-tracefs-kprobe.sh enable fcio
+KPROBE=/usr/local/libexec/agent-harbor/bpf-debug-<workspace-id>/ah-tracefs-kprobe
+sudo "$KPROBE" install fio  'r:fio fuse_file_io_open $retval'
+sudo "$KPROBE" install fus  'r:fus fuse_inode_uncached_io_start $retval'
+sudo "$KPROBE" install fcio 'r:fcio fuse_file_cached_io_open $retval'
+sudo "$KPROBE" enable fio
+sudo "$KPROBE" enable fus
+sudo "$KPROBE" enable fcio
 
-sudo scripts/ah-tracefs-kprobe.sh pipe > /tmp/kprobe.log &
+sudo "$KPROBE" pipe > /tmp/kprobe.log &
 PIPE=$!
 scripts/ah-fuse-passthrough-repro.sh 2>/tmp/repro.log
 kill $PIPE
@@ -195,13 +198,17 @@ sudo perf probe --add 'fuse_backing_open%return ret'
 sudo perf record -e probe:fuse_backing_open__return -aR -- sleep 30
 ```
 
-These commands require root and BPF privileges; on this project we
-gate them behind a narrow sudoers drop-in similar to the one created
-by `just enable-agent-iteration-on-daemon`. Land that drop-in (with
-NOPASSWD entries for the specific `bpftrace`, `perf`, `bcc` paths)
-before resuming this work — without it, the agent debugging this
-will burn time guessing at code-level fixes that don't address the
-underlying kernel-side issue.
+These commands require root and BPF privileges, and they stay behind an
+interactive `sudo`: with open arguments `bpftrace`, `perf`, `bpftool` and
+`trace-cmd` run commands or read any file as root (`perf record -- /bin/sh`,
+bpftrace's `cat()`), so a passwordless rule for them is a passwordless root
+shell for every process running as the developer. `just
+enable-bpf-debug-on-daemon` grants only the kprobe helper above (allowlisted
+FUSE functions, no memory reads) and `dmesg` without arguments. When an
+investigation needs these tools, a human runs them, or the operator grants
+the session broader rights for its duration — without them, the agent
+debugging this will burn time guessing at code-level fixes that don't
+address the underlying kernel-side issue.
 
 ## Lessons that apply to new daemon-backed backends
 

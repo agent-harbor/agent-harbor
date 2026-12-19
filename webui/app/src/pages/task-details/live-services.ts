@@ -9,6 +9,7 @@
  */
 
 import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { createBrowserVoiceRecorder } from '../../lib/voice/audio-capture';
 import { spendByModelFromSummary, type SessionModelsService } from './session-models';
@@ -50,12 +51,13 @@ import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-tr
  * summary's until a route serves the sub-agents' split.
  */
 export function createLiveSessionModels(): SessionModelsService {
+  // Their messages are the model dialog's error (`createModelSwitchVM`).
   const unavailable = () =>
-    Promise.reject(new Error("This server cannot change a session's model yet"));
+    Promise.reject(new Error(format(t`This server cannot change a session's model yet`)));
   return {
     // No route lists the models yet: the model is plain text, not a dialog.
     available: () => false,
-    catalog: () => Promise.reject(new Error('This server does not list the models yet')),
+    catalog: () => Promise.reject(new Error(format(t`This server does not list the models yet`))),
     switchModel: unavailable,
     switchAgent: unavailable,
     // The per-model table from the usage summary, the cost popup's own source.
@@ -125,6 +127,20 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     models: createLiveSessionModels(),
     // The LLM view and the view switch's availability check: the REST routes.
     llmTraffic: createApiLlmTrafficServices(apiClient),
+    subprocesses: {
+      wsUrl: (sessionId, commandId, opts) =>
+        apiClient.getSubprocessTerminalWsUrl(sessionId, commandId, opts),
+      interrupt: async (sessionId, commandId) => {
+        // Ctrl+C (0x03) encoded as base64.
+        await apiClient.sendCommandKeys(sessionId, commandId, 'Aw==');
+      },
+      handBack: async (sessionId, commandId) => {
+        await apiClient.handBackCommand(sessionId, commandId);
+      },
+      kill: async (sessionId, commandId) => {
+        await apiClient.killCommand(sessionId, commandId);
+      },
+    },
     clipboard: {
       writeText: async text => {
         if (typeof navigator === 'undefined' || !navigator.clipboard) {

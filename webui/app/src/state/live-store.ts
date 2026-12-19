@@ -4,6 +4,7 @@
  */
 
 import { Effect } from 'effect';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import type {
   CreateTaskRequest,
   CreateTaskResponse,
@@ -618,7 +619,7 @@ export class LiveStore {
         // Only mark error if this response pertains to the latest in-flight request
         if (current.inFlightRequestId === requestId) {
           current.status = 'error';
-          current.lastError = err?.message || 'Failed to save draft';
+          current.lastError = err?.message || format(t`Failed to save draft`);
           delete current.inFlightRequestId;
           this.draftSaveState.set(id, current);
         }
@@ -659,19 +660,45 @@ export class LiveStore {
   getFooterShortcuts(): FooterShortcuts {
     if (this.focus.focusedElement === 'draft-textarea') {
       const count = this.focus.focusedDraftAgentCount ?? 1;
-      const plural = count === 1 ? '' : '(s)';
       return {
-        left: `Enter Launch Agent${plural} • Shift+Enter New Line • Tab Next Field`,
-        right: 'New Task',
+        left: format(
+          tn(
+            'Enter Launch Agent • Shift+Enter New Line • Tab Next Field',
+            'Enter Launch Agent(s) • Shift+Enter New Line • Tab Next Field',
+            { count },
+          ),
+        ),
+        right: format(t`New Task`),
       };
     }
     if (this.focus.focusedElement === 'session-card') {
-      return { left: '↑↓ Navigate • Enter Review Session Details', right: 'New Task' };
+      return {
+        left: format(
+          t({
+            comment: 'Footer keyboard hints: keep the key names (↑↓, Enter) as they are',
+          })`↑↓ Navigate • Enter Review Session Details`,
+        ),
+        right: format(t`New Task`),
+      };
     }
     if (this.focus.focusedElement === 'modal') {
-      return { left: 'Esc Cancel • Tab Next', right: 'New Task' };
+      return {
+        left: format(
+          t({
+            comment: 'Footer keyboard hints: keep the key names (Esc, Tab) as they are',
+          })`Esc Cancel • Tab Next`,
+        ),
+        right: format(t`New Task`),
+      };
     }
-    return { left: '↑↓ Navigate • Enter Select Task', right: 'New Task' };
+    return {
+      left: format(
+        t({
+          comment: 'Footer keyboard hints: keep the key names (↑↓, Enter) as they are',
+        })`↑↓ Navigate • Enter Select Task`,
+      ),
+      right: format(t`New Task`),
+    };
   }
 }
 

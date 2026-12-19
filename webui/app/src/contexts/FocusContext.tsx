@@ -17,6 +17,20 @@ import type { DraftTask, Session } from '../lib/api';
 import { getLiveStore, type LiveStore } from '~/state/live-store';
 import type { FocusState } from '@agent-harbor/webui-shared/state/types/index';
 import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
+/**
+ * The task list's keyboard region in TaskFeed. It is found by its
+ * `data-task-list-navigation` marker; until TaskFeed carries the marker, by
+ * the accessible name TaskFeed gives it, which is localized, so the selector
+ * formats the same English message.
+ */
+const taskListRegion = (): Element | null => {
+  const marked = document.querySelector('[data-task-list-navigation]');
+  if (marked) return marked;
+  const label = format(t`Task list navigation`);
+  return document.querySelector(`[aria-label="${CSS.escape(label)}"]`);
+};
 
 const DEFAULT_FOCUS_STATE: FocusState = {
   focusedElement: 'none',
@@ -212,7 +226,7 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
           const nextIndex = currentIndex < totalItems - 1 ? currentIndex + 1 : 0;
           setKeyboardSelectedIndex(nextIndex);
 
-          const keyboardNavEl = document.querySelector('[aria-label="Task list navigation"]');
+          const keyboardNavEl = taskListRegion();
           keyboardNavEl?.setAttribute('data-keyboard-index', nextIndex.toString());
 
           if (nextIndex < draftList.length) {
@@ -242,7 +256,7 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
           const prevIndex = currentIndex > 0 ? currentIndex - 1 : totalItems - 1;
           setKeyboardSelectedIndex(prevIndex);
 
-          const keyboardNavEl = document.querySelector('[aria-label="Task list navigation"]');
+          const keyboardNavEl = taskListRegion();
           keyboardNavEl?.setAttribute('data-keyboard-index', prevIndex.toString());
 
           if (prevIndex < draftList.length) {

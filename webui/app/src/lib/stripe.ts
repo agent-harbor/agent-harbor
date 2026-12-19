@@ -27,6 +27,7 @@
 
 import { loadStripe, type Stripe } from '@stripe/stripe-js';
 import type { StripeCardConfirmer } from '@agent-harbor/platform-contract/subscription';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /**
  * Shape of a test double the harness can inject on `window` to stand in for the
@@ -83,7 +84,7 @@ export function makeStripeLoader(
           if (result.error) {
             return {
               ok: false as const,
-              error: result.error.message ?? 'Card confirmation failed',
+              error: result.error.message ?? format(t`Card confirmation failed`),
             };
           }
           return {
@@ -96,7 +97,7 @@ export function makeStripeLoader(
 
     const stripe: Stripe | null = await loadStripe(publishableKey);
     if (!stripe) {
-      throw new Error('Stripe.js failed to load.');
+      throw new Error(format(t`Stripe.js failed to load.`));
     }
     const elements = stripe.elements({ mode: 'setup', currency: 'usd' });
     const paymentElement = elements.create('payment');
@@ -110,7 +111,10 @@ export function makeStripeLoader(
           redirect: 'if_required',
         });
         if (result.error) {
-          return { ok: false as const, error: result.error.message ?? 'Card confirmation failed' };
+          return {
+            ok: false as const,
+            error: result.error.message ?? format(t`Card confirmation failed`),
+          };
         }
         const pm = result.setupIntent?.payment_method;
         const paymentMethodId = typeof pm === 'string' ? pm : (pm?.id ?? 'pm_unknown');

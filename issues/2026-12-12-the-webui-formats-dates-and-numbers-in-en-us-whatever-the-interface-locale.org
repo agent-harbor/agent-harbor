@@ -1,0 +1,30 @@
+#+TITLE: The WebUI formats dates and numbers in en-US whatever the interface language
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ l10n-ah/webui 2445b53883 (l10n-web-cdef's read of areas c-f)
+  :area: webui/app/src/components/portal, webui/app/src/pages/portal, admin (Intl.DateTimeFormat / Intl.NumberFormat / toLocale*String calls with a literal 'en-US')
+  :spec: =specs/Localization.md= (L10N-AREQ1: the interface in the user's language)
+  :kind: bug
+  :severity: medium
+  :source: l10n-web-cdef, recorded by l10n-ah per the campaign manager's D-L10N-VIEWMODEL ruling
+  :END:
+
+* Observed
+
+  Portal and admin code passes a literal ='en-US'= to =Intl= formatters and
+  =toLocaleString= calls, so dates, numbers and currencies keep the American
+  form after the interface language changes. The literal-string rule and the
+  count do not report it: the locale is an argument, not user-facing text.
+
+* Expected
+
+  Formatting follows the interface language: the formatters take the current
+  localizer's locale (=currentLocalizer().locale=), so a German interface shows
+  =12.12.2026= and =1.234,5=.
+
+* Scope
+
+  Not part of the extraction tasks L10N.T15a..h; a follow-up after them.

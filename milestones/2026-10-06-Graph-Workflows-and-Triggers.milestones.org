@@ -126,6 +126,8 @@
 
 ** GW5: Visual shipped rigid/smart loops
    :PROPERTIES:
+   :owner: voice
+   :executor: voice
    :status: planned
    :depends_on: GW4
    :complexity: large
@@ -143,6 +145,8 @@
 
 ** GW6: Custom authoring and program-mode integration
    :PROPERTIES:
+   :owner: voice
+   :executor: voice
    :status: planned
    :depends_on: GW4, GW5
    :complexity: large
@@ -161,6 +165,8 @@
 
 ** GW7: Reusable definitions and workflow command adapters
    :PROPERTIES:
+   :owner: voice
+   :executor: voice
    :status: planned
    :depends_on: GW6
    :complexity: large
@@ -179,6 +185,8 @@
 
 ** GW8: Trigger definitions, adapters, and durable intake
    :PROPERTIES:
+   :owner: voice
+   :executor: voice
    :status: planned
    :depends_on: GW2, GW7
    :complexity: large

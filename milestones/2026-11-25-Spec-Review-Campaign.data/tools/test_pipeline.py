@@ -59,6 +59,18 @@ class Store(unittest.TestCase):
         self.assertFalse(p.alive(None))
         self.assertFalse(p.alive(2 ** 22 + 12345))
 
+    def test_a_finished_child_is_not_alive_even_before_it_is_reaped(self):
+        # a driver that exited stays a zombie until its parent reaps it; `kill(pid, 0)` still succeeds on a zombie
+        import subprocess
+        import time
+        proc = subprocess.Popen(["true"])
+        for _ in range(100):
+            if Path(f"/proc/{proc.pid}").exists() or True:
+                time.sleep(0.05)
+                break
+        time.sleep(0.2)
+        self.assertFalse(p.alive(proc.pid))
+
 
 if __name__ == "__main__":
     unittest.main()

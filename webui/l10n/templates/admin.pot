@@ -1,0 +1,1229 @@
+msgid ""
+msgstr ""
+"Language: \n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"X-L10N-Format: messageformat-2\n"
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:372
+msgid "Permission Change"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:329
+msgctxt "verb"
+msgid "Save"
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:213
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{({$count} active test)}}\n"
+"* {{({$count} active tests)}}"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:567
+msgid "Event ID"
+msgstr ""
+
+#. A fleet host status.
+#: webui/app/src/components/admin/FleetDashboard.tsx:99
+msgid "syncing"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:301
+msgid "Review security events, access decisions, and administrative actions across all tenants."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:337
+msgid "Storage"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:290
+msgid "Quotas updated successfully!"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:659
+#: webui/app/src/components/admin/AuditLogViewer.tsx:683
+msgid "Previous"
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:58
+msgid "e.g., Acme Corporation"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:218
+msgid "Filter by status"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:400
+msgid "Filter by path..."
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:360
+msgid "Event Type"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:266
+msgid "Resource Quotas"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:422
+msgid "Maximum number of executor instances."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:320
+#: webui/app/src/components/admin/UsageChart.tsx:347
+msgid "Executors"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:451
+#: webui/app/src/pages/admin/tenant-section-page-vm.ts:69
+msgid "Overview"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:291
+msgid "Loading tenant details..."
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:220
+msgid "All Statuses"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:187
+msgid "Failed to load usage data"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:251
+msgid "Create New API Key"
+msgstr ""
+
+#: webui/app/src/pages/sign-out/SignOutPageView.tsx:27
+msgid "This ends this browser's session. You will need the hub's password (or your passkey) to sign in again."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:322
+msgid "Total instances"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:342
+msgid "Concurrent Sessions"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:105
+msgid "Deployment overview"
+msgstr ""
+
+#: webui/app/src/routes/admin/tenants/index.tsx:23
+msgid "Tenants - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:359
+msgid "Copied!"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:223
+msgid "Deleted"
+msgstr ""
+
+#: webui/app/src/pages/auth/invite-accept-page-vm.ts:190
+msgid "Could not accept the invitation."
+msgstr ""
+
+#: webui/app/src/pages/sign-in/passkey-sign-in-page-vm.ts:91
+msgid "Adding the passkey failed. Try again."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:304
+msgid "API calls (UTC day)"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:136
+msgid "Active Tenants"
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:255
+msgid "Fleet Health"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:286
+msgid "e.g., Production API"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:107
+msgid "Overview of your Agent Harbor multi-tenant deployment."
+msgstr ""
+
+#. name is the tenant organization name.
+#: webui/app/src/components/admin/TenantDetail.tsx:106
+msgid "Are you sure you want to suspend \"{$name}\"?"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:76
+msgid "Tenant not found"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:460
+msgid "Description"
+msgstr ""
+
+#. name is the tenant organization name.
+#: webui/app/src/components/admin/TenantDetail.tsx:109
+msgid "Are you sure you want to activate \"{$name}\"?"
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:86
+msgid "Syncing..."
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:78
+msgid "Failed to load tenant"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:371
+msgctxt "verb"
+msgid "Copy"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:568
+msgid "Create API Key"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:97
+msgid "Near limit!"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:370
+msgid "Max Concurrent Sessions"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:332
+msgid "Your API Key"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:399
+msgid "Change Status..."
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:188
+msgid "View all"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:517
+#: webui/app/src/components/admin/AuditLogViewer.tsx:558
+#: webui/app/src/components/admin/AuditLogViewer.tsx:604
+msgid "Details"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:358
+msgid "e.g., 10GB, 500MB"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:367
+msgid "All Types"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:466
+#: webui/app/src/components/admin/TenantList.tsx:301
+msgid "Status"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:190
+msgid "Search tenants by name or slug..."
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:154
+msgid "Total Storage"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:291
+msgid "Loading usage data..."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:329
+msgid "Copy this key now. You won't be able to see it again!"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:332
+msgid "Daily Requests"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:173
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{Showing page with {$count} result of {$all} total}}\n"
+"* {{Showing page with {$count} results of {$all} total}}"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:394
+msgid "Store this key securely. It provides access to your tenant's resources."
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:381
+msgid "No tenants found"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:503
+msgid "Revoked"
+msgstr ""
+
+#: webui/app/src/routes/admin/tenants/[id]/api-keys.tsx:31
+msgid "API Keys - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/pages/admin/TenantsPageView.tsx:20
+msgid "Tenant organizations"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:472
+#: webui/app/src/components/admin/TenantDetail.tsx:425
+#: webui/app/src/components/admin/TenantList.tsx:307
+msgid "Created"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:196
+msgid "No tenants yet."
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:226
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} error}}\n"
+"* {{{$count} error}}"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:320
+#: webui/app/src/components/admin/QuotaEditor.tsx:350
+#: webui/app/src/components/admin/QuotaEditor.tsx:379
+#: webui/app/src/components/admin/QuotaEditor.tsx:409
+msgid "Unlimited"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:423
+msgid "Revoking..."
+msgstr ""
+
+#. A fleet host status.
+#: webui/app/src/components/admin/FleetDashboard.tsx:100
+msgid "error"
+msgstr ""
+
+#: webui/app/src/pages/admin/create-tenant-page-vm.ts:38
+msgid "Slug is required"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:502
+msgid "Path"
+msgstr ""
+
+#. name is the tenant organization name.
+#: webui/app/src/components/admin/TenantDetail.tsx:102
+msgid "Are you sure you want to delete \"{$name}\"? This action cannot be undone."
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:115
+msgid "Loading dashboard..."
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:243
+msgid "Failed to update quotas"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:423
+msgid "Revoke Key"
+msgstr ""
+
+#: webui/app/src/pages/admin/create-tenant-page-vm.ts:37
+msgid "Name must be 255 characters or less"
+msgstr ""
+
+#: webui/app/src/routes/admin/index.tsx:21
+msgid "Dashboard - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:222
+msgid "Suspended"
+msgstr ""
+
+#: webui/app/src/pages/sign-out/SignOutPageView.tsx:44
+msgid "Stay signed in"
+msgstr ""
+
+#: webui/app/src/pages/admin/create-tenant-page-vm.ts:42
+msgid "Slug must start with a letter, contain only lowercase letters, numbers, and hyphens, and not end with a hyphen"
+msgstr ""
+
+#: webui/app/src/pages/admin/create-tenant-page-vm.ts:105
+msgid "Failed to create tenant"
+msgstr ""
+
+#: webui/app/src/pages/auth/invite-accept-page-vm.ts:170
+msgid "Invitation accepted. Welcome to the team!"
+msgstr ""
+
+#: webui/app/src/routes/auth/sign-out.tsx:34
+msgid "Sign Out - Agent Harbor"
+msgstr ""
+
+#. from and to are the first and last row shown; all is the total entry count.
+#: webui/app/src/components/admin/AuditLogViewer.tsx:280
+msgid "Showing {$from} - {$to} of {$all} entries"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:400
+msgid "Storage (Bytes)"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:397
+msgid "Change tenant status"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:536
+#: webui/app/src/components/admin/UsageChart.tsx:248
+msgid "Usage Analytics"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:490
+msgid "Time"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:371
+msgid "Logout"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:526
+msgctxt "verb"
+msgid "Revoke"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:298
+msgid "Security and admin events"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:354
+msgctxt "verb"
+msgid "View"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:469
+#: webui/app/src/pages/admin/tenant-section-page-vm.ts:39
+msgid "Usage"
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:51
+msgid "Organization Name"
+msgstr ""
+
+#. taken is the URL slug the operator typed.
+#: webui/app/src/pages/admin/create-tenant-page-vm.ts:100
+msgid "A tenant with slug \"{$taken}\" already exists"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:414
+#: webui/app/src/components/admin/TenantList.tsx:438
+msgid "First"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:311
+msgid "Max Requests Per Day"
+msgstr ""
+
+#: webui/app/src/pages/admin/create-tenant-page-vm.ts:36
+msgid "Name is required"
+msgstr ""
+
+#. A tenant status chip.
+#: webui/app/src/components/admin/TenantList.tsx:41
+msgid "deleted"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:215
+#: webui/app/src/pages/admin/AdminBreadcrumb.tsx:40
+msgid "Breadcrumb"
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:70
+msgid "URL Slug"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:175
+msgid "Invalid storage value. Use format like \"10GB\" or \"500MB\""
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:404
+msgid "Revoke API Key"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:132
+msgid "Failed to copy to clipboard. Please copy manually."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:280
+msgid "Description (optional)"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:407
+msgid "Start Date"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:329
+msgid "e.g., 10000"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:86
+msgid "Failed to load tenants"
+msgstr ""
+
+#: webui/app/src/routes/auth/signup.tsx:37
+msgid "Sign Up - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:471
+msgid "Loading audit logs..."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:218
+msgid "Just now"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:400
+msgid "Max Executors"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:394
+msgid "Path (contains)"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:314
+msgid "API Key Created"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:441
+msgid "Save Quotas"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:48
+msgid "Restore"
+msgstr ""
+
+#: webui/app/src/routes/auth/invite/[token].tsx:37
+msgid "Accept invitation - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:189
+msgid "Max executors must be a non-negative number"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:226
+#: webui/app/src/components/admin/ApiKeyManager.tsx:272
+msgid "Create Key"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:173
+msgid "Review security and access events"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:109
+msgid "Failed to load quotas"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:376
+msgid "Historical usage data will be available once the backend tracking is implemented."
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:142
+msgid "Suspended Tenants"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:418
+msgid "e.g., 10"
+msgstr ""
+
+#. A tenant status chip.
+#: webui/app/src/components/admin/TenantList.tsx:40
+msgid "suspended"
+msgstr ""
+
+#. A tenant status chip.
+#: webui/app/src/components/admin/TenantList.tsx:39
+msgid "active"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:106
+msgid "Failed to load audit logs"
+msgstr ""
+
+#: webui/app/src/routes/admin/tenants/new.tsx:25
+msgid "Create Tenant - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:340
+msgid "Filter by tenant..."
+msgstr ""
+
+#: webui/app/src/routes/auth/device.tsx:41
+msgid "Approve Device - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:198
+msgid "Create one"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:436
+msgid "Denied only"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:207
+msgid "Default settings"
+msgstr ""
+
+#: webui/app/src/routes/admin/tenants/[id]/usage.tsx:31
+msgid "Usage Analytics - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:589
+msgid "Full Path"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:493
+msgid "Configure resource limits"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:130
+#: webui/app/src/components/admin/TenantDetail.tsx:173
+msgid "Failed to update tenant"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:385
+msgid "Get started by creating a new tenant."
+msgstr ""
+
+#: webui/app/src/routes/admin/audit.tsx:24
+msgid "Audit Logs - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:325
+msgid "Export CSV"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:261
+#: webui/app/src/components/admin/ApiKeyManager.tsx:412
+#: webui/app/src/components/admin/TenantDetail.tsx:335
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:95
+msgid "Cancel"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:341
+msgid "Max Storage"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:308
+msgid "Storage Used"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:362
+msgid "Maximum storage quota. Use units like KB, MB, GB, or TB."
+msgstr ""
+
+#: webui/app/src/pages/sign-in/passkey-sign-in-page-vm.ts:82
+msgid "Sign in with your password first, then add a passkey."
+msgstr ""
+
+#. A fleet host status.
+#: webui/app/src/components/admin/FleetDashboard.tsx:98
+msgid "offline"
+msgstr ""
+
+#: webui/app/src/routes/auth/passkey.tsx:40
+msgid "Passkey Sign In - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:369
+msgid "API Call"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:298
+msgid "Loading quotas..."
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:222
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} syncing}}\n"
+"* {{{$count} syncing}}"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:113
+msgid "Failed to create API key"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:348
+#: webui/app/src/components/admin/AuditLogViewer.tsx:578
+msgid "Session ID"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:435
+msgid "Reset"
+msgstr ""
+
+#: webui/app/src/pages/sign-in/passkey-sign-in-page-vm.ts:85
+msgid "Passkeys are not set up on this hub."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:221
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} minute ago}}\n"
+"* {{{$count} minutes ago}}"
+msgstr ""
+
+#: webui/app/src/routes/admin/tenants/[id]/quotas.tsx:31
+msgid "Quotas - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:126
+msgid "Failed to load dashboard data. Please try again later."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:324
+msgid "Done"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:45
+msgid "Activate"
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:88
+msgid "Sync Fenced"
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:28
+msgid "Add a new tenant organization to your Agent Harbor deployment."
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:418
+msgid "End Date"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:645
+msgid "Try adjusting your filters or check back later for new events."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:556
+msgid "Create an API key to enable programmatic access."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:302
+msgid "Requests Today"
+msgstr ""
+
+#: webui/app/src/pages/sign-out/SignOutPageView.tsx:23
+msgid "of the Agent Harbor hub"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:252
+#: webui/app/src/components/admin/TenantList.tsx:398
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:22
+msgid "New Tenant"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:325
+msgid "Exporting..."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:242
+#: webui/app/src/components/admin/TenantDetail.tsx:281
+msgid "Dismiss"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:407
+msgid "API Requests (Today)"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:255
+msgid "Failed to export audit logs"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:275
+msgid "Loading tenants..."
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:443
+msgid "Apply"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:314
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:148
+msgid "Active Sessions"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:537
+msgid "View usage statistics"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:143
+msgid "You have not copied the API key. Once you dismiss this dialog, you will not be able to see the key again. Are you sure?"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:222
+#: webui/app/src/pages/admin/AdminBreadcrumb.tsx:47
+#: webui/app/src/routes/admin.tsx:46
+#: webui/app/src/routes/admin.tsx:48
+msgid "Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:173
+msgid "Failed to revoke API key"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:585
+msgid "Process ID"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:304
+msgid "Leave empty for a non-expiring key."
+msgstr ""
+
+#: webui/app/src/pages/sign-out/SignOutPageView.tsx:32
+msgid "The hub could not be reached, so this browser is still signed in. Try again."
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:643
+msgid "No audit logs found"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:508
+msgid "Operation"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:357
+msgid "Usage Trend (Last 7 Days)"
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:84
+msgid "Idle"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:454
+msgid "Key"
+msgstr ""
+
+#: webui/app/src/routes/admin.tsx:38
+msgid "Admin dashboard for managing Agent Harbor multi-tenant deployment"
+msgstr ""
+
+#: webui/app/src/pages/sign-in/passkey-sign-in-page-vm.ts:77
+msgid "The passkey is added. You can now sign in with it."
+msgstr ""
+
+#: webui/app/src/pages/auth/invite-accept-page-vm.ts:211
+msgid "Could not sign out of this account. Check your connection and try again."
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:321
+msgid "No hosts in fleet. Enroll executors to get started."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:272
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:101
+msgid "Creating..."
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:183
+msgid "Recent Tenants"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:388
+msgid "e.g., 5"
+msgstr ""
+
+#: webui/app/src/routes/admin.tsx:35
+msgid "Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:289
+#: webui/app/src/pages/admin/tenant-section-page-vm.ts:67
+msgid "Tenant"
+msgstr ""
+
+#: webui/app/src/routes/admin.tsx:44
+msgid "The admin dashboard"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:515
+msgid "Manage authentication keys"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:209
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} custom setting}}\n"
+"* {{{$count} custom settings}}"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:210
+#: webui/app/src/components/admin/TenantDetail.tsx:463
+#: webui/app/src/components/admin/TenantDetail.tsx:514
+#: webui/app/src/pages/admin/tenant-section-page-vm.ts:38
+msgid "API Keys"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:353
+msgid "Filter by session..."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:385
+msgid "Raw Statistics"
+msgstr ""
+
+#: webui/app/src/routes/admin/tenants/[id]/index.tsx:24
+msgid "Tenant Details - Agent Harbor Admin"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:430
+msgid "Are you sure you want to revoke this API key? Any applications using this key will immediately lose access."
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:85
+msgid "A unique, URL-safe identifier. Use lowercase letters, numbers, and hyphens only."
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:431
+msgid "Last Updated"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:329
+msgid "Quota Usage"
+msgstr ""
+
+#: webui/app/src/pages/sign-out/SignOutPageView.tsx:22
+#: webui/app/src/pages/sign-out/SignOutPageView.tsx:37
+msgctxt "verb"
+msgid "Sign out"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:271
+msgctxt "verb"
+msgid "Refresh"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:517
+msgid "Never"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:514
+msgid "Result"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:335
+#: webui/app/src/components/admin/AuditLogViewer.tsx:571
+#: webui/app/src/components/admin/UsageChart.tsx:388
+msgid "Tenant ID"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:666
+#: webui/app/src/components/admin/AuditLogViewer.tsx:690
+#: webui/app/src/components/admin/TenantList.tsx:421
+#: webui/app/src/components/admin/TenantList.tsx:445
+msgid "Next"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:163
+msgid "Quick Actions"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:370
+msgid "Login"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:553
+msgid "Allowed"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:492
+msgid "Manage Quotas"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:168
+msgid "Max requests per day must be a non-negative number"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:392
+msgid "Maximum number of sessions that can run simultaneously."
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:194
+msgid "Search tenants"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:481
+#: webui/app/src/components/admin/TenantList.tsx:310
+msgid "Actions"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:345
+msgid "Edit name"
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:77
+msgid "e.g., acme-corp"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:368
+msgid "FS Access Decision"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:268
+msgid "Configure resource limits for this tenant. Leave unchecked for unlimited."
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:676
+#: webui/app/src/components/admin/TenantList.tsx:431
+msgid "Pagination"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:295
+msgid "Slug"
+msgstr ""
+
+#: webui/app/src/pages/admin/create-tenant-page-vm.ts:39
+msgid "Slug must be 64 characters or less"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:167
+msgid "Add a new tenant to the system"
+msgstr ""
+
+#: webui/app/src/pages/sign-in/passkey-sign-in-page-vm.ts:89
+msgid "The passkey prompt was closed. Nothing was added."
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:596
+msgid "Reason"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:440
+msgid "Loading API keys..."
+msgstr ""
+
+#: webui/app/src/routes/auth/login.tsx:53
+#: webui/app/src/routes/auth/password.tsx:50
+msgid "Sign In - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/routes/auth/reset-password.tsx:37
+msgid "Password Reset - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:478
+msgid "Last Used"
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:64
+msgid "The display name for this tenant organization."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:509
+#: webui/app/src/components/admin/TenantList.tsx:221
+msgid "Active"
+msgstr ""
+
+#: webui/app/src/pages/auth/AuthFormPageView.tsx:22
+#: webui/app/src/pages/auth/DeviceVerificationPageView.tsx:34
+#: webui/app/src/pages/auth/InviteAcceptPageView.tsx:20
+#: webui/app/src/pages/auth/VerifyEmailPageView.tsx:23
+msgid "Authentication"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:294
+msgid "Expiration Date (optional)"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:262
+#: webui/app/src/pages/admin/tenant-section-page-vm.ts:67
+msgid "Loading..."
+msgstr ""
+
+#: webui/app/src/pages/admin/TenantsPageView.tsx:22
+msgid "Manage tenant organizations and their configurations."
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:41
+msgid "Suspend"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:243
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:22
+#: webui/app/src/pages/admin/TenantSectionPageView.tsx:27
+msgid "Tenants"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:553
+msgid "Denied"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:384
+msgid "Try adjusting your search or filter criteria."
+msgstr ""
+
+#. percent is a number with one decimal, e.g. 42.0
+#: webui/app/src/components/admin/UsageChart.tsx:68
+msgid "{$percent}% used"
+msgstr ""
+
+#. email is the address of the account that is currently signed in.
+#: webui/app/src/pages/auth/invite-accept-page-vm.ts:208
+msgid "Could not sign out of {$email}. Check your connection and try again."
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:213
+msgid "Manage API keys for authentication. Store keys securely - they are only shown once."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:310
+msgid "Total data stored"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:61
+msgid "Failed to load API keys"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:441
+msgid "Saving..."
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:316
+msgid "Currently running"
+msgstr ""
+
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:26
+msgid "Create New Tenant"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:182
+msgid "Max concurrent sessions must be a non-negative number"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:172
+msgid "View Audit Logs"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:457
+#: webui/app/src/pages/admin/tenant-section-page-vm.ts:37
+msgid "Quotas"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:79
+msgid "(Unlimited)"
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:224
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} offline}}\n"
+"* {{{$count} offline}}"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:290
+msgid "Page {$page} of {$pages}"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:324
+msgid "Close Anyway"
+msgstr ""
+
+#: webui/app/src/pages/sign-in/services.ts:20
+msgid "The hub could not be reached. Try again."
+msgstr ""
+
+#. A fleet host status.
+#: webui/app/src/components/admin/FleetDashboard.tsx:97
+msgid "online"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:558
+msgid "Hide"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:507
+msgid "Expired"
+msgstr ""
+
+#: webui/app/src/pages/admin/AdminDashboardPageView.tsx:166
+#: webui/app/src/pages/admin/CreateTenantPageView.tsx:101
+msgid "Create Tenant"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:437
+msgid "Settings"
+msgstr ""
+
+#. when is a relative time or a date
+#: webui/app/src/components/admin/UsageChart.tsx:240
+msgid "Last updated: {$when}"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:449
+msgctxt "verb"
+msgid "Clear"
+msgstr ""
+
+#: webui/app/src/components/admin/QuotaEditor.tsx:333
+msgid "Maximum number of API requests allowed per day (UTC)."
+msgstr ""
+
+#: webui/app/src/components/admin/FleetDashboard.tsx:220
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} online}}\n"
+"* {{{$count} online}}"
+msgstr ""
+
+#: webui/app/src/pages/sign-out/SignOutPageView.tsx:38
+msgid "Signing out…"
+msgstr ""
+
+#: webui/app/src/routes/auth/verify-email.tsx:30
+msgid "Verify your email - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantList.tsx:161
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{Showing {$shown} of {$count} tenant}}\n"
+"* {{Showing {$shown} of {$count} tenants}}"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:445
+#: webui/app/src/pages/admin/TenantSectionPageView.tsx:35
+msgid "Tabs"
+msgstr ""
+
+#: webui/app/src/components/admin/ApiKeyManager.tsx:554
+msgid "No API keys"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:156
+msgid "Name cannot be empty"
+msgstr ""
+
+#: webui/app/src/components/admin/TenantDetail.tsx:42
+#: webui/app/src/components/admin/TenantDetail.tsx:46
+msgctxt "verb"
+msgid "Delete"
+msgstr ""
+
+#: webui/app/src/components/admin/AuditLogViewer.tsx:496
+msgid "Event"
+msgstr ""
+
+#: webui/app/src/components/admin/UsageChart.tsx:394
+msgid "Data Freshness"
+msgstr ""

@@ -4,9 +4,9 @@
 name: unobservable_background_end
 agent: claude-code
 description: >-
-  A background command whose end is never observed stops hiding the session
-  after the bound of NI-OD3 (2 hours), so a session cannot stay out of the
-  inbox forever (task ledger T8).
+  A background command whose end is never observed keeps the session
+  waiting_on_background however long it runs: nothing presumes it ended
+  (task ledger T8; NI-OD3, decided 2026-12-11: no bound).
 steps:
   - hook: UserPromptSubmit
     expect: { state: working }
@@ -17,4 +17,6 @@ steps:
   - advance: 1h
     expect: { state: waiting_on_background, needsInput: false, background: 1 }
   - advance: 61m
-    expect: { state: waiting_on_operator, needsInput: true, background: 0 }
+    expect: { state: waiting_on_background, needsInput: false, background: 1 }
+  - advance: 46h
+    expect: { state: waiting_on_background, needsInput: false, background: 1 }

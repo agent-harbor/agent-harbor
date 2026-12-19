@@ -240,6 +240,20 @@ Key facts established by research (2026-07-20; see the strategy doc for citation
       `csrutil status = disabled` — gated on the Computer-Use macOS substrate +
       the VNC session backend; documents what remains until those land.
 
+** LEGACY-M41: VM Recipes for Multi OS Testing legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/VM-Recipes-for-Multi-OS-Testing.md][VM Recipes for Multi OS Testing historical record]].
+
+*** Deliverables
+    - [ ] Source's May 31 update explicitly supersedes M17–M22 OCR provisioning for macOS-on-macOS with Tart. Preserve open cross-host, multi-version and CI acceptance for the lanes where the record says the older path still applies, plus unresolved checks outside the Tart replacement.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * Cross-references
   - [[file:../specs/Static-Binary-Command-Interception.macOS.md]] — strategy, research,
     citations (Tier 3, §Empirical-validation, §Follow-up, §Outstanding).

@@ -111,3 +111,29 @@ fn names_reach_only_their_own_key() {
         .collect();
     assert!(stray.is_empty(), "{stray:?}");
 }
+
+/// A key file someone made looser is refused and not read; it can still be
+/// deleted. A key directory made looser is refused when the store opens,
+/// not tightened again (APR-AREQ14, owner-only key files, SEC-761).
+///
+/// @tag ah-key-custody approvals macos security
+/// @spec specs/Interactive-Login-Requests.md#apr-areq14-the-linux-decision-helper-lives-inside-ah-key-custodys-broker-statusapproved
+#[test]
+fn a_looser_key_file_or_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, keys) = store();
+    let public = keys.create("codetracer").expect("create");
+    // The vacuity guard: the owner-only file reloads.
+    assert_eq!(keys.public_key("codetracer").expect("reload"), public);
+
+    let keys_dir = dir.path().join("decision-keys");
+    let file = keys_dir.join("codetracer.se");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let refused = keys.public_key("codetracer").expect_err("a looser key file");
+    assert!(refused.to_string().contains("owner-only"), "{refused}");
+    keys.delete("codetracer").expect("a looser key file can still be deleted");
+
+    std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let refused = MacDecisionKeys::new(&keys_dir).err().expect("a looser key directory");
+    assert!(refused.to_string().contains("owner-only"), "{refused}");
+}

@@ -87,13 +87,17 @@ It is made the way `ah <agent> --non-interactive` makes one, with the following 
   [direct-launchers.md → Host-home launches](CLI/direct-launchers.md#host-home-launches). Request
   capture applies as it does to every direct launch
   ([LLM-Request-Capture.md → When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
-- **The model** is the tier's model for the agent, from
-  `agent-config.model-tiers.<tier>.<agent>`
-  ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
-  The names live in that table, per agent and version, not in this spec. Where the table has no
-  entry for the agent, the call fails with `no_fast_model` (`no_tier_model` for another tier). It
-  never runs on another model in its place
-  ([Model-Selection.md](Model-Selection.md)).
+- **The model** is the tier's model for the agent at its installed version, as the tier resolver
+  decides it
+  ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)):
+  the operator's `agent-config.model-tiers.<tier>.<agent>` when set, otherwise the tier's models in
+  ah-lib's world data for the agent's provider, limited to the models that version offers
+  ([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)). The names live in
+  that data, not in this spec. Every LLM provider has a fast model, so a tier that resolves to no
+  model is a gap in that data; the call then fails with `no_fast_model` (`no_tier_model` for
+  another tier), carrying the resolver's reason. It never runs on another model in its place
+  ([Model-Selection.md](Model-Selection.md)). _Approved 2026-12-10 by ZK (One-Shot tiers via the
+  resolver)._
 - **No tools, nothing of the user's.** The agent runs with its tools off, or in its read-only or plan
   mode where it cannot turn them off. Its working directory is a fresh, empty scratch directory,
   never the user's repository, and the directory is deleted after the call. It holds nothing but
@@ -123,8 +127,8 @@ How each agent is launched for a one-shot call lives in a shipped table,
 `ah-lib://agent-config/one-shot.toml` (name proposed). Like the agents' built-in model catalogs in
 the [Agent Capability Model](Agent-Capability-Model.md#configuration-facet), every row is grounded
 in the agent's documentation or installed source and keyed by the agent's version, and the table has
-to be kept current as agents release new versions, as those records do
-([the issue](../issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org)).
+to be kept current as agents release new versions, as those records do. It says how to launch the
+agent, not which model a tier names.
 Each row gives:
 
 - the non-interactive mode;
@@ -172,7 +176,7 @@ On failure, it returns one of these typed failures, each with a short message:
 | Failure            | When                                                                                                        |
 | ------------------ | ----------------------------------------------------------------------------------------------------------- |
 | `timeout`          | The deadline passed before an answer. The process group is killed.                                          |
-| `no_fast_model`    | The table has no `fast` model for the agent and its version (`no_tier_model` for another tier).             |
+| `no_fast_model`    | The `fast` tier resolves to no model for the agent and its version (`no_tier_model` for another tier).      |
 | `no_one_shot_mode` | The agent has no row in the one-shot table, or no non-interactive mode.                                     |
 | `no_account`       | The launch found no account for the principal (none stored, all refused or limited).                        |
 | `harness_failed`   | The agent exited, or was killed, without an answer: a non-zero exit, an empty or truncated output, a crash. |

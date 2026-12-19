@@ -26,8 +26,9 @@ import {
   type PipelineStage,
 } from '../task-details/cards/CommandLine.js';
 import { PIPE_PREVIEW_BYTES, exactBytes, formatBytes, pipeView } from '../../lib/pipe-bytes.js';
+import { format, t, tn } from '../../l10n';
 
-import { CodeLines, digitsOf } from './CodeLines.js';
+import { CodeLines, digitsOf, stderrLabel } from './CodeLines.js';
 import type {
   FeedItem,
   FeedPipeline,
@@ -141,19 +142,34 @@ const statusAttr = (stage: FeedPipelineStage) =>
     unknown: 'unknown',
   })[stage.status];
 
+/**
+ * `exit N`: a command's or stage's exit status (`?` when unknown), shown by
+ * the stage panel and the feed's command rows.
+ */
+export function exitLabel(code: number | string): string {
+  return format(
+    t({
+      comment: 'code: the exit status of a command (a number, or ? when unknown)',
+    })`exit ${code}`,
+  );
+}
+
+/** "running": a command or stage still running (the stage chip, the feed's pipeline cue). */
+export const runningLabel = () => format(t({ ctx: 'command status' })`running`);
+
 /** A stage's status in words (the panel's chip). */
 function stageWords(stage: FeedPipelineStage): string {
   switch (stage.status) {
     case 'success':
-      return 'exit 0';
+      return exitLabel(0);
     case 'failure':
-      return `exit ${stage.exitCode ?? '?'}`;
+      return exitLabel(stage.exitCode ?? '?');
     case 'skipped':
-      return 'not executed';
+      return format(t({ ctx: 'command status' })`not executed`);
     case 'running':
-      return 'running';
+      return runningLabel();
     default:
-      return 'status not reported';
+      return format(t({ ctx: 'command status' })`status not reported`);
   }
 }
 
@@ -164,8 +180,40 @@ function pipeBytesAfter(stages: readonly FeedPipelineStage[], i: number): number
   return stage.stdout ? stage.stdout.length : stage.outputBytes;
 }
 
-const formatMs = (ms: number) =>
-  ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
+const formatMs = (ms: number) => {
+  if (ms < 1000) {
+    const duration = String(Math.round(ms));
+    return format(t({ comment: 'duration: a number of milliseconds' })`${duration} ms`);
+  }
+  const duration = (ms / 1000).toFixed(ms < 10000 ? 1 : 0);
+  return format(t({ comment: 'duration: a number of seconds' })`${duration} s`);
+};
+
+/** "Close": the stage panel's close button (its name and tooltip). */
+const closeLabel = () => format(t`Close`);
+
+/** The note in place of binary output; `size` is its exact size ("1,234 bytes"). */
+function binaryNote(size: string): string {
+  return format(
+    t({
+      comment: 'size: the exact size of the output, e.g. 1,234 bytes',
+    })`Binary output (${size}): open it from the byte counter after this command.`,
+  );
+}
+
+/** `… N more bytes`: the output past the preview. */
+function moreBytesLabel(count: number): string {
+  return format(
+    tn(
+      '… {$count :number} more byte',
+      '… {$count :number} more bytes',
+      { count },
+      {
+        comment: 'count: the number of bytes of output not shown yet',
+      },
+    ),
+  );
+}
 
 /** A stage's output: text with line numbers (the first 4 KiB, then "… N more bytes"), or binary. */
 function StageOutput(props: { bytes: Uint8Array; stderr?: string | undefined }) {
@@ -183,7 +231,7 @@ function StageOutput(props: { bytes: Uint8Array; stderr?: string | undefined }) 
         when={lines().length}
         fallback={
           <Show when={text()}>
-            <div class="af-pipe-empty">No output.</div>
+            <div class="af-pipe-empty">{format(t`No output.`)}</div>
           </Show>
         }
       >
@@ -197,18 +245,15 @@ function StageOutput(props: { bytes: Uint8Array; stderr?: string | undefined }) 
         />
       </Show>
       <Show when={!text()}>
-        <div class="af-pipe-empty">
-          Binary output ({exactBytes(props.bytes.length)}): open it from the byte counter after this
-          command.
-        </div>
+        <div class="af-pipe-empty">{binaryNote(exactBytes(props.bytes.length))}</div>
       </Show>
       <Show when={text() && (view().moreBytes > 0 || all())}>
         <div class="af-pipe-more">
           <Show when={!all()}>
-            <span>… {view().moreBytes.toLocaleString('en-US')} more bytes</span>
+            <span>{moreBytesLabel(view().moreBytes)}</span>
           </Show>
           <button type="button" class="af-pipe-link" onClick={() => setAll(v => !v)}>
-            {all() ? 'Show the first 4 KiB' : 'Open full output'}
+            {all() ? format(t`Show the first 4 KiB`) : format(t`Open full output`)}
           </button>
         </div>
       </Show>
@@ -235,9 +280,23 @@ function StageBody(props: { pipeline: FeedPipeline; index: number }) {
     let k = props.index - 1;
     while (k >= 0 && stages[k]!.status === 'skipped') k--;
     const prev = stages[k];
-    if (!prev) return 'It was not executed.';
+    if (!prev) return format(t`It was not executed.`);
     const op = stage().op;
-    return `Not executed: stage ${k + 1} ${prev.status === 'failure' ? `failed (exit ${prev.exitCode ?? '?'})` : 'succeeded'} and \`${op}\` skips the rest.`;
+    const stageNumber = k + 1;
+    if (prev.status === 'failure') {
+      const code = prev.exitCode ?? '?';
+      return format(
+        t({
+          comment:
+            'stageNumber: the earlier stage (1, 2, …); code: its exit status; op: the shell operator (&&, ||, ;)',
+        })`Not executed: stage ${stageNumber} failed (exit ${code}) and \`${op}\` skips the rest.`,
+      );
+    }
+    return format(
+      t({
+        comment: 'stageNumber: the earlier stage (1, 2, …); op: the shell operator (&&, ||, ;)',
+      })`Not executed: stage ${stageNumber} succeeded and \`${op}\` skips the rest.`,
+    );
   };
   return (
     <>
@@ -249,20 +308,28 @@ function StageBody(props: { pipeline: FeedPipeline; index: number }) {
           {stageWords(stage())}
         </span>
         <Show when={stage().durationMs !== undefined}>
-          <Fact label="took">{formatMs(stage().durationMs!)}</Fact>
+          <Fact label={format(t({ ctx: 'stage fact: its duration' })`took`)}>
+            {formatMs(stage().durationMs!)}
+          </Fact>
         </Show>
         <Show when={bytesIn() !== null}>
-          <Fact label="in" title={exactBytes(bytesIn()!)}>
+          <Fact
+            label={format(t({ ctx: 'stage fact: bytes piped into it' })`in`)}
+            title={exactBytes(bytesIn()!)}
+          >
             {formatBytes(bytesIn()!)}
           </Fact>
         </Show>
         <Show when={bytesOut() !== null && stage().status !== 'skipped'}>
-          <Fact label="out" title={exactBytes(bytesOut()!)}>
+          <Fact
+            label={format(t({ ctx: 'stage fact: bytes it wrote' })`out`)}
+            title={exactBytes(bytesOut()!)}
+          >
             {formatBytes(bytesOut()!)}
           </Fact>
         </Show>
         <Show when={stage().stderrBytes}>
-          <Fact label="stderr" title={exactBytes(stage().stderrBytes!)}>
+          <Fact label={stderrLabel()} title={exactBytes(stage().stderrBytes!)}>
             {formatBytes(stage().stderrBytes!)}
           </Fact>
         </Show>
@@ -276,10 +343,12 @@ function StageBody(props: { pipeline: FeedPipeline; index: number }) {
           fallback={
             <div class="af-pipe-empty">
               {stage().status === 'running'
-                ? 'No output yet.'
+                ? format(t`No output yet.`)
                 : props.pipeline.source === 'parsed'
-                  ? 'Stage results not reported by the agent; the overall exit is shown on the last stage.'
-                  : 'Output not captured: the agent reported no stage streams.'}
+                  ? format(
+                      t`Stage results not reported by the agent; the overall exit is shown on the last stage.`,
+                    )
+                  : format(t`Output not captured: the agent reported no stage streams.`)}
             </div>
           }
         >
@@ -302,6 +371,7 @@ export function PipelinePanel(props: PipelinePanelProps): JSX.Element {
       {key => {
         const pipeline = () => props.item.pipeline!;
         const stage = () => pipeline().stages[key.index];
+        const stageNumber = key.index + 1;
         return (
           <Show when={stage()}>
             <div
@@ -309,12 +379,18 @@ export function PipelinePanel(props: PipelinePanelProps): JSX.Element {
               data-pipe-panel="stage"
               data-index={key.index}
               role="region"
-              aria-label={`Stage ${key.index + 1} details`}
+              aria-label={format(
+                t({ comment: 'stageNumber: the stage (1, 2, …)' })`Stage ${stageNumber} details`,
+              )}
               onClick={event => event.stopPropagation()}
             >
               <div class="af-pipe-panel-head">
                 <span class="af-pipe-panel-title">
-                  <span class="af-pipe-panel-kind">Stage {key.index + 1}</span>
+                  <span class="af-pipe-panel-kind">
+                    {format(
+                      t({ comment: 'stageNumber: the stage (1, 2, …)' })`Stage ${stageNumber}`,
+                    )}
+                  </span>
                   <CommandLine
                     command={stage()!.command}
                     status={stage()!.status}
@@ -326,8 +402,8 @@ export function PipelinePanel(props: PipelinePanelProps): JSX.Element {
                 <button
                   type="button"
                   class="af-pipe-close"
-                  aria-label="Close"
-                  title="Close"
+                  aria-label={closeLabel()}
+                  title={closeLabel()}
                   onClick={() => props.panel.close()}
                 >
                   <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">

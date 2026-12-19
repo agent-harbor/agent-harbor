@@ -1,0 +1,92 @@
+#+TITLE: Agent Harbor Hub WebUI: Small-Screen & Phone Usability Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Await operator approval of MOBILE-AREQ1..4 in specs/Design-System/WebUI-Design-Brief.md, then dispatch MOBILE-M1.
+  :last_updated: 2026-12-18
+  :current_milestone: MOBILE-M0
+  :executive_summary: Improve the Agent Harbor Hub WebUI for phone and small-screen viewports (<= 768px, 390x844 and 375x812) so the operator can triage inbox questions, inspect sessions, and talk to the Manager from a phone while away, without regressing desktop layouts.
+  :landing_branch: agents
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: (1) Single-column responsive shell <= 768px with closed-by-default overlay drawers and zero horizontal scroll. (2) >= 44px touch targets, >= 16px form inputs, 100dvh + safe-area insets. (3) Full-width usable inbox, session feed, Manager chat, and embedded feedback frames. (4) Automated 390x844 and 375x812 regression tests across Neon Cyan and Figma Clean without regressing >= 1280px desktop.
+  :related_specs: [[file:../specs/Design-System/WebUI-Design-Brief.md][WebUI-Design-Brief.md]], [[file:../specs/Design-System/UI-Kit.md][UI-Kit.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
+  :END:
+
+  Operator direction (2026-12-18 10:05 EET), verbatim:
+
+  #+begin_quote
+  The hub is complicated system and it frequently has issues. I'd love to have
+  it accessible while I'm away and the UIs definitely need to improve their
+  support for working well on small screens, but what I also want you to
+  build is something very simple that works around the new ah manager ask
+  interface that I trust we'll be able to get right before I leave.
+  #+end_quote
+
+* Milestones
+
+** MOBILE-M0: Spec approval for small-screen phone requirements (MOBILE-AREQ1..4)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [X] Add =MOBILE-AREQ1= through =MOBILE-AREQ4= (=[status:proposed]=) to =specs/Design-System/WebUI-Design-Brief.md=.
+    - [ ] Obtain operator approval on =MOBILE-AREQ1..4= and update markers from =[status:proposed]= to =[status:approved]=.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: wui_mob_spec_lint_and_approval
+      description: `ah milestone check milestones/2026-12-18-WebUI-Small-Screen-Mobile.milestones.org` passes and every MOBILE-AREQ1..4 in specs/Design-System/WebUI-Design-Brief.md carries `[status:approved]` with operator sign-off recorded.
+      status: pending
+      vacuity_guard: asserts all four MOBILE-AREQ1..4 headings exist and contain `[status:approved]`.
+      negative_control: leaving any AREQ at `[status:proposed]` fails the check.
+      falsifying_mutation: deleting MOBILE-AREQ4 fails the count check.
+    #+end_src
+
+** MOBILE-M1: Responsive shell, drawers, top bar, touch targets & core mobile views (<= 768px)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MOBILE-M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Responsive shell at =<= 768px=: single-column main view, left/right sidebars closed on load, overlay drawers with =44px= close button, auto-close on navigation, =viewport-fit=cover=, =100dvh=, =env(safe-area-inset-*)=.
+    - [ ] Top bar wrapping/overflow without clipping; =>= 44px= primary touch targets and =>= 16px= inputs/composers on phone viewports.
+    - [ ] Inbox page, session activity feed, Manager chat, and =FeedbackFormFrame= render cleanly full-width with zero sideways scroll on 390x844 and 375x812; desktop =1280x800= unchanged.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: webui_mobile_shell_and_views_layout
+      description: Headless Chromium layout & interaction checks at 390x844 and 375x812 (Neon Cyan + Figma Clean) assert scrollWidth <= innerWidth, closed-by-default sidebars, overlay open/close + close-on-nav, >=44px primary buttons, >=16px inputs, and full inbox/session/manager interaction; 1280x800 negative control asserts desktop layout unchanged.
+      status: pending
+      vacuity_guard: asserts non-zero rendered interactive controls and real navigation state transitions in Chromium.
+      negative_control: 1280x800 viewport verifies desktop sidebars stay inline and unaffected by phone media queries.
+      falsifying_mutation: dropping the <=768px drawer-closed rule or dropping the 44px/16px phone CSS rules makes the mobile test fail.
+    #+end_src
+
+** MOBILE-M2: Phone-viewport regression suite & before/after visual verification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MOBILE-M1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] Wire phone-viewport (390x844, 375x812) regression checks into the WebUI test suite (=just= target + CI).
+    - [ ] Generate before/after visual comparison sheets (Neon Cyan & Figma Clean) for operator visual review.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: webui_mobile_regression_ci_gate
+      description: Running the WebUI mobile regression suite executes all phone-viewport checks across both themes with zero skipped cases and catches injected overflow and sub-44px regressions.
+      status: pending
+      vacuity_guard: asserts exact count of executed phone-viewport test cases (>0, 0 skipped).
+      negative_control: injected horizontal-overflow element (width: 120vw) causes the suite to fail.
+      falsifying_mutation: removing the scrollWidth <= innerWidth assertion lets the overflow control pass silently.
+    #+end_src

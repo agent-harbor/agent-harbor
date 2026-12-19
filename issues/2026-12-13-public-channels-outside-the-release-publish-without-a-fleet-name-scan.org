@@ -1,0 +1,42 @@
+#+TITLE: Public channels outside the release publish without a fleet-name scan
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :found_by: fleet-review-2, reviewing release-fleet-hostname-gate
+  :observed_in: agents at ced29e9a1d18 with release-fleet-hostname-gate on top
+  :area: .github/workflows/deploy-sites.yml, reusable-deploy-site.yml, sync-ahlib.yml, sync-openapi.yml, sync-rest-client.yml, update-public-submodule.yml, sdk-release.yml
+  :severity: a fleet host name committed to a synced source would be published
+  :END:
+
+* Observed
+
+  The release, =publish-release.yml=, the CodeTracer test kit and the docs
+  sync scan what they publish for internal fleet host names
+  (=scripts/check-release-fleet-names.py=;
+  issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+  These channels publish without that scan:
+
+  | Workflow | Publishes |
+  |---|---|
+  | =deploy-sites.yml= (=reusable-deploy-site.yml=) | the websites, through =wrangler pages deploy= |
+  | =sync-ahlib.yml= | ah-lib to a public repository (=git push=) |
+  | =sync-openapi.yml= | the OpenAPI document to a public repository |
+  | =sync-rest-client.yml= | the REST client to a public repository |
+  | =update-public-submodule.yml= | the public submodule pointer |
+  | =sdk-release.yml= | the SDK packages |
+
+  =sync-ahlib.yml=, =sync-openapi.yml= and =sync-rest-client.yml= also copy
+  the private commit's message into the public commit
+  (=Triggered by: ${{ github.event.head_commit.message }}=), which
+  =sync-docs.yml= no longer does for that reason.
+
+* Expected
+
+  Every workflow that publishes outside the organisation scans what it
+  publishes with =just check-release-fleet-names= before publishing it, in
+  a step with no =if:= and no =continue-on-error=, and copies no private
+  commit message; =tests/release_fleet_names_test.py= pins each one, as it
+  pins =release.yml=, =publish-release.yml=, =ct-test-kit.yml= and
+  =sync-docs.yml=.

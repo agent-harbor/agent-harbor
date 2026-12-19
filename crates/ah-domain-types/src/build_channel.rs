@@ -46,6 +46,86 @@ pub const CHECKOUT_ID: Option<&str> = {
     if id.is_empty() { None } else { Some(id) }
 };
 
+/// The first 12 hex digits of the commit this binary was built from, when its
+/// packaging named one (`AH_BUILD_SOURCE_REVISION`, set by the Nix dev
+/// outputs of a committed tree); `None` for a release-channel build, a Cargo
+/// build or an uncommitted tree.
+pub const SOURCE_REVISION: Option<&str> = {
+    let revision = env!("AH_RESOLVED_SOURCE_REVISION");
+    if revision.is_empty() {
+        None
+    } else {
+        Some(revision)
+    }
+};
+
+/// The `version` label of the `ah_build_info` and `ah_hub_build_info` series
+/// ([Versioning-Strategy.md § Build info metric](../../../specs/Versioning-Strategy.md#build-info-metric)):
+/// the workspace version followed by `+` and the abbreviated source
+/// revision (`0.6.29+0123456789ab`), or the bare workspace version when the
+/// build names no revision. It changes with every commit a host is moved to,
+/// not only with a workspace version bump.
+pub fn build_info_version() -> String {
+    build_info_version_of(env!("CARGO_PKG_VERSION"), SOURCE_REVISION)
+}
+
+/// [`build_info_version`] for the given workspace version and revision.
+pub fn build_info_version_of(pkg_version: &str, source_revision: Option<&str>) -> String {
+    match source_revision {
+        Some(revision) => format!("{pkg_version}+{revision}"),
+        None => pkg_version.to_owned(),
+    }
+}
+
+/// The `ah_build_info{component, version} 1` family in the Prometheus text
+/// format, with its `# HELP` and `# TYPE` lines, for a component that
+/// serves its own metrics (`daemon`, `llm-proxy`). `component` is a fixed
+/// name chosen by the caller, never user input.
+pub fn build_info_exposition(component: &str) -> String {
+    build_info_exposition_of(component, &build_info_version())
+}
+
+/// [`build_info_exposition`] for the given version label.
+pub fn build_info_exposition_of(component: &str, version: &str) -> String {
+    format!(
+        "# HELP ah_build_info The running build of an Agent Harbor component; always 1.\n\
+         # TYPE ah_build_info gauge\n\
+         ah_build_info{{component=\"{component}\",version=\"{version}\"}} 1\n"
+    )
+}
+
+/// The version a build reports, in `--version` and the REST version
+/// endpoint ([Versioning-Strategy.md § Build Identification](../../../specs/Versioning-Strategy.md#build-identification)).
+/// The build type is the channel, never git metadata: a `release`-channel
+/// build reports the plain workspace version (`0.6.29`), tagged or not; a
+/// `dev` build `0.6.29-dev`, followed by `+SHA.branch` (or `+SHA.dirty`) when
+/// it was given git metadata. The callers pass their own compile-time
+/// metadata and [`BUILD_CHANNEL`].
+pub fn display_version(
+    channel: BuildChannel,
+    pkg_version: &str,
+    git_sha: &str,
+    git_branch: &str,
+    git_dirty: bool,
+) -> String {
+    if channel == BuildChannel::Release {
+        return pkg_version.to_string();
+    }
+    let mut version = format!("{pkg_version}-dev");
+    if !git_sha.is_empty() {
+        version.push('+');
+        version.push_str(git_sha);
+        if git_dirty {
+            version.push_str(".dirty");
+        } else if !git_branch.is_empty() {
+            version.push('.');
+            // Sanitize the branch name (replace / with -).
+            version.push_str(&git_branch.replace('/', "-"));
+        }
+    }
+    version
+}
+
 impl Serialize for BuildChannel {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
@@ -99,6 +179,39 @@ impl fmt::Display for BuildIdentity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_release_build_reports_the_plain_version() {
+        // Even with git metadata: the channel decides, not the metadata.
+        assert_eq!(
+            display_version(BuildChannel::Release, "0.6.29", "a1b2c3d", "agents", false),
+            "0.6.29"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Release, "0.6.29", "", "", false),
+            "0.6.29"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Release, "0.6.29", "a1b2c3d", "", true),
+            "0.6.29"
+        );
+    }
+
+    #[test]
+    fn a_dev_build_reports_dev_and_its_metadata() {
+        assert_eq!(
+            display_version(BuildChannel::Dev, "0.6.29", "", "", false),
+            "0.6.29-dev"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Dev, "0.6.29", "a1b2c3d", "light/gate", false),
+            "0.6.29-dev+a1b2c3d.light-gate"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Dev, "0.6.29", "a1b2c3d", "agents", true),
+            "0.6.29-dev+a1b2c3d.dirty"
+        );
+    }
+
     use std::ffi::OsStr;
     use std::fs;
 
@@ -179,6 +292,39 @@ mod tests {
                 matches!(
                     parse_checkout_revision(Some(OsStr::new(invalid))),
                     Err(BuildInputError::InvalidCheckoutRevision { .. })
+                ),
+                "{invalid:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn source_revision_is_a_full_commit_hash_abbreviated() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            parse_source_revision(Some(OsStr::new(sha1))),
+            Ok(Some("0123456789ab".to_owned()))
+        );
+        assert_eq!(
+            parse_source_revision(Some(OsStr::new(&sha256))),
+            Ok(Some("0123456789ab".to_owned()))
+        );
+        assert_eq!(parse_source_revision(None), Ok(None));
+        let dirty = format!("{sha1}-dirty");
+        let upper = sha1.to_uppercase();
+        for invalid in [
+            "",
+            "0123456789ab",
+            "sha256-AbC+/012=",
+            &dirty,
+            &upper,
+            &sha1[..39],
+        ] {
+            assert!(
+                matches!(
+                    parse_source_revision(Some(OsStr::new(invalid))),
+                    Err(BuildInputError::InvalidSourceRevision { .. })
                 ),
                 "{invalid:?} must be refused"
             );
@@ -313,6 +459,35 @@ mod tests {
             checkout_id: None,
         };
         assert_eq!(release.to_string(), "channel release");
+    }
+
+    #[test]
+    fn build_info_version_appends_the_source_revision() {
+        assert_eq!(
+            build_info_version_of("0.6.29", Some("0123456789ab")),
+            "0.6.29+0123456789ab"
+        );
+        assert_eq!(build_info_version_of("0.6.29", None), "0.6.29");
+        // The compiled value is the workspace version, plus the revision
+        // exactly when the build was given one.
+        let compiled = build_info_version();
+        assert!(compiled.starts_with(env!("CARGO_PKG_VERSION")));
+        assert_eq!(compiled.contains('+'), SOURCE_REVISION.is_some());
+    }
+
+    #[test]
+    fn build_info_exposition_is_one_gauge_sample() {
+        assert_eq!(
+            build_info_exposition_of("daemon", "0.6.29+0123456789ab"),
+            "# HELP ah_build_info The running build of an Agent Harbor component; always 1.\n\
+             # TYPE ah_build_info gauge\n\
+             ah_build_info{component=\"daemon\",version=\"0.6.29+0123456789ab\"} 1\n"
+        );
+        let compiled = build_info_exposition("llm-proxy");
+        assert!(compiled.contains(&format!(
+            "ah_build_info{{component=\"llm-proxy\",version=\"{}\"}} 1\n",
+            build_info_version()
+        )));
     }
 
     #[test]

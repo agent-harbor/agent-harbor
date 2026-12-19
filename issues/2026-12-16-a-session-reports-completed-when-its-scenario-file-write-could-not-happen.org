@@ -1,0 +1,77 @@
+#+TITLE: A session reports `completed` when its scenario's declared file write could not happen
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ b7b1682040523 (ah-rest-server built from this tree; ah CLI 0.6.26 from the runtime root)
+  :area: `crates/ah-rest-server/src/executor.rs` session completion; `ah acp client` tool-call result handling; `mock-agent` scenario replay
+  :END:
+
+* Observed
+
+  A task created through =POST /api/v1/tasks= with an
+  =acp_stdio_launch_command= of =mock-agent --scenario
+  tests/scenarios/basic/basic_file_write.yaml= reports =status: completed=
+  whether or not the scenario's declared side effect could be written.
+
+  The control arm's session log contains exactly one item — the scenario's own
+  scripted assistant line, =Completed basic file write scenario= — and no
+  permission error, no tool-call failure, and nothing at =error= or =warn= in
+  the server log. The failure is silent at every surface a caller can see:
+  the status, the logs, and the events.
+
+* Expected
+
+  A session whose agent could not perform a declared tool call should not
+  report =completed=. The scenario states its own expectation
+  (=expect.artifacts: [{type: taskFile, pattern: test.txt}]=), so the
+  information needed to distinguish the two outcomes is present in the
+  scenario and is not consulted at completion.
+
+  =status: completed= is what an API client keys on, so it should carry that
+  distinction, or the API should expose a result a client can check instead.
+
+* Evidence
+
+  Two arms, the same request, differing only in whether the workspace is
+  writable:
+
+  | arm | workspace | status | =test.txt= |
+  |-----+-----------+--------+------------|
+  | positive | writable | =completed= at t+10s | present, with the scenario's declared content |
+  | control | =chmod -R a-w= | =completed= at t+10s | ABSENT |
+
+  The positive arm is a genuine end-to-end session: the process tree showed
+  =ah agent record --agent-software acp ... -- ah acp client --working-copy
+  in-place --acp-agent-cmd <mock-agent> --scenario basic_file_write.yaml=, and
+  =test.txt= held the scenario's declared content.
+
+  The control arm's log, in full:
+
+  #+begin_example
+  {"items":[{"level":"info","message":"Completed basic file write scenario",
+             "ts":"2026-12-16T02:29:49.116Z"}]}
+  #+end_example
+
+  The recording for the control arm exists (=recording.ahr=, 2390 bytes).
+
+* Related
+
+  - =issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md=
+    reports a task reported completed between phases. Same symptom class — a
+    completion that is not one — by a different mechanism.
+
+* Not established
+
+  Whether =writeFile= was attempted and its =EACCES= swallowed, or never
+  attempted because =mock-agent= replays a scripted =status: ok= without
+  performing the write. The two have the same observable outcome through the
+  API and different fixes: the first is lost error propagation in the ACP
+  tool-call path; the second would mean scenario replay never touches the
+  filesystem, and the positive arm's file came from elsewhere — worth knowing
+  on its own. Distinguishing them needs the recording or a run with ACP
+  tool-call tracing.
+
+  Also not established: whether =expect.artifacts= is honoured by any runner.
+  If some harness checks it, the gap is only that the REST path does not.

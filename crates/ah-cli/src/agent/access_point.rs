@@ -2765,6 +2765,10 @@ impl AccessPointArgs {
             // exec passes, so it takes in-place hand-overs
             // (`crate::daemon::exec_in_place`).
             config.exec_in_place = true;
+            // It reports its build at `GET /metrics` on its REST listener,
+            // for a collector on the same host; a hub (with a fleet
+            // listener, above) does not.
+            config.build_info_component = Some("daemon");
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
@@ -3166,6 +3170,7 @@ impl AccessPointArgs {
             // Set by the per-user daemon mode only (no fleet listener).
             exec_in_place: false,
             metrics_listen: self.metrics_listen,
+            build_info_component: None,
         })
     }
 
@@ -3298,6 +3303,7 @@ impl AccessPointArgs {
             // Set by the per-user daemon mode only (no fleet listener).
             exec_in_place: false,
             metrics_listen: self.metrics_listen,
+            build_info_component: None,
         })
     }
 

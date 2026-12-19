@@ -3548,7 +3548,7 @@
 
 *** Goal
     Verify on Linux (`gpu-server-001`) all platform-specific paths of `M9`–`M12`
-    and close `M32` of `milestones/Agent-Anti-Halting.status.md`: Linux cgroup v2
+    and close `M32` of `docs/archive/milestone-status/Agent-Anti-Halting.md`: Linux cgroup v2
     containment (`CgroupContainer` / `cgroup.kill`), `/proc/<pid>/environ` +
     cgroup crash-recovery reaping (`reap_orphaned_leases`), Linux `/proc/<pid>/wchan`
     and Netlink `sock_diag` inspection in `HangDiagnosticEngine` through
@@ -3764,7 +3764,7 @@
       spelling, and classified even that as `WaitingForEvent`. A FIFO open with
       no writer is file I/O on a path the command named, and is classified as
       such.
-    - [X] Update `milestones/Agent-Anti-Halting.status.md` M32 to Completed once
+    - [X] Update `docs/archive/milestone-status/Agent-Anti-Halting.md` M32 to Completed once
       both macOS (`m4`) and Linux (`gpu-server-001`) verification suites pass
 
       Done, with what each host verified and the two residual gates named with
@@ -4147,6 +4147,91 @@
       file: crates/ah-rest-server/tests/
       description: Of three live sessions (one with =ah agent notifications= attached, one on =native-hook= with a verified hook, one on TUI injection only), the diagnostic lists only the third. Telling it to start the channel makes it attach, and it drops off the list.
       status: pending
+
+** M19: An operator's tool appends a pointer to a session's channel without a turn
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M7
+   :complexity: medium
+   :executor: ah-session-notify
+   :END:
+
+*** Goal
+    A trusted tool the operator runs outside any session (the fleet's
+    question tool) appends one notification to a session's queue through
+    =POST /api/v1/sessions/{id}/notifications= and =ah session notify=. It
+    never takes the prompt route's delivery inbox, fork, snapshot or
+    delivery lock, so a session whose last delivery is =delivery_uncertain=
+    still receives it, and an attached =ah agent notifications= writes it
+    at once.
+
+    Governing text (approved 2026-12-17 by ZK, relayed by agy-cloud-mgr;
+    payload and kind defaults approved the same day by agy-cloud-mgr):
+    - =specs/Agent-Notification-Channel.md= ANC-AREQ8;
+    - =specs/REST-Service/API.md= § Append a Notification to a Session's
+      Channel;
+    - =specs/CLI/session.md= § ah session notify.
+
+*** Deliverables
+    - [X] =ah_notification_routing::agent_session_operator_tool=: the three
+      class 3 kinds (=fleet_ask.answered=, =fleet_ask.commented=,
+      =fleet_ask.triage=), the request checks (kind, one bounded summary and
+      follow-up line, source, idempotency key, payload size), the
+      =trust: external= event with =source: operator_tool:<source>=, and the
+      idempotent publish (=notify:<key>= correlation; a live event is a
+      replay).
+    - [X] =POST /api/v1/sessions/{id}/notifications= in =ah-rest-server=:
+      operator credential, 403 for an agent's credential, 404 for an unknown
+      session, 400 / 422 refusals, 201 / 200 answers with =reader_present=
+      from =session_has_active_channel=. Registered in the OpenAPI document.
+    - [X] =RestClient::notify_session= and the contract types
+      =SessionNotificationRequest= / =SessionNotificationResponse=.
+    - [X] =ah session notify <SESSION_ID> --kind --summary [--follow-up]
+      [--payload] [--source] [--idempotency-key]=, through the resolved
+      server (local daemon or =--api-base-url=), printing the event id or the
+      answer with =--json=.
+
+*** Verification
+    - test_name: operator_tool_notification_checks_compose_an_external_pointer
+      file: crates/ah-notification-routing/src/agent_session_operator_tool.rs
+      description: An admitted request becomes a =trust: external= event with =source: operator_tool:fleet-ask=, a one-line summary, its follow-up, the =notify:<key>= correlation id and the echoed payload; a blank follow-up is absent and a long summary is cut to 500 characters.
+      status: passing
+      falsifying_mutation: Dropping the follow-up from the composed event fails it (run 2026-12-17).
+    - test_name: operator_tool_notification_checks_refuse_what_the_route_refuses
+      file: crates/ah-notification-routing/src/agent_session_operator_tool.rs
+      description: Empty or malformed kinds, blank summaries, a malformed source or key, and a payload over 4096 bytes are 400-class refusals; =session.finished=, =session.messaged= and an unregistered =fleet_ask.*= kind are not admitted.
+      status: passing
+      falsifying_mutation: Accepting an empty summary fails it; admitting any valid kind fails it (both run 2026-12-17).
+    - test_name: an_operator_tool_notification_wakes_the_sessions_own_monitor_with_its_exact_line
+      file: crates/ah-rest-server/tests/session_notifications.rs
+      description: With the session's own monitor attached over its real route and holding a wait, the route answers 201 with =reader_present: true=, the wait ends at once, and the monitor reads one line with the request's exact kind, summary and follow-up, =trust: external= and the operator-tool source; the payload is echoed and never streamed.
+      status: passing
+      negative_control: A second session with no monitor attached answers =reader_present: false=.
+      falsifying_mutation: Skipping the queue append (a composed event handed back, nothing written) fails it and every other test of the file; dropping =follow_up= from the event fails it (both run 2026-12-17).
+    - test_name: an_operator_tool_notification_reaches_a_session_whose_prompt_delivery_is_uncertain
+      file: crates/ah-rest-server/tests/session_notifications.rs
+      description: A session whose first prompt ended =delivery_uncertain= refuses the next prompt with 409, yet the notification answers 201, appends one event, and sends nothing to the agent.
+      status: passing
+      vacuity_guard: The test asserts the prompt route's 409 first, so the lock it bypasses is really held.
+    - test_name: the_notification_route_refuses_unknown_sessions_bad_fields_unadmitted_kinds_and_agent_tokens
+      file: crates/ah-rest-server/tests/session_notifications.rs
+      description: An unknown session is 404, an empty kind or summary 400, =session.finished= 422 =not_admitted=, and a session capability token 403; none appends anything.
+      status: passing
+      vacuity_guard: The same session then accepts a well-formed request and its queue holds one event.
+      falsifying_mutation: Accepting an empty summary fails it (run 2026-12-17).
+    - test_name: a_repeated_idempotency_key_answers_the_first_event_and_appends_nothing
+      file: crates/ah-rest-server/tests/session_notifications.rs
+      description: A second request with the same key answers 200, =replayed: true=, the first event's id, and the queue holds one event; another key appends a second.
+      status: passing
+    - test_name: ah_session_notify_appends_an_event_the_running_notifications_stream_writes
+      file: crates/ah-cli/tests/session_notify_cli.rs
+      description: The real =ah session notify ... --json= against a live server (=--api-base-url=) exits 0 with the event id and echoed payload; a running =ah agent notifications --session <id> --since 0= writes the event as one line with its exact kind, summary and follow-up; a repeated =--idempotency-key= is a replay of the same event; the plain output names the event.
+      status: passing
+      falsifying_mutation: The CLI not forwarding =--idempotency-key= fails it; not forwarding =--payload= fails it (both run 2026-12-17).
+    - test_name: ah_session_notify_fails_clearly_for_an_unknown_session_a_refused_kind_and_bad_payload
+      file: crates/ah-cli/tests/session_notify_cli.rs
+      description: An unknown session, a kind outside the three, and a =--payload= that is not JSON each exit non-zero with the reason on stderr.
+      status: passing
 
 * References
 

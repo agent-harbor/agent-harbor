@@ -476,6 +476,9 @@ async fn try_record_local_snapshot(
     if !db_path.exists() {
         return Ok(());
     }
+    if crate::daemon::direct_db_open::skip_direct_daemon_db_open("recording the prompt snapshot") {
+        return Ok(());
+    }
     // Best-effort, so bounded (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
     let db = ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
         &db_path,
@@ -499,4 +502,29 @@ async fn try_record_local_snapshot(
         })
         .await?;
     Ok(())
+}
+
+// The module's only test needs the Linux daemon support
+// (`RefusingDaemon`), so the module itself is Linux-only: on any other OS its
+// `use super::*` would be unused and fail `clippy -D warnings`.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock, the prompt snapshot (best-effort) is not recorded in the
+    /// daemon's database, which a direct open would map.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_the_prompt_snapshot_does_not_open_a_running_daemons_database() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        let snapshot: PromptSnapshot = serde_json::from_value(serde_json::json!({
+            "format": 1, "role": "worker", "tier": "full", "delivery": "append",
+            "system_text": "system", "system_sha256": "00",
+            "base_reference": "base", "role_reference": "role",
+        }))
+        .expect("a minimal prompt snapshot");
+        record_local_snapshot(Some("a-session"), &snapshot).await;
+        daemon.assert_untouched("record_local_snapshot");
+    }
 }

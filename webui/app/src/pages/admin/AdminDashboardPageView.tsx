@@ -18,14 +18,17 @@ import { A } from '@solidjs/router';
 import type { AdminDashboardPageVM } from './admin-dashboard-page-vm';
 import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
+
+import { TENANT_STATUS_LABEL } from '../../components/admin/TenantList';
 
 /**
  * Stat card component for the dashboard.
  */
 function StatCard(props: {
-  title: string;
+  title: Msg;
   value: string | number;
-  change?: string;
+  change?: Msg;
   changeType?: 'positive' | 'negative' | 'neutral';
   icon: string;
   color: string;
@@ -38,23 +41,25 @@ function StatCard(props: {
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>
         </div>
-        <div class="ml-5 w-0 flex-1">
+        <div class="ms-5 w-0 flex-1">
           <dl>
-            <dt class="truncate text-sm font-medium text-secondary">{props.title}</dt>
+            <dt class="truncate text-sm font-medium text-secondary">{format(props.title)}</dt>
             <dd class="flex items-baseline">
               <div class="text-2xl font-semibold text-heading">{props.value}</div>
               <Show when={props.change}>
-                <div
-                  class={`ml-2 flex items-baseline text-sm font-semibold ${
-                    props.changeType === 'positive'
-                      ? 'text-status-success-text'
-                      : props.changeType === 'negative'
-                        ? 'text-status-error-text'
-                        : 'text-secondary'
-                  }`}
-                >
-                  {props.change}
-                </div>
+                {change => (
+                  <div
+                    class={`ms-2 flex items-baseline text-sm font-semibold ${
+                      props.changeType === 'positive'
+                        ? 'text-status-success-text'
+                        : props.changeType === 'negative'
+                          ? 'text-status-error-text'
+                          : 'text-secondary'
+                    }`}
+                  >
+                    {format(change())}
+                  </div>
+                )}
               </Show>
             </dd>
           </dl>
@@ -67,7 +72,7 @@ function StatCard(props: {
 /**
  * Quick action card component.
  */
-function QuickAction(props: { title: string; description: string; href: string; icon: string }) {
+function QuickAction(props: { title: Msg; description: Msg; href: string; icon: string }) {
   return (
     <A
       href={props.href}
@@ -82,8 +87,8 @@ function QuickAction(props: { title: string; description: string; href: string; 
       </div>
       <div class="min-w-0 flex-1">
         <span class="absolute inset-0" aria-hidden="true" />
-        <p class="text-sm font-medium text-heading">{props.title}</p>
-        <p class="truncate text-sm text-secondary">{props.description}</p>
+        <p class="text-sm font-medium text-heading">{format(props.title)}</p>
+        <p class="truncate text-sm text-secondary">{format(props.description)}</p>
       </div>
     </A>
   );
@@ -97,9 +102,9 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h2 class="text-xl font-semibold text-heading">Deployment overview</h2>
+          <h2 class="text-xl font-semibold text-heading">{format(t`Deployment overview`)}</h2>
           <p class="mt-1 text-sm text-secondary">
-            Overview of your Agent Harbor multi-tenant deployment.
+            {format(t`Overview of your Agent Harbor multi-tenant deployment.`)}
           </p>
         </div>
 
@@ -107,7 +112,7 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
           fallback={
             <div class="flex items-center justify-center py-12">
               <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-              <span class="ml-2 text-secondary">Loading dashboard...</span>
+              <span class="ms-2 text-secondary">{format(t`Loading dashboard...`)}</span>
             </div>
           }
         >
@@ -118,7 +123,7 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
                 class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
                 role="alert"
               >
-                Failed to load dashboard data. Please try again later.
+                {format(t`Failed to load dashboard data. Please try again later.`)}
               </div>
             }
           >
@@ -128,25 +133,25 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
                   {/* Stats Grid */}
                   <div class="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
                     <StatCard
-                      title="Active Tenants"
+                      title={t`Active Tenants`}
                       value={dashboardData().summary.total_active_tenants}
                       icon="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"
                       color="bg-brand"
                     />
                     <StatCard
-                      title="Suspended Tenants"
+                      title={t`Suspended Tenants`}
                       value={dashboardData().summary.total_suspended_tenants}
                       icon="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"
                       color="bg-status-warning"
                     />
                     <StatCard
-                      title="Active Sessions"
+                      title={t`Active Sessions`}
                       value={dashboardData().summary.total_active_sessions}
                       icon="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
                       color="bg-status-success"
                     />
                     <StatCard
-                      title="Total Storage"
+                      title={t`Total Storage`}
                       value={formatBytes(dashboardData().summary.total_storage_bytes)}
                       icon="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"
                       color="bg-status-queued"
@@ -155,17 +160,17 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
 
                   {/* Quick Actions */}
                   <div>
-                    <h2 class="text-lg font-medium text-heading">Quick Actions</h2>
+                    <h2 class="text-lg font-medium text-heading">{format(t`Quick Actions`)}</h2>
                     <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                       <QuickAction
-                        title="Create Tenant"
-                        description="Add a new tenant to the system"
+                        title={t`Create Tenant`}
+                        description={t`Add a new tenant to the system`}
                         href="/admin/tenants/new"
                         icon="M12 4v16m8-8H4"
                       />
                       <QuickAction
-                        title="View Audit Logs"
-                        description="Review security and access events"
+                        title={t`View Audit Logs`}
+                        description={t`Review security and access events`}
                         href="/admin/audit"
                         icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
                       />
@@ -175,12 +180,12 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
                   {/* Recent Tenants */}
                   <div>
                     <div class="flex items-center justify-between">
-                      <h2 class="text-lg font-medium text-heading">Recent Tenants</h2>
+                      <h2 class="text-lg font-medium text-heading">{format(t`Recent Tenants`)}</h2>
                       <A
                         href="/admin/tenants"
                         class="text-sm font-medium text-brand hover:text-brand"
                       >
-                        View all
+                        {format(t`View all`)}
                       </A>
                     </div>
                     <div class={`mt-4 overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
@@ -188,9 +193,9 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
                         when={dashboardData().recentTenants.length > 0}
                         fallback={
                           <div class="p-6 text-center text-secondary">
-                            No tenants yet.{' '}
+                            {format(t`No tenants yet.`)}{' '}
                             <A href="/admin/tenants/new" class="text-brand hover:underline">
-                              Create one
+                              {format(t`Create one`)}
                             </A>
                           </div>
                         }
@@ -216,7 +221,10 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
                                             {tenant.name}
                                           </p>
                                           <p class="mt-1 text-sm text-secondary">
-                                            <code class="rounded bg-surface-hover px-1 py-0.5">
+                                            <code
+                                              class="rounded bg-surface-hover px-1 py-0.5"
+                                              dir="ltr"
+                                            >
                                               {tenant.slug}
                                             </code>
                                           </p>
@@ -233,7 +241,10 @@ export function AdminDashboardPageView(props: { vm: AdminDashboardPageVM }): JSX
                                               : 'bg-status-error/15 text-primary'
                                         }`}
                                       >
-                                        {tenant.status}
+                                        {format(
+                                          TENANT_STATUS_LABEL[tenant.status] ??
+                                            verbatim(tenant.status),
+                                        )}
                                       </span>
                                     </div>
                                   </div>

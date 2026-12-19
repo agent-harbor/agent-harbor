@@ -33,6 +33,11 @@ url = { workspace = true }
 default = ["fastembed"]
 fastembed = ["dep:fastembed", "dep:libloading", "dep:ort"]
 
+# The index inside a repository's state directory is reached through
+# descriptor-relative calls that never follow a link (`src/index_db.rs`).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 # Windows loads ONNX Runtime at run time instead of linking it into ah.exe.
 # The prebuilt static ONNX Runtime that `ort` downloads by default was compiled
 # for AVX2/BMI2 and registers its kernels in static initializers, so a linked

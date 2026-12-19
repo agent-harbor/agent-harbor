@@ -231,6 +231,11 @@ pub struct InboxListArgs {
     /// interactive_command, browser_handoff
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<ListKind>,
+    /// Only the questions a running agent is blocked on now (`blockingLive`):
+    /// answering one unblocks the agent. They lead the inbox's order; a
+    /// question parked by an agent that has exited is left out.
+    #[arg(long)]
+    pub live_blocking: bool,
 }
 
 /// The kind name of a browser handoff in `ah inbox list` (`--kind`, and the
@@ -266,7 +271,8 @@ impl InboxListArgs {
     /// naming them, and no `--status` (a handoff is not a session item, so a
     /// session status selects none).
     fn wants_handoffs(&self) -> bool {
-        self.status.is_none()
+        !self.live_blocking
+            && self.status.is_none()
             && (self.kind.is_empty() || self.kind.contains(&ListKind::BrowserHandoff))
     }
 }
@@ -396,6 +402,9 @@ fn filter(mut inbox: InboxResponse, args: &InboxListArgs) -> Result<InboxRespons
     }
     if !args.kind.is_empty() {
         inbox.items.retain(|item| args.kind.contains(&ListKind::Item(item.kind)));
+    }
+    if args.live_blocking {
+        inbox.items.retain(|item| item.blocking_live);
     }
     Ok(inbox)
 }
@@ -593,6 +602,19 @@ pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
         if let Some(question) = &item.question {
             let first = question.lines().next().unwrap_or_default();
             lines.push(format!("    ? {first}"));
+        }
+        // The agent's own choices, with the ids an answer may name.
+        if let Some(payload) = item.question_payload.as_ref().filter(|p| !p.options.is_empty()) {
+            let choices: Vec<String> = payload
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| match &option.id {
+                    Some(id) => format!("[{id}] {}", option.label),
+                    None => format!("[{}] {}", index + 1, option.label),
+                })
+                .collect();
+            lines.push(format!("    options: {}", choices.join("  ")));
         }
         // The session's consent to the Manager, when the item carries it
         // (G4: the operator could not tell a consenting session's item apart).
@@ -825,6 +847,8 @@ mod tests {
             budget: None,
             server: None,
             server_origin: None,
+            task_id: None,
+            task_title: None,
             request_id: None,
             manager,
             manager_role: None,
@@ -836,6 +860,8 @@ mod tests {
             note: None,
             last_message: None,
             manager_disposition: None,
+            blocking_live: false,
+            question_payload: None,
             rotation: None,
         };
         let consenting = item(

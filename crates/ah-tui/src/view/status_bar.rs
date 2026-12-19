@@ -38,6 +38,7 @@
 //! chips and the scroll position are not in the row (§ Not in the row).
 
 use ah_domain_types::AgentSoftware;
+use ah_l10n::t;
 pub use ah_recorder::screen_gutter::{Gutter, MAX_GUTTER};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -46,6 +47,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use crate::l10n::tr;
 use crate::theme::Theme;
 use crate::view_model::context_breakdown::CostSegment;
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
@@ -521,7 +523,13 @@ impl StatusTemplateState {
                 }
             }
         };
-        let notice = rejection.map(|reason| format!("tui.status-bar.{key} rejected: {reason}"));
+        let notice = rejection.map(|reason| {
+            let setting = format!("tui.status-bar.{key}");
+            tr(&t!(
+                "{$setting} rejected: {$reason}",
+                ctx = "status bar template notice"
+            ))
+        });
         let mut announced = self.announced.borrow_mut();
         if let Some(notice) = &notice {
             if announced.as_ref().is_none_or(|(text, _)| text != notice) {
@@ -827,7 +835,7 @@ impl<K> StatusWidget<K> {
             priority: None,
             text: None,
             forms: vec![vec![Piece::new(
-                format!("{percent}% ctx"),
+                tr(&t!("{$percent}% ctx", ctx = "context window usage")),
                 Style::default().fg(context_color(percent, theme)),
                 Some(hit),
             )]],
@@ -1076,12 +1084,18 @@ impl ShortcutKey {
 pub const HELP_KEY: &str = "?";
 
 /// The labels of the global shortcut widgets, the WebUI's terms
-/// (SVSB-AREQ1, SVSB-AREQ14).
-pub const NEXT_LABEL: &str = "Next in inbox";
-/// See [`NEXT_LABEL`].
-pub const NEW_LABEL: &str = "New conversation";
-/// See [`NEXT_LABEL`].
-pub const HELP_LABEL: &str = "All shortcuts";
+/// (SVSB-AREQ1, SVSB-AREQ14), in the interface language.
+pub fn next_label() -> String {
+    tr(&t!("Next in inbox", ctx = "status bar shortcut"))
+}
+/// See [`next_label`].
+pub fn new_label() -> String {
+    tr(&t!("New conversation", ctx = "status bar shortcut"))
+}
+/// See [`next_label`].
+pub fn help_label() -> String {
+    tr(&t!("All shortcuts", ctx = "status bar shortcut"))
+}
 
 /// The blanks between two chips of the `tools` widget's full form
 /// (`t Shell  g Changes  e Editor`, `specs/Session-Viewer-Status-Bar.md`
@@ -1173,16 +1187,15 @@ pub fn shortcut_widgets<K: Clone>(
             .as_ref()
             .map(|(count, _)| StatusWidget::inbox(*count, theme, hits.inbox)),
         shortcuts.inbox.as_ref().map(|(_, key)| {
-            StatusWidget::shortcut(WidgetKind::Next, key, NEXT_LABEL, theme, hits.next)
+            StatusWidget::shortcut(WidgetKind::Next, key, &next_label(), theme, hits.next)
         }),
         shortcuts
             .new
             .as_ref()
-            .map(|key| StatusWidget::shortcut(WidgetKind::New, key, NEW_LABEL, theme, hits.new)),
-        shortcuts
-            .help
-            .as_ref()
-            .map(|key| StatusWidget::shortcut(WidgetKind::Help, key, HELP_LABEL, theme, hits.help)),
+            .map(|key| StatusWidget::shortcut(WidgetKind::New, key, &new_label(), theme, hits.new)),
+        shortcuts.help.as_ref().map(|key| {
+            StatusWidget::shortcut(WidgetKind::Help, key, &help_label(), theme, hits.help)
+        }),
         StatusWidget::tools(&shortcuts.tools, theme, hits.tool),
         shortcuts
             .leader
@@ -2292,7 +2305,7 @@ mod tests {
             [Some(StatusWidget::shortcut(
                 WidgetKind::Help,
                 &ShortcutKey::after_leader("?"),
-                HELP_LABEL,
+                &help_label(),
                 &theme,
                 "help",
             ))],

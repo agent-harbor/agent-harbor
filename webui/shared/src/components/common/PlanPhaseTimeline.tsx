@@ -14,6 +14,7 @@
  */
 
 import { For, type JSX } from 'solid-js';
+import { format, t } from '../../l10n';
 import type { PlanPhaseRow, PlanPhaseStatus } from '../../viewmodel/plan-modal-vm.js';
 
 export interface PlanPhaseTimelineProps {
@@ -42,13 +43,25 @@ function statusIcon(status: PlanPhaseStatus): string {
   }
 }
 
+/** The status word shown on a phase row (`status` itself stays the machine value). */
+function statusLabel(status: PlanPhaseStatus): string {
+  switch (status) {
+    case 'active':
+      return format(t({ ctx: 'planning phase status' })`active`);
+    case 'done':
+      return format(t({ ctx: 'planning phase status' })`done`);
+    case 'pending':
+      return format(t({ ctx: 'planning phase status' })`pending`);
+  }
+}
+
 export function PlanPhaseTimeline(props: PlanPhaseTimelineProps): JSX.Element {
   return (
     <div
       class="space-y-1.5"
       data-testid="plan-phase-timeline"
       role="list"
-      aria-label="Iterative planning phases"
+      aria-label={format(t`Iterative planning phases`)}
     >
       <For each={props.rows}>
         {row => (
@@ -68,7 +81,7 @@ export function PlanPhaseTimeline(props: PlanPhaseTimelineProps): JSX.Element {
               </span>
               <span>{row.label}</span>
             </span>
-            <span class="text-xs uppercase tracking-wide">{row.status}</span>
+            <span class="text-xs uppercase tracking-wide">{statusLabel(row.status)}</span>
           </div>
         )}
       </For>

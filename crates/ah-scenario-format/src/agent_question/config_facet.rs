@@ -251,6 +251,45 @@ pub enum NativeForm {
     /// Where an agent's native pass-through goes (SAC-M12;
     /// [`agent_specific::NativeTarget`]).
     NativePassThrough(agent_specific::NativeTarget),
+    /// The configuring step that makes the agent read the workspace's
+    /// `AGENTS.md` when it does not read it natively (`agents-md`;
+    /// `specs/Shared-Agent-Configuration/Instructions-and-Rules.md`
+    /// § `agents-md`, steps 1 to 3).
+    AgentsMd {
+        /// The step.
+        step: AgentsMdStep,
+        /// Where, as the agent spells it.
+        at: &'static str,
+    },
+}
+
+/// The configuring steps of `agents-md`
+/// (`specs/Shared-Agent-Configuration/Instructions-and-Rules.md`
+/// § `agents-md`): an agent's facet record names at most one of them, the one
+/// its own instruction mechanism offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AgentsMdStep {
+    /// Step 1: the agent's context file-name setting lists `AGENTS.md`, in a
+    /// settings document the session owns.
+    Setting,
+    /// Step 2: an `@`-import of each `AGENTS.md`, by absolute path, in an
+    /// instruction file private to the session (never the agent's
+    /// user-level file in its shared home).
+    Import,
+    /// Step 3: the text of each `AGENTS.md` the agent does not read, copied
+    /// at launch into an instruction file private to the session.
+    Copy,
+}
+
+impl AgentsMdStep {
+    /// The step's name in the launch report.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Setting => "setting",
+            Self::Import => "import",
+            Self::Copy => "copy",
+        }
+    }
 }
 
 /// Where an agent reads the hook shim's registration
@@ -392,6 +431,7 @@ impl NativeForm {
             NativeForm::Promoted(form) => Some(form.at()),
             NativeForm::AgentSpecific(form) => Some(form.at()),
             NativeForm::NativePassThrough(target) => Some(target.at()),
+            NativeForm::AgentsMd { at, .. } => Some(at),
             NativeForm::Command { .. }
             | NativeForm::Subagent { .. }
             | NativeForm::Rule { .. }
@@ -563,7 +603,7 @@ pub(super) const NO_PATHS: &[&str] = &[];
 
 /// Where the SAC-M2 measurements are recorded.
 const SAC_M2_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M2 Implementation \
-     Details: Measurements (nixos-ci-bare-004, 2026-12-04)";
+     Details: Measurements (2026-12-04)";
 
 /// Where the SAC-M8 measurements of Copilot CLI's command, subagent and
 /// permission forms are recorded.
@@ -1062,7 +1102,7 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
 
 /// Where the SAC-M4 measurements are recorded.
 const SAC_M4_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M4 Implementation \
-     Details: Measurements (nixos-ci-bare-003, 2026-12-05 and 2026-12-06)";
+     Details: Measurements (2026-12-05 and 2026-12-06)";
 
 /// The native-forms table of the subagents page, for rows with no measurement.
 const SUBAGENTS_TABLE: Basis = Basis::Documented {
@@ -1302,7 +1342,7 @@ pub const SUBAGENT_RECORDS: &[ConfigFacetEntry] = &[
         known_paths: NO_PATHS,
         basis: Basis::Documented {
             source: "cursor-agent 2026.11.10-731fb78 bundle (index.js: computeAgentsDirs and \
-                     the readonly executors), read on nixos-ci-bare-003",
+                     the readonly executors)",
             date: "2026-12-05",
         },
     },
@@ -1502,7 +1542,7 @@ pub const RULE_UNDER_UNATTENDED: &str = "unattended";
 
 /// Where the SAC-M6 measurements are recorded.
 const SAC_M6_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M6 Implementation \
-     Details: Measurements (nixos-ci-bare-003, 2026-12-06)";
+     Details: Measurements (2026-12-06)";
 
 /// The `strict` key: a check Agent Harbor makes before launching, so no
 /// agent needs a form for it.

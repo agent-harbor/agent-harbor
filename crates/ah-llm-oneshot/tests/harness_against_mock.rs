@@ -17,7 +17,6 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,7 +24,7 @@ use std::time::{Duration, Instant};
 use ah_domain_types::AgentSoftware;
 use ah_llm_oneshot::{
     Answer, AnswerForm, AnswerSchema, Launcher, ModelChoice, OneShot, OneShotRequest, OneShotTable,
-    Principal, TierModels,
+    Principal,
 };
 use launcher_commands_e2e::{
     PrivateDaemonStop, ProxyHandle, private_daemon_env, resolve_scenario_file,
@@ -65,10 +64,21 @@ fn router_schema() -> AnswerSchema {
     .expect("the router's schema")
 }
 
-fn fast_tier() -> TierModels {
-    let mut fast = BTreeMap::new();
-    fast.insert("claude".to_string(), "haiku".to_string());
-    TierModels::new(BTreeMap::from([("fast".to_string(), fast)]))
+/// The operator's configuration naming Claude Code's `haiku` alias as its
+/// fast model, resolved by the real resolver: the tier resolver takes it
+/// over the world data (SAC-M14), and it is the model the mock serves.
+fn fast_tier() -> ah_config_types::agent_config::AgentConfigResolution {
+    use ah_config_types::agent_config::{NoConsent, resolve_agent_config};
+    use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
+    use ah_config_types::sandbox_profiles::ConfigLayerView;
+    let document: toml::Value =
+        toml::from_str("[agent-config.model-tiers.fast]\nclaude = \"haiku\"\n").expect("toml");
+    let layer = ConfigLayerView {
+        scope: ScopeRef::new("user", ConfigScopeTier::Configured),
+        origin: None,
+        document: serde_json::to_value(document).expect("json"),
+    };
+    resolve_agent_config(&[layer], SessionPolicy::UNRESTRICTED, &NoConsent)
 }
 
 fn request(deadline: Duration) -> OneShotRequest {
@@ -124,7 +134,7 @@ impl World {
         );
         // The mock lists one model, its provider's default, and answers 404 for
         // any other, as a provider would; make it the fast tier's model, the
-        // one Claude Code's `haiku` alias names (model-tiers.toml).
+        // one Claude Code's `haiku` alias names (the operator's model-tiers above).
         for key in ["AH_MODEL_DEFAULT_ANTHROPIC", "AH_MODEL_DEFAULT_CLAUDE"] {
             std::env::set_var(key, HAIKU_MODEL);
         }

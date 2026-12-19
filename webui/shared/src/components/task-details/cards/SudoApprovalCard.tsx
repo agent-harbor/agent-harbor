@@ -24,7 +24,10 @@
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
 import type { SudoApproval } from '@agent-harbor/rest-client';
+
+import { format, t } from '../../../l10n';
 import { SudoApprovalVM, type SudoApprovalAction } from '../../../viewmodel/sudo-approval-vm.js';
+import { approvalActionLabel } from './card-labels.js';
 
 // =============================================================================
 // View-layer presentation helpers (text lives in the View, not the VM)
@@ -35,22 +38,25 @@ import { SudoApprovalVM, type SudoApprovalAction } from '../../../viewmodel/sudo
  * user-facing copy (i18n-translatable), per the WebUI ViewModel guidelines.
  */
 export function sudoRequestSummary(approval: SudoApproval): string {
-  const base = `The agent requested to run \`${approval.command}\` as ${approval.runAs}`;
+  const command = approval.command;
+  const user = approval.runAs;
   const reason = approval.reason?.trim();
-  return reason ? `${base} in order to: '${reason}'` : `${base}.`;
+  return reason
+    ? format(
+        t({
+          comment:
+            'command: the shell command; user: the account it runs as (e.g. root); reason: the agent’s own words',
+        })`The agent requested to run \`${command}\` as ${user} in order to: '${reason}'`,
+      )
+    : format(
+        t({
+          comment: 'command: the shell command; user: the account it runs as (e.g. root)',
+        })`The agent requested to run \`${command}\` as ${user}.`,
+      );
 }
 
 /** Human label for each action (View layer). */
-function actionLabel(action: SudoApprovalAction): string {
-  switch (action) {
-    case 'approve':
-      return 'Approve';
-    case 'approve-session':
-      return 'Approve for session';
-    case 'deny':
-      return 'Deny';
-  }
-}
+const actionLabel = (action: SudoApprovalAction): string => approvalActionLabel(action);
 
 // =============================================================================
 // Props
@@ -75,7 +81,7 @@ export function SudoApprovalCard(props: SudoApprovalCardProps): JSX.Element {
   // Render tick: bump after each VM mutation so the View re-reads VM getters.
   const [tick, setTick] = createSignal(0);
   const bump = (): void => {
-    setTick(t => t + 1);
+    setTick(n => n + 1);
   };
 
   // Reactive view over the VM's pending list (re-read on every tick).
@@ -101,7 +107,7 @@ export function SudoApprovalCard(props: SudoApprovalCardProps): JSX.Element {
         when={approvals().length > 0}
         fallback={
           <div class="text-muted py-2 text-xs" data-testid="sudo-approval-empty">
-            No pending privileged-command requests.
+            {format(t`No pending privileged-command requests.`)}
           </div>
         }
       >
@@ -151,7 +157,7 @@ export function SudoApprovalCard(props: SudoApprovalCardProps): JSX.Element {
                     />
                   </svg>
                   <span class="text-sm font-medium text-question-fg">
-                    Privileged command approval
+                    {format(t`Privileged command approval`)}
                   </span>
                 </div>
 
@@ -170,7 +176,7 @@ export function SudoApprovalCard(props: SudoApprovalCardProps): JSX.Element {
                       class="mb-1 block text-xs font-medium tracking-wider text-muted uppercase"
                       for={`sudo-password-${approval.id}`}
                     >
-                      Password to arm
+                      {format(t`Password to arm`)}
                     </label>
                     <input
                       id={`sudo-password-${approval.id}`}
@@ -179,7 +185,7 @@ export function SudoApprovalCard(props: SudoApprovalCardProps): JSX.Element {
                       value={password()}
                       disabled={submitting()}
                       onInput={e => onPasswordInput(approval.id, e.currentTarget.value)}
-                      placeholder="Enter password to authorize…"
+                      placeholder={format(t`Enter password to authorize…`)}
                       class="w-full rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none"
                       data-testid="sudo-approval-password"
                     />

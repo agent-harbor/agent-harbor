@@ -11,6 +11,7 @@
 
 import { Match, Show, Switch, createContext, useContext, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import {
   modelTooltip,
   type FeedAuthor,
@@ -186,7 +187,12 @@ export interface ModelMarkProps {
  * name: the friendly name.
  */
 export function ModelMark(props: ModelMarkProps) {
-  const author = () => props.author ?? { role: 'agent' as const, name: 'Agent', initials: 'A' };
+  const author = () =>
+    props.author ?? {
+      role: 'agent' as const,
+      name: format(t({ ctx: 'author name' })`Agent`),
+      initials: 'A',
+    };
   const contextVariant = useContext(MarkVariantContext);
   const variant = () => props.variant ?? contextVariant;
   const tier = () => modelTier(props.model.id);

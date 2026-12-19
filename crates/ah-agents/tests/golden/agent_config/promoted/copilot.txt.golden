@@ -26,6 +26,7 @@ managed-home settings merged key by key:
   -- <root>/home/.copilot/settings.json (Json)
      {"editorMode":"vim","sandbox":{"enabled":true,"userPolicy":{"filesystem":{"deniedPaths":["**/.env"]},"network":{"allowOutbound":false,"allowedHosts":["crates.io"]}}},"showReasoning":true,"showTipsOnStartup":false,"transcriptView":"default"}
 report:
+  instructions.agents-md | unsupported | unverified: not installed on the measuring host (SAC-M16, 2026-12-15)
   checkpointing | unsupported | Copilot CLI's `/undo` reverts file changes with no switch: `true` holds, `false` has no form
   compaction.threshold | unsupported | Copilot CLI has no compaction threshold
   compaction.auto | unsupported | Copilot CLI has no automatic-compaction switch

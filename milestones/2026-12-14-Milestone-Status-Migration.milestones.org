@@ -1,0 +1,110 @@
+#+TITLE: Milestone Status Migration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review the local migration tip before publication. Follow open work in the linked plans.
+  :last_updated: 2026-12-15
+  :current_milestone: MILEORG-M3
+  :manager: @milestone-org-mgr
+  :executive_summary: Migrate legacy milestone trackers to Org and keep historical evidence accessible from the repository.
+  :landing_branch: campaign/remaining-milestone-status
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Establish one active tracker per scope and prevent Markdown trackers from returning to the milestone directory.
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md::### Authoritative requirements][Milestone file requirements MILEORG-AREQ1, MILEORG-AREQ2, and MILEORG-AREQ3]]
+  :END:
+
+  [[file:../docs/archive/milestone-status/README.md][Migration inventory and archived evidence]]
+
+** Executor table
+   | Milestone  | Executor                                         | Workspace                    | Depends on |
+   |------------+--------------------------------------------------+------------------------------+------------|
+   | MILEORG-M1 | nixos-ci-bare-002:milestone-org@milestone-org-mgr | ~/ah/milestone-org-migration |            |
+   | MILEORG-M2 | nixos-ci-bare-002:milestone-org@milestone-org-mgr | ~/ah/milestone-org-migration | MILEORG-M1 |
+   | MILEORG-M3 | nixos-ci-bare-002:remaining-status@milestone-org-mgr | ~/fix-staging/mileorg-publisher/agent-harbor | MILEORG-M2 |
+
+* Milestones
+
+** MILEORG-M1: Migrate legacy milestone records and references
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Inventory every tracked =*.status.md= under =milestones/= and record the disposition and successor, where one exists.
+    - [X] Move unresolved work into canonical Org plans and retain historical records outside the active milestone directory per MILEORG-AREQ1.
+    - [X] Retarget repository references to the Org plan for active work or to the retained record for historical evidence.
+
+*** Verification
+    - test_name: milestone_status_migration_inventory_covers_every_legacy_tracker
+      description: Compare the frozen Git inventory to the migration inventory. Every original tracker has a reachable retained record or Org successor, and no tracked Markdown status file remains under milestones/.
+      status: passing
+    - test_name: milestone_status_migration_preserves_open_work_and_evidence
+      description: Review each source against its disposition. Confirm scoped open work is captured in a canonical Org plan or has a documented successor that supersedes it. Check rewritten paths and fragment targets, and run ah lint on new or changed Org plans.
+      status: passing
+
+** MILEORG-M2: Enforce the milestone tracker format
+   :PROPERTIES:
+   :status: completed
+   :depends_on: MILEORG-M1
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] Implement the repository check covering MILEORG-AREQ2 through the normal change gates.
+    - [X] Retire the obsolete status migration helper and stale instructions to create Markdown trackers.
+
+*** Verification
+    - test_name: milestone_tracker_format_rejects_legacy_paths
+      description: Exercise the production check in a temporary Git repository. It rejects a staged Markdown tracker at the root and in a nested milestone directory, reports the path, and accepts an Org plan and archival Markdown.
+      status: passing
+    - test_name: milestone_tracker_format_passes_the_migrated_repository
+      description: Run the production check against the migrated checkout, and verify that the hook invokes it for a synthetic forbidden change.
+      status: passing
+
+** MILEORG-M3: Migrate and verify the remaining status records
+   :PROPERTIES:
+   :status: completed
+   :depends_on: MILEORG-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Inventory the remaining tracked status files and record their Org successors or retained reference records per MILEORG-AREQ3.
+    - [X] Move unresolved milestone work to the governing Org plans. Retain dated observations and replace references to retired paths.
+    - [X] Have an independent reviewer check the migrated claims against the implementation, tests, and current plans.
+
+*** Verification
+    - test_name: remaining_status_records_are_accounted_for
+      description: Compare the frozen Git inventory against the dispositions. Every source has a retained reference or an Org successor and no tracked .status.md remains.
+      status: passing
+    - test_name: migrated_claims_match_current_evidence
+      description: Independently compare active deliverables and current claims with governing specs, code and tests. Verify completion evidence, preserve acceptance criteria, and flag unverified provider behavior. Lint changed Org plans and audit retargeted links.
+      status: passing
+
+*** Implementation Details
+    On 2026-12-15 the [[file:../docs/archive/milestone-status/remaining.md][inventory]] and [[file:../docs/archive/milestone-status/adapters.md][adapter audit]] accounted for
+    12 sources (9,916 lines) at =61cf092f1fb2f8707d74365fd637caacc07fc1dc=.
+    The index returned no paths for =git ls-files '*.status.md'=.
+    The comparison preserved all 57 process-fleet items and 138 adapter
+    milestone headings (85 numbered, 53 export) at their original adapter lines.
+
+    An independent read-only review checked all twelve sources against
+    code, test definitions, dated results and governing plans. Corrections
+    included Claude Effort versus the optional budget, adapter source lines
+    and instructions that still referred to service status files.
+    Only the migration is verified here. Live provider and macOS checks
+    remain pending. The archive retains the earlier results.
+
+    For Sandbox Hardening, Cloud Sessions, this plan and Process Fleet,
+    both =ah lint= and =ah lint --status-gate= reported
+    “✓ 4 file(s) checked, no issues found”. On the 22 current Markdown
+    files including the new inventories, Prettier reported “All matched
+    files use Prettier code style!” and markdownlint-cli2 reported
+    “Summary: 0 error(s)”. Historical records retain their line layout.
+    Resolving added Markdown, Org and source comment references against the checkout
+    returned “255 local references, 35 heading targets, 0 errors”.

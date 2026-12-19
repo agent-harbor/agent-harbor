@@ -9,6 +9,7 @@
 //! Keeping that contract here prevents either supervisor from accidentally
 //! reintroducing an unbounded `Child::wait` during daemon shutdown.
 
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::process::CommandExt;
 
@@ -51,9 +52,282 @@ impl TerminationPolicy {
 /// A distinct process group lets shutdown reach helper processes spawned by a
 /// shell wrapper as well as the direct child. `kill_on_drop` is a final safety
 /// net if the supervisor future itself is aborted after bounded cleanup fails.
+///
+/// SECURITY (SEC-720): the transport keeps only its stdio because it is
+/// created with [`daemon_command`], which registers
+/// [`mark_inherited_fds_cloexec`] before any other hook (in particular
+/// before any [`drop_privileges_before_exec`] hook; marking descriptors
+/// needs no privilege). Neither transport is handed a descriptor above 2 on
+/// purpose: the FUSE host gets its log file as stdout/stderr and the
+/// interpose daemon inherits stdio; both find everything else by path.
 pub(crate) fn configure_owned_process(command: &mut Command) {
     command.kill_on_drop(true);
     command.as_std_mut().process_group(0);
+}
+
+/// A [`std::process::Command`] for `program` that carries the SEC-720
+/// [`mark_inherited_fds_cloexec`] hook. Every child the daemon spawns is
+/// created here (directly or through [`daemon_command`]); the
+/// `daemon_child_spawns` source-scan test rejects any other
+/// `Command::new` in this crate.
+///
+/// The hook is the command's first `pre_exec` hook, and the only one of its
+/// kind: callers must not register it again.
+pub(crate) fn daemon_std_command<S: AsRef<OsStr>>(program: S) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    // Read in the parent: the child may only make async-signal-safe calls.
+    let scan_limit = child_fd_scan_limit();
+    // SAFETY: the closure runs in the forked child before `execve`, captures
+    // only an integer, allocates nothing and calls only syscall(2)/fcntl(2),
+    // which are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            mark_inherited_fds_cloexec(scan_limit);
+            Ok(())
+        });
+    }
+    command
+}
+
+/// The tokio form of [`daemon_std_command`]: the same command, hook
+/// included (tokio's `Command::new` is this same conversion of a std
+/// `Command`).
+pub(crate) fn daemon_command<S: AsRef<OsStr>>(program: S) -> Command {
+    Command::from(daemon_std_command(program))
+}
+
+/// Upper bound on the descriptor numbers [`mark_inherited_fds_cloexec`]
+/// walks when `close_range(2)` is not available.
+const CHILD_FD_SCAN_CAP: libc::c_int = 65536;
+
+/// The exclusive end of the descriptor walk in [`mark_inherited_fds_cloexec`]:
+/// the open-file limit (`sysconf(_SC_OPEN_MAX)`, the `RLIMIT_NOFILE` soft
+/// limit), capped at [`CHILD_FD_SCAN_CAP`]. Read in the parent before the
+/// fork, because the child may only make async-signal-safe calls.
+pub(crate) fn child_fd_scan_limit() -> libc::c_int {
+    // SAFETY: sysconf has no preconditions.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    if open_max <= 0 || open_max > CHILD_FD_SCAN_CAP as libc::c_long {
+        CHILD_FD_SCAN_CAP
+    } else {
+        open_max as libc::c_int
+    }
+}
+
+/// Mark every descriptor from 3 up close-on-exec, in a child between `fork`
+/// and `execve` (a `pre_exec` hook).
+///
+/// SECURITY (SEC-720): a child must hold only its own stdio after
+/// `execve`, never a descriptor the daemon holds for a request at the moment
+/// of the fork. Received and duplicated descriptors are close-on-exec from
+/// the start (`recv_request_chunk`, `duplicate_fd_for_child` in
+/// `server.rs`); this hook additionally marks every descriptor above 2
+/// close-on-exec in the child itself, so no descriptor the daemon holds,
+/// however it was opened, reaches the new image. Every child the
+/// daemon spawns carries it: request workloads, supervised transports and
+/// helper tools alike are created with [`daemon_std_command`] or
+/// [`daemon_command`].
+///
+/// std runs `pre_exec` hooks after it has copied the child's stdio onto 0, 1
+/// and 2 with `dup2` (whatever the hook's position among the hooks), so the
+/// stdio is not touched. The descriptors are marked, not closed: a later
+/// hook may still use one (RunElevated's `fchdir` on its working directory),
+/// and std reports an `execve` failure through a close-on-exec pipe that
+/// must stay open. No child spawned with this hook is handed a descriptor
+/// above 2 on purpose; one that is must clear close-on-exec on it in a hook
+/// registered after this one.
+///
+/// Linux uses `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` (Linux 5.11, see
+/// <https://man7.org/linux/man-pages/man2/close_range.2.html>). Without it
+/// (older kernels, macOS, which has neither `close_range` nor `closefrom`),
+/// each number below `scan_limit` ([`child_fd_scan_limit`]) gets `F_SETFD`:
+/// walking `/proc/self/fd` would allocate, which is not async-signal-safe.
+/// Only `syscall` and `fcntl` are called here.
+pub(crate) fn mark_inherited_fds_cloexec(scan_limit: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        // CLOSE_RANGE_CLOEXEC from <linux/close_range.h>.
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: close_range with CLOSE_RANGE_CLOEXEC changes only descriptor
+        // flags; it closes nothing.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    mark_fds_cloexec_by_walk(scan_limit);
+}
+
+/// The fallback of [`mark_inherited_fds_cloexec`] without `close_range(2)`
+/// (always on macOS): `F_SETFD` `FD_CLOEXEC` on every number from 3 below
+/// `scan_limit`. Only `fcntl` is called, so it is async-signal-safe.
+fn mark_fds_cloexec_by_walk(scan_limit: libc::c_int) {
+    for fd in 3..scan_limit {
+        // SAFETY: F_SETFD changes only descriptor flags; a number that is not
+        // an open descriptor fails with EBADF, which is expected and ignored.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
+/// Capabilities a transport keeps once it no longer runs as root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedCapabilities {
+    /// None: the transport is an ordinary process of the requesting user.
+    /// The interpose daemon runs this way; its branch view is then mounted
+    /// through `fusermount3`, which checks the mount point itself.
+    Nothing,
+    /// `CAP_SYS_ADMIN` alone, raised to the ambient set so it survives
+    /// `execve`. The FUSE host keeps it for `FUSE_DEV_IOC_BACKING_OPEN`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SysAdmin,
+}
+
+/// Whether a transport spawned for `uid` must leave the supervisor's root
+/// identity: when the supervisor runs as root and the requester does not.
+///
+/// A transport that kept root acted on paths its requester controls with
+/// root's authority: the interpose daemon chowned a snapshot export's
+/// symlinked entries to the requester (SEC-361;
+/// `specs/Sandboxing/Privileged-Daemon.md` § "Identity").
+pub(crate) fn drops_privileges(supervisor_euid: u32, uid: u32) -> bool {
+    supervisor_euid == 0 && uid != 0
+}
+
+/// Arrange for `command` to run as `uid:gid`, with `gid` as its only group
+/// (no supplementary groups from the user database: a group the requester
+/// has dropped is not handed back to it, `specs/Sandboxing/Privileged-Daemon.md`
+/// § "Identifying the principal") and only the capabilities `retained`
+/// names.
+///
+/// Call it only when [`drops_privileges`] says so: a non-root supervisor
+/// cannot change its groups (`setgroups` needs `CAP_SETGID`).
+///
+/// The child sets its groups (`setgroups([gid])`), then its gid, then its
+/// uid (`setgid` after `setuid` would fail). It reads no user database after
+/// the fork, so nothing in it can block on a lock another thread held. With [`RetainedCapabilities::Nothing`] it then
+/// checks that it cannot become root again, so a failed drop never reaches
+/// `execve` (CERT POS37-C).
+#[cfg(unix)]
+pub(crate) fn drop_privileges_before_exec(
+    command: &mut Command,
+    uid: u32,
+    gid: u32,
+    retained: RetainedCapabilities,
+) {
+    // SAFETY: the closure runs in the forked child before `execve` and calls
+    // only the identity and capability system calls below, which are
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            if retained == RetainedCapabilities::SysAdmin
+                && libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0
+            {
+                // PR_SET_KEEPCAPS keeps the permitted set across setuid;
+                // without it a 0 → non-zero setuid clears every capability.
+                return Err(io::Error::last_os_error());
+            }
+            let groups = [gid as libc::gid_t];
+            if libc::setgroups(1, groups.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setuid(uid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            match retained {
+                RetainedCapabilities::Nothing => {
+                    if libc::setuid(0) == 0 || libc::geteuid() == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "the transport could become root again after dropping privileges",
+                        ));
+                    }
+                }
+                RetainedCapabilities::SysAdmin => {
+                    #[cfg(target_os = "linux")]
+                    raise_ambient_sys_admin()?;
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Keep `CAP_SYS_ADMIN` alone, in the ambient set, across `execve`.
+///
+/// After a 0 → non-zero setuid the kernel marks the process non-dumpable,
+/// and a non-dumpable process loses its ambient set on `execve`, so dumpable
+/// is restored first. Linux capability v3: 64 bits in two 32-bit words;
+/// `CAP_SYS_ADMIN` (21) is in the low one (capabilities(7)).
+#[cfg(target_os = "linux")]
+unsafe fn raise_ambient_sys_admin() -> io::Result<()> {
+    const CAP_SYS_ADMIN: u32 = 21;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    // SAFETY: plain system calls on this process with valid arguments.
+    unsafe {
+        if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let bit = 1u32 << CAP_SYS_ADMIN;
+        let data = [
+            CapUserData {
+                effective: bit,
+                permitted: bit,
+                inheritable: bit,
+            },
+            CapUserData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        if libc::syscall(
+            libc::SYS_capset,
+            &header as *const CapUserHeader,
+            data.as_ptr(),
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_RAISE,
+            CAP_SYS_ADMIN as libc::c_ulong,
+            0,
+            0,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Retains the process-group identity after Tokio has reaped the direct child.
@@ -300,6 +574,137 @@ mod tests {
         log_dir.join(format!("{test_name}-{}-{nanos}.log", std::process::id()))
     }
 
+    /// Audit SEC-720: a transport created with `daemon_command` and
+    /// configured by `configure_owned_process` holds nothing beyond its
+    /// stdio. A file opened here without
+    /// `O_CLOEXEC` stands in for a descriptor the daemon holds for another
+    /// request; the child compares each of its open descriptors with it
+    /// using the `test` builtin's `-ef` (`/bin/sh` builtins only), and its
+    /// own stdout with the output file as the control.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn contain_fd_owned_transport_holds_nothing_beyond_its_stdio() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let log_path = unique_test_log("contain-fd-owned-transport-holds-nothing-beyond-its-stdio");
+        let temp_dir = tempfile::tempdir().expect("create transport descriptor temp directory");
+        let stand_in_path = temp_dir.path().join("another-requests-descriptor");
+        let out = temp_dir.path().join("fd-check");
+        std::fs::write(&stand_in_path, b"not for this transport").expect("write stand-in");
+        let stand_in_c =
+            std::ffi::CString::new(stand_in_path.as_os_str().as_bytes()).expect("stand-in path");
+        // SAFETY: a plain open(2) of a NUL-terminated path; deliberately
+        // without O_CLOEXEC.
+        let stand_in = unsafe { libc::open(stand_in_c.as_ptr(), libc::O_RDONLY) };
+        assert!(
+            stand_in >= 0,
+            "open stand-in: {}",
+            io::Error::last_os_error()
+        );
+
+        let mut command = daemon_command("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "{ for f in /proc/self/fd/*; do [ \"$f\" -ef \"$1\" ] && echo \"LEAK $f\"; done; \
+                 [ /proc/self/fd/1 -ef \"$2\" ] && echo SELF; echo DONE; } > \"$2\"",
+            )
+            .arg("agentharborfs-test-transport")
+            .arg(&stand_in_path)
+            .arg(&out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_owned_process(&mut command);
+        let status = match command.spawn() {
+            Ok(mut child) => timeout(Duration::from_secs(5), child.wait()).await,
+            Err(error) => Ok(Err(error)),
+        };
+        // SAFETY: `stand_in` was opened above and is closed once.
+        unsafe {
+            libc::close(stand_in);
+        }
+        let text = std::fs::read_to_string(&out).unwrap_or_default();
+        let diagnostics = format!("status={status:?}\nchild output:\n{text}\n");
+        std::fs::write(&log_path, diagnostics).expect("write transport descriptor diagnostics");
+        let failure_context = format!("log={}", log_path.display());
+
+        assert!(
+            matches!(status, Ok(Ok(ref exit)) if exit.success()),
+            "the transport child failed: {status:?}; {failure_context}"
+        );
+        assert!(
+            text.lines().any(|line| line == "SELF"),
+            "the -ef check did not recognise the child's own stdout; {failure_context}"
+        );
+        assert!(
+            !text.lines().any(|line| line.starts_with("LEAK ")),
+            "the transport inherited another request's descriptor:\n{text}{failure_context}"
+        );
+    }
+
+    /// Audit SEC-720: the descriptor walk that `mark_inherited_fds_cloexec`
+    /// falls back to without `close_range(2)` (always on macOS) marks every
+    /// open descriptor from 3 below its limit close-on-exec and leaves the
+    /// stdio flags alone. Runs on every Unix: the walk is called directly.
+    #[test]
+    fn contain_fd_walk_fallback_marks_every_descriptor_above_stdio() {
+        let log_path =
+            unique_test_log("contain-fd-walk-fallback-marks-every-descriptor-above-stdio");
+        let flags = |fd: libc::c_int| {
+            // SAFETY: F_GETFD only reads descriptor flags; a closed number
+            // yields -1.
+            unsafe { libc::fcntl(fd, libc::F_GETFD) }
+        };
+        let mut opened = Vec::new();
+        for _ in 0..4 {
+            // SAFETY: a plain open(2) of a static NUL-terminated path;
+            // deliberately without O_CLOEXEC.
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            assert!(fd > 2, "open /dev/null: {}", io::Error::last_os_error());
+            opened.push(fd);
+        }
+        let limit = opened.iter().copied().max().unwrap_or(3) + 1;
+        let stdio_before: Vec<libc::c_int> = (0..3).map(flags).collect();
+        let opened_before: Vec<libc::c_int> = opened.iter().map(|fd| flags(*fd)).collect();
+
+        mark_fds_cloexec_by_walk(limit);
+
+        let stdio_after: Vec<libc::c_int> = (0..3).map(flags).collect();
+        let inheritable: Vec<libc::c_int> = (3..limit)
+            .filter(|fd| {
+                let fd_flags = flags(*fd);
+                fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC == 0
+            })
+            .collect();
+        for fd in &opened {
+            // SAFETY: each descriptor was opened above and is closed once.
+            unsafe {
+                libc::close(*fd);
+            }
+        }
+        let diagnostics = format!(
+            "opened={opened:?}\nlimit={limit}\nopened_before={opened_before:?}\n\
+             stdio_before={stdio_before:?}\nstdio_after={stdio_after:?}\n\
+             inheritable={inheritable:?}\n"
+        );
+        std::fs::write(&log_path, diagnostics).expect("write descriptor walk diagnostics");
+        let failure_context = format!("log={}", log_path.display());
+
+        assert!(
+            opened_before.iter().all(|fd_flags| fd_flags & libc::FD_CLOEXEC == 0),
+            "the stand-ins must start inheritable; {failure_context}"
+        );
+        assert!(
+            inheritable.is_empty(),
+            "the walk left descriptors above stdio inheritable: {inheritable:?}; {failure_context}"
+        );
+        assert_eq!(
+            stdio_before, stdio_after,
+            "the walk changed the stdio flags; {failure_context}"
+        );
+    }
+
     #[tokio::test]
     async fn terminate_and_reap_kills_term_ignoring_transport_within_policy() {
         let log_path =
@@ -310,7 +715,7 @@ mod tests {
         // `exec` keeps the shell's ignored SIGTERM disposition while replacing
         // it with one long-lived process, so the regression has no grandchildren
         // that could escape if an assertion fails.
-        let mut command = Command::new("sh");
+        let mut command = daemon_command("sh");
         command
             .arg("-c")
             .arg("trap '' TERM; printf ready > \"$1\"; exec sleep 3600")
@@ -385,7 +790,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create descendant process temp directory");
         let descendant_path = temp_dir.path().join("descendant.pid");
 
-        let mut command = Command::new("sh");
+        let mut command = daemon_command("sh");
         command
             .arg("-c")
             .arg("trap '' TERM INT HUP; sleep 3600 & printf '%s\\n' \"$!\" > \"$1\"")

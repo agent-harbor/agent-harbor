@@ -269,12 +269,44 @@ pub async fn uninstall(
     )
     .await
     .map_err(to_server_error)?;
+    // Removal retires the Extension's setup: its applied operations are
+    // reverted in reverse, and those changed since are listed
+    // (Extensions.md § "The setup plan and its operations").
+    let mut setup = crate::extension_setup::RevertReport::default();
+    if removed && state.config.deployment_mode != crate::config::DeploymentMode::MultiTenant {
+        if let Some(root) = ah_core::ah_base_config_dir() {
+            let org = tenant.org_id().as_str().to_string();
+            let targets = crate::extension_setup::SetupTargets {
+                db: &state.db,
+                org: &org,
+                extension: &req.name,
+                state_root: &root,
+            };
+            setup = crate::extension_setup::revert_extension(
+                &targets,
+                ah_local_db::SetupPlanState::Reverted,
+            )
+            .await
+            .map_err(|e| ServerError::Internal(format!("reverting the Extension's setup: {e}")))?;
+        }
+    }
     if removed {
         state.practice_resources.request_all();
     }
     Ok(Json(ExtensionUninstallResponse {
         extension: req.name,
         removed,
+        setup_reverted: setup.reverted,
+        setup_left: setup
+            .left
+            .into_iter()
+            .map(|left| ah_rest_api_contract::SetupLeftOperation {
+                target: left.target,
+                expected: left.expected.to_string(),
+                found: left.found.map(|v| v.to_string()),
+                reason: left.reason,
+            })
+            .collect(),
     }))
 }
 

@@ -293,6 +293,19 @@ export class LiveSession {
                 bytes: Buffer.byteLength(m.ansi, 'utf8'),
               });
               break;
+            case 'timeseriesAppend':
+            case 'timeseriesQuery':
+            case 'storageDir':
+              // PF-AREQ6 / PF-AREQ7: a live session keeps no state, so it
+              // answers at once rather than leaving the plugin waiting.
+              handle.postMessage({
+                type: 'storeResult',
+                reqId: m.reqId,
+                ok: false,
+                code: 'unavailable',
+                error: 'this live session keeps no state directory',
+              });
+              break;
             case 'error':
               fail(new Error(m.message));
               break;

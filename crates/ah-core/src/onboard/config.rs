@@ -14,7 +14,7 @@
 //! [`PinnedWrite`] for the caller to show, and the admin-enforced value stays in
 //! effect.
 
-use super::types::UserSelections;
+use super::types::{OnboardingSessionImportConfig, UserSelections};
 use config_core::Scope;
 use config_core::provenance::{PinnedWrite, Provenance};
 use std::io;
@@ -114,6 +114,24 @@ fn set_completion_record(
     )
 }
 
+/// Set `[onboarding.session_import]` on `document`: whether third-party
+/// sessions are imported on onboarding completion and which canonical agents
+/// were selected.
+fn set_session_import_record(
+    document: &mut config_core::writer::toml_edit::Document,
+    session_import: &OnboardingSessionImportConfig,
+) -> anyhow::Result<()> {
+    config_core::writer::set_dotted_item(
+        document,
+        "onboarding.session_import.enabled",
+        &toml::Value::Boolean(session_import.enabled),
+    )?;
+    let agents = toml::Value::Array(
+        session_import.agents.iter().map(|id| toml::Value::String(id.clone())).collect(),
+    );
+    config_core::writer::set_dotted_item(document, "onboarding.session_import.agents", &agents)
+}
+
 /// Record that onboarding is complete in the user configuration file, leaving
 /// the selections as they are, and return the `completed_at` it wrote.
 ///
@@ -138,6 +156,67 @@ pub fn mark_onboarding_completed() -> Result<String, OnboardConfigError> {
     })?;
     info!(path = %config_path.display(), "Recorded onboarding completion");
     Ok(completed_at)
+}
+
+/// Record onboarding completion together with the user's third-party session
+/// import preference (`[onboarding.session_import]`) in one atomic CAS edit.
+pub fn mark_onboarding_completed_with_session_import(
+    session_import: &OnboardingSessionImportConfig,
+) -> Result<String, OnboardConfigError> {
+    let config_path = user_config_path();
+    create_parent_dir(&config_path)?;
+    let completed_at = chrono::Utc::now().to_rfc3339();
+    let edit = |document: &mut config_core::writer::toml_edit::Document| {
+        set_completion_record(document, &completed_at)?;
+        set_session_import_record(document, session_import)
+    };
+    config_core::writer::edit_config_cas(
+        &config_path,
+        &edit,
+        &config_core::writer::CasOptions::default(),
+    )
+    .map_err(|err| OnboardConfigError::Io {
+        path: config_path.clone(),
+        source: io::Error::other(format!("{err:#}")),
+    })?;
+    info!(
+        path = %config_path.display(),
+        session_import_enabled = session_import.enabled,
+        session_import_agents = session_import.agents.len(),
+        "Recorded onboarding completion with session import preference"
+    );
+    Ok(completed_at)
+}
+
+/// Read the persisted `[onboarding.session_import]` preference from the user
+/// configuration file, defaulting to `"Import all"` when absent or unreadable.
+pub fn read_session_import_preference() -> OnboardingSessionImportConfig {
+    let config_path = user_config_path();
+    let content = match std::fs::read_to_string(&config_path) {
+        Ok(content) => content,
+        Err(_) => return OnboardingSessionImportConfig::import_all(),
+    };
+    let table: toml::Table = match content.parse() {
+        Ok(table) => table,
+        Err(_) => return OnboardingSessionImportConfig::import_all(),
+    };
+    let Some(section) = table
+        .get("onboarding")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("session_import"))
+        .and_then(|v| v.as_table())
+    else {
+        return OnboardingSessionImportConfig::import_all();
+    };
+    let enabled = section.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let agents = section.get("agents").and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .filter(|id| super::types::is_supported_session_import_agent(id))
+            .collect::<Vec<_>>()
+    });
+    OnboardingSessionImportConfig::resolve(enabled, agents)
+        .unwrap_or_else(|_| OnboardingSessionImportConfig::import_all())
 }
 
 /// Whether onboarding has been completed, read from the user configuration

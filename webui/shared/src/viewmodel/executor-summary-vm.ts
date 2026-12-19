@@ -13,6 +13,7 @@
  */
 
 import type { ExecutorSummaryResponse, OsExecutorCount } from '../api.js';
+import { format, t, tn } from '../l10n';
 
 // =============================================================================
 // Types
@@ -68,9 +69,17 @@ const OS_LABELS: Record<string, string> = {
  * @returns Formatted string (e.g. "3/4 executors")
  */
 export const formatExecutorCount = (available: number, total: number): string => {
-  if (total === 0) return 'No executors';
-  const label = total === 1 ? 'executor' : 'executors';
-  return `${available}/${total} ${label}`;
+  if (total === 0) return format(t`No executors`);
+  return format(
+    tn(
+      '{$available}/{$total} executor',
+      '{$available}/{$total} executors',
+      { total, available },
+      {
+        comment: 'available: executors free to take work; total: all registered executors.',
+      },
+    ),
+  );
 };
 
 /**
@@ -168,7 +177,14 @@ export class ExecutorSummaryVM {
   get countText(): string {
     const unreachable = this.serverRows.filter(row => row.error !== null).length;
     if (this.total === 0 && unreachable > 0) {
-      return `No executors (${unreachable} ${unreachable === 1 ? 'server' : 'servers'} unreachable)`;
+      return format(
+        tn(
+          'No executors ({$unreachable} server unreachable)',
+          'No executors ({$unreachable} servers unreachable)',
+          { unreachable },
+          { comment: 'unreachable: how many connected servers could not be asked.' },
+        ),
+      );
     }
     return formatExecutorCount(this.available, this.total);
   }
@@ -215,7 +231,9 @@ export class ExecutorSummaryVM {
   get serverRows(): ServerRowData[] {
     return (this.data?.servers ?? []).map(entry => ({
       server: entry.server,
-      countText: entry.error ? 'unreachable' : `${entry.available}/${entry.total}`,
+      countText: entry.error
+        ? format(t({ ctx: 'server status' })`unreachable`)
+        : `${entry.available}/${entry.total}`,
       error: entry.error ?? null,
       color: entry.error ? 'text-status-error-text' : getOsBadgeColor(entry.available, entry.total),
     }));

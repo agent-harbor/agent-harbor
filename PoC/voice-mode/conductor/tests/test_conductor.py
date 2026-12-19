@@ -30,6 +30,7 @@ from conductor import Conductor, parse_args
 from talkers import RealtimeTalker
 from test_realtime import Server
 from timeline import Timeline
+from turns import PROVISIONAL
 
 
 class ScriptedDetector:
@@ -41,18 +42,41 @@ class ScriptedDetector:
         self.speaking = False
         self.turn_open = False
         self.last_probability = 0.9
+        self.held = []  # as turns.TurnDetector: frames since a provisional end, not streamed
+        self.provisional = None  # as turns.TurnDetector: the pending provisional end, or None
 
     async def process(self, frame):
         now = time.time()
         kind = self.script.get(self.frame)
         self.frame += 1
+        if self.provisional is not None and kind is None:
+            self.held.append(frame)
         if kind == "start":
             self.speaking = self.turn_open = True
             return [("speech_started", now)]
         if kind == "end":
             self.speaking = self.turn_open = False
             return [("pause", now, now - 0.2), ("turn_complete", now, "smart turn")]
+        # A provisional end that Smart Turn may still withdraw ("retract": the user went on)
+        # or let stand ("confirm"). While it is provisional the turn is closed and the frames
+        # are held, as turns.TurnDetector does; a retraction hands them over (take_held).
+        if kind == "provisional":
+            self.speaking = self.turn_open = False
+            self.provisional = {"outcome": None}
+            return [("pause", now, now - 0.2), ("turn_complete", now, PROVISIONAL)]
+        if kind == "retract":
+            self.speaking = self.turn_open = True
+            self.provisional = None
+            return [("retracted", now, "speech resumed"), ("resumed", now)]
+        if kind == "confirm":
+            self.provisional = None
+            self.held = []
+            return [("turn_confirmed", now, "smart turn")]
         return []
+
+    def take_held(self):
+        frames, self.held = self.held, []
+        return frames
 
     def take_pre_roll(self):
         return [bytes(FRAME_BYTES)]
