@@ -293,6 +293,19 @@ DESCRIPTION
   newest entry. The seeded start's journal step runs it.
 ```
 
+_Manager decision 2026-12-19, open to the operator's veto._ `--composition` prints the journal part's
+composition instead of its items:
+
+- the item counts and estimated tokens per item kind (journal entries,
+  `[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`, `[REPO-COMMIT]`) now;
+- the same counts recorded at each recent rolling restart, before and after the
+  restart;
+- the mean time between restarts.
+
+`--json` prints the same as one document. The behaviour is in
+[Manager-Agent.md → Zero-Compaction Rolling Session Restart](../Manager-Agent.md#zero-compaction-rolling-session-restart-fm-areq24),
+item 6.
+
 ## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
 
 Decided (operator, 2026-11-18: "When I say that the manager is given tools to
