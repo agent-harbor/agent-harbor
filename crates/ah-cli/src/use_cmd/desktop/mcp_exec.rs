@@ -819,6 +819,8 @@ mod tests {
     /// SEC-514: the noVNC web client is checked like the VNC server: an agent
     /// asking for its browser viewer on every interface is refused before
     /// anything is launched, whatever the provider.
+    // Unix only, like `register_desktop_session`, which it needs.
+    #[cfg(unix)]
     #[test]
     fn an_agents_web_client_binds_loopback_only() {
         let _env = crate::test_env::EnvSnapshot::take();
