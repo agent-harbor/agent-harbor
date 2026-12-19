@@ -1,0 +1,112 @@
+#+TITLE: =ah-mcp-connector= mutation follow-ups: three survivors outside the sample are killable, and 989 connector mutants and the three gateway suites have not run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ 65290aa47 (branch claude/ah-mcp-connector-mutation-tests-sxt7f7 merged with agents 9a6b05cb9)
+  :area: crates/ah-mcp-connector (src/connectors/google_workspace.rs, notion.rs, hubspot.rs; tests/*_gateway_policy.rs)
+  :spec: =specs/Department-SaaS-Connectors.md= § Marketing connector handlers ("Row caps"); module docs of =google_workspace.rs= and =notion.rs=
+  :severity: low
+  :kind: gap
+  :source: ah-mcp-connector mutation-guided tests (branch claude/ah-mcp-connector-mutation-tests-sxt7f7), 2026-12-11
+  :END:
+
+* Observed
+  The mutation pass (cargo-mutants 27.1.0, on c12c4f606) sampled all 128
+  mutants of the core files and round-robin shard 0/4 of the connector
+  mutants: 330 of 1319. The 86 mutants of =test_support.rs= were left out as
+  test scaffolding. With the branch's tests, 9 sampled mutants survive, each
+  dispositioned in the commit bodies (5 equivalent, 4 not promised). Two
+  things are left.
+
+** Three killable survivors outside the sample
+   Each changes documented behaviour that no test pins (positions at
+   9a6b05cb9):
+   - =google_workspace.rs:652:25=, delete field =link= from =Style= in
+     =DocRenderer::inline=: a Docs rich link renders as plain text. The module
+     doc promises otherwise (=google_workspace.rs:505=: "Rich links render as
+     links").
+   - =notion.rs:933:25= (919:25 at c12c4f606), delete field =link= from
+     =Style= in =render_blocks=: bookmarks, embeds and link previews render
+     as plain text. The doc promises otherwise (=notion.rs:837-838=:
+     "bookmarks, embeds and link previews as links").
+   - =hubspot.rs:686:27=, match guard =deals.len() < MAX_SUMMARY_DEALS= →
+     =true= in =pipeline_summary=: the summary follows every search page past
+     1000 deals and never says =truncated=. The spec promises otherwise
+     (=specs/Department-SaaS-Connectors.md:722-723=: "a HubSpot pipeline
+     summary covers at most 1000 deals (five search pages) and says
+     =truncated= beyond"). The =false= variant, in the sample, is killed by
+     =marketing_connectors::a_pipeline_summary_follows_the_search_cursor_to_the_last_page=.
+
+   The two field deletions ran with the sample only because cargo-mutants
+   27.1.0 does not apply =--re= or =--exclude-re= to "delete field"
+   mutants; the hubspot variant came up in the marketing kill check, whose
+   regex matched by position.
+
+** Not yet run
+   - Connector shards 1/4, 2/4 and 3/4: 989 mutants. At 9a6b05cb9 shard 0/4
+     still lists the 330 sampled mutants (only positions in =notion.rs=
+     moved), so these three shards are exactly the unsampled ones (330, 330
+     and 329).
+   - =finance_gateway_policy=, =marketing_gateway_policy= and
+     =legal_gateway_policy=: they need =ah-cli= and =ah-rest-server=, which
+     the cloud session was told not to build. Every other suite of the crate
+     passed at 65290aa47 (131 tests with those three set aside), and
+     =approved_execution= passed in full with =ah-extensions= (on Ubuntu it
+     links only with =libseccomp-dev= installed).
+
+* Expected
+  Each documented behaviour above has a test that fails under its mutant,
+  and the whole crate (all four connector shards and every suite) has run
+  once.
+
+* Suggested direction
+  Both go to the fleet (manager's decision, 2026-12-19). Commands, in the
+  dev shell, from a checkout of the branch (or of agents once it lands),
+  with cargo-mutants 27.1.0 so that the shards match:
+  #+begin_src sh
+  # The three gateway suites, with the rest of the crate:
+  just test-rust-package ah-mcp-connector
+  # The unsampled connector mutants, one shard per host (K = 1, 2, 3):
+  cargo mutants -p ah-mcp-connector --timeout 600 --build-timeout 900 --no-shuffle \
+    -f 'crates/ah-mcp-connector/src/connectors/*.rs' \
+    --sharding round-robin --shard K/4 -o mutants-ah-mcp-connector-shard-K
+  # Once the three tests exist, their kill check (the two field deletions
+  # are selected by the -f filters; --re picks the hubspot guard):
+  cargo mutants -p ah-mcp-connector --timeout 600 --no-shuffle \
+    -f crates/ah-mcp-connector/src/connectors/google_workspace.rs \
+    -f crates/ah-mcp-connector/src/connectors/notion.rs \
+    -f crates/ah-mcp-connector/src/connectors/hubspot.rs \
+    --re 'hubspot\.rs:686:27: '
+  #+end_src
+  The tests, from the promises above:
+  - a Docs document with a =richLink= element: its Markdown is
+    =[title](uri)=;
+  - a Notion page with a =bookmark= block, with and without a caption: its
+    Markdown is a link to the block's =url=;
+  - a HubSpot pipeline with five full search pages (200 deals each) and a
+    cursor to a sixth: the summary counts 1000 deals, says =truncated: true=
+    and sends exactly five searches.
+
+* Evidence
+  The pass's outcome files (before, after and kill checks) were in the cloud
+  session's scratch space; the dispositions and the kills are in the bodies
+  of commits e60801fe6, f6f6c4dec, 110b583ed, 410e7759c, d2d24d4a1,
+  e962bd378 and 2fc880f45. The positions at 9a6b05cb9 are from
+  =cargo mutants --list -p ah-mcp-connector -f 'crates/ah-mcp-connector/src/connectors/*.rs' --sharding round-robin --shard K/4=.
+
+* Related
+  - =issues/2026-12-19-usd-to-cents-accepts-zeros-past-the-cents-though-amounts-take-at-most-two-decimals.org=
+    (the one survivor that revealed a code/doc divergence).
+  - d9729be76 and c858345c8 on agents fixed the other finding of this work:
+    =notion.databases.query= sent Notion's exclusive =after= for
+    =edited_after=, where the spec requires =on_or_after=.
+  - Searched =issues/= for "ah-mcp-connector" together with "mutant" or
+    "mutation". None found.
+
+* Confirmation
+  The three survivors were confirmed on 2026-12-11 by cargo-mutants runs
+  against the branch's tests: the field deletions survived the after pass at
+  2fc880f45, and the hubspot =true= variant survived the marketing kill
+  check. The shards and the gateway suites have not run.

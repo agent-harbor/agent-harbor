@@ -1,0 +1,82 @@
+#+TITLE: =usd_to_cents= accepts a decimal string with zeros past the cents (="150.000"=, ="150.250"=), though its doc and the spec allow at most two decimal places
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ 9a6b05cb9
+  :area: crates/ah-mcp-connector/src/connectors/support.rs (usd_to_cents)
+  :spec: =specs/Department-SaaS-Connectors.md= § Finance connector handlers, "Write functions"
+  :severity: low
+  :kind: divergence
+  :source: ah-mcp-connector mutation-guided tests (branch claude/ah-mcp-connector-mutation-tests-sxt7f7), surviving mutant support.rs:323:38, 2026-12-11
+  :END:
+
+* Observed
+  =crates/ah-mcp-connector/src/connectors/support.rs:315-345@9a6b05cb9=
+  (=usd_to_cents=), which every write tool uses for its USD amounts, drops
+  zeros past the second decimal before it counts the decimals:
+
+  #+begin_src rust
+  // serde_json prints a float with an integral value as `150.0`.
+  let fraction = if fraction.len() > 2 && fraction[2..].bytes().all(|b| b == b'0') {
+      &fraction[..2]
+  } else {
+      fraction
+  };
+  #+end_src
+
+  So ="150.000"= is taken as 150.00 and ="150.250"= as 150.25, while any
+  other third decimal (="150.001"=) is refused with "has more than two
+  decimal places" (=support.rs:333=).
+
+  The comment's reason never reaches this branch: =150.0= has one
+  fractional digit, and serde_json prints a float in its shortest form, so a
+  JSON number never carries zeros past the second decimal. (The crate's
+  serde_json has the features =default=, =float_roundtrip=, =raw_value= and
+  =std=, per =cargo tree -p ah-mcp-connector -e features -i serde_json=, not
+  =arbitrary_precision=.) Only a decimal *string* reaches the trim.
+
+  The mutation pass showed it: mutant =support.rs:323:38= (=>= → ===)
+  disables the trim, so ="150.000"= is refused, and no test failed. No test
+  or document says such a string is accepted.
+
+* Expected
+  The function's doc (=support.rs:311-314@9a6b05cb9=): "No exponent, no more
+  than two decimal places, no sign: an amount the approver saw is the amount
+  sent, with no rounding in between."
+
+  =specs/Department-SaaS-Connectors.md:588-590@9a6b05cb9= (§ Finance
+  connector handlers): "amounts are positive with at most two decimals and
+  are sent without rounding".
+
+  ="150.000"= has three decimal places, so both say it is refused with
+  =-32602=, like ="150.001"=.
+
+* Suggested direction
+  Make the code match the docs (manager's decision, 2026-12-19). Drop the
+  trim, so that a fraction of more than two digits is refused whatever its
+  digits, and remove the comment that justified it. The refusal is the
+  existing "has more than two decimal places" (=-32602=). If accepting zeros
+  past the cents is wanted instead, the function doc and the spec must say so.
+
+* Evidence
+  Read at agents 9a6b05cb9. =support.rs= is unchanged since c12c4f606, where
+  the mutation pass ran (cargo-mutants 27.1.0). Code reading plus the
+  surviving mutant; the fix is not applied.
+
+* Related
+  - Branch =claude/ah-mcp-connector-mutation-tests-sxt7f7=, commit 410e7759c
+    (=tests/shared_connector_rules.rs=): its body names =support.rs:323:38=
+    as left without a test for this reason.
+  - Searched =issues/= for "usd_to_cents", "two decimal" and "150.000". None
+    found.
+
+* Confirmation
+  Not yet confirmed by a committed test (one that holds the docs fails until
+  the fix). Repro, in process, next to
+  =shared_connector_rules::amounts_take_no_sign_and_entry_lists_hold_up_to_their_schema_maximum=:
+  call =xero::create_draft_bill= with =total_usd= ="150.000"= and one line of
+  ="150.00"= against a replay server. Expected: an argument refusal, "has
+  more than two decimal places", and no request. Today: accepted, and the
+  bill is sent with a total of 150.00. Control: ="150.001"= is refused today.
