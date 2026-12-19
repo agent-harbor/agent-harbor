@@ -1,7 +1,7 @@
 #+TITLE: Every snapshots-daemon build accepted the test daemon's default-open mode, which only the checkout's root test daemon needs
 * Issue
   :PROPERTIES:
-  :status: the default-open mode is fixed on =claude/ah-fs-snapshots-root-daemon-cer4ca= (36aa9ea1c5, 472ba477cb, 0ae515b1db), landing held for the operator; nothing under "Not fixed here" is fixed by this change
+  :status: the default-open mode is fixed on =claude/ah-fs-snapshots-root-daemon-cer4ca= (36aa9ea1c5, 472ba477cb, 0ae515b1db), landing held for the operator; other changes on =agents=, not this one, fixed the findings under "Fixed elsewhere"
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 6b7148259a (=crates/ah-fs-snapshots-daemon/src/main.rs=: =--unrestricted= and =dev_mode_default_open_for=)
   :area: =crates/ah-fs-snapshots-daemon= (dev/test daemon mode); =scripts/start-ah-fs-snapshots-daemon.sh=; =scripts/build-fuse-test-binaries.sh=
@@ -39,33 +39,27 @@
   at 25ff04954a) and pass on the branch. They cover the default-open gate
   only.
 
-* Not fixed here
-  Root-daemon findings raised against this change that belong to other work.
-  They are recorded here so that a review of this change does not raise them
-  again.
-  - Same-uid =RunElevated= and =RegisterDecisionToken=, which every build
-    serves: audit-mgr #362, owned by cloud task
-    =1-ahsec-fsdaemon-path-containment= (fsdaemon task A).
-  - =ah= starting the checkout's test-daemon script when the daemon is down:
-    owned by the dev-autostart unit (ahfix-b, brief
-    =briefs/ahsec-dev-autostart.md=). See
-    [[file:2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org]].
-  - =ah-sudo-broker= runs a =-u= user it cannot resolve as uid 0
-    (=target_identity= in =crates/ah-sudo-broker/src/pty_exec.rs=). Not fixed
-    on this branch, and no test here covers it. Reassigned on 2026-12-11 to
-    fleet driver ahfix-e.
-  - Open, with no owner yet, and outside this change (other files):
-    - audit-mgr #328: the root test daemon runs a developer-writable build as
-      root. =scripts/start-ah-fs-snapshots-daemon.sh= starts the
-      =$TARGET_ROOT/$BUILD_MODE/= binaries through =sudo=.
-    - The agent-iteration sudoers drop-in
-      (=scripts/manage-agent-iteration-sudoers.sh=) grants passwordless root to
-      the worktree's own scripts. The fix for #328 narrows it to a fixed,
-      root-owned path.
-  - Spec text that still differs from the code and is left to its owner:
-    BP-6 in =specs/Privileged-Session-Prerequisites.md= (the daemon's public
-    protocol must not expose =RunElevated=), and that spec's rule that no
-    developer-writable artifact runs as host root.
+* Fixed elsewhere
+  Root-daemon findings raised against this change were fixed by other changes
+  on =agents=, not by this one. This branch merges those changes. The findings
+  are recorded here so that a review of this change does not raise them again.
+  - Same-uid =RunElevated= and =RegisterDecisionToken= (audit-mgr #362,
+    fsdaemon task A): de842c577d and 40c5fbc22c. The daemon now serves both
+    requests only to root and to its own user.
+  - =ah= starting the checkout's test-daemon script when the daemon is down
+    (the dev-autostart unit, ahfix-b): 14a9aea00d. That commit also closed and
+    deleted the 2026-11-17 autostart issue.
+  - The agent-iteration sudoers drop-in gave passwordless root to the
+    worktree's own scripts (rework item 3): 4cf07c30d1.
+  - The root test daemon ran a developer-writable build as root (audit-mgr
+    #328): 4cf07c30d1, 761055abf7 and 918959cb8a. 761055abf7 records the gaps
+    it leaves open; one of them is that the drop-in is still not a security
+    boundary.
+  - =ah-sudo-broker= ran a =-u= user it could not resolve as uid 0 (rework
+    item 4, reassigned on 2026-12-11 to fleet driver ahfix-e): 3656e29639.
+    This change has no test for it.
 
-* Related
-  [[file:2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org]]
+  Still open and left to its owners: BP-6 in
+  =specs/Privileged-Session-Prerequisites.md= says the daemon's public protocol
+  must not expose =RunElevated= or =RegisterDecisionToken=. The daemon still
+  serves both, to root and to its own user.
