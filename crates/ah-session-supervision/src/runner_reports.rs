@@ -796,6 +796,10 @@ pub enum CarriedReport {
     OtherSession(String),
     /// The session has no row, so no tenant to store it under.
     NoSessionRow,
+    /// A heartbeat the stored one equals but for its time: held in memory,
+    /// written on a change, at the coarse mark, for an end record and at
+    /// shutdown (§3.3 rule 3, `runner_beats`).
+    Held,
 }
 
 /// Store a runner report carried on the attested recorder control

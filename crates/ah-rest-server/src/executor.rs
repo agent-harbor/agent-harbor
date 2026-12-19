@@ -12421,6 +12421,7 @@ async fn store_runner_report(pool: &sqlx::AnyPool, session_id: &str, report_json
         Ok(CarriedReport::NoSessionRow) => {
             debug!(session = %session_id, "no session row; the runner report is not stored");
         }
+        Ok(CarriedReport::Held) => {}
         Err(error) => warn!(session = %session_id, %error, "could not store the runner report"),
     }
 }
