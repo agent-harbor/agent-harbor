@@ -2038,11 +2038,28 @@ lets =ah muse= start, logged in, on every fleet host.
   once more into a temporary file and imports only that file, leaving the
   Keychain login untouched:
   #+begin_example
-  D=$(mktemp -d) && \
-    XDG_CONFIG_HOME="$D/config" XDG_DATA_HOME="$D/data" XDG_CACHE_HOME="$D/cache" TBH_CREDENTIAL_BACKEND=file muse login && \
-    ah credentials import muse meta --secret-file "$D/config/muse/auth.json"; \
-    rm -r "$D"
+  AH=${AH:-ah}; D=; rc=1
+  if "$AH" credentials import --help 2>/dev/null | grep -qE '^[[:space:]]*- muse(:|[[:space:]]|$)'; then
+    D=$(mktemp -d) && \
+      XDG_CONFIG_HOME="$D/config" XDG_DATA_HOME="$D/data" XDG_CACHE_HOME="$D/cache" TBH_CREDENTIAL_BACKEND=file muse login && \
+      "$AH" credentials import muse meta --secret-file "$D/config/muse/auth.json"
+    rc=$?; [ -n "$D" ] && rm -r "$D"
+  else
+    echo "$("$AH" --version 2>/dev/null || echo "$AH: not found") cannot import Muse credentials: install an ah that includes SAC-M15 (pin 0.6.29 or later) first. Nothing was signed in." >&2
+  fi
+  [ "$rc" -eq 0 ]
   #+end_example
+  Revised 2026-12-18: the first run used an =ah= older than SAC-M15, which
+  refused the agent =muse= only after the sign-in, so nothing was imported. The
+  command now checks first that the =ah= it runs lists =muse= among the agents of
+  =ah credentials import --help=, and otherwise refuses before =muse login=;
+  =AH= names another =ah= (such as a one-off 0.6.29 build). Its status is the
+  import's. Checked with a stand-in =muse= in an isolated home: an =ah= without
+  SAC-M15 and a missing =ah= refuse with status 1 and never start =muse=, an =ah=
+  with it imports with status 0, and a failed login returns 1; the temporary
+  directory is removed in every case. =ah muse= must then run from the same
+  =ah=, with =AH_BIN= unset or naming it: the =--no-record= child that projects
+  the credential is started through =AH_BIN= (=crates/ah-cli/src/agent_launchers.rs=).
   It reads =$D/config/muse/auth.json= only. The variables apply to =muse login=
   alone, so =ah= keeps its own store; nothing reads or writes the Keychain login
   on the =ah= side. Whether Muse's file backend on macOS also avoids every

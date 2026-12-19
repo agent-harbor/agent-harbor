@@ -127,6 +127,20 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     models: createLiveSessionModels(),
     // The LLM view and the view switch's availability check: the REST routes.
     llmTraffic: createApiLlmTrafficServices(apiClient),
+    subprocesses: {
+      wsUrl: (sessionId, commandId, opts) =>
+        apiClient.getSubprocessTerminalWsUrl(sessionId, commandId, opts),
+      interrupt: async (sessionId, commandId) => {
+        // Ctrl+C (0x03) encoded as base64.
+        await apiClient.sendCommandKeys(sessionId, commandId, 'Aw==');
+      },
+      handBack: async (sessionId, commandId) => {
+        await apiClient.handBackCommand(sessionId, commandId);
+      },
+      kill: async (sessionId, commandId) => {
+        await apiClient.killCommand(sessionId, commandId);
+      },
+    },
     clipboard: {
       writeText: async text => {
         if (typeof navigator === 'undefined' || !navigator.clipboard) {

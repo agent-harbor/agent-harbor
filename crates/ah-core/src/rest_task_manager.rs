@@ -984,6 +984,12 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::AntiHalting(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!("anti-halting({})", event.display_summary()),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // The session's account handoff, which a migration or a seed reads
         // from the recording; a view only notes it.
         ah_rest_api_contract::SessionEvent::SessionAccountHandoff(_) => SessionEvent::Log {

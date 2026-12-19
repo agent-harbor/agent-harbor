@@ -873,6 +873,24 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 attempts: 1035,
             }),
         ),
+        (
+            "AntiHalting",
+            SessionEvent::AntiHalting(SessionAntiHaltingEvent {
+                kind: b"stall_concluded".to_vec(),
+                command_id: b"cmd-42".to_vec(),
+                pid: 4242,
+                command: b"npm install".to_vec(),
+                classification: b"interactive".to_vec(),
+                confidence_bps: 9200,
+                diagnostic_level: b"L2".to_vec(),
+                summary: b"Process waiting on interactive prompt".to_vec(),
+                evidence_json: b"{\"stdoutTail\":[\"Continue? [y/N]\"]}".to_vec(),
+                recovery_action: b"backgrounded_interactive_pty".to_vec(),
+                feedback: b"Moved to interactive PTY".to_vec(),
+                pty_attachable: true,
+                timestamp: 1036,
+            }),
+        ),
     ]
 }
 

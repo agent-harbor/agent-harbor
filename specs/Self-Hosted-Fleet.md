@@ -1,4 +1,4 @@
-<!-- cspell:words Yubi YubiKey psmux webauthn -->
+<!-- cspell:words Yubi YubiKey psmux webauthn arised goven -->
 
 # Self-Hosted Fleet: every machine of one operator as an executor
 
@@ -102,6 +102,43 @@ Authorization: ApiKey <key>
   signing key and the hub-side remedy (`--server-token-key`, `AH_JWT_SECRET`).
 - Without a catalog entry, `ah login --server <URL> --api-key-file <PATH>` works
   and offers to add one.
+
+#### Authoritative Requirements
+
+Decision of the operator, 2026-11-18, answering why a capture taken through
+one host could name only that host's sessions: the hub withheld every other
+host's prompt, workspace and branch from the credential the capture used.
+It changes only by the operator's decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+The operator's words:
+
+> I don't understand how this issue arised. I definitely expect all my fleet
+> hosts to be logged in with the hub, and when you are logged it, I expect the
+> credentials of the user to goven what is accessible, not the credentials of
+> the device. Device credentials are only for enrolling with the hub, not for
+> exercising any other API
+
+##### SHF-AREQ6: A logged-in host reaches the hub as its user; its device credential only enrolls it
+
+☐ Not verified. On 2026-12-18 the hub key in m3's catalog read other hosts'
+sessions with their titles, but that key is the hub's own API key, not a
+person's login, so it does not tell whether reads follow the user or the
+device.
+
+Every host of a fleet is logged in with its hub. What a request made from a
+logged-in host may read or change on the hub, through its daemon or directly,
+is decided by the logged-in user's credentials and permissions, the same on
+every host of that user. A host's device credential (its enrollment identity)
+is used to enroll the host with the hub and for nothing else: the hub accepts
+it on no other route, and it neither widens nor narrows what the user sees.
+
+- _Rationale:_ access follows the person, not the machine they happen to be
+  on.
+- _Observed:_ on two hosts logged in as the same user, `ah session list` and
+  `GET /api/v1/sessions` through each host's daemon list the same sessions of
+  every host of the fleet, with the prompt, workspace and branch the user may
+  read; a request to any hub route other than enrollment that presents only a
+  device credential is refused.
 
 ### 3.2 Operator enrollment ergonomics
 

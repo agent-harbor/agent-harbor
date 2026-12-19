@@ -1,0 +1,46 @@
+#+TITLE: No Windows ah binary is published for a pinned development revision
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor @ origin/agents dfea5a852a840; releases up to v0.6.17
+  :area: release and CI publishing (=.github/workflows/=, the Release workflow); =specs/Packaging.md=
+  :spec: =specs/Packaging.md= (Windows: =.msi=; "Public Release Channels")
+  :END:
+
+* Observed
+
+  A fleet pins one Agent Harbor revision for every host: the =ah= CLI, the
+  daemon and the hub are upgraded together. Its Linux and macOS hosts build
+  that revision from the Nix flake. Its Windows hosts can't follow the same
+  pin without building =ah= from source on each workstation (a long cargo
+  build), because nothing publishes a Windows binary for that revision:
+
+  - The newest GitHub release is v0.6.17 (2026-11-08). Its assets include
+    =ah.exe= and the MSIs, but the pinned revision is 0.6.28-dev.
+  - No workflow run publishes Windows artifacts per commit. The
+    "Windows updater" runs on every push to =agents= upload nothing. The
+    manually dispatched Release runs of 2026-12-17 were cancelled or failed,
+    and the 2026-12-18 run is queued with its "Republish the Windows MSIs"
+    job skipped.
+
+  The cost is visible. A Windows host left on an older =ah= (0.6.16)
+  chooses a Claude account from a local usage reading 12 days old, and
+  picked one at its weekly limit. The fleet's current =ah= reads the hub's
+  fresh fleet view, and the same pick there succeeds.
+
+* Wanted
+
+  A Windows =ah= (at least =ah.exe= and its helper executables, or the
+  portable layout the MSI installs) for any revision a fleet pins: either a
+  per-commit artifact on =agents= / =main= that stays downloadable for a
+  documented time, or a development channel that publishes each build with
+  its revision in the name. A fleet can then pin it by URL and hash, as it
+  pins its other Windows tools, with no local build.
+
+* Acceptance
+
+  For a given =agents= revision, a documented, stable URL yields the
+  Windows =ah.exe= of exactly that revision (=ah --version= names its
+  checkout). Its SHA-256 is published beside it.

@@ -2704,6 +2704,31 @@ impl RestClient {
         self.post(&url, request).await
     }
 
+    /// Answer the question `session_id` holds under `request_id`
+    /// (`POST /api/v1/sessions/{id}/feedback/{request}/respond`): the server's
+    /// answer body, `accepted: true`, or `accepted: false` with its `reason`
+    /// and `message`.
+    pub async fn respond_to_session_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> RestClientResult<serde_json::Value> {
+        // Each id one path segment, escaped as the URL parser escapes a
+        // segment (a request id is a producer's label).
+        let segment = |id: &str| {
+            url::form_urlencoded::byte_serialize(id.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        };
+        let url = format!(
+            "/api/v1/sessions/{}/feedback/{}/respond",
+            segment(session_id),
+            segment(request_id)
+        );
+        self.post(&url, request).await
+    }
+
     /// List the live participant roster for a session
     /// (`GET /api/v1/sessions/{id}/participants`, Multi-Participant-Sessions M0).
     pub async fn session_participants(

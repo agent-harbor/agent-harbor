@@ -480,6 +480,34 @@ rang (`user_id`), and an owner policy, as the history's `ah_history_owner`, show
 each member of an organization only their own calls. A call's brief and
 transcript are that user's, as their chats are.
 
+### Hub HA relations
+
+The hub HA presence, route and pre-warm relations
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways))
+are class N. No hosted serving path reads or writes them: multi-replica mode
+runs only on a single-owner hub, never on a hosted database.
+
+| Relation                  | Tenant column       | Class | Forced RLS | `ah_request` | `ah_worker` | `ah_session_delivery_worker` | `ah_executor_gateway` | `ah_maintenance` | Notes                       |
+| ------------------------- | ------------------- | ----- | ---------- | ------------ | ----------- | ---------------------------- | --------------------- | ---------------- | --------------------------- |
+| `daemon_channels`         | `org_id`            | N     | no         | —            | —           | —                            | —                     | S (ungated)      | a daemon's stream presence  |
+| `executor_session_routes` | `org_id` (nullable) | N     | no         | —            | —           | —                            | —                     | S (ungated)      | a session's executor route  |
+| `prewarm_claims`          | `org_id`            | N     | no         | —            | —           | —                            | —                     | S (ungated)      | one warm per scheduled fire |
+
+- `ah-migrate` revokes every privilege of the request login and of PUBLIC on
+  each relation, as it does for `start_token_uses`, so a `full-current`
+  migration converges it and the request login holds nothing on it.
+  Maintenance keeps the platform's read-only SELECT.
+- The hosted boot refuses to start when the request login holds any table or
+  column privilege on one of the three relations.
+- `platform`'s catalog guardrail lists the three as reviewed
+  no-request-access relations.
+- A test runs SELECT, INSERT, UPDATE and DELETE on the three relations
+  through the real request login and is refused each time.
+- Hosted multi-replica HA needs its own coordination login first
+  ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)).
+
+_Decided 2026-12-18 (audit-mgr, SEC-890)._
+
 ## SECURITY DEFINER resolvers
 
 A cross-org read that a hosted request legitimately needs goes through a

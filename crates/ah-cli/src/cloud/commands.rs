@@ -167,6 +167,17 @@ pub enum CloudCommands {
     /// `--service`, that service only; with `--tier`, that tier's service.
     /// `specs/Cloud-Environments.md` § Fit (CENV-AREQ5).
     Fit(super::fit::FitArgs),
+    /// Capture an existing remote session's activity live on an Agent Harbor
+    /// server, by its id or web URL
+    ///
+    /// The server answers the Agent Harbor session whose event stream
+    /// carries the capture (history first, then live); attaching again joins
+    /// the running capture. Runs on every `--service`.
+    /// `specs/Cloud-Session-Event-Capture.md` (CACP-AREQ2).
+    Attach(super::attach::AttachArgs),
+    /// Stop the server's live capture of a remote session; the remote
+    /// session keeps running
+    Detach(super::attach::AttachArgs),
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -504,6 +515,8 @@ pub(super) fn command_name(command: &CloudCommands) -> &'static str {
         CloudCommands::Codex { .. } => "codex",
         CloudCommands::Env { .. } => "env",
         CloudCommands::Fit(_) => "fit",
+        CloudCommands::Attach(_) => "attach",
+        CloudCommands::Detach(_) => "detach",
     }
 }
 
@@ -521,6 +534,8 @@ fn refuse_service(
     match command {
         // The registry is service-neutral, and env renders every service.
         CloudCommands::Env { .. } | CloudCommands::Fit(_) => None,
+        // The server's capture runs every service (its driver decides).
+        CloudCommands::Attach(_) | CloudCommands::Detach(_) => None,
         CloudCommands::List(args) if args.registry => None,
         // Not a cloud coding service: the flag has no meaning there.
         CloudCommands::Aws { .. } => Some(CloudCommandFailed::new(
@@ -599,6 +614,12 @@ pub async fn handle_cloud_command_on(
         env: CloudEnv::from_process(),
         access: ServerAccessContext::for_config(config),
     };
+    // Attach and detach are the server's, for every service.
+    match &command {
+        CloudCommands::Attach(args) => return super::attach::attach(&ctx, args).await,
+        CloudCommands::Detach(args) => return super::attach::detach(&ctx, args).await,
+        _ => {}
+    }
     // The session commands `refuse_service` lets through for Codex Cloud
     // (CENV-M7); `env`, `list --registry` and `codex` are service-neutral
     // or Codex's own and run below.
@@ -641,6 +662,8 @@ pub async fn handle_cloud_command_on(
         CloudCommands::Codex { command } => super::codex::run(&ctx, command).await,
         CloudCommands::Env { command } => super::env::run(command, service, json).await,
         CloudCommands::Fit(args) => super::fit::run(&args, service, json),
+        CloudCommands::Attach(args) => super::attach::attach(&ctx, &args).await,
+        CloudCommands::Detach(args) => super::attach::detach(&ctx, &args).await,
     }
 }
 

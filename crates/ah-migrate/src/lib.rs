@@ -3482,6 +3482,24 @@ async fn converge_session_delivery_policy(
                 .execute(transaction.as_mut())
                 .await?;
 
+                // The hub HA relations (SEC-890; class N of
+                // `specs/Hosted-Tenant-Isolation.md`): multi-replica mode
+                // runs only on a single-owner hub, so no hosted serving path
+                // reads or writes them. Remove every request-role privilege
+                // and any PUBLIC one, exactly as for `start_token_uses`; a
+                // table-level REVOKE also removes the column privileges. RLS
+                // stays off (class N is not forced), and the platform's
+                // read-only maintenance SELECT is left as it is.
+                for hub_table in ah_local_db::HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES {
+                    let hub_table = format!("{schema}.\"{hub_table}\"");
+                    sqlx::raw_sql(&format!(
+                        "REVOKE ALL ON TABLE {hub_table} FROM PUBLIC; \
+                         REVOKE ALL ON TABLE {hub_table} FROM {request}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
+
                 sqlx::query(&format!("SET LOCAL ROLE {owner}"))
                     .execute(transaction.as_mut())
                     .await?;
