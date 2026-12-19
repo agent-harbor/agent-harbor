@@ -1303,21 +1303,106 @@ pub struct MarkerImport {
     pub pruned: usize,
 }
 
-/// A regular file's bytes, at most `max` of them; `Err` with why for a
-/// larger file or anything that is not a regular file (a symlink a sandboxed
-/// agent planted is never followed).
-fn read_small_regular_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+/// The bytes of the regular file `file` already opened, at most `max` of
+/// them: it is checked through its own descriptor (`fstat`), so nothing can
+/// be swapped in between the check and the read, and it is read through
+/// `take`, so no file yields more than `max + 1` bytes. `Err` with why for
+/// anything that is not a regular file (a FIFO, a device) or is larger.
+fn read_bounded_regular(file: std::fs::File, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.file_type().is_file() {
-        return Err("it is not a regular file".to_string());
+        return Err("it is not a regular file (a FIFO, a device or a directory)".to_string());
     }
-    if meta.len() > max {
-        return Err(format!(
-            "it is {} bytes, above the {max}-byte cap",
-            meta.len()
-        ));
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("it is larger than the {max}-byte cap"));
     }
-    std::fs::read(path).map_err(|error| error.to_string())
+    Ok(bytes)
+}
+
+/// Why opening a marker or record failed, in words for the warning.
+fn open_failure(error: &std::io::Error) -> String {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return "it is a symbolic link".to_string();
+    }
+    error.to_string()
+}
+
+/// A small regular file's bytes, at most `max` of them, opened without
+/// following a symbolic link or blocking on a FIFO, and read through the
+/// opened file ([`read_bounded_regular`]). For the store's launch records.
+fn read_small_regular_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path).map_err(|error| open_failure(&error))?;
+    read_bounded_regular(file, max)
+}
+
+/// Take the refusal marker out of `capture_dir`, a directory a sandboxed
+/// agent can write: `None` when there is none, else its bytes (at most
+/// `max`) or why it was refused. The directory is opened without following
+/// a symbolic link; the marker is opened through it with `O_NOFOLLOW` (a
+/// planted symbolic link is refused, never followed) and `O_NONBLOCK` (a
+/// FIFO in its place never blocks the open), checked and read through the
+/// opened file ([`read_bounded_regular`]), and removed through the
+/// directory's handle, whatever it turned out to be, so it is consumed once.
+#[cfg(unix)]
+fn take_marker(capture_dir: &Path, max: u64) -> Option<Result<Vec<u8>, String>> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(capture_dir);
+    let dir = match dir {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(Err(format!("its directory: {}", open_failure(&error)))),
+    };
+    let name = std::ffi::CString::new(ORGANIZATION_REFUSAL_MARKER_FILE).expect("a file name");
+    // SAFETY: `dir` is an open directory and `name` a NUL-terminated name;
+    // the returned descriptor, when valid, is owned by the `File` below.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+        )
+    };
+    let read = if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return None;
+        }
+        Err(open_failure(&error))
+    } else {
+        // SAFETY: `fd` was just returned by `openat` and is owned nowhere else.
+        read_bounded_regular(unsafe { std::fs::File::from_raw_fd(fd) }, max)
+    };
+    // SAFETY: as for `openat`; flags 0 removes a non-directory entry.
+    unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    Some(read)
+}
+
+/// [`take_marker`] where the marker cannot be opened through a directory
+/// handle (no sandbox writes a marker there): by path, still bounded.
+#[cfg(not(unix))]
+fn take_marker(capture_dir: &Path, max: u64) -> Option<Result<Vec<u8>, String>> {
+    let path = capture_dir.join(ORGANIZATION_REFUSAL_MARKER_FILE);
+    std::fs::symlink_metadata(&path).ok()?;
+    let read = read_small_regular_file(&path, max);
+    let _ = std::fs::remove_file(&path);
+    Some(read)
 }
 
 /// Import the refusal markers of the store's sandboxed sessions into its
@@ -1382,10 +1467,11 @@ pub async fn import_organization_refusal_markers(
             continue;
         }
         let marker_path = record.capture_dir.join(ORGANIZATION_REFUSAL_MARKER_FILE);
-        if std::fs::symlink_metadata(&marker_path).is_err() {
+        let Some(read) = take_marker(&record.capture_dir, ORGANIZATION_REFUSAL_MARKER_MAX_BYTES)
+        else {
             continue;
-        }
-        let marker = read_small_regular_file(&marker_path, ORGANIZATION_REFUSAL_MARKER_MAX_BYTES)
+        };
+        let marker = read
             .and_then(|bytes| {
                 serde_json::from_slice::<OrganizationRefusalMarker>(&bytes)
                     .map_err(|_| "it does not parse".to_string())
@@ -1402,7 +1488,6 @@ pub async fn import_organization_refusal_markers(
                     Ok(marker)
                 }
             });
-        let _ = std::fs::remove_file(&marker_path);
         match marker {
             Ok(marker) => {
                 let at = marker.at_ms.clamp(0, now_ms);
@@ -2372,7 +2457,7 @@ mod tests {
             assert!(dropped.contains(why), "{why}: {dropped}");
         }
         #[cfg(unix)]
-        assert!(dropped.contains("not a regular file"), "{dropped}");
+        assert!(dropped.contains("symbolic link"), "{dropped}");
         let refusals = organization_refusals(&store);
         assert_eq!(
             refusals.keys().cloned().collect::<Vec<_>>(),
@@ -2397,6 +2482,83 @@ mod tests {
         // Consumed once: a second import records nothing.
         let again = import_organization_refusal_markers(&store, 30 * MIN).await.expect("import");
         assert!(again.recorded.is_empty(), "{again:?}");
+    }
+
+    /// Rule 1, "From a sandbox": what the sandboxed agent can put in its
+    /// capture directory in place of a marker (a FIFO, a symbolic link to
+    /// `/dev/zero`, an oversized file) is refused without blocking or
+    /// reading without bound, each for its own reason, and removed. The
+    /// import runs on its own thread under a deadline: a read that blocked
+    /// would hang every launch's selection, which waits on this lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_is_a_fifo_a_device_link_or_oversized_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        std::fs::create_dir_all(&store).expect("store");
+        let capture = |name: &str| {
+            let path = dir.path().join("capture").join(name);
+            std::fs::create_dir_all(&path).expect("capture dir");
+            write_launch_capture_record(&store, &path, "claude:launched").expect("record");
+            path
+        };
+        let (fifo, device, big) = (capture("fifo"), capture("device"), capture("big"));
+        let fifo_marker = std::ffi::CString::new(
+            fifo.join(ORGANIZATION_REFUSAL_MARKER_FILE)
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .expect("a path");
+        // SAFETY: a NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(
+            unsafe { libc::mkfifo(fifo_marker.as_ptr(), 0o600) },
+            0,
+            "mkfifo"
+        );
+        std::os::unix::fs::symlink("/dev/zero", device.join(ORGANIZATION_REFUSAL_MARKER_FILE))
+            .expect("symlink");
+        std::fs::write(
+            big.join(ORGANIZATION_REFUSAL_MARKER_FILE),
+            vec![b'{'; 64 * 1024],
+        )
+        .expect("big");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let store_for_import = store.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let import = runtime.block_on(import_organization_refusal_markers(
+                &store_for_import,
+                20 * MIN,
+            ));
+            let _ = sender.send(import);
+        });
+        let import = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the import finished: no marker blocked it")
+            .expect("import");
+        assert!(import.recorded.is_empty(), "{import:?}");
+        let dropped = import.dropped.join("\n");
+        let reason = |capture: &Path| {
+            import
+                .dropped
+                .iter()
+                .find(|line| line.contains(&*capture.to_string_lossy()))
+                .cloned()
+                .unwrap_or_else(|| panic!("no reason for {capture:?}: {dropped}"))
+        };
+        assert!(reason(&fifo).contains("not a regular file"), "{dropped}");
+        assert!(reason(&device).contains("symbolic link"), "{dropped}");
+        assert!(reason(&big).contains("byte cap"), "{dropped}");
+        for path in [&fifo, &device, &big] {
+            assert!(
+                std::fs::symlink_metadata(path.join(ORGANIZATION_REFUSAL_MARKER_FILE)).is_err(),
+                "{path:?}: the entry is removed"
+            );
+        }
     }
 
     /// Rule 2: a refusal file that exists but cannot be read is reported,
