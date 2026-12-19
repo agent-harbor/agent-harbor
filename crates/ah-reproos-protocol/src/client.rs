@@ -12,8 +12,13 @@
 //! express a self-approval.
 //!
 //! Messages are deterministic CBOR maps in length-prefixed frames
-//! (spec §"Encoding and transport").
+//! (spec §"Encoding and transport"). Besides the responses, the host sends
+//! events on its own initiative (spec §"Messages": `plan.decided`,
+//! `intent.captured`); an event carries `kind` and no `outcome`. The
+//! client keeps the events it reads while waiting for a response, for
+//! [`ProviderClient::next_event`].
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 
 use crate::cbor::{self, Value};
@@ -127,6 +132,83 @@ pub struct OpResult {
     /// The host's identity of this result (`model::result_id`), which a
     /// later plan of the same session cites as `evidence`.
     pub result: Digest32,
+    /// What the operation made, under its own key (spec §"Messages"): the
+    /// workspace of `checkout.create`, `checkout.reapply` and
+    /// `remix.compose`.
+    pub workspace: Option<String>,
+    /// The release `generation.stage` staged.
+    pub release: Option<String>,
+    /// The generation `generation.activate` or `generation.rollback`
+    /// made active.
+    pub generation: Option<String>,
+    /// The generation it replaced.
+    pub previous: Option<String>,
+}
+
+/// A message the host sends on its own initiative, to the session's
+/// current attachment only, never queued (spec §"Messages", events).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvent {
+    /// The user accepted or rejected, on the consent surface, a plan that
+    /// needs an approval. `approval` is the handle to execute it with.
+    PlanDecided {
+        plan: Digest32,
+        approval: Option<String>,
+    },
+    /// The consent surface captured a new intent for the session.
+    IntentCaptured { intent: Digest32, text: String },
+}
+
+/// Whether a decoded frame from the host is an event: `kind`, no `outcome`.
+fn is_event(v: &Value) -> bool {
+    v.get("outcome").is_none() && v.get("kind").is_some()
+}
+
+fn digest_field(v: &Value, key: &str) -> Result<Digest32, Refusal> {
+    match v.get(key) {
+        Some(Value::Bytes(b)) => b
+            .clone()
+            .try_into()
+            .map_err(|_| Refusal::malformed(format!("{key} is not 32 bytes"))),
+        _ => Err(Refusal::malformed(format!("{key} is not a digest"))),
+    }
+}
+
+/// Decode a host event.
+pub fn decode_event(bytes: &[u8]) -> Result<HostEvent, Refusal> {
+    let v = model::decode_record(bytes)?;
+    if !is_event(&v) {
+        return Err(Refusal::malformed("not an event"));
+    }
+    match text_field(&v, "kind")?.as_str() {
+        "plan.decided" => {
+            let plan = digest_field(&v, "plan")?;
+            match text_field(&v, "decision")?.as_str() {
+                "approved" => Ok(HostEvent::PlanDecided {
+                    plan,
+                    approval: Some(text_field(&v, "approval")?),
+                }),
+                "rejected" => Ok(HostEvent::PlanDecided {
+                    plan,
+                    approval: None,
+                }),
+                other => Err(Refusal::malformed(format!("unknown decision {other:?}"))),
+            }
+        }
+        "intent.captured" => Ok(HostEvent::IntentCaptured {
+            intent: digest_field(&v, "intent")?,
+            text: text_field(&v, "text")?,
+        }),
+        other => Err(Refusal::malformed(format!("unknown event {other:?}"))),
+    }
+}
+
+fn optional_text(v: &Value, key: &str) -> Result<Option<String>, Refusal> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(Value::Text(t)) => Ok(Some(t.clone())),
+        Some(_) => Err(Refusal::malformed(format!("result {key} is not text"))),
+    }
 }
 
 /// A decoded host response.
@@ -264,6 +346,10 @@ pub fn decode_response(request: &ProviderRequest, bytes: &[u8]) -> Result<Respon
                     detail: text_field(r, "detail")?,
                     output,
                     result,
+                    workspace: optional_text(r, "workspace")?,
+                    release: optional_text(r, "release")?,
+                    generation: optional_text(r, "generation")?,
+                    previous: optional_text(r, "previous")?,
                 });
             }
             ResponseBody::Executed { results }
@@ -327,13 +413,18 @@ pub enum ClientError {
 /// it reads it (`call_pipelined`).
 pub struct ProviderClient<S: Read + Write> {
     stream: S,
+    /// Events read while waiting for a response, oldest first.
+    events: VecDeque<HostEvent>,
 }
 
 impl<S: Read + Write> ProviderClient<S> {
     /// Wrap an already connected stream (any `Read + Write`, so tests and
     /// non-Unix transports can supply their own).
     pub fn from_stream(stream: S) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            events: VecDeque::new(),
+        }
     }
 
     /// Send `request` and decode the host's response.
@@ -341,8 +432,36 @@ impl<S: Read + Write> ProviderClient<S> {
         let framed = model::frame(&request.encode())?;
         self.stream.write_all(&framed)?;
         self.stream.flush()?;
-        let bytes = read_frame(&mut self.stream)?.ok_or(ClientError::Closed)?;
+        let bytes = self.next_response_frame()?;
         Ok(decode_response(request, &bytes)?)
+    }
+
+    /// The next frame that is not an event, keeping the events before it.
+    fn next_response_frame(&mut self) -> Result<Vec<u8>, ClientError> {
+        loop {
+            let bytes = read_frame(&mut self.stream)?.ok_or(ClientError::Closed)?;
+            if is_event(&model::decode_record(&bytes)?) {
+                self.events.push_back(decode_event(&bytes)?);
+                continue;
+            }
+            return Ok(bytes);
+        }
+    }
+
+    /// The next event: one already read, or the next frame, which must be
+    /// an event (call it only with no request outstanding). Blocks until
+    /// the host sends one or closes the connection.
+    pub fn next_event(&mut self) -> Result<HostEvent, ClientError> {
+        if let Some(e) = self.events.pop_front() {
+            return Ok(e);
+        }
+        let bytes = read_frame(&mut self.stream)?.ok_or(ClientError::Closed)?;
+        Ok(decode_event(&bytes)?)
+    }
+
+    /// The events read so far and not yet taken, oldest first.
+    pub fn take_events(&mut self) -> Vec<HostEvent> {
+        self.events.drain(..).collect()
     }
 
     /// Send every request without waiting, each with its index as
@@ -360,7 +479,7 @@ impl<S: Read + Write> ProviderClient<S> {
         self.stream.flush()?;
         let mut out: Vec<Option<Response>> = vec![None; requests.len()];
         for _ in 0..requests.len() {
-            let bytes = read_frame(&mut self.stream)?.ok_or(ClientError::Closed)?;
+            let bytes = self.next_response_frame()?;
             // Decode the id first: it says which request this answers.
             let id = match model::decode_record(&bytes)?.get("requestId") {
                 Some(Value::UInt(n)) if (*n as usize) < requests.len() => *n as usize,
