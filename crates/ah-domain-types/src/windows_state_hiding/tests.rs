@@ -333,3 +333,69 @@ fn only_agent_harbor_directories_refuse_new_entries() {
         "{plan:?}"
     );
 }
+
+/// The overrides name places outside the state roots. The recordings
+/// directory is created and hidden, and the directory of an override file is
+/// listed in `override_dirs` (created and made to refuse new entries when
+/// missing), so the workload cannot create either first.
+///
+/// Falsified by dropping the overrides loop of `windows_hide_plan`: the
+/// recordings directory is then neither created nor hidden, and the
+/// database's and key's directories are not listed.
+#[test]
+fn override_places_are_created_and_refuse_new_entries() {
+    let env = windows_env(&[
+        ("AH_DAEMON_DB_PATH", r"D:\ah\db\daemon.sqlite"),
+        ("AH_CHAT_HISTORY_KEY_FILE", r"D:\ah\keys\history.key"),
+        ("AH_RECORDINGS_DIR", r"D:\ah\rec"),
+    ]);
+    let plan = plan_for(&env, &[], None);
+    let has = |list: &[PathBuf], path: &str| list.iter().any(|d| same_path(d, Path::new(path)));
+    assert!(has(&plan.dirs_to_create, r"D:\ah\rec"), "{plan:?}");
+    assert!(covered(&plan, r"D:\ah\rec\s1\rec.ahr"), "{plan:?}");
+    for dir in [r"D:\ah\db", r"D:\ah\keys"] {
+        assert!(has(&plan.override_dirs, dir), "{dir} not listed: {plan:?}");
+        // Never create-guarded by the plan itself: the launcher guards only
+        // a directory it creates.
+        assert!(!has(&plan.create_guarded, dir), "{dir} guarded: {plan:?}");
+    }
+    assert!(plan.unguarded_overrides.is_empty(), "{plan:?}");
+}
+
+/// An override directory the workload must be able to write is never listed
+/// for guarding: the entry is named in `unguarded_overrides` instead. That
+/// covers the workload's home, a directory holding a read-write grant, and a
+/// directory holding the user's home.
+#[test]
+fn an_override_in_a_directory_the_workload_writes_is_reported_not_guarded() {
+    for (key, value, grants, workload_home) in [
+        (
+            "AH_CHAT_HISTORY_KEY_FILE",
+            r"D:\agent-home\history.key",
+            vec![],
+            Some(r"D:\agent-home"),
+        ),
+        (
+            "AH_DAEMON_DB_PATH",
+            r"C:\src\daemon.sqlite",
+            vec![p(r"C:\src\proj")],
+            None,
+        ),
+        (
+            "AH_CHAT_HISTORY_KEY_FILE",
+            r"C:\Users\history.key",
+            vec![],
+            None,
+        ),
+    ] {
+        let env = windows_env(&[(key, value)]);
+        let plan = plan_for(&env, &grants, workload_home.map(Path::new));
+        assert!(plan.override_dirs.is_empty(), "{value}: {plan:?}");
+        assert!(
+            plan.unguarded_overrides
+                .iter()
+                .any(|(entry, _)| same_path(entry, Path::new(value))),
+            "{value}: {plan:?}"
+        );
+    }
+}

@@ -109,7 +109,7 @@ impl SyncNamedPipeListener {
                 PIPE_BUFFER_SIZE,
                 PIPE_BUFFER_SIZE,
                 0,
-                std::ptr::null(),
+                &ah_ipc::UserAndSystemDescriptor::new()?.attributes(),
             )
         };
         if handle == INVALID_HANDLE_VALUE {
@@ -141,7 +141,7 @@ impl SyncNamedPipeListener {
                 PIPE_BUFFER_SIZE,
                 PIPE_BUFFER_SIZE,
                 0,
-                std::ptr::null(),
+                &ah_ipc::UserAndSystemDescriptor::new()?.attributes(),
             )
         };
         if handle == INVALID_HANDLE_VALUE {

@@ -83,6 +83,20 @@ pub struct WindowsHidePlan {
     /// State roots kept entry by entry rather than hidden whole, with why
     /// ([`whole_root_blocker`]).
     pub kept_entry_by_entry: Vec<(PathBuf, &'static str)>,
+    /// The directories of the override files (`AH_DAEMON_DB_PATH` and its
+    /// companions, `AH_CHAT_HISTORY_KEY_FILE`) outside every hidden root. The
+    /// launcher creates a missing one and has it refuse new entries from the
+    /// workload, so no entry can be created there first; an existing one is
+    /// the user's directory and is left as it is (the launcher names it in a
+    /// warning when it is not one of Agent Harbor's own).
+    pub override_dirs: Vec<PathBuf>,
+    /// Override entries whose directory the workload must be able to write
+    /// (a drive or share root, the user's home or a directory holding it, the
+    /// workload's home or a read-write grant, or a directory holding or inside
+    /// one), each with the reason: nothing there can refuse new entries, so a
+    /// missing entry is not protected from being created first. Named in a
+    /// warning.
+    pub unguarded_overrides: Vec<(PathBuf, &'static str)>,
 }
 
 impl WindowsHidePlan {
@@ -174,6 +188,40 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
             push_unique(&mut dirs_to_create, dir);
         }
     }
+    // The overrides name places outside the state roots. The recordings
+    // directory (`AH_RECORDINGS_DIR`) is created when missing, so it is hidden
+    // whole before anything is recorded there. The directory of every other
+    // override (a file, or the connector proposal directory, beside the daemon
+    // database or the chat-history key) goes to `override_dirs`: created and
+    // made to refuse new entries when missing, left as the user's when it
+    // exists.
+    let recordings = crate::agent_harbor_state::absolute_var(env, "AH_RECORDINGS_DIR");
+    let mut override_dirs = Vec::new();
+    for path in &state.explicit_paths {
+        if inside_root(path) {
+            continue;
+        }
+        if recordings.as_deref().is_some_and(|dir| same_path(dir, path)) {
+            push_unique(&mut dirs_to_create, path.clone());
+            continue;
+        }
+        // The parent the Windows way (`\` or `/`), whatever the host.
+        let Some(dir) = ancestors(path).pop() else {
+            continue;
+        };
+        if inside_root(&dir) {
+            continue;
+        }
+        match override_dir_blocker(
+            &dir,
+            launch.read_write_grants,
+            user_home.as_deref(),
+            launch.workload_home,
+        ) {
+            Some(reason) => plan.unguarded_overrides.push((path.clone(), reason)),
+            None => push_unique(&mut override_dirs, dir),
+        }
+    }
     plan.dirs_to_create = dirs_to_create;
 
     let inside_hidden = |path: &Path| plan.hidden.iter().any(|h| strictly_inside(path, h));
@@ -217,6 +265,7 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
         .filter(|dir| is_agent_harbor_dir(dir) && !homes.iter().any(|h| same_path(h, dir)))
         .cloned()
         .collect();
+    plan.override_dirs = override_dirs;
     plan.guarded_ancestors = guarded;
     plan.read_only = read_only;
     plan.read_write = read_write;
@@ -252,6 +301,36 @@ pub fn whole_root_blocker(
     }
     if workload_home.is_some_and(|home| same_path(home, root)) {
         return Some("the root is the workload's home");
+    }
+    None
+}
+
+/// Why the directory `dir` of an override file cannot refuse new entries
+/// from the workload, or `None` when it can: a drive or share root, the
+/// user's home or a directory holding it, or a directory that is, holds or
+/// is inside the workload's home or a read-write grant (the workload must be
+/// able to create entries there).
+fn override_dir_blocker(
+    dir: &Path,
+    grants: &[PathBuf],
+    user_home: Option<&Path>,
+    workload_home: Option<&Path>,
+) -> Option<&'static str> {
+    let unc = is_unc(dir);
+    if components(dir).len() <= if unc { 2 } else { 1 } {
+        return Some("the directory is a drive or share root");
+    }
+    if user_home.is_some_and(|home| same_path(home, dir) || strictly_inside(home, dir)) {
+        return Some("the directory is the user's home or holds it");
+    }
+    let touches = |other: &Path| {
+        same_path(other, dir) || strictly_inside(other, dir) || strictly_inside(dir, other)
+    };
+    if workload_home.is_some_and(touches) {
+        return Some("the directory is, holds or is inside the workload's home");
+    }
+    if grants.iter().any(|grant| touches(grant)) {
+        return Some("the directory is, holds or is inside a read-write grant");
     }
     None
 }

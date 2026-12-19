@@ -901,6 +901,7 @@ fn cmd_probe(op: &str, path: &str) -> Result<(), String> {
         "has-privilege" => has_privilege(path),
         "filter-read" => filter_own_token_and_read(path),
         "open-token" => open_process_token(path),
+        "open-link-dac" => open_link_for_dac(path),
         "pid-sleep" => std::fs::write(path, std::process::id().to_string())
             .map(|()| std::thread::sleep(std::time::Duration::from_secs(30))),
         "child-read" => {
@@ -989,6 +990,42 @@ fn open_process_with(pid: &str, access: u32) -> std::io::Result<()> {
 #[cfg(not(windows))]
 fn open_process_with(_pid: &str, _access: u32) -> std::io::Result<()> {
     Err(std::io::Error::other("open-process is Windows-only"))
+}
+
+/// Open the link `path` itself (not what it names) to change its
+/// permissions.
+#[cfg(windows)]
+fn open_link_for_dac(path: &str) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC,
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle this function opened.
+    unsafe { CloseHandle(handle) };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_link_for_dac(_path: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("open-link-dac is Windows-only"))
 }
 
 /// Open the process `pid` with `PROCESS_QUERY_LIMITED_INFORMATION` and its

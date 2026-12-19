@@ -29,8 +29,9 @@
 //!   that was handed the path holds that SID.
 //! - The launcher and the daemon deny the sandbox SID every dangerous access
 //!   to their process object and to the threads running when they protect
-//!   themselves ([`protect_current_process`]); threads created later and
-//!   Agent Harbor's helper processes are not covered (the spec's residual).
+//!   themselves ([`protect_current_process`]), and make their own token's
+//!   default DACL deny it first, so the threads and helper processes they
+//!   create afterwards are denied to the workload from their creation.
 //!   Every such deny comes with an `OWNER RIGHTS` entry, since the workload
 //!   runs as the owner and would otherwise keep the right to rewrite the
 //!   object's permissions.
@@ -203,7 +204,7 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetEntriesInAclW,
         SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
@@ -213,15 +214,18 @@ mod windows_impl {
         GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
         InitializeAcl, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
         PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES,
-        SecurityImpersonation, SetFileSecurityW, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
-        TOKEN_USER, TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenUser,
+        SecurityImpersonation, SetFileSecurityW, SetKernelObjectSecurity,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetTokenInformation,
+        TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_USER, TokenDefaultDacl, TokenGroups,
+        TokenImpersonation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
-        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_TRAVERSE, FILE_WRITE_DATA, GetDriveTypeW, GetVolumePathNameW,
-        READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
+        FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetDriveTypeW,
+        GetVolumePathNameW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -342,6 +346,17 @@ mod windows_impl {
     /// renaming itself, deleting or renaming a child through it, and
     /// changing its permissions or owner (which would undo the rest).
     const GUARD_DENY: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER;
+    /// What the workload is denied on a hidden entry that is a link (a
+    /// junction or a symbolic link), on the link itself: deleting or renaming
+    /// it, rewriting it (its reparse data needs write access) and changing its
+    /// permissions or owner, so it keeps naming the target that is hidden.
+    const LINK_DENY: u32 = DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES;
     /// What the parent of a missing hidden entry also denies the sandbox:
     /// creating the entry first.
     const GUARD_CREATE_DENY: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
@@ -393,6 +408,7 @@ mod windows_impl {
     }
 
     /// One access-control entry to have on a path.
+    #[derive(Clone, Copy)]
     struct Ace<'a> {
         allow: bool,
         sid: &'a [u8],
@@ -442,6 +458,59 @@ mod windows_impl {
             }
         }
 
+        // An override file's directory the launcher creates refuses new
+        // entries from the workload, so no override entry can be created
+        // there first. One that exists is the user's directory, left as it
+        // is; it is named in a warning unless it is Agent Harbor's own.
+        for dir in &plan.override_dirs {
+            if std::fs::symlink_metadata(dir).is_ok() {
+                if !is_agent_harbor_dir_name(dir) {
+                    tracing::warn!(
+                        target: "ah::sandbox::windows",
+                        dir = %dir.display(),
+                        "Windows sandbox: an override's directory already exists and is left \
+                         as it is, so a missing entry there is not protected until Agent \
+                         Harbor creates it"
+                    );
+                }
+                continue;
+            }
+            std::fs::create_dir_all(dir).map_err(|error| HidingError::Os {
+                call: "create_dir_all",
+                path: dir.display().to_string(),
+                error,
+            })?;
+            let aces = [
+                Ace {
+                    allow: false,
+                    sid: &hidden,
+                    mask: GUARD_DENY | GUARD_CREATE_DENY,
+                    inheritance: NO_INHERITANCE,
+                },
+                Ace {
+                    allow: true,
+                    sid: &OWNER_RIGHTS_SID,
+                    mask: OWNER_RIGHTS_ALLOW,
+                    inheritance: NO_INHERITANCE,
+                },
+            ];
+            changed_paths += usize::from(ensure_aces_here(dir, &aces)?);
+            // And its parent, as a hidden entry's is, so the new directory
+            // cannot be moved away and replaced.
+            if let Some(parent) = dir.parent().filter(|p| p.parent().is_some()) {
+                let parent_aces = [
+                    Ace {
+                        allow: false,
+                        sid: &hidden,
+                        mask: GUARD_DENY,
+                        inheritance: NO_INHERITANCE,
+                    },
+                    aces[1],
+                ];
+                changed_paths += usize::from(ensure_aces_here(parent, &parent_aces)?);
+            }
+        }
+
         // Shallow paths first, so a parent's inherited entries reach a
         // child before the child's own are added.
         let mut hidden_paths: Vec<&PathBuf> = plan.hidden.iter().collect();
@@ -462,7 +531,9 @@ mod windows_impl {
                     ),
                 });
             }
-            let result = check_local(path).and_then(|()| hide_path(path, &hidden));
+            let result = check_local(path)
+                .and_then(|()| hide_path(path, &hidden))
+                .and_then(|changed| Ok(changed | guard_link(path, &hidden)?));
             match result {
                 Ok(changed) => changed_paths += usize::from(changed),
                 Err(e) if plan.is_third_party(path) => {
@@ -572,6 +643,164 @@ mod windows_impl {
             "Windows sandbox: Agent Harbor state hidden from the workload"
         );
         Ok(prepared)
+    }
+
+    /// Whether `dir` is an `agent-harbor` directory or a directory in one.
+    fn is_agent_harbor_dir_name(dir: &Path) -> bool {
+        dir.components().any(|c| c.as_os_str().eq_ignore_ascii_case("agent-harbor"))
+    }
+
+    /// For a hidden entry that is a link (a junction or a symbolic link),
+    /// keep the link itself in place ([`LINK_DENY`] on the link, opened
+    /// without following it, set without propagating anything below it) and
+    /// guard the directories above its target as a hidden entry's are
+    /// ([`GUARD_DENY`]: its parent always, and up to the user's profile for a
+    /// target inside it): the denies [`hide_path`] puts on the target do not
+    /// stop the link being deleted or rewritten, or the target being moved
+    /// away with a directory above it. Returns whether anything changed;
+    /// `false` for an entry that is not a link.
+    fn guard_link(path: &Path, hidden: &[u8]) -> Result<bool, HidingError> {
+        let is_link = std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            return Ok(false);
+        }
+        let wide = wide(path);
+        // SAFETY: `wide` is NUL-terminated; the handle is closed by `OwnedHandle`.
+        let link = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if link == INVALID_HANDLE_VALUE {
+            return Err(HidingError::Os {
+                call: "CreateFileW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let link = OwnedHandle::new(link);
+        let owner_rights = Ace {
+            allow: true,
+            sid: &OWNER_RIGHTS_SID,
+            mask: OWNER_RIGHTS_ALLOW,
+            inheritance: NO_INHERITANCE,
+        };
+        let link_aces = [
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: LINK_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            owner_rights,
+        ];
+        let mut changed = ensure_link_aces(link.raw(), path, &link_aces)?;
+        let target = std::fs::canonicalize(path).map_err(|error| HidingError::Os {
+            call: "canonicalize",
+            path: path.display().to_string(),
+            error,
+        })?;
+        let dir_aces = [
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: GUARD_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            owner_rights,
+        ];
+        let profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        for (index, dir) in target.ancestors().skip(1).enumerate() {
+            if dir.parent().is_none() {
+                break; // a drive or share root
+            }
+            let within_profile = profile.as_deref().is_some_and(|home| dir.starts_with(home));
+            if index > 0 && !within_profile {
+                break;
+            }
+            changed |= ensure_aces_here(dir, &dir_aces)?;
+        }
+        Ok(changed)
+    }
+
+    /// Add `aces` to the DACL of the link `link` (opened without following
+    /// it) when missing, written with `SetKernelObjectSecurity`, which sets
+    /// the link's own DACL and propagates nothing to what the link names.
+    fn ensure_link_aces(link: HANDLE, path: &Path, aces: &[Ace<'_>]) -> Result<bool, HidingError> {
+        let what = path.display().to_string();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `link` is valid with READ_CONTROL; the descriptor is freed
+        // by `LocalBox`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                link,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let sd = LocalBox(sd);
+        if rc != ERROR_SUCCESS {
+            return Err(HidingError::Os {
+                call: "GetSecurityInfo",
+                path: what,
+                error: std::io::Error::from_raw_os_error(rc as i32),
+            });
+        }
+        refuse_null_dacl(path, dacl)?;
+        let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let new_acl = merged_acl(&what, dacl, &missing)?;
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd` is the descriptor `GetSecurityInfo` returned.
+        unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) };
+        let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+        // SAFETY: `absolute` is a zeroed descriptor of the right size; the
+        // ACL outlives the call below.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(absolute_ptr, 1) != 0
+                && SetSecurityDescriptorDacl(absolute_ptr, 1, new_acl.0 as *const ACL, 0) != 0
+                && SetSecurityDescriptorControl(
+                    absolute_ptr,
+                    SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED,
+                    control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED),
+                ) != 0
+        };
+        if !ok {
+            return Err(HidingError::Os {
+                call: "InitializeSecurityDescriptor",
+                path: what,
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        // SAFETY: `link` is valid with WRITE_DAC; `absolute` is a valid descriptor.
+        if unsafe { SetKernelObjectSecurity(link, DACL_SECURITY_INFORMATION, absolute_ptr) } == 0 {
+            return Err(HidingError::Os {
+                call: "SetKernelObjectSecurity",
+                path: what,
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(true)
     }
 
     /// Hide `path`: on a directory (a junction or link to one included, whose
@@ -798,9 +1027,9 @@ mod windows_impl {
     /// each with an
     /// `OWNER RIGHTS` entry so the workload, which runs as the owner, cannot
     /// rewrite the permissions instead. The launcher calls it before it starts
-    /// a workload, the daemon at start-up. Threads the process creates later
-    /// keep the default permissions, and Agent Harbor's helper processes are
-    /// not covered: the residual the spec names.
+    /// a workload, the daemon at start-up. It also makes the process token's
+    /// default DACL deny the sandbox SID first, so the threads and the helper
+    /// processes this process creates afterwards are denied to the workload.
     ///
     /// # Errors
     ///
@@ -825,6 +1054,7 @@ mod windows_impl {
         // SAFETY: the pseudo-handle of this process is always valid.
         ensure_object_aces(
             unsafe { GetCurrentProcess() },
+            SE_KERNEL_OBJECT,
             "this process",
             &deny_process,
         )?;
@@ -857,7 +1087,93 @@ mod windows_impl {
                 inheritance: NO_INHERITANCE,
             },
         ];
-        ensure_object_aces(token.raw(), "this process's token", &deny_token)?;
+        ensure_object_aces(
+            token.raw(),
+            SE_KERNEL_OBJECT,
+            "this process's token",
+            &deny_token,
+        )?;
+
+        // And what this process creates from now on: its token's default
+        // DACL denies the sandbox SID everything first, so a thread or a
+        // helper process it creates later (with no descriptor of its own) is
+        // denied to a workload from the moment it exists, and the
+        // `OWNER RIGHTS` entry (the workload runs as the owner), in front of
+        // the entries the default DACL already has. Objects a workload must
+        // open (the named pipes it talks to) carry explicit descriptors.
+        let mut adjust: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own token, opened to set its default DACL.
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_DEFAULT | TOKEN_QUERY,
+                &mut adjust,
+            )
+        } == 0
+        {
+            return Err(HidingError::Os {
+                call: "OpenProcessToken",
+                path: "this process".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let adjust = OwnedHandle::new(adjust);
+        // Extend the default DACL the process has (it may hold Administrators
+        // when elevated, or the logon session), not replace it.
+        let existing = token_information(adjust.raw(), TokenDefaultDacl)?;
+        // SAFETY: the buffer holds a `TOKEN_DEFAULT_DACL` as returned above.
+        let existing_dacl =
+            unsafe { (*existing.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+        let deny_all = Ace {
+            allow: false,
+            sid: &hidden,
+            mask: GENERIC_ALL,
+            inheritance: NO_INHERITANCE,
+        };
+        let owner_read = Ace {
+            allow: true,
+            sid: &OWNER_RIGHTS_SID,
+            mask: READ_CONTROL,
+            inheritance: NO_INHERITANCE,
+        };
+        let user_sid = current_user_sid()?;
+        // A null default DACL (objects get no DACL at all) becomes the user
+        // and SYSTEM, so the deny has something to stand in front of.
+        let base = if existing_dacl.is_null() {
+            Some(build_acl(&[
+                (true, GENERIC_ALL, user_sid.as_ptr()),
+                (true, GENERIC_ALL, SYSTEM_SID.as_ptr()),
+            ])?)
+        } else {
+            None
+        };
+        let base_dacl = base
+            .as_ref()
+            .map_or(existing_dacl.cast_const(), |acl| acl.as_ptr().cast::<ACL>());
+        let merged = merged_acl(
+            "this process's default DACL",
+            base_dacl,
+            &[&deny_all, &owner_read],
+        )?;
+        let default_dacl = TOKEN_DEFAULT_DACL {
+            DefaultDacl: merged.0.cast::<ACL>(),
+        };
+        // SAFETY: `default_dacl` points at `merged`, which outlives the call.
+        if unsafe {
+            SetTokenInformation(
+                adjust.raw(),
+                TokenDefaultDacl,
+                (&default_dacl as *const TOKEN_DEFAULT_DACL).cast(),
+                std::mem::size_of::<TOKEN_DEFAULT_DACL>() as u32,
+            )
+        } == 0
+        {
+            return Err(HidingError::Os {
+                call: "SetTokenInformation(TokenDefaultDacl)",
+                path: "this process".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
 
         // SAFETY: a snapshot of every thread; closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -891,8 +1207,12 @@ mod windows_impl {
                 let thread = unsafe { OpenThread(READ_CONTROL | WRITE_DAC, 0, entry.th32ThreadID) };
                 if !thread.is_null() {
                     let thread = OwnedHandle::new(thread);
-                    let _ =
-                        ensure_object_aces(thread.raw(), "a thread of this process", &deny_thread);
+                    let _ = ensure_object_aces(
+                        thread.raw(),
+                        SE_KERNEL_OBJECT,
+                        "a thread of this process",
+                        &deny_thread,
+                    );
                 }
             }
             // SAFETY: as above.
@@ -1235,7 +1555,12 @@ mod windows_impl {
 
     /// Add `aces` to the DACL of the kernel object `handle` (a process or a
     /// thread) when missing.
-    fn ensure_object_aces(handle: HANDLE, what: &str, aces: &[Ace<'_>]) -> Result<(), HidingError> {
+    fn ensure_object_aces(
+        handle: HANDLE,
+        object_type: SE_OBJECT_TYPE,
+        what: &str,
+        aces: &[Ace<'_>],
+    ) -> Result<(), HidingError> {
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `handle` is valid with READ_CONTROL; the descriptor is
@@ -1243,7 +1568,7 @@ mod windows_impl {
         let rc = unsafe {
             GetSecurityInfo(
                 handle,
-                SE_KERNEL_OBJECT,
+                object_type,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -1269,7 +1594,7 @@ mod windows_impl {
         let rc = unsafe {
             SetSecurityInfo(
                 handle,
-                SE_KERNEL_OBJECT,
+                object_type,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -1475,6 +1800,9 @@ mod windows_impl {
         }
         let restricted = OwnedHandle::new(restricted);
 
+        // A process started with this token gets its own copy of it, whose
+        // permissions come from this default DACL, as the process's own do; so
+        // the workload reaches its own token and no other session does.
         // The default DACL, in this order (non-canonical on purpose): the
         // session first, so the workload reaches its own processes; then a
         // deny of every sandbox, so no other session does; then `OWNER

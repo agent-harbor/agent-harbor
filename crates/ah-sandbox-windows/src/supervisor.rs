@@ -312,6 +312,11 @@ fn create_named_pipe(path: &str) -> Result<HANDLE, SupervisorError> {
 
     let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
+    // An explicit descriptor (SYSTEM and the user), never this process's
+    // default DACL, which the Windows state hiding narrows.
+    let security = ah_ipc::UserAndSystemDescriptor::new()
+        .map_err(|e| SupervisorError::PipeCreation(format!("pipe descriptor: {e}")))?;
+    let security_attributes = security.attributes();
     let handle = unsafe {
         CreateNamedPipeW(
             wide_path.as_ptr(),
@@ -321,7 +326,7 @@ fn create_named_pipe(path: &str) -> Result<HANDLE, SupervisorError> {
             8192,
             8192,
             0, // default timeout
-            std::ptr::null(),
+            &security_attributes,
         )
     };
 
@@ -445,6 +450,11 @@ fn create_named_pipe_overlapped(path: &str) -> Result<HANDLE, SupervisorError> {
 
     let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
+    // An explicit descriptor (SYSTEM and the user), never this process's
+    // default DACL, which the Windows state hiding narrows.
+    let security = ah_ipc::UserAndSystemDescriptor::new()
+        .map_err(|e| SupervisorError::PipeCreation(format!("pipe descriptor: {e}")))?;
+    let security_attributes = security.attributes();
     let handle = unsafe {
         CreateNamedPipeW(
             wide_path.as_ptr(),
@@ -454,7 +464,7 @@ fn create_named_pipe_overlapped(path: &str) -> Result<HANDLE, SupervisorError> {
             8192,
             8192,
             0, // default timeout
-            std::ptr::null(),
+            &security_attributes,
         )
     };
 

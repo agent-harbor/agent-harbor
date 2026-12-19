@@ -65,6 +65,15 @@ pub(crate) async fn prepare(
                 "Windows sandbox: this Agent Harbor state root is hidden entry by entry, not whole"
             );
         }
+        for (entry, reason) in &plan.unguarded_overrides {
+            tracing::warn!(
+                target: "ah::sandbox::windows",
+                entry = %entry.display(),
+                reason,
+                "Windows sandbox: this override's directory cannot refuse new entries, so a \
+                 missing entry there is not protected until Agent Harbor creates it"
+            );
+        }
         state_hiding::prepare(&plan)
     })
     .await
