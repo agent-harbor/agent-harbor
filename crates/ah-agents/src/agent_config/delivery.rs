@@ -21,7 +21,11 @@
 //! skipped (`location-occupied`), and a path that passes through a symbolic
 //! link is refused (`location-unsafe`), because a link would carry the write
 //! somewhere the rules do not allow — a managed home's `.gemini` linked to the
-//! user's own, or a workspace directory linked outside the workspace. When the
+//! user's own, or a workspace directory linked outside the workspace. The
+//! planner refuses such a path, and so do [`deliver`] and teardown, which reach
+//! every file from its rule's root one directory at a time without entering a
+//! symbolic link ([`super::beneath`], SEC-899); the repository's `info/exclude`
+//! must be a regular file inside its git directory, reached the same way. When the
 //! only location is the user's own home (a host-home launch), nothing is
 //! written: the item is `unsupported` with reason
 //! [`NO_SESSION_PRIVATE_LOCATION`].
@@ -31,7 +35,7 @@
 //! planned; [`DeliveredAgentConfig::teardown`] removes exactly that.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -182,6 +186,10 @@ pub struct NativeSites {
 pub struct PlannedFile {
     /// The absolute path it will be created at.
     pub path: PathBuf,
+    /// The directory its rule writes below (the workspace, the managed home,
+    /// or the session directory's parent): delivery creates the file from
+    /// there without entering a symbolic link on the way.
+    pub root: PathBuf,
     /// Its contents.
     pub contents: Vec<u8>,
     /// The rule that placed it.
@@ -369,7 +377,8 @@ impl<'a> DeliveryPlanner<'a> {
                 if self.named_launch_dirs.insert(site.dir) {
                     self.launch_args.extend((site.args)(&dir));
                 }
-                return Ok(self.commit(path, contents, DeliveryRule::LaunchArgument));
+                let root = launch_root(&self.context.session_dir);
+                return Ok(self.commit(path, root, contents, DeliveryRule::LaunchArgument));
             }
         }
 
@@ -377,7 +386,8 @@ impl<'a> DeliveryPlanner<'a> {
             let path = home.join(home_dir).join(relative);
             match check_new_file(home, &path) {
                 Ok(()) if !self.claimed(&path) => {
-                    return Ok(self.commit(path, contents, DeliveryRule::ManagedHome));
+                    let root = home.clone();
+                    return Ok(self.commit(path, root, contents, DeliveryRule::ManagedHome));
                 }
                 Ok(()) => occupied = Some(path),
                 Err(NotPlaced::Occupied(path)) => occupied = Some(path),
@@ -401,7 +411,7 @@ impl<'a> DeliveryPlanner<'a> {
                             )));
                         };
                         self.exclude_entries.insert(entry);
-                        return Ok(self.commit(path, contents, DeliveryRule::Workspace));
+                        return Ok(self.commit(path, workspace, contents, DeliveryRule::Workspace));
                     }
                     None => {
                         if occupied.is_none() {
@@ -517,9 +527,16 @@ impl<'a> DeliveryPlanner<'a> {
         self.files.iter().any(|file| file.path == path)
     }
 
-    fn commit(&mut self, path: PathBuf, contents: Vec<u8>, rule: DeliveryRule) -> Placement {
+    fn commit(
+        &mut self,
+        path: PathBuf,
+        root: PathBuf,
+        contents: Vec<u8>,
+        rule: DeliveryRule,
+    ) -> Placement {
         self.files.push(PlannedFile {
             path: path.clone(),
+            root,
             contents,
             rule,
         });
@@ -544,7 +561,8 @@ impl<'a> DeliveryPlanner<'a> {
             "{relative:?} must be a plain relative path"
         );
         let path = self.context.session_dir.join(relative);
-        self.commit(path.clone(), contents, DeliveryRule::LaunchArgument);
+        let root = launch_root(&self.context.session_dir);
+        self.commit(path.clone(), root, contents, DeliveryRule::LaunchArgument);
         path
     }
 
@@ -660,7 +678,7 @@ impl DeliveryPlan {
     }
 }
 
-/// Errors writing a plan.
+/// Errors writing a plan, or removing it again at teardown.
 #[derive(Debug, thiserror::Error)]
 pub enum DeliveryError {
     /// A file or directory could not be created.
@@ -671,6 +689,14 @@ pub enum DeliveryError {
         /// The cause.
         #[source]
         source: std::io::Error,
+    },
+    /// A path component below a delivery root is a symbolic link, so nothing
+    /// is written, removed or rewritten through it (SEC-899); the link is
+    /// left where it is.
+    #[error("agent-config delivery refused {path}: location-unsafe: it is a symbolic link")]
+    SymbolicLink {
+        /// The component that is a symbolic link.
+        path: PathBuf,
     },
 }
 
@@ -685,16 +711,33 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> DeliveryError + '_ {
 #[derive(Debug, Default)]
 pub struct DeliveredAgentConfig {
     session_dir: Option<PathBuf>,
-    files: Vec<PathBuf>,
-    created_dirs: Vec<PathBuf>,
+    files: Vec<Rooted>,
+    created_dirs: Vec<Rooted>,
     exclude: Option<ExcludeBlock>,
     keyed: Vec<super::keyed_files::KeyedRestore>,
     torn_down: bool,
 }
 
+/// A path and the root delivery reached it from, so that teardown reaches it
+/// from the same root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Rooted {
+    root: PathBuf,
+    path: PathBuf,
+}
+
+impl Rooted {
+    fn all(root: &Path, paths: Vec<PathBuf>) -> impl Iterator<Item = Self> + '_ {
+        paths.into_iter().map(move |path| Self {
+            root: root.to_path_buf(),
+            path,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct ExcludeBlock {
-    file: PathBuf,
+    file: Rooted,
     block: String,
     created_file: bool,
 }
@@ -717,41 +760,69 @@ fn deliver_into(
     delivered: &mut DeliveredAgentConfig,
 ) -> Result<(), DeliveryError> {
     for file in &plan.keyed_files {
-        let restore = file.deliver(&mut delivered.created_dirs)?;
-        delivered.keyed.push(restore);
+        let mut created = Vec::new();
+        let restore = file.deliver(&mut created);
+        delivered.created_dirs.extend(Rooted::all(&file.home, created));
+        delivered.keyed.push(restore?);
     }
     if plan.is_empty() {
         return Ok(());
     }
     if plan.files.iter().any(|file| file.rule == DeliveryRule::LaunchArgument) {
-        if let Some(parent) = plan.session_dir.parent() {
-            create_dirs(parent, &mut Vec::new())?;
-        }
-        std::fs::create_dir(&plan.session_dir).map_err(io_error(&plan.session_dir))?;
+        // The session directory's parent is rule 1's root: it and its
+        // ancestors are created as the system resolves them; the session
+        // directory and everything in it are created from there.
+        let root = launch_root(&plan.session_dir);
+        create_dirs(&root, &mut Vec::new())?;
+        super::beneath::create_dir(&root, &plan.session_dir)?;
         delivered.session_dir = Some(plan.session_dir.clone());
     }
     for file in &plan.files {
-        if let Some(parent) = file.path.parent() {
-            if file.rule == DeliveryRule::LaunchArgument {
-                create_dirs(parent, &mut Vec::new())?;
-            } else {
-                create_dirs(parent, &mut delivered.created_dirs)?;
-            }
-        }
-        let mut handle = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file.path)
-            .map_err(io_error(&file.path))?;
+        let mut created = Vec::new();
+        let opened = super::beneath::create_file(&file.root, &file.path, &mut created);
+        // Directories inside the session directory go with it.
         if file.rule != DeliveryRule::LaunchArgument {
-            delivered.files.push(file.path.clone());
+            delivered.created_dirs.extend(Rooted::all(&file.root, created));
+        }
+        let mut handle = opened?;
+        if file.rule != DeliveryRule::LaunchArgument {
+            delivered.files.push(Rooted {
+                root: file.root.clone(),
+                path: file.path.clone(),
+            });
         }
         handle.write_all(&file.contents).map_err(io_error(&file.path))?;
     }
     if let Some(exclude_file) = &plan.exclude_file {
-        delivered.exclude = Some(add_exclude_block(exclude_file, &plan.exclude_entries)?);
+        delivered.exclude = Some(add_exclude_block(
+            exclude_location(exclude_file),
+            &plan.exclude_entries,
+        )?);
     }
     Ok(())
+}
+
+/// Rule 1's root: the directory the session directory is created in.
+fn launch_root(session_dir: &Path) -> PathBuf {
+    session_dir.parent().unwrap_or(session_dir).to_path_buf()
+}
+
+/// The repository's `info/exclude` (`<git directory>/info/exclude`, as git
+/// names it) below the directory holding the git directory, so that the git
+/// directory, `info` and `exclude` are each reached without entering a
+/// symbolic link (SEC-899).
+fn exclude_location(file: &Path) -> Rooted {
+    let mut root = file;
+    for _ in 0..3 {
+        match (root.file_name(), root.parent()) {
+            (Some(_), Some(parent)) if !parent.as_os_str().is_empty() => root = parent,
+            _ => break,
+        }
+    }
+    Rooted {
+        root: root.to_path_buf(),
+        path: file.to_path_buf(),
+    }
 }
 
 /// Create `dir` and its missing ancestors, recording each one created
@@ -779,11 +850,14 @@ fn create_dirs(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), DeliveryErr
 impl DeliveredAgentConfig {
     /// Remove what was delivered: the files, the directories delivery created
     /// (when empty), the session's exclude block, and the session directory.
-    /// Idempotent; failures are logged, never raised, because teardown runs
-    /// as the session ends.
-    pub fn teardown(&mut self) {
+    /// Each is reached from its delivery root without entering a symbolic
+    /// link: a component that has become one since delivery is left, with
+    /// what lies behind it (SEC-899). Idempotent; failures are logged and
+    /// returned, never raised, because teardown runs as the session ends.
+    pub fn teardown(&mut self) -> Vec<DeliveryError> {
+        let mut errors = Vec::new();
         if self.torn_down {
-            return;
+            return errors;
         }
         self.torn_down = true;
         for keyed in &self.keyed {
@@ -794,36 +868,58 @@ impl DeliveredAgentConfig {
                     %error,
                     "agent-config teardown could not remove the session's values from a settings file"
                 );
+                errors.push(error);
             }
         }
         for file in &self.files {
-            if let Err(error) = std::fs::remove_file(file) {
-                if error.kind() != std::io::ErrorKind::NotFound {
+            let removed = super::beneath::Dir::parent_of(&file.root, &file.path, None)
+                .and_then(|(dir, name)| dir.remove_file(&name));
+            match removed {
+                Err(error) if !super::beneath::is_not_found(&error) => {
                     tracing::warn!(
                         target: "ah::agent::agent_config",
-                        path = %file.display(),
+                        path = %file.path.display(),
                         %error,
                         "agent-config teardown could not remove a delivered file"
                     );
+                    errors.push(error);
                 }
+                _ => {}
             }
         }
         for dir in self.created_dirs.iter().rev() {
             // Only an empty directory goes: something the agent or the user
             // put there since is theirs.
-            let _ = std::fs::remove_dir(dir);
+            let removed = super::beneath::Dir::parent_of(&dir.root, &dir.path, None)
+                .and_then(|(parent, name)| parent.remove_empty_dir(&name));
+            match removed {
+                Err(error) if super::beneath::is_symbolic_link(&error) => {
+                    tracing::warn!(
+                        target: "ah::agent::agent_config",
+                        path = %dir.path.display(),
+                        %error,
+                        "agent-config teardown left a directory it created"
+                    );
+                    errors.push(error);
+                }
+                _ => {}
+            }
         }
         if let Some(exclude) = &self.exclude {
             if let Err(error) = remove_exclude_block(exclude) {
                 tracing::warn!(
                     target: "ah::agent::agent_config",
-                    path = %exclude.file.display(),
+                    path = %exclude.file.path.display(),
                     %error,
                     "agent-config teardown could not restore the repository's info/exclude"
                 );
+                errors.push(error);
             }
         }
         if let Some(dir) = &self.session_dir {
+            // `remove_dir_all` removes a symbolic link inside the directory
+            // without following it, and the directory's own parent is rule
+            // 1's root.
             if let Err(error) = std::fs::remove_dir_all(dir) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(
@@ -832,15 +928,17 @@ impl DeliveredAgentConfig {
                         %error,
                         "agent-config teardown could not remove the session directory"
                     );
+                    errors.push(io_error(dir)(error));
                 }
             }
         }
+        errors
     }
 }
 
 impl Drop for DeliveredAgentConfig {
     fn drop(&mut self) {
-        self.teardown();
+        let _logged = self.teardown();
     }
 }
 
@@ -856,52 +954,56 @@ fn exclude_block(entries: &[String]) -> String {
     block
 }
 
-fn add_exclude_block(file: &Path, entries: &[String]) -> Result<ExcludeBlock, DeliveryError> {
+/// Append the session's block to the repository's `info/exclude`, creating
+/// the file (and a missing `info` directory) when there is none. The file is
+/// read through the handle the block is appended to, and must be a regular
+/// file reached from `file.root` without a symbolic link (SEC-899).
+fn add_exclude_block(file: Rooted, entries: &[String]) -> Result<ExcludeBlock, DeliveryError> {
     let block = exclude_block(entries);
-    let existing = match std::fs::read(file) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(io_error(file)(error)),
-    };
-    if let Some(parent) = file.parent() {
-        create_dirs(parent, &mut Vec::new())?;
-    }
-    let mut handle = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file)
-        .map_err(io_error(file))?;
+    let (dir, name) =
+        super::beneath::Dir::parent_of(&file.root, &file.path, Some(&mut Vec::new()))?;
+    let (mut handle, created_file) = dir.open_append(&name)?;
+    let mut existing = Vec::new();
+    handle.read_to_end(&mut existing).map_err(io_error(&file.path))?;
     // Keep the user's last line intact when it has no newline.
     let mut text = String::new();
-    if existing
-        .as_ref()
-        .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"))
-    {
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
         text.push('\n');
     }
     text.push_str(&block);
-    handle.write_all(text.as_bytes()).map_err(io_error(file))?;
+    handle.write_all(text.as_bytes()).map_err(io_error(&file.path))?;
     Ok(ExcludeBlock {
-        file: file.to_path_buf(),
+        file,
         block: text,
-        created_file: existing.is_none(),
+        created_file,
     })
 }
 
-fn remove_exclude_block(exclude: &ExcludeBlock) -> std::io::Result<()> {
-    let current = match std::fs::read_to_string(&exclude.file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+/// Take the session's block out of `info/exclude` again, through the same
+/// walk; the file is removed when delivery created it and nothing else is
+/// left in it.
+fn remove_exclude_block(exclude: &ExcludeBlock) -> Result<(), DeliveryError> {
+    let file = &exclude.file;
+    let (dir, name) = match super::beneath::Dir::parent_of(&file.root, &file.path, None) {
+        Ok(found) => found,
+        Err(error) if super::beneath::is_not_found(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
+    let Some(mut handle) = dir.open_existing(&name)? else {
+        return Ok(());
+    };
+    let mut current = String::new();
+    handle.read_to_string(&mut current).map_err(io_error(&file.path))?;
     let Some(at) = current.find(&exclude.block) else {
         return Ok(());
     };
     let restored = format!("{}{}", &current[..at], &current[at + exclude.block.len()..]);
     if restored.is_empty() && exclude.created_file {
-        return std::fs::remove_file(&exclude.file);
+        return dir.remove_file(&name);
     }
-    std::fs::write(&exclude.file, restored)
+    handle.set_len(0).map_err(io_error(&file.path))?;
+    handle.rewind().map_err(io_error(&file.path))?;
+    handle.write_all(restored.as_bytes()).map_err(io_error(&file.path))
 }
 
 /// Whether `path` is relative with only normal components.
