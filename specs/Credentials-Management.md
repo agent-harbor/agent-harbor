@@ -1808,26 +1808,58 @@ A local launch did not: its automatic selection kept starting new sessions on th
 and nothing on the device recorded the refusal. These rules cover every local launch path that
 FC10 covers.
 
-1. **The capture proxy records the refusal.** The transparent capture proxy of a local launch
-   (`llm-api-proxy`'s MITM, started with `--credential-account` naming the launch's account) knows
-   which account the agent presents. On the first answer that is the organization refusal
-   (`ah_credentials::account_health::is_organization_refusal`, read from the decoded body), it
-   records the refusal for that account, keyed `<agent>:<name>`, in the device's credential store
-   (`--account-health-dir`, which the launcher passes with the store's directory). The record goes
-   in `launch-account-health.json`, in the health file format `ah-account-health/v1`, as the
-   remote proxy's record does: state `unhealthy`, cause `organization_refused`, class
-   `oauth_org_not_allowed`. Every capture proxy and launch on the device reads and rewrites that
-   file under its lock (`.launch-account-health.json.lock`), so concurrent sessions never lose a
-   record. It is a separate file from the remote proxy's `account-health.json`, which that proxy
-   rewrites whole from memory. The answer still reaches the agent, because a capture session has
-   no account to switch to. A store that cannot be written is logged and does not fail the
-   request.
+1. **The capture proxy recognises the refusal.** The transparent capture proxy of a local launch
+   (`llm-api-proxy`'s MITM) knows which stored account the agent presents: `--credential-account`
+   names it. An answer is the organization refusal when it is a `401` or `403` whose decoded body
+   holds the refusal's message (`ah_credentials::account_health::is_organization_refusal`) and it
+   came from that account's own provider: it answers one of the agent's inference requests (as the
+   proxy classifies them) on a host the launch routes to the provider, never a forward-only host.
+   The proxy intercepts only the hosts its routes name, so no third party's answer reaches it; the
+   same message answering a bootstrap or telemetry call is ignored. The refusal is attributed to the launch's stored account, keyed
+   `<agent>:<name>`. An active `--account-credential` profile whose id names no stored account is
+   not recorded (a warning says so): no stored account would be excluded by it. The answer still
+   reaches the agent, because a capture session has no account to switch to.
+   - **On the host it is recorded at once.** A launch whose capture proxy runs on the host and
+     that runs on a stored account hands the proxy `--account-health-dir` (the device's
+     credential store, resolved while the launch's environment still names it, before it scrubs
+     `AH_HOME`), `--account-health-agent` and `--credential-account`, whether or not the launch
+     also records limits: with no daemon database, no device id or a daemon that refused the
+     limit-ingest capability the refusal is recorded all the same. The proxy records it in
+     `launch-account-health.json`, in the health file format `ah-account-health/v1`, as the remote
+     proxy's record does: state `unhealthy`, cause `organization_refused`, class
+     `oauth_org_not_allowed`. Every capture proxy and launch on the device reads and rewrites that
+     file under its lock (`.launch-account-health.json.lock`), so concurrent sessions never lose a
+     record. It is a separate file from the remote proxy's `account-health.json`, which that proxy
+     rewrites whole from memory. A store that cannot be written is logged and does not fail the
+     request.
+   - **From a sandbox it is handed over through a marker.** A sandboxed capture proxy cannot
+     reach the credential store. Before it starts, the launcher writes a **launch record** for the
+     session in the store, which the sandbox never sees: `launch-capture-accounts/<hash>.json`,
+     named by a hash of the capture directory, holds that directory and the account id. It hands the proxy
+     `--organization-refusal-marker` with `--account-health-agent` and `--credential-account`.
+     On the refusal the proxy writes `organization-refusal.json` into its own capture directory:
+     format `ah-organization-refusal/v1`, the account id, the time and the provider host, and
+     nothing else (no body, no message, no credential). Every local launch's selection first
+     imports markers, walking the store's own launch records (never the capture root, so a marker
+     another store's launch made is never touched): for each record it reads the marker in the
+     record's capture directory, if any. A marker is at most 1 KiB, parsed strictly, and honoured
+     only when it names the account id its launch record names; it is then recorded as above and
+     removed, the whole import under the file's lock, so each marker is consumed once. A marker
+     that is oversized, malformed or names another account is removed with a warning and records
+     nothing. A launch record whose capture directory no longer exists (it expired) is removed.
+   - **Accepted residual.** An agent inside the sandbox can write its own capture directory, so it
+     can forge a marker. Since a marker counts only for the account its session was launched with,
+     a forged one can at worst exclude that session's own account until it is verified again
+     (rule 4); it can never exclude another account or touch a credential. A daemon ingest route
+     for refusals, which the agent could not forge, is a follow-up.
 2. **Selection excludes a refused account.** A local launch treats an account that has a refusal
    record in either file of its store (`launch-account-health.json`, or the remote proxy's
    `account-health.json` when this host serves it) as not usable. This covers the implicit choice
    among stored accounts, a continuation's re-bind and its fallback, a task's account hint and a
    configured default. Unlike an account at a limit, a refused account is never the
-   every-account-at-limit fallback. The account notice of FC10 rule 5 names it with
+   every-account-at-limit fallback. A refusal file that cannot be read or does not parse, or a
+   store that cannot be resolved, counts as no refusals, and the launch logs a warning naming the
+   file (never its content), so a lost record is visible rather than silent. The account notice of FC10 rule 5 names it with
    `not usable here: its organization refuses the agent's subscription login (since <time>)`.
 3. **A pinned launch stops instead of failing over.** A launch pinned to an account with
    `--account` (what `ai --ah-account` passes) is the person's choice, so it never moves to
@@ -1847,8 +1879,10 @@ run 'ah credentials verify <name>' once the organization allows it again.`. A wr
    refuses do not change that.
 
 Implementation: `ah_credentials::account_health::{record_launch_organization_refusal,
-organization_refusals}`, `account_resolution::launch_usable_accounts`, and the MITM's
-`--account-health-dir`.
+organization_refusals, import_organization_refusal_markers}`,
+`account_resolution::launch_usable_accounts`, the MITM's `--account-health-dir`,
+`--account-health-agent` and `--organization-refusal-marker`, and the launcher's
+`agent_launchers::with_account_health_args`.
 
 The window component is consistent with this: a spent weekly quota is the floor of
 `weekly_pressure` (`log2` of zero clamped to −2), never the neutral 0 of "no telemetry".
