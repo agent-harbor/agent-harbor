@@ -1424,6 +1424,37 @@ mode, the manager comes up with a proposal instead of automatic answer while re-
 still valid and can be presented through it's standard UI (where I can see both what manager
 is asking and what the original agent is aksing)."
 
+### FM-AREQ56: A Manager sets a session's expectations, and a stalled session wakes it
+
+_Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations)._ Relayed by fm-mgr.
+
+A Manager sets three expectations on a session it manages:
+
+- `quiet_until <time>`: no edit-drought wake before that time. It silences the edit
+  drought only, not the other wakes and not the inbox.
+- `edit_drought off`: the
+  [edit-drought detector](Agent-Anti-Halting.md#edit-drought-detector) is off for this
+  session. A monitoring session, which makes no edits by design, is launched with it.
+- `expect_input_by <time>`: wake the Manager if the session has neither asked anything
+  nor finished by that time. It is a Manager wake, never an inbox item.
+
+Each is set through the REST API and `ah session expect ...`, shown on the session card,
+recorded in the Manager's journal, and cleared when the session ends. An edit drought and a
+passed `expect_input_by` are "stalled task" wakes (§ Triggers).
+
+- _Rationale:_ the operator (2026-12-11): the edit-drought detector is "enabled by default,
+  but we allow a manager agent to disable on a particular session where it's deemed
+  appropriate (there are sessions where edits are not expected)", and "when a session is
+  started the manager may be given the option to set up expectations and anti-halting
+  measures that will be active during the session".
+- _Observed by:_ ☐ the expectations tests of NI-M10
+  ([Needs-Input-Classifier milestones](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org)).
+- ☐ _Pending:_ whether the expectations survive a relaunch of the session (proposed: they
+  are part of its launch capsule,
+  [Agent-Session-Supervision.md §3](Agent-Session-Supervision.md#3-durable-supervision-record)),
+  and where these wakes go for a session that has no Manager
+  ([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)).
+
 ## Manager Roles
 
 Decided (operator, 2026-11-17): a manager role belongs to the workspace's
@@ -3461,19 +3492,21 @@ fallback. In field use, a manager woken every thirty minutes produced a stream o
 cheap "no change" turns, and still lacked the one prompt that mattered: what should
 this campaign do next.
 
-| Trigger                       | Source                                                                                                                                                                      | Woken                                                               | Default                       |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
-| Question asked                | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
-| Session finished              | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
-| Feedback received             | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
-| Halt concluded                | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
-| Account limit hit             | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
-| Capacity signal changed       | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
-| Operator away, capacity spare | The [`fleet.away_spare` condition](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare) starting or clearing (☐ proposed 2026-11-25); its updates are routine    | Fleet manager                                                       | Immediate                     |
-| Error threshold               | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
-| Feed events                   | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
-| Operator message              | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
-| Fallback timer                | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
+| Trigger                       | Source                                                                                                                                                                                                                                   | Woken                                                               | Default                       |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
+| Question asked                | `session.awaiting_input`, a new feedback request                                                                                                                                                                                         | Campaign manager of the session                                     | Immediate                     |
+| Session finished              | `session.finished` / `session.ended` of a session it launched                                                                                                                                                                            | Its launcher                                                        | Immediate                     |
+| Feedback received             | The operator responds to a feedback request                                                                                                                                                                                              | The requester's manager                                             | Immediate                     |
+| Halt concluded                | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection))                                                              | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
+| Edit drought                  | The hub's [edit-drought detector](Agent-Anti-Halting.md#edit-drought-detector): a session with no edit for `[anti_halting.edit_drought] after`, unless its expectations say `edit_drought off` or `quiet_until` a later time (FM-AREQ56) | Manager of the session                                              | Immediate                     |
+| Input expected                | A session's `expect_input_by` passed while it has neither asked nor finished (FM-AREQ56)                                                                                                                                                 | Manager of the session                                              | Immediate                     |
+| Account limit hit             | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                                                                                      | Fleet manager                                                       | Immediate                     |
+| Capacity signal changed       | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                                                                              | Fleet manager                                                       | Immediate                     |
+| Operator away, capacity spare | The [`fleet.away_spare` condition](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare) starting or clearing (☐ proposed 2026-11-25); its updates are routine                                                                 | Fleet manager                                                       | Immediate                     |
+| Error threshold               | A task accumulates N consecutive failures                                                                                                                                                                                                | Campaign manager                                                    | Immediate                     |
+| Feed events                   | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                                                                                      | Fleet manager                                                       | Batched to the cache lifetime |
+| Operator message              | The operator types to the manager, or appends to its instructions inbox                                                                                                                                                                  | That manager                                                        | Immediate                     |
+| Fallback timer                | No other wake for the interval                                                                                                                                                                                                           | Both roles                                                          | Every 4 hours                 |
 
 The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 
