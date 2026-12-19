@@ -110,6 +110,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
 - [ ] FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
+- [ ] FM32: Commits Reach the Manager as Deltas in Its Pre-Fork Baseline
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -4486,3 +4487,79 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: ScriptedManagerLlm; a manual clock
       negative_control: a turn inside the window after the journal moved on also gets a fresh fork
+
+** FM32: Commits Reach the Manager as Deltas in Its Pre-Fork Baseline
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM20
+   :complexity: high
+   :END:
+
+   Operator's answers: the web answers q-20261218T224806-f4b8bc and q-20261218T221041-d35a4a (2026-12-18 UTC, direct from the operator), and details (a)-(e) on the fast-track form of 2026-12-19 (relayed by fm-mgr). Commits are delivered as soon as they land. They are interleaved with journal entries and the other deltas in one shared budget, and are processed by the pre-fork baseline, so an event's fork starts from a state that holds the latest news. The hub's one service that follows the workspace's version-control history, the workspace feed, delivers the commits and keeps the interleaved order. The baseline is one long-lived instance, fed through an automatically started =ah agent notifications= monitor and governed by the LLM proxy until a fork. A commit ends stickiness, which tunable keys govern. The composition of the budget is measured first, and the policy is tuned from it. The operator's words are quoted in =specs/Manager-Agent.md= § Commit deltas.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: The seed (part 6; Commit deltas); the proxy-fed baseline host (One baseline instance; A fork starts between two notifications); Zero-Compaction Rolling Session Restart (items 5 and 6); Configuration (conversation-stickiness-ended-by)
+      summary: What the operator's answers decide. A [REPO-COMMIT] part 6 item per commit, with the full message, from the workspace feed and in its log order. It shares the window and folds at the restart. It is delivered to the baseline as recorded. It ends stickiness by default, governed by tunable keys (conversation-stickiness-secs, conversation-stickiness-ended-by). The fresh fork's kick-off follows FM-AREQ47. The baseline is a single Claude Code instance fed by a Monitor on ah agent notifications that a scripted feed-stage turn starts. Its cost against the recorded evaluations is still to be measured. The composition is measured.
+      commits: (this change)
+      approval: approved 2026-12-19 by ZK (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: Commit deltas (External data; Scoped seeds; While a turn runs); the proxy-fed baseline host (A fork starts between two notifications); Zero-Compaction Rolling Session Restart (item 5, the per-repository pointer); Commit deltas (Stickiness: the name and shape of conversation-stickiness-ended-by)
+      summary: The design details, approved on the operator's fast-track form. Commit messages are rendered between external-data markers. A focused scope admits its governed repositories' commits. Items never reach a running fork or session, and a fork starts between two notifications while the server holds the next item. The restart prompt names each repository's last dropped commit. The stickiness list key.
+      commits: (this change)
+      approval: approved 2026-12-19 by ZK (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: Commit deltas (which branches; which commits; One budget, the baseline sentence; Delivered as they happen, the fresh spawn; Stickiness, the event fork); the proxy-fed baseline host (Fallback); Zero-Compaction Rolling Session Restart (item 6, what is recorded)
+      summary: Manager decisions of 2026-12-19, open to the operator's veto. The tracked branches are mainline and unstable, and -wip branches, cache refs and tags are excluded. A promotion adds only its merge commit, and a force-push retracts nothing. Commit deltas never move the baseline. A fresh spawn gets the items in its next seed. The stickiness list also governs the live event fork. One launch per item is the fallback for agents without a stream tool. Per-kind composition records are kept at each restart.
+      commits: (this change)
+      approval: pending
+    - spec: specs/Workspace-Feed.md
+      sections: Delivery to a long-lived manager (The Manager's baseline)
+      summary: A proxy-fed Manager baseline gets each event as soon as it is recorded. The feed's log order is the journal part's order. The Manager's tracked branches are mainline and unstable (a Manager decision, open to the operator's veto).
+      commits: (this change)
+      approval: approved 2026-12-19 by ZK (relayed by fm-mgr)
+    - spec: specs/CLI/manager.md
+      sections: ah manager journal (--composition)
+      summary: Prints the journal part's per-kind composition now and at recent restarts. The operator asked that the composition be measured; this command is a Manager decision, open to the operator's veto.
+      commits: (this change)
+      approval: pending
+
+*** Deliverables
+    - [ ] The Manager subscribes to its workspace's feed with a durable checkpoint. It renders the feed's =commit= and =merge= events of tracked branches as [REPO-COMMIT] items, and places a workspace root repository commit's entries and index and behaviour deltas at that commit's position in the log. It runs no fetch or poll of its own. A Manager on another server reads the hub's feed through the substrate.
+    - [ ] Each repository's =mainline= and =unstable= branches are tracked for the Manager. The Reprobuild adapter's =track= is Workspace-and-Execution-Profiles WA2b; until it lands, the plain membership's =track= declares them.
+    - [ ] The [REPO-COMMIT] rendering with external-data markers, and the role prompt's line about reading external data as data.
+    - [ ] The rolling restart folds commit deltas while the baseline still moves by entries. A focused scope admits its governed repositories' commits.
+    - [ ] The single baseline instance: a scripted feed-stage turn starts the =Monitor= on =ah agent notifications=, with one notification per item and the proxy answering each. A fork starts between two notifications. One launch per item stays the fallback for agents without a stream tool. This replaces the Claude Code host's one launch per entry.
+    - [ ] Stickiness and the live event fork end on the item kinds in =conversation-stickiness-ended-by= (default: all four).
+    - [ ] Composition records at each restart, and =ah manager journal --composition= (text and =--json=).
+    - [ ] The forking-method evaluations stay captured. They are in =specs/Manager-Agent.md= § How a Manager Session Is Made, Results (2026-11-13) to Results (2026-11-16), which the operator asked to keep in specs and docs. The live re-measurement of the single instance fed by notifications (Verification below) adds its own Results section there. A =docs/= page for developers summarizes them and points to it.
+
+*** Verification
+    - test_name: a_landed_commit_reaches_the_next_fork_through_the_baseline
+      file: crates/ah-rest-server/tests/manager_commit_deltas.rs
+      description: A commit lands on a tracked branch of a workspace repository (a real git remote on disk, fetched by the server's repository state fetcher). The workspace feed records it. Before any event, the baseline instance receives one [REPO-COMMIT] notification with the full message, repository, branch, commit id, author and date between the external-data markers. The next event's fork request carries it in the feed's order relative to the journal entries recorded before and after it.
+      status: pending
+      allowed_mocks: the scenario-file upstream provider (the proxy answers feed turns itself; no real model is needed to prove the fed order)
+      negative_control: a commit pushed to a -wip branch, and a refs/cache/ ref, never reaches the baseline
+    - test_name: the_baseline_is_one_instance_fed_by_its_notifications_monitor
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
+      description: Claude Code through ah claude --manager-feed. The feed stage's scripted first turn starts the Monitor on ah agent notifications. Three items are fed as three notification turns of one process, with no relaunch, and the proxy answers each. A fork started between the second and third items carries exactly the first two. Cache parity with § Results (2026-11-16) is measured live for the single instance (scripts/measure_manager_fork_live.py), since monitor notifications change the fed turns' bytes.
+      status: pending
+      allowed_mocks: the scenario mock for the end-to-end run; none for the live measurement
+      negative_control: an agent without a stream tool is fed by one launch per item
+    - test_name: commit_deltas_share_the_window_and_fold_at_restart
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: Commit deltas count toward manager-journal-window-tokens. A restart triggered by them keeps the entries the retain budget fits, with the commit deltas between them. Older commit deltas leave the seed, and the baseline moves only by entries.
+      status: pending
+      allowed_mocks: none (pure functions)
+    - test_name: a_commit_delta_ends_stickiness_unless_configured_otherwise
+      file: crates/ah-rest-server/tests/manager_turn_router.rs
+      description: After a commit delta arrives, a conversation's next turn inside the stickiness window gets a fresh fork whose kick-off carries the last conversation-kickoff-turns turns and the history pointers. With conversation-stickiness-ended-by = ["entry"], the same turn stays in its session.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+      negative_control: with repo-commit removed from the list, a new journal entry still ends stickiness
+    - test_name: journal_composition_is_recorded_at_each_restart
+      file: crates/ah-cli/tests/manager_journal_composition.rs
+      description: After a restart, ah manager journal --composition (text and --json) prints per-kind counts and tokens for the current part, and for the parts before and after the restart. The figures equal the seed's own estimate.
+      status: pending
+      allowed_mocks: none

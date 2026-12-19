@@ -169,7 +169,7 @@
 
 ** UIK-M2: The Question Kit on the shared foundation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: UIK-M1
    :complexity: medium
    :END:
@@ -194,8 +194,8 @@
       falsifying_mutation: not posting ah.feedback.theme leaves the old fill and turns the test red (applied to FeedbackFormFrame.tsx 2026-12-17: the submit stayed rgb(143, 245, 255); restored)
       negative_control: a form that ignores the message keeps working on its opening theme (story IgnoresTheme: data-theme dark and its background unchanged after the switch, and it submits)
     - test_name: portable subset admits the kit
-      description: A form using every kit class validates as portable; adding a script element still makes it non-portable.
-      status: passing 2026-12-17 (just test-ui-kit, question-kit.test.ts; each template gives its declared verdict: portable-decision portable, the other four not, with their violations)
+      description: A form using every kit class validates as portable; adding an external script (src https://...) makes it non-portable. Amended 2026-12-18 by UIK-M2b (AFB-AREQ6, q-20261217T231142-49bb0b): inline and content-directory script and video are portable.
+      status: passing 2026-12-18 (just test-ui-kit, question-kit.test.ts; each template gives its declared verdict: portable-decision, chart-with-control and notice-video portable, compare-designs and confirm-diff-diagram not, with their violations)
       vacuity_guard: the form holds every class of the allowlist, and the allowlist names every class the kit CSS defines (at least 40)
       negative_control: a disallowed property, selector, at-rule, element, event handler and an old ah- class are each reported with their line
     - test_name: legacy kit names are gone
@@ -209,7 +209,7 @@
       status: passing 2026-12-17 (scripts/test-question-kit-visual.sh: the ah-danger callout has the plain callout's fill, var(--ah-warning) text the text colour, button.ah-danger the plain button's edge and colours, and it submits; jsdom half in question-kit.test.ts)
       negative_control: a callout with a tone class differs from the plain one
     - test_name: a question form's own script still runs
-      description: A template with an inline script (outside the portable subset) runs it in the sandboxed iframe, is reported portable false, and uses the kit's controls as a script-free form does.
+      description: A template with an inline script runs it in the sandboxed iframe, is reported portable (amended 2026-12-18 by UIK-M2b, AFB-AREQ6: inline script is inside the portable subset; it was portable false before), and uses the kit's controls as a script-free form does.
       status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, story ScriptedForm: chart-with-control in sandbox="allow-scripts" with an opaque origin draws two series through the kit and redraws on its slider, its submit fill equals the script-free KitForm's, it submits {"memoryBudgetMb":1536,"note":""}; question-kit.test.ts: the validator reports one violation, the script)
 
 *** Spec Changes
@@ -217,7 +217,7 @@
       sections: The feedback kit; Parent → iframe messages; The portable subset
       summary: (The template verdicts and the amended Observed line were decided by agy-cloud-mgr, q-20261217T205110-15686a; awaiting the operator.) The kit is the Question Kit layer (implemented); ah.feedback.theme implemented with AhFeedback.onTheme; the declarative chart; the fifth template (portable-decision) and which templates are portable; the allowlist and validator exist, the server endpoint and create-time validation stay proposed; the Observed line says each template gives its declared verdict.
       commits: b184594cda
-      approval: pending
+      approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
     - spec: specs/Design-System/UI-Kit.md
       sections: The portable subset; The Question Kit
       summary: Implemented markers naming the question layer source, the build and the allowlist's source.
@@ -246,7 +246,7 @@
 
 ** UIK-M2b: Portable subset allows `<video>` and author `<script>` (AFB-AREQ6 / R96)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: UIK-M2
    :complexity: small
    :END:
@@ -258,18 +258,41 @@
    `<video>` + sandboxed `<script>` renderer lives in `isonim-tui` FHA-M17).
 
 *** Deliverables
-    - [ ] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<video>`, `<source>`, their media attributes (`controls`, `poster`, `muted`, `loop`, `playsinline`, `autoplay`, `width`, `height`), and inline / content-directory `<script>` while still rejecting external `<script src="https://...">`, disallowed CSS properties/selectors, and unknown `ah-` classes.
-    - [ ] Update `webui/app/src/__tests__/question-kit.test.ts` and `assets/feedback-kit/feedback-kit.md` so `notice-video` and scripted templates with allowed markup/CSS validate as portable, and external script URLs / disallowed CSS remain rejected.
+    - [X] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<video>`, `<source>`, their media attributes (`controls`, `poster`, `muted`, `loop`, `playsinline`, `autoplay`, `width`, `height`), and inline / content-directory `<script>` while still rejecting external `<script src="https://...">`, disallowed CSS properties/selectors, and unknown `ah-` classes.
+    - [X] Update `webui/app/src/__tests__/question-kit.test.ts` and `assets/feedback-kit/feedback-kit.md` so `notice-video` and scripted templates with allowed markup/CSS validate as portable, and external script URLs / disallowed CSS remain rejected.
 
 *** Verification
-    #+begin_src yaml
     - test_name: uik_m2b_portable_subset_admits_video_and_local_script
+      file: webui/app/src/__tests__/question-kit.test.ts
       description: `just test-ui-kit` asserts `notice-video` and inline/local `<script>` forms pass `validatePortableForm`, while external `<script src="https://example.com/x.js">` and disallowed CSS properties still report violations.
-      status: pending
-      vacuity_guard: assert both `notice-video` and an inline-script form return `portable: true` with zero violations.
-      negative_control: external `<script src="https://...">` returns `portable: false` with a script-source violation.
-      falsifying_mutation: removing `video` or `script` from `FEEDBACK_PORTABLE_SUBSET` turns the test red.
-    #+end_src
+      status: passing 2026-12-18 (just test-ui-kit: 77/77, the suite's 6 tests among them)
+      vacuity_guard: notice-video and a form with two videos (every media attribute, local and data: sources), three inline scripts and one content-directory script each give conforms true with zero violations, and the test asserts the form really holds those elements and attributes.
+      negative_control: external `<script src="https://example.com/x.js">` gives conforms false with one element:script violation (src ... not a file of the content directory) at its line; http, //, /, .., data: and javascript: script sources, external video/poster/source URLs, disallowed CSS properties and selectors and unknown ah- classes are each reported.
+      falsifying_mutation: removing `video` from FEEDBACK_PORTABLE_SUBSET.elements turned 6 tests red, removing `script` 12 (applied to webui/shared/src/lib/feedback-portable-subset.ts 2026-12-18; restored, 77/77 green); the suite also validates against an allowlist without each element.
+
+*** Spec Changes
+    - spec: specs/Agent-Feedback.md
+      sections: AFB-AREQ6; The portable subset
+      summary: The portable subset admits video and source from the content directory or data: URLs and inline or content-directory script; external script URLs stay violations; notice-video and scripted templates with allowed markup and CSS validate as portable.
+      commits: 109b91b6b2
+      approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
+    - spec: specs/Design-System/UI-Kit.md
+      sections: Compatibility
+      summary: A question form's inline or content-directory script no longer makes it portable false; only an external script URL does (follows AFB-AREQ6).
+      commits: a6ca72e09a
+      approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
+
+*** Implementation Details
+    - FEEDBACK_PORTABLE_SUBSET (version 2) lists video, source and script among the body elements and poster, controls, muted, loop, playsinline and autoplay among the attributes; script left the page skeleton's list, so one rule covers it in the head and the body.
+    - One local-source check serves img src, video src and poster, source src and script src: a file of the content directory, or a data: URL of the element's media types (image; video; video, audio or image; none for script). A scheme, a protocol-relative or root-relative path, or a .. step is a violation. The kit helper's /api/v1/feedback-client.js stays admitted.
+    - A script may carry src, type (empty, text/javascript or application/json) and id; its text is the author's and is not checked. A source outside a video is a violation.
+    - Template verdicts: portable-decision, chart-with-control and notice-video portable; compare-designs and confirm-diff-diagram stay non-portable for their iframes and positioning CSS.
+
+*** Key Source Files
+    - webui/shared/src/lib/feedback-portable-subset.ts - the allowlist and the validator.
+    - assets/feedback-kit/feedback-portable-subset.json - generated by just ui-kit-build.
+    - webui/app/src/__tests__/question-kit.test.ts - the uik_m2b suite and the template verdicts.
+    - assets/feedback-kit/feedback-kit.md - the authors' reference.
 
 ** UIK-M2c: Portable subset allows `<audio>` and safe inline/file `<svg>` (AFB-AREQ7 / R98)
    :PROPERTIES:
@@ -387,7 +410,7 @@
 
 ** UIK-M4: Migrate the cloud-fit monitor and the promotion monitor to the Extension Page Kit
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: UIK-M3
    :complexity: medium
    :END:
@@ -396,7 +419,7 @@
     - [X] =cloud-fit-monitor/render-web.mjs= and =promotion-monitor/render-web.mjs= render with the kit: the =.ahcf= and =.ahpm= style blocks are deleted, keeping only rules for what the kit lacks, reading =--ah-*= only.
     - [X] Both =render-tui.mjs= use =ah-tui-kit=; their copied tone tables and writers are deleted.
     - [X] The guard that a first-party plugin's web output carries no colour literal and no raw WebUI token.
-    - [ ] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean.
+    - [X] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean (approved 2026-12-18 via fleet-ask q-20261218T090026-1a7411).
 
 *** Verification
     - test_name: first-party plugins use the kit
@@ -422,6 +445,7 @@
     - spec: specs/Design-System/UI-Kit.md
       sections: status line; Guards (First-party pages use the kit)
       summary: Implemented markers: the monitors are on the kit, and the guard's test and scope.
+      commits: 278aa41686
       approval: editorial
 
 *** Implementation Details
@@ -442,4 +466,4 @@
     - tests/webui-csr-assets-contract, nix/webui-csr.nix - the UI kit's assets in the Nix WebUI build.
 
 *** Manual steps required
-    - The operator reviews the migrated panels' stories in both themes (the before | after | diff sheets of the review report).
+    - Done (2026-12-18, fleet-ask q-20261218T090026-1a7411: Approve and complete UIK-M4).

@@ -101,7 +101,8 @@ pub(crate) fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
         DaemonChannelRequest::ClaimItem { .. }
         | DaemonChannelRequest::ReleaseClaim { .. }
         | DaemonChannelRequest::StopManager { .. }
-        | DaemonChannelRequest::GateDecision { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
+        | DaemonChannelRequest::GateDecision { .. }
+        | DaemonChannelRequest::QuestionAnswer { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
         _ => DAEMON_ANSWER_TIMEOUT,
     }
 }
@@ -289,6 +290,19 @@ pub enum DaemonChannelRequest {
         session_id: String,
         decision: GateDecisionRelay,
     },
+    /// A person's answer to the question the session's recorder holds under
+    /// `request_id` (`POST /api/v1/sessions/{id}/feedback/{request}/respond`
+    /// on a hub, for a session a daemon runs), for the origin to type into
+    /// the agent's terminal as its own answer route does. The origin answers
+    /// that route's body: `{"accepted": true}`, or `{"accepted": false,
+    /// "reason", "message"}` when the question is no longer held there or its
+    /// recorder cannot take it. Never relayed further.
+    QuestionAnswer {
+        id: String,
+        session_id: String,
+        request_id: String,
+        response: serde_json::Value,
+    },
     /// A decided intent for the session, which the origin's daemon delivers to
     /// the live viewers of the session through its viewer registry (the `any`
     /// path, `specs/Intents.md` § Where the layer runs). The origin answers
@@ -370,6 +384,7 @@ impl DaemonChannelRequest {
             | Self::Prompt { id, .. }
             | Self::ManagerDecision { id, .. }
             | Self::GateDecision { id, .. }
+            | Self::QuestionAnswer { id, .. }
             | Self::ViewerIntent { id, .. }
             | Self::ClaimItem { id, .. }
             | Self::ReleaseClaim { id, .. }
@@ -397,6 +412,7 @@ impl DaemonChannelRequest {
             Self::Prompt { .. } => "prompt",
             Self::ManagerDecision { .. } => "managerDecision",
             Self::GateDecision { .. } => "gateDecision",
+            Self::QuestionAnswer { .. } => "questionAnswer",
             Self::ViewerIntent { .. } => "viewerIntent",
             Self::ClaimItem { .. } => "claimItem",
             Self::ReleaseClaim { .. } => "releaseClaim",
@@ -422,6 +438,7 @@ impl DaemonChannelRequest {
             | Self::Prompt { session_id, .. }
             | Self::ManagerDecision { session_id, .. }
             | Self::GateDecision { session_id, .. }
+            | Self::QuestionAnswer { session_id, .. }
             | Self::ViewerIntent { session_id, .. }
             | Self::ClaimItem { session_id, .. }
             | Self::ReleaseClaim { session_id, .. }
@@ -1500,6 +1517,28 @@ impl DaemonChannels {
             id,
             session_id: session_id.to_string(),
             decision,
+        })
+        .await
+    }
+
+    /// Relay a person's answer to the question `session_id` holds under
+    /// `request_id` to the session's daemon
+    /// ([`DaemonChannelRequest::QuestionAnswer`]) and wait for its answer.
+    pub async fn request_question_answer(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| {
+            DaemonChannelRequest::QuestionAnswer {
+                id,
+                session_id: session_id.to_string(),
+                request_id: request_id.to_string(),
+                response,
+            }
         })
         .await
     }

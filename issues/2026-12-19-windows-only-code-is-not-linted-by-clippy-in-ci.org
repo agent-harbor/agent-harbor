@@ -1,0 +1,43 @@
+#+TITLE: Windows-only code is not linted by Clippy in CI, so a Windows-only lint stays red unnoticed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: a local Windows run on the fleet's Windows executor (Windows 11, rustc 1.94.0, VS 2022 x64), 2026-12-19
+  :area: =crates/ah-domain-types/src/private_dir.rs= (=create_dir_0700=); the CI lint jobs
+  :spec: AGENTS.md § Testing your changes (Clippy scopes)
+  :owner: whoever next changes =ah-domain-types= on Windows (the lint); CI owners (the gap)
+  :END:
+
+* Observed
+
+  Clippy on Windows, run from the workspace root:
+
+  #+begin_src text
+  cargo clippy --locked -p ah-sandbox-windows -p agentharborfs-daemon -p ah-sandbox-windows-e2e-tests --all-targets -- -D warnings
+  #+end_src
+
+  fails before it reaches those packages, in a dependency:
+
+  #+begin_src text
+  error: variable does not need to be mutable
+     --> crates\ah-domain-types\src\private_dir.rs:222:9
+  error: could not compile `ah-domain-types` (lib) due to 1 previous error
+  #+end_src
+
+  =create_dir_0700= declares =let mut builder = std::fs::DirBuilder::new();= and mutates it
+  only inside =#[cfg(unix)]= (=builder.mode(0o700)=), so on Windows the binding needs no
+  =mut=. With =--no-deps= the same command passes.
+
+  The lint is invisible on Linux, where the =cfg(unix)= block uses the =mut=. No CI job runs
+  Clippy for the Windows target, so =cfg(windows)= code and code that differs by platform are
+  never linted, and a Windows-only lint like this one stays red until someone runs Clippy on
+  Windows by hand.
+
+* Expected
+
+  - =create_dir_0700= compiles without warnings on every platform (for example, declare the
+    builder =mut= only where it is mutated).
+  - CI lints the Windows target too: Clippy on a Windows runner, or a cross-target check of
+    the workspace for =x86_64-pc-windows-msvc=, so =cfg(windows)= code is linted like the rest.

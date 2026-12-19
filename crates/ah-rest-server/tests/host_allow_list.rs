@@ -14,12 +14,11 @@ use ah_rest_server::ServerConfig;
 /// value that is not a bare authority are not.
 #[test]
 fn the_allow_list_answers_ip_literals_localhost_and_configured_names() {
-    use ah_rest_server::host_guard::HostAllowList;
     let config = ServerConfig {
         public_base_url: Some("https://hub.example.lan".to_string()),
         ..Default::default()
     };
-    let list = HostAllowList::from_config(&config);
+    let list = ah_rest_server::host_guard::host_allow_list(&config);
     for ok in [
         "127.0.0.1",
         "127.0.0.1:3001",
@@ -30,7 +29,7 @@ fn the_allow_list_answers_ip_literals_localhost_and_configured_names() {
         "hub.example.lan",
         "Hub.Example.Lan:443",
     ] {
-        assert!(list.allows(ok), "{ok}");
+        assert!(list.allows(ok, false), "{ok}");
     }
     for refused in [
         "attacker.example",
@@ -42,38 +41,47 @@ fn the_allow_list_answers_ip_literals_localhost_and_configured_names() {
         "a b",
         "",
     ] {
-        assert!(!list.allows(refused), "{refused}");
+        assert!(!list.allows(refused, false), "{refused}");
     }
 }
 
-/// Names under `.localhost` (resolved to loopback by the browser itself,
-/// RFC 6761), the names the hub's certificate covers (`AH_TLS_SANS`) and
-/// this machine's own host name are answered; a name that only ends like
-/// one of them is not.
+/// Exactly `localhost` is answered, and a name under it only when listed
+/// (not every browser or resolver keeps those off DNS); the names the hub's
+/// certificate covers (`AH_TLS_SANS`) are answered; this machine's own host
+/// name only on a request over the server's own TLS (a search domain or an
+/// outside resolver could give it to a page over plain HTTP).
 #[test]
-fn loopback_names_certificate_names_and_this_machines_name_are_answered() {
-    use ah_rest_server::host_guard::HostAllowList;
+fn localhost_certificate_names_and_this_machines_name_over_tls_are_answered() {
     // nextest runs each test in its own process.
     std::env::set_var("AH_TLS_SANS", "hub.home.arpa,192.168.1.20");
-    let list = HostAllowList::from_config(&ServerConfig::default());
+    std::env::set_var("AH_DAEMON_ALLOWED_HOSTS", "listed.localhost");
+    let list = ah_rest_server::host_guard::host_allow_list(&ServerConfig::default());
     for ok in [
-        "daemon.localhost",
-        "a.b.localhost:3001",
+        "localhost:3001",
+        "listed.localhost",
         "hub.home.arpa",
         "HUB.home.arpa:443",
     ] {
-        assert!(list.allows(ok), "{ok}");
+        assert!(list.allows(ok, false), "{ok}");
     }
-    let own = gethostname::gethostname().into_string().expect("host name");
-    assert!(list.allows(&own), "this machine's name {own}");
     for refused in [
+        "daemon.localhost",
+        "a.b.localhost:3001",
         "localhost.attacker.example",
-        "evillocalhost",
         "home.arpa",
         "x.hub.home.arpa",
     ] {
-        assert!(!list.allows(refused), "{refused}");
+        assert!(!list.allows(refused, false), "{refused}");
     }
+    let own = gethostname::gethostname().into_string().expect("host name");
+    assert!(
+        !list.allows(&own, false),
+        "this machine's name {own} over plain HTTP"
+    );
+    assert!(
+        list.allows(&own, true),
+        "this machine's name {own} over the server's own TLS"
+    );
 }
 
 /// The check applies to single-user servers; a multi-tenant deployment's

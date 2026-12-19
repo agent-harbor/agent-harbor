@@ -175,12 +175,34 @@ pub async fn respond_to_session_question(
     Path((session_id, request_id)): Path<(String, String)>,
     Json(mut request): Json<RespondToFeedbackRequest>,
 ) -> ServerResult<Json<Value>> {
-    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     // One answer payload whichever kind of request is held (`optionIds`,
     // `confirm`, `text`); the feedback route's `selectedOptions` and
     // `confirmed` stay accepted (specs/REST-Service/API.md § Answer a held
     // question, the proposed amendment of 2026-12-02).
     request.response = with_both_answer_spellings(request.response);
+    match require_tenant_session_row(&state, &tenant_ctx, &session_id).await {
+        Ok(()) => {}
+        // A daemon's fleet session: its own server holds the question, and
+        // answers it (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+        // through the local daemon", "Acting on an item").
+        Err(ServerError::SessionNotFound(missing)) => {
+            let fleet = crate::handlers::fleet_sessions::upstream(&state).and_then(|upstream| {
+                let entry = crate::handlers::fleet_sessions::find_fleet_session(
+                    upstream.as_ref(),
+                    &session_id,
+                )?;
+                Some((upstream, entry))
+            });
+            let Some((upstream, entry)) = fleet else {
+                return Err(ServerError::SessionNotFound(missing));
+            };
+            let answer = upstream
+                .respond_to_question(&entry.server, &entry.session_id, &request_id, &request)
+                .await?;
+            return Ok(Json(answer));
+        }
+        Err(error) => return Err(error),
+    }
 
     // A feedback request of this session: the task-scoped route's answer.
     if let Ok(fid) = request_id.parse::<i64>() {
@@ -218,6 +240,77 @@ pub async fn respond_to_session_question(
         }
     }
 
+    // A session a daemon runs, on a hub: its recorder is the daemon's, which
+    // checks the question is held there and types the answer.
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        return relay_to_origin(
+            &state,
+            &tenant_ctx,
+            &direct.origin_device_id,
+            &session_id,
+            &request_id,
+            request.response,
+        )
+        .await
+        .map(Json);
+    }
+    answer_held_question_here(&state, &session_id, &request_id, request.response)
+        .await
+        .map(Json)
+}
+
+/// Relay an answer to the question `session_id` holds under `request_id` to
+/// the daemon that runs the session (`origin_device_id`), and answer what it
+/// answers: its body for a `2xx`, `503` naming any other status, or naming
+/// why the daemon could not be reached.
+async fn relay_to_origin(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    origin_device_id: &str,
+    session_id: &str,
+    request_id: &str,
+    response: Value,
+) -> ServerResult<Value> {
+    let answer = state
+        .daemon_channels
+        .request_question_answer(
+            tenant_ctx.org_id().as_str(),
+            origin_device_id,
+            session_id,
+            request_id,
+            response,
+        )
+        .await
+        .map_err(|error| {
+            ServerError::ServiceUnavailable(format!(
+                "session {session_id}'s daemon did not take the answer ({}): {error}",
+                crate::handlers::direct_sessions::origin_error_code(&error)
+            ))
+        })?;
+    match answer.status {
+        200..=299 => Ok(answer.body),
+        status => Err(ServerError::ServiceUnavailable(format!(
+            "session {session_id}'s daemon answered {status}: {}",
+            answer.body
+        ))),
+    }
+}
+
+/// Answer the question this server's recorder of `session_id` holds under
+/// `request_id` with `response` (already in both answer spellings): `accepted:
+/// true` once the recorder took the keystrokes, or `accepted: false` with the
+/// `reason` (`question_not_held`, `no_recorder`). The route's local path, and
+/// what a daemon runs for an answer a hub relays to it (never relayed
+/// further).
+pub async fn answer_held_question_here(
+    state: &AppState,
+    session_id: &str,
+    request_id: &str,
+    response: Value,
+) -> ServerResult<Value> {
+    let (session_id, request_id) = (session_id.to_string(), request_id.to_string());
     // A question the session's recorder parked.
     let events = state.session_store.get_session_events(&session_id).await.map_err(|error| {
         ServerError::Internal(format!(
@@ -225,38 +318,38 @@ pub async fn respond_to_session_question(
         ))
     })?;
     let Some(question) = held_question(&events, &request_id) else {
-        return Ok(Json(refusal(
+        return Ok(refusal(
             &session_id,
             &request_id,
             "question_not_held",
             "This question is not waiting for an answer any more.",
-        )));
+        ));
     };
     let options: Vec<SessionAgentQuestionOption> =
         serde_json::from_slice(&question.options_json).unwrap_or_default();
-    let text = answer_text(&request.response, &options).map_err(ServerError::BadRequest)?;
+    let text = answer_text(&response, &options).map_err(ServerError::BadRequest)?;
     let Some(controller) = state.task_controller.as_ref() else {
-        return Ok(Json(refusal(
+        return Ok(refusal(
             &session_id,
             &request_id,
             "no_recorder",
             "This server runs no sessions, so nothing can take the answer.",
-        )));
+        ));
     };
     if let Err(error) = controller.deliver_question_answer(&session_id, &text).await {
-        return Ok(Json(refusal(
+        return Ok(refusal(
             &session_id,
             &request_id,
             "no_recorder",
             format!("The session's recorder could not take the answer: {error:#}"),
-        )));
+        ));
     }
-    Ok(Json(json!({
+    Ok(json!({
         "sessionId": session_id,
         "request": request_id,
         "accepted": true,
         "deliverer": "human",
-    })))
+    }))
 }
 
 /// `response` with each answer key in both spellings: the canonical

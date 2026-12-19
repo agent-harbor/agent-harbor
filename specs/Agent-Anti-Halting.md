@@ -154,6 +154,24 @@ off the host; [#724](https://github.com/agent-harbor/agent-harbor/issues/724) pr
 opt-in), so the run is `scripts/real-agent-sudo-handover.py`, outside any test harness, rather
 than the gated test `real_agent_sudo_handover`.
 
+#### AAH-AREQ6: A long stretch without an edit wakes the session's Manager `[status:approved]`
+
+_Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._
+
+The operator (2026-12-11), verbatim: "a new general anti-halting detector which
+triggers a notification for the manager indicating 'long time elapsed without making any
+edits to the workspace' which is enabled by default, but we allow a manager agent to
+disable on a particular session where it's deemed appropriate (there are sessions where
+edits are not expected)." On the threshold (2026-12-18): "I think 15 minutes are enough
+for the first notification".
+
+- _Rationale:_ a session can stop making progress without stopping. The thinking-stall
+  detector concludes only while the agent is still working, and a session that has done
+  nothing at all lately is never published (§ How it is wired, and what "meaningful
+  progress" means here), so a session that only repeats its report on each wakeup, or
+  says it waits without asking, is reported by nothing.
+- _Observed by:_ ☐ the edit-drought tests (§ Edit Drought Detector).
+
 ### Safety Invariants
 
 The anti-halting system is critical infrastructure. A bug in hang detection or recovery must never cause the system itself to hang or crash. All implementations MUST adhere to these invariants:
@@ -1670,6 +1688,30 @@ The manager owns every adopted tree through an `ah-proc-contain` handle (§
 terminates a tree left without interaction for
 `[anti_halting.interactive_background] timeout`, and session end (or the
 manager's `Drop`) terminates the rest.
+
+##### Session Timeline Projection and WebUI Interactive Subprocess Terminal
+
+In addition to `SessionEvent::AntiHaltingResumeConfirmed` (which preserves the
+prevented-halts metric and `<TaskHealthChips>` badge unchanged), the live
+Anti-Halting Monitor projects structured `SessionEvent::AntiHalting` timeline
+records (`crates/ah-command-trace-server/src/anti_halting/events.rs`, enabled
+on the passthrough recorder via `LiveAntiHaltingSetup::with_timeline_events(true)`).
+Each record carries the command, `commandId`, OS `pid`, classification
+(`interactive`, `deadlock`, `waiting_for_event`, `busy_loop`,
+`legitimate_progress`, etc.), `confidenceBps`, `diagnosticLevel` (L0–L3),
+concise summary, structured `evidenceJson` (stdout/stderr tail, blocked state,
+escalation ladder, process tree, redacted bundle path), `recoveryAction`,
+agent `feedback`, and `ptyAttachable` when a live backgrounded subprocess PTY
+is available.
+
+In the WebUI Task Details activity feed, these events render natively inline as
+expandable work rows matching standard tool-use density. Expanding a row reveals
+the diagnosis, evidence, and recovery action in place (with an optional
+right-sidebar inspector for full evidence/process trees). When `ptyAttachable`
+is true, the expanded row embeds the shared `<TerminalPanel>` connected over
+`WS /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` so an operator can
+answer an interactive prompt, send Ctrl+C, hand the process back to the agent,
+or terminate it directly inside Task Details while the agent continues.
 
 ##### The transport: `ah-command-relay`
 
@@ -3629,6 +3671,53 @@ threshold is a log line, not an event. There is no `reanchored` event
 because nothing injects the re-anchor message yet: the conclusion reaches
 the agent as the class-1 `thinking.stall` line on its queue, and what the
 reader does with it is the reader's.
+
+### Edit Drought Detector
+
+Serves: AAH-AREQ6. _Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._
+
+A session that makes no edit for `[anti_halting.edit_drought] after` (default 15 minutes)
+wakes its Manager with a "stalled task" wake
+([Manager-Agent.md § Triggers](Manager-Agent.md#triggers)). For a session with a Manager it is
+never an operator inbox item; a session without one raises it in the operator's inbox
+([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)). It
+never reaches the agent itself. It fires only while the session is not
+waiting on the operator.
+
+- **An edit** is a successful file-edit tool call of the agent's (the progress counter of
+  § How it is wired, and what "meaningful progress" means here), the command-trace shim's
+  `FileWrite`, a commit, or a push.
+- **Where it runs.** The detector runs on the hub, which sees every session's edits and
+  activity state.
+- **Per session.** The detector is on by default. The Manager turns it off for one session
+  with the session expectation `edit_drought off`, and holds it back until a time with
+  `quiet_until` ([Manager-Agent.md § FM-AREQ56](Manager-Agent.md#fm-areq56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it)).
+- **The threshold's evidence.** On a fleet host's Claude Code sessions (2026-11-12 to
+  2026-12-11), 99 of 537 sessions (18%) had a stretch of working time over two hours
+  without an edit (a lower bound: edits there were counted from edit tools and a few shell
+  forms), most of them monitoring and manager sessions. The operator set the first
+  notification at 15 minutes, and confirmed it on 2026-12-19. _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._
+
+```toml
+[anti_halting.edit_drought]
+after = "15m"              # a duration; how long without an edit before the Manager is woken
+```
+
+☐ **Pending (agent-proposed, 2026-12-12; reviewed with the anti-halting owner; not yet put
+to the operator):**
+
+- The rest of the working-time rule: time the session waits on background work, a
+  turn-ended attended session, and overload holds and resume waits are not drought time
+  either.
+- A monitoring session, which makes no edits by design, is launched with
+  `edit_drought off`.
+- One wake per drought, closed by the next edit, by the session's end, or by the Manager
+  turning the detector off; a drought that an open incident explains (a diagnosed hang,
+  an overload-resume episode, a thinking stall) is linked to it instead of waking twice.
+- The wake says what the session is doing: its foreground command and how long it has
+  run, that command's anti-halting state, and the last tool call.
+- A repository scope may lower `after` but not turn the detector off, and no scope below
+  the Manager's per-session expectation sets it under a floor.
 
 ### Progress-Aware Timeouts
 

@@ -136,7 +136,8 @@ export type ActivityCardType =
   | 'delegation'
   | 'orchestration'
   | 'llm-request'
-  | 'agent-question';
+  | 'agent-question'
+  | 'anti-halting';
 
 /**
  * Exit status for 'ran' type cards.
@@ -360,6 +361,23 @@ export interface LlmRequestContent {
 }
 
 /**
+ * Content for anti-halting intervention cards.
+ */
+export interface AntiHaltingContent {
+  eventKind: string;
+  classification: string;
+  confidencePct?: number;
+  diagnosticLevel?: string;
+  command?: string;
+  commandId?: string;
+  pid?: number;
+  summary: string;
+  recoveryAction?: string;
+  feedback?: string;
+  ptyAttachable: boolean;
+}
+
+/**
  * Union type for all card content types.
  */
 export type CardContent =
@@ -374,7 +392,8 @@ export type CardContent =
   | SubAgentContent
   | DelegationContent
   | OrchestrationContent
-  | LlmRequestContent;
+  | LlmRequestContent
+  | AntiHaltingContent;
 
 // =============================================================================
 // Configuration
@@ -420,6 +439,10 @@ export interface ActivityCardConfig {
 // =============================================================================
 // Type Guards
 // =============================================================================
+
+export function isAntiHaltingContent(content: CardContent): content is AntiHaltingContent {
+  return 'eventKind' in content && 'classification' in content && 'ptyAttachable' in content;
+}
 
 /**
  * Type guard for ThoughtContent.
@@ -693,6 +716,14 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
             'kind: the orchestration event key (milestone_updated, session_orchestrated, review_requested); description: its description, possibly empty',
         })`Orchestration ${kind}: ${description}`,
       );
+    }
+    case 'anti-halting': {
+      const c = content as AntiHaltingContent;
+      const lines = [c.summary];
+      if (c.command) lines.unshift(`$ ${c.command}`);
+      if (c.recoveryAction) lines.push(`Action: ${c.recoveryAction}`);
+      if (c.feedback) lines.push(c.feedback);
+      return lines.join('\n');
     }
     default:
       return JSON.stringify(content, null, 2);

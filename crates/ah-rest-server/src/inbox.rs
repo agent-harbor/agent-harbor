@@ -414,6 +414,16 @@ pub struct WaitFold {
     /// until each comes back ([`Self::commands`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     commands: std::collections::BTreeMap<String, HandedCommand>,
+    /// The wait as it was before the native-TUI park `request` opened, kept
+    /// until that park's question arrives: a park whose question is a
+    /// transcript row is a recognizer false positive and is undone
+    /// ([`Self::drops_native_question`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_native: Option<(String, Option<Waiting>)>,
+    /// The native-TUI request the fold undid as a false positive: the rest
+    /// of its park is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped_native: Option<String>,
 }
 
 /// A ceiling an approval raised, as [`WaitFold`] remembers it.
@@ -750,10 +760,64 @@ impl WaitFold {
             SessionEvent::ApprovalRequired(approval) => Some(&approval.request),
             _ => None,
         };
-        if let Some(request) = request {
+        let dropped = request.is_some_and(|request| {
+            self.dropped_native.as_deref().map(str::as_bytes) == Some(request.as_slice())
+        });
+        if dropped {
+            self.source = self.waiting.as_ref().and_then(|waiting| waiting.request_id.clone());
+        } else if let Some(request) = request {
             self.source = Some(String::from_utf8_lossy(request).into_owned());
         } else if self.waiting.is_none() && self.budget.is_none() {
             self.source = None;
+        }
+    }
+
+    /// Whether `event` belongs to a native-TUI park the fold undoes: the
+    /// park's question is a terminal transcript row (a finished turn's
+    /// footer, a usage-limit notice, a background-task notice), which a
+    /// recorder that predates the picker recognizer's positive-proof rule
+    /// parked as a question (`specs/Session-Activity-States.md` § "Native
+    /// questions need positive proof"). The wait returns to what it was
+    /// before the park. Handles the park's events itself and answers `true`
+    /// for each one that must not be applied.
+    fn drops_native_question(&mut self, event: &SessionEvent) -> bool {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        match event {
+            SessionEvent::SessionAwaitingInput(park)
+                if is_native_question_request(&text(&park.request)) =>
+            {
+                let request = text(&park.request);
+                if self.dropped_native.as_deref() == Some(request.as_str()) {
+                    return true;
+                }
+                if self.before_native.as_ref().is_none_or(|(kept, _)| *kept != request) {
+                    self.before_native = Some((request, self.waiting.clone()));
+                }
+                false
+            }
+            SessionEvent::AgentQuestion(question)
+                if is_native_question_request(&text(&question.request)) =>
+            {
+                let request = text(&question.request);
+                if self.dropped_native.as_deref() == Some(request.as_str()) {
+                    return true;
+                }
+                let before = self.before_native.take().filter(|(kept, _)| *kept == request);
+                if !ah_scenario_format::agent_question::tui::is_claude_transcript_row(&text(
+                    &question.prompt,
+                )) {
+                    return false;
+                }
+                if let Some((_, waiting)) = before {
+                    self.waiting = waiting;
+                }
+                self.dropped_native = Some(request);
+                true
+            }
+            SessionEvent::SessionAwaitingInputKind(kind) => {
+                self.dropped_native.as_deref() == Some(text(&kind.request).as_str())
+            }
+            _ => false,
         }
     }
 
@@ -762,6 +826,9 @@ impl WaitFold {
     fn apply_wait(&mut self, event: &SessionEvent) {
         use ah_agent_activity::SessionState;
         use ah_inbox::InboxItemKind as Kind;
+        if self.drops_native_question(event) {
+            return;
+        }
         if Self::parks(event) {
             self.legacy_state(SessionState::WaitingOnOperator, event.timestamp());
         }
@@ -953,6 +1020,28 @@ impl WaitFold {
         let request_id =
             (!request.is_empty()).then(|| String::from_utf8_lossy(request).into_owned());
         match &mut self.waiting {
+            // A turn that ended after a question the agent drew in its own
+            // terminal says the agent moved on: the question is no longer on
+            // its screen (an agent never ends its turn while its own picker
+            // waits), so the wait is the ended turn from now on, not a
+            // question nobody can answer any more.
+            Some(waiting)
+                if kind == ah_inbox::InboxItemKind::EndedTurn
+                    && waiting.kind == ah_inbox::InboxItemKind::BlockedQuestion
+                    && waiting.request_id.as_deref().is_some_and(is_native_question_request)
+                    && request_id
+                        .as_deref()
+                        .is_some_and(|request| !is_native_question_request(request)) =>
+            {
+                *waiting = Waiting {
+                    kind,
+                    since: at,
+                    question: None,
+                    request_id,
+                    budget: None,
+                    last_message: self.turn_message.clone(),
+                };
+            }
             Some(waiting) => {
                 // A park as specific as the wait, or more, names its request:
                 // a question that arrives while a login is pending leaves the
@@ -1159,7 +1248,19 @@ pub struct InboxTracker {
     /// The login requests credential rotation raised, by request id: the
     /// session and the item each renews ([`crate::login_rotation`]).
     rotation_logins: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    /// The latest question each session's agent asked, by session id: its
+    /// request and its `questionPayload` (`None`: looked up, and the session
+    /// recorded no question event under that request). Kept from the live
+    /// events, so a polled read costs nothing more; read from the session's
+    /// events once, for a live blocking question a restarted server has not
+    /// seen asked ([`Self::question_payload`]).
+    questions: Arc<std::sync::Mutex<HashMap<String, AskedQuestion>>>,
 }
+
+/// A session's latest question for the inbox: its request, and its
+/// `questionPayload` (`None` when the session recorded no question event under
+/// that request).
+type AskedQuestion = (String, Option<ah_rest_api_contract::InboxQuestionPayload>);
 
 /// A session's budget trip as the store published it.
 #[derive(Debug, Clone)]
@@ -1202,6 +1303,15 @@ impl SessionEventObserver for InboxTracker {
                 session_id: session_id.to_string(),
                 trip: trip.clone(),
             });
+        }
+        if let SessionEvent::AgentQuestion(question) = event {
+            self.questions.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+                session_id.to_string(),
+                (
+                    String::from_utf8_lossy(&question.request).into_owned(),
+                    Some(question_payload_of(question)),
+                ),
+            );
         }
         if !WaitFold::is_relevant(event) {
             return;
@@ -1298,6 +1408,49 @@ impl InboxTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(item_id.to_string(), rotation);
         self.changed.notify_waiters();
+    }
+
+    /// The `questionPayload` of the question `session_id`'s agent parked
+    /// under `request`: from the question events this tracker saw, or, for a
+    /// question a running agent is blocked on (`live`) that it did not see
+    /// asked (a restarted server), from the session's events, read once and
+    /// kept. `None` when the session recorded no question under `request`.
+    pub(crate) async fn question_payload(
+        &self,
+        state: &AppState,
+        session_id: &str,
+        request: &str,
+        live: bool,
+    ) -> Option<ah_rest_api_contract::InboxQuestionPayload> {
+        let known = self
+            .questions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .filter(|(asked, _)| asked == request)
+            .map(|(_, payload)| payload.clone());
+        if let Some(payload) = known {
+            return payload;
+        }
+        if !live {
+            return None;
+        }
+        let events = state.session_store.get_session_events(session_id).await.ok()?;
+        let payload = events.iter().rev().find_map(|event| match event {
+            SessionEvent::AgentQuestion(question) if question.request == request.as_bytes() => {
+                Some(question_payload_of(question))
+            }
+            _ => None,
+        });
+        let mut questions = self.questions.lock().unwrap_or_else(|poison| poison.into_inner());
+        // A question asked while the events were read is the newer one.
+        if questions.get(session_id).is_none_or(|(asked, _)| asked == request) {
+            questions.insert(
+                session_id.to_string(),
+                (request.to_string(), payload.clone()),
+            );
+        }
+        payload
     }
 
     /// A tracker with `settings`.
@@ -1572,6 +1725,9 @@ struct ItemContext {
     /// The task of an `async_feedback` item whose request names no session,
     /// and that task's title ([`FeedbackOrigin::Task`]); `None` otherwise.
     task: Option<(String, Option<String>)>,
+    /// The question a `blocked_question` item's agent asked, as its question
+    /// event carried it ([`InboxTracker::question_payload`]).
+    question_payload: Option<ah_rest_api_contract::InboxQuestionPayload>,
 }
 
 /// An item that is not a session's own wait, listed beside it on one of the
@@ -1929,6 +2085,7 @@ fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemConte
         priority,
         entered_at: note.captured_at,
         warmth: None,
+        live_blocking: false,
     };
     let context = ItemContext {
         session: None,
@@ -1952,6 +2109,7 @@ fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemConte
         call: None,
         task: None,
         rotation: None,
+        question_payload: None,
     };
     (candidate, context)
 }
@@ -2088,6 +2246,7 @@ fn caller_call_verdicts(
                 priority: ah_domain_types::SessionPriority::Normal,
                 entered_at: verdict.written_at,
                 warmth: None,
+                live_blocking: false,
             };
             let context = ItemContext {
                 session: None,
@@ -2110,6 +2269,7 @@ fn caller_call_verdicts(
                 }),
                 task: None,
                 rotation: None,
+                question_payload: None,
             };
             (candidate, context)
         })
@@ -2175,6 +2335,7 @@ fn place_feedback_items(
                     call: None,
                     task: None,
                     rotation: None,
+                    question_payload: None,
                 };
                 (
                     format!("{}@{ms}", session.id),
@@ -2201,6 +2362,7 @@ fn place_feedback_items(
                     call: None,
                     task: Some((task_id, title)),
                     rotation: None,
+                    question_payload: None,
                 };
                 (
                     format!("{FEEDBACK_ITEM_PREFIX}{}", item.request_id),
@@ -2217,6 +2379,7 @@ fn place_feedback_items(
             priority,
             entered_at: item.since,
             warmth: None,
+            live_blocking: false,
         });
         contexts.insert(id, context);
     }
@@ -2962,6 +3125,15 @@ async fn rank_waiting_sessions(
         // outcome the item carries.
         let rotation = (waiting.kind == ah_inbox::InboxItemKind::LoginExpired)
             .then(|| state.inbox.rotation_of(&id));
+        // A question a running agent is blocked on leads the order (rule 0);
+        // one parked by an agent that has exited stays listed, below it.
+        let live_blocking = blocks_live(waiting.kind, &session.status);
+        let question_payload = match (waiting.kind, waiting.request_id.as_deref()) {
+            (ah_inbox::InboxItemKind::BlockedQuestion, Some(request)) => {
+                state.inbox.question_payload(state, &session.id, request, live_blocking).await
+            }
+            _ => None,
+        };
         candidates.push(InboxCandidate {
             id: id.clone(),
             session_id: Some(session.id.clone()),
@@ -2969,6 +3141,7 @@ async fn rank_waiting_sessions(
             priority: session.priority,
             entered_at: waiting.since,
             warmth: state.cache_warmth.estimate(&session.id),
+            live_blocking,
         });
         contexts.insert(
             id,
@@ -2995,6 +3168,7 @@ async fn rank_waiting_sessions(
                 call: None,
                 task: None,
                 rotation,
+                question_payload,
             },
         );
     }
@@ -3036,6 +3210,7 @@ async fn rank_waiting_sessions(
                 .agent_stopped()
                 .then(|| state.cache_warmth.estimate(&item.session.id))
                 .flatten(),
+            live_blocking: false,
         });
         contexts.insert(
             id,
@@ -3063,6 +3238,7 @@ async fn rank_waiting_sessions(
                 call: None,
                 task: None,
                 rotation: None,
+                question_payload: None,
             },
         );
     }
@@ -3137,6 +3313,7 @@ fn budget_item(
         priority,
         entered_at: first.waiting.since,
         warmth: state.cache_warmth.estimate(&first.session.id),
+        live_blocking: false,
     };
     let context = ItemContext {
         session: Some(summary(&first.session)),
@@ -3167,6 +3344,7 @@ fn budget_item(
             spend,
         }),
         rotation: None,
+        question_payload: None,
     };
     (candidate, context)
 }
@@ -3339,7 +3517,43 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         last_message: context.last_message,
         manager_disposition: None,
         rotation: context.rotation,
+        blocking_live: item.candidate.live_blocking,
+        question_payload: context.question_payload,
     }
+}
+
+/// Whether an item of `kind` is a question a running agent is blocked on now
+/// (`InboxItem::blocking_live`): a blocked question whose session's agent
+/// process runs. A question parked by an agent that stopped, was
+/// interrupted, or ended stays in the inbox (it outlives the agent), but it
+/// unblocks nothing running until the session is resumed.
+pub(crate) fn blocks_live(
+    kind: ah_inbox::InboxItemKind,
+    status: &ah_rest_api_contract::SessionStatus,
+) -> bool {
+    kind == ah_inbox::InboxItemKind::BlockedQuestion
+        && matches!(status, ah_rest_api_contract::SessionStatus::Running)
+}
+
+/// The inbox's `questionPayload` of the question event `question`.
+pub(crate) fn question_payload_of(
+    question: &ah_rest_api_contract::SessionAgentQuestionEvent,
+) -> ah_rest_api_contract::InboxQuestionPayload {
+    let options: Vec<ah_rest_api_contract::SessionAgentQuestionOption> =
+        serde_json::from_slice(&question.options_json).unwrap_or_default();
+    ah_rest_api_contract::InboxQuestionPayload {
+        kind: question.kind,
+        prompt: String::from_utf8_lossy(&question.prompt).into_owned(),
+        options,
+        multi_select: question.kind == ah_rest_api_contract::SessionAgentQuestionKind::MultiChoice,
+        native: is_native_question_request(&String::from_utf8_lossy(&question.request)),
+    }
+}
+
+/// Whether `request` names a question the agent drew in its own terminal UI
+/// (the recorder's native-TUI park, `<session>:native-question:<n>`).
+pub(crate) fn is_native_question_request(request: &str) -> bool {
+    request.contains(":native-question:")
 }
 
 /// The selector's kind of a served item's kind.
@@ -4092,7 +4306,8 @@ pub(crate) fn merge_fleet_inboxes(
     }
 }
 
-/// § "Order" as a served item shows it: higher effective priority, boosted
+/// § "Order" as a served item shows it: a live blocking question first, then
+/// higher effective priority, boosted
 /// first with the earlier deadline (an open-ended boost after every timed
 /// one), a stopped agent before async feedback, then the older. The stake
 /// (rule 5) is not on the wire.
@@ -4102,8 +4317,9 @@ fn merge_order(a: &InboxItem, b: &InboxItem) -> std::cmp::Ordering {
         (deadline.is_none(), deadline)
     };
     let stopped = |item: &InboxItem| item.kind != InboxItemKind::AsyncFeedback;
-    b.effective_priority
-        .cmp(&a.effective_priority)
+    b.blocking_live
+        .cmp(&a.blocking_live)
+        .then_with(|| b.effective_priority.cmp(&a.effective_priority))
         .then_with(|| b.boost.is_some().cmp(&a.boost.is_some()))
         .then_with(|| {
             if a.boost.is_some() && b.boost.is_some() {

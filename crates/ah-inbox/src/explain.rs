@@ -26,7 +26,15 @@ pub fn explanation(item: &RankedItem, now: DateTime<Utc>) -> String {
     if item.candidate.kind.awaits_no_agent() {
         return format!("waiting {}", span(now - item.candidate.entered_at));
     }
-    let mut line = format!("{} priority", capitalized(item.candidate.priority.as_str()));
+    let mut line = String::new();
+    if item.candidate.live_blocking {
+        // Why it leads the order whatever its level (rule 0).
+        line.push_str("Running agent blocked on it · ");
+    }
+    line.push_str(&format!(
+        "{} priority",
+        capitalized(item.candidate.priority.as_str())
+    ));
     if item.raised() {
         line.push_str(", raised");
     }

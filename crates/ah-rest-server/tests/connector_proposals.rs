@@ -2999,10 +2999,23 @@ async fn the_webui_credentials_decide_a_proposal_and_the_cookie_needs_the_csrf_p
                 reqwest::StatusCode::FORBIDDEN,
                 "{label} {verdict} must be refused: {body}"
             );
-            assert!(
-                body.contains("ah_ui_session") && body.contains("X-AH-Requested-With: webui"),
-                "{label} {verdict}: the refusal names the cookie and the rule: {body}"
-            );
+            // A request a browser marks cross-site or same-site is refused
+            // before the route by the server's Origin check (its own problem
+            // type); the route's refusal names the cookie and its rule.
+            let marked_by_another_site = headers.iter().any(|(name, value)| {
+                *name == "sec-fetch-site" && matches!(*value, "cross-site" | "same-site")
+            });
+            if marked_by_another_site {
+                assert!(
+                    body.contains("errors/cross-origin-request"),
+                    "{label} {verdict}: refused by the Origin check: {body}"
+                );
+            } else {
+                assert!(
+                    body.contains("ah_ui_session") && body.contains("X-AH-Requested-With: webui"),
+                    "{label} {verdict}: the refusal names the cookie and the rule: {body}"
+                );
+            }
         }
     }
     let other_refusals: Vec<(&str, Vec<(&str, &str)>)> = vec![

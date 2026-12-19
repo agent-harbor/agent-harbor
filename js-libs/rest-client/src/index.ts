@@ -178,6 +178,11 @@ export type {
   RecordingFinalizeResponse,
   // Event types
   SessionEvent,
+  SessionAntiHaltingEvent,
+  SessionCommandHandedToPersonEvent,
+  SessionCommandReturnedEvent,
+  SessionSubprocessInfo,
+  SessionSubprocessesResponse,
   SessionPreventedHaltsEvent,
   SessionPreventedHaltLeafCount,
   StatusEvent,

@@ -1659,7 +1659,7 @@
 
 *** Deliverables
     - [X] Policy: metacraft-dev-guidelines =policies/environment-domains-and-dev-certificates.md= § 2.1 and § 4 admit home-network host leaves (974bbe4).
-    - [ ] Minting tool: devops-modules host rows with IP SANs, exact SAN verification (metacraft-labs/devops-modules#806).
+    - [X] Minting tool: devops-modules host rows with IP SANs, exact SAN verification (metacraft-labs/devops-modules#806, merged 2026-11-05).
     - [ ] Infra: the devops-modules pin with that tool; a host row for =macbook-2012.home.arpa= with its home and NetBird addresses; per-row key recipients and install targets, so the key reaches only macbook-2012 and only nginx reads it; nginx on 443 with the 80 redirect; the firewall on the home and NetBird interfaces.
     - [ ] The re-mint with the root key, run by the operator, and the minted certificate and sealed key committed.
     - [ ] Trust: the development root in the system store of every host that reaches the hub.

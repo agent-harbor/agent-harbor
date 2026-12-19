@@ -134,6 +134,8 @@ interface Ctx {
   /** The text a row's file-path links index into, and the links (link_spans). */
   linked?: ((item: FeedItem) => LinkedText | undefined) | undefined;
   onOpenFileLink?: OpenFileLinkHandler | undefined;
+  renderSubprocessTerminal?: ((item: FeedItem) => JSX.Element | undefined) | undefined;
+  onInspectAntiHalting?: ((item: FeedItem) => void) | undefined;
 }
 
 // =============================================================================
@@ -148,6 +150,7 @@ const WORK_KINDS = new Set([
   'summary',
   'thought',
   'subagent',
+  'anti-halting',
   'technical',
 ]);
 
@@ -836,6 +839,9 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
       </Match>
       <Match when={props.item.kind === 'subagent'}>
         <SubagentRow item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'anti-halting'}>
+        <AntiHaltingRow item={props.item} ctx={props.ctx} />
       </Match>
       <Match when={props.item.kind === 'hidden'}>
         <HiddenDivider item={props.item} ctx={props.ctx} />
@@ -1733,6 +1739,404 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
   );
 }
 
+function antiHaltingBadgeLabel(
+  kind: string,
+  classification: string,
+  ptyAttachable: boolean,
+): string {
+  if (ptyAttachable || kind === 'interactive_backgrounded' || kind === 'command_handed_to_person') {
+    return format(t({ ctx: 'anti-halting event badge' })`Interactive PTY`);
+  }
+  if (kind === 'command_returned')
+    return format(t({ ctx: 'anti-halting event badge' })`PTY returned`);
+  if (kind === 'timeout_extended' || classification === 'legitimate_progress') {
+    return format(t({ ctx: 'anti-halting event badge' })`Timeout extended`);
+  }
+  if (kind === 'resume_confirmed') return format(t({ ctx: 'anti-halting event badge' })`Resumed`);
+  if (kind === 'process_terminated')
+    return format(t({ ctx: 'anti-halting event badge' })`Terminated`);
+  if (kind === 'loop_detected')
+    return format(t({ ctx: 'anti-halting event badge' })`Loop detected`);
+  if (kind === 'loop_cleared' || kind === 'stall_cleared') {
+    return format(t({ ctx: 'anti-halting event badge' })`Cleared`);
+  }
+  if (kind === 'stall_detected')
+    return format(t({ ctx: 'anti-halting event badge' })`Thinking stall`);
+  if (kind === 'output_truncated')
+    return format(t({ ctx: 'anti-halting event badge' })`Output capped`);
+  if (kind === 'feedback_generated')
+    return format(t({ ctx: 'anti-halting event badge' })`Feedback`);
+  if (kind === 'diagnostic_started')
+    return format(t({ ctx: 'anti-halting event badge' })`Diagnosing`);
+  if (classification === 'deadlock')
+    return format(t({ ctx: 'anti-halting event badge' })`Deadlock`);
+  if (classification === 'busy_loop')
+    return format(t({ ctx: 'anti-halting event badge' })`Busy loop`);
+  if (classification === 'network')
+    return format(t({ ctx: 'anti-halting event badge' })`Network wait`);
+  if (classification === 'waiting_for_event') {
+    return format(t({ ctx: 'anti-halting event badge' })`Waiting`);
+  }
+  if (classification === 'interactive') {
+    return format(t({ ctx: 'anti-halting event badge' })`Interactive`);
+  }
+  return format(t({ ctx: 'anti-halting event badge' })`Anti-Halt`);
+}
+
+function antiHaltingClassificationLabel(classification: string): string {
+  switch (classification) {
+    case 'interactive':
+      return format(t({ ctx: 'anti-halting classification' })`Interactive prompt`);
+    case 'deadlock':
+      return format(t({ ctx: 'anti-halting classification' })`Deadlock / contention`);
+    case 'waiting_for_event':
+      return format(t({ ctx: 'anti-halting classification' })`Waiting for event`);
+    case 'busy_loop':
+      return format(t({ ctx: 'anti-halting classification' })`Busy loop`);
+    case 'network':
+      return format(t({ ctx: 'anti-halting classification' })`Network wait`);
+    case 'file_io':
+      return format(t({ ctx: 'anti-halting classification' })`File I/O wait`);
+    case 'resource_wait':
+      return format(t({ ctx: 'anti-halting classification' })`Resource wait`);
+    case 'legitimate_progress':
+      return format(t({ ctx: 'anti-halting classification' })`Legitimate progress`);
+    case 'command_loop':
+      return format(t({ ctx: 'anti-halting classification' })`Command loop`);
+    case 'analysis_paralysis':
+      return format(t({ ctx: 'anti-halting classification' })`Analysis paralysis`);
+    default:
+      return classification || format(t({ ctx: 'anti-halting classification' })`Unknown`);
+  }
+}
+
+function antiHaltingActionLabel(action: string): string {
+  switch (action) {
+    case 'backgrounded_interactive_pty':
+    case 'interactive_backgrounded':
+      return format(t({ ctx: 'anti-halting recovery action' })`Backgrounded to interactive PTY`);
+    case 'timeout_extended':
+      return format(t({ ctx: 'anti-halting recovery action' })`Extended timeout`);
+    case 'process_terminated':
+      return format(t({ ctx: 'anti-halting recovery action' })`Terminated process`);
+    case 'feedback_injected':
+      return format(t({ ctx: 'anti-halting recovery action' })`Injected agent feedback`);
+    case 'notified_monitor':
+      return format(t({ ctx: 'anti-halting recovery action' })`Notified agent monitor`);
+    case 'output_truncated':
+      return format(t({ ctx: 'anti-halting recovery action' })`Truncated output`);
+    case 'resumed':
+    case 'resume_confirmed':
+      return format(t({ ctx: 'anti-halting recovery action' })`Forward progress resumed`);
+    case 'handed_back':
+      return format(t({ ctx: 'anti-halting recovery action' })`Handed back to agent`);
+    case 'exited':
+      return format(t({ ctx: 'anti-halting recovery action' })`Subprocess exited`);
+    case 'killed':
+      return format(t({ ctx: 'anti-halting recovery action' })`Terminated by operator`);
+    case 'cleared':
+      return format(t({ ctx: 'anti-halting recovery action' })`Condition cleared`);
+    default:
+      return action;
+  }
+}
+
+function renderInlineCode(text: string): JSX.Element {
+  const parts = text.split(/(`[^`]+`)/g);
+  return (
+    <>
+      {parts.map(segment =>
+        segment.startsWith('`') && segment.endsWith('`') && segment.length > 2 ? (
+          <code class="af-ah-inline-code">{segment.slice(1, -1)}</code>
+        ) : (
+          segment
+        ),
+      )}
+    </>
+  );
+}
+
+function returnedBannerText(
+  outcome: 'handed_back' | 'exited' | 'killed',
+  exitStatus?: number,
+): string {
+  if (outcome === 'exited' && exitStatus !== undefined) {
+    const status = exitLabel(exitStatus);
+    return format(
+      t({
+        comment: 'status: formatted exit label such as exit 0',
+      })`Subprocess completed (${status}) — agent resumed`,
+    );
+  }
+  if (outcome === 'killed') {
+    return format(t`Subprocess terminated by operator`);
+  }
+  return format(t`Subprocess handed back to agent`);
+}
+
+/**
+ * Native expandable Anti-Halting work row in the session feed: matches the
+ * exact 24 px work-line grammar of tool/command rows at rest, and expands
+ * in-place to show classification, diagnostic evidence, agent feedback, and
+ * (when live) an interactive subprocess `<TerminalPanel>`.
+ */
+function AntiHaltingRow(props: { item: FeedItem; ctx: Ctx }) {
+  const item = () => props.item;
+  const ah = () => item().antiHalting;
+  const open = () => props.ctx.expansion.isExpanded(item().id);
+  const tone = () => ah()?.severity ?? 'info';
+  const badge = () => {
+    const info = ah();
+    if (!info) return format(t({ ctx: 'anti-halting event badge' })`Anti-Halt`);
+    if (info.returnedOutcome && info.eventKind === 'interactive_backgrounded') {
+      return info.returnedOutcome === 'killed'
+        ? format(t({ ctx: 'anti-halting event badge' })`PTY killed`)
+        : format(t({ ctx: 'anti-halting event badge' })`PTY done`);
+    }
+    return antiHaltingBadgeLabel(info.eventKind, info.classification, info.ptyAttachable);
+  };
+  const primaryText = () => {
+    const info = ah();
+    if (!info) return item().subject || item().title;
+    return info.command || info.summary || item().title;
+  };
+  const rightParts = (): Part[] => {
+    const info = ah();
+    if (!info) return [];
+    const parts: Part[] = [];
+    if (info.ptyAttachable) {
+      parts.push({
+        text: format(t({ ctx: 'live subprocess terminal status' })`PTY live`),
+        cls: 'af-warn',
+      });
+    } else if (info.returnedOutcome) {
+      parts.push({
+        text:
+          info.returnedOutcome === 'exited' && info.returnedExitStatus !== undefined
+            ? exitLabel(info.returnedExitStatus)
+            : antiHaltingActionLabel(info.returnedOutcome),
+        cls: info.returnedOutcome === 'killed' ? 'af-fail' : undefined,
+      });
+    } else if (info.eventKind === 'resume_confirmed') {
+      parts.push({ text: format(t({ ctx: 'anti-halting short status' })`Recovered`) });
+    } else if (info.recoveryAction && info.recoveryAction !== 'timeout_extended') {
+      const compactAction =
+        info.recoveryAction === 'process_terminated'
+          ? format(t({ ctx: 'anti-halting short status' })`Terminated`)
+          : antiHaltingActionLabel(info.recoveryAction);
+      parts.push({
+        text: compactAction,
+        cls: info.severity === 'danger' ? 'af-fail' : undefined,
+      });
+    }
+    if (info.confidencePct !== undefined && info.confidencePct > 0) {
+      parts.push({ text: `${info.confidencePct}%` });
+    }
+    if (info.diagnosticLevel) {
+      parts.push({ text: info.diagnosticLevel });
+    }
+    return parts;
+  };
+  const hasSubstantialEvidence = () => {
+    const info = ah();
+    if (!info) return false;
+    return Boolean(
+      info.ptyAttachable ||
+        (info.evidence?.processTree && info.evidence.processTree.length > 0) ||
+        info.evidence?.bundlePath ||
+        (info.evidence?.stdoutTail && info.evidence.stdoutTail.length > 4),
+    );
+  };
+  const wasInteractive = () => {
+    const info = ah();
+    return Boolean(
+      info &&
+        (info.ptyAttachable ||
+          info.eventKind === 'interactive_backgrounded' ||
+          info.eventKind === 'command_handed_to_person'),
+    );
+  };
+  return (
+    <div
+      class="af-card"
+      data-anti-halting-row
+      data-anti-halting-kind={ah()?.eventKind}
+      data-anti-halting-pty={
+        ah()?.ptyAttachable ? 'live' : ah()?.returnedOutcome ? 'done' : undefined
+      }
+    >
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={
+          <span class="af-ah-shield" data-tone={tone()} aria-hidden="true">
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            </svg>
+          </span>
+        }
+        right={<Detail parts={rightParts()} />}
+      >
+        <span class="af-ah-badge" data-tone={tone()}>
+          {badge()}
+        </span>
+        <Subject
+          text={primaryText()}
+          title={ah()?.command ? `${ah()!.command}\n${ah()!.summary}` : primaryText()}
+          mono={Boolean(ah()?.command)}
+        />
+      </Line>
+      <Show when={open() && ah()}>
+        {info => (
+          <div class="af-ah-body" data-testid="anti-halting-expanded">
+            <Show when={info().summary && info().summary !== primaryText()}>
+              <p class="af-ah-summary">{info().summary}</p>
+            </Show>
+            <div class="af-ah-grid">
+              <Show when={info().classification}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Classification`)}</span>
+                  <span class="af-ah-v">
+                    {antiHaltingClassificationLabel(info().classification)}
+                    {info().confidencePct !== undefined && info().confidencePct! > 0
+                      ? ` (${info().confidencePct}%)`
+                      : ''}
+                  </span>
+                </div>
+              </Show>
+              <Show when={info().diagnosticLevel}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Diagnostic level`)}</span>
+                  <span class="af-ah-v" data-mono>
+                    {info().diagnosticLevel}
+                  </span>
+                </div>
+              </Show>
+              <Show when={info().recoveryAction}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Recovery action`)}</span>
+                  <span class="af-ah-v">{antiHaltingActionLabel(info().recoveryAction!)}</span>
+                </div>
+              </Show>
+              <Show when={info().pid !== undefined || info().commandId}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Process`)}</span>
+                  <span class="af-ah-v" data-mono>
+                    {[info().pid !== undefined ? `PID ${info().pid}` : '', info().commandId ?? '']
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+              </Show>
+            </div>
+            <Show when={info().evidence?.blockedState}>
+              <div class="af-ah-note">
+                <span class="af-ah-section-title">{format(t`Diagnostic evidence`)}</span>
+                <span class="af-ah-note-text">{info().evidence!.blockedState}</span>
+              </div>
+            </Show>
+            <Show when={info().evidence?.levels && info().evidence!.levels!.length > 0}>
+              <div class="af-ah-section">
+                <span class="af-ah-section-title">{format(t`Escalation ladder`)}</span>
+                <pre class="af-ah-pre">{info().evidence!.levels!.join('\n')}</pre>
+              </div>
+            </Show>
+            <Show
+              when={
+                info().evidence?.stdoutTail &&
+                info().evidence!.stdoutTail!.length > 0 &&
+                !wasInteractive()
+              }
+            >
+              <div class="af-ah-section">
+                <span class="af-ah-section-title">{format(t`Recent output`)}</span>
+                <pre class="af-ah-pre">{info().evidence!.stdoutTail!.join('\n')}</pre>
+              </div>
+            </Show>
+            <Show when={info().evidence?.processTree && info().evidence!.processTree!.length > 0}>
+              <div class="af-ah-section">
+                <div class="af-ah-section-head">
+                  <span class="af-ah-section-title">{format(t`Process tree`)}</span>
+                  <Show when={props.ctx.onInspectAntiHalting && hasSubstantialEvidence()}>
+                    <button
+                      type="button"
+                      class="af-ah-inspect-btn"
+                      data-testid="anti-halting-inspect-sidebar"
+                      onClick={e => {
+                        e.stopPropagation();
+                        props.ctx.onInspectAntiHalting?.(item());
+                      }}
+                    >
+                      {format(t`Inspect in sidebar`)}
+                    </button>
+                  </Show>
+                </div>
+                <pre class="af-ah-pre">{info().evidence!.processTree!.slice(0, 6).join('\n')}</pre>
+              </div>
+            </Show>
+            <Show when={info().feedback}>
+              <div class="af-ah-section">
+                <span class="af-ah-section-title">{format(t`Feedback delivered to agent`)}</span>
+                <p class="af-ah-feedback">{renderInlineCode(info().feedback!)}</p>
+              </div>
+            </Show>
+            <Show when={info().returnedOutcome && wasInteractive()}>
+              <div
+                class="af-ah-returned-banner"
+                data-tone={info().returnedOutcome === 'killed' ? 'danger' : 'success'}
+                data-testid="anti-halting-returned-banner"
+              >
+                {returnedBannerText(info().returnedOutcome!, info().returnedExitStatus)}
+              </div>
+            </Show>
+            <Show
+              when={
+                (info().ptyAttachable || (wasInteractive() && info().returnedOutcome)) &&
+                props.ctx.renderSubprocessTerminal
+              }
+            >
+              {render => (
+                <div class="af-ah-terminal-slot" data-testid="anti-halting-subprocess-terminal">
+                  <div class="af-ah-section-head">
+                    <span class="af-ah-section-title">
+                      {info().ptyAttachable
+                        ? format(t`Live interactive subprocess terminal`)
+                        : format(t`Interactive subprocess terminal`)}
+                    </span>
+                    <Show when={props.ctx.onInspectAntiHalting}>
+                      <button
+                        type="button"
+                        class="af-ah-inspect-btn"
+                        data-testid="anti-halting-open-terminal-sidebar"
+                        onClick={e => {
+                          e.stopPropagation();
+                          props.ctx.onInspectAntiHalting?.(item());
+                        }}
+                      >
+                        {format(t`Open in sidebar`)}
+                      </button>
+                    </Show>
+                  </div>
+                  {render()(item())}
+                </div>
+              )}
+            </Show>
+          </div>
+        )}
+      </Show>
+    </div>
+  );
+}
+
 /** An answer's accessible name: who answered, then the answer. */
 function answerLabel(author: FeedItem['author'], answer: string): string {
   if (author.role === 'self') {
@@ -2173,6 +2577,9 @@ function rowSignature(item: FeedItem): string {
     item.showMark,
     item.model?.id ?? '',
     item.question ? `${item.question.answered}|${item.question.answerItemId ?? ''}` : '',
+    item.antiHalting
+      ? `${item.antiHalting.ptyAttachable}|${item.antiHalting.returnedOutcome ?? ''}|${item.antiHalting.returnedExitStatus ?? ''}|${item.antiHalting.severity}`
+      : '',
     item.pipeline?.stages.map(stage => `${stage.status}:${stage.outputBytes}`).join(',') ?? '',
     groupKindsOf(item)?.join(',') ?? '',
     executiveOf(item)?.markdown ?? '',
@@ -2343,6 +2750,12 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     },
     get onOpenFileLink() {
       return props.onOpenFileLink;
+    },
+    get renderSubprocessTerminal() {
+      return props.renderSubprocessTerminal;
+    },
+    get onInspectAntiHalting() {
+      return props.onInspectAntiHalting;
     },
     actions,
   };

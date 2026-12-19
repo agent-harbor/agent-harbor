@@ -25,7 +25,8 @@ export function hasOpenContent(item: FeedItem): boolean {
     (item.command ?? '').includes('\n') ||
     // FST-B-44: a sub-agent opens to its prompt and its whole response.
     (item.subagentPrompt ?? '') !== '' ||
-    item.kind === 'question'
+    item.kind === 'question' ||
+    item.kind === 'anti-halting'
   );
 }
 
