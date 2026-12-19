@@ -22,7 +22,9 @@
 //! version in the survey) and ZCode (never run: running it opens its desktop
 //! application, so its launch has no version) are `Any`; the GUI
 //! launchers' `commands` and `rules` hold from the release SAC-M9 measured
-//! (the Antigravity GUI's from 2.39.0, the Cursor GUI's from 3.35.4), and
+//! (the Antigravity GUI's `commands` from 2.39.0 and `rules` from 2.41.1,
+//! the first release all four rule triggers were observed on; the Cursor
+//! GUI's from 3.35.4), and
 //! their other records are `Any`: the Antigravity GUI's session settings
 //! `unsupported` (the launcher starts the one shared application with no
 //! setting of the session's), the rest `unverified`. The `skills` and `mcp-servers`
@@ -51,11 +53,11 @@ use ah_domain_types::AgentSoftware as A;
 use super::capabilities::VersionScope;
 use super::config_facet::ConfigSupport::{Partial, Supported, Unsupported, Unverified};
 use super::config_facet::{
-    ANTIGRAVITY_GUI_LAUNCHER, ANTIGRAVITY_GUI_MEASURED_VERSION,
-    ANTIGRAVITY_GUI_NO_SESSION_SETTINGS, ANTIGRAVITY_GUI_NOT_MEASURED, AgentsMdStep, Basis,
-    CURSOR_GUI_EARLIER_RELEASE, CURSOR_GUI_MEASURED_VERSION, CURSOR_GUI_NOT_MEASURED_KEY,
-    ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS, NativeForm, RuleFile,
-    ValueMapping, Via, measured_sac_m9, measured_sac_m9_cursor,
+    ANTIGRAVITY_GUI_LAUNCHER, ANTIGRAVITY_GUI_NO_SESSION_SETTINGS, ANTIGRAVITY_GUI_NOT_MEASURED,
+    ANTIGRAVITY_GUI_RULES_VERSION, AgentsMdStep, Basis, CURSOR_GUI_EARLIER_RELEASE,
+    CURSOR_GUI_MEASURED_VERSION, CURSOR_GUI_NOT_MEASURED_KEY, ConfigFacetEntry, ConfigSupport,
+    HookDialect, HookRegistration, NO_PATHS, NativeForm, RuleFile, ValueMapping, Via,
+    measured_sac_m9, measured_sac_m9_cursor,
 };
 
 /// The facet keys, relative to `agent-config.` (the `<agent>` keys are
@@ -123,7 +125,8 @@ pub const UI_STATUS_LINE: &str = "ui.status-line";
 /// The version each launcher agent's records were seeded at: the version the
 /// survey measured or read, for the Cursor GUI the version its skill and MCP
 /// facets were verified on (its other records are `Any`), for the Antigravity
-/// GUI the release SAC-M9 measured, and `None`
+/// GUI the release SAC-M9 measured both its commands and its rules on
+/// (`ANTIGRAVITY_GUI_RULES_VERSION`), and `None`
 /// where every record is `Any`.
 /// `sac_m10_facet_entry_for_every_agent_and_concept` reads every key at it.
 pub const SEEDED_VERSIONS: &[(A, Option<&str>)] = &[
@@ -142,7 +145,7 @@ pub const SEEDED_VERSIONS: &[(A, Option<&str>)] = &[
     (A::Zcode, None),
     (A::MinimaxCode, Some("0.7.6")),
     (A::AntiGravity, Some("1.5.5")),
-    (A::Antigravity, Some("2.39.0")),
+    (A::Antigravity, Some(ANTIGRAVITY_GUI_RULES_VERSION)),
 ];
 
 // The version scope of each agent's records.
@@ -218,7 +221,8 @@ const UI_SECTION: Basis =
     documented("specs/Shared-Agent-Configuration/Session-Settings.md § Terminal presentation");
 const GUI_UNMEASURED_BASIS: Basis = documented(
     "specs/Shared-Agent-Configuration/ (SAC-M9 measured the GUI launchers' commands and rules \
-     only: the Antigravity GUI from 2.39.0, the Cursor GUI from 3.35.4)",
+     only: the Antigravity GUI's commands from 2.39.0 and rules from 2.41.1, the Cursor GUI's \
+     from 3.35.4)",
 );
 
 /// A hook record measured on `version`: `record` names the observations
@@ -968,7 +972,9 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     // names: `always_on` on 2.39.0, and `always_on`, `glob` (with its
     // anchored `globs`), `model_decision` and `manual` on 2.41.1
     // (sac_m9_gui_launchers_rule3_delivery); 2.39.0's bundled
-    // `migrate-agent-settings` skill documents the same four triggers.
+    // `migrate-agent-settings` skill documents the same four triggers, but
+    // only `always_on` was observed there, so the record holds from 2.41.1
+    // (`ANTIGRAVITY_GUI_RULES_VERSION`).
     // 2.41.1 also loads `$HOME/.gemini/config/rules/<name>.md` with the same
     // triggers (user global scope; SAC-M9, 2026-12-17): the launcher's rule 2
     // when the application instance runs with the session's own home. `ah
@@ -977,10 +983,10 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     // workspace (`ah_agents::agent_config::delivery::launch_home`).
     r(
         A::Antigravity,
-        VersionScope::From(ANTIGRAVITY_GUI_MEASURED_VERSION),
+        VersionScope::From(ANTIGRAVITY_GUI_RULES_VERSION),
         RULES,
         Supported,
-        measured_sac_m9(ANTIGRAVITY_GUI_MEASURED_VERSION),
+        measured_sac_m9(ANTIGRAVITY_GUI_RULES_VERSION),
     )
     .form(rule(RuleFile::AntigravityRule))
     .features(&[
@@ -993,7 +999,10 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         RULES,
-        Unverified("not measured: Antigravity GUI releases before 2.39.0 were not measured"),
+        Unverified(
+            "not measured: the Antigravity GUI loaded rules of all four triggers from 2.41.1 \
+             (2.39.0 was observed with always_on only; earlier releases were not measured)",
+        ),
         GUI_UNMEASURED_BASIS,
     ),
     // ---- skills

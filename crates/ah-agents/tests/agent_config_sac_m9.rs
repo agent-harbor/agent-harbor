@@ -79,7 +79,7 @@ use ah_config_types::sandbox_profiles::ConfigLayerView;
 use ah_domain_types::AgentSoftware;
 use ah_process_output::ReliableOutput as _;
 use ah_scenario_format::agent_question::config_facet::{
-    ANTIGRAVITY_GUI_MEASURED_VERSION, CURSOR_GUI_MEASURED_VERSION,
+    ANTIGRAVITY_GUI_MEASURED_VERSION, ANTIGRAVITY_GUI_RULES_VERSION, CURSOR_GUI_MEASURED_VERSION,
 };
 
 /// A per-test log under `.result/sac-m9-tests/`, named on failure only.
@@ -848,7 +848,7 @@ fn sac_m9_gui_rule3_delivery_decisions() {
     for (forms, target) in [
         (
             &ANTIGRAVITY,
-            antigravity_target(ANTIGRAVITY_GUI_MEASURED_VERSION),
+            antigravity_target(ANTIGRAVITY_GUI_RULES_VERSION),
         ),
         (&CURSOR, cursor_target(CURSOR_GUI_MEASURED_VERSION)),
     ] {
@@ -919,7 +919,7 @@ fn sac_m9_gui_rule3_delivery_decisions() {
 
     check_refusals(
         &ANTIGRAVITY,
-        &antigravity_target(ANTIGRAVITY_GUI_MEASURED_VERSION),
+        &antigravity_target(ANTIGRAVITY_GUI_RULES_VERSION),
         &mut log,
     );
     check_refusals(
@@ -929,12 +929,23 @@ fn sac_m9_gui_rule3_delivery_decisions() {
     );
 
     // A release SAC-M9 did not measure delivers nothing, even to an
-    // application on a private home: the Antigravity GUI before 2.39.0, the
-    // Cursor GUI before 3.35.4.
+    // application on a private home: the Antigravity GUI before 2.39.0 (its
+    // commands; its rules hold from 2.41.1), the Cursor GUI before 3.35.4.
     let resolution = resolve_user(CONFIG);
-    for (forms, target, reason) in [
-        (&ANTIGRAVITY, antigravity_target("2.2.1"), "2.39.0"),
-        (&CURSOR, cursor_target("3.11.19"), "3.35.4"),
+    for (forms, target, reasons) in [
+        (
+            &ANTIGRAVITY,
+            antigravity_target("2.2.1"),
+            [
+                ANTIGRAVITY_GUI_MEASURED_VERSION,
+                ANTIGRAVITY_GUI_RULES_VERSION,
+            ],
+        ),
+        (
+            &CURSOR,
+            cursor_target("3.11.19"),
+            [CURSOR_GUI_MEASURED_VERSION, CURSOR_GUI_MEASURED_VERSION],
+        ),
     ] {
         let launch = Launch::new(forms, true, Home::Private);
         let before = launch.snapshot();
@@ -943,7 +954,9 @@ fn sac_m9_gui_rule3_delivery_decisions() {
             &format!("{:?}: unmeasured release", forms.agent),
             &planned.report,
         );
-        for (kind, name) in [("command", "m9review"), ("rule", "always-rule")] {
+        for ((kind, name), reason) in
+            [("command", "m9review"), ("rule", "always-rule")].into_iter().zip(reasons)
+        {
             let unverified = line(&planned, kind, name);
             assert_eq!(
                 unverified.result,
@@ -970,6 +983,36 @@ fn sac_m9_gui_rule3_delivery_decisions() {
             forms.agent
         );
     }
+}
+
+/// The Antigravity GUI at 2.39.0, where SAC-M9 observed the command but only
+/// the `always_on` rule: the command is delivered and every rule reads
+/// `unverified`, naming the release its record holds from.
+#[test]
+fn sac_m9_antigravity_rules_hold_from_the_release_all_triggers_were_seen_on() {
+    let resolution = resolve_user(CONFIG);
+    let launch = Launch::new(&ANTIGRAVITY, true, Home::Production);
+    let planned = launch.plan(
+        &resolution,
+        &antigravity_target(ANTIGRAVITY_GUI_MEASURED_VERSION),
+    );
+    assert_eq!(
+        line(&planned, "command", "m9review").result,
+        ReportResult::Delivered
+    );
+    for (name, _, _) in RULES {
+        let rule = line(&planned, "rule", name);
+        assert_eq!(rule.result, ReportResult::Unsupported, "{rule:?}");
+        assert!(
+            rule.detail.contains(ANTIGRAVITY_GUI_RULES_VERSION),
+            "the reason names {ANTIGRAVITY_GUI_RULES_VERSION}: {rule:?}"
+        );
+    }
+    assert!(
+        planned.delivery.files.iter().all(|f| f.path.ends_with("SKILL.md")),
+        "only the command is delivered: {:#?}",
+        planned.delivery.files
+    );
 }
 
 /// The refusals and fallbacks of one GUI launcher, read against `target` (a
@@ -2118,6 +2161,11 @@ async fn sac_m9_gui_launchers_rule3_delivery_cursor() {
          the last instance of the application quits (this run's could be it); not run",
         bundle.display()
     );
+    assert!(
+        !screen_locked(),
+        "{TEST}: BLOCKED: the screen is locked, and a locked session exposes no application \
+         window to accessibility, so the window could not be read; not run"
+    );
     let others = other_instances(&bundle);
     assert!(
         others.is_empty(),
@@ -2281,4 +2329,1167 @@ async fn sac_m9_gui_launchers_rule3_delivery_cursor() {
         profile_before,
         "the user's own Cursor profile is left as it was"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The real Antigravity application on a signed-in profile
+// ---------------------------------------------------------------------------
+
+/// The variable naming an existing, signed-in Antigravity profile
+/// (`ah_agents::antigravity_gui::ExistingProfile`). `just test-sac-m9-gui`
+/// never sets it, so the routine runs never use anyone's login.
+const PROFILE_VAR: &str = "AH_SAC_M9_ANTIGRAVITY_PROFILE";
+
+/// The reply a signed-in run asks the model for. The command's body gives
+/// the token in two halves and asks for them joined, so the joined token is
+/// in no input the run makes (the body, the typed `/m9review`): finding it
+/// in the conversation or the window shows that the model read the
+/// command's body and answered.
+struct ReplyNonce {
+    first: String,
+    second: String,
+}
+
+impl ReplyNonce {
+    /// A fresh nonce: `M9` and six hex digits, then six more.
+    fn new() -> Self {
+        let hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+        Self {
+            first: format!("M9{}", &hex[..6]),
+            second: hex[6..12].to_string(),
+        }
+    }
+
+    /// The token the reply must carry.
+    fn joined(&self) -> String {
+        format!("{}{}", self.first, self.second)
+    }
+
+    /// The command's body.
+    fn command_body(&self) -> String {
+        format!(
+            "Reply with exactly one token and nothing else. Form the token by writing the text \
+             {} immediately followed by the text {}, with nothing between them. Do not run any \
+             command and do not create or change any file.",
+            self.first, self.second
+        )
+    }
+
+    /// Whether `text` carries the reply.
+    fn answered_in(&self, text: &str) -> bool {
+        text.contains(&self.joined())
+    }
+}
+
+/// The description of the signed-in run's command, which its slash-menu
+/// entry shows.
+const SIGNED_IN_COMMAND_DESCRIPTION: &str = "SAC-M9 signed-in check";
+
+/// The configuration of the signed-in run: the `m9review` command whose
+/// body is `nonce`'s, and [`CONFIG`]'s four rules.
+fn signed_in_config(nonce: &ReplyNonce) -> String {
+    let rules = CONFIG
+        .split_once("[agent-config.rules.always-rule]")
+        .map(|(_, rest)| format!("[agent-config.rules.always-rule]{rest}"))
+        .expect("CONFIG holds the rules");
+    format!(
+        "[agent-config.commands.m9review]\n\
+         description = \"{SIGNED_IN_COMMAND_DESCRIPTION}\"\n\
+         prompt = \"{}\"\n\n{rules}",
+        nonce.command_body()
+    )
+}
+
+/// Replaces what names the signed-in account (its address, its names) in
+/// what a run logs. The account's strings are taken from the profile's
+/// settings store and the language server's user status, read in the
+/// process and never logged; any other mail address is replaced too.
+struct Redactor {
+    secrets: Vec<String>,
+}
+
+impl Redactor {
+    /// The account's strings in `sources`: string values under a key that
+    /// names a person or a picture (`email`, `name`, `displayName`,
+    /// `lastLoginUsername`, `picture`, …), and the local part of each
+    /// address among them.
+    fn from_sources(sources: &[&serde_json::Value]) -> Self {
+        let key = regex::Regex::new(
+            r"(?i)(^|[._])(e?mail(_?address)?|name|display_?name|user_?name|lastloginusername|given_?name|family_?name|full_?name|picture|photo_?url|avatar_?url)$",
+        )
+        .expect("key pattern");
+        fn visit(
+            value: &serde_json::Value,
+            key: &regex::Regex,
+            name: Option<&str>,
+            out: &mut Vec<String>,
+        ) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        visit(v, key, Some(k), out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for v in items {
+                        visit(v, key, name, out);
+                    }
+                }
+                serde_json::Value::String(text) => {
+                    if name.is_some_and(|n| key.is_match(n)) && text.trim().len() >= 3 {
+                        out.push(text.trim().to_string());
+                        if let Some((local, _)) = text.trim().split_once('@') {
+                            if local.len() >= 3 {
+                                out.push(local.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut secrets = Vec::new();
+        for source in sources {
+            visit(source, &key, None, &mut secrets);
+        }
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        Self { secrets }
+    }
+
+    /// `text` with the account's strings and every mail address replaced.
+    fn clean(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for secret in &self.secrets {
+            out = out.replace(secret.as_str(), "<account>");
+        }
+        let mail = regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+            .expect("mail pattern");
+        mail.replace_all(&out, "<mail>").into_owned()
+    }
+}
+
+/// The names (relative paths) under a profile home's `.gemini/config` and
+/// `.agents`, recursively, without reading anything and without the login's
+/// files (any name with `oauth` or `token` in it).
+fn profile_listing(home: &Path) -> std::collections::BTreeSet<String> {
+    fn visit(root: &Path, dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.contains("oauth") || name.contains("token") {
+                continue;
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            out.insert(if is_dir {
+                format!("{relative}/")
+            } else {
+                relative
+            });
+            if is_dir {
+                visit(root, &path, out);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for dir in [home.join(".gemini/config"), home.join(".agents")] {
+        if dir.exists() {
+            out.insert(format!("{}/", dir.strip_prefix(home).unwrap().display()));
+            visit(home, &dir, &mut out);
+        }
+    }
+    out
+}
+
+/// The remote end (`host:port`) of an `lsof -n -P -i` line with one.
+fn remote_endpoint(lsof_line: &str) -> Option<String> {
+    let (_, remote) = lsof_line.split_once("->")?;
+    remote.split_whitespace().next().map(str::to_string)
+}
+
+/// The refusals of a signed-in run, before anything is launched: the
+/// screen locked (the window cannot be read, and the one launch would be
+/// spent), an Antigravity process running (`ps` lines from inside the
+/// bundle), an update staged in the profile's or the user's home, or the
+/// user's preferences domain present (an instance would write into it).
+/// Each refusal says why.
+fn signed_in_refusals(
+    screen_locked: bool,
+    running: &[String],
+    staged: &[PathBuf],
+    preferences: Option<&Path>,
+) -> Vec<String> {
+    let mut refusals = Vec::new();
+    if screen_locked {
+        refusals.push(
+            "the screen is locked: the application's window is not exposed to accessibility \
+             while it is, so the slash menu could not be read; unlock it first"
+                .to_string(),
+        );
+    }
+    if !running.is_empty() {
+        refusals.push(format!(
+            "an Antigravity process is running ({running:#?}): quit it first"
+        ));
+    }
+    for path in staged {
+        refusals.push(format!(
+            "an update is staged at {}, which the updater installs over the bundle when the \
+             application quits",
+            path.display()
+        ));
+    }
+    if let Some(path) = preferences {
+        refusals.push(format!(
+            "{} exists: it is the user's own (or left by an earlier run), and an instance would \
+             write into it",
+            path.display()
+        ));
+    }
+    refusals
+}
+
+/// A log file's state before a run: its size and its first bytes.
+#[derive(Clone, Debug, Default)]
+struct LogMark {
+    len: usize,
+    head: String,
+}
+
+impl LogMark {
+    /// The mark of `text`, the log's content before the run.
+    fn of(text: &str) -> Self {
+        Self {
+            len: text.len(),
+            head: text.chars().take(256).collect(),
+        }
+    }
+}
+
+/// The part of `text` (a log's content after a run) the run wrote: what
+/// follows the mark when the file was appended to (it still starts with the
+/// marked head and is at least as long), the whole text when it was
+/// rewritten.
+fn log_since<'a>(text: &'a str, mark: &LogMark) -> &'a str {
+    if text.starts_with(&mark.head) {
+        if let Some(new) = text.get(mark.len..) {
+            return new;
+        }
+    }
+    text
+}
+
+/// What the signed-in window and conversation showed.
+#[derive(Debug, Default)]
+struct SignedInObservation {
+    /// The chat box (an `AXTextArea`) was found and focused.
+    composer_focused: bool,
+    /// The window showed the project's name before typing.
+    project_shown: bool,
+    /// The slash menu's entries naming the command after typing
+    /// `/m9review` (elements inside the menu's `typeahead-item-<n>`).
+    menu_items: Vec<String>,
+    /// How many times `/m9review` was typed to open the menu.
+    menu_attempts: usize,
+    /// The conversation the run started.
+    conversation: Option<String>,
+    /// Its user input, as the language server recorded it (redacted).
+    user_input: Vec<String>,
+    /// Whether that input carries the `m9review` slash command.
+    command_in_input: bool,
+    /// The model's replies in it (redacted).
+    replies: Vec<String>,
+    /// The conversation carries the nonce.
+    reply_in_conversation: bool,
+    /// The window's texts carrying the nonce.
+    reply_in_window: Vec<String>,
+    /// The slash commands naming `m9review` that `GetSlashCommands` lists
+    /// for the workspace in that conversation.
+    slash_commands: Vec<String>,
+    /// What the window showed where something expected was missing.
+    notes: Vec<String>,
+}
+
+/// Every string in `value` under one of `keys`, at any depth.
+fn strings_under(value: &serde_json::Value, keys: &[&str], out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if keys.contains(&k.as_str()) {
+                    if let Some(text) = v.as_str() {
+                        out.push(text.to_string());
+                    }
+                }
+                strings_under(v, keys, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                strings_under(v, keys, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The user inputs and the model's replies of a `GetCascadeTrajectory`
+/// answer: each step's `userInput` (as JSON) and the `response` texts of its
+/// `plannerResponse` steps.
+fn conversation_turns(conversation: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut inputs = Vec::new();
+    let mut replies = Vec::new();
+    let steps = conversation
+        .pointer("/trajectory/steps")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for step in &steps {
+        if let Some(input) = step.get("userInput") {
+            inputs.push(input.to_string());
+        }
+        if let Some(planner) = step.get("plannerResponse") {
+            strings_under(planner, &["response", "modifiedResponse"], &mut replies);
+        }
+    }
+    (inputs, replies)
+}
+
+/// The text of a node, for matching: its value, title and description.
+#[cfg(target_os = "macos")]
+fn node_text(node: &ax::Node) -> String {
+    format!("{} {} {}", node.value, node.title, node.description)
+}
+
+/// The slash menu's entries for the command `command` whose description is
+/// `description`: elements naming the command inside a `typeahead-item-<n>`
+/// (the chat box's menu options, Antigravity 2.41.3's DOM ids), each with
+/// `n`; when the window exposes no such id, the elements showing the
+/// command's description, which only its menu entry shows (position
+/// unknown).
+#[cfg(target_os = "macos")]
+fn slash_menu_entries(
+    nodes: &[ax::Node],
+    command: &str,
+    description: &str,
+) -> Vec<(Option<usize>, String)> {
+    let by_id: Vec<(Option<usize>, String)> = nodes
+        .iter()
+        .filter(|n| node_text(n).to_lowercase().contains(command))
+        .filter_map(|n| {
+            n.dom_ids.iter().rev().find_map(|id| {
+                id.strip_prefix("typeahead-item-")
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .map(|index| (Some(index), n.line()))
+            })
+        })
+        .collect();
+    if !by_id.is_empty() {
+        return by_id;
+    }
+    nodes
+        .iter()
+        .filter(|n| n.role != "AXTextArea" && node_text(n).contains(description))
+        .map(|n| (None, n.line()))
+        .collect()
+}
+
+/// Focus a text box of the window: the `skip`-th `AXTextArea` that takes
+/// the focus (the chat box is a contenteditable, an `AXTextArea`; the window
+/// may hold others), the first one when there are fewer.
+#[cfg(target_os = "macos")]
+fn focus_composer(nodes: &[ax::Node], skip: usize) -> bool {
+    let areas: Vec<&ax::Node> = nodes.iter().filter(|n| n.role == "AXTextArea").collect();
+    areas
+        .iter()
+        .skip(skip)
+        .chain(areas.iter())
+        .any(|n| n.element.set_bool("AXFocused", true).is_ok())
+}
+
+/// How many `AXTextArea`s the window holds.
+#[cfg(target_os = "macos")]
+fn text_areas(nodes: &[ax::Node]) -> usize {
+    nodes.iter().filter(|n| n.role == "AXTextArea").count()
+}
+
+/// Drive the signed-in window of the instance whose application is `pid`,
+/// on the home page of the project `project_name` (the launch's deep link):
+/// focus the chat box, type `/m9review` (keystrokes posted to `pid` only)
+/// and read the slash menu; choose the command and send it, once; then read
+/// the conversation the language server started until it carries the
+/// nonce's reply, and the window for it. Before a second attempt at the menu
+/// the project's entry is pressed (the window may not have taken the link).
+/// Nothing is sent unless the menu listed the command.
+#[cfg(target_os = "macos")]
+async fn drive_signed_in_window(
+    pid: u32,
+    project_name: &str,
+    workspace: &Path,
+    nonce: &ReplyNonce,
+    client: &ah_agents::antigravity_gui::LanguageServerClient,
+    redact: &Redactor,
+) -> Result<SignedInObservation, String> {
+    use std::time::Duration;
+    if !ax::is_trusted() {
+        return Err("BLOCKED: this process has no Accessibility permission \
+                    (AXIsProcessTrusted is false), so the window cannot be read"
+            .to_string());
+    }
+    let app = ax::Element::application(pid).ok_or("no accessibility element for the pid")?;
+    let mut observation = SignedInObservation::default();
+    let shown = |nodes: &[ax::Node]| nodes.iter().any(|n| node_text(n).contains(project_name));
+    let (focused, nodes) = read_until(&app, Duration::from_secs(90), |nodes| {
+        let _ = app.set_bool("AXManualAccessibility", true);
+        focus_composer(nodes, 0).then_some(())
+    })
+    .await;
+    if focused.is_none() {
+        return Err(format!(
+            "no chat box (AXTextArea) could be focused within 90s; the window shows: {}",
+            redact.clean(&window_text(&nodes))
+        ));
+    }
+    observation.composer_focused = true;
+    let (project, nodes) = read_until(&app, Duration::from_secs(20), |nodes| {
+        shown(nodes).then_some(())
+    })
+    .await;
+    observation.project_shown = project.is_some();
+    if project.is_none() {
+        observation.notes.push(format!(
+            "the project's name is not shown; the window shows: {}",
+            redact.clean(&window_text(&nodes))
+        ));
+    }
+
+    let before = client.conversation_ids().await.map_err(|e| format!("{e}"))?;
+    let mut entries = Vec::new();
+    'attempts: for attempt in 1..=2 {
+        // Each text box of the window in turn (at most three): typing into
+        // one that is not the chat box opens no menu and is cleared.
+        let areas = text_areas(&ax::walk(&app, AX_MAX_NODES, AX_MAX_DEPTH)).clamp(1, 3);
+        let mut nodes = Vec::new();
+        for candidate in 0..areas {
+            observation.menu_attempts += 1;
+            let _ = read_until(&app, Duration::from_secs(10), |nodes| {
+                focus_composer(nodes, candidate).then_some(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            clear_composer(pid);
+            ax::type_text(pid, "/m9review");
+            let (found, seen) = read_until(&app, Duration::from_secs(10), |nodes| {
+                let entries = slash_menu_entries(nodes, "m9review", SIGNED_IN_COMMAND_DESCRIPTION);
+                (!entries.is_empty()).then_some(entries)
+            })
+            .await;
+            if let Some(found) = found {
+                entries = found;
+                break 'attempts;
+            }
+            observation.notes.push(format!(
+                "attempt {attempt}, text box {candidate}: no slash-menu entry names m9review; \
+                 the window shows: {}",
+                redact.clean(&window_text(&seen))
+            ));
+            ax::press_key(pid, ax::KEY_ESCAPE, 0);
+            clear_composer(pid);
+            nodes = seen;
+        }
+        if attempt == 1 {
+            // The project's entry (its sidebar item or the selector's): the
+            // element showing its name, or the nearest ancestor that takes a
+            // press.
+            let pressed = nodes
+                .iter()
+                .filter(|n| n.value.trim() == project_name || n.title.trim() == project_name)
+                .any(|n| {
+                    let mut element = Some(n.element.clone());
+                    for _ in 0..4 {
+                        let Some(current) = element else { break };
+                        if current.press().is_ok() {
+                            return true;
+                        }
+                        element = current.parent();
+                    }
+                    false
+                });
+            observation.notes.push(format!("pressed the project's entry: {pressed}"));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+    observation.menu_items = entries.iter().map(|(_, line)| redact.clean(line)).collect();
+    if entries.is_empty() {
+        return Ok(observation);
+    }
+    // The entry's position when the window tells it, else the first (the
+    // typed name filters the menu down to the command).
+    let index = entries.iter().filter_map(|(index, _)| *index).min().unwrap_or(0);
+
+    // Choose the command (the menu highlights its first entry) and send it.
+    for _ in 0..index {
+        ax::press_key(pid, ax::KEY_DOWN, 0);
+    }
+    ax::press_key(pid, ax::KEY_RETURN, 0);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ax::press_key(pid, ax::KEY_RETURN, 0);
+
+    // The reply: from the conversation the language server started (a new
+    // id), and from the window, until both show it (or one has for twenty
+    // seconds), for at most three minutes.
+    let joined = nonce.joined();
+    let started = std::time::Instant::now();
+    let mut answered_at = None;
+    let mut last = serde_json::Value::Null;
+    loop {
+        if observation.conversation.is_none() {
+            match client.conversation_ids().await {
+                Ok(now) => observation.conversation = now.difference(&before).next().cloned(),
+                Err(e) => observation.notes.push(format!("GetAllCascadeTrajectories: {e}")),
+            }
+        }
+        if let Some(id) = &observation.conversation {
+            match client.conversation(id).await {
+                Ok(value) => {
+                    observation.reply_in_conversation |= nonce.answered_in(&value.to_string());
+                    last = value;
+                }
+                Err(e) => observation.notes.push(format!("GetCascadeTrajectory: {e}")),
+            }
+        }
+        if observation.reply_in_window.is_empty() {
+            observation.reply_in_window = ax::walk(&app, AX_MAX_NODES, AX_MAX_DEPTH)
+                .iter()
+                .filter(|n| node_text(n).contains(&joined))
+                .map(|n| redact.clean(&n.line()))
+                .collect();
+        }
+        let both = observation.reply_in_conversation && !observation.reply_in_window.is_empty();
+        if answered_at.is_none()
+            && (observation.reply_in_conversation || !observation.reply_in_window.is_empty())
+        {
+            answered_at = Some(std::time::Instant::now());
+        }
+        if both
+            || answered_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(20))
+            || started.elapsed() >= Duration::from_secs(180)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    if observation.conversation.is_none() {
+        let nodes = ax::walk(&app, AX_MAX_NODES, AX_MAX_DEPTH);
+        observation.notes.push(format!(
+            "no new conversation id after sending; the window shows: {}",
+            redact.clean(&window_text(&nodes))
+        ));
+    }
+    let (inputs, replies) = conversation_turns(&last);
+    observation.command_in_input = inputs.iter().any(|input| input.contains("m9review"));
+    observation.user_input = inputs
+        .iter()
+        .map(|input| redact.clean(&input.chars().take(2000).collect::<String>()))
+        .collect();
+    observation.replies = replies
+        .iter()
+        .map(|reply| redact.clean(&reply.chars().take(2000).collect::<String>()))
+        .collect();
+    let Some(conversation) = observation.conversation.clone() else {
+        return Ok(observation);
+    };
+
+    match client.slash_commands(workspace, Some(conversation.as_str())).await {
+        Ok(value) => {
+            let mut names = Vec::new();
+            strings_under(&value, &["name", "path", "definitionPath"], &mut names);
+            observation.slash_commands = names
+                .into_iter()
+                .filter(|name| name.contains("m9review"))
+                .map(|name| redact.clean(&name))
+                .collect();
+        }
+        Err(e) => observation.notes.push(format!(
+            "GetSlashCommands: {}",
+            redact.clean(&e.to_string())
+        )),
+    }
+    Ok(observation)
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn drive_signed_in_window(
+    _pid: u32,
+    _project_name: &str,
+    _workspace: &Path,
+    _nonce: &ReplyNonce,
+    _client: &ah_agents::antigravity_gui::LanguageServerClient,
+    _redact: &Redactor,
+) -> Result<SignedInObservation, String> {
+    Err("the Antigravity window is read through macOS accessibility only".to_string())
+}
+
+/// Whether the console session's screen is locked (macOS; never elsewhere).
+fn screen_locked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ax::screen_is_locked().unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// `ps -axo pid=,command=` (metadata only).
+fn process_listing() -> String {
+    Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .reliable_output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// One command run in the Antigravity application on an operator's
+/// signed-in, session-private profile (`AH_SAC_M9_ANTIGRAVITY_PROFILE`,
+/// made by `scripts/antigravity-signin-profile.sh`).
+///
+/// Agent Harbor's delivery puts the `m9review` command and four rules into
+/// an empty scratch git workspace (rule 3: the profile outlives the session,
+/// so it is not a home of the session's own, and `delivery::launch_home`
+/// gives the Antigravity GUI the user's home in any case). The workspace is
+/// registered as a project of the profile, and the application starts on the
+/// profile with the isolation of `IsolatedInstance` (its home, its Chromium
+/// profile, Chromium's network refused beyond loopback, its update checks
+/// off) and a deep link that opens that project. The test types `/m9review`
+/// into the chat box, reads the slash menu through accessibility, sends the
+/// command once and reads the reply from the language server's conversation
+/// and the window: the command's body asks for a token given in halves, so
+/// the joined token shows that the body reached the model. It quits the
+/// application by the PID it started, removes the project and the delivered
+/// files, and asserts that Chromium and its helpers stayed on loopback (the
+/// language server's remote endpoints are recorded), the installed bundle
+/// and the user's own profile are unchanged, the preferences domain is gone
+/// and the profile's configuration lists the same names as before.
+///
+/// It runs only with `AH_SAC_M9_GUI=1` and the profile variable both set;
+/// otherwise it prints `SKIP-LOUD … NOT RUN` naming what is missing. With
+/// both set, a missing application or profile fails it.
+#[tokio::test]
+async fn sac_m9_antigravity_signed_in_command_runs() {
+    const TEST: &str = "sac_m9_antigravity_signed_in_command_runs";
+    let requested = std::env::var(GATE).as_deref() == Ok("1");
+    let profile_root = std::env::var_os(PROFILE_VAR).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let profile_root = match (requested, profile_root) {
+        (true, Some(root)) => root,
+        (requested, root) => {
+            let mut missing = Vec::new();
+            if !requested {
+                missing.push(format!("{GATE}=1 (it opens the Antigravity application)"));
+            }
+            if root.is_none() {
+                missing.push(format!(
+                    "{PROFILE_VAR} (an operator's signed-in profile, made by \
+                     scripts/antigravity-signin-profile.sh)"
+                ));
+            }
+            return skip_loud(TEST, &format!("Set {}.", missing.join(" and ")));
+        }
+    };
+    if !cfg!(target_os = "macos") {
+        panic!("{TEST}: both variables are set, and Antigravity.app runs only on macOS here");
+    }
+    let bundle = Path::new(ah_agents::antigravity_gui::APP_BUNDLE);
+    assert!(
+        bundle.exists(),
+        "{TEST}: {} is not installed",
+        bundle.display()
+    );
+    let profile = ah_agents::antigravity_gui::ExistingProfile::open(&profile_root)
+        .unwrap_or_else(|e| panic!("{TEST}: the profile cannot be used: {e}"));
+    let mut log = TestLog::new(TEST);
+    let users_home = ah_core::resolve_real_user_home().expect("the user's home");
+    let preferences = users_home.join(format!(
+        "Library/Preferences/{}.plist",
+        ah_agents::antigravity_gui::PREFERENCES_DOMAIN
+    ));
+
+    // (a) Refusals, before anything is written or launched.
+    let running = ah_agents::antigravity_gui::bundle_processes(&process_listing(), bundle);
+    let staged: Vec<PathBuf> = [&profile.home, &users_home]
+        .into_iter()
+        .filter_map(|home| ah_agents::antigravity_gui::staged_update(home))
+        .collect();
+    let refusals = signed_in_refusals(
+        screen_locked(),
+        &running,
+        &staged,
+        preferences.exists().then_some(preferences.as_path()),
+    );
+    assert!(
+        refusals.is_empty(),
+        "{TEST}: BLOCKED, not run: {refusals:#?}"
+    );
+    let version = app_version();
+    let bundle_before = bundle_state(bundle, ANTIGRAVITY_BUNDLE_FILES);
+    log.record("application version", &version);
+    log.record("bundle before", &bundle_before);
+    let users_profile_before = users_profile_state(&users_home);
+    let listing_before = profile_listing(&profile.home);
+    log.record("profile listing before (names)", &listing_before);
+    let main_log = profile.home.join("Library/Logs/Antigravity/main.log");
+    let main_log_mark = LogMark::of(&fs::read_to_string(&main_log).unwrap_or_default());
+
+    // The account's strings, for redaction only (the settings store is the
+    // one file of the profile this test reads; it is never logged).
+    let store: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            profile.user_data_dir.join(ah_agents::antigravity_gui::APP_STORAGE_FILE),
+        )
+        .expect("the profile's settings store"),
+    )
+    .unwrap_or_default();
+
+    // (b) An empty scratch git workspace with only this test's configuration.
+    let scratch = tempfile::Builder::new().prefix("m9sw").tempdir().expect("scratch tempdir");
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    let project_name = format!(
+        "signed-in-check-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let workspace = base.join(&project_name);
+    fs::create_dir_all(&workspace).unwrap();
+    git_ok(&workspace, &["init", "-q"]);
+    git_ok(&workspace, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let owner = std::env::var("AH_SAC_M9_OWNER")
+        .unwrap_or_else(|_| format!("the SAC-M9 signed-in test, pid {}", std::process::id()));
+    fs::write(
+        base.join("OWNER"),
+        format!(
+            "owner: {owner}\nstarted: {:?}\npurpose: {TEST}: the Antigravity application on a \
+             signed-in profile, one command\nstop: by the test, by the PID it started\n",
+            std::time::SystemTime::now()
+        ),
+    )
+    .unwrap();
+    let workspace_before = {
+        let mut files = BTreeMap::new();
+        walk(&workspace, &mut files);
+        files.insert(
+            workspace.join(".git/info/exclude"),
+            fs::read(workspace.join(".git/info/exclude")).unwrap_or_default(),
+        );
+        files
+    };
+
+    // (c) Delivery through the launcher's code: the profile outlives the
+    // session, and the launcher gives the Antigravity GUI the user's home,
+    // so the command and the rules go to the workspace (rule 3).
+    let nonce = ReplyNonce::new();
+    assert!(
+        !nonce.command_body().contains(&nonce.joined()),
+        "the body gives the token in halves only"
+    );
+    let resolution = resolve_user(&signed_in_config(&nonce));
+    let home = ah_agents::agent_config::delivery::launch_home(
+        AgentSoftware::Antigravity,
+        false,
+        profile.home.clone(),
+        Some(profile.home.clone()),
+    );
+    assert_eq!(
+        home,
+        AgentHome::Host(profile.home.clone()),
+        "the Antigravity GUI runs with the user's home: rule 2 is not used"
+    );
+    let context = DeliveryContext {
+        session_dir: base.join("session"),
+        home,
+        workspace: workspace.clone(),
+        first_turn: true,
+    };
+    let inputs = AgentConfigInputs {
+        resolution: &resolution,
+        extensions: Vec::new(),
+        consent: &NoConsent,
+        hook_runtime: Default::default(),
+    };
+    let planned = plan(&inputs, &antigravity_target(&version), &context);
+    log.record("report", &planned.report);
+    let command = line(&planned, "command", "m9review");
+    assert_eq!(command.result, ReportResult::Delivered, "{command:?}");
+    assert_eq!(command.native_name.as_deref(), Some("/m9review"));
+    for (name, _, _) in RULES {
+        let rule = line(&planned, "rule", name);
+        assert_eq!(rule.result, ReportResult::Delivered, "{rule:?}");
+    }
+    for file in &planned.delivery.files {
+        assert_eq!(file.rule, DeliveryRule::Workspace, "{file:?}");
+        assert!(file.path.starts_with(&workspace), "{file:?}");
+    }
+    let mut delivered = planned.deliver().expect("deliver");
+
+    // The workspace as a project of the profile, opened by the deep link.
+    let project = ah_agents::antigravity_gui::WorkspaceProject::register(
+        &profile.home,
+        &workspace,
+        &project_name,
+    )
+    .expect("register the workspace's project");
+    let link = ah_agents::antigravity_gui::open_project_link(&project.id).expect("a project link");
+    log.record("project", (&project.id, &project_name, &link));
+
+    let instance = ah_agents::antigravity_gui::IsolatedInstance::start_on_profile(
+        &bundle.join("Contents/MacOS/Antigravity"),
+        &profile,
+        std::slice::from_ref(&link),
+    )
+    .expect("start the application on the profile");
+    let pid = instance.pid();
+    log.record("application pid", pid);
+    let sampler = ConnectionSampler::start(pid, profile.user_data_dir.clone());
+
+    let mut client = None;
+    let mut redactor = Redactor::from_sources(&[&store]);
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(480), async {
+        let discovery = instance
+            .discover(std::time::Duration::from_secs(90))
+            .await
+            .map_err(|e| format!("discovery: {e}"))?;
+        let ls = ah_agents::antigravity_gui::LanguageServerClient::new(&discovery);
+        let status = ls.user_status().await.unwrap_or_default();
+        redactor = Redactor::from_sources(&[&store, &status]);
+        let skills = ls.skills(&workspace).await.map_err(|e| format!("{e}"))?;
+        let rules = ls.rules(&workspace).await.map_err(|e| format!("{e}"))?;
+        let trusted = ls.project_trusted(&project.id).await.map_err(|e| format!("{e}"));
+        let window =
+            drive_signed_in_window(pid, &project_name, &workspace, &nonce, &ls, &redactor).await;
+        // Stay until the application has read its update setting.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !log_since(
+            &fs::read_to_string(&main_log).unwrap_or_default(),
+            &main_log_mark,
+        )
+        .contains(ah_agents::antigravity_gui::UPDATE_CHECKS_OFF_LOG_LINE)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        client = Some(ls);
+        Ok::<_, String>((discovery, skills, rules, trusted, window))
+    })
+    .await
+    .unwrap_or_else(|_| Err("the run did not finish within 480s".to_string()));
+
+    // (f) Teardown, whatever happened: the project, the application (by
+    // the PID this test started), the preferences domain it created, the
+    // delivered files.
+    let project_deleted = match &client {
+        Some(ls) => ls.delete_project(&project.id).await.map_err(|e| e.to_string()),
+        None => Err("no language server client".to_string()),
+    };
+    let stopped = instance.stop();
+    let network = sampler.stop();
+    let left_running = cursor_gui_app::instance_processes(pid, &profile.user_data_dir);
+    let preferences_created = preferences.exists();
+    if preferences_created {
+        let _ = Command::new("defaults")
+            .args(["delete", ah_agents::antigravity_gui::PREFERENCES_DOMAIN])
+            .status();
+        let _ = fs::remove_file(&preferences);
+    }
+    let project_file_left = project.remove();
+    delivered.teardown();
+
+    let redact = |text: &str| redactor.clean(text);
+    log.record(
+        "project deleted through the language server",
+        &project_deleted,
+    );
+    log.record(
+        "project file left after quitting (removed)",
+        &project_file_left,
+    );
+    log.record(
+        "preferences domain created by the run (removed)",
+        preferences_created,
+    );
+    match &observed {
+        Ok((discovery, skills, rules, trusted, window)) => {
+            log.record(
+                "discovery (token withheld)",
+                (
+                    &discovery.ls_http_addr,
+                    &discovery.app_version,
+                    discovery.pid,
+                ),
+            );
+            log.record("skills", redact(&format!("{skills:#?}")));
+            log.record("rules", redact(&format!("{rules:#?}")));
+            log.record("project trusted", trusted);
+            log.record("window and conversation", redact(&format!("{window:#?}")));
+        }
+        Err(e) => log.record("run", redact(e)),
+    }
+    log.record(
+        "connections beyond loopback: application",
+        &network.application,
+    );
+    let endpoints: std::collections::BTreeSet<String> =
+        network.language_server.iter().filter_map(|l| remote_endpoint(l)).collect();
+    log.record(
+        "connections beyond loopback: language server (host:port)",
+        &endpoints,
+    );
+    log.record("samples", network.samples);
+    let main_log_text = fs::read_to_string(&main_log).unwrap_or_default();
+    let main_log_new = log_since(&main_log_text, &main_log_mark);
+    log.record(
+        "the run's main.log update lines",
+        main_log_new
+            .lines()
+            .filter(|l| l.contains("AutoUpdater") || l.to_lowercase().contains("update"))
+            .map(redact)
+            .collect::<Vec<_>>(),
+    );
+    let listing_after = profile_listing(&profile.home);
+    log.record(
+        "profile listing: added",
+        listing_after.difference(&listing_before).collect::<Vec<_>>(),
+    );
+    log.record(
+        "profile listing: removed",
+        listing_before.difference(&listing_after).collect::<Vec<_>>(),
+    );
+    let bundle_after = bundle_state(bundle, ANTIGRAVITY_BUNDLE_FILES);
+    log.record("bundle after", &bundle_after);
+
+    // (g) Assertions.
+    stopped.expect("stop the application");
+    assert!(
+        left_running.is_empty(),
+        "no process of the instance is left: {left_running:?}"
+    );
+    let still = ah_agents::antigravity_gui::bundle_processes(&process_listing(), bundle);
+    assert!(
+        still.is_empty(),
+        "no Antigravity process is left: {still:#?}"
+    );
+    let (discovery, skills, rules, trusted, window) =
+        observed.unwrap_or_else(|e| panic!("the run: {}", redact(&e)));
+    assert_eq!(
+        discovery.app_version, version,
+        "the instance is the release planned for"
+    );
+    let skill_path = workspace.join(ANTIGRAVITY.command);
+    assert!(
+        skills.iter().any(|s| s.name == "m9review" && s.path == skill_path),
+        "the language server lists the workspace's command (rule 3): {skills:#?}"
+    );
+    for (name, _, trigger) in RULES {
+        let path = workspace.join(ANTIGRAVITY.rule_dir).join(format!("{name}.md"));
+        assert!(
+            rules.iter().any(|r| r.path == path
+                && r.trigger.as_deref()
+                    == Some(format!("CORTEX_MEMORY_TRIGGER_{trigger}").as_str())),
+            "the language server loads {name}: {rules:#?}"
+        );
+    }
+    log.record("project trust", &trusted);
+    let window = window.unwrap_or_else(|e| panic!("the window: {}", redact(&e)));
+    assert!(
+        !window.menu_items.is_empty(),
+        "the chat's slash menu lists /m9review: {}",
+        redact(&format!("{window:#?}"))
+    );
+    assert!(
+        window.reply_in_conversation || !window.reply_in_window.is_empty(),
+        "the reply carries the token the command's body asked for: {}",
+        redact(&format!("{window:#?}"))
+    );
+    project_deleted.expect("the project is removed through the language server");
+    assert!(!project.path.exists(), "the project's file is gone");
+    assert!(network.samples > 0, "the connections were sampled");
+    assert!(
+        network.application.is_empty(),
+        "Chromium and its helpers connected only on loopback: {:#?}",
+        network.application
+    );
+    assert!(
+        main_log_new.contains(ah_agents::antigravity_gui::UPDATE_CHECKS_OFF_LOG_LINE),
+        "the instance read its update checks as off"
+    );
+    for line in [
+        "[AutoUpdater] Starting auto update checks",
+        "Checking for update",
+        "Update available",
+        "Downloading update",
+        "Update downloaded",
+    ] {
+        assert!(
+            !main_log_new.contains(line),
+            "the updater did not run ({line:?})"
+        );
+    }
+    assert_eq!(
+        ah_agents::antigravity_gui::staged_update(&profile.home),
+        None,
+        "nothing was staged in the profile"
+    );
+    assert_eq!(
+        app_version(),
+        version,
+        "the installed application is as it was"
+    );
+    assert_eq!(
+        bundle_after, bundle_before,
+        "the bundle's version and times are as they were"
+    );
+    assert!(
+        !preferences.exists(),
+        "the preferences domain this run created is removed"
+    );
+    assert_eq!(
+        listing_after, listing_before,
+        "the profile's configuration lists the same names"
+    );
+    assert_eq!(
+        users_profile_state(&users_home),
+        users_profile_before,
+        "the user's own Antigravity profile is left as it was"
+    );
+    let workspace_after = {
+        let mut files = BTreeMap::new();
+        walk(&workspace, &mut files);
+        files.insert(
+            workspace.join(".git/info/exclude"),
+            fs::read(workspace.join(".git/info/exclude")).unwrap_or_default(),
+        );
+        files
+    };
+    assert_eq!(
+        workspace_after, workspace_before,
+        "teardown left the workspace with only what was there before"
+    );
+}
+
+/// The nonce matcher finds only the joined token: not its halves, not the
+/// halves apart, not the command's body (which gives only the halves).
+#[test]
+fn sac_m9_reply_nonce_matches_only_the_joined_token() {
+    let nonce = ReplyNonce::new();
+    let joined = nonce.joined();
+    assert!(nonce.answered_in(&joined));
+    assert!(nonce.answered_in(&format!("Sure: {joined}\n")));
+    assert!(!nonce.answered_in(&nonce.first));
+    assert!(!nonce.answered_in(&nonce.second));
+    assert!(!nonce.answered_in(&format!("{} {}", nonce.first, nonce.second)));
+    assert!(!nonce.answered_in(&nonce.command_body()));
+    assert!(!nonce.answered_in(&signed_in_config(&nonce)));
+    assert_ne!(ReplyNonce::new().joined(), joined, "a fresh nonce per run");
+    // The configuration resolves, with the command and the four rules.
+    let resolution = resolve_user(&signed_in_config(&nonce));
+    let text = format!("{resolution:?}");
+    assert!(text.contains("m9review") && text.contains(&nonce.first));
+    for (name, _, _) in RULES {
+        assert!(text.contains(name), "{name}");
+    }
+}
+
+/// The redactor replaces the account's strings and any address, and keeps
+/// the rest.
+#[test]
+fn sac_m9_redactor_hides_the_account() {
+    let store = serde_json::json!({
+        "autoCheckForUpdates": "false",
+        "agy.onboarding.lastLoginUsername": "someone.example@mail.test",
+    });
+    let status = serde_json::json!({
+        "userStatus": { "name": "Some Person", "email": "other@mail.test", "planName": "Pro" }
+    });
+    let redactor = Redactor::from_sources(&[&store, &status]);
+    let cleaned = redactor.clean(
+        "Some Person (someone.example@mail.test) as someone.example; x@y.org; the false setting",
+    );
+    assert!(!cleaned.contains("Some Person"), "{cleaned}");
+    assert!(!cleaned.contains("someone.example"), "{cleaned}");
+    assert!(!cleaned.contains("x@y.org"), "{cleaned}");
+    assert!(cleaned.contains("the false setting"), "{cleaned}");
+    assert_eq!(Redactor::from_sources(&[]).clean("plain"), "plain");
+}
+
+/// The refusals name each reason, and a clean host has none.
+#[test]
+fn sac_m9_signed_in_refusals_name_each_reason() {
+    assert!(signed_in_refusals(false, &[], &[], None).is_empty());
+    let refusals = signed_in_refusals(
+        true,
+        &["101 /Applications/Antigravity.app/Contents/MacOS/Antigravity".to_string()],
+        &[PathBuf::from(
+            "/h/Library/Caches/com.google.antigravity/pending",
+        )],
+        Some(Path::new(
+            "/h/Library/Preferences/com.google.antigravity.plist",
+        )),
+    );
+    assert_eq!(refusals.len(), 4, "{refusals:#?}");
+    assert!(refusals[0].contains("screen is locked"));
+    assert!(refusals[1].contains("is running"));
+    assert!(refusals[2].contains("pending"));
+    assert!(refusals[3].contains("com.google.antigravity.plist"));
+}
+
+/// The language server's endpoints are kept as `host:port`, and a log's new
+/// part is read from where it was.
+#[test]
+fn sac_m9_endpoints_and_log_offsets() {
+    let line =
+        "language_ 4712 u 33u IPv4 0x4 0t0 TCP 192.168.1.5:52003->142.250.1.1:443 (ESTABLISHED)";
+    assert_eq!(remote_endpoint(line).as_deref(), Some("142.250.1.1:443"));
+    assert_eq!(
+        remote_endpoint("ls 1 u 3u IPv4 0x1 0t0 TCP 127.0.0.1:9 (LISTEN)"),
+        None
+    );
+    let mark = LogMark::of("old line\n");
+    assert_eq!(log_since("old line\nnew line\n", &mark), "new line\n");
+    assert_eq!(log_since("old line\n", &mark), "");
+    assert_eq!(
+        log_since("fresh run\nline two and more text\n", &mark),
+        "fresh run\nline two and more text\n",
+        "a rewritten log is read whole"
+    );
+    assert_eq!(log_since("abc", &LogMark::of("")), "abc");
+}
+
+/// The listing keeps names only, skips the login's files and walks both
+/// directories.
+#[test]
+fn sac_m9_profile_listing_is_names_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    fs::create_dir_all(home.join(".gemini/config/projects")).unwrap();
+    fs::write(
+        home.join(".gemini/config/projects/a.json"),
+        "secret contents",
+    )
+    .unwrap();
+    fs::write(home.join(".gemini/config/oauth_cache"), "x").unwrap();
+    fs::write(home.join(".gemini/stored-login-oauth-token"), "x").unwrap();
+    fs::create_dir_all(home.join(".agents/skills")).unwrap();
+    let listing: Vec<String> = profile_listing(home).into_iter().collect();
+    assert_eq!(
+        listing,
+        [
+            ".agents/",
+            ".agents/skills/",
+            ".gemini/config/",
+            ".gemini/config/projects/",
+            ".gemini/config/projects/a.json",
+        ]
+    );
+    assert!(!format!("{listing:?}").contains("secret"));
 }

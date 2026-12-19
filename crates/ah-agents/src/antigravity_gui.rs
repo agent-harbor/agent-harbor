@@ -200,22 +200,12 @@ impl DiscoveryModule {
     }
 
     fn find_port_for_pid(&self, target_pid: u32) -> Option<u16> {
-        let pattern_http =
-            Regex::new(r"Language server listening on random port at (\d+) for HTTP\b").unwrap();
         for log_dir in self.paths.log_dirs() {
             if let Ok(entries) = std::fs::read_dir(log_dir) {
                 for entry in entries.flatten() {
                     if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                        if content.contains(&format!(
-                            "Starting language server process with pid {}",
-                            target_pid
-                        )) || content.contains("server.go:529]")
-                        {
-                            if let Some(m) = pattern_http.captures(&content) {
-                                if let Ok(port) = m[1].parse::<u16>() {
-                                    return Some(port);
-                                }
-                            }
+                        if let Some(port) = http_port_for_pid(&content, target_pid) {
+                            return Some(port);
                         }
                     }
                 }
@@ -438,6 +428,39 @@ impl DiscoveryModule {
     }
 }
 
+/// The HTTP port the language server `pid` reported in `log`, the text of
+/// one of the application's log files.
+///
+/// The application logs `Starting language server process with pid <pid>`
+/// when it starts a server, and the server then logs `Language server
+/// listening on random port at <port> for HTTP` (Antigravity 2.41.x,
+/// `language_server.log`). A profile that outlives one run keeps the lines of
+/// earlier runs in the same file, so the port is the first one logged after
+/// the last start line naming `pid`, and before the next start line; a
+/// file whose start lines name other servers only answers `None`. A log
+/// without any start line (the 2.2.x format) answers its first HTTP port
+/// when it is the server's own log (`server.go:529]`), as before.
+pub fn http_port_for_pid(log: &str, pid: u32) -> Option<u16> {
+    const START: &str = "Starting language server process with pid ";
+    let port_line =
+        Regex::new(r"Language server listening on random port at (\d+) for HTTP\b").ok()?;
+    let first_port =
+        |text: &str| port_line.captures(text).and_then(|found| found[1].parse::<u16>().ok());
+    let starts: Vec<(usize, &str)> = log.match_indices(START).collect();
+    if starts.is_empty() {
+        return log.contains("server.go:529]").then(|| first_port(log)).flatten();
+    }
+    let named = |at: usize| {
+        let digits: String =
+            log[at + START.len()..].chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    };
+    let (index, (at, _)) =
+        starts.iter().enumerate().rev().find(|(_, (at, _))| named(*at) == Some(pid))?;
+    let end = starts.get(index + 1).map_or(log.len(), |(next, _)| *next);
+    first_port(&log[*at..end])
+}
+
 /// The variable through which Antigravity's Electron main hands the language
 /// server its admin CSRF token (2.39.0: `dist/languageServer.js`,
 /// `env['ANTIGRAVITY_SERVER_CSRF_TOKEN'] = csrf`, "so they are never exposed
@@ -529,6 +552,7 @@ pub fn language_server_handshake(pid: u32) -> Option<LanguageServerHandshake> {
 pub struct IsolatedInstance {
     child: std::process::Child,
     home: PathBuf,
+    user_data_dir: PathBuf,
 }
 
 /// A proxy no request gets through: the discard port on loopback, where
@@ -553,6 +577,200 @@ pub const AUTO_CHECK_FOR_UPDATES_SETTING: &str = "autoCheckForUpdates";
 /// [`AUTO_CHECK_FOR_UPDATES_SETTING`] as off (2.41.1's
 /// `stopAutoUpdateChecks`).
 pub const UPDATE_CHECKS_OFF_LOG_LINE: &str = "[AutoUpdater] Stopping auto update checks";
+
+/// Whether the settings store `app_storage` (the text of a profile's
+/// [`APP_STORAGE_FILE`]) turns the application's update checks off: its
+/// [`AUTO_CHECK_FOR_UPDATES_SETTING`] is `"false"` (the application stores
+/// its settings as strings) or `false`. A store that is not a JSON object,
+/// lacks the setting or holds anything else is refused, with the reason: an
+/// instance started on it could check for, download and install a release.
+pub fn check_update_checks_off(app_storage: &str) -> Result<(), String> {
+    let store: serde_json::Value = serde_json::from_str(app_storage)
+        .map_err(|e| format!("the settings store is not JSON: {e}"))?;
+    let store = store.as_object().ok_or("the settings store is not a JSON object")?;
+    match store.get(AUTO_CHECK_FOR_UPDATES_SETTING) {
+        Some(serde_json::Value::String(value)) if value == "false" => Ok(()),
+        Some(serde_json::Value::Bool(false)) => Ok(()),
+        Some(other) => Err(format!(
+            "{AUTO_CHECK_FOR_UPDATES_SETTING} is {other}, not \"false\": the application would \
+             check for updates"
+        )),
+        None => Err(format!(
+            "{AUTO_CHECK_FOR_UPDATES_SETTING} is missing, and the application checks for updates \
+             by default"
+        )),
+    }
+}
+
+/// A profile of the application that already exists and outlives a session:
+/// one an operator signed in to once (`scripts/antigravity-signin-profile.sh`
+/// makes one), which a test then reuses without copying anything out of it.
+///
+/// Its layout: `home/` (the `HOME` and `CFFIXED_USER_HOME` the application
+/// runs with, which holds its `~/.gemini` and the login), `user-data/` (the
+/// Chromium `--user-data-dir`, whose [`APP_STORAGE_FILE`] must turn the
+/// update checks off). Opening it reads that one settings file and checks
+/// that the directories exist; nothing in the profile is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingProfile {
+    /// The profile's directory.
+    pub root: PathBuf,
+    /// `root/home`.
+    pub home: PathBuf,
+    /// `root/user-data`.
+    pub user_data_dir: PathBuf,
+}
+
+impl ExistingProfile {
+    /// Open the profile at `root` (an absolute path), refusing one that is
+    /// incomplete or whose update checks are not off
+    /// ([`check_update_checks_off`]).
+    pub fn open(root: &Path) -> Result<Self, String> {
+        if !root.is_absolute() {
+            return Err(format!("{} is not an absolute path", root.display()));
+        }
+        let profile = Self {
+            root: root.to_path_buf(),
+            home: root.join("home"),
+            user_data_dir: root.join("user-data"),
+        };
+        for dir in [&profile.root, &profile.home, &profile.user_data_dir] {
+            if !dir.is_dir() {
+                return Err(format!("{} is not a directory", dir.display()));
+            }
+        }
+        let store = profile.user_data_dir.join(APP_STORAGE_FILE);
+        let text =
+            std::fs::read_to_string(&store).map_err(|e| format!("{}: {e}", store.display()))?;
+        check_update_checks_off(&text).map_err(|e| format!("{}: {e}", store.display()))?;
+        Ok(profile)
+    }
+}
+
+/// The URL scheme the application registers for its deep links
+/// (`protocolSchemeFor(app.getName())` in 2.41.x's `dist/main.js`).
+pub const URL_SCHEME: &str = "antigravity";
+
+/// The deep link that opens the application's home page on the project
+/// `project_id`, with an empty composer: `antigravity://open?project=<id>`.
+/// Antigravity 2.41.3's window reads `project` from an `open` link (its
+/// deep-link listener, for a signed-in user) and selects that project for
+/// the next conversation; given on the command line, the link is read once
+/// the window is up. `None` for an id that is not a UUID-like token
+/// (letters, digits, `-`), which no link carries.
+pub fn open_project_link(project_id: &str) -> Option<String> {
+    let valid =
+        !project_id.is_empty() && project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    valid.then(|| format!("{URL_SCHEME}://open?project={project_id}"))
+}
+
+/// A project of the application for one workspace folder, registered in a
+/// home's `.gemini/config/projects/<id>.json` in the form the language
+/// server reads (`exa.project_pb.Project` as JSON: `id`, `name`,
+/// `projectResources.resources[].folderUri`; read back by `ReadProjects` on
+/// 2.41.3 when the file exists at start). A conversation started in it runs
+/// in that folder, so the folder's `.agents/skills` and `.agents/rules` are
+/// loaded. The registration is the caller's: remove it with
+/// [`LanguageServerClient::delete_project`] while the application runs, or
+/// [`Self::remove`] after it quit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceProject {
+    /// The project's id (a fresh UUID).
+    pub id: String,
+    /// Its file.
+    pub path: PathBuf,
+}
+
+impl WorkspaceProject {
+    /// Register `workspace` (an absolute directory) as the project `name`
+    /// in `home`. The file is created new; an existing one is never
+    /// replaced.
+    pub fn register(home: &Path, workspace: &Path, name: &str) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        let folder_uri = url::Url::from_directory_path(workspace)
+            .map_err(|()| {
+                std::io::Error::other(format!(
+                    "{} is not an absolute directory",
+                    workspace.display()
+                ))
+            })?
+            .as_str()
+            .trim_end_matches('/')
+            .to_string();
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = AntigravityPaths::new(home).projects_config_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{id}.json"));
+        let project = serde_json::json!({
+            "id": id,
+            "name": name,
+            "projectResources": { "resources": [ { "folderUri": folder_uri } ] },
+        });
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        file.write_all(
+            serde_json::to_string_pretty(&project)
+                .map_err(std::io::Error::other)?
+                .as_bytes(),
+        )?;
+        Ok(Self { id, path })
+    }
+
+    /// Remove the project's file; `false` when it was already gone.
+    pub fn remove(&self) -> std::io::Result<bool> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The application bundle `ah antigravity` reaches.
+pub const APP_BUNDLE: &str = "/Applications/Antigravity.app";
+
+/// The lines of a `ps -axo pid=,command=` listing whose command runs from
+/// inside `bundle` (the application, its Chromium helpers, its language
+/// server): any of them means an instance is running.
+pub fn bundle_processes(ps_listing: &str, bundle: &Path) -> Vec<String> {
+    let inside = format!("{}/", bundle.display());
+    ps_listing
+        .lines()
+        .filter(|line| {
+            line.trim_start()
+                .split_once(char::is_whitespace)
+                .is_some_and(|(_, command)| command.trim_start().starts_with(&inside))
+        })
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+/// An update the application's updater staged in `home` (the `HOME` it runs
+/// with): electron-updater's download (`Library/Caches/com.google.antigravity/pending`)
+/// or Squirrel.Mac's state and unpacked copy for `ShipIt`
+/// (`Library/Caches/com.google.antigravity.ShipIt/ShipItState.plist`,
+/// `update.*`), the places the 2.39.0 update used. `ShipIt` installs it over
+/// the bundle when the application quits.
+pub fn staged_update(home: &Path) -> Option<PathBuf> {
+    let caches = home.join("Library/Caches");
+    let pending = caches.join("com.google.antigravity/pending");
+    if pending.exists() {
+        return Some(pending);
+    }
+    let shipit = caches.join("com.google.antigravity.ShipIt");
+    let state = shipit.join("ShipItState.plist");
+    if state.exists() {
+        return Some(state);
+    }
+    std::fs::read_dir(&shipit)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("update."))
+        })
+}
 
 impl IsolatedInstance {
     /// Start the application executable `executable` (for example
@@ -580,6 +798,39 @@ impl IsolatedInstance {
                 .as_bytes(),
         )?;
         drop(store);
+        Self::spawn(executable, home, user_data_dir, &[])
+    }
+
+    /// Start the application executable on `profile`, an existing profile
+    /// it has run on before (an operator's sign-in among its state), with
+    /// the isolation of [`Self::start`]: the profile's home, its Chromium
+    /// profile, no network beyond loopback for Chromium. Nothing in the
+    /// profile is written by this call (its settings store is only read):
+    /// the update switch is checked again right before the start, and a
+    /// store that does not turn the update checks off is refused
+    /// ([`check_update_checks_off`]). `extra_args` follow the isolation
+    /// switches (for example an [`open_project_link`]).
+    pub fn start_on_profile(
+        executable: &Path,
+        profile: &ExistingProfile,
+        extra_args: &[String],
+    ) -> std::io::Result<Self> {
+        let store = std::fs::read_to_string(profile.user_data_dir.join(APP_STORAGE_FILE))?;
+        check_update_checks_off(&store).map_err(std::io::Error::other)?;
+        Self::spawn(
+            executable,
+            &profile.home,
+            &profile.user_data_dir,
+            extra_args,
+        )
+    }
+
+    fn spawn(
+        executable: &Path,
+        home: &Path,
+        user_data_dir: &Path,
+        extra_args: &[String],
+    ) -> std::io::Result<Self> {
         let child = std::process::Command::new(executable)
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
             .arg("--use-mock-keychain")
@@ -595,6 +846,7 @@ impl IsolatedInstance {
             .env("HTTPS_PROXY", NO_NETWORK_PROXY)
             .env("HTTP_PROXY", NO_NETWORK_PROXY)
             .env("NO_PROXY", "127.0.0.1,localhost")
+            .args(extra_args)
             .env("HOME", home)
             .env("CFFIXED_USER_HOME", home)
             .stdin(std::process::Stdio::null())
@@ -604,6 +856,7 @@ impl IsolatedInstance {
         Ok(Self {
             child,
             home: home.to_path_buf(),
+            user_data_dir: user_data_dir.to_path_buf(),
         })
     }
 
@@ -615,6 +868,11 @@ impl IsolatedInstance {
     /// The home the instance runs with.
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// The Chromium profile the instance runs with.
+    pub fn user_data_dir(&self) -> &Path {
+        &self.user_data_dir
     }
 
     /// The language-server processes the application started (its direct
@@ -766,7 +1024,12 @@ impl LanguageServerClient {
         Self {
             base: format!("http://{}", discovery.ls_http_addr),
             csrf_token: discovery.csrf_token.clone(),
-            http: reqwest::Client::new(),
+            // Loopback only: a proxy of the caller's environment must not
+            // carry the token anywhere.
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
@@ -848,6 +1111,99 @@ impl LanguageServerClient {
             })
             .collect())
     }
+}
+
+impl LanguageServerClient {
+    /// Remove the project `id` (`DeleteProject`; 2.41.3 deletes its file
+    /// under `~/.gemini/config/projects`).
+    pub async fn delete_project(&self, id: &str) -> Result<(), AgentError> {
+        self.call("DeleteProject", serde_json::json!({ "id": id })).await.map(|_| ())
+    }
+
+    /// Whether the application trusts the project `id`'s folders
+    /// (`GetProjectTrustStatus`), when it says.
+    pub async fn project_trusted(&self, id: &str) -> Result<Option<bool>, AgentError> {
+        let value = self
+            .call(
+                "GetProjectTrustStatus",
+                serde_json::json!({ "projectId": id }),
+            )
+            .await?;
+        Ok(value.pointer("/status/isProjectTrusted").and_then(|v| v.as_bool()))
+    }
+
+    /// The ids of the conversations the server holds
+    /// (`GetAllCascadeTrajectories`).
+    pub async fn conversation_ids(&self) -> Result<std::collections::BTreeSet<String>, AgentError> {
+        let value = self.call("GetAllCascadeTrajectories", serde_json::json!({})).await?;
+        Ok(conversation_ids_in(&value))
+    }
+
+    /// One conversation, its steps included (`GetCascadeTrajectory`).
+    pub async fn conversation(&self, id: &str) -> Result<serde_json::Value, AgentError> {
+        self.call(
+            "GetCascadeTrajectory",
+            serde_json::json!({ "cascadeId": id }),
+        )
+        .await
+    }
+
+    /// The slash commands the chat box offers for `workspace`
+    /// (`GetSlashCommands`), in the conversation `conversation` when given
+    /// (the server resolves the model from it; without one it needs a
+    /// model, which needs a sign-in).
+    pub async fn slash_commands(
+        &self,
+        workspace: &Path,
+        conversation: Option<&str>,
+    ) -> Result<serde_json::Value, AgentError> {
+        let mut request = workspace_request(workspace);
+        if let Some(id) = conversation {
+            request["cascadeId"] = serde_json::Value::from(id);
+        }
+        self.call("GetSlashCommands", request).await
+    }
+
+    /// The signed-in user's status (`GetUserStatus`). It names the account:
+    /// a caller uses it to redact, never to log.
+    pub async fn user_status(&self) -> Result<serde_json::Value, AgentError> {
+        self.call("GetUserStatus", serde_json::json!({})).await
+    }
+}
+
+/// The conversation ids in a `GetAllCascadeTrajectories` answer: the keys
+/// of its `trajectorySummaries` map (2.41.x), and every UUID-shaped
+/// `cascadeId`/`trajectoryId` value, so a change of shape still yields them.
+pub fn conversation_ids_in(answer: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    fn is_uuid(text: &str) -> bool {
+        uuid::Uuid::parse_str(text).is_ok()
+    }
+    fn visit(value: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, inner) in map {
+                    if (key == "cascadeId" || key == "trajectoryId")
+                        && inner.as_str().is_some_and(is_uuid)
+                    {
+                        out.insert(inner.as_str().unwrap_or_default().to_string());
+                    }
+                    visit(inner, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for inner in items {
+                    visit(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    if let Some(summaries) = answer.get("trajectorySummaries").and_then(|s| s.as_object()) {
+        out.extend(summaries.keys().filter(|k| is_uuid(k)).cloned());
+    }
+    visit(answer, &mut out);
+    out
 }
 
 fn workspace_request(workspace: &Path) -> serde_json::Value {
@@ -1311,6 +1667,187 @@ mod tests {
             waited >= std::time::Duration::from_millis(2500),
             "the command lasted only {waited:?}, not while the server ran"
         );
+    }
+
+    /// A profile that outlives a run keeps earlier runs' lines: the port is
+    /// the one logged after the last start line naming the server, and a
+    /// log whose start lines name other servers answers nothing (it used to
+    /// answer the first port in the file, a stale one).
+    #[test]
+    fn the_port_is_read_after_the_servers_own_start_line() {
+        let log = "Starting language server process with pid 100\n\
+                   I1218 server.go:1591] Language server listening on random port at 5001 for HTTPS (gRPC)\n\
+                   I1218 server.go:1591] Language server listening on random port at 5002 for HTTP\n\
+                   Starting language server process with pid 1000\n\
+                   I1218 server.go:1591] Language server listening on random port at 6002 for HTTP\n\
+                   Starting language server process with pid 200\n\
+                   I1218 server.go:1591] Language server listening on random port at 7002 for HTTP\n";
+        assert_eq!(http_port_for_pid(log, 100), Some(5002));
+        assert_eq!(
+            http_port_for_pid(log, 1000),
+            Some(6002),
+            "not 100's, a prefix of it"
+        );
+        assert_eq!(http_port_for_pid(log, 200), Some(7002));
+        assert_eq!(http_port_for_pid(log, 300), None, "another server's log");
+        // A pid that started a server in an earlier run too: the last start.
+        let reused = format!(
+            "{log}Starting language server process with pid 100\n\
+             I1218 server.go:1591] Language server listening on random port at 8002 for HTTP\n"
+        );
+        assert_eq!(
+            http_port_for_pid(&reused, 100),
+            Some(8002),
+            "the last run's"
+        );
+        // The server was started but has not logged its port yet.
+        assert_eq!(
+            http_port_for_pid("Starting language server process with pid 300\n", 300),
+            None
+        );
+        // The 2.2.x log: no start line, the server's own line.
+        let old =
+            "I0717 server.go:529] Language server listening on random port at 50884 for HTTP\n";
+        assert_eq!(http_port_for_pid(old, 4), Some(50884));
+        assert_eq!(
+            http_port_for_pid("listening on random port at 1 for HTTP", 4),
+            None
+        );
+    }
+
+    /// Only a store whose update switch is off is accepted.
+    #[test]
+    fn the_update_switch_must_be_off() {
+        assert!(check_update_checks_off(r#"{"autoCheckForUpdates":"false","x":"1"}"#).is_ok());
+        assert!(check_update_checks_off(r#"{"autoCheckForUpdates":false}"#).is_ok());
+        for (store, reason) in [
+            (r#"{"autoCheckForUpdates":"true"}"#, "not \"false\""),
+            (r#"{"autoCheckForUpdates":true}"#, "not \"false\""),
+            (r#"{"autoCheckForUpdates":"FALSE"}"#, "not \"false\""),
+            (r#"{"other":"false"}"#, "missing"),
+            ("[]", "not a JSON object"),
+            ("", "not JSON"),
+        ] {
+            let refused = check_update_checks_off(store).expect_err(store);
+            assert!(refused.contains(reason), "{store}: {refused}");
+        }
+    }
+
+    /// An existing profile opens only with its directories and an update
+    /// switch that is off, and opening it writes nothing.
+    #[test]
+    fn an_existing_profile_is_checked_and_left_as_it_was() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("profile");
+        assert!(ExistingProfile::open(&root).unwrap_err().contains("not a directory"));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("user-data")).unwrap();
+        assert!(ExistingProfile::open(&root).unwrap_err().contains(APP_STORAGE_FILE));
+        let store = root.join("user-data").join(APP_STORAGE_FILE);
+        std::fs::write(&store, r#"{"autoCheckForUpdates":"true"}"#).unwrap();
+        assert!(ExistingProfile::open(&root).unwrap_err().contains("not \"false\""));
+        std::fs::write(&store, r#"{"autoCheckForUpdates":"false"}"#).unwrap();
+        let before = std::fs::read(&store).unwrap();
+        let profile = ExistingProfile::open(&root).unwrap();
+        assert_eq!(profile.home, root.join("home"));
+        assert_eq!(profile.user_data_dir, root.join("user-data"));
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        assert_eq!(std::fs::read_dir(root.join("home")).unwrap().count(), 0);
+        assert!(ExistingProfile::open(Path::new("relative")).unwrap_err().contains("absolute"));
+    }
+
+    /// The deep link names the project, and nothing else gets into it.
+    #[test]
+    fn the_project_link_carries_only_an_id() {
+        assert_eq!(
+            open_project_link("3f2b-11aa").as_deref(),
+            Some("antigravity://open?project=3f2b-11aa")
+        );
+        for bad in ["", "a&prompt=x", "a b", "a/b", "../x"] {
+            assert_eq!(open_project_link(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A project is registered in the language server's form, never over an
+    /// existing file, and removed once.
+    #[test]
+    fn a_workspace_project_is_registered_and_removed() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let project = WorkspaceProject::register(&home, &workspace, "ws-project").unwrap();
+        assert_eq!(
+            project.path,
+            home.join(format!(".gemini/config/projects/{}.json", project.id))
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&project.path).unwrap()).unwrap();
+        assert_eq!(value["id"], project.id.as_str());
+        assert_eq!(value["name"], "ws-project");
+        assert_eq!(
+            value["projectResources"]["resources"][0]["folderUri"],
+            format!("file://{}", workspace.display()).as_str()
+        );
+        assert!(WorkspaceProject::register(&home, Path::new("relative"), "x").is_err());
+        assert!(project.remove().unwrap());
+        assert!(!project.remove().unwrap());
+        assert!(!project.path.exists());
+    }
+
+    /// Only processes running from inside the bundle are an instance.
+    #[test]
+    fn bundle_processes_are_found_by_their_path() {
+        let listing = "\
+  101 /Applications/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/x
+  102 /Applications/Antigravity.app/Contents/Resources/bin/language_server --x
+  103 /Applications/Antigravity.apps/Contents/MacOS/Other
+  104 /usr/bin/grep /Applications/Antigravity.app/Contents/MacOS/Antigravity
+  105 /opt/homebrew/bin/agy
+";
+        let found = bundle_processes(listing, Path::new(APP_BUNDLE));
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].starts_with("101 ") && found[1].starts_with("102 "));
+        assert!(bundle_processes("", Path::new(APP_BUNDLE)).is_empty());
+    }
+
+    /// Each place the updater stages a release is found.
+    #[test]
+    fn a_staged_update_is_found() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        assert_eq!(staged_update(home), None);
+        let caches = home.join("Library/Caches");
+        let shipit = caches.join("com.google.antigravity.ShipIt");
+        std::fs::create_dir_all(&shipit).unwrap();
+        assert_eq!(
+            staged_update(home),
+            None,
+            "an empty ShipIt cache stages nothing"
+        );
+        std::fs::create_dir_all(shipit.join("update.AbCd")).unwrap();
+        assert_eq!(staged_update(home), Some(shipit.join("update.AbCd")));
+        std::fs::write(shipit.join("ShipItState.plist"), "x").unwrap();
+        assert_eq!(staged_update(home), Some(shipit.join("ShipItState.plist")));
+        std::fs::create_dir_all(caches.join("com.google.antigravity/pending")).unwrap();
+        assert_eq!(
+            staged_update(home),
+            Some(caches.join("com.google.antigravity/pending"))
+        );
+    }
+
+    /// Conversation ids come from the summaries' keys and from id fields.
+    #[test]
+    fn conversation_ids_are_read_from_the_answer() {
+        let a = "11111111-2222-3333-4444-555555555555";
+        let b = "21111111-2222-3333-4444-555555555555";
+        let answer = serde_json::json!({
+            "trajectorySummaries": { a: { "summary": "x" }, "not-a-uuid": {} },
+            "other": [ { "cascadeId": b }, { "cascadeId": "nope" } ],
+        });
+        let ids: Vec<String> = conversation_ids_in(&answer).into_iter().collect();
+        assert_eq!(ids, [a, b]);
+        assert!(conversation_ids_in(&serde_json::json!({})).is_empty());
     }
 
     #[tokio::test]

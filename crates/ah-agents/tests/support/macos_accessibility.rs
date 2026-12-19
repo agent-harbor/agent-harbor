@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Reading and driving another application's window through the macOS
-//! accessibility API, for SAC-M9's real-application Cursor test.
+//! accessibility API, for SAC-M9's real-application Cursor and Antigravity
+//! tests.
 //!
 //! Cursor 3.35.4's release build refuses to start with
 //! `--remote-debugging-port` ("Release builds don't allow debugger
@@ -59,6 +60,12 @@ unsafe extern "C" {
     fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, length: c_ulong, string: *const u16);
     fn CGEventSetFlags(event: CFTypeRef, flags: u64);
     fn CGEventPostToPid(pid: i32, event: CFTypeRef);
+    fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
 }
 
 /// `kCGEventSourceStatePrivate`: events with a state of their own, not the
@@ -67,15 +74,45 @@ const EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 /// `kCGEventFlagMaskCommand`.
 pub const FLAG_COMMAND: u64 = 0x0010_0000;
 /// Virtual key codes (`HIToolbox/Events.h`): `kVK_ANSI_A`, `kVK_Delete`
-/// (backspace), `kVK_Escape`.
+/// (backspace), `kVK_Escape`, `kVK_Return`, `kVK_DownArrow`.
 pub const KEY_A: u16 = 0x00;
 pub const KEY_DELETE: u16 = 0x33;
 pub const KEY_ESCAPE: u16 = 0x35;
+pub const KEY_RETURN: u16 = 0x24;
+pub const KEY_DOWN: u16 = 0x7D;
 
 /// Whether this process may read and drive other applications' windows.
 pub fn is_trusted() -> bool {
     // SAFETY: no arguments; reads this process's TCC state.
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Whether the console session's screen is locked
+/// (`CGSSessionScreenIsLocked` in `CGSessionCopyCurrentDictionary`,
+/// <https://developer.apple.com/documentation/coregraphics/1454119-cgsessioncopycurrentdictionary>);
+/// `None` when this process has no window-server session. While it is
+/// locked, an application's windows are not exposed to accessibility
+/// (measured with Antigravity 2.41.3 on 2026-12-18: its `AXMainWindow`
+/// answered as the application element, with no window content below it,
+/// while its window was on screen behind the lock), so a test that reads a
+/// window refuses to start.
+pub fn screen_is_locked() -> Option<bool> {
+    // SAFETY: returns a new dictionary (create rule) or null.
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null reference we own, released on drop.
+    let session = unsafe { CFType::wrap_under_create_rule(raw) };
+    let key = CFString::new("CGSSessionScreenIsLocked");
+    // SAFETY: both references are live; the value follows the get rule.
+    let value = unsafe { CFDictionaryGetValue(session.as_CFTypeRef(), key.as_CFTypeRef()) };
+    if value.is_null() {
+        return Some(false);
+    }
+    // SAFETY: retained here (get rule) while `session` keeps it alive.
+    let value = unsafe { CFType::wrap_under_get_rule(value) };
+    Some(value.downcast::<CFBoolean>().is_some_and(bool::from))
 }
 
 /// One accessibility element of another application.
@@ -211,6 +248,9 @@ pub struct Node {
     pub description: String,
     /// `AXDOMClassList`, space-separated.
     pub classes: String,
+    /// The DOM `id` of the element and of each of its ancestors that has
+    /// one (`AXDOMIdentifier`), outermost first.
+    pub dom_ids: Vec<String>,
     /// The description of the nearest enclosing `AXApplicationGroup` (a
     /// labelled group of a list: "User", "1 Workspaces", …).
     pub group: String,
@@ -250,16 +290,23 @@ fn truncate(text: &str, max: usize) -> &str {
 /// Every element under `root`, depth first, up to `max_nodes` elements and
 /// `max_depth` levels.
 pub fn walk(root: &Element, max_nodes: usize, max_depth: usize) -> Vec<Node> {
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         element: &Element,
         depth: usize,
         group: &str,
+        ids: &[String],
         max_nodes: usize,
         max_depth: usize,
         out: &mut Vec<Node>,
     ) {
         if out.len() >= max_nodes {
             return;
+        }
+        let mut dom_ids = ids.to_vec();
+        let id = element.text("AXDOMIdentifier");
+        if !id.is_empty() {
+            dom_ids.push(id);
         }
         let node = Node {
             depth,
@@ -269,6 +316,7 @@ pub fn walk(root: &Element, max_nodes: usize, max_depth: usize) -> Vec<Node> {
             value: element.text("AXValue"),
             description: element.text("AXDescription"),
             classes: element.text("AXDOMClassList"),
+            dom_ids,
             group: group.to_string(),
             element: element.clone(),
         };
@@ -277,16 +325,25 @@ pub fn walk(root: &Element, max_nodes: usize, max_depth: usize) -> Vec<Node> {
         } else {
             group.to_string()
         };
+        let ids = node.dom_ids.clone();
         out.push(node);
         if depth >= max_depth {
             return;
         }
         for child in element.children() {
-            visit(&child, depth + 1, &inner_group, max_nodes, max_depth, out);
+            visit(
+                &child,
+                depth + 1,
+                &inner_group,
+                &ids,
+                max_nodes,
+                max_depth,
+                out,
+            );
         }
     }
     let mut out = Vec::new();
-    visit(root, 0, "", max_nodes, max_depth, &mut out);
+    visit(root, 0, "", &[], max_nodes, max_depth, &mut out);
     out
 }
 

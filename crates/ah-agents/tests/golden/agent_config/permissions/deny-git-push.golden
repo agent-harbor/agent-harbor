@@ -62,6 +62,6 @@ strict: unsupported fails the launch
 == agy 1.5.5
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: a run needs an HTTPS model endpoint, and every launch passes `--dangerously-skip-permissions`, under which the rules' effect is unknown | required=false
 strict: unsupported fails the launch
-== antigravity 2.39.0
+== antigravity 2.41.1
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: SAC-M9 measured the Antigravity GUI's commands and rules only (2.39.0, 2.41.1) | required=false
 strict: unsupported fails the launch

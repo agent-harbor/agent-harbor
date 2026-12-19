@@ -628,6 +628,15 @@ pub const SAC_M9_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Config
 /// the launcher reports); 2.41.1 was measured too.
 pub const ANTIGRAVITY_GUI_MEASURED_VERSION: &str = "2.39.0";
 
+/// The first Antigravity GUI release on which SAC-M9 observed the
+/// application load a rule with each of the four triggers Agent Harbor
+/// writes (`always_on`, `glob`, `model_decision`, `manual`): 2.41.1. On
+/// 2.39.0 only `always_on` was observed, so the `rules` record holds from
+/// this release, and a release from 2.39.0 to before it reads `unverified`
+/// for rules (its `commands` record still holds from
+/// [`ANTIGRAVITY_GUI_MEASURED_VERSION`]).
+pub const ANTIGRAVITY_GUI_RULES_VERSION: &str = "2.41.1";
+
 /// A record measured on Antigravity GUI `version` in SAC-M9.
 pub(super) const fn measured_sac_m9(version: &'static str) -> Basis {
     Basis::Measured {

@@ -1472,7 +1472,10 @@ test-agents-md-e2e *args: clean-ci-skipped-tests
 # Agent Harbor delivered a command and rules into by rule 3. The filter selects
 # both tests (sac_m9_gui_launchers_rule3_delivery and its _cursor twin). They open
 # windows on this host's display, so they run only here, behind AH_SAC_M9_GUI=1;
-# without it each prints SKIP-LOUD.
+# without it each prints SKIP-LOUD. The filter does not select
+# sac_m9_antigravity_signed_in_command_runs, and the recipe never sets
+# AH_SAC_M9_ANTIGRAVITY_PROFILE: that test runs on an operator's signed-in
+# profile only when someone runs it by name with both variables set.
 [doc("Run the SAC-M9 GUI tests (macOS; opens Antigravity and Cursor on session-private profiles)")]
 [positional-arguments]
 test-sac-m9-gui *args: clean-ci-skipped-tests
