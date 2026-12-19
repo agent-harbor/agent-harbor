@@ -5041,8 +5041,6 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // ended. The next daemon decides about those sessions.
     if let Some(aggregator) = shutdown_aggregator.as_ref() {
         aggregator.0.begin_shutdown();
-        // The runners' latest heartbeats kept in memory (§3.3 rule 3).
-        aggregator.0.flush_runner_beats().await;
     }
     // Every exit path runs the shutdown sequence below under the watchdog, so
     // it is bounded and each phase is reported (`daemon::shutdown`).
@@ -5068,6 +5066,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             ShutdownWatchdog::arm(reason, owned_endpoints.clone(), exit_code)
         }
     };
+
+    // The runners' latest heartbeats kept in memory (§3.3 rule 3), written with
+    // the time they arrived. After the watchdog is armed, so a slow database
+    // cannot stall the shutdown, and bounded on its own.
+    if let Some(aggregator) = shutdown_aggregator.as_ref() {
+        watchdog.phase("flush-runner-heartbeats");
+        if tokio::time::timeout(Duration::from_secs(5), aggregator.0.flush_runner_beats())
+            .await
+            .is_err()
+        {
+            warn!("the runners' latest heartbeats were not all written within 5 s of the shutdown");
+        }
+    }
 
     watchdog.phase("fleet-goodbye");
     // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_

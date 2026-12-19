@@ -82,7 +82,12 @@ const R3_POLL_THREADS: &[&str] = &[];
 /// What an idle wrapper may append to its recording, per second, over the
 /// window (the bench's probe saw one small frame a second per wrapper, each
 /// costing the daemon about nine wakeups: RA-M4b follow-up).
-const IDLE_RECORDED_EVENTS_PER_SECOND: f64 = 0.1;
+///
+/// The number: the 15 s checkpoint heartbeat is 1/15 = 0.067 a second, and over
+/// a 60 s window it lands 3 to 5 times (0.05 to 0.083). 0.15 is 9 records in
+/// the window: above the heartbeat with room for one start-up or window-edge
+/// record, and below the 1 a second the bench's probe first suspected.
+const IDLE_RECORDED_EVENTS_PER_SECOND: f64 = 0.15;
 
 /// The count of each kind of record in every `recording.ahr` under `root`.
 fn recording_tally(root: &Path) -> BTreeMap<String, u64> {

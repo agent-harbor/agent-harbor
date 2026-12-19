@@ -810,13 +810,22 @@
       description: The existing verdicts (no epoch, other epoch, repeat unchanged, end record never replaced by a heartbeat, terminal and no-obligation refusals) are unchanged by the fast path, on SQLite and PostgreSQL.
       status: pending
     - test_name: an_idle_wrapper_appends_no_more_than_a_checkpoint_heartbeat_to_its_recording
-      description: =idle_wrapper_wakeups= tallies the records in the wrapper's recording over its idle minute by kind and bounds them at 0.1 a second.
+      description: =idle_wrapper_wakeups= tallies the records in the wrapper's recording over its idle minute by kind and bounds them at 0.15 a second (the 15 s checkpoint heartbeat is 0.067 a second and lands 3 to 5 times in 60 s; 0.15 is 9 records, with room for one start-up or window-edge record).
       status: pending
     - test_name: test_session_supervision_runner_report_is_stored_from_the_attested_runner
       description: Updated to the amended rule 3, one case per assertion. A report that differs in more than its time (an OOM counter, the populated flag) is stored at once. The same beat again but for its time is held (the stored report and arrival time are unchanged) and the aggregator judges the runner alive. A beat by the task executor's path (=RunnerBeatLedger::store_carried=, the ledger the aggregator holds) is held when unchanged, written when changed, and one naming another session is refused.
       status: pending
     - test_name: session_supervision_completion_spool (existing)
       description: Unchanged expectations still hold: the replayed end record is stored once and a later heartbeat of its epoch changes nothing, neither the arrival time nor the revision.
+      status: pending
+    - test_name: test_session_supervision_a_held_report_is_stored_with_the_time_it_arrived
+      description: Review F1. A beat held in memory and written later (the shutdown flush) is stored with the time it arrived: one that arrived 180 s ago reads about 180 s old, so a runner that died hours before the shutdown without an end record reads stale. The plain store, which the flush used, stamps now.
+      status: pending
+    - test_name: test_session_supervision_a_stored_report_that_is_not_json_is_replaced
+      description: Review F4. A stored report that is not valid JSON does not fail every heartbeat after it; the next heartbeat replaces it.
+      status: pending
+    - test_name: a_session_that_went_quiet_is_forgotten_and_a_refused_one_is_dropped
+      description: Review F2. A session that sent no beat for 10 minutes leaves the ledger at the next sweep, and a beat the obligation refused (no row, another epoch, terminal, an end record already stored) is not kept, so the ledger follows the live sessions.
       status: pending
     - test_name: unchanged_beats_cause_at_most_one_commit_in_twelve
       description: N beats with unchanged content over a simulated clock cause at most about N/12 commits; one commit in each 60 s per session.
