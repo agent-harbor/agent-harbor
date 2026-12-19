@@ -51,8 +51,8 @@ Implement FSKit’s volume operations by delegating to `FsCore`. Concrete method
   - `FsCore::readdir(path)`; return as FSKit directory entries with attributes when requested.
 
 - Read/Write operations (FSVolume.ReadWriteOperations)
-  - read(from:item:at:offset:length:buffer) → `FsCore::open` (if no handle), `FsCore::read`, `FsCore::close` (if transient).
-  - write(contents:to:item:at:offset) → `FsCore::write` on an open handle; handle truncation when needed via `FsCore::truncate`.
+  - read(from:item:at:offset:length:buffer) → `FsCore::read` on the caller's open record opened for reading, else on a transient handle (`FsCore::open`, `FsCore::read`, `FsCore::close`); see [§ Open Records](#open-records).
+  - write(contents:to:item:at:offset) → `FsCore::write` on the caller's open record opened for writing, else on a transient handle, as for read; handle truncation when needed via `FsCore::truncate`.
 
 - Xattrs (FSVolume.XattrOperations)
   - xattr(named:of:) → `FsCore::xattr_get`
@@ -87,6 +87,18 @@ Each operation runs under the identity of the process that made it ([AgentHarbor
 
 - The identity comes from FSKit's per-call `FSAuditToken`: `pid`, `pidversion`, `euid` and `egid`, with the process's supplementary groups. A token that cannot be read counts as no token.
 - The adapter registers the identity with the core without parent or branch inheritance (the branch comes from the path, § Branch Directory Model), and caches the registration under `(pid, pidversion)`, so a later process that reuses the PID is registered again.
+
+### Open Records
+
+The adapter keeps one open record per FSKit open of a regular file. The caller of an FSKit call is the identity [§ Caller Identity](#caller-identity) resolves for that call.
+
+- `openItem(_:modes:)` opens a core handle under the caller's identity with the requested modes and creates one record `{handle, caller identity, registered core PID, modes}`.
+- A read or write runs on a record whose identity is the caller's and whose modes allow the operation: a read needs a record opened for reading, a write one opened for writing. With no such record, the operation opens a transient handle under the caller's identity with the modes it needs and closes it on every exit path. A handle opened by one caller identity never serves another identity's I/O.
+- `closeItem(_:modes:)` receives the modes the item keeps after this close (FSKit SDK header `FSVolume.h`, `closeItem:keepingModes:`). A close that keeps no mode retires every record of the item, whichever identity opened it. Any other close retires one record:
+  - one whose removal leaves the item's remaining records with the kept modes as the union of their modes; when the closing caller holds such a record, the retired record is one of the closing caller's;
+  - when no record qualifies, one of the closing caller's records, else any record of the item.
+- Retiring a record closes its handle in the core under the registered PID that opened it.
+- The open records are the only store of open handles; `FSItem.userData` holds none. Reclaiming or removing an item retires all its records.
 
 ### Branch Directory Model
 
