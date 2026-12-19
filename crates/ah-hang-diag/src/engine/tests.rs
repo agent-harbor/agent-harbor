@@ -1199,6 +1199,394 @@ fn test_a_polling_wait_at_no_cpu_is_not_a_busy_loop_bundle_6141108e() {
     );
 }
 
+/// How L2 saw the stacks in a recorded bundle.
+#[derive(Clone, Copy, Debug)]
+enum RecordedL2 {
+    /// `sample(1)` ran and L2's stack classifier named a busy loop.
+    Sampled,
+    /// L2 could not sample ("L2 unavailable: sample(1) did not finish …" or
+    /// "… the report contains no call graph"); the reading was only carried.
+    Unsampled,
+    /// No L2 stacks and no reason recorded.
+    NoStacks,
+}
+
+/// One recorded `BusyLoop` verdict: the bundle, the command tree's progress
+/// window (CPU ms, window ms, system calls), L1's and L2's confidence, how L2
+/// saw the stacks, and what the 2026-12-10 busy-loop definition makes of it.
+struct RecordedBusyLoop {
+    bundle: &'static str,
+    cpu_ms: u64,
+    window_ms: u64,
+    syscalls: u64,
+    l1: f32,
+    l2: f32,
+    stacks: RecordedL2,
+    expected: BlockedCategory,
+}
+
+/// Every `BusyLoop` verdict in the m4 evidence of the operator's
+/// false-positive report (2026-12-11), replayed through today's ladder.
+///
+/// The bundles: the accounting session's (2026-12-11, `ah` 0.6.22–0.6.26)
+/// and those under `~/dotfiles/.ah/diagnostics/2026-12-18` (the fleet
+/// managers' sessions, recorders as old as 0.6.17). Every one of them predates
+/// ec5d056272 (`specs/Agent-Anti-Halting.md` § "What a busy loop is"). The
+/// numbers are the bundles' own (`progress`, `levels`, `degradation_reasons`);
+/// the bundles themselves are not committed, since their command strings are
+/// an operator's.
+///
+/// All but seven used under 2% of a core: idle notification channels,
+/// `tail -F | grep` watches, `ssh` polls. They wait. The seven are one
+/// `grep -E '….{0,400}…'` (pid 58674) that ran a single pathological regex at
+/// 70–100% of a core with no I/O from 02:47 to 06:17: with its stacks sampled
+/// at a busy loop's CPU it stays a busy loop, the ruling's true positive; the
+/// one window where it used 70% while making system calls stays undecided.
+///
+/// The rule's other branches (a full core without sampled stacks, a starved
+/// spinner's demand) have no recorded bundle; the scripted tests below cover
+/// them (`test_steady_stacks_that_l2_did_not_name_a_busy_loop_leave_it_undecided`,
+/// `test_a_starved_spinner_is_a_busy_loop_by_its_demand`).
+#[test]
+fn test_the_recorded_m4_busy_loop_verdicts_replay_under_the_busy_loop_definition() {
+    use BlockedCategory::{BusyLoop, Unknown, WaitingForEvent};
+    use RecordedL2::{NoStacks, Sampled, Unsampled};
+    let recorded =
+        |bundle, cpu_ms, window_ms, syscalls, l1, l2, stacks, expected| RecordedBusyLoop {
+            bundle,
+            cpu_ms,
+            window_ms,
+            syscalls,
+            l1,
+            l2,
+            stacks,
+            expected,
+        };
+    let bundles = [
+        // 2026-12-11, the accounting session's `ah agent notifications`.
+        recorded("1deaa1f6", 4, 3118, 647, 0.6, 0.6, Sampled, WaitingForEvent),
+        recorded(
+            "1f83216b",
+            5,
+            3424,
+            583,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "2c53025b",
+            0,
+            3428,
+            26,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "849a4db0",
+            8,
+            3443,
+            774,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "9647ef74",
+            6,
+            3442,
+            753,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "99de23cd",
+            5,
+            3436,
+            803,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded("ceba2438", 3, 1980, 463, 0.6, 0.6, Sampled, WaitingForEvent),
+        recorded(
+            "dbbc0cb1",
+            5,
+            3443,
+            675,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "e20a818e",
+            5,
+            3426,
+            745,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "e8b412dc",
+            5,
+            3442,
+            854,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        // 2026-12-18, the managers' watches and commands.
+        recorded(
+            "07aca5fe",
+            6,
+            3535,
+            957,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "0be66b2c",
+            52,
+            3042,
+            12783,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "1022b14d",
+            13,
+            1368,
+            2277,
+            0.6,
+            0.6,
+            NoStacks,
+            WaitingForEvent,
+        ),
+        recorded(
+            "2420669f",
+            33,
+            3494,
+            5735,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "3b3a70d9",
+            22,
+            2174,
+            2638,
+            0.6,
+            0.6,
+            NoStacks,
+            WaitingForEvent,
+        ),
+        recorded(
+            "4401541c",
+            7,
+            2116,
+            2237,
+            0.6,
+            0.6,
+            Sampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "44d150f4",
+            3,
+            3424,
+            500,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "57ee1b0a",
+            3,
+            3450,
+            464,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "6fc02ff0",
+            15,
+            3423,
+            2322,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "7bb795da",
+            13,
+            3445,
+            2293,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "7c9df4e9",
+            6,
+            3430,
+            1021,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "ab90d4d3",
+            3,
+            3550,
+            490,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "bad6f763",
+            3,
+            3429,
+            531,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "db036157",
+            4,
+            1611,
+            636,
+            0.6,
+            0.75,
+            Sampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "e1346c38",
+            27,
+            3434,
+            4707,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "e33b282a",
+            7,
+            3460,
+            515,
+            0.6,
+            0.6,
+            Unsampled,
+            WaitingForEvent,
+        ),
+        recorded(
+            "e70f8f2f",
+            10,
+            2069,
+            2240,
+            0.6,
+            0.6,
+            Sampled,
+            WaitingForEvent,
+        ),
+        // The pathological regex: a true busy loop.
+        recorded("0fef7ff1", 1573, 1580, 6, 0.8, 0.99, Sampled, BusyLoop),
+        recorded("3e5bf8a7", 1550, 1581, 7, 0.8, 0.99, Sampled, BusyLoop),
+        recorded("4d589c66", 1540, 1684, 15, 0.8, 0.99, Sampled, BusyLoop),
+        recorded("75475660", 1639, 1665, 19, 0.8, 0.99, Sampled, BusyLoop),
+        recorded("e40f6cb1", 1531, 1599, 5, 0.8, 0.99, Sampled, BusyLoop),
+        recorded("0b742833", 1414, 1656, 3, 0.5, 0.94, Sampled, BusyLoop),
+        // 70% of a core while making system calls: not a full core.
+        recorded("5fe38aef", 1351, 1941, 8, 0.8, 0.99, Sampled, Unknown),
+    ];
+    let mut log = TestLog::new(
+        "test_the_recorded_m4_busy_loop_verdicts_replay_under_the_busy_loop_definition",
+    );
+    let mut mismatches = Vec::new();
+    for bundle in &bundles {
+        #[allow(clippy::cast_precision_loss)]
+        let cpu = bundle.cpu_ms as f64 / bundle.window_ms as f64;
+        // The rule asks only whether the window saw no system call at all
+        // (`settle_busy_loop`: a thread that never blocked). The replay's
+        // window is 200 ms, in which a bundle's own rate (5fe38aef: 8 calls
+        // over 1941 ms) can round to none, so a bundle that made calls makes
+        // at least one per 50 ms here.
+        let per_second = if bundle.syscalls == 0 {
+            0
+        } else {
+            (bundle.syscalls * 1000).div_ceil(bundle.window_ms).max(20)
+        };
+        let l2 = match bundle.stacks {
+            Sampled => stacks_finding(BusyLoop, bundle.l2, &[(1.0, 1.0)]),
+            Unsampled => unsampled_finding(BusyLoop, bundle.l2),
+            NoStacks => finding(BusyLoop, bundle.l2),
+        };
+        let backend = MockBackend::new()
+            .with_process(ROOT, 1, "zsh")
+            .with_progress_sampler(CpuUser::new(cpu, per_second))
+            .with_level(
+                ROOT,
+                DiagnosticLevel::L1,
+                finding(BusyLoop, bundle.l1),
+                Duration::ZERO,
+            )
+            .with_level(ROOT, DiagnosticLevel::L2, l2, Duration::ZERO);
+        log.line(format!(
+            "bundle {} ({:.1}% of a core):",
+            bundle.bundle,
+            cpu * 100.0
+        ));
+        let (outcome, _) = diagnose_cpu_user(&mut log, backend);
+        let classification = &outcome.bundle.classification;
+        if !outcome.is_stalled() || classification.category != bundle.expected {
+            mismatches.push(format!(
+                "{}: expected {:?}, got {:?} at {} (stalled: {})",
+                bundle.bundle,
+                bundle.expected,
+                classification.category,
+                classification.confidence,
+                outcome.is_stalled()
+            ));
+        }
+        if classification.category != BusyLoop {
+            assert!(
+                classification.evidence.iter().any(|line| line.contains("is set aside")),
+                "{}: a reading set aside says why: {log}",
+                bundle.bundle
+            );
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}\n{log}");
+}
+
 /// A sleep-poll loop (`hang_busyloop_sleep`) at no CPU waits, even when
 /// L2's stacks show the same sleep call in every sample.
 #[test]
