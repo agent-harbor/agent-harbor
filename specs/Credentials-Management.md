@@ -1828,13 +1828,21 @@ FC10 covers.
    among stored accounts, a continuation's re-bind and its fallback, a task's account hint and a
    configured default. Unlike an account at a limit, a refused account is never the
    every-account-at-limit fallback. The account notice of FC10 rule 5 names it with
-   `not usable here: its organization refuses the agent's subscription login (since <time>)`. An
-   account named with `--account` is still used, with a `warn` saying so: the person chose it.
-3. **The exclusion ends when the account is verified again.** The record holds until a successful
+   `not usable here: its organization refuses the agent's subscription login (since <time>)`.
+3. **A pinned launch stops instead of failing over.** A launch pinned to an account with
+   `--account` (what `ai --ah-account` passes) is the person's choice, so it never moves to
+   another account. When that account has a refusal in force, the launch does not start the
+   agent: it exits non-zero with `ah: <agent> accounts: '<name>' is pinned with --account, and its
+organization refuses the agent's subscription login (since <time>); pin another account, or
+run 'ah credentials verify <name>' once the organization allows it again.`. A wrapper that relaunches on
+   failure (`ai-launch-retry`) must not retry it as it is. A resumed session that is not pinned
+   re-binds its stored account only while that account is usable (rule 2 covers the re-bind),
+   so a restore never re-pins a refused account; a resume that passes `--account` is pinned.
+4. **The exclusion ends when the account is verified again.** The record holds until a successful
    verification is recorded for the account after the latest refusal (`ah credentials verify`, a
    re-authentication or a new login). Selection reads that verification from the registry, as the
    remote proxy does (decision Q95). A successful answer to another endpoint never ends it.
-4. **Weekly limits stay FC10's.** An account known to be at its weekly limit is already skipped by
+5. **Weekly limits stay FC10's.** An account known to be at its weekly limit is already skipped by
    FC10 rule 1, and a limit met at start moves a one-shot launch. Accounts their organization
    refuses do not change that.
 
