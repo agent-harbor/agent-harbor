@@ -134,6 +134,6 @@ fn a_looser_key_file_or_directory_is_refused() {
     keys.delete("codetracer").expect("a looser key file can still be deleted");
 
     std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let refused = MacDecisionKeys::new(&keys_dir).err().expect("a looser key directory");
+    let refused = MacDecisionKeys::new(&keys_dir).expect_err("a looser key directory");
     assert!(refused.to_string().contains("owner-only"), "{refused}");
 }
