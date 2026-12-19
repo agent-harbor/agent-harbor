@@ -10,7 +10,7 @@ in `Cargo.lock`. For dependencies from crates.io, this works automatically. Howe
 dependencies from git repositories, Nix requires:
 
 1. The git URL to be present in the lockfile (via `source = "git+..."`)
-2. A SHA256 hash in `flake.nix` `outputHashes` to verify the fetched content
+2. A SHA256 hash, in the shared `gitDeps` set of `nix/packages.nix`, to verify the fetched content
 
 If you use a **path dependency** (e.g., `fuser = { path = "./vendor/fuser" }`), the
 `Cargo.lock` will not contain a `source` URL, and Nix will fail to build the package
@@ -169,7 +169,7 @@ When you need to update the fork:
 2. Update the submodule (if used): `git submodule update --remote vendor/fuser`
 3. Run `cargo update -p fuser` to update the lockfile
 4. Recalculate the hash with `nix-prefetch-git`
-5. Update all `outputHashes` in `flake.nix` with the new hash
+5. Update the entry's `rev` **and** `hash` in `gitDeps` in `nix/packages.nix` together (step 7)
 
 ## Common Mistakes to Avoid
 
@@ -195,10 +195,11 @@ fuser = { git = "https://github.com/blocksense-network/fuser", branch = "agent-h
 fuser = { workspace = true }
 ```
 
-### Forgetting to Update All outputHashes
+### Updating the Revision Without the Hash
 
-Each Rust package derivation in `flake.nix` has its own `cargoLock.outputHashes` section.
-You must update **all of them** when adding or updating a forked dependency.
+`gitDepHashes` refuses a `rev` that disagrees with `Cargo.lock`, but it cannot tell a
+stale `hash`: update both in the same commit, with the hash computed for the new revision
+(step 7).
 
 ### Using SSH URLs in Workspace Dependencies
 
