@@ -614,17 +614,17 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
         );
     }
     let found = gauges(&text);
-    // LOSS-T-7: the gauge is one minus the reading, and has no series without
-    // a reading (LOSS-INV1).
+    // LOSS-T-7: the gauge is one minus the reading, and NaN without a
+    // reading (LOSS-INV1: no value is invented; OBS-AREQ22: the account is
+    // still on the series).
     near(
         gauge(&found, UNSPENT, "acct-05", "weekly"),
         0.75,
         "unspent of the read window",
     );
-    assert_eq!(
-        gauge(&found, UNSPENT, "acct-06", "weekly"),
-        None,
-        "a value was invented"
+    assert!(
+        gauge(&found, UNSPENT, "acct-06", "weekly").is_some_and(f64::is_nan),
+        "a value was invented, or the account left the series"
     );
     // LOSS-T-8: hours count down from the reset on the fake clock.
     near(
@@ -658,10 +658,10 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
             "{labels:?}"
         );
     }
-    // 33 accounts of two windows each, minus what has no reading: at most
-    // two series per account-window, inside the 400 of LOSS-INV3 beside the
-    // loss counters (66 account-windows, 132 gauge series).
-    assert!(found.len() <= 2 * 66, "{} gauge series", found.len());
+    // 33 accounts of two windows each, read or not: two series per
+    // account-window, inside the 400 of LOSS-INV3 beside the loss counters
+    // (66 account-windows, 132 gauge series).
+    assert_eq!(found.len(), 2 * 66, "{} gauge series", found.len());
     assert_eq!(lost(&text, "acct-05"), 0.0, "a loss before the reset");
     assert_eq!(ended_loss(&text, "acct-05"), 0.0);
 
@@ -682,14 +682,17 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
 
     // The at-risk expression, evaluated by hand over the scrape (promtool is
     // not in the dev shell): the windows within 24 h and not yet reset are
-    // acct-05 (reading) and acct-06 (no reading, so nothing to sum).
+    // acct-05 (reading) and acct-06 (no reading: NaN, which `>= 0` drops).
     assert!(
-        AT_RISK_PROMQL_24H.contains("hours_to_reset > 0") && AT_RISK_PROMQL_24H.contains("<= 24")
+        AT_RISK_PROMQL_24H.contains("unspent_ratio >= 0")
+            && AT_RISK_PROMQL_24H.contains("hours_to_reset > 0")
+            && AT_RISK_PROMQL_24H.contains("<= 24")
     );
     let at_risk: f64 = found
         .iter()
-        .filter(|(family, labels, _)| {
+        .filter(|(family, labels, value)| {
             family == UNSPENT
+                && *value >= 0.0
                 && gauge(&found, HOURS, &labels["account"], &labels["window"])
                     .is_some_and(|hours| hours > 0.0 && hours <= 24.0)
         })
