@@ -47,8 +47,9 @@ pub const CHECKOUT_ID: Option<&str> = {
 };
 
 /// The first 12 hex digits of the commit this binary was built from, when its
-/// packaging named one (`AH_BUILD_SOURCE_REVISION`, set by the Nix outputs of
-/// a committed tree); `None` for a Cargo build or an uncommitted tree.
+/// packaging named one (`AH_BUILD_SOURCE_REVISION`, set by the Nix dev
+/// outputs of a committed tree); `None` for a release-channel build, a Cargo
+/// build or an uncommitted tree.
 pub const SOURCE_REVISION: Option<&str> = {
     let revision = env!("AH_RESOLVED_SOURCE_REVISION");
     if revision.is_empty() {

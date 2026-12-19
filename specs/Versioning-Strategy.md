@@ -73,14 +73,14 @@ host moved to another build:
 | per-user daemon | `ah_build_info{component="daemon", version}`    | `GET /metrics` on its REST listener          |
 | LLM proxy       | `ah_build_info{component="llm-proxy", version}` | the proxy's `/metrics` (both admin surfaces) |
 
-The `version` label is the workspace version followed by `+` and the first 12
-hex digits of the commit the binary was built from (`0.6.29+0123456789ab`),
-so every commit a host is moved to is a new value, not only a workspace version
-bump. The commit comes from `AH_BUILD_SOURCE_REVISION`, which the Nix outputs
-set to the flake's `self.rev` for every channel; the build fails when it is
-set to anything but a full lowercase git commit hash. A build that names no
-commit (a Cargo build, or a Nix build of an uncommitted tree) reports the bare
-workspace version. The label never carries the build channel or the checkout
+The `version` label of a packaged (release-channel) build is the workspace
+version (`0.6.29`): a packaged build embeds no commit, and every fleet build
+bumps the version instead, so each pin reports its own value. A Nix dev build
+of a committed tree appends `+` and the first 12 hex digits of its commit
+(`0.6.29+0123456789ab`), from `AH_BUILD_SOURCE_REVISION`, which only the dev
+outputs set (to the flake's `self.rev`); the build fails when it is set to
+anything but a full lowercase git commit hash. A Cargo build, or a build of an
+uncommitted tree, reports the bare workspace version. The label never carries the build channel or the checkout
 id: those stay in `--version`, the PID file and the handshake.
 
 The daemon's `GET /metrics` route exists only on a server that names its

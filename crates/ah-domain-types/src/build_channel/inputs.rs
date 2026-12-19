@@ -39,11 +39,11 @@ pub const RESOLVED_CHECKOUT_ID_VARIABLE: &str = "AH_RESOLVED_CHECKOUT_ID";
 /// How many hex digits of the SHA-256 digest form a checkout id.
 pub const CHECKOUT_ID_HEX_DIGITS: usize = 12;
 
-/// The variable a Nix derivation sets to the commit it builds (the flake's
-/// `self.rev`; unset for an uncommitted tree), whichever the channel. It names
-/// the build in the `ah_build_info` series, so every commit a host is moved
-/// to shows as a new version, not only a workspace version bump. A Cargo
-/// build leaves it unset.
+/// The variable a Nix dev derivation sets to the commit it builds (the
+/// flake's `self.rev`; unset for an uncommitted tree). It names a dev build in
+/// the `ah_build_info` series. A packaged (release-channel) build and a Cargo
+/// build leave it unset: they report the bare workspace version, which every
+/// fleet build bumps.
 pub const SOURCE_REVISION_VARIABLE: &str = "AH_BUILD_SOURCE_REVISION";
 
 /// The compile-time variable through which the build script hands the

@@ -607,12 +607,9 @@ pub async fn auth_middleware(
 ) -> Result<Response, StatusCode> {
     // Skip authentication for health checks and OpenAPI docs
     let path = req.uri().path();
-    // `/metrics` exists only on a server that names its build-info
-    // component (the per-user daemon), and answers its one build series.
     if path == "/healthz"
         || path == "/readyz"
         || path == "/version"
-        || path == "/metrics"
         || path.starts_with("/docs/")
         || path == "/openapi.json"
         || path == "/api/v1/openapi.json"

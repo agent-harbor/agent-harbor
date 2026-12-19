@@ -467,11 +467,14 @@
       # `ah-release` (below) is the release-channel output. Setting the
       # revision makes these derivations differ per commit, by design.
       flakeRevision = inputs.self.rev or inputs.self.dirtyRev or inputs.self.narHash;
-      # The commit the `ah_build_info` and `ah_hub_build_info` series name
-      # (specs/Versioning-Strategy.md § Build info metric): `self.rev` of a
-      # committed tree, whichever the channel, so every commit a host is moved
-      # to shows as a new version. An uncommitted tree names none and reports
-      # the bare workspace version.
+      # The commit a dev build's `ah_build_info` and `ah_hub_build_info`
+      # series name (specs/Versioning-Strategy.md § Build info metric):
+      # `self.rev` of a committed tree. Dev outputs only: a dev derivation
+      # already differs per commit (the checkout id above). A packaged
+      # (release-channel) build embeds no commit, by the operator's decision
+      # of 2026-11-04 (fleet builds bump the version instead;
+      # issues/2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart.org),
+      # so `withReleaseChannel` drops it.
       sourceRevisionEnv = pkgs.lib.optionalAttrs (inputs.self ? rev) {
         AH_BUILD_SOURCE_REVISION = inputs.self.rev;
       };
@@ -494,26 +497,28 @@
       # refusal sits in the variable, not around the derivation, so
       # `nix flake show` still lists the outputs while building or
       # instantiating them fails.
-      releaseChannelEnv =
-        what:
-        {
-          AH_BUILD_CHANNEL =
-            if inputs.self ? dirtyRev then
-              throw "${what} refuses a dirty tree (${inputs.self.dirtyRev}): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Commit first, or build the default output without `-release`, which is a dev build."
-            else if !(inputs.self ? rev) then
-              throw "${what} refuses a source without a committed revision (no `self.rev`: a `path:` flake, a tarball, a repository without commits, or a lock file changed by an unwritten `--override-input`): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Build it from a `git+` or `github:` reference to a commit, or build the default output without `-release`, which is a dev build."
-            else
-              "release";
-        }
-        // sourceRevisionEnv;
+      releaseChannelEnv = what: {
+        AH_BUILD_CHANNEL =
+          if inputs.self ? dirtyRev then
+            throw "${what} refuses a dirty tree (${inputs.self.dirtyRev}): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Commit first, or build the default output without `-release`, which is a dev build."
+          else if !(inputs.self ? rev) then
+            throw "${what} refuses a source without a committed revision (no `self.rev`: a `path:` flake, a tarball, a repository without commits, or a lock file changed by an unwritten `--override-input`): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Build it from a `git+` or `github:` reference to a commit, or build the default output without `-release`, which is a dev build."
+          else
+            "release";
+      };
       # `drv` (a workspace Rust derivation) built for the release channel. A
-      # release build has no checkout id, so a dev derivation's
-      # `AH_BUILD_CHECKOUT_REVISION` is dropped.
+      # release build has no checkout id and embeds no commit, so a dev
+      # derivation's `AH_BUILD_CHECKOUT_REVISION` and
+      # `AH_BUILD_SOURCE_REVISION` are dropped.
       withReleaseChannel =
         what: drv:
         drv.overrideAttrs (old: {
           env =
-            (builtins.removeAttrs (old.env or { }) [ "AH_BUILD_CHECKOUT_REVISION" ]) // releaseChannelEnv what;
+            (builtins.removeAttrs (old.env or { }) [
+              "AH_BUILD_CHECKOUT_REVISION"
+              "AH_BUILD_SOURCE_REVISION"
+            ])
+            // releaseChannelEnv what;
         });
 
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
@@ -2986,9 +2991,6 @@
           # buildInputs entry puts the same library on the cc-wrapper's path.
           LIBSECCOMP_LINK_TYPE = "static";
           LIBSECCOMP_LIB_PATH = "${staticPkgs.libseccomp.lib}/lib";
-
-          # The commit its `ah_build_info` series names (see sourceRevisionEnv).
-          env = sourceRevisionEnv;
 
           meta = with pkgs.lib; {
             description = "LLM API proxy (musl static build)";
