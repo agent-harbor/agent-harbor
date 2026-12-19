@@ -770,3 +770,66 @@
     - test_name: production_peak_of_account_limits_and_usage_stream_connections
       description: the peak per second of =GET /api/v1/account-limits= and of usage-stream connections (=GET /api/v1/sessions/{id}/events= from wrappers), in the minute after a hub restart, before and after the pin carrying this. Both come from the hub's access log. Before: 452 account-limits requests in the first 70 s at 09:16 on 2026-11-27. The steady rate (about 600/min) is expected to stay the same until RA-M3: a wrapper still polls about every 30 s. A flat steady rate is therefore not a failure of this milestone; the peak after a restart is what it changes.
       status: pending (measured after the first hub restart under a wrapper pin carrying =5f822117850c=)
+
+** RA-M12: A runner's heartbeat costs the daemon one write a minute, not one a beat
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   From the idle bench (ah-redundancy-audit, 2026-12-03, 50 idle sessions): the
+   daemon wakes about 520 times a second, twice what it did before RA-M4
+   (238), and 2.8 sqlx worker wakes of every 9 per session-second are the
+   runner's heartbeat. Every wrapper sends one every 5 s
+   (Agent-Session-Supervision §3.3 rule 1), and the daemon commits it: on
+   SQLite =record_runner_report= resolves the tenant's UUID spelling with five
+   table scans, then runs BEGIN, a read, a clock query, the =UPDATE= and a
+   =synchronous = FULL= COMMIT, about 13 statements and one fsync, per beat per
+   session. The beat carries =sent_at_ms=, so no beat equals the last.
+
+   Operator decision 2026-12-14 (A): the daemon holds the latest beat in
+   memory and writes it only on a change, at 60 s, at an end record and at
+   shutdown (§3.3 rule 3, amended). =synchronous = FULL= stays. B first, which
+   needs no spec change: the one-statement fast path.
+
+*** Deliverables
+    - [ ] B: a heartbeat of the current epoch for an open obligation is one conditional =UPDATE= (BEGIN, the =UPDATE=, COMMIT), with the tenant matched by the row; every other outcome (repeat, other epoch, terminal, end record already stored, no row, another organization) is classified as before. The tenant-spelling scan is not run for it.
+    - [ ] A: the daemon keeps each session's latest beat and its arrival time in memory and writes the column only when the report differs from the stored one in anything but =sent_at_ms=, when the stored one is 60 s old, for an end record at once, and at shutdown.
+    - [ ] Both paths a runner's report reaches the daemon by store through one ledger (=ah_session_supervision::runner_beats::RunnerBeatLedger::store_carried=): the recording aggregator's stable socket (=ah-server= =store_runner_report=) and the task executor's own (=ah-rest-server= =executor.rs=, for runners of tasks the daemon launches). The daemon makes one ledger and gives it to both, so they gate and judge alike (separate commits: the aggregator first, then the executor).
+    - [ ] Staleness (§3.3 rule 2) is judged from the in-memory arrival time; a daemon with no in-memory beat for a session (a restart, a hot upgrade) calls the runner unknown, not stale, until one beat interval has passed.
+    - [ ] The spool rehydration (=runner_reports.rs=) still converges when the stored report is up to 60 s behind the spool's latest.
+    - [ ] The idle test counts what an idle wrapper appends to its recording, by kind, and bounds it (0.1 a second).
+    - [ ] The idle bench is rerun at 50 sessions: the daemon's committed heartbeat writes a second and its wakeups, before and after.
+
+*** Verification
+    - test_name: test_session_supervision_a_heartbeat_costs_a_bounded_number_of_statements
+      description: Five heartbeats that differ only in their time, stored for one obligation, each cost at most 4 statements (BEGIN, the =UPDATE=, COMMIT, one spare). Another organization's heartbeat for the same session is not stored and leaves the row (report and arrival time) unchanged.
+      status: pending
+    - test_name: test_session_supervision_runner_report_is_stored_for_the_current_epoch
+      description: The existing verdicts (no epoch, other epoch, repeat unchanged, end record never replaced by a heartbeat, terminal and no-obligation refusals) are unchanged by the fast path, on SQLite and PostgreSQL.
+      status: pending
+    - test_name: an_idle_wrapper_appends_no_more_than_a_checkpoint_heartbeat_to_its_recording
+      description: =idle_wrapper_wakeups= tallies the records in the wrapper's recording over its idle minute by kind and bounds them at 0.1 a second.
+      status: pending
+    - test_name: test_session_supervision_runner_report_is_stored_from_the_attested_runner
+      description: Updated to the amended rule 3, one case per assertion. A report that differs in more than its time (an OOM counter, the populated flag) is stored at once. The same beat again but for its time is held (the stored report and arrival time are unchanged) and the aggregator judges the runner alive. A beat by the task executor's path (=RunnerBeatLedger::store_carried=, the ledger the aggregator holds) is held when unchanged, written when changed, and one naming another session is refused.
+      status: pending
+    - test_name: session_supervision_completion_spool (existing)
+      description: Unchanged expectations still hold: the replayed end record is stored once and a later heartbeat of its epoch changes nothing, neither the arrival time nor the revision.
+      status: pending
+    - test_name: unchanged_beats_cause_at_most_one_commit_in_twelve
+      description: N beats with unchanged content over a simulated clock cause at most about N/12 commits; one commit in each 60 s per session.
+      status: pending
+    - test_name: an_end_record_and_a_shutdown_are_written_at_once
+      description: An end record is committed when it arrives, and a shutdown writes each session's latest beat first.
+      status: pending
+    - test_name: a_restarted_daemon_waits_a_beat_before_it_judges_a_runner
+      description: A daemon with no in-memory beat reads the runner as unknown for one beat interval, and stale only by the in-memory arrival time after it.
+      status: pending
+    - test_name: a_spool_converges_when_the_stored_beat_is_a_minute_behind
+      description: Rehydration with a stored report 60 s older than the spool's latest resends or keeps the spool, and removes it once an end record or a newer beat is stored.
+      status: pending
+    - test_name: idle_50_heartbeat_writes_and_daemon_wakeups
+      description: The idle bench at 50 sessions (ah-redundancy-audit), the daemon's committed heartbeat writes a second and its wakeups, before and after.
+      status: pending
