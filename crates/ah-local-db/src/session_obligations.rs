@@ -3072,15 +3072,43 @@ impl SessionObligationStore {
         &self,
         report: &RunnerReport,
     ) -> Result<RunnerReportRecording> {
+        self.record_runner_report_aged(report, std::time::Duration::ZERO).await
+    }
+
+    /// [`Self::record_runner_report`] for a report that arrived `age` ago: the
+    /// arrival time stored is the database time `age` before now, so a report
+    /// the daemon held in memory and writes later (at its shutdown) is stored
+    /// with the time it was seen, not the time it is written
+    /// (`specs/Agent-Session-Supervision.md` §3.3 rule 3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::record_runner_report`].
+    pub async fn record_runner_report_aged(
+        &self,
+        report: &RunnerReport,
+        age: std::time::Duration,
+    ) -> Result<RunnerReportRecording> {
+        let age_secs = age.as_secs() + u64::from(age.subsec_nanos() > 0);
         let json = report.to_json().map_err(|error| Error::generic(error.to_string()))?;
         let Some(epoch) = report.execution_epoch else {
             return Ok(RunnerReportRecording::NoEpoch);
         };
         let epoch = as_i64(epoch, "execution_epoch")?;
-        if report.kind == RunnerReportKind::Heartbeat
-            && self.store_heartbeat_in_one_statement(report, &json, epoch).await?
-        {
-            return Ok(RunnerReportRecording::Stored);
+        if report.kind == RunnerReportKind::Heartbeat {
+            // A stored report that is not valid JSON makes the statement's
+            // JSON functions fail: the slow path below replaces it.
+            match self.store_heartbeat_in_one_statement(report, &json, epoch, age_secs).await {
+                Ok(true) => return Ok(RunnerReportRecording::Stored),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        session_id = %report.session_id,
+                        %error,
+                        "the heartbeat's one-statement store failed; storing it the long way"
+                    );
+                }
+            }
         }
         let (org_id, mut tx) = self.begin_operation().await?;
         let org_bind = uuid_bind(tx.as_mut());
@@ -3124,7 +3152,7 @@ impl SessionObligationStore {
             tx.commit().await?;
             return Ok(verdict);
         }
-        let now = db_now_conn(&mut tx).await?;
+        let now = db_now_plus_conn(&mut tx, -i64::try_from(age_secs).unwrap_or(0)).await?;
         let replaced = if stored.is_some() {
             "latest_heartbeat_json = ?"
         } else {
@@ -3270,6 +3298,7 @@ impl SessionObligationStore {
         report: &RunnerReport,
         json: &str,
         epoch: i64,
+        age_secs: u64,
     ) -> Result<bool> {
         let namespace = EffectNamespace::new(self.tenant.org_id().as_str())?;
         let (mut tx, forms) = {
@@ -3290,14 +3319,16 @@ impl SessionObligationStore {
         let postgres = conn_is_postgres(tx.as_mut());
         let (now, kind_of_stored, epoch_of_stored) = if postgres {
             (
-                "to_char((transaction_timestamp() AT TIME ZONE 'UTC'), \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
+                format!(
+                    "to_char(((transaction_timestamp() - interval '{age_secs} seconds') \
+                     AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
+                ),
                 "(latest_heartbeat_json::json->>'kind')",
                 "(latest_heartbeat_json::json->>'execution_epoch')",
             )
         } else {
             (
-                "strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                format!("strftime('%Y-%m-%dT%H:%M:%fZ','now','-{age_secs} seconds')"),
                 "json_extract(latest_heartbeat_json, '$.kind')",
                 "json_extract(latest_heartbeat_json, '$.execution_epoch')",
             )

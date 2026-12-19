@@ -6745,6 +6745,118 @@ async fn test_session_supervision_a_heartbeat_costs_a_bounded_number_of_statemen
     Ok(())
 }
 
+/// Seconds between the stored arrival time of `session_id`'s latest runner
+/// report and now, read on SQLite.
+async fn seconds_behind(db: &Database, session_id: &str) -> Result<i64> {
+    let row = sqlx::query(
+        "SELECT CAST(strftime('%s','now') AS INTEGER) \
+         - CAST(strftime('%s', latest_heartbeat_at) AS INTEGER) AS behind \
+         FROM session_obligations WHERE session_id = ?",
+    )
+    .bind(session_id)
+    .fetch_one(db.pool())
+    .await?;
+    Ok(row.try_get("behind")?)
+}
+
+/// RA-M12 review F1 (Agent Session Supervision §3.3 rule 3): a beat the daemon
+/// held in memory and writes later, at its shutdown, is stored with the time
+/// it arrived, so a runner that died hours earlier without an end record
+/// still reads stale. Contrast: the plain store stamps the time of writing.
+#[tokio::test(flavor = "current_thread")]
+async fn test_session_supervision_a_held_report_is_stored_with_the_time_it_arrived() -> Result<()> {
+    use ah_domain_types::session_supervision::RunnerReportKind::Heartbeat;
+    use ah_local_db::RunnerReportRecording as Recorded;
+    let directory = tempfile::tempdir().context("create the SQLite fixture")?;
+    let url = format!("sqlite:{}", directory.path().join("aged.sqlite").display());
+    let db = Database::open(&url, &PoolConfig::default()).await.context("open SQLite")?;
+    let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+    let session_id = unique("runner-report-aged");
+    store
+        .admit_start(&admission(
+            &session_id,
+            nonterminal_state(
+                &session_id,
+                9,
+                DesiredProgress::Progressing,
+                ObservedExecution::Absent,
+            ),
+        ))
+        .await?;
+    anyhow::ensure!(
+        store
+            .record_runner_report(&runner_report(&session_id, Some(9), Heartbeat, 1))
+            .await?
+            == Recorded::Stored
+    );
+
+    // Held three minutes ago, written now: stored as three minutes old.
+    let mut held = runner_report(&session_id, Some(9), Heartbeat, 2);
+    held.containment.oom_kill = Some(1);
+    anyhow::ensure!(
+        store.record_runner_report_aged(&held, Duration::from_secs(180)).await? == Recorded::Stored
+    );
+    let behind = seconds_behind(&db, &session_id).await?;
+    anyhow::ensure!(
+        (179..240).contains(&behind),
+        "a beat that arrived 180 s ago is stored {behind} s old"
+    );
+
+    // The plain store, which the shutdown flush used, stamps now.
+    let mut plain = runner_report(&session_id, Some(9), Heartbeat, 3);
+    plain.containment.oom_kill = Some(2);
+    anyhow::ensure!(store.record_runner_report(&plain).await? == Recorded::Stored);
+    let behind = seconds_behind(&db, &session_id).await?;
+    anyhow::ensure!(behind < 30, "the plain store stamped {behind} s old");
+    Ok(())
+}
+
+/// RA-M12 review F4: a stored report that is not valid JSON does not fail every
+/// heartbeat after it; the next heartbeat replaces it.
+#[tokio::test(flavor = "current_thread")]
+async fn test_session_supervision_a_stored_report_that_is_not_json_is_replaced() -> Result<()> {
+    use ah_domain_types::session_supervision::RunnerReportKind::Heartbeat;
+    use ah_local_db::RunnerReportRecording as Recorded;
+    let directory = tempfile::tempdir().context("create the SQLite fixture")?;
+    let url = format!(
+        "sqlite:{}",
+        directory.path().join("broken.sqlite").display()
+    );
+    let db = Database::open(&url, &PoolConfig::default()).await.context("open SQLite")?;
+    let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+    let session_id = unique("runner-report-broken");
+    store
+        .admit_start(&admission(
+            &session_id,
+            nonterminal_state(
+                &session_id,
+                9,
+                DesiredProgress::Progressing,
+                ObservedExecution::Absent,
+            ),
+        ))
+        .await?;
+    sqlx::query(
+        "UPDATE session_obligations SET latest_heartbeat_json = 'not json', \
+         latest_heartbeat_at = '2026-01-01T00:00:00.000Z' WHERE session_id = ?",
+    )
+    .bind(&session_id)
+    .execute(db.pool())
+    .await?;
+    let beat = runner_report(&session_id, Some(9), Heartbeat, 5);
+    let outcome = store.record_runner_report(&beat).await?;
+    anyhow::ensure!(
+        outcome == Recorded::Stored,
+        "a heartbeat over a broken report: {outcome:?}"
+    );
+    let (stored, _) = store.latest_runner_report(&session_id).await?.expect("a stored report");
+    anyhow::ensure!(
+        stored == beat,
+        "the broken report was not replaced: {stored:?}"
+    );
+    Ok(())
+}
+
 /// Agent Session Supervision §3.3 (operator decision 2026-11-25), on SQLite
 /// and PostgreSQL: the latest runner report is stored in the obligation only
 /// for its current execution epoch; an end record is not replaced by a

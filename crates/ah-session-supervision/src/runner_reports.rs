@@ -818,6 +818,22 @@ pub async fn store_carried_report(
     session_id: &str,
     report_json: &[u8],
 ) -> ah_local_db::Result<CarriedReport> {
+    store_carried_report_aged(pool, session_id, report_json, std::time::Duration::ZERO).await
+}
+
+/// [`store_carried_report`] for a report that arrived `age` ago: stored with
+/// the arrival time of `age` before now (the daemon's shutdown writes beats it
+/// held in memory with the time it saw them).
+///
+/// # Errors
+///
+/// As [`store_carried_report`].
+pub async fn store_carried_report_aged(
+    pool: &ah_local_db::AnyPool,
+    session_id: &str,
+    report_json: &[u8],
+    age: std::time::Duration,
+) -> ah_local_db::Result<CarriedReport> {
     let report = match RunnerReport::from_json(report_json) {
         Ok(report) => report,
         Err(error) => return Ok(CarriedReport::Malformed(error.to_string())),
@@ -832,6 +848,6 @@ pub async fn store_carried_report(
     let tenant = ah_local_db::TenantContext::new(ah_local_db::TenantId::new(org_id)?);
     let store = ah_local_db::SessionObligationStore::new(pool, &tenant);
     Ok(CarriedReport::Recorded(
-        store.record_runner_report(&report).await?,
+        store.record_runner_report_aged(&report, age).await?,
     ))
 }
