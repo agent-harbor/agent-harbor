@@ -26,8 +26,12 @@ default = ["tray"]
 tray = ["dep:gtk", "dep:tray-icon", "tray-icon/gtk"]
 
 [dependencies]
+# Whether Agent Harbor's own desktop automation drives this desktop
+# (src/desktop_automation.rs): the `ah desktop` session registry.
+ah-automation-sessions = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-l10n = { workspace = true }
 ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }
 ah-process-output = { workspace = true }
@@ -49,6 +53,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # (rule 6 of specs/Agent-Harbor-GUI.md § "Background Process Login Start From
 # an AppImage"); a name, not a security digest.
 md-5 = "0.10"
+# The confirm view's window kind, read in its click handler
+# (src/voice_confirm.rs, `ConfirmViewWindow::of`); on macOS also the AppKit
+# panel setup.
+raw-window-handle = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 slint = { workspace = true, default-features = false, features = [
@@ -62,8 +70,18 @@ slint = { workspace = true, default-features = false, features = [
 tokio = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 tray-icon = { workspace = true, default-features = false, optional = true }
+# What a read-back of an always-on request must refuse (src/voice_confirm.rs,
+# `confirmable_command`): bidirectional classes, general categories and
+# display width; the versions already in the lock.
+unicode-bidi = "0.3.18"
+unicode-properties = "0.1.4"
+unicode-width = { workspace = true }
+# The nonce of an always-on read-back (src/voice_confirm.rs): a v4 UUID from
+# the OS random source.
+uuid = { workspace = true }
 
 [dev-dependencies]
+ah-l10n = { workspace = true, features = ["build"] }
 async-trait = { workspace = true }
 i-slint-backend-testing = { workspace = true }
 tempfile = { workspace = true }
@@ -76,6 +94,7 @@ tokio = { workspace = true, features = [
 ] }
 
 [build-dependencies]
+ah-l10n = { workspace = true, features = ["build"] }
 pkg-config = { workspace = true }
 slint-build = { workspace = true }
 
@@ -105,6 +124,14 @@ ashpd = { version = "0.13", default-features = false, features = [
 gtk = { version = "0.18", optional = true }
 libc = { workspace = true }
 x11rb = { workspace = true, features = ["xtest"] }
+# The read-back of an always-on request (src/notifications.rs, `read_back`):
+# a freedesktop notification whose action signals are taken only from the
+# notification server's unique bus name, which notify-rust does not check.
+# The same zbus 5 that notify-rust and ashpd already use, on tokio.
+zbus = { version = "5", default-features = false, features = [
+  "tokio",
+  "blocking-api",
+] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The StatusNotifierWatcher stand-in of tests/linux_sni_tray.rs (zbus on tokio,
@@ -125,4 +152,3 @@ objc = "0.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
-raw-window-handle = { workspace = true }

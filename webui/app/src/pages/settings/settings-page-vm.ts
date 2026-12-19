@@ -8,22 +8,24 @@
 
 import { createSignal } from 'solid-js';
 
+import { t } from '@agent-harbor/webui-shared/l10n';
+
 import type { SettingsServices } from './services';
 
-/** The page's tabs, in their order. */
+/** The page's tabs, in their order; each label is a message, formatted where it is shown. */
 export const SETTINGS_TABS = [
-  { id: 'general', label: 'General' },
-  { id: 'voice', label: 'Voice' },
+  { id: 'general', label: t({ comment: 'A Settings tab' })`General` },
+  { id: 'voice', label: t({ comment: 'A Settings tab' })`Voice` },
   // WCALL-AREQ8 (specs/WebUI-PRD.md; settings.md SET-50): the call settings, after Voice.
-  { id: 'calls', label: 'Calls' },
-  { id: 'notifications', label: 'Notifications' },
-  { id: 'keyboard', label: 'Keyboard Shortcuts' },
-  { id: 'agents', label: 'Agent Settings' },
-  { id: 'active', label: 'Active Agents' },
-  { id: 'extensions', label: 'Extensions' },
-  { id: 'capability-policy', label: 'Capability policy' },
-  { id: 'telemetry', label: 'Telemetry' },
-  { id: 'badge', label: 'Public Badge' },
+  { id: 'calls', label: t({ comment: 'A Settings tab' })`Calls` },
+  { id: 'notifications', label: t({ comment: 'A Settings tab' })`Notifications` },
+  { id: 'keyboard', label: t`Keyboard Shortcuts` },
+  { id: 'agents', label: t`Agent Settings` },
+  { id: 'active', label: t`Active Agents` },
+  { id: 'extensions', label: t`Extensions` },
+  { id: 'capability-policy', label: t`Capability policy` },
+  { id: 'telemetry', label: t({ comment: 'A Settings tab' })`Telemetry` },
+  { id: 'badge', label: t`Public Badge` },
 ] as const;
 
 export type TabId = (typeof SETTINGS_TABS)[number]['id'];

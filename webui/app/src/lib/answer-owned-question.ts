@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 import type { AgentQuestionAnswer } from '@agent-harbor/webui-shared/api';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /**
  * Whether a session in `status` no longer takes answers to its questions.
@@ -33,7 +34,7 @@ export function answerOwnedQuestion(
   return async (request: string, answer: AgentQuestionAnswer): Promise<void> => {
     const sessionId = focusedSessionId();
     if (!sessionId || sessionId !== ownerSessionId || isTerminal()) {
-      throw new Error('This question’s session is no longer available for answers.');
+      throw new Error(format(t`This question’s session is no longer available for answers.`));
     }
     await deliver(ownerSessionId, request, answer);
   };

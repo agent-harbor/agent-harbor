@@ -4,7 +4,7 @@
  *
  * JSON-RPC 2.0 server for Electron automation mode.
  *
- * This module implements an RPC server that allows external processes (like cloud-worker)
+ * This module implements an RPC server that allows external processes (such as `ah browser`)
  * to control the Electron app for browser automation sessions. Communication is done over
  * stdio using newline-delimited JSON (NDJSON).
  *
@@ -102,6 +102,16 @@ import {
 } from './real-chromium';
 import { SetupBrowserFailure, SetupBrowserSessions } from './setup-browser';
 import {
+  AttachRequestError,
+  AttachedSessionTable,
+  LiveTurnDiffer,
+  conversationIdOf,
+  historyItems,
+  validateAttachSessionRequest,
+  validateDetachSessionRequest,
+  type ObservedTurn,
+} from './browser-automation/session-attach';
+import {
   ChatServiceAdapter,
   ChatError,
   ChatGptAdapter,
@@ -143,8 +153,8 @@ import {
   SitePolicyError,
   sitePoliciesEqual,
   SITE_MODES_KEY,
-  explicitSiteRuleFor,
   loadProfileSiteModes,
+  siteModesAdmitLocalHost,
   agentSitePolicy,
   parseSitePackOption,
   sitePackPolicy,
@@ -280,14 +290,7 @@ export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 // ============================================================================
 
 /** Supported cloud provider identifiers. */
-export type ProviderType =
-  | 'chatgpt'
-  | 'claude'
-  | 'gemini'
-  | 'grok'
-  | 'copilot'
-  | 'cursor'
-  | 'jules';
+export type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor';
 
 /** Provider URL mappings. */
 export const PROVIDER_URLS: Record<ProviderType, string> = {
@@ -297,7 +300,6 @@ export const PROVIDER_URLS: Record<ProviderType, string> = {
   grok: 'https://x.com/i/grok',
   copilot: 'https://copilot.microsoft.com',
   cursor: 'https://cursor.com',
-  jules: 'https://jules.ai',
 };
 
 /**
@@ -331,6 +333,13 @@ const MAX_AUTOMATION_SESSION_TIMEOUT_MS = 300_000;
 // or the generic script watchdog fires. The RPC client has a larger transport
 // grace around this worker call.
 const SCRIPT_COMPLETION_GRACE_MS = 250;
+// How long a site pack's run may take, past its script, to end what the run
+// left running (`endSitePackRun`) before its windows are destroyed instead.
+// The script watchdog fires at the timeout plus SCRIPT_COMPLETION_GRACE_MS,
+// and the CLI waits 2 s past the timeout (`ELECTRON_WORKER_TIMEOUT_GRACE` in
+// `crates/ah-cli/src/browser.rs`), so the teardown ends inside the run's
+// timeout as the CLI sees it.
+const SITE_PACK_TEARDOWN_BUDGET_MS = 1_500;
 const MAX_SCRIPT_MEMORY_CAP_BYTES = 512 * 1024 * 1024;
 const MAX_LOGIN_TIMEOUT_SECS = 3600;
 const MAX_VERIFY_LOGIN_TIMEOUT_SECS = 300;
@@ -391,6 +400,9 @@ async function preparePageForProviderChecks(page: Page, timeoutMs: number): Prom
 /**
  * Request parameters for starting a new automation session.
  */
+/** How often an attached conversation's page is polled for changes. */
+const ATTACH_OBSERVE_INTERVAL_MS = 1500;
+
 export interface StartSessionRequest {
   /** Cloud provider identifier. */
   provider: ProviderType;
@@ -636,6 +648,16 @@ export interface SessionEvalScriptRequest {
      * the script runs.
      */
     sitePack?: SitePackScope;
+    /**
+     * With `sitePack` only: a script of the real-site suite's own (`ah
+     * browser run-script --pack-after`) that judges the page the pack's
+     * script leaves. It runs once the pack's script has ended, however it
+     * ended, unless the run timed out: in a sandbox of its own, with the same
+     * confinement, before the run's end sends the page to `about:blank`
+     * ({@link AutomationRpcServer.endSitePackRun}). Its result or error is the
+     * run's `site_pack_after` event; it never changes the run's own result.
+     */
+    sitePackAfter?: string;
   };
 }
 
@@ -783,6 +805,10 @@ interface BrowserRunEvent {
   reason?: string;
   /** `site_mode_refused` of a site pack's run: the pack. */
   pack?: string;
+  /** `site_pack_after`: what `options.sitePackAfter` returned. */
+  result?: unknown;
+  /** `site_pack_after`: why `options.sitePackAfter` failed. */
+  error?: unknown;
 }
 
 interface BrowserNetworkEntry {
@@ -1062,6 +1088,15 @@ interface BrowserAutomationInstance {
    */
   sitePackPolicy?: SitePolicy;
   /**
+   * Set only while a site pack's script runs: the origins inside the pack's
+   * domains that the run's requests reached, and the scopes of the service
+   * workers that registered or ran in that time. Only a document of one of
+   * these origins can have registered a service worker during the run, so
+   * the run's teardown unregisters the service workers of each
+   * ({@link AutomationRpcServer.endSitePackRun}).
+   */
+  sitePackRunOrigins?: Set<string>;
+  /**
    * Set from the start of a `sessionEvalScript` run on this instance to its
    * end, however it ends. One run at a time: a run's per-instance state
    * (its site pack's confinement, its sign-in widening, its event sink and
@@ -1197,6 +1232,15 @@ export class AutomationRpcServer {
     { resolve: (result: unknown) => void; reject: (error: unknown) => void }
   >();
   private hostRequestSeq = 0;
+  /**
+   * Conversations attached for live observation (`attachSession`,
+   * `specs/Cloud-Session-Event-Capture.md`): one hidden page and one
+   * observer per `(profile, conversation URL)`.
+   */
+  private readonly attachedSessions = new AttachedSessionTable<{
+    instanceId: string;
+    timer: ReturnType<typeof setInterval> | null;
+  }>();
 
   constructor(options: AutomationRpcServerOptions = {}) {
     this.stdio = options.stdio ?? new AutomationStdioLink();
@@ -1228,6 +1272,8 @@ export class AutomationRpcServer {
       ['awaitLogin', this.handleAwaitLogin.bind(this)],
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
+      ['attachSession', this.handleAttachSession.bind(this)],
+      ['detachSession', this.handleDetachSession.bind(this)],
       ['listConversationEnvelopes', this.handleListConversationEnvelopes.bind(this)],
       ['fetchConversations', this.handleFetchConversations.bind(this)],
       ['setupBrowserOpen', params => this.runSetupCall(() => this.setupBrowsers.open(params))],
@@ -1268,9 +1314,10 @@ export class AutomationRpcServer {
   /**
    * What the egress proxy of the profile at `profileRoot` admits
    * (`browser-automation/egress-proxy.ts`): the session's network; local
-   * addresses only for a host an explicit `siteModes.sites` entry of the
-   * profile names with a mode other than `operator-only` (a malformed block
-   * names none: such a profile is refused anyway); never the daemon's ports,
+   * addresses only for a host an operator-written `siteModes.sites` entry
+   * of the profile names itself, with a mode other than `operator-only`
+   * (`siteModesAdmitLocalHost`; a malformed block names none: such a
+   * profile is refused anyway); never the daemon's ports,
    * this host's DevTools port, an egress proxy or an open remote view.
    */
   private egressPolicy(profileRoot: string): EgressPolicy {
@@ -1284,12 +1331,7 @@ export class AutomationRpcServer {
       // A person's own `ah browser` keeps the machine's network; its proxy
       // is there for the tunnel check only (`ensureEgressProxy`).
       network: this.sessionNetwork ?? 'host',
-      allowsLocal: host => {
-        if (siteModes === undefined) return false;
-        const authority = host.includes(':') ? `[${host}]` : host;
-        const rule = explicitSiteRuleFor(siteModes, `http://${authority}/`);
-        return rule !== null && rule.mode !== 'operator-only';
-      },
+      allowsLocal: host => siteModesAdmitLocalHost(siteModes, host),
       forbiddenLocalPorts: () => {
         const ports = new Set<number>([
           ...this.daemonPorts,
@@ -2331,6 +2373,225 @@ export class AutomationRpcServer {
   }
 
   /**
+   * `attachSession`: open (or reuse) a hidden, profile-bound page on an
+   * existing conversation, verify its login, answer the rendered history
+   * after `cursor`, and start streaming `observeSessionEvents` notifications
+   * of what changes (`specs/Cloud-Session-Event-Capture.md` § Electron/CDP
+   * Attach & Live Observation Protocol).
+   *
+   * A signed-out profile is `-32003` with `data.code: "login_required"` and
+   * the handoff a person signs in through (`awaitLogin`, whose CDP remote
+   * view the CLI opens); no page is left open behind it.
+   */
+  private async handleAttachSession(params: unknown): Promise<{
+    automationSessionId: string;
+    resolvedUrl: string;
+    conversationId: string;
+    reused: boolean;
+    initialHistory: ReturnType<typeof historyItems>;
+  }> {
+    let req: ReturnType<typeof validateAttachSessionRequest>;
+    try {
+      req = validateAttachSessionRequest(params, isValidProvider);
+    } catch (e) {
+      if (e instanceof AttachRequestError) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, e.message);
+      }
+      throw e;
+    }
+    const provider = req.service as ProviderType;
+    const profilePath = resolveAgentBrowserProfilePath(req.profilePath);
+    const adapter = this.createAdapter(provider);
+    const conversationId = conversationIdOf(req.targetUrlOrId);
+    const resolvedUrl = adapter.conversationUrl(conversationId);
+    const timeoutMs = Math.max(15000, (req.timeout ?? 120) * 1000);
+
+    const existing = this.attachedSessions.find(profilePath, resolvedUrl);
+    if (existing) {
+      const instance = this.browserInstances.get(existing.handle.instanceId);
+      const turns = instance ? await this.observedTurns(adapter, instance, timeoutMs) : [];
+      return {
+        automationSessionId: existing.automationSessionId,
+        resolvedUrl,
+        conversationId,
+        reused: true,
+        initialHistory: historyItems(turns, req.cursor),
+      };
+    }
+
+    const instance = await this.openBrowserAutomationInstance(profilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl: resolvedUrl,
+      timeout: timeoutMs,
+      width: 1600,
+      height: 1000,
+    });
+    let attached = false;
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+      const loginStatus = await this.pollLoginStatus(adapter, frame);
+      if (loginStatus.status !== 'authenticated') {
+        throw new RpcError(
+          JsonRpcErrorCode.AuthenticationFailed,
+          `Not authenticated with ${provider}. ${signInAdvice(provider, profileNameOf(profilePath))}`,
+          {
+            code: 'login_required',
+            provider,
+            loginStatus,
+            handoff: {
+              kind: 'cdp_remote_view',
+              method: 'awaitLogin',
+              params: { provider, profilePath: req.profilePath },
+            },
+          },
+        );
+      }
+      await adapter.openConversation(frame, conversationId);
+      await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => undefined);
+      const turns = await this.observedTurns(adapter, instance, timeoutMs);
+      const automationSessionId = `attach-${randomUUID()}`;
+      const handle = {
+        instanceId: instance.id,
+        timer: null as ReturnType<typeof setInterval> | null,
+      };
+      this.attachedSessions.add({ automationSessionId, profilePath, resolvedUrl, handle });
+      handle.timer = this.startSessionObserver(
+        automationSessionId,
+        adapter,
+        instance.id,
+        turns,
+        timeoutMs,
+      );
+      attached = true;
+      return {
+        automationSessionId,
+        resolvedUrl,
+        conversationId,
+        reused: false,
+        initialHistory: historyItems(turns, req.cursor),
+      };
+    } finally {
+      if (!attached) {
+        await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+      }
+    }
+  }
+
+  /** The conversation turns an attached page renders now. */
+  private async observedTurns(
+    adapter: ChatServiceAdapter,
+    instance: BrowserAutomationInstance,
+    timeoutMs: number,
+  ): Promise<ObservedTurn[]> {
+    const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+    return messages.map(message => ({
+      role:
+        message.role === 'user' ? 'user' : message.role === 'assistant' ? 'assistant' : 'system',
+      content: message.content,
+    }));
+  }
+
+  /**
+   * Poll an attached page's turns and notify what changed. The DOM-observer
+   * fallback of the spec: a site adapter with structured network frames
+   * replaces it per provider (CACP-M3/M4). A failing poll is reported once
+   * as a `failed` event (`OBSERVER_ERROR`) and polling goes on, so the CLI
+   * can report degraded fidelity instead of a silent gap.
+   */
+  private startSessionObserver(
+    automationSessionId: string,
+    adapter: ChatServiceAdapter,
+    instanceId: string,
+    initial: ObservedTurn[],
+    timeoutMs: number,
+  ): ReturnType<typeof setInterval> {
+    const differ = new LiveTurnDiffer(initial);
+    let busy = false;
+    let failing = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      const instance = this.browserInstances.get(instanceId);
+      if (!instance || !this.attachedSessions.get(automationSessionId)) {
+        clearInterval(timer);
+        return;
+      }
+      busy = true;
+      this.observedTurns(adapter, instance, timeoutMs)
+        .then(turns => {
+          failing = false;
+          for (const event of differ.next(turns)) {
+            this.sendNotification('observeSessionEvents', { automationSessionId, event });
+          }
+        })
+        .catch((error: unknown) => {
+          if (failing) return;
+          failing = true;
+          this.sendNotification('observeSessionEvents', {
+            automationSessionId,
+            event: {
+              id: `observer-error:${Date.now()}`,
+              turnIndex: -1,
+              event: 'failed',
+              code: 'OBSERVER_ERROR',
+              error: formatUnknownError(error),
+            },
+          });
+        })
+        .finally(() => {
+          busy = false;
+        });
+    }, ATTACH_OBSERVE_INTERVAL_MS);
+    return timer;
+  }
+
+  /**
+   * `detachSession`: stop observing; close the hidden page when asked. The
+   * remote conversation is never closed, deleted or cancelled.
+   */
+  private async handleDetachSession(params: unknown): Promise<{
+    automationSessionId: string;
+    detached: boolean;
+    pageClosed: boolean;
+    remoteSessionClosed: false;
+  }> {
+    let req: ReturnType<typeof validateDetachSessionRequest>;
+    try {
+      req = validateDetachSessionRequest(params);
+    } catch (e) {
+      if (e instanceof AttachRequestError) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, e.message);
+      }
+      throw e;
+    }
+    const session = this.attachedSessions.remove(req.automationSessionId);
+    if (!session) {
+      return {
+        automationSessionId: req.automationSessionId,
+        detached: false,
+        pageClosed: false,
+        remoteSessionClosed: false,
+      };
+    }
+    if (session.handle.timer) clearInterval(session.handle.timer);
+    let pageClosed = false;
+    if (req.closePage) {
+      await this.closeBrowserInstanceById(session.handle.instanceId).catch(() => undefined);
+      pageClosed = true;
+    }
+    return {
+      automationSessionId: req.automationSessionId,
+      detached: true,
+      pageClosed,
+      remoteSessionClosed: false,
+    };
+  }
+
+  /**
    * Stop Chromium from throttling the offscreen automation tab and spoof a
    * visible, focused document. Without this the tab reports
    * `visibilityState === 'hidden'`, so provider SPAs pause data fetching and an
@@ -3122,6 +3383,10 @@ export class AutomationRpcServer {
     const memoryBaselineBytes = process.memoryUsage().rss;
     let scriptWatchdog: ReturnType<typeof setTimeout> | undefined;
     let sandbox: ScriptSandboxHandle | undefined;
+    // The sandbox of `options.sitePackAfter`, once the pack's script ended.
+    let afterSandbox: ScriptSandboxHandle | undefined;
+    // Set while a site pack's run watches the session's service workers.
+    let stopWatchingServiceWorkers: (() => void) | undefined;
     // Set when the run ends (its `finally`): a setup step the watchdog
     // outran must not go on to start anything once it resolves.
     let runEnded = false;
@@ -3193,6 +3458,12 @@ export class AutomationRpcServer {
           // a durable instance may have left it there), so the pack's script
           // cannot read it.
           instance.sitePackPolicy = sitePackPolicy(instance.sitePolicy, request.options.sitePack);
+          instance.sitePackRunOrigins = new Set();
+          stopWatchingServiceWorkers = watchServiceWorkerScopes(
+            instance.electronSession,
+            instance.sitePackRunOrigins,
+            scope => withinSitePack(instance, scope),
+          );
           // No tunnel outlives the confinement's start: a host the profile
           // allowed before the run is not one for the pack's pages, and a peer
           // connection of the pack's pages opens none
@@ -3240,7 +3511,42 @@ export class AutomationRpcServer {
             hasHandoff: () => ah.hasHandoff(),
           },
         );
-        return await sandbox.result;
+        const afterScript = request.options.sitePackAfter;
+        if (afterScript === undefined) return await sandbox.result;
+        // The page the pack's script leaves is judged here, inside the run:
+        // its end sends the page to `about:blank` (`endSitePackRun`).
+        const packOutcome = await sandbox.result.then(
+          value => ({ value }),
+          (error: unknown) => ({ error }),
+        );
+        stillRunning();
+        sandbox.dispose();
+        afterSandbox = startSandboxedScript(
+          {
+            script: afterScript,
+            profile: browser.profile as { name: string; root: string },
+            memoryCapBytes: request.options?.memoryCapBytes,
+          },
+          {
+            // The suite's judgement only reads the page: it has no `ah`.
+            call: (namespace, method, args) =>
+              namespace === 'browser'
+                ? callSandboxedBrowserMethod(browser, method, args)
+                : Promise.reject(
+                    browserError('INVALID_ARGUMENT', 'the `ah` global is not available here'),
+                  ),
+            console: () => undefined,
+            hasHandoff: () => false,
+          },
+        );
+        try {
+          pushEvent({ type: 'site_pack_after', result: (await afterSandbox.result) ?? null });
+        } catch (error) {
+          pushEvent({ type: 'site_pack_after', error: mapBrowserError(error) });
+        }
+        stillRunning();
+        if ('error' in packOutcome) throw packOutcome.error;
+        return packOutcome.value;
       };
       const running = run();
       // A setup step the watchdog outran may still reject later.
@@ -3261,10 +3567,10 @@ export class AutomationRpcServer {
       };
     } finally {
       runEnded = true;
-      instance.scriptRunActive = false;
       // The sandbox renderer goes with the run, whether it finished, threw
       // or is still running (watchdog): nothing of the script outlives it.
       sandbox?.dispose();
+      afterSandbox?.dispose();
       // A handoff the script left behind (it timed out or threw while the
       // person worked) ends with the run: its view closes, and its request
       // to the CLI is rejected here (the CLI withdraws the inbox request).
@@ -3275,13 +3581,22 @@ export class AutomationRpcServer {
       );
       // Refusals belong to the run that caused them.
       instance.unreportedSiteModeRefusals = [];
+      if (scriptWatchdog !== undefined) {
+        clearTimeout(scriptWatchdog);
+      }
+      // A site pack's confinement lasts until what its run started has
+      // ended: its pages, their timers and workers, and the service workers
+      // it registered would otherwise go on under the profile's own modes.
+      if (instance.sitePackPolicy !== undefined) {
+        stopWatchingServiceWorkers?.();
+        await this.endSitePackRun(instance);
+      }
       // A sign-in's widening never outlives its run, however the run ended,
       // nor does a site pack's confinement.
       instance.personSignInPolicy = undefined;
       instance.sitePackPolicy = undefined;
-      if (scriptWatchdog !== undefined) {
-        clearTimeout(scriptWatchdog);
-      }
+      instance.sitePackRunOrigins = undefined;
+      instance.scriptRunActive = false;
       if (instance.runEventSink === pushEvent) {
         instance.runEventSink = undefined;
       }
@@ -3377,6 +3692,21 @@ export class AutomationRpcServer {
         `options.${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    const sitePackAfter = options.sitePackAfter;
+    if (sitePackAfter !== undefined) {
+      if (sitePack === undefined) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.sitePackAfter is accepted only with options.sitePack',
+        );
+      }
+      if (typeof sitePackAfter !== 'string' || sitePackAfter.trim() === '') {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.sitePackAfter must be a non-empty string',
+        );
+      }
+    }
 
     return {
       instance_id: instanceId,
@@ -3391,6 +3721,7 @@ export class AutomationRpcServer {
         fileInputs: options.fileInputs === 'refused' ? 'refused' : 'allowed',
         ...(personSignIn !== undefined ? { personSignIn } : {}),
         ...(sitePack !== undefined ? { sitePack } : {}),
+        ...(typeof sitePackAfter === 'string' ? { sitePackAfter } : {}),
       },
     };
   }
@@ -3460,6 +3791,12 @@ export class AutomationRpcServer {
       // Admitted: its connection may be a tunnel through the session's
       // proxy (`browser-automation/side-channels.ts`).
       this.ticketsFor(instance.electronSession).issue(details.url);
+      // A running pack's run remembers where its requests went: a document
+      // it loaded there may register a service worker (`endSitePackRun`).
+      recordSitePackRunOrigin(
+        this.sitePackRunHolding(instance.electronSession)?.sitePackRunOrigins,
+        details.url,
+      );
       if (details.url.startsWith('ws:') || details.url.startsWith('wss:')) {
         // WebSockets are only policed; the network log keeps to HTTP(S).
         callback({});
@@ -3577,6 +3914,71 @@ export class AutomationRpcServer {
     return refusal === null
       ? null
       : { owner: decider, refusal, ownsWebContents: owner !== undefined };
+  }
+
+  /**
+   * End what a site pack's run left running, before its policy is cleared
+   * (`specs/Browser-Automation/Browser-Command.md` § "Site packs",
+   * "Confinement in the host"): the instance's popups are destroyed, its
+   * window is sent to `about:blank`, which ends the page's timers, its
+   * dedicated and shared workers and its pending requests, and the service
+   * workers of every origin the run reached are unregistered.
+   *
+   * The pages get {@link SITE_PACK_TEARDOWN_BUDGET_MS}; a page that does not
+   * reach `about:blank` by then (a hung renderer) has its window destroyed.
+   * The service workers are always unregistered before this returns, so the
+   * policy is never cleared while one of the run's workers can still start.
+   */
+  private async endSitePackRun(instance: BrowserAutomationInstance): Promise<void> {
+    for (const child of instance.childWindows) {
+      // `destroy`, not `close`: a page's `beforeunload` cannot keep it.
+      if (!child.isDestroyed()) child.destroy();
+    }
+    instance.childWindows = [];
+    const window = instance.window;
+    const blankPage = async (): Promise<void> => {
+      if (window.isDestroyed()) return;
+      const contents = window.webContents;
+      // A `beforeunload` handler of the page cannot keep it either.
+      // https://www.electronjs.org/docs/latest/api/web-contents#event-will-prevent-unload
+      const allowUnload = (event: Electron.Event): void => event.preventDefault();
+      contents.on('will-prevent-unload', allowUnload);
+      try {
+        contents.stop();
+        await window.loadURL('about:blank').catch(() => undefined);
+      } finally {
+        if (!contents.isDestroyed()) contents.off('will-prevent-unload', allowUnload);
+      }
+    };
+    let budget: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      blankPage(),
+      new Promise<void>(resolve => {
+        budget = setTimeout(resolve, SITE_PACK_TEARDOWN_BUDGET_MS);
+      }),
+    ]);
+    clearTimeout(budget);
+    if (!window.isDestroyed() && window.webContents.getURL() !== 'about:blank') {
+      writeProtocolSafeDiagnostic(
+        `[ah browser site-pack] instance ${instance.id}: the page did not leave the run's ` +
+          'site in time; its window is destroyed',
+      );
+      window.destroy();
+    }
+    // Electron has no call that unregisters one registration; clearing an
+    // origin's `serviceworkers` storage unregisters and stops all of its
+    // service workers, those still installing included.
+    // https://www.electronjs.org/docs/latest/api/session#sesclearstoragedataoptions
+    for (const origin of instance.sitePackRunOrigins ?? []) {
+      await instance.electronSession
+        .clearStorageData({ origin, storages: ['serviceworkers'] })
+        .catch((error: unknown) =>
+          writeProtocolSafeDiagnostic(
+            `[ah browser site-pack] instance ${instance.id}: unregistering the service ` +
+              `workers of ${origin} failed: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
+    }
   }
 
   /**
@@ -5592,6 +5994,14 @@ export class AutomationRpcServer {
 
     this.isShuttingDown = true;
 
+    // Attached conversations: stop their observers (their pages close with
+    // every other browser instance below; the remote conversations are left
+    // as they are).
+    for (const attached of this.attachedSessions.all()) {
+      if (attached.handle.timer) clearInterval(attached.handle.timer);
+      this.attachedSessions.remove(attached.automationSessionId);
+    }
+
     // Closing browser sessions can stall (a wedged renderer, a CDP call that
     // never settles). Bound the whole shutdown so a lost parent can never leave
     // this process behind; `app.quit()` below normally wins the race.
@@ -5762,6 +6172,53 @@ function withinSitePack(instance: BrowserAutomationInstance, url: string): boole
   // A declared domain the profile makes operator-only is refused too, but it
   // is inside the pack; only a host no declared domain covers is outside.
   return siteModeRefusal(policy, url, 'GET')?.reason !== 'outside-pack-domains';
+}
+
+/**
+ * Add the origin of an admitted request `url` to a running site pack's
+ * `origins`, when it is a web origin (`endSitePackRun`).
+ */
+function recordSitePackRunOrigin(origins: Set<string> | undefined, url: string): void {
+  if (origins === undefined) return;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') origins.add(parsed.origin);
+  } catch {
+    // Not a URL this run can have a document at.
+  }
+}
+
+/**
+ * Record in `origins` the origin of every service worker of `session` whose
+ * scope is `inside` (the running pack's domains) and that registers or
+ * starts until the returned function is called. A worker started from the
+ * disk cache sends no request the run's listener sees.
+ * https://www.electronjs.org/docs/latest/api/service-workers
+ */
+function watchServiceWorkerScopes(
+  session: Session,
+  origins: Set<string>,
+  inside: (scope: string) => boolean,
+): () => void {
+  const workers = session.serviceWorkers;
+  const record = (scope: string): void => {
+    if (inside(scope)) recordSitePackRunOrigin(origins, scope);
+  };
+  const onRegistered = (_event: Electron.Event, details: { scope: string }): void =>
+    record(details.scope);
+  const onRunning = (details: Electron.Event<{ versionId: number }>): void => {
+    try {
+      record(workers.getInfoFromVersionID(details.versionId).scope);
+    } catch {
+      // The version is already gone.
+    }
+  };
+  workers.on('registration-completed', onRegistered);
+  workers.on('running-status-changed', onRunning);
+  return () => {
+    workers.off('registration-completed', onRegistered);
+    workers.off('running-status-changed', onRunning);
+  };
 }
 
 /** The `SITE_MODE_REFUSED` error the script sees for a refused request. */

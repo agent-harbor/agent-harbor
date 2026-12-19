@@ -15,8 +15,9 @@ of upstream's prebuilt archive. The build serves three goals:
    off, as [Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)
    requires, so the app and its helpers still never run as a general interpreter.
    `ah-node` is the app's only Node.js runtime: on macOS from AHE-M3, on Linux and
-   Windows from AHE-M4. There is no interim separate runtime: macOS releases wait for
-   AHE-M3 (operator, 2026-12-06). Linux and Windows use `node` on `PATH` until AHE-M4.
+   Windows from AHE-M4. Releases do not wait for it ([AHE-AREQ4](#ahe-areq4-releases-do-not-wait-for-ah-node-and-our-electron-is-a-cached-build-artifact-statusapproved)):
+   until then the app's Node.js programs run on `node` on `PATH`, with `RunAsNode` still
+   off, on macOS until AHE-M3 and on Linux and Windows until AHE-M4.
 2. **Looking like a normal browser** to sites that detect automation, where the cause
    is in the Electron or Chromium binaries rather than in application code.
 3. **Real browser chrome** (address bar, back, forward, reload, the page's origin) in
@@ -24,7 +25,9 @@ of upstream's prebuilt archive. The build serves three goals:
 
 The operator decided this on 2026-12-06 (ZK, relayed by voice-mgr), after the
 2026-11-25 decision of the Sensitive-Data-Sources owner to keep `RunAsNode` off, and
-approved this spec and its plan the same day: _Approved 2026-12-06 by ZK (BPP AHE)._ The
+approved this spec and its plan the same day: _Approved 2026-12-06 by ZK (BPP AHE)._ On
+2026-12-16 he replaced that decision's "macOS releases wait for AHE-M3, no interim
+runtime" with [AHE-AREQ4](#ahe-areq4-releases-do-not-wait-for-ah-node-and-our-electron-is-a-cached-build-artifact-statusapproved). The
 plan is [Agent Harbor Electron](../milestones/2026-12-06-Agent-Harbor-Electron.milestones.org)
 (namespace AHE).
 
@@ -79,8 +82,8 @@ app or its Helpers. On every platform:
    ([Entitlements and permissions](#entitlements-and-permissions),
    [Key custody refuses ah-node](#key-custody-refuses-ah-node)).
 
-Until AHE-M4 ships `ah-node` on Linux and Windows, Node.js programs there run on `node`
-on `PATH`.
+Until `ah-node` ships (AHE-M3 on macOS, AHE-M4 on Linux and Windows), the app's Node.js
+programs run on `node` on `PATH` with the fuses above still off (AHE-AREQ4).
 
 _Why:_ Sensitive-Store-Key-Custody.md's Client hardening, and the Sensitive-Data-Sources
 owner's conditions of 2026-11-25: the code that runs arbitrary JavaScript must not be a
@@ -107,6 +110,31 @@ _Why:_ the open issue
 has no measured signal yet; patching Chromium blind costs a rebase on every upgrade for
 no known gain.
 _Observed by:_ the measurement report (AHE-M5) listing each difference and its fix.
+
+### AHE-AREQ4: Releases do not wait for ah-node, and our Electron is a cached build artifact `[status:approved]`
+
+_Approved 2026-12-16 by ZK (operator decision, relayed by agent-upgrades)._ It replaces
+the decision of 2026-12-06 that macOS releases wait for AHE-M3 with no interim runtime.
+☐ Not implemented (AHE-M1, AHE-M2).
+
+- **ah-node does not block releases.** `ah-node` stays required in the long term
+  (AHE-AREQ2). Until AHE-M3 ships it on macOS, the macOS app's Node.js programs run on
+  `node` on `PATH` with `RunAsNode` off, as on Linux and Windows until AHE-M4
+  ([Packaging.md PKG-AREQ11](Packaging.md#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)
+  owns that runtime choice).
+- **The build starts now, as a cached artifact.** Work on our Electron build proceeds
+  at once (AHE-M1). Each build's dist archive is built once on a build executor, stored
+  in the organisation's S3 store under its build identity, and recorded by SHA-256 in
+  `electron/build.toml`. The release and the Nix app consume it by that hash, the way
+  they consume upstream's prebuilt Electron today; no release job and no Nix build
+  compiles Electron.
+
+_Why:_ a Chromium-scale build on the release path, or a release gated on the ah-node
+gate, would stall releases for long-term work.
+_Observed by:_ `tests/electron_build_contract.py` (the build workflow never runs inside
+`release.yml`, and each archive's SHA-256 and store key are recorded in
+`electron/build.toml`); `tests/release_own_electron_contract.py` (AHE-M2: the release
+jobs and `nix/macos-app.nix` fetch the recorded archive and refuse another hash).
 
 ## Build and Release
 
@@ -150,14 +178,39 @@ and which test covers it.
   local build cache, and 64 GB of RAM or more. The darwin-arm64 build needs a Mac with
   the Xcode version the Electron branch requires. Which hosts these are is recorded in
   the operator's dotfiles, not here.
+- **Only landed code builds.** A run builds a revision only when it is already on
+  `agents` or `dev`; any other revision is refused before the build starts. A tag or a
+  dispatch can name any commit, and the executor is persistent and holds the store's
+  write keys, so only reviewed code may run there.
 - **Caching.** The source checkout and the build cache persist on the executor between
   builds, so a patch-only change rebuilds incrementally. Full and incremental build
   times are measured in AHE-M1 and recorded in the plan.
 - **Outputs.** Each job produces the dist archive in upstream's layout
   (`electron-v<version>-<platform>-<arch>.zip`), its SHA-256 and the symbol files. They
-  are stored in the organisation's S3 artifact store under
-  `electron/<upstream version>-ah.<n>/`, and `electron/build.toml` records the hash of
-  each archive.
+  are stored in the organisation's S3 artifact store (the Garage bucket
+  `agent-harbor-fleet`) under `electron/<upstream version>-ah.<n>/`, and
+  `electron/build.toml` records the hash of each archive. Only the build job writes
+  there, with a write key it receives as a secret; nothing is uploaded before that key
+  exists.
+- **Publishing.** Every archive is uploaded before the platform's `SHA256SUMS`, so the
+  presence of `SHA256SUMS` means everything it lists is there. A build id already
+  published with the same `SHA256SUMS` is left alone, and one published with other
+  hashes is refused, because a published build id is immutable. Only the store's
+  "not found" answer means a build id is unpublished. Any other failure to read it
+  (network, authorization) stops the job, and nothing is uploaded.
+- **Nix distribution.** After publishing, the build job adds the dist archive to the
+  Nix store as a fixed-output path and pushes that path to the organisation's Attic
+  cache. The path is the one a flat-mode fixed-output derivation with the archive's
+  name and recorded SHA-256 has, and the job checks this. Nix gets the archive by
+  substituting that path from Attic, so no Nix build and no Nix user needs an S3 read
+  key (operator decision, 2026-12-16). A substituted path has no fetch URL a Nix user
+  could rebuild it from, so the path must stay available:
+  - the archives live in an Attic cache with no retention period, so Attic's garbage
+    collection never removes them;
+  - the S3 store remains the source of truth. Running the same step again on the
+    executor (`electron/build.py cache`) fetches the archive from S3, checks it
+    against the recorded SHA-256 and pushes it to Attic again, which restores a path
+    the cache has lost.
 
 ### Release integration
 
@@ -165,12 +218,15 @@ and which test covers it.
   and pass the unpacked directory to electron-builder as `electronDist`; `electronVersion`
   stays the upstream version. The fuses are flipped and the app is signed and
   notarized as today.
-- `nix/macos-app.nix` fetches the same archive by its recorded hash instead of
-  upstream's.
+- `nix/macos-app.nix` takes the same archive as a fixed-output path with its recorded
+  hash instead of upstream's, substituted from the Attic cache (no S3 read key).
 - Development keeps upstream's `electron` npm package for speed. CI's Electron tests run
   against our build once it exists, so a difference shows up before a release.
 - A platform whose build is not yet available keeps upstream's prebuilt Electron, and
   its release checks say so.
+- No release waits for `ah-node` (AHE-AREQ4): a release made before AHE-M3 (macOS) or
+  AHE-M4 (Linux, Windows) ships our build, or upstream's where ours is not yet
+  available, with the fuses off and the app's Node.js programs on `node` on `PATH`.
 
 ## The ah-node gate
 

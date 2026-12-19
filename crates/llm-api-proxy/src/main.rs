@@ -887,6 +887,9 @@ enum Commands {
 
         #[command(flatten)]
         overload: OverloadArgs,
+
+        #[command(flatten)]
+        question_rewrite: QuestionRewriteCliArgs,
     },
     /// Run the remote LLM proxy service (specs/Remote-LLM-Proxy.md): a TLS-first
     /// listener with a persistent name-constrained CA that authenticates every
@@ -1115,6 +1118,26 @@ enum Commands {
         #[arg(long = "plaintext-artifacts")]
         plaintext_artifacts: bool,
 
+        /// Write each request's whole body to the request log
+        /// (`requests.jsonl`), for `capture-agent-request-fixtures from-log`
+        /// (`specs/LLM-Request-Capture.md` LRC-AREQ8,
+        /// `specs/Agent-Request-Fixtures.md`). Without it the log's lines
+        /// carry the request's metadata and no body. Refused under a
+        /// third-party grant, like every raw-body sink.
+        #[arg(long = "request-fixtures")]
+        request_fixtures: bool,
+
+        /// The cap on the `plaintext/` bodies this session's directory keeps
+        /// (LRC-AREQ8, `llm-proxy.capture-max-bytes`): past it the oldest
+        /// exchanges are evicted first, each logged in
+        /// `<out-dir>/body-evictions.ndjson`. Default 2 GiB.
+        #[arg(
+            long = "capture-dir-max-bytes",
+            value_name = "BYTES",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        capture_dir_max_bytes: Option<u64>,
+
         /// Route provider requests through a **credential broker process** at
         /// `ip:port` on loopback (TPWI **M20** / M19 residual 1).
         ///
@@ -1218,6 +1241,33 @@ enum Commands {
         #[arg(long = "account-limits-ingest")]
         account_limits_ingest: bool,
 
+        /// Record the organization refusal the session's account's own
+        /// provider answers its login with (its organization turned off the
+        /// agent's subscription access) in the launch health file of the
+        /// credential store at this directory, so the launcher's selection
+        /// excludes the account (`specs/Credentials-Management.md` § Accounts
+        /// their organization refuses). The account is `--credential-account`,
+        /// of the agent `--account-health-agent` (else `--account-limits-agent`)
+        /// names. A write that fails is logged and never affects the request.
+        #[arg(
+            long = "account-health-dir",
+            value_name = "PATH",
+            conflicts_with = "organization_refusal_marker"
+        )]
+        account_health_dir: Option<PathBuf>,
+
+        /// The agent whose accounts `--account-health-dir` and
+        /// `--organization-refusal-marker` record refusals for (`claude`, …);
+        /// defaults to `--account-limits-agent`.
+        #[arg(long = "account-health-agent", value_name = "AGENT")]
+        account_health_agent: Option<String>,
+
+        /// A sandboxed session's form of `--account-health-dir`: write the
+        /// organization refusal as a marker (`organization-refusal.json`) in
+        /// `--out-dir`, which the next local launch imports.
+        #[arg(long = "organization-refusal-marker")]
+        organization_refusal_marker: bool,
+
         /// Collection mode for `AGENT` (`claude`, `codex` or `gemini`;
         /// Account Limits Dashboard AL19): the MITM forwards only that agent's
         /// allow-list of non-inference requests (its usage call) and answers
@@ -1288,6 +1338,20 @@ enum Commands {
         #[arg(long = "proxy-note", value_name = "JSON")]
         proxy_note: Option<String>,
 
+        /// The session's Shared Agent Configuration proxy delivery
+        /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`, SAC-M16),
+        /// as the JSON of a `ProxyDeliverySpec` the launcher resolved from
+        /// the agent-config plan: Antigravity CLI's `listExperiments` answers
+        /// are then relayed with `enable-customization-kind-rule` turned on,
+        /// each edit recorded in the spec's ledger (default
+        /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse
+        /// or validate is logged and ignored: no response is edited.
+        #[arg(long = "agent-config-delivery", value_name = "JSON")]
+        agent_config_delivery: Option<String>,
+
+        #[command(flatten)]
+        question_rewrite: QuestionRewriteCliArgs,
+
         /// Device relay mode (specs/Remote-LLM-Proxy.md, decision Q6): instead
         /// of a local MITM with its own CA, bind a loopback relay the agent
         /// reaches through `HTTPS_PROXY`, forward provider-host `CONNECT`s to
@@ -1307,12 +1371,14 @@ enum Commands {
                 "populate_command_allowlist", "secret_shield_mode", "shield_secret",
                 "shield_secrets_file", "shield_from", "shield_env", "shield_department_patterns",
                 "agent", "agent_version", "request_log", "plaintext_artifacts",
+                "request_fixtures", "capture_dir_max_bytes",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "manager_feed",
-                "prefix_normalization", "proxy_note",
-                "collection_mode",
+                "account_limits_ingest", "account_health_dir", "account_health_agent",
+                "organization_refusal_marker", "monitor_bootstrap", "manager_feed",
+                "prefix_normalization", "proxy_note", "agent_config_delivery",
+                "rewrite_sync_questions", "collection_mode",
             ]
         )]
         remote_proxy: Option<String>,
@@ -1625,6 +1691,21 @@ enum Commands {
         #[arg(long = "catalog-model", value_name = "ID", action = clap::ArgAction::Append)]
         catalog_models: Vec<String>,
 
+        /// An experiment flag of the `listExperiments` answer the server
+        /// gives Antigravity CLI (`--agent-type agy`), as `NAME=true` or
+        /// `NAME=false`. Each one replaces the flag of that name in the
+        /// default answer ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]) or is added to
+        /// it, so `enable-customization-kind-rule=false` answers the rule
+        /// flag off (Scenario-Format.md "Antigravity CLI's experiment
+        /// flags"). Repeatable.
+        #[arg(
+            long = "antigravity-experiment-flag",
+            value_name = "NAME=BOOL",
+            value_parser = parse_antigravity_experiment_flag,
+            action = clap::ArgAction::Append
+        )]
+        antigravity_experiment_flags: Vec<(String, bool)>,
+
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
         /// and broadcasts them to connected clients (e.g., the recorder).
@@ -1792,6 +1873,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             disable_http2,
             notification_socket,
             overload,
+            question_rewrite,
         } => {
             run_raw_tls_mitm(RawTlsMitmRunConfig {
                 port,
@@ -1803,6 +1885,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 enable_http2: !disable_http2,
                 notification_socket,
                 overload: overload.policy(),
+                question_rewrite,
             })
             .await?;
         }
@@ -1846,6 +1929,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             agent_version,
             request_log,
             plaintext_artifacts,
+            request_fixtures,
+            capture_dir_max_bytes,
             credential_broker,
             credential_broker_dir,
             ah_session_id,
@@ -1859,12 +1944,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             account_limits_device_id,
             account_limits_agent,
             account_limits_ingest,
+            account_health_dir,
+            account_health_agent,
+            organization_refusal_marker,
             collection_mode,
             monitor_bootstrap,
             agent_overload_timing,
             manager_feed,
             prefix_normalization,
             proxy_note,
+            agent_config_delivery,
+            question_rewrite,
             remote_proxy,
             remote_proxy_ca,
             remote_proxy_ca_sha256,
@@ -1962,6 +2052,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 request_log,
                 DataHandlingCliArgs {
                     plaintext_artifacts,
+                    request_fixtures,
+                    capture_dir_max_bytes,
                     credential_broker,
                     credential_broker_dir,
                 },
@@ -1979,12 +2071,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_device_id,
                     account_limits_agent,
                     account_limits_ingest,
+                    account_health_dir,
+                    account_health_agent,
+                    organization_refusal_marker,
                 },
                 monitor_bootstrap,
                 agent_overload_timing,
                 manager_feed,
                 prefix_normalization,
                 proxy_note,
+                agent_config_delivery,
+                question_rewrite,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
                     key_fifo: device_ca_key_fifo,
@@ -2045,6 +2142,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             scenario_defines,
             scenario_vars,
             catalog_models,
+            antigravity_experiment_flags,
             notification_socket,
         } => {
             run_test_server(
@@ -2063,6 +2161,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 scenario_defines,
                 scenario_vars,
                 catalog_models,
+                antigravity_experiment_flags,
                 notification_socket,
             )
             .await?;
@@ -3066,6 +3165,10 @@ struct DataHandlingCliArgs {
     /// `--plaintext-artifacts`. An **InvokingUser**-tier request, and refused
     /// under a grant rather than ignored.
     plaintext_artifacts: bool,
+    /// `--request-fixtures`: the request log keeps whole bodies (LRC-AREQ8).
+    request_fixtures: bool,
+    /// `--capture-dir-max-bytes`: the cap on the `plaintext/` bodies.
+    capture_dir_max_bytes: Option<u64>,
     /// `--credential-broker IP:PORT`.
     credential_broker: Option<String>,
     /// `--credential-broker-dir DIR` — the form that reads the endpoint and the
@@ -3092,6 +3195,12 @@ struct AccountCacheCliArgs {
     account_limits_agent: Option<String>,
     /// `--account-limits-ingest`.
     account_limits_ingest: bool,
+    /// `--account-health-dir`.
+    account_health_dir: Option<PathBuf>,
+    /// `--account-health-agent`.
+    account_health_agent: Option<String>,
+    /// `--organization-refusal-marker`.
+    organization_refusal_marker: bool,
 }
 
 /// Where the ledger and its summary live under `--out-dir`.
@@ -3144,11 +3253,54 @@ fn build_account_cache_capture(
         None
     };
     let limits = build_account_limit_recorder(args)?;
+    let organization_refusals = build_organization_refusal_recorder(args, out_dir)?;
     Ok(llm_api_proxy::mitm::AccountCacheCapture {
         rewriter,
         ledger,
         limits,
+        organization_refusals,
     })
+}
+
+/// The MITM's recorder of organization refusals
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 1): `--account-health-dir` names the credential store, or
+/// `--organization-refusal-marker` has a sandboxed session write a marker in
+/// `out_dir`; `--account-health-agent` (else `--account-limits-agent`) names
+/// the agent whose accounts they record.
+fn build_organization_refusal_recorder(
+    args: &AccountCacheCliArgs,
+    out_dir: &std::path::Path,
+) -> Result<
+    Option<std::sync::Arc<llm_api_proxy::launch_health::OrganizationRefusalRecorder>>,
+    Box<dyn std::error::Error>,
+> {
+    use llm_api_proxy::launch_health::{OrganizationRefusalRecorder, RefusalTarget};
+    let target = match (&args.account_health_dir, args.organization_refusal_marker) {
+        (Some(dir), _) => RefusalTarget::Store(dir.clone()),
+        (None, true) => RefusalTarget::Marker(out_dir.to_path_buf()),
+        (None, false) => return Ok(None),
+    };
+    let invalid = |message: String| -> Box<dyn std::error::Error> {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
+    };
+    let agent = args
+        .account_health_agent
+        .as_deref()
+        .or(args.account_limits_agent.as_deref())
+        .ok_or_else(|| {
+            invalid(
+                "--account-health-dir and --organization-refusal-marker need \
+                 --account-health-agent (or --account-limits-agent)"
+                    .to_string(),
+            )
+        })?;
+    let agent: ah_domain_types::AgentSoftware = agent
+        .parse()
+        .map_err(|_| invalid(format!("unknown agent '{agent}' for organization refusals")))?;
+    Ok(Some(std::sync::Arc::new(OrganizationRefusalRecorder::new(
+        target, agent,
+    ))))
 }
 
 /// The MITM's limit-header recorder (Account Limits Dashboard AL2), writing
@@ -3553,6 +3705,45 @@ fn build_note_injector(
     }
 }
 
+/// The session's Shared Agent Configuration proxy delivery from
+/// `--agent-config-delivery` (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`),
+/// its ledger defaulting into the capture directory `out_dir`. `None` —
+/// logged — when the spec does not parse, does not validate, asks for
+/// nothing, or its ledger cannot be opened: the session then runs with its
+/// responses unedited rather than failing to launch, and the launch report
+/// it was planned with says what the edit delivers.
+fn build_agent_config_delivery(
+    json: &str,
+    out_dir: &FsPath,
+) -> Option<std::sync::Arc<llm_api_proxy::agent_config_delivery::AgentConfigDelivery>> {
+    let spec: ah_domain_types::agent_config_delivery::ProxyDeliverySpec =
+        match serde_json::from_str(json) {
+            Ok(spec) => spec,
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "agent_config_delivery",
+                    "ignoring an --agent-config-delivery spec that does not parse: {error}"
+                );
+                return None;
+            }
+        };
+    if spec.is_empty() {
+        return None;
+    }
+    match llm_api_proxy::agent_config_delivery::AgentConfigDelivery::new(spec, out_dir) {
+        Ok(stage) => Some(std::sync::Arc::new(stage)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "agent_config_delivery",
+                "no agent-config proxy delivery for this session: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 /// The `--device-ca-*` options of `raw-tls-mitm-launch`.
 struct DeviceCaCliArgs {
     dir: Option<PathBuf>,
@@ -3830,6 +4021,8 @@ async fn run_raw_tls_mitm_launch(
     manager_feed_json: Option<String>,
     prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
+    agent_config_delivery_json: Option<String>,
+    question_rewrite: QuestionRewriteCliArgs,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
@@ -3956,6 +4149,18 @@ async fn run_raw_tls_mitm_launch(
             refusal.to_string(),
         ))
     })?;
+    // LRC-AREQ8: the bodies the writer keeps are capped per session, and an
+    // exchange's are removed once its events went to the connected recorder,
+    // except in a session that asked for request fixtures.
+    let plaintext_artifacts = plaintext_artifacts.map(|dir| {
+        llm_api_proxy::capture_dir::launch_plaintext_artifacts(
+            dir,
+            data_handling
+                .capture_dir_max_bytes
+                .unwrap_or(ah_domain_types::capture_dir::DEFAULT_CAPTURE_MAX_BYTES),
+            data_handling.request_fixtures,
+        )
+    });
 
     // ---- RAW REQUEST-BODY CAPTURE, ALSO AT CONFIG-VALIDATION TIME ----
     //
@@ -3978,9 +4183,10 @@ async fn run_raw_tls_mitm_launch(
             record_llm_bodies: None,
             ..Default::default()
         },
-        record_agent.is_some(),
+        // LRC-AREQ8: whole bodies only when fixtures are asked for.
+        record_agent.is_some() && data_handling.request_fixtures,
         request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl")),
-        Some("--agent"),
+        Some("--request-fixtures"),
     )
     .map_err(|refusal| -> Box<dyn std::error::Error> {
         Box::new(std::io::Error::new(
@@ -4444,16 +4650,25 @@ async fn run_raw_tls_mitm_launch(
     // The sink is resolved and then CONSUMED to build the tee, so the decision
     // cannot be consulted and discarded: `record_agent.is_some()` is no longer what
     // decides, the resolved `Option<RawBodyCaptureSink>` is.
-    let request_record_tee = raw_body_sink.as_ref().and_then(|sink| {
-        record_agent
-            .as_ref()
-            .map(|agent| llm_api_proxy::request_recorder::RequestRecordTee {
-                recorder: llm_api_proxy::request_recorder::RequestRecorder::new(Some(
-                    sink.path().to_string_lossy().to_string(),
-                )),
-                agent: agent.clone(),
-                version: record_agent_version.clone().unwrap_or_default(),
-            })
+    //
+    // LRC-AREQ8: without `--request-fixtures` the sink is not resolved and the
+    // tee still writes each request's line, with its metadata and no body.
+    let request_log_path = request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl"));
+    let request_record_tee = record_agent.as_ref().map(|agent| {
+        let recorder = match raw_body_sink.as_ref() {
+            Some(sink) => llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                sink.path().to_string_lossy().to_string(),
+            )),
+            None => llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                request_log_path.to_string_lossy().to_string(),
+            ))
+            .without_bodies(),
+        };
+        llm_api_proxy::request_recorder::RequestRecordTee {
+            recorder,
+            agent: agent.clone(),
+            version: record_agent_version.clone().unwrap_or_default(),
+        }
     });
 
     // Captured before the value moves into the config. `None` is reported as JSON
@@ -4477,6 +4692,9 @@ async fn run_raw_tls_mitm_launch(
         .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
+    let agent_config_delivery = agent_config_delivery_json
+        .as_deref()
+        .and_then(|json| build_agent_config_delivery(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
     // the same session may have: its notes are recorded in the session's
     // ledger, in this capture directory, and only those are folded out of a
@@ -4524,6 +4742,10 @@ async fn run_raw_tls_mitm_launch(
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
         None => proxy,
     };
+    let proxy = match question_rewrite.rewriter(Some(out_dir.as_path()), true)? {
+        Some(rewriter) => proxy.with_question_rewriter(rewriter),
+        None => proxy,
+    };
     let proxy = proxy
         .with_overload_policy(overload_policy)
         .with_agent_overload_timing(
@@ -4536,6 +4758,10 @@ async fn run_raw_tls_mitm_launch(
     };
     let proxy = match prefix_normalization {
         Some(stage) => proxy.with_prefix_normalization(stage),
+        None => proxy,
+    };
+    let proxy = match agent_config_delivery {
+        Some(stage) => proxy.with_agent_config_delivery(stage),
         None => proxy,
     };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
@@ -5481,6 +5707,75 @@ fn prepend_node_require(path: &std::path::Path) -> std::ffi::OsString {
     value
 }
 
+/// The asynchronous question rewrite flags (`specs/Active-Proxy.md`
+/// § "Asynchronous question rewrite", AP-AREQ1). They override the
+/// `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment key by key.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct QuestionRewriteCliArgs {
+    /// Rewrite blocking question tool calls into a shell call of the
+    /// asynchronous question command. Off by default.
+    #[arg(long = "rewrite-sync-questions")]
+    rewrite_sync_questions: bool,
+    /// A question tool to rewrite; repeat. Replaces the default list
+    /// (AskUserQuestion, ask_question, request_user_input).
+    #[arg(long = "rewrite-sync-questions-tool", value_name = "NAME", action = clap::ArgAction::Append)]
+    rewrite_sync_questions_tool: Vec<String>,
+    /// The command the rewritten call runs (default `fleet-ask submit-from-tool`).
+    #[arg(long = "rewrite-sync-questions-target-cmd", value_name = "CMD")]
+    rewrite_sync_questions_target_cmd: Option<String>,
+    /// An extra argument given to the target command before `--tool`; repeat.
+    #[arg(
+        long = "rewrite-sync-questions-extra-arg",
+        value_name = "ARG",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    rewrite_sync_questions_extra_arg: Vec<String>,
+    /// How the question reaches the target command: `auto` (a payload file
+    /// when this proxy launched the agent on its host, else a here-document),
+    /// `file` or `heredoc`.
+    #[arg(long = "rewrite-sync-questions-payload", value_name = "MODE")]
+    rewrite_sync_questions_payload: Option<String>,
+    /// Absolute directory for payload files (default `/tmp`).
+    #[arg(long = "rewrite-sync-questions-payload-dir", value_name = "DIR")]
+    rewrite_sync_questions_payload_dir: Option<String>,
+    /// Where decisions are recorded (default
+    /// `<out-dir>/question-rewrite-ledger.jsonl`).
+    #[arg(long = "rewrite-sync-questions-ledger", value_name = "PATH")]
+    rewrite_sync_questions_ledger: Option<PathBuf>,
+}
+
+impl QuestionRewriteCliArgs {
+    /// The session's question rewriter, or `None` when it is off.
+    /// `agent_host`: this proxy launched the agent on its own host.
+    fn rewriter(
+        &self,
+        default_dir: Option<&std::path::Path>,
+        agent_host: bool,
+    ) -> Result<
+        Option<std::sync::Arc<llm_api_proxy::question_rewrite::QuestionRewriter>>,
+        Box<dyn std::error::Error>,
+    > {
+        let cli = ah_config_types::active_proxy::RewriteSyncQuestionsConfig {
+            enabled: self.rewrite_sync_questions.then_some(true),
+            tools: (!self.rewrite_sync_questions_tool.is_empty())
+                .then(|| self.rewrite_sync_questions_tool.clone()),
+            target_cmd: self.rewrite_sync_questions_target_cmd.clone(),
+            extra_args: (!self.rewrite_sync_questions_extra_arg.is_empty())
+                .then(|| self.rewrite_sync_questions_extra_arg.clone()),
+            payload: self.rewrite_sync_questions_payload.as_deref().map(str::parse).transpose()?,
+            payload_dir: self.rewrite_sync_questions_payload_dir.clone(),
+        };
+        Ok(llm_api_proxy::question_rewrite::rewriter_from_launch(
+            cli,
+            |key| std::env::var(key).ok(),
+            self.rewrite_sync_questions_ledger.clone(),
+            default_dir,
+            agent_host,
+        )?)
+    }
+}
+
 struct RawTlsMitmRunConfig {
     port: u16,
     host: String,
@@ -5491,6 +5786,7 @@ struct RawTlsMitmRunConfig {
     enable_http2: bool,
     notification_socket: Option<PathBuf>,
     overload: llm_api_proxy::overload::OverloadPolicy,
+    question_rewrite: QuestionRewriteCliArgs,
 }
 
 async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -5504,7 +5800,9 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         enable_http2,
         notification_socket,
         overload,
+        question_rewrite,
     } = config;
+    let question_rewriter = question_rewrite.rewriter(None, false)?;
 
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
@@ -5569,6 +5867,10 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
     })
     .await?;
     let proxy = proxy.with_overload_policy(overload).with_overload_sequences(overload_sequences);
+    let proxy = match question_rewriter {
+        Some(rewriter) => proxy.with_question_rewriter(rewriter),
+        None => proxy,
+    };
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
     // The MITM forwards the agent's own credentials; it holds no provider key.
@@ -6207,7 +6509,12 @@ async fn run_proxy_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&[]),
+    );
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -6341,6 +6648,7 @@ async fn run_test_server(
     scenario_defines: Vec<String>,
     scenario_vars: Option<PathBuf>,
     catalog_models: Vec<String>,
+    antigravity_experiment_flags: Vec<(String, bool)>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6609,7 +6917,12 @@ async fn run_test_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&antigravity_experiment_flags),
+    );
     let app = add_muse_routes(app, proxy.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
@@ -7473,8 +7786,64 @@ async fn handle_antigravity_quota() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({ "buckets": [] }))
 }
 
-async fn handle_antigravity_experiments() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({ "experimentIds": [] }))
+/// The experiment flags the stand-in's `listExperiments` answer gives
+/// Antigravity CLI (`--agent-type agy`): the smallest set under which agy
+/// loads its rules and instruction files.
+///
+/// Against Google's servers (2026-12-12, agy 1.5.18, the operator's own
+/// sign-in, SAC-M8's real-login run) `listExperiments` answered 101
+/// experiment ids and 784 flags, among them `enable-customization-kind-rule`
+/// (and `-agent`, `-skill`, `-hooks`, `-mcp`, `-plugin`, `-workflow`) set
+/// `true`, and agy sent the workspace's `AGENTS.md` and its rules in the
+/// system instruction's `<user_rules>` section. Answered
+/// `{"experimentIds": []}`, agy 1.5.18 and 1.5.5 send neither (2026-12-09,
+/// `issues/2026-12-09-antigravity-cli-omits-a-delivered-rule-when-run-against-a-stand-in-provider.org`).
+/// Measured against this stand-in on arch on 2026-12-12 with agy 1.5.18
+/// (the SAC-M8 matrix's Antigravity row): the full 784-flag answer, and
+/// `enable-customization-kind-rule = true` alone, each bring back both the
+/// rule (`~/.gemini/config/rules/<name>.md` in the managed home) and
+/// `AGENTS.md`; the empty answer leaves both out. No other flag was needed,
+/// so no other is sent: an unrequested flag could change what agy does in
+/// every other test that drives it against the stand-in.
+const ANTIGRAVITY_EXPERIMENT_FLAGS: &[(&str, bool)] = &[("enable-customization-kind-rule", true)];
+
+/// The stand-in's `listExperiments` answer, in the shape Google's answer
+/// has: `experimentIds` and `flags`, each flag a `name` with a `boolValue`.
+/// The flags are [`ANTIGRAVITY_EXPERIMENT_FLAGS`], each replaced by the
+/// `overrides` entry of the same name, then the `overrides` no default
+/// names, in their order (test-server `--antigravity-experiment-flag`).
+fn antigravity_experiments_payload(overrides: &[(String, bool)]) -> serde_json::Value {
+    let mut flags: Vec<(String, bool)> = ANTIGRAVITY_EXPERIMENT_FLAGS
+        .iter()
+        .map(|(name, value)| (name.to_string(), *value))
+        .collect();
+    for (name, value) in overrides {
+        match flags.iter_mut().find(|(known, _)| known == name) {
+            Some(flag) => flag.1 = *value,
+            None => flags.push((name.clone(), *value)),
+        }
+    }
+    let flags: Vec<serde_json::Value> = flags
+        .iter()
+        .map(|(name, value)| serde_json::json!({ "name": name, "boolValue": value }))
+        .collect();
+    serde_json::json!({ "experimentIds": [], "flags": flags })
+}
+
+/// One `--antigravity-experiment-flag` value: `NAME=true` or `NAME=false`.
+fn parse_antigravity_experiment_flag(value: &str) -> Result<(String, bool), String> {
+    let (name, flag) =
+        value.split_once('=').ok_or_else(|| format!("{value:?} is not NAME=BOOL"))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("{value:?} names no flag"));
+    }
+    let flag = match flag.trim() {
+        "true" => true,
+        "false" => false,
+        other => return Err(format!("{other:?} is not true or false")),
+    };
+    Ok((name.to_string(), flag))
 }
 
 async fn handle_antigravity_empty() -> axum::Json<serde_json::Value> {
@@ -7512,10 +7881,13 @@ async fn handle_antigravity_unleash_ack() -> axum::http::StatusCode {
     axum::http::StatusCode::ACCEPTED
 }
 
+/// Antigravity CLI's Google endpoints. `experiments` is the
+/// `listExperiments` answer ([`antigravity_experiments_payload`]).
 fn add_antigravity_routes(
     app: Router,
     proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
     event_tx: EventSender,
+    experiments: serde_json::Value,
 ) -> Router {
     app.route(
         "/v1internal:loadCodeAssist",
@@ -7540,7 +7912,10 @@ fn add_antigravity_routes(
     )
     .route(
         "/v1internal:listExperiments",
-        post(handle_antigravity_experiments),
+        post(move || {
+            let experiments = experiments.clone();
+            async move { axum::Json(experiments) }
+        }),
     )
     .route(
         "/v1internal:writeTrajectoryAcls",
@@ -9476,7 +9851,12 @@ async fn handle_gemini_generate_content_inner(
         streaming: false,
     };
 
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
@@ -9602,7 +9982,12 @@ async fn handle_chat_completion(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
@@ -10350,6 +10735,7 @@ async fn handle_openai_responses(
 
     // Process through the proxy and return the response (including SSE data)
     let result = proxy_guard.proxy_request(proxy_request).await;
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
     // HD-AREQ6: what this answer delivers to the session's held overload
     // sequence, reported once the handler has handed the answer over.
     let delivered = rewriting_overload_delivery(&result);
@@ -10460,6 +10846,54 @@ async fn handle_openai_responses(
 /// answer or a failure by its status. The proxy publishes no session id on
 /// this path: its notification socket belongs to the recorder that started
 /// it, as for its absorbed overloads.
+/// Publish the provider refusing the agent's login (NI-AREQ3,
+/// `specs/Session-Activity-States.md` § An expired login): `result` is a
+/// provider `401` (`Error::Provider`; the proxy's own refusals are other
+/// errors) that is not the organization refusal
+/// ([`llm_api_proxy::notification_socket::passes_on_login_rejection`]).
+/// The Responses handlers pass it on to the agent unchanged; the Anthropic
+/// messages, chat completions and Gemini handlers answer it with their own
+/// `200` error envelope (issues/2026-12-11-the-rewriting-proxy-answers-a-
+/// provider-401-with-a-200-envelope-on-three-routes.org), so there the
+/// notice is the only sign of the refused login.
+fn broadcast_login_rejected(
+    tx: Option<&broadcast::Sender<ExpectedEventRequest>>,
+    result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
+    request_id: &str,
+) {
+    let (
+        Some(tx),
+        Err(llm_api_proxy::error::Error::Provider {
+            status,
+            message,
+            provider,
+            ..
+        }),
+    ) = (tx, result)
+    else {
+        return;
+    };
+    if !llm_api_proxy::notification_socket::passes_on_login_rejection(
+        *status,
+        false,
+        message.as_bytes(),
+    ) {
+        return;
+    }
+    let event = llm_api_proxy::notification_socket::LoginRejectedData {
+        session_id: Vec::new(),
+        upstream_request_id: request_id.as_bytes().to_vec(),
+        provider_host: provider.as_bytes().to_vec(),
+        received_at_ns: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0),
+    };
+    if let Err(error) = llm_api_proxy::notification_socket::send_login_rejected_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the login-rejected notification");
+    }
+}
+
 fn rewriting_overload_delivery(
     result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
 ) -> llm_api_proxy::overload_sequence::Delivered {
@@ -10697,6 +11131,7 @@ async fn handle_openai_responses_websocket(
         let (request_id, request_payload_for_events, result, sequences) = result;
         // HD-AREQ6: reported to the session's held overload sequence once the
         // answer has been sent on the socket.
+        broadcast_login_rejected(event_tx.as_deref(), &result, "");
         let delivered = rewriting_overload_delivery(&result);
         let publish_delivery = || {
             sequences.publish(
@@ -11234,7 +11669,12 @@ async fn handle_anthropic_messages(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // A turn Agent Harbor synthesized (the M9 monitor bootstrap) is not
             // provider output: it is recorded in the bootstrap's audit ledger and
@@ -15050,6 +15490,68 @@ timeline:
         }
     }
 
+    /// SAC-M16 (Proxy-Delivery.md § "Start and lifecycle"):
+    /// `--agent-config-delivery` carries the launcher's spec; a spec without
+    /// a ledger records into the capture directory, and a spec that does not
+    /// parse, does not validate or asks for nothing edits nothing instead of
+    /// failing the launch.
+    #[test]
+    fn raw_mitm_launch_builds_the_agent_config_delivery_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = serde_json::json!({
+            "session_id": "ses-flag",
+            "experiment_flag": {"values": ["agent-config.instructions.agents-md"]}
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--agent-config-delivery",
+            &spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --agent-config-delivery");
+        let Commands::RawTlsMitmLaunch {
+            agent_config_delivery,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(agent_config_delivery.as_deref(), Some(spec.as_str()));
+
+        let stage = build_agent_config_delivery(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.ledger_path(),
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+        );
+        assert!(stage.edits(
+            "daily-cloudcode-pa.googleapis.com",
+            "POST",
+            "/v1internal:listExperiments"
+        ));
+        assert!(build_agent_config_delivery("{not json", out_dir.path()).is_none());
+        assert!(
+            build_agent_config_delivery(r#"{"session_id":"s"}"#, out_dir.path()).is_none(),
+            "a spec that asks for nothing builds no stage"
+        );
+        assert!(
+            build_agent_config_delivery(
+                r#"{"session_id":"s","experiment_flag":{"values":[]}}"#,
+                out_dir.path()
+            )
+            .is_none(),
+            "a spec that does not validate builds no stage"
+        );
+    }
+
     /// Agent Notification Channel M9: `--monitor-bootstrap` carries the
     /// launcher's spec; a spec without a ledger records into the capture
     /// directory, and a spec that does not parse or validate leaves the
@@ -16956,6 +17458,67 @@ timeline:
             payload["commandModelIds"],
             serde_json::json!(["agent-harbor-test"])
         );
+    }
+
+    /// The stand-in turns on Antigravity CLI's rule customizations and
+    /// nothing else ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]): without
+    /// `enable-customization-kind-rule`, agy 1.5.18 sends neither its rules
+    /// nor `AGENTS.md` (measured 2026-12-12).
+    #[test]
+    fn antigravity_experiments_turn_on_rule_customizations_only() {
+        let payload = antigravity_experiments_payload(&[]);
+        let log = write_unit_test_log(
+            "antigravity-experiments",
+            &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
+        );
+        assert_eq!(
+            payload["experimentIds"],
+            serde_json::json!([]),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            payload["flags"],
+            serde_json::json!([
+                { "name": "enable-customization-kind-rule", "boolValue": true }
+            ]),
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// `--antigravity-experiment-flag` replaces a default flag of the same
+    /// name (SAC-M16 answers `enable-customization-kind-rule=false`, the
+    /// answer under which agy 1.5.18 loads neither rules nor `AGENTS.md`)
+    /// and adds any other, after the defaults; a value that is not
+    /// `NAME=true` or `NAME=false` is refused.
+    #[test]
+    fn antigravity_experiment_flag_overrides_replace_or_extend_the_defaults() {
+        let off = parse_antigravity_experiment_flag("enable-customization-kind-rule=false")
+            .expect("a valid override");
+        let extra =
+            parse_antigravity_experiment_flag("enable-customization-kind-skill=true").unwrap();
+        let payload = antigravity_experiments_payload(&[off, extra]);
+        let log = write_unit_test_log(
+            "antigravity-experiment-overrides",
+            &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
+        );
+        assert_eq!(
+            payload["flags"],
+            serde_json::json!([
+                { "name": "enable-customization-kind-rule", "boolValue": false },
+                { "name": "enable-customization-kind-skill", "boolValue": true }
+            ]),
+            "log={}",
+            log.display()
+        );
+        for bad in ["enable-customization-kind-rule", "=true", "x=yes", "x="] {
+            assert!(
+                parse_antigravity_experiment_flag(bad).is_err(),
+                "{bad:?} must be refused; log={}",
+                log.display()
+            );
+        }
     }
 
     #[test]

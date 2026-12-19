@@ -65,6 +65,12 @@ mod milestones;
 #[path = "../ah-config-types/src/fleet_balance.rs"]
 mod fleet_balance;
 
+// `[[inbound_policy]]` (Inbound-Agent-Policies M0) is included from its one
+// declaration: the file needs only `std`, `serde`, `serde_json` and `schemars`.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/inbound_policy.rs"]
+mod inbound_policy;
+
 // `[starting-points.<name>]` (Named Starting Points NSP1) is included from its
 // one declaration: the file needs only `std`, `serde` and `schemars`.
 #[allow(dead_code)]
@@ -103,11 +109,22 @@ mod schema {
         pub log_level: Option<String>,
         pub terminal_multiplexer: Option<String>,
         pub editor: Option<String>,
+        /// The interface language: a BCP 47 tag or `auto` (specs/Localization.md).
+        pub locale: Option<String>,
+        /// `[l10n]` (specs/Localization.md § Catalog providers).
+        pub l10n: Option<L10nSection>,
         pub service_base_url: Option<String>,
         /// Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`):
         /// the terminal workspace tool's command when `workspace-tools.terminal`
         /// is unset; an explicit `workspace-tools.terminal` wins.
         pub tui_user_shell: Option<String>,
+    }
+
+    /// `[l10n]` (mirrors `ah_config_types::ui::L10nSection`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct L10nSection {
+        pub dir: Option<String>,
     }
 
     /// Minimal repo section for schema generation
@@ -924,6 +941,25 @@ mod schema {
         /// it was written (at least 1; default 30).
         #[schemars(range(min = 1))]
         pub usage_retention_days: Option<u32>,
+        /// The root of the local capture directories, one per session
+        /// (LLM-Request-Capture.md LRC-AREQ8): an absolute path. Default: the
+        /// user's cache directory (~/.cache/agent-harbor/request-capture on
+        /// Linux). Taken only from the layers the operator controls.
+        #[schemars(regex(pattern = r"^(/|[A-Za-z]:[\\/]|\\\\)"))]
+        pub capture_dir: Option<String>,
+        /// The cap, in bytes, on the request bodies a session's capture
+        /// directory keeps for the recorder's fallback; the oldest are evicted
+        /// first, each logged (at least 1; default 2 GiB).
+        #[schemars(range(min = 1))]
+        pub capture_max_bytes: Option<u64>,
+        /// The days a closed session's capture directory is kept after its last
+        /// write; the next launch removes it (at least 1; default 30).
+        #[schemars(range(min = 1))]
+        pub capture_retention_days: Option<u32>,
+        /// Keep each request's whole body in the session's requests.jsonl and
+        /// write the per-request plaintext/ files, for request fixtures
+        /// (default false: metadata only, no per-request file).
+        pub request_fixtures: Option<bool>,
         /// Agents (names as --agent takes them) that launch directly with the
         /// device's own login even when remote mode is on (default none).
         pub direct_agents: Option<Vec<String>>,
@@ -1307,6 +1343,9 @@ mod schema {
         pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
+        // Mirrors `SchemaRoot::inbound_policy` (attributes included).
+        #[serde(default, rename = "inbound_policy")]
+        pub inbound_policy: Option<Vec<super::inbound_policy::InboundPolicyEntry>>,
         // Mirrors `SchemaRoot::fleet_balance` (attributes included).
         #[serde(default, rename = "fleet-balance")]
         pub fleet_balance: Option<super::fleet_balance::FleetBalanceConfig>,

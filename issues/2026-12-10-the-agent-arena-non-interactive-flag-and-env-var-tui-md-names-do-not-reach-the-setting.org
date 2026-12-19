@@ -1,0 +1,55 @@
+#+TITLE: The =--agent-arena-non-interactive= flag and =AH_AGENT_ARENA_NON_INTERACTIVE= variable that =tui.md= names do not reach the setting
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/config-core/src/env.rs= (=env_overlay=), =crates/ah-tui/src/settings.rs= (=Settings::from_config=), =crates/ah-cli/src/tui.rs= (=TuiArgs=)
+  :spec: =specs/CLI/tui.md= § Arena Mode (TUI Feature), line 68 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - No clap definition declares =--agent-arena-non-interactive= (=TuiArgs= and
+    its =dashboard= subcommand, =crates/ah-cli/src/tui.rs:299-385@0abed1535a=,
+    take =--remote-server=, =--api-key=, =--bearer-token=, =--multiplexer=,
+    =--name=, =--primary=), so =ah tui --agent-arena-non-interactive true= is
+    refused. =git grep agent-arena origin/agents -- crates= finds nothing.
+  - =env_overlay= (=crates/config-core/src/env.rs:10-25=) reads =AH_*= with
+    config-rs =Environment::with_prefix("AH")= and kebab case and no separator,
+    so =AH_AGENT_ARENA_NON_INTERACTIVE=true= becomes the flat top-level key
+    =agent-arena-non-interactive= with the string ="true"=. =Settings::from_config=
+    reads only =config.json["agent"]["arena-non-interactive"]= and only as a
+    boolean (=settings.rs:3201-3203=). The variable has no effect.
+
+* Expected
+
+  =specs/CLI/tui.md:68@0abed1535a=: "CLI equivalent (config key mapping):
+  =--agent-arena-non-interactive <true|false>= or env var
+  =AH_AGENT_ARENA_NON_INTERACTIVE=."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/config-core/src/env.rs | sed -n '1,25p'=;
+  =git show origin/agents:crates/ah-tui/src/settings.rs | sed -n '3195,3205p'=;
+  =git grep -n "agent-arena" origin/agents -- crates= (no match).
+
+* Related
+
+  - =2026-12-10-the-arena-non-interactive-default-is-false-in-code-while-tui-md-says-true-and-the-tui-specs-disagree.org= (this audit).
+  - =specs/CLI/README.md:9= ("Flags map from config keys using the =--a-b-c=
+    convention and env var prefix =AH_="): a general claim this is one instance of.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =AH_AGENT_ARENA_NON_INTERACTIVE=true ah tui dashboard=, start an arena, pick a
+  winner: the loser is killed (interactive mode, the code default). Unit-test
+  idea: set the variable and assert =Settings::from_config()?.arena_non_interactive()=.

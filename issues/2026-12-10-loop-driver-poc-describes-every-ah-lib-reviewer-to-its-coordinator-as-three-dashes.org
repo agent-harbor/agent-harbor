@@ -1,0 +1,61 @@
+#+TITLE: loop-driver-poc describes every ah-lib reviewer to its coordinator as "---"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: crates/loop-driver-poc/src/coordinator.rs (get_reviewers_from_ahlib, generate_coordinator_prompt)
+  :spec: specs/Code-Review-Agents/Code-Review-Agents-Overview.md § Available Review Agents (Focus column)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  =get_reviewers_from_ahlib= (=crates/loop-driver-poc/src/coordinator.rs:115-145@70a2eb2ca=)
+  takes each reviewer's description from the first line that is non-empty
+  and does not start with =#=:
+  : .find(|line| { let trimmed = line.trim(); !trimmed.is_empty() && !trimmed.starts_with('#') })
+  Every =ah-lib/review-agents/*-Reviewer.md= begins with YAML front matter,
+  so that line is always =---=. =generate_coordinator_prompt= then lists each
+  reviewer as =- **Accessibility-Reviewer** (Accessibility Reviewer): ---=
+  (=:521-526=). =loop_driver.rs:529= uses this list. Reviewer IDs here are file
+  stems (=Accessibility-Reviewer=), not the =--reviewers= names
+  (=accessibility=). The list also offers =Security-Access-Control-Reviewer=
+  and the other security specialists without the base =Security-Reviewer=
+  layer that =ah review= composes under them
+  (=ah-lib/loops/review-prompts.ts:331-353=). =test_get_reviewers_from_ahlib=
+  (=coordinator.rs:633-648=) checks only the IDs.
+  Inferred from code reading, not run.
+
+  Severity: low. The coordinator picks reviewers from a list whose every
+  description is the front-matter delimiter; POC crate.
+
+* Expected
+
+  Not specified. Proposed: strip the front matter (=stripLeadingFrontMatter=
+  exists on the TS side, =ah-lib/loops/utils.ts:540=) and take the first
+  prose line, or use the Overview table's Focus column. Use the
+  =--reviewers= IDs. Assert in the test that no description is =---=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show 70a2eb2ca:crates/loop-driver-poc/src/coordinator.rs | sed -n 115,145p=
+  - =git show 70a2eb2ca:ah-lib/review-agents/Accessibility-Reviewer.md | head -1= prints =---=.
+
+* Related
+
+  - issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org (same crate)
+
+* Confirmation
+
+  Not yet confirmed. Extend =test_get_reviewers_from_ahlib=
+  (=crates/loop-driver-poc/src/coordinator.rs=) to assert that no reviewer
+  description is =---=, and that the prompt =generate_coordinator_prompt=
+  builds has no reviewer line ending in =: ---=. Run it with =cargo test -p
+  loop-driver-poc=; today every description read from
+  =ah-lib/review-agents/*-Reviewer.md= is =---=.

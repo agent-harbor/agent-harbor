@@ -278,6 +278,17 @@ impl<T: Metric> Family<T> {
         self.series.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
     }
 
+    /// Removes the series for `values`, so the family no longer renders it;
+    /// `true` when there was one. For a series whose value has become unknown,
+    /// which must be absent rather than read a stale value or 0 (the fleet
+    /// balance's supplies, FBAL-M4, choice of 2026-12-15). A caller that
+    /// still holds the series from [`Self::with`] writes to a detached copy;
+    /// the next [`Self::with`] starts a new one.
+    pub fn remove(&self, values: &[&str]) -> bool {
+        let key = self.key(values);
+        self.series.write().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some()
+    }
+
     fn key(&self, values: &[&str]) -> String {
         let mut key = String::new();
         for (i, (name, value)) in self.label_names.iter().zip(values).enumerate() {
@@ -421,5 +432,28 @@ mod tests {
             out,
             "# HELP s_seconds_total help\n# TYPE s_seconds_total counter\ns_seconds_total 1.75\n"
         );
+    }
+
+    /// A removed series is no longer rendered, the others are; removing one
+    /// that is not there reports it; a family whose last series is removed
+    /// renders nothing, and a later write starts the series afresh.
+    #[test]
+    fn a_removed_series_is_absent_from_the_render() {
+        let family = Family::new("g", "help", &["pool"], Gauge::default);
+        family.with(&["any"]).set(4.0);
+        family.with(&["macos"]).set(2.0);
+        assert!(family.remove(&["macos"]));
+        assert!(!family.remove(&["macos"]));
+        let mut out = String::new();
+        family.render(&mut out);
+        assert_eq!(out, "# HELP g help\n# TYPE g gauge\ng{pool=\"any\"} 4\n");
+        assert!(family.remove(&["any"]));
+        let mut out = String::new();
+        family.render(&mut out);
+        assert_eq!(out, "");
+        family.with(&["macos"]).set(1.0);
+        let mut out = String::new();
+        family.render(&mut out);
+        assert_eq!(out, "# HELP g help\n# TYPE g gauge\ng{pool=\"macos\"} 1\n");
     }
 }

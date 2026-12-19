@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { InboxItem } from '@agent-harbor/rest-client';
 
-import { inboxItemHref, inboxNoteKeyOfPage } from '../inbox-page-path';
+import { followInboxHref, inboxItemHref, inboxNoteKeyOfPage } from '../inbox-page-path';
 
 const NOTE = '0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f';
 
@@ -53,10 +53,51 @@ describe('inboxItemHref', () => {
     expect(inboxItemHref(note, { org_id: 'o' })).toBe(`/notes?note=${NOTE}`);
   });
 
-  it("opens a connected server's note on the inbox page, which this page can show", () => {
+  // specs/Inbox-Prioritization.md § "A fleet's inbox through the local
+  // daemon", "Acting on an item": a connected server's note opens on its own
+  // hub, under the item's `serverOrigin`, path prefix and all.
+  it("opens a connected server's note on that hub's Notes page, under its serverOrigin", () => {
+    expect(
+      inboxItemHref(
+        { ...note, server: 'gpu-1', serverOrigin: 'https://gpu-1.example/ah' },
+        { org_id: 'o' },
+      ),
+    ).toBe(`https://gpu-1.example/ah/notes?note=${NOTE}`);
+  });
+
+  it("opens a connected server's note with no serverOrigin on the inbox page, which can show it", () => {
     expect(inboxItemHref({ ...note, server: 'gpu-1' })).toBe(
       `/inbox?item=${encodeURIComponent(`note:${NOTE}`)}`,
     );
+  });
+});
+
+describe('followInboxHref', () => {
+  const follow = (href: string) => {
+    const routed: string[] = [];
+    const loaded: string[] = [];
+    followInboxHref(
+      href,
+      path => routed.push(path),
+      url => loaded.push(url),
+    );
+    return { routed, loaded };
+  };
+
+  it("routes this app's own paths", () => {
+    expect(follow(`/notes?note=${NOTE}`)).toEqual({
+      routed: [`/notes?note=${NOTE}`],
+      loaded: [],
+    });
+  });
+
+  it("loads another hub's page as a document, which the router cannot open", () => {
+    const href = `https://gpu-1.example/ah/notes?note=${NOTE}`;
+    expect(follow(href)).toEqual({ routed: [], loaded: [href] });
+    expect(follow('HTTP://10.0.0.5:8080/notes?note=a')).toEqual({
+      routed: [],
+      loaded: ['HTTP://10.0.0.5:8080/notes?note=a'],
+    });
   });
 });
 

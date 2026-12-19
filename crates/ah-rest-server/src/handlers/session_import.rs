@@ -623,6 +623,17 @@ async fn create(
     }
     tx.commit().await.map_err(|e| internal(e.into()))?;
 
+    // Publish a session lifecycle creation event so any live WorkspaceSidebar
+    // subscribed to `/api/v1/session-lifecycle/events` displays the newly
+    // imported session immediately without waiting for a poll cycle.
+    if let Some(journal) = state.session_store.session_lifecycle() {
+        if let Ok(Some(internal)) =
+            state.session_store.get_session_for_tenant(&session_id, org_id, true).await
+        {
+            journal.internal_session_created(&internal, None);
+        }
+    }
+
     response(state, &stored, SessionImportAction::Created).await.map(Some)
 }
 

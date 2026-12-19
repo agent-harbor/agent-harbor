@@ -1747,9 +1747,10 @@ fn bound_session(
     })
 }
 
-/// The refusal of a login that needs `host` (its placeholder's token
-/// endpoint host, or agy's identity host) while the CA does not permit it
-/// (decision Q26, per host).
+/// The refusal of a login or a `CONNECT` that needs `host` (its
+/// placeholder's token endpoint host, agy's identity host, or a provider host
+/// that joined the intercepted set later, such as agy's Remote Agents host,
+/// RLP-AREQ9) while the CA does not permit it (decision Q26, per host).
 fn ca_rotation_required(host: &str) -> Refusal {
     Refusal {
         status: 502,
@@ -1757,8 +1758,9 @@ fn ca_rotation_required(host: &str) -> Refusal {
         code: CA_ROTATION_REQUIRED,
         message: format!(
             "the remote LLM proxy's CA does not permit {host}, which the selected login needs \
-             (the agent's token endpoint or identity host), so it cannot be served; run \
-             `llm-api-proxy serve-remote rotate-ca` on the proxy host, then launch again"
+             (a host that joined the intercepted set after this CA was generated), so it cannot \
+             be served; run `llm-api-proxy serve-remote rotate-ca` on the proxy host, then \
+             launch again"
         ),
         retry_after_secs: None,
         deferral: None,

@@ -21,6 +21,8 @@
  * against the session's own workspace, with the agent's slash commands.
  */
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -142,20 +144,28 @@ export interface TriggerSpec {
  */
 export function triggersFor(mode: ComposerMode, options: { terms?: boolean } = {}): TriggerSpec[] {
   const common: TriggerSpec[] = [
-    { kind: 'at', char: '@', minNeedle: 1, title: 'Files' },
+    {
+      kind: 'at',
+      char: '@',
+      minNeedle: 1,
+      title: format(t({ ctx: 'autocomplete source' })`Files`),
+    },
     {
       kind: 'slash',
       char: '/',
       minNeedle: 0,
-      title: mode === 'session' ? 'Agent commands and workflows' : 'Workflows',
+      title:
+        mode === 'session'
+          ? format(t`Agent commands and workflows`)
+          : format(t({ ctx: 'autocomplete source' })`Workflows`),
     },
   ];
   const shell: TriggerSpec[] =
     mode === 'new-task'
-      ? [{ kind: 'backtick', char: '`', minNeedle: 0, title: 'Shell commands' }]
+      ? [{ kind: 'backtick', char: '`', minNeedle: 0, title: format(t`Shell commands`) }]
       : [];
   const terms: TriggerSpec[] = options.terms
-    ? [{ kind: 'term', char: '', minNeedle: 2, title: 'Workspace terms' }]
+    ? [{ kind: 'term', char: '', minNeedle: 2, title: format(t`Workspace terms`) }]
     : [];
   return [...common, ...shell, ...terms];
 }
@@ -191,14 +201,14 @@ export function findToken(
   const token = text.slice(start, caret);
   if (token.length === 0) return null;
   const char = token[0]!;
-  const trigger = triggers.find(t => t.char !== '' && t.char === char);
+  const trigger = triggers.find(spec => spec.char !== '' && spec.char === char);
   if (trigger) {
     const needle = token.slice(1);
     if (trigger.kind === 'slash' && needle.startsWith('/')) return null;
     if (needle.length < trigger.minNeedle) return null;
     return { trigger, start, end, needle };
   }
-  const term = triggers.find(t => t.kind === 'term');
+  const term = triggers.find(spec => spec.kind === 'term');
   if (term && /^[A-Za-z_][\w-]*$/.test(token) && token.length >= term.minNeedle) {
     return { trigger: term, start, end, needle: token };
   }

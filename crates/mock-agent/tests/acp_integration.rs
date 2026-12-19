@@ -933,3 +933,229 @@ fn progress_expectation_field_exists() {
     };
     assert_eq!(step.expect_output.as_deref(), Some("out"));
 }
+
+/// A scenario with one turn and, when `models` is given, the `acp.models`
+/// catalog the playback agent advertises in `session/new`. `acp.unstable` is
+/// left unset on purpose: `session/set_model` must not depend on it.
+fn set_model_scenario(name: &str, models: Option<&[&str]>) -> Arc<Scenario> {
+    let acp = models.map(|ids| ah_scenario_format::AcpConfig {
+        capabilities: None,
+        cwd: None,
+        mcp_servers: None,
+        unstable: None,
+        models: Some(
+            ids.iter()
+                .map(|id| ah_scenario_format::AcpModelInfo {
+                    model_id: (*id).to_string(),
+                    name: None,
+                    description: None,
+                })
+                .collect(),
+        ),
+        real_time: None,
+    });
+    Arc::new(Scenario {
+        participants: Vec::new(),
+        name: name.into(),
+        tags: vec![],
+        terminal_ref: None,
+        initial_prompt: None,
+        repo: None,
+        ah: None,
+        server: None,
+        acp,
+        rules: None,
+        timeline: vec![
+            TimelineEvent::UserInputs {
+                user_inputs: vec![UserInputEntry {
+                    as_actor: None,
+                    relative_time: 0,
+                    input: InputContent::Text("hello".into()),
+                    target: None,
+                    meta: None,
+                    expected_response: None,
+                }],
+            }
+            .into(),
+        ],
+        expect: None,
+        fleet: None,
+    })
+}
+
+/// What one `session/set_model` exchange produced: the models `session/new`
+/// advertised, then each requested model with the agent's answer.
+struct SetModelRun {
+    advertised: Option<agent_client_protocol_schema::SessionModelState>,
+    answers: Vec<(
+        String,
+        Result<
+            agent_client_protocol_schema::SetSessionModelResponse,
+            agent_client_protocol_schema::Error,
+        >,
+    )>,
+}
+
+/// Drive `initialize`, `session/new` and one `session/set_model` per entry of
+/// `model_ids` from a real `ClientSideConnection` to a multi-session
+/// `ScenarioAgent` over in-memory pipes, the way `ah acp client` reaches
+/// `mock-agent` (JSON-RPC framing included), and collect the answers.
+async fn run_set_model(scenario: Arc<Scenario>, model_ids: &[&str]) -> SetModelRun {
+    let agent = ScenarioAgent::new_multi_session(scenario, None, None, None, false);
+    let (client_to_agent_rx, client_to_agent_tx) = piper::pipe(1024);
+    let (agent_to_client_rx, agent_to_client_tx) = piper::pipe(1024);
+    let model_ids: Vec<String> = model_ids.iter().map(|m| (*m).to_string()).collect();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let (_agent_conn, agent_io) = agent_client_protocol::AgentSideConnection::new(
+                agent.clone(),
+                client_to_agent_tx,
+                agent_to_client_rx,
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+            let (client_conn, client_io) = agent_client_protocol::ClientSideConnection::new(
+                TestClient::default(),
+                agent_to_client_tx,
+                client_to_agent_rx,
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+            tokio::task::spawn_local(agent_io);
+            tokio::task::spawn_local(client_io);
+
+            client_conn
+                .initialize(InitializeRequest {
+                    protocol_version: agent_client_protocol_schema::VERSION,
+                    client_capabilities: ClientCapabilities::default(),
+                    meta: None,
+                })
+                .await
+                .expect("initialize failed");
+            let session = client_conn
+                .new_session(NewSessionRequest {
+                    mcp_servers: vec![],
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    meta: None,
+                })
+                .await
+                .expect("new_session failed");
+
+            let mut answers = Vec::new();
+            for model_id in model_ids {
+                let answer = client_conn
+                    .set_session_model(agent_client_protocol_schema::SetSessionModelRequest {
+                        session_id: session.session_id.clone(),
+                        model_id: agent_client_protocol_schema::ModelId(Arc::from(
+                            model_id.as_str(),
+                        )),
+                        meta: None,
+                    })
+                    .await;
+                answers.push((model_id, answer));
+            }
+            SetModelRun {
+                advertised: session.models,
+                answers,
+            }
+        })
+        .await
+}
+
+/// Write `run` to a log file unique to `test_name` and return its path, so a
+/// failing assertion can name the full exchange without printing it.
+fn log_set_model_run(test_name: &str, run: &SetModelRun) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "mock-agent-{test_name}-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut text = format!("advertised: {:?}\n", run.advertised);
+    for (model, answer) in &run.answers {
+        text.push_str(&format!("set_model {model}: {answer:?}\n"));
+    }
+    std::fs::write(&path, text).expect("write the test log");
+    path
+}
+
+/// Regression for
+/// issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org:
+/// `mock-agent` answered `session/set_model` with JSON-RPC -32601, and
+/// `ah acp client` fails a session whose launch named a model the agent
+/// rejects, so every harness naming `test-model` failed at startup.
+///
+/// A scenario without `acp.models` advertises no catalog, so the agent takes
+/// any model id; one with a catalog takes the models it lists and refuses the
+/// others with invalid params (-32602) naming the model.
+#[tokio::test]
+async fn set_model_accepts_catalog_models_and_any_model_without_catalog() {
+    let test_name = "set_model_accepts_catalog_models_and_any_model_without_catalog";
+
+    // No catalog: the harnesses' `test-model` must be accepted.
+    let run = run_set_model(
+        set_model_scenario("set_model_no_catalog", None),
+        &["test-model"],
+    )
+    .await;
+    let log = log_set_model_run(&format!("{test_name}-no-catalog"), &run);
+    assert!(
+        run.advertised.is_none(),
+        "a scenario without acp.models advertises no models; log: {}",
+        log.display()
+    );
+    let (_, answer) = &run.answers[0];
+    assert!(
+        answer.is_ok(),
+        "session/set_model test-model without a catalog must succeed, got {answer:?}; log: {}",
+        log.display()
+    );
+
+    // A catalog: listed models are accepted, an unlisted one is refused.
+    let run = run_set_model(
+        set_model_scenario("set_model_catalog", Some(&["test-model", "other-model"])),
+        &["other-model", "test-model", "unlisted-model"],
+    )
+    .await;
+    let log = log_set_model_run(&format!("{test_name}-catalog"), &run);
+    let advertised: Vec<String> = run
+        .advertised
+        .as_ref()
+        .map(|state| state.available_models.iter().map(|m| m.model_id.0.to_string()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        advertised,
+        ["test-model", "other-model"],
+        "session/new advertises the scenario's acp.models; log: {}",
+        log.display()
+    );
+    for (model, answer) in &run.answers[..2] {
+        assert!(
+            answer.is_ok(),
+            "session/set_model {model} is in the catalog and must succeed, got {answer:?}; log: {}",
+            log.display()
+        );
+    }
+    let (model, answer) = &run.answers[2];
+    let err = answer.as_ref().expect_err(&format!(
+        "session/set_model {model} is not in the catalog and must be refused; log: {}",
+        log.display()
+    ));
+    assert_eq!(
+        err.code,
+        agent_client_protocol_schema::ErrorCode::INVALID_PARAMS.code,
+        "an unlisted model is refused with invalid params, got {err:?}; log: {}",
+        log.display()
+    );
+    assert!(
+        format!("{} {:?}", err.message, err.data).contains("unlisted-model"),
+        "the refusal names the model, got {err:?}; log: {}",
+        log.display()
+    );
+}

@@ -1,0 +1,142 @@
+#+TITLE: A reviewer classified Warn or non-blocking fails the review run on any blocking issue it writes
+# cspell:ignore LHTE
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/loops/review-gates.ts= (=isPassingReport=), =ah-lib/loops/review-fan-out.ts= (=runOneReviewer=, =verdictOf=, =reviewerPhase=, =runMerge= call), =ah-lib/loops/review-prompts.ts= (=REVIEWER_PROMPTS=)
+  :spec: =specs/Code-Review-Agents/Code-Review-Agents-Overview.md= § Available Review Agents ("Blocking (if unfixable)") and § Supervisor Policy; each reviewer's front matter =blocking:= and § Configuration =blocking ==
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  No code carries a reviewer's blocking class. The pass/fail of every reviewer
+  is one rule, =isPassingReport= (=ah-lib/loops/review-gates.ts:136-142@70a2eb2ca=):
+
+  #+begin_src ts
+  return (
+    report.blocking_issues.length === 0 &&
+    report.verdict !== null &&
+    asciiLowercase(report.verdict) === 'pass'
+  );
+  #+end_src
+
+  The reviewer registry =REVIEWER_PROMPTS=
+  (=ah-lib/loops/review-prompts.ts:331-353@70a2eb2ca=) and the Rust table in
+  =crates/ah-cli/src/review/invocation.rs= map names to prompt files only. The
+  front-matter =blocking:= key (=true= / =warn= / =false= / =conditional=,
+  e.g. =Idioms-Conventions-Reviewer.md:5= =blocking: false=,
+  =Duplication-DRY-Reviewer.md:5= =blocking: warn=,
+  =Accessibility-Reviewer.md:5= =blocking: warn=) and the
+  =[code_review.<reviewer>] blocking == key are read by nothing; they reach the
+  reviewer only as prompt text, because =composeReviewerPrompt= appends the
+  whole role file (=review-prompts.ts:480-491@70a2eb2ca=).
+
+  A report that fails the predicate becomes a failed reviewer
+  (=review-fan-out.ts:861-868@70a2eb2ca=, =runOneReviewer=: "=${plan.reviewer}
+  reviewer failed: ${blocking} blocking issue(s)="; =verdictOf=, =:881-903=).
+  That failure has three effects, whatever the reviewer's class:
+  1. When reviewers run one at a time (concurrency 1, and the in-place runner)
+     the first failure stops the phase and the remaining reviewers never start
+     (=review-fan-out.ts:1261-1268@70a2eb2ca=, =reviewerPhase=: "The first
+     failure stops the phase"; in-place runner =:1200-1210=, which marks every
+     later reviewer =cancelled=).
+  2. =runError= is set, so =runMerge(..., runError === undefined, ...)=
+     (=review-fan-out.ts:1458@70a2eb2ca=) withholds =--merge-policy= /
+     =--push-policy=, and =--merge-policy on-pass= never lands.
+  3. The run's result is an error and the command exits non-zero
+     (=review-fan-out.ts:1530-1542@70a2eb2ca=).
+
+  The reviewer prompts make this likely: each "Warn" reviewer routes unfixable
+  findings to =blocking_issues= and shows a =fail= verdict in its example
+  (=Accessibility-Reviewer.md:92= "*Unfixable* → =blocking_issues=", =:123=
+  ="verdict": "fail"=; =Dependency-Hygiene-Reviewer.md:88,132=). Duplication's
+  and Idioms' rules route findings to =fixes_applied= / =warnings=, so they
+  usually behave as "Warn"/"No", but nothing stops an Idioms =blocking_issues=
+  entry from failing the run.
+
+  "Conditional" (Performance) is realized in two unrelated ways: in the prompt
+  (Unbounded Growth / N+1 → =blocking_issues=, =Performance-Reviewer.md:69=)
+  and, in the CLI, by leaving =performance= out of =DEFAULT_REVIEWERS=
+  (=crates/ah-cli/src/review/invocation.rs:29-39@70a2eb2ca=), i.e. "not run
+  unless asked" -- not what "conditionally blocking" means.
+
+  The Supervisor Policy's "unless excessive" escalation for warnings has no
+  threshold anywhere; warnings never affect the outcome.
+
+  Inferred from code reading, not run.
+
+  Severity: medium. One advisory (Warn/No) reviewer reporting =fail= cancels
+  the reviewers after it, withholds =--merge-policy on-pass=, and fails the
+  run exactly like Security.
+
+* Expected
+
+  =specs/Code-Review-Agents/Code-Review-Agents-Overview.md:60-79@70a2eb2ca=
+  gives each reviewer a "Blocking (if unfixable)" class: Idioms & Conventions
+  "No"; Dependency Hygiene, Duplication, Architecture, Compatibility,
+  Concurrency, Corner Cases and Accessibility "Warn"; Performance
+  "Conditional"; Security (all seven), Test Integrity and Goal Adherence "Yes".
+  § Supervisor Policy (=:85-87=): "Warnings: Logged but do not block milestone
+  advancement unless excessive." =Idioms-Conventions-Reviewer.md:10=: "This is
+  a **non-blocking** review stream". The per-reviewer files repeat the class
+  as front matter and as config (=Duplication-DRY-Reviewer.md:105= =blocking =
+  false=, =Idioms-Conventions-Reviewer.md:119= =blocking = false=,
+  =Performance-Reviewer.md:104= =blocking = "conditional"=,
+  =Accessibility-Reviewer.md:134= =blocking = false=).
+  =specs/Long-Horizon-Task-Execution.md:2512-2571@70a2eb2ca= gives the same
+  split (=blocking: true= for three reviewers, =blocking: false= for the rest).
+
+  The specs also contradict themselves: a "Warn" reviewer's own prompt tells
+  it to emit =blocking_issues= and =verdict: fail=, and the Shared Review
+  Harness says the verdict is ="fail"= whenever there are blocking issues.
+
+  Not specified how a Warn or No reviewer's =blocking_issues= are treated.
+  Proposed, one of:
+  (a) carry a =blocking: yes|warn|no|conditional= attribute in the reviewer
+      registry (from the front matter, overridable by config); a non-blocking
+      reviewer's =fail= becomes a warning that neither cancels its peers nor
+      withholds the completion policy (still shown in the run report); define
+      "excessive" and "conditional", or delete them; or
+  (b) declare that every built-in reviewer blocks, and update the Overview
+      table, the front matter, the LHTE table and the public docs
+      (=apps/docs.agent-harbor.com/app/guides/workflows/delegated-tasking/page.mdx:58-66=).
+  Either way, =[[review_agents]].blocking=
+  (=crates/ah-extensions/src/role.rs:109-111=) should mean the same thing once
+  custom reviewers are honoured.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show origin/agents:ah-lib/loops/review-gates.ts | sed -n 130,142p
+  git show origin/agents:ah-lib/loops/review-fan-out.ts | sed -n 858,870p
+  git show origin/agents:ah-lib/loops/review-fan-out.ts | sed -n 1255,1270p
+  git grep -n '^blocking' origin/agents -- ah-lib/review-agents/
+  git grep -n 'blocking' origin/agents -- ah-lib/loops/review-prompts.ts crates/ah-cli/src/review/invocation.rs   # no class table
+  #+end_src
+
+* Related
+
+  - =specs/CLI/review.md:535-538= (a reviewer's =fail= and "the peers it cancelled" are both reported; the spec does not say which reviewers may cancel peers)
+  - =issues/2026-10-12-a-passing-reviewer-can-leave-execution-warnings-and-unapplied-fixes-without-an-actionable-run-report.org= (warnings are not surfaced)
+  - =issues/2026-12-10-ah-reviews-default-reviewer-set-is-not-all-non-conditional-reviewers.org= (how "Conditional" shows up in the default set)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (=ah-lib/tests/review-fan-out.test.ts=, SDK double): run
+  =accessibility,security= in place. An explicit selection is ordered
+  alphabetically by the BTreeSet in
+  =crates/ah-cli/src/review/invocation.rs:54-70@70a2eb2ca=, so accessibility
+  runs first and writes ={"verdict":"fail","blocking_issues":[{...}]}=. Assert
+  that security still runs and the run does not fail on accessibility alone
+  (under (a)), or assert the documented failure (under (b)). Today security is
+  =cancelled= and the run fails.

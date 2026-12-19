@@ -23,6 +23,9 @@ import type {
   SessionSnapshotFootprint,
 } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../../l10n';
+import { cancelLabel } from './ShareControl.js';
+
 import {
   getProviderIcon,
   getProviderLabel,
@@ -103,6 +106,68 @@ const PROVIDER_ICON_PATHS: Record<string, string> = {
   files: 'M15 2H6v7m4-5h11v16H10V4Zm-4 9h6m-6 3h6m-6 3h4',
 };
 
+/** A count of snapshots (the provider's, a fork's). */
+function snapshotCountLabel(count: number): string {
+  return format(tn('{$count} snapshot', '{$count} snapshots', { count }));
+}
+
+/** A size that a reclaim would free (the footprint's, a row's). */
+function reclaimableLabel(size: string): string {
+  return format(
+    t({ comment: 'size: an amount of disk space, such as 12 MB' })`${size} reclaimable`,
+  );
+}
+
+/** The fork action, on a branch point and as its dialog's heading. */
+const createForkLabel = () => format(t`Create fork`);
+
+/** The count of recorded changes on the footprint bar. */
+function recordedChangesLabel(count: number): string {
+  return format(tn('{$count} recorded change', '{$count} recorded changes', { count }));
+}
+
+/** A recorded change's checkbox name. */
+function selectLabel(change: string): string {
+  return format(t({ comment: 'change: the label of a recorded change' })`Select ${change}`);
+}
+
+/** The footer's summary: how many changes are selected and the space they free. */
+function selectionSummary(count: number, size: string): string {
+  return format(
+    tn(
+      '{$count} selected · {$size} to free',
+      '{$count} selected · {$size} to free',
+      { count, size },
+      {
+        comment:
+          'count: recorded changes selected; size: the disk space deleting them frees, such as 12 MB',
+      },
+    ),
+  );
+}
+
+/** How many changes the last reclaim skipped because they are pinned. */
+function pinnedSkippedLabel(count: number): string {
+  return format(tn('{$count} pinned skipped', '{$count} pinned skipped', { count }));
+}
+
+/** The reclaim confirmation's text. */
+function deleteConfirmation(count: number, size: string): string {
+  return format(
+    tn(
+      'This permanently deletes {$count} recorded change and frees {$size}. Pinned changes are skipped. This cannot be undone.',
+      'This permanently deletes {$count} recorded changes and frees {$size}. Pinned changes are skipped. This cannot be undone.',
+      { count, size },
+      { comment: 'size: the disk space deleting them frees, such as 12 MB' },
+    ),
+  );
+}
+
+/** The forks panel's heading, with how many there are. */
+function forksHeading(count: number): string {
+  return format(t({ comment: 'count: the number of forks' })`Forks (${count})`);
+}
+
 // =============================================================================
 // Component
 // =============================================================================
@@ -137,7 +202,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
   // re-derives the rendered rows, footer, and storage bar.
   // ---------------------------------------------------------------------------
   const [tick, setTick] = createSignal(0);
-  const bump = () => setTick(t => t + 1);
+  const bump = () => setTick(n => n + 1);
   const [confirmingReclaim, setConfirmingReclaim] = createSignal(false);
 
   // Re-create the store when the recorded-changes data identity changes (e.g.
@@ -192,7 +257,10 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
 
     return (
       <div class="relative">
-        <div class="flex items-start gap-3" style={{ 'padding-left': `${node.depth * 24}px` }}>
+        <div
+          class="flex items-start gap-3"
+          style={{ 'padding-inline-start': `${node.depth * 24}px` }}
+        >
           {/* Timeline connector */}
           <div class="relative flex flex-col items-center">
             <div
@@ -219,12 +287,16 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           >
             <div class="flex items-center justify-between">
               <div class="flex items-center gap-2">
-                <span class="font-medium text-heading text-sm">{node.snapshot.label}</span>
+                <span class="font-medium text-heading text-sm" dir="auto">
+                  {node.snapshot.label}
+                </span>
                 <Show when={node.snapshot.isBranchPoint}>
-                  <span class="chip chip-waiting">Fork Point</span>
+                  <span class="chip chip-waiting">{format(t`Fork Point`)}</span>
                 </Show>
                 <Show when={isCurrent}>
-                  <span class="chip chip-brand">Current</span>
+                  <span class="chip chip-brand">
+                    {format(t({ ctx: 'the snapshot the session is at' })`Current`)}
+                  </span>
                 </Show>
               </div>
               <div class="flex items-center gap-2">
@@ -243,7 +315,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                       setNewBranchName('');
                     }}
                   >
-                    Create fork
+                    {createForkLabel()}
                   </button>
                 </Show>
               </div>
@@ -275,9 +347,8 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
             <span class="text-sm font-medium text-heading">
               {getProviderLabel(props.providerStatus.provider as FsSnapshotProvider)}
             </span>
-            <span class="ml-2 text-xs text-muted">
-              {props.providerStatus.snapshotCount} snapshot
-              {props.providerStatus.snapshotCount !== 1 ? 's' : ''}
+            <span class="ms-2 text-xs text-muted">
+              {snapshotCountLabel(props.providerStatus.snapshotCount)}
             </span>
           </div>
           {/* Availability dot */}
@@ -319,10 +390,9 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-bdr-subtle p-3">
             <div class="text-sm text-heading">
               <span class="font-medium" data-testid="reclamation-count">
-                {reclaimBar()!.snapshotCount} recorded change
-                {reclaimBar()!.snapshotCount !== 1 ? 's' : ''}
+                {recordedChangesLabel(reclaimBar()!.snapshotCount)}
               </span>
-              <span class="ml-2 text-xs text-muted" data-testid="reclamation-footprint">
+              <span class="ms-2 text-xs text-muted" data-testid="reclamation-footprint">
                 {reclaimBar()!.nominalLabel}
               </span>
             </div>
@@ -331,12 +401,12 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                 when={reclaimBar()!.reclaimableReportable}
                 fallback={
                   <span class="text-xs text-muted" data-testid="reclamation-reclaimable">
-                    reclaimable: not reported
+                    {format(t`reclaimable: not reported`)}
                   </span>
                 }
               >
                 <span class="text-xs text-muted" data-testid="reclamation-reclaimable">
-                  {reclaimBar()!.reclaimableLabel} reclaimable
+                  {reclaimableLabel(reclaimBar()!.reclaimableLabel)}
                 </span>
               </Show>
               <Show when={reclaimBar()!.usageLabel}>
@@ -384,7 +454,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                       class="h-4 w-4 shrink-0 accent-brand-primary"
                       checked={checked()}
                       disabled={!selectable()}
-                      aria-label={`Select ${change.label}`}
+                      aria-label={selectLabel(change.label)}
                       data-testid="reclamation-checkbox"
                       onChange={() => {
                         store().toggle(change.id);
@@ -393,14 +463,19 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                     />
                     <div class="min-w-0 flex-1">
                       <div class="flex items-center gap-2">
-                        <span class="truncate text-sm text-heading">{change.label}</span>
+                        <span class="truncate text-sm text-heading" dir="auto">
+                          {change.label}
+                        </span>
                         <Show when={change.pinned}>
                           <span
                             class="chip chip-waiting"
                             data-testid="reclamation-pinned-badge"
-                            title={change.pinnedReason ?? 'pinned'}
+                            title={
+                              change.pinnedReason ??
+                              format(t({ ctx: 'a recorded change kept from deletion' })`pinned`)
+                            }
                           >
-                            Pinned
+                            {format(t({ ctx: 'a recorded change kept from deletion' })`Pinned`)}
                           </span>
                         </Show>
                       </div>
@@ -408,7 +483,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                         {getSnapshotAge(change.snapshot.createdAt)}
                       </div>
                     </div>
-                    <div class="shrink-0 text-right">
+                    <div class="shrink-0 text-end">
                       <div class="text-xs text-muted">
                         {formatSnapshotSize(change.nominalBytes)}
                       </div>
@@ -416,7 +491,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                         class="text-[11px] text-brand-primary"
                         data-testid="reclamation-row-reclaimable"
                       >
-                        {formatSnapshotSize(snapshotFreeableBytes(change))} reclaimable
+                        {reclaimableLabel(formatSnapshotSize(snapshotFreeableBytes(change)))}
                       </div>
                     </div>
                   </div>
@@ -428,7 +503,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           {/* Footer: selection summary + Delete Selected */}
           <div class="flex flex-wrap items-center justify-between gap-3 border-t border-bdr-subtle p-3">
             <div class="text-xs text-muted" data-testid="reclamation-selection-summary">
-              {reclaimSelectedCount()} selected · {formatSnapshotSize(reclaimBytesToFree())} to free
+              {selectionSummary(reclaimSelectedCount(), formatSnapshotSize(reclaimBytesToFree()))}
             </div>
             <div class="flex items-center gap-2">
               <Show when={reclaimStore()!.lastRejected.length > 0}>
@@ -436,7 +511,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                   class="text-[11px] text-status-waiting-text"
                   data-testid="reclamation-rejected"
                 >
-                  {reclaimStore()!.lastRejected.length} pinned skipped
+                  {pinnedSkippedLabel(reclaimStore()!.lastRejected.length)}
                 </span>
               </Show>
               <button
@@ -446,7 +521,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                 data-testid="reclamation-delete-selected"
                 onClick={() => setConfirmingReclaim(true)}
               >
-                Delete Selected
+                {format(t`Delete Selected`)}
               </button>
             </div>
           </div>
@@ -457,12 +532,14 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
       <Show when={confirmingReclaim() && reclaimStore()}>
         <div class="fixed inset-0 z-50 modal-backdrop flex items-center justify-center">
           <div class="popup-surface w-96 rounded-xl p-6">
-            <h4 class="mb-2 text-sm font-semibold text-heading">Delete recorded changes?</h4>
+            <h4 class="mb-2 text-sm font-semibold text-heading">
+              {format(t`Delete recorded changes?`)}
+            </h4>
             <p class="mb-4 text-xs text-muted">
-              This permanently deletes {reclaimStore()!.selectedCount} recorded change
-              {reclaimStore()!.selectedCount !== 1 ? 's' : ''} and frees{' '}
-              {formatSnapshotSize(reclaimStore()!.bytesToFree)}. Pinned changes are skipped. This
-              cannot be undone.
+              {deleteConfirmation(
+                reclaimStore()!.selectedCount,
+                formatSnapshotSize(reclaimStore()!.bytesToFree),
+              )}
             </p>
             <div class="flex justify-end gap-2">
               <button
@@ -470,7 +547,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                 class="rounded-lg px-3 py-1.5 text-xs text-secondary transition-colors hover:text-heading"
                 onClick={() => setConfirmingReclaim(false)}
               >
-                Cancel
+                {cancelLabel()}
               </button>
               <button
                 type="button"
@@ -478,7 +555,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                 data-testid="reclamation-confirm-delete"
                 onClick={() => void handleReclaim()}
               >
-                Delete
+                {format(t({ ctx: 'verb' })`Delete`)}
               </button>
             </div>
           </div>
@@ -505,7 +582,9 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                     d="M12 2 2 7l10 5 10-5-10-5ZM2 17l10 5 10-5M2 12l10 5 10-5"
                   />
                 </svg>
-                <p class="text-sm text-muted">No snapshots available for this session.</p>
+                <p class="text-sm text-muted">
+                  {format(t`No snapshots available for this session.`)}
+                </p>
               </div>
             }
           >
@@ -523,7 +602,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               class="flex w-full items-center justify-between rounded-t-lg border border-bdr-subtle bg-surface-card/50 px-3 py-2 text-xs font-medium uppercase tracking-wider text-muted hover:bg-surface-hover/30 transition-colors"
               onClick={() => setShowBranches(!showBranches())}
             >
-              <span>Forks ({props.branches.length})</span>
+              <span>{forksHeading(props.branches.length)}</span>
               <svg
                 class={`h-3.5 w-3.5 transition-transform ${showBranches() ? 'rotate-180' : ''}`}
                 fill="none"
@@ -554,12 +633,12 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                             d={PROVIDER_ICON_PATHS['git-branch']}
                           />
                         </svg>
-                        <span class="font-medium text-heading text-sm truncate">{branch.name}</span>
+                        <span class="font-medium text-heading text-sm truncate" dir="ltr">
+                          {branch.name}
+                        </span>
                       </div>
-                      <div class="text-xs text-muted space-y-0.5 ml-5.5">
-                        <div>
-                          {branch.snapshotCount} snapshot{branch.snapshotCount !== 1 ? 's' : ''}
-                        </div>
+                      <div class="text-xs text-muted space-y-0.5 ms-5.5">
+                        <div>{snapshotCountLabel(branch.snapshotCount)}</div>
                         <div>{getSnapshotAge(branch.createdAt)}</div>
                       </div>
                     </div>
@@ -575,13 +654,15 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
       <Show when={branchDialogSnapshotId()}>
         <div class="fixed inset-0 z-50 modal-backdrop flex items-center justify-center">
           <div class="popup-surface rounded-xl p-6 w-96">
-            <h4 class="text-sm font-semibold text-heading mb-4">Create fork</h4>
+            <h4 class="text-sm font-semibold text-heading mb-4">{createForkLabel()}</h4>
             <div>
-              <label class="mb-1 block text-xs font-medium text-muted">Fork name</label>
+              <label class="mb-1 block text-xs font-medium text-muted">
+                {format(t`Fork name`)}
+              </label>
               <input
                 type="text"
                 class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus-ring"
-                placeholder="e.g., experiment/alt-auth"
+                placeholder={format(t`e.g., experiment/alt-auth`)}
                 value={newBranchName()}
                 onInput={e => setNewBranchName(e.currentTarget.value)}
                 autofocus
@@ -593,10 +674,10 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                 class="rounded-lg px-3 py-1.5 text-xs text-secondary hover:text-heading transition-colors"
                 onClick={() => setBranchDialogSnapshotId(null)}
               >
-                Cancel
+                {cancelLabel()}
               </button>
               <button type="button" class="btn btn-primary" onClick={handleCreateBranch}>
-                Create
+                {format(t({ ctx: 'verb' })`Create`)}
               </button>
             </div>
           </div>

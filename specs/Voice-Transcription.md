@@ -187,11 +187,18 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   request. The model is the **`fast` tier** of the user's default agent,
   `agent-config.model-tiers.fast.<agent>`
   ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)),
-  which, unless configured, comes from ah-lib's world data and differs per agent (for example
-  Codex `gpt-6-luna` as of 2026-12-08). An agent for which the tier resolves to no model needs one
-  configured; until it has one, strategy 4 is skipped and logged
-  (`no_model`), never run on a larger model in its place
+  which, unless the operator configures it, the tier resolver takes from ah-lib's world data: the
+  `fast` models of the provider catalog for the agent's provider, limited to the models the installed
+  version of the agent offers
+  ([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)). The model names live
+  in that world data, per provider, and in the agent's own catalog, per version; not in this spec.
+  Every LLM provider has a fast model, so a tier that resolves to no model is a gap in that data,
+  which the upkeep check reports
+  ([Agent-Capability-Model.md → Configuration Facet](Agent-Capability-Model.md#configuration-facet)),
+  not a missing model. Strategy 4 is then skipped and logged as `no_model`; it never runs on a
+  larger model in its place
   ([Model-Selection.md](Model-Selection.md)).
+  _Approved 2026-12-10 by ZK (VUC fast tier via the SAC-M14 resolver)._
 - **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
   `contextual_pass_agent` another agent than the user's default. An endpoint such as an inference
   node is pinned through an agent that supports it itself, or with `contextual_pass_provider`, the

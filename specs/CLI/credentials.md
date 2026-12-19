@@ -40,7 +40,7 @@ Serves: CRED-AREQ11
 Every `ah` prompt that reads a passphrase, password, key, token or other secret (the vault
 passphrase of the [VAULT UNLOCK ORDER](#ah-credentials-unlock--lock), the passphrases of
 [`passphrase change`](#ah-credentials-passphrase-change), `--passphrase` of an encrypted account,
-`add --service`'s secret, `add amp`'s API key, `2fa add-totp`'s seed, a secret that
+`add --service`'s secret, `add amp`'s and `add muse`'s API keys, `2fa add-totp`'s seed, a secret that
 `login --password-stdin` or `enroll --totp-key-stdin` reads when stdin is a terminal, and any
 other) behaves the same way:
 
@@ -512,8 +512,9 @@ EXIT STATUS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok|agy|amp|goose|qwen|copilot> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp|goose|qwen|copilot> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy|amp|goose|qwen|copilot|muse> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp|goose|qwen|copilot|muse> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import muse [NAME] [--secret-file <auth.json>]
 
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
@@ -653,6 +654,22 @@ DESCRIPTION
   nothing, with a pointer to `add amp`. Amp's ChatGPT, SuperGrok, Claude and Cursor
   subscriptions are linked to the Amp account on Amp's servers, so they need no import
   ([3rd-Party-Agents/Amp.md § Credentials](../3rd-Party-Agents/Amp.md#credentials)).
+
+  `add muse` stores a Meta API key for Muse Code, read as one line from stdin or typed on a
+  terminal without echo; an empty answer, a key with inner whitespace and the remote proxy's
+  placeholder are refused. It is stored as Muse's `{"api_key": …}` entry, a static key sealed
+  for every device. `import muse` reads Muse's file-backend `auth.json`
+  (`$XDG_CONFIG_HOME/muse/auth.json`, else `~/.config/muse/auth.json`, or the file
+  `--secret-file` names; `--secret-file` is refused with any other agent) and stores its
+  `providers.meta` entry verbatim: an API key, or a Meta-account login, which is recorded
+  `rotating-token` and stays on this device (single holder, never handed over: the proxy does
+  not serve Muse) until the measurement of CRED-AREQ14 shows sharing it is safe. A
+  `schema_version` other than 1 or an entry of another shape is refused, and the source file is
+  never written. Muse's Keychain and Secret Service items are not read; with no file login the
+  import is refused with the command that signs Muse in once more into a temporary file and
+  imports it ([Credentials-Management.md § `ah credentials import`](../Credentials-Management.md#ah-credentials-import-agent-name)).
+  `ah muse` projects either credential into its launch home's `.config/muse/auth.json` (mode
+  `0600`) ([Credential-Automation.md § Muse Code](../Credential-Automation.md#muse-code-an-api-key-and-a-meta-account-login)).
 
   `add goose` stores one key of one of Goose's API-key providers, read from the environment:
   `GOOSE_PROVIDER` names the provider (`openai`, `anthropic`, `google`, `xai`, `openrouter`),

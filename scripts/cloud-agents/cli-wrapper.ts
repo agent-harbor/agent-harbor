@@ -18,16 +18,15 @@
  *   tsx cli-wrapper.ts pull <agent> <session-id>
  *
  * Examples:
- *   tsx cli-wrapper.ts submit jules-cloud zah/dotfiles "Add vim-plug"
- *   tsx cli-wrapper.ts status jules-cloud ses_abc123
+ *   tsx cli-wrapper.ts submit cursor-cloud zah/dotfiles "Add vim-plug"
+ *   tsx cli-wrapper.ts status cursor-cloud ses_abc123
  *   tsx cli-wrapper.ts list cursor-cloud
- *   tsx cli-wrapper.ts pull jules-cloud ses_abc123
+ *   tsx cli-wrapper.ts pull cursor-cloud ses_abc123
  *
  * Output: All commands output JSON to stdout
  * Errors: Errors are output as JSON to stdout with error field
  */
 
-import { JulesCloudAdapter } from './jules-cloud-adapter.js';
 import { CursorCloudAdapter } from './cursor-cloud-adapter.js';
 import type { ICloudCodingAgent, TaskSubmitOptions } from '../cloud-coding-interfaces.js';
 
@@ -79,14 +78,12 @@ function parseArgs(args: string[]): { [key: string]: string | boolean } {
 function getAdapter(agentName: string): ICloudCodingAgent {
   const name = agentName.toLowerCase();
 
-  if (name === 'jules-cloud' || name === 'jules') {
-    return new JulesCloudAdapter();
-  } else if (name === 'cursor-cloud' || name === 'cursor') {
+  if (name === 'cursor-cloud' || name === 'cursor') {
     // Parse additional cursor-specific options from environment or args
     const headless = process.env.CURSOR_HEADLESS !== 'false';
     return new CursorCloudAdapter({ headless });
   } else {
-    throw new Error(`Unknown agent: ${agentName}. Supported agents: jules-cloud, cursor-cloud`);
+    throw new Error(`Unknown agent: ${agentName}. Supported agents: cursor-cloud`);
   }
 }
 
@@ -110,11 +107,6 @@ async function submitTask(
   // Add optional branch
   if (extraArgs.branch && typeof extraArgs.branch === 'string') {
     options.branch = extraArgs.branch;
-  }
-
-  // Add parallel option for Jules
-  if (extraArgs.parallel && typeof extraArgs.parallel === 'string') {
-    options.parallel = parseInt(extraArgs.parallel, 10);
   }
 
   // For Cursor, configure headless mode

@@ -1,0 +1,52 @@
+#+TITLE: summary_fold spawns unbounded concurrent workers over multi-GB events.ahr recordings and exhausts host memory on startup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor CLI/server =0.6.25= running =ah server start --no-access-point-loop --at-startup=
+  :area: =summary_fold= background job scheduler and recording reader in the per-user daemon (=ah_hub_perf= / recording fold pipeline)
+  :END:
+
+* Observed
+
+  When a per-user daemon starts with =--at-startup= on a host whose local
+  recording store holds large =events.ahr= files (observed: one 5.4 GiB file
+  and one 3.7 GiB file), =summary_fold= opens both files concurrently across
+  many worker threads (observed: 32 open file descriptors on each =events.ahr=
+  file, 65 open file descriptors on =daemon.sqlite=, 165 total threads) and
+  grows anonymous heap memory past 55-73 GiB RSS (+25 GiB swap, ~110 GiB
+  VmData) within ~70-120 minutes while logging repeated
+  =ah_hub_perf: blocked worker: one poll held an async worker unit="job summary_fold"=
+  and =slow job job="summary_fold" duration_ms=6642ms= warnings.
+
+  After a host crash or daemon restart, =--at-startup= immediately resumes
+  folding the same multi-GB recordings from scratch (observed climbing back
+  from 308 MiB to 24.5 GiB RSS in 38 minutes after restart), creating a
+  repeated memory-exhaustion / reboot loop on hosts without a tight per-unit
+  memory cap, and a rapid memcg OOM-kill / restart loop on hosts that enforce
+  an 8 GiB =MemoryMax= on =agent-harbor-daemon.service=.
+
+* Expected
+
+  1. =summary_fold= MUST deduplicate in-flight work per recording id so at
+     most one worker folds any given =events.ahr= file at a time (never 32
+     concurrent readers on the same multi-GB recording).
+  2. Folding MUST stream incrementally with bounded memory (fixed small read
+     buffers and bounded per-job heap, rather than loading whole multi-GB
+     recordings into memory) and bound total concurrent =summary_fold= jobs
+     across the daemon.
+  3. Fold progress MUST be checkpointed durably so restarts do not re-fold
+     multi-GB recordings from byte 0 on every =--at-startup= boot.
+  4. Multi-GB recordings that exceed a configurable per-fold budget or fail
+     repeatedly MUST back off and surface an explicit diagnostic rather than
+     exhausting host memory.
+
+* Verification Ideas
+
+  - Regression test: register a synthetic large recording (or many concurrent
+    fold triggers for the same recording id) and assert peak open FDs per
+    recording <= 1, bounded RSS under repeated fold schedules, and checkpoint
+    resumption after a simulated daemon restart.
+  - Falsifying mutation: remove the per-recording in-flight deduplication
+    guard and confirm the concurrency test turns red.

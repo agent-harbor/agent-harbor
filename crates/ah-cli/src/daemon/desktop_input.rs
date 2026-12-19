@@ -213,6 +213,11 @@ mod native {
                     }
                 }
             }
+            // A caller the daemon admits uses the operator's login-session
+            // desktop if one runs; starting one (an Appium server on the
+            // operator's own session, outliving the request) is the operator's
+            // decision, so the caller's `force_new` is not honoured (SEC-498).
+            const NEVER_START_A_LOGIN_SESSION: bool = false;
             let performed = match op {
                 DesktopOp::Click { x, y, button, .. } => provider::click_at(*x, *y, button)
                     .await
@@ -237,7 +242,7 @@ mod native {
                     value,
                 } => provider::perform_action(
                     target.session.as_deref(),
-                    target.force_new,
+                    NEVER_START_A_LOGIN_SESSION,
                     &target.endpoint,
                     app.as_deref(),
                     path,
@@ -248,7 +253,7 @@ mod native {
                 .map(|()| DesktopOutput::message(fake_message(op))),
                 DesktopOp::Focus { target, app, path } => provider::focus_element(
                     target.session.as_deref(),
-                    target.force_new,
+                    NEVER_START_A_LOGIN_SESSION,
                     &target.endpoint,
                     app.as_deref(),
                     path,
@@ -262,7 +267,7 @@ mod native {
                     ..
                 } => provider::fetch_tree(
                     target.session.as_deref(),
-                    target.force_new,
+                    NEVER_START_A_LOGIN_SESSION,
                     &target.endpoint,
                     app.as_deref(),
                     *max_depth,

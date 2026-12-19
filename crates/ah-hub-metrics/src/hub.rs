@@ -102,6 +102,15 @@ pub struct HubMetrics {
     /// holds uploads the store did not number: history-only), `unknown`
     /// (the whole history, once).
     pub history_gap_sources_total: Family<Counter>,
+    /// The records recording appends wrote to sessions' `events.ahr`, by
+    /// kind: an agent event's session event kind (`llm_usage`, `log`, ...),
+    /// `undecoded` for an agent event whose payload is not a session event,
+    /// and the record type for the others (`pty_data`, `snapshot`, ...). A
+    /// retransmitted record the high-water mark drops is not counted.
+    pub recording_appended_events_total: Family<Counter>,
+    /// The payload bytes of the agent events of
+    /// [`Self::recording_appended_events_total`], by the same kind.
+    pub recording_appended_event_bytes_total: Family<Counter>,
     /// The background catch-ups of drifted wait rows a watch card's read
     /// saw (HHP-M6), the rows they wrote, and their time in milliseconds.
     pub wait_state_catch_ups_total: Family<Counter>,
@@ -128,6 +137,7 @@ pub struct HubMetrics {
     pub account_limits_view_rebuilds_total: Family<Counter>,
     pub account_limits_view_wait_seconds: Family<Histogram>,
     pub account_limits_view_probes_total: Family<Counter>,
+    pub account_limits_view_stale_serves_total: Family<Counter>,
     // The cache-warmth tracker's size (0.6.18 HF-warmth2).
     pub cache_warmth_tracked_sessions: Family<Gauge>,
     pub cache_warmth_tracked_requests: Family<Gauge>,
@@ -139,6 +149,12 @@ pub struct HubMetrics {
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
+    // The fleet balance (specs/Fleet-Balance/Balance-Model.md, Interfaces,
+    // Metrics; FBAL-M4), set by the balance aggregator of a single-user hub.
+    pub fleet_balance_sessions: Family<Gauge>,
+    pub fleet_balance_binding: Family<Gauge>,
+    pub fleet_balance_waiting_on_operator: Family<Gauge>,
+    pub fleet_quota_expired_session_hours_total: Family<SecondsCounter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -499,6 +515,13 @@ impl HubMetrics {
                 &["result"],
                 Counter::default,
             ),
+            account_limits_view_stale_serves_total: Family::new(
+                "ah_hub_account_limits_view_stale_serves_total",
+                "Reads of the account limits answered from a view without this process's \
+                 latest writes, after waiting the bound for it (0.6.18 HF-al-view2).",
+                &[],
+                Counter::default,
+            ),
             session_event_cache_sessions: Family::new(
                 "ah_hub_session_event_cache_sessions",
                 "Sessions whose event history the session store keeps in memory.",
@@ -510,6 +533,30 @@ impl HubMetrics {
                 "Events the session store keeps in memory, over every session.",
                 &[],
                 Gauge::default,
+            ),
+            fleet_balance_sessions: Family::new(
+                "ah_fleet_balance_sessions",
+                "Sustainable sessions the resource supplies over the balance horizon.",
+                &["pool", "resource"],
+                Gauge::default,
+            ),
+            fleet_balance_binding: Family::new(
+                "ah_fleet_balance_binding",
+                "1 when the reported balance state names the resource as binding.",
+                &["pool", "resource"],
+                Gauge::default,
+            ),
+            fleet_balance_waiting_on_operator: Family::new(
+                "ah_fleet_balance_waiting_on_operator",
+                "Work waiting on the operator's decision, not counted in the backlog supply.",
+                &["pool"],
+                Gauge::default,
+            ),
+            fleet_quota_expired_session_hours_total: Family::new(
+                "ah_fleet_quota_expired_session_hours_total",
+                "Session-hours of quota that reset unused.",
+                &["provider", "plan"],
+                SecondsCounter::default,
             ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
@@ -551,6 +598,18 @@ impl HubMetrics {
                 "ah_hub_history_gap_sources_total",
                 "How store-numbered topics' catch-ups read their gaps (ranged, unnumbered, unknown).",
                 &["source"],
+                Counter::default,
+            ),
+            recording_appended_events_total: Family::new(
+                "ah_hub_recording_appended_events_total",
+                "Records recording appends wrote, by kind (an agent event's session event kind, undecoded, or the record type).",
+                &["kind"],
+                Counter::default,
+            ),
+            recording_appended_event_bytes_total: Family::new(
+                "ah_hub_recording_appended_event_bytes_total",
+                "Payload bytes of the agent events recording appends wrote, by kind.",
+                &["kind"],
                 Counter::default,
             ),
             process_walks_total: Family::new(
@@ -609,6 +668,8 @@ impl HubMetrics {
             &self.history_gap_reads_total,
             &self.history_gap_read_events_total,
             &self.history_gap_sources_total,
+            &self.recording_appended_events_total,
+            &self.recording_appended_event_bytes_total,
             &self.wait_state_catch_ups_total,
             &self.wait_state_catch_up_rows_total,
             &self.wait_state_catch_up_ms_total,
@@ -620,6 +681,7 @@ impl HubMetrics {
             &self.account_limits_view_rebuilds_total,
             &self.account_limits_view_wait_seconds,
             &self.account_limits_view_probes_total,
+            &self.account_limits_view_stale_serves_total,
             &self.roster_seed_fallbacks_total,
             &self.wait_facts_dropped_total,
             &self.wait_facts_watched,
@@ -637,6 +699,10 @@ impl HubMetrics {
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,
             &self.session_event_cache_events,
+            &self.fleet_balance_sessions,
+            &self.fleet_balance_binding,
+            &self.fleet_balance_waiting_on_operator,
+            &self.fleet_quota_expired_session_hours_total,
             &BuildInfo,
         ]
     }
@@ -653,7 +719,10 @@ impl HubMetrics {
 }
 
 /// `ah_hub_build_info{version}`: always 1, so a dashboard can show which build
-/// a scrape came from.
+/// a scrape came from. The version is the workspace version plus the
+/// abbreviated source revision when the build names one
+/// ([`ah_domain_types::build_info_version`]), so every commit a hub is moved
+/// to shows as a change.
 struct BuildInfo;
 
 impl Render for BuildInfo {
@@ -662,7 +731,7 @@ impl Render for BuildInfo {
         out.push_str("# TYPE ah_hub_build_info gauge\n");
         out.push_str(&format!(
             "ah_hub_build_info{{version=\"{}\"}} 1\n",
-            env!("CARGO_PKG_VERSION")
+            ah_domain_types::build_info_version()
         ));
     }
 }
@@ -815,6 +884,20 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hub's build series carries the same version label as the
+    /// daemon's and the proxy's `ah_build_info`.
+    #[test]
+    fn hub_build_info_carries_the_shared_build_version() {
+        let text = HubMetrics::new().render();
+        assert!(
+            text.contains(&format!(
+                "ah_hub_build_info{{version=\"{}\"}} 1\n",
+                ah_domain_types::build_info_version()
+            )),
+            "{text}"
+        );
+    }
 
     /// HHP-M6: the counters with no labels are exported at 0 before their
     /// first use.

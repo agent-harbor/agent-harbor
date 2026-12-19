@@ -13,6 +13,7 @@
 
 import { createEffect, createSignal, on, onCleanup, onMount, type Accessor } from 'solid-js';
 import { apiClient } from '~/lib/api';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   ManagerFollowupVM,
   deriveActiveAgents,
@@ -89,7 +90,7 @@ export function useManagerFollowup(opts: UseManagerFollowupOptions): UseManagerF
     opts.submitter ??
       (async (text: string) => {
         const id = opts.taskId();
-        if (!id) throw new Error('No task selected');
+        if (!id) throw new Error(format(t`No task selected`));
         await api.appendContextFile(id, inboxName, { text });
       }),
   );

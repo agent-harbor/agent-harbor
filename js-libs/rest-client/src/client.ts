@@ -38,6 +38,7 @@ import type {
   ResolvePathRequest,
   ResolvePathResponse,
   SessionPriority,
+  SessionSubprocessesResponse,
   AdminCustomer,
   AdminCustomerDetail,
   AdminExecutorFleetItem,
@@ -410,12 +411,17 @@ import {
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import {
   readVoiceCallVerdict,
+  readVoiceInboxModeRefusal,
+  readVoiceInboxModeStarted,
   readVoiceRingLost,
   readVoiceRingWon,
   readVoiceRings,
+  readVoiceSurfaces,
   voiceRingResponseRequest,
   type VoiceCallVerdict,
   type VoiceCallVerdictAction,
+  type VoiceInboxModeStart,
+  type VoiceKnownSurface,
   type VoiceRing,
   type VoiceRingRespondResult,
   type VoiceRingResponse,
@@ -1888,6 +1894,90 @@ export class ApiClient {
       return this.activeTeamUrl(`${origin}${rel}${query}`);
     }
     return this.activeTeamUrl(`${path}${query}`);
+  }
+
+  /**
+   * Builds the absolute `ws(s)://` URL for an interactive backgrounded
+   * subprocess terminal WebSocket
+   * (`GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal`).
+   */
+  getSubprocessTerminalWsUrl(
+    sessionId: string,
+    commandId: string,
+    opts?: { observer?: boolean },
+  ): string {
+    const path = `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/subprocesses/${encodeURIComponent(commandId)}/terminal`;
+    const query = opts?.observer ? '?mode=observer' : '?mode=auto';
+    if (/^https?:\/\//i.test(this.baseUrl)) {
+      return this.activeTeamUrl(`${path.replace(/^http/i, 'ws')}${query}`);
+    }
+    if (typeof window !== 'undefined' && window.location) {
+      const origin = window.location.origin.replace(/^http/i, 'ws');
+      const rel = path.startsWith('/') ? path : `/${path}`;
+      return this.activeTeamUrl(`${origin}${rel}${query}`);
+    }
+    return this.activeTeamUrl(`${path}${query}`);
+  }
+
+  /**
+   * Lists live backgrounded / taken-over subprocesses for a session
+   * (`GET /api/v1/sessions/{id}/subprocesses`).
+   */
+  async listSessionSubprocesses(sessionId: string): Promise<SessionSubprocessesResponse> {
+    return this.request<SessionSubprocessesResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/subprocesses`,
+      { method: 'GET' },
+    );
+  }
+
+  /**
+   * Sends raw keystrokes (base64-encoded bytes) to a command handed to a person
+   * (`POST /api/v1/sessions/{id}/commands/{commandId}/keys`).
+   */
+  async sendCommandKeys(
+    sessionId: string,
+    commandId: string,
+    base64Data: string,
+  ): Promise<{ commandId: string; bytes: number }> {
+    return this.request<{ commandId: string; bytes: number }>(
+      `/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(commandId)}/keys`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ data: base64Data }),
+      },
+    );
+  }
+
+  /**
+   * Terminates a command handed to a person
+   * (`POST /api/v1/sessions/{id}/commands/{commandId}/kill`).
+   */
+  async killCommand(
+    sessionId: string,
+    commandId: string,
+  ): Promise<{ commandId: string; survivors: number[] }> {
+    return this.request<{ commandId: string; survivors: number[] }>(
+      `/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(commandId)}/kill`,
+      { method: 'POST' },
+    );
+  }
+
+  /**
+   * Hands a command back to the agent
+   * (`POST /api/v1/sessions/{id}/commands/{commandId}/hand-back`).
+   */
+  async handBackCommand(
+    sessionId: string,
+    commandId: string,
+  ): Promise<{ commandId: string; handedOverAtMs: number; autoTerminateInSecs: number }> {
+    return this.request<{
+      commandId: string;
+      handedOverAtMs: number;
+      autoTerminateInSecs: number;
+    }>(
+      `/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(commandId)}/hand-back`,
+      { method: 'POST' },
+    );
   }
 
   /**
@@ -5169,6 +5259,29 @@ export class ApiClient {
   }
 
   /**
+   * The user's surfaces, the one seen last first (`GET /api/v1/voice/surfaces`;
+   * specs/Voice-Channel.md § Surface capabilities), each with its
+   * capabilities and whether a page is subscribed as it now (`online`).
+   */
+  async listVoiceSurfaces(): Promise<VoiceKnownSurface[]> {
+    return readVoiceSurfaces(await this.request<unknown>('/voice/surfaces'));
+  }
+
+  /**
+   * Show on… (`POST /api/v1/voice/calls/{callId}/display`; specs/WebUI-PRD.md
+   * WCALL-AREQ9): sends the call to surface `surfaceId`, which the hub tells
+   * on the ring stream with a `display` event. A call that is unknown or over
+   * (`404`), or a surface that is unknown, has no screen or carries the
+   * call's audio (`422`), rejects.
+   */
+  async showVoiceCallOn(callId: string, surfaceId: string): Promise<void> {
+    await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/display`, {
+      method: 'POST',
+      body: JSON.stringify({ surface: surfaceId }),
+    });
+  }
+
+  /**
    * The user's call records, newest first (`GET /api/v1/voice/call-records`;
    * specs/WebUI-PRD.md WCALL-AREQ7), those that rang at or after `since`
    * (RFC 3339) when given; malformed records are dropped.
@@ -5273,6 +5386,52 @@ export class ApiClient {
         const lost = readVoiceRingLost(error.apiError);
         if (lost) return lost;
       }
+      throw error;
+    }
+  }
+
+  /**
+   * Turns the inbox voice mode on for `surface`
+   * (`POST /api/v1/voice/inbox-mode`; specs/WebUI-PRD.md WCALL-AREQ6): the hub
+   * opens one call over the waiting items, bound to `surface`, whose media
+   * socket then carries its audio. Nothing waiting, or the mode already on,
+   * comes back as `{on: false, reason}`; every other refusal throws
+   * `ApiClientError`.
+   */
+  async startInboxVoiceMode(surface: VoiceSurface): Promise<VoiceInboxModeStart> {
+    try {
+      const started = readVoiceInboxModeStarted(
+        await this.request<unknown>('/voice/inbox-mode', {
+          method: 'POST',
+          body: JSON.stringify({ surface }),
+        }),
+      );
+      if (!started) throw new Error("the hub's answer to /voice/inbox-mode names no call");
+      return started;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 409) {
+        const refused = readVoiceInboxModeRefusal(error.apiError);
+        if (refused) return refused;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Turns the inbox voice mode off (`DELETE /api/v1/voice/inbox-mode`): its
+   * call is hung up at once. Resolves to that call's id, or `undefined` when
+   * the mode was not on (`404`).
+   */
+  async stopInboxVoiceMode(): Promise<string | undefined> {
+    try {
+      const body = await this.request<unknown>('/voice/inbox-mode', { method: 'DELETE' });
+      const callId =
+        typeof body === 'object' && body !== null
+          ? (body as Record<string, unknown>)['callId']
+          : undefined;
+      return typeof callId === 'string' ? callId : undefined;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 404) return undefined;
       throw error;
     }
   }

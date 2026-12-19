@@ -1,0 +1,45 @@
+#+TITLE: The automation host cannot be pointed at recorded provider pages, so a WebUI provider cannot be tested end to end
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 4094ffc7c8, =electron-app/src/main/browser-automation/adapters/chatgpt/index.ts= (=primaryUrl = 'https://chatgpt.com'=)
+  :area: the Electron automation host's chat adapters; =ah ask=, =ah acp agent chat= (CLD-M14)
+  :END:
+
+* Observed
+
+  Milestone CLD-M14 (=milestones/2026-11-19-Cloud-Sessions.milestones.org=)
+  verifies =webui_provider_acp_prompt_round_trip= "with recorded page
+  fixtures": an ACP client prompts the first WebUI provider (ChatGPT) through
+  =ah acp agent chat= and receives its answer as =session/update=. Every chat
+  adapter of the host navigates to its provider's fixed origin
+  (=https://chatgpt.com=, =https://claude.ai=, …) and builds conversation
+  URLs from it; neither the host nor =ah ask= has a setting, environment
+  variable or test hook that serves a provider from another origin. A test
+  therefore cannot run the real host against recorded pages without reaching
+  the live site, which tests must not do.
+
+  =webui_provider_acp_prompt_round_trip= runs instead against a stand-in host
+  (=AH_ELECTRON_PATH=) that replays a ChatGPT turn's =researchBriefEvent=
+  stream. It covers the adapter (request, conversation continuation, the
+  stream as ACP updates); the host's page handling is covered only by its own
+  DOM-fixture unit tests (=adapters/__tests__/chatgpt-*.test.ts=), so no test
+  joins the two.
+
+* Expected
+
+  Claude-Code-Web.md § "Design: WebUI chat providers as ACP agents (CLD-M14)",
+  "The first provider: ChatGPT": the round trip runs the real host against
+  recorded chatgpt.com pages. That needs a way to serve a provider's pages
+  from a local fixture origin in tests (for example Chromium's
+  =--host-resolver-rules= mapping the provider host to a loopback fixture
+  server with a test certificate, the approach =browser_site_modes.rs= uses
+  for =*.localhost= sites), set only by the test harness.
+
+* Fix
+
+  Add the test-only origin mapping to the automation host, record a ChatGPT
+  turn's pages, and move =webui_provider_acp_prompt_round_trip= onto the real
+  host.

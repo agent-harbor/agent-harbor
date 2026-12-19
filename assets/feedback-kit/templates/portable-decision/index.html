@@ -1,0 +1,134 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Feedback-kit template: a portable decision (specs/Agent-Feedback.md § The
+portable subset; specs/Design-System/UI-Kit.md § The Question Kit). The
+numbers, a declarative chart, a table and a choice, written with the kit's
+classes only: no script and no style of its own, so a client without a
+browser engine can render it natively. Start here unless the question needs
+a live preview, a video or interactivity markup cannot express.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Log retention</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <script src="/api/v1/feedback-client.js"></script>
+  </head>
+  <body>
+    <form class="ah-stack">
+      <div>
+        <h2 data-ah-title>How long should the build logs be kept?</h2>
+        <p class="ah-muted">
+          The log bucket grows by about 40 GiB a week. Older logs are read rarely, mostly when a
+          regression is bisected.
+        </p>
+      </div>
+
+      <dl class="ah-kpi-strip">
+        <div>
+          <dt>Stored now</dt>
+          <dd>1.9 TiB</dd>
+        </div>
+        <div class="ah-tone-warning">
+          <dt>Monthly cost</dt>
+          <dd>$412</dd>
+        </div>
+        <div class="ah-tone-success">
+          <dt>Reads after 30 days</dt>
+          <dd>3 %</dd>
+        </div>
+      </dl>
+      <div
+        class="ah-stacked-bar"
+        role="img"
+        aria-label="Age of stored logs: 18 % under 30 days, 27 % 30 to 90 days, 55 % older"
+      >
+        <span class="ah-tone-success" style="flex-grow: 18"></span>
+        <span class="ah-tone-waiting" style="flex-grow: 27"></span>
+        <span class="ah-tone-neutral" style="flex-grow: 55"></span>
+      </div>
+
+      <figure
+        data-ah-chart='{"type": "bar", "title": "Reads by log age", "x": ["< 7 d", "7–30 d", "30–90 d", "> 90 d"], "series": [{"name": "reads a week", "values": [1240, 310, 38, 6]}], "xLabel": "log age", "yLabel": "reads"}'
+      >
+        <figcaption>Reads a week by the age of the log read (last quarter).</figcaption>
+      </figure>
+
+      <div class="ah-scroll-x">
+        <table class="ah-table">
+          <thead>
+            <tr>
+              <th>Keep for</th>
+              <th class="num">Stored</th>
+              <th class="num">Cost a month</th>
+              <th>Bisect reach</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>30 days</td>
+              <td class="num">0.2 TiB</td>
+              <td class="num">$45</td>
+              <td><span class="ah-badge ah-tone-error">one release</span></td>
+            </tr>
+            <tr>
+              <td>90 days</td>
+              <td class="num">0.5 TiB</td>
+              <td class="num">$110</td>
+              <td><span class="ah-badge ah-tone-success">three releases</span></td>
+            </tr>
+            <tr>
+              <td>1 year</td>
+              <td class="num">2.1 TiB</td>
+              <td class="num">$460</td>
+              <td><span class="ah-badge ah-tone-neutral">everything</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="ah-callout ah-tone-waiting">
+        Logs past the new limit are deleted the night after you answer; they cannot be restored.
+      </div>
+
+      <fieldset class="ah-grid" data-ah-required data-ah-choice style="--ah-grid-min: 160px">
+        <legend>Keep the logs for</legend>
+        <label class="ah-card">
+          <input type="radio" name="retentionDays" value="30" data-ah-type="number" /> 30 days
+        </label>
+        <label class="ah-card">
+          <input type="radio" name="retentionDays" value="90" data-ah-type="number" /> 90 days
+        </label>
+        <label class="ah-card">
+          <input type="radio" name="retentionDays" value="365" data-ah-type="number" /> 1 year
+        </label>
+      </fieldset>
+
+      <details>
+        <summary>What else was considered</summary>
+        <p>
+          Moving old logs to cold storage halves their cost but makes a bisect wait hours for a
+          restore.
+        </p>
+      </details>
+
+      <label>
+        A note for the agent (optional)
+        <textarea name="note" rows="2"></textarea>
+      </label>
+
+      <div class="ah-actions">
+        <button type="button" class="ah-start" data-ah-cancel>Not now</button>
+        <button type="submit" data-ah-submit>Apply</button>
+      </div>
+    </form>
+  </body>
+</html>

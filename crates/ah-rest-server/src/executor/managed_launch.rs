@@ -9,11 +9,15 @@
 //!
 //! 1. probes the agent binary or backend the launch will run and records the
 //!    capability the recovery registry selects from that probe (section 6,
-//!    SS-7), then projects the launch to a secret-free capsule (argv with
-//!    sensitive options dropped and the prompt replaced by its digest,
-//!    environment *names* only),
-//! 2. commits the obligation and capsule, and pins the runtime payload the
-//!    capsule names,
+//!    SS-7), chooses the native session id the agent will run under when
+//!    the selected entry lets AH fix it at launch (SS-17: Claude Code's
+//!    `--session-id <uuid>`, passed after the launcher's `--`), then projects
+//!    the launch to a secret-free capsule (argv with sensitive options
+//!    dropped and the prompt replaced by its digest, environment *names*
+//!    only, and a one-off provider key as the `vault://` reference to the
+//!    session's vault entry, section 3.1 rule 3),
+//! 2. commits the obligation, naming that native session id, and capsule,
+//!    and pins the runtime payload the capsule names,
 //! 3. commits the allocation fence and the `allocated` phase,
 //! 4. attests an independently re-prepared command against the committed
 //!    capsule, and
@@ -79,6 +83,12 @@ pub(super) struct ManagedSpawn {
     /// attestation are built from the other fields, so no secret value is
     /// committed, compared or logged.
     pub secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
+    /// The capsule's references to the credentials the launch's environment
+    /// holds by value: the `vault://` reference to the one-off LLM key held
+    /// for the session, when one is
+    /// (`SessionStore::session_llm_credential_reference`; section 3.1 rule
+    /// 3). The value itself reaches the launch through `env_vars` only.
+    pub credential_references: Vec<String>,
 }
 
 /// Why a managed launch did not produce a handle, and what that means for the
@@ -128,13 +138,35 @@ impl TaskExecutor {
     /// launcher under the write-ahead start fence. See the module comment.
     pub(super) async fn spawn_managed_agent(
         &self,
-        spawn: ManagedSpawn,
+        mut spawn: ManagedSpawn,
     ) -> Result<AgentProcessHandle, ManagedSpawnError> {
         let session_id = spawn.session.id.clone();
         let tenant =
             tenant_context_for_launch(&spawn.session).map_err(ManagedSpawnError::Refused)?;
         let obligations =
             ah_local_db::SessionObligationStore::for_database(self.db.as_ref(), &tenant);
+
+        // A workspace-allocating launch committed its obligation, with a
+        // provisional capsule, before the workspace existed
+        // (`commit_workspace_intent`): this launch continues that obligation
+        // rather than admitting a second one.
+        let existing = obligations.get(&session_id).await.map_err(|error| {
+            ManagedSpawnError::Refused(
+                anyhow::Error::new(error).context("read the session's existing obligation"),
+            )
+        })?;
+        let capability =
+            probe_admission_capability(&spawn).await.map_err(ManagedSpawnError::Refused)?;
+        // The native session id this launch fixes (SS-17): chosen here, passed
+        // to the agent with the entry's option after the `--` that ends the
+        // launcher's own options, and so named by the capsule's arguments,
+        // and recorded with the obligation below, before the launch fence is
+        // consumed.
+        let native_session_id = fixed_native_session_id(&spawn, existing.as_ref(), &capability);
+        if let Some(fixed) = &native_session_id {
+            spawn.extra_cli_args.push("--".to_string());
+            spawn.extra_cli_args.extend(fixed.agent_arguments());
+        }
 
         // The command line the capsule records, and the executable it names.
         let command = spawn.command_projection(&self.agent_executor).map_err(|error| {
@@ -157,19 +189,10 @@ impl TaskExecutor {
             None => ManagedLaunchCoordinator::for_development(&obligations),
         };
 
-        // A workspace-allocating launch committed its obligation, with a
-        // provisional capsule, before the workspace existed
-        // (`commit_workspace_intent`): this launch continues that obligation
-        // rather than admitting a second one.
-        let existing = obligations.get(&session_id).await.map_err(|error| {
-            ManagedSpawnError::Refused(
-                anyhow::Error::new(error).context("read the session's existing obligation"),
-            )
-        })?;
-        let capability =
-            probe_admission_capability(&spawn).await.map_err(ManagedSpawnError::Refused)?;
-        let mut intent =
-            self.launch_intent(&spawn, &command, &runtime, &capability).map_err(|error| {
+        let native_id = native_session_id.as_ref().map(|fixed| fixed.id.clone());
+        let mut intent = self
+            .launch_intent(&spawn, &command, &runtime, &capability, native_id.clone())
+            .map_err(|error| {
                 ManagedSpawnError::Refused(error.context("build the launch capsule"))
             })?;
         let mut provisional_revision = None;
@@ -189,6 +212,19 @@ impl TaskExecutor {
                         "the existing obligation has no start-effect root"
                     ))
                 })?;
+                // The obligation was committed before this id was chosen: it
+                // is recorded on it now, write-once, before its capsule is
+                // bound and so before its launch fence exists (SS-17).
+                if let Some(id) = native_id.as_deref() {
+                    obligations.record_native_session_id(&session_id, id).await.map_err(
+                        |error| {
+                            ManagedSpawnError::Refused(
+                                anyhow::Error::new(error)
+                                    .context("record the launch's native session id"),
+                            )
+                        },
+                    )?;
+                }
                 intent.build_for_existing(&existing.obligation_id, start_root)
             }
             _ => intent.build(),
@@ -263,6 +299,7 @@ impl TaskExecutor {
             extra_cli_args,
             headless,
             secrets,
+            credential_references: _,
         } = spawn;
         // `runner_args` are the runner's supervision flags (the epoch of the
         // consumed launch fence and the `[supervision]` settings, §3.3): the
@@ -372,6 +409,7 @@ impl TaskExecutor {
         command: &[String],
         runtime: &ah_session_supervision::ResolvedManagedRuntime,
         capability: &AdmissionCapability,
+        native_session_id: Option<String>,
     ) -> Result<CanonicalLaunchIntent> {
         launch_intent_for(
             LaunchIntentInputs {
@@ -383,7 +421,9 @@ impl TaskExecutor {
                 working_copy_mode: spawn.working_copy_mode,
                 headless: spawn.headless,
                 environment_names: spawn.env_vars.iter().map(|(name, _)| name.as_str()).collect(),
+                credential_references: spawn.credential_references.clone(),
                 capability,
+                native_session_id,
             },
             runtime,
         )
@@ -505,6 +545,14 @@ impl TaskExecutor {
         )
         .context("resolve the managed runtime for the workspace intent")?;
         let task_id = self.session_task_id(session).await.ok().flatten();
+        // The same reference the final capsule records (`ManagedSpawn`), so
+        // a reconciler reading the provisional one finds the key's entry too.
+        let credential_references = self
+            .session_store
+            .session_llm_credential_reference(&session.id)
+            .await
+            .into_iter()
+            .collect();
         // The capability is probed against the binary the launcher will run, in
         // the environment it will be handed, and neither exists before the
         // workspace does: the provisional capsule records that nothing was
@@ -529,7 +577,10 @@ impl TaskExecutor {
                 working_copy_mode: parse_working_copy_mode(&session.workspace.snapshot_provider),
                 headless: true,
                 environment_names: Vec::new(),
+                credential_references,
                 capability: &capability,
+                // Chosen with the final capsule, once the agent is probed.
+                native_session_id: None,
             },
             &runtime,
         )?
@@ -560,9 +611,15 @@ struct LaunchIntentInputs<'a> {
     headless: bool,
     /// Names of the environment variables the launcher receives.
     environment_names: Vec<&'a str>,
+    /// References to the secrets behind some of those variables
+    /// ([`ManagedSpawn::credential_references`]).
+    credential_references: Vec<String>,
     /// What the probe of the agent binary decided (or, provisionally, that
     /// none ran).
     capability: &'a AdmissionCapability,
+    /// The native session id the launch fixes and passes (SS-17), recorded
+    /// with the obligation; `None` when it fixes none.
+    native_session_id: Option<String>,
 }
 
 fn launch_intent_for(
@@ -600,11 +657,13 @@ fn launch_intent_for(
         arguments: inputs.arguments,
         policy_settings: settings,
         environment_key_allowlist: env_keys.clone(),
-        // A one-off provider key has no registered credential to refer to;
-        // its retention policy is an open M1 requirement, so none is
-        // recorded and recovery of such a session reports a missing
-        // credential rather than holding a copy.
-        credential_references: Vec::new(),
+        // A one-off provider key is recorded as its variable name (in
+        // `environment_key_allowlist`, from the launch's environment) and the
+        // `vault://` reference to the entry the session holds it in, never
+        // the value (section 3.1 rule 3). With no entry (no vault on this
+        // device) there is no reference, and recovery reports the missing
+        // credential.
+        credential_references: inputs.credential_references,
         policies: CanonicalLaunchPolicyInputs {
             sandbox: serde_json::to_value(&session.sandbox)?,
             approval: serde_json::Value::Null,
@@ -630,8 +689,51 @@ fn launch_intent_for(
         workspace_provider,
         runtime_payload: runtime.classification().clone(),
         activation_payloads: runtime.payloads().to_vec(),
-        native_identities: ah_local_db::NativeSessionIdentities::default(),
+        native_identities: ah_local_db::NativeSessionIdentities {
+            native_session_id: inputs.native_session_id,
+            ..Default::default()
+        },
     })
+}
+
+/// The native session id a launch fixes (Agent Session Supervision SS-17):
+/// for a native CLI whose selected capability entry declares a fixed-id
+/// launch option, a fresh UUID, or the one the session's obligation already
+/// records (a recorded id is never replaced, so a launch that continues an
+/// obligation keeps it). `None`, and nothing is recorded, when
+///
+/// - the selected entry declares no such option, or nothing was selected
+///   (`AdmissionCapability::choose_native_session_id`);
+/// - the agent has no direct launcher (`ah <agent>`), the only launcher that
+///   hands the agent the arguments after its `--`; or
+/// - the launch already hands the agent native arguments after a `--` (a
+///   session branch child resuming its seeded session, the Manager's
+///   proxy-fed baseline and forks naming their own conversation): those
+///   arguments choose the native session the agent runs, and SS-17 does not
+///   say which of the two ids such a launch would run under.
+fn fixed_native_session_id(
+    spawn: &ManagedSpawn,
+    existing: Option<&ah_local_db::SessionObligation>,
+    capability: &AdmissionCapability,
+) -> Option<ah_session_supervision::FixedNativeSessionId> {
+    let mut fixed = capability.choose_native_session_id()?;
+    let software = spawn.session.agent.agent.software;
+    if launch_backend(&spawn.session) != Backend::NativeCli || !software.has_direct_launcher() {
+        return None;
+    }
+    if spawn.extra_cli_args.iter().any(|argument| argument == "--") {
+        info!(
+            session_id = %spawn.session.id,
+            "the launch passes its own native arguments; no native session id is fixed for it"
+        );
+        return None;
+    }
+    if let Some(recorded) =
+        existing.and_then(|obligation| obligation.native_identities.native_session_id.clone())
+    {
+        fixed.id = recorded;
+    }
+    Some(fixed)
 }
 
 /// The backend a REST launch runs its agent through: the ACP client when the

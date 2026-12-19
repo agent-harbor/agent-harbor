@@ -47,7 +47,7 @@ pub const EXAMPLES: &[Example] = &[
         error: None,
     },
     Example {
-        query: "@claude-code -host:home-pc flaky",
+        query: "@claude-code -host:laptop flaky",
         meaning: "@ is agent:; - excludes a host",
         error: None,
     },

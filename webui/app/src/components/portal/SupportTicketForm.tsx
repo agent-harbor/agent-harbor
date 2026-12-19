@@ -11,6 +11,7 @@
  */
 
 import { createSignal, Show, For } from 'solid-js';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type {
   CreateSupportTicketRequest,
   CreateSupportTicketResponse,
@@ -21,6 +22,8 @@ import { PortalApiError } from '~/services/portal/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { usePortalApi } from '~/services/portal/context';
 
+import { aroundLink, LINK_MARK } from '../common/message-link';
+
 export interface SupportTicketFormProps {
   /** Callback when ticket is successfully submitted */
   onSuccess?: (response: CreateSupportTicketResponse) => void;
@@ -29,23 +32,50 @@ export interface SupportTicketFormProps {
 /**
  * Priority options with descriptions.
  */
-const PRIORITY_OPTIONS: { value: SupportTicketPriority; label: string; description: string }[] = [
-  { value: 'low', label: 'Low', description: 'General questions, minor issues' },
-  { value: 'medium', label: 'Medium', description: 'Issues affecting functionality' },
-  { value: 'high', label: 'High', description: 'Critical issues affecting work' },
-  { value: 'urgent', label: 'Urgent', description: 'Service outage or security issue' },
+const PRIORITY_OPTIONS: { value: SupportTicketPriority; label: Msg; description: Msg }[] = [
+  {
+    value: 'low',
+    label: t({ ctx: 'ticket priority' })`Low`,
+    description: t`General questions, minor issues`,
+  },
+  {
+    value: 'medium',
+    label: t({ ctx: 'ticket priority' })`Medium`,
+    description: t`Issues affecting functionality`,
+  },
+  {
+    value: 'high',
+    label: t({ ctx: 'ticket priority' })`High`,
+    description: t`Critical issues affecting work`,
+  },
+  {
+    value: 'urgent',
+    label: t({ ctx: 'ticket priority' })`Urgent`,
+    description: t`Service outage or security issue`,
+  },
 ];
+
+/** A priority option's text: its label and what it is for. */
+function priorityOptionText(option: { label: Msg; description: Msg }): string {
+  const label = format(option.label);
+  const description = format(option.description);
+  return format(
+    t({
+      comment: 'label: a ticket priority (e.g. High); description: what it is for',
+    })`${label} - ${description}`,
+  );
+}
 
 /**
  * Category options.
  */
-const CATEGORY_OPTIONS: { value: SupportTicketCategory; label: string }[] = [
-  { value: 'general', label: 'General Inquiry' },
-  { value: 'technical', label: 'Technical Support' },
-  { value: 'billing', label: 'Billing Question' },
-  { value: 'security', label: 'Security Concern' },
-  { value: 'feature_request', label: 'Feature Request' },
-  { value: 'other', label: 'Other' },
+const CATEGORY_OPTIONS: { value: SupportTicketCategory; label: Msg }[] = [
+  { value: 'general', label: t`General Inquiry` },
+  { value: 'technical', label: t`Technical Support` },
+  { value: 'billing', label: t`Billing Question` },
+  { value: 'security', label: t`Security Concern` },
+  { value: 'feature_request', label: t`Feature Request` },
+  { value: 'other', label: t({ ctx: 'ticket category' })`Other` },
 ];
 
 export function SupportTicketForm(props: SupportTicketFormProps) {
@@ -57,7 +87,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
   const [contactEmail, setContactEmail] = createSignal('');
 
   const [submitting, setSubmitting] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<Msg | null>(null);
   const [success, setSuccess] = createSignal<CreateSupportTicketResponse | null>(null);
 
   /**
@@ -68,11 +98,11 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
     // Validate required fields
     if (!subject().trim()) {
-      setError('Subject is required');
+      setError(t`Subject is required`);
       return;
     }
     if (!description().trim()) {
-      setError('Description is required');
+      setError(t`Description is required`);
       return;
     }
 
@@ -108,9 +138,9 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
     } catch (err) {
       console.error('Failed to submit support ticket:', err);
       if (err instanceof PortalApiError) {
-        setError(err.message);
+        setError(verbatim(err.message));
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to submit ticket');
+        setError(err instanceof Error ? verbatim(err.message) : t`Failed to submit ticket`);
       }
     } finally {
       setSubmitting(false);
@@ -124,13 +154,25 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
     setSuccess(null);
   }
 
+  /** The help section's sentence around its link to the documentation. */
+  const docsSentence = () => {
+    const docs = LINK_MARK;
+    return aroundLink(
+      format(
+        t({
+          comment: 'docs: a link whose text is the message "API documentation"',
+        })`Check our ${docs} for guides and reference materials.`,
+      ),
+    );
+  };
+
   return (
     <div class="max-w-2xl space-y-6">
       {/* Header */}
       <div>
-        <h2 class="text-xl font-semibold text-heading">Contact Support</h2>
+        <h2 class="text-xl font-semibold text-heading">{format(t`Contact Support`)}</h2>
         <p class="mt-1 text-sm text-muted">
-          Submit a support ticket and we'll get back to you as soon as possible.
+          {format(t`Submit a support ticket and we'll get back to you as soon as possible.`)}
         </p>
       </div>
 
@@ -154,18 +196,21 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                   />
                 </svg>
               </div>
-              <div class="ml-4 flex-1">
-                <h3 class="text-lg font-medium text-heading">Ticket Submitted Successfully</h3>
+              <div class="ms-4 flex-1">
+                <h3 class="text-lg font-medium text-heading">
+                  {format(t`Ticket Submitted Successfully`)}
+                </h3>
                 <div class="mt-2 text-sm text-primary">
                   <p>{ticket().message}</p>
                   <p class="mt-2">
-                    <strong>Ticket Number:</strong>{' '}
-                    <code class="rounded bg-status-success/15 px-1 py-0.5">
+                    <strong>{format(t`Ticket Number:`)}</strong>{' '}
+                    <code class="rounded bg-status-success/15 px-1 py-0.5" dir="ltr">
                       {ticket().ticket_number}
                     </code>
                   </p>
                   <p class="mt-1">
-                    <strong>Estimated Response:</strong> {ticket().estimated_response_time}
+                    <strong>{format(t`Estimated Response:`)}</strong>{' '}
+                    {ticket().estimated_response_time}
                   </p>
                 </div>
                 <div class="mt-4">
@@ -173,7 +218,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                     onClick={handleNewTicket}
                     class="text-sm font-medium text-status-success-text hover:underline"
                   >
-                    Submit another ticket
+                    {format(t`Submit another ticket`)}
                   </button>
                 </div>
               </div>
@@ -188,12 +233,12 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
           class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
           role="alert"
         >
-          {error()}
+          {format(error()!)}
           <button
             onClick={() => setError(null)}
-            class="ml-2 text-status-error-text underline hover:underline"
+            class="ms-2 text-status-error-text underline hover:underline"
           >
-            Dismiss
+            {format(t`Dismiss`)}
           </button>
         </div>
       </Show>
@@ -205,14 +250,14 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
             {/* Subject */}
             <div>
               <label for="subject" class="block text-sm font-medium text-primary">
-                Subject <span class="text-status-error-text">*</span>
+                {format(t`Subject`)} <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
                 id="subject"
                 value={subject()}
                 onInput={e => setSubject(e.currentTarget.value)}
-                placeholder="Brief summary of your issue"
+                placeholder={format(t`Brief summary of your issue`)}
                 maxLength={200}
                 required
                 class="input mt-1 block w-full px-3"
@@ -224,21 +269,21 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
               {/* Category */}
               <div>
                 <label for="category" class="block text-sm font-medium text-primary">
-                  Category
+                  {format(t`Category`)}
                 </label>
                 <div class="relative">
                   <select
                     id="category"
                     value={category()}
                     onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
-                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus-ring focus:outline-none"
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pe-8 shadow-sm focus:border-brand/50 focus-ring focus:outline-none"
                   >
                     <For each={CATEGORY_OPTIONS}>
-                      {option => <option value={option.value}>{option.label}</option>}
+                      {option => <option value={option.value}>{format(option.label)}</option>}
                     </For>
                   </select>
                   <svg
-                    class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                    class="pointer-events-none absolute end-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
@@ -257,25 +302,21 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
               {/* Priority */}
               <div>
                 <label for="priority" class="block text-sm font-medium text-primary">
-                  Priority
+                  {format(t`Priority`)}
                 </label>
                 <div class="relative">
                   <select
                     id="priority"
                     value={priority()}
                     onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
-                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus-ring focus:outline-none"
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pe-8 shadow-sm focus:border-brand/50 focus-ring focus:outline-none"
                   >
                     <For each={PRIORITY_OPTIONS}>
-                      {option => (
-                        <option value={option.value}>
-                          {option.label} - {option.description}
-                        </option>
-                      )}
+                      {option => <option value={option.value}>{priorityOptionText(option)}</option>}
                     </For>
                   </select>
                   <svg
-                    class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                    class="pointer-events-none absolute end-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
@@ -295,37 +336,43 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
             {/* Description */}
             <div class="mt-6">
               <label for="description" class="block text-sm font-medium text-primary">
-                Description <span class="text-status-error-text">*</span>
+                {format(t`Description`)} <span class="text-status-error-text">*</span>
               </label>
               <textarea
                 id="description"
                 value={description()}
                 onInput={e => setDescription(e.currentTarget.value)}
-                placeholder="Please provide as much detail as possible about your issue..."
+                placeholder={format(
+                  t`Please provide as much detail as possible about your issue...`,
+                )}
                 rows={6}
                 required
                 maxLength={10000}
                 class="input mt-1 block w-full px-3 py-2"
               />
               <p class="mt-1 text-xs text-muted">
-                Include error messages, steps to reproduce, and any other relevant information.
+                {format(
+                  t`Include error messages, steps to reproduce, and any other relevant information.`,
+                )}
               </p>
             </div>
 
             {/* Contact Email (Optional) */}
             <div class="mt-6">
               <label for="contactEmail" class="block text-sm font-medium text-primary">
-                Contact Email (optional)
+                {format(t`Contact Email (optional)`)}
               </label>
               <input
                 type="email"
                 id="contactEmail"
                 value={contactEmail()}
                 onInput={e => setContactEmail(e.currentTarget.value)}
-                placeholder="your@email.com"
+                placeholder={format(t({ comment: 'an example email address' })`your@email.com`)}
                 class="input mt-1 block w-full px-3"
               />
-              <p class="mt-1 text-xs text-muted">Leave empty to use your account email address.</p>
+              <p class="mt-1 text-xs text-muted">
+                {format(t`Leave empty to use your account email address.`)}
+              </p>
             </div>
           </div>
 
@@ -333,9 +380,9 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
           <div class="flex justify-end">
             <button type="submit" disabled={submitting()} class="btn btn-primary">
               <Show when={submitting()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                <div class="me-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
-              {submitting() ? 'Submitting...' : 'Submit Ticket'}
+              {submitting() ? format(t`Submitting...`) : format(t`Submit Ticket`)}
             </button>
           </div>
         </form>
@@ -343,7 +390,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
       {/* Help Section */}
       <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
-        <h2 class="text-lg font-medium text-heading">Need Immediate Help?</h2>
+        <h2 class="text-lg font-medium text-heading">{format(t`Need Immediate Help?`)}</h2>
         <div class="mt-4 space-y-4">
           <div class="flex items-start space-x-3">
             <svg
@@ -360,13 +407,13 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
               />
             </svg>
             <div>
-              <h3 class="text-sm font-medium text-heading">Documentation</h3>
+              <h3 class="text-sm font-medium text-heading">{format(t`Documentation`)}</h3>
               <p class="text-sm text-muted">
-                Check our{' '}
+                {docsSentence()[0]}
                 <a href="/portal/docs" class="text-brand hover:underline">
-                  API documentation
-                </a>{' '}
-                for guides and reference materials.
+                  {format(t`API documentation`)}
+                </a>
+                {docsSentence()[1]}
               </p>
             </div>
           </div>
@@ -385,10 +432,11 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
               />
             </svg>
             <div>
-              <h3 class="text-sm font-medium text-heading">Response Time</h3>
+              <h3 class="text-sm font-medium text-heading">{format(t`Response Time`)}</h3>
               <p class="text-sm text-muted">
-                We typically respond within 24 hours for standard tickets, and within 4 hours for
-                urgent issues.
+                {format(
+                  t`We typically respond within 24 hours for standard tickets, and within 4 hours for urgent issues.`,
+                )}
               </p>
             </div>
           </div>

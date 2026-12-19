@@ -38,6 +38,31 @@
   =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
   and =issues/2026-11-12-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=.
 
+* Measured and fixed for the respond route (2026-12-11)
+
+  =test_session_feedback_respond_resumes_dormant_session= overflowed because
+  the respond route held its whole answer-and-deliver future inline. In gdb
+  at the overflow (=complete_rest_m17_feedback=, Linux x86_64, debug build),
+  2.09 MB of the 2 MiB test thread was in use. The largest frames:
+
+  #+begin_example
+     300880  axum Handler::call closure (the guarded respond handler)
+     204080  Pin<P>::poll driving it
+     148192  Pin<P>::poll (session resume)
+     128624  manager_consent::guarded::sent
+     128336  RestSessionResumer::resume
+      98048  manager_consent::guarded::respond_to_feedback
+      68080  session_delivery::deliver_feedback_response
+  #+end_example
+
+  The MQ3 landing (=1335f80e10=) boxes =feedback::respond_to_feedback= where
+  =guarded::respond_to_feedback= builds it, and =deliver_feedback_response=
+  where the respond handler awaits it. With that, this test and the six
+  feedback tests MQ3 sent through the same path pass at the default stack.
+  =tenant_isolation='s lifecycle-feed test is untouched by it, and so are the
+  three =manager_consent_routes= tests that time out on agents with
+  =tokio-rt-worker= overflows, so the issue stays open.
+
 * Expected
 
   Each test passes in a debug build on the default 2 MiB test-thread stack,

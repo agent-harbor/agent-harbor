@@ -35,6 +35,7 @@ import {
   type UiActionOutcome,
   type UiActionsApi,
 } from '../ui-actions';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 export interface CatalogEditor {
   edits: Accessor<Readonly<Record<string, FeatureFieldEdit>>>;
@@ -167,7 +168,7 @@ export function createCatalogEditor(input: {
         from,
         to,
         state: 'refused',
-        message: 'This feature’s file is not known, so it cannot be edited here.',
+        message: format(t`This feature’s file is not known, so it cannot be edited here.`),
       });
       return;
     }
@@ -228,8 +229,12 @@ export function createCatalogEditor(input: {
               state: 'conflict',
               current: now ?? null,
               message: now
-                ? `Changed after your edit was saved: the file has ${now} now.`
-                : 'The feature is gone from the catalog.',
+                ? format(
+                    t({
+                      comment: 'now: the value the file has (a priority or status as written)',
+                    })`Changed after your edit was saved: the file has ${now} now.`,
+                  )
+                : format(t`The feature is gone from the catalog.`),
             });
           }
         } else if ((edit.state === 'not_saved' || edit.state === 'refused') && now === edit.to) {

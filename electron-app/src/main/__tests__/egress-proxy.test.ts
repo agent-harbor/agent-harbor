@@ -24,9 +24,11 @@ import {
   type EgressResolver,
 } from '../browser-automation/egress-proxy';
 import {
-  explicitSiteRuleFor,
   parseSiteModesConfig,
+  siteModeForUrl,
+  siteModesAdmitLocalHost,
   sitePackPolicy,
+  type SitePolicy,
 } from '../browser-automation/site-modes';
 import { TunnelTickets, sessionTunnelRefusal } from '../browser-automation/side-channels';
 
@@ -202,13 +204,14 @@ test.describe('the decision', () => {
         { site: '10.0.0.5', mode: 'agent' },
       ],
     });
-    const allows = (host: string): boolean => {
-      const rule = explicitSiteRuleFor(modes, `http://${host.includes(':') ? `[${host}]` : host}/`);
-      return rule !== null && rule.mode !== 'operator-only';
-    };
+    // What the automation host gives its proxy (`AutomationRpc.egressPolicy`).
+    const allows = (host: string): boolean => siteModesAdmitLocalHost(modes, host);
     expect(allows('shop.localhost')).toBe(true);
-    expect(allows('a.shop.localhost')).toBe(true);
-    expect(allows('wiki.intranet.example')).toBe(true);
+    expect(allows('intranet.example')).toBe(true);
+    // A domain entry gives its subdomains its mode, not the exception
+    // (Browser-Command.md § "From inside a sandbox").
+    expect(allows('a.shop.localhost')).toBe(false);
+    expect(allows('wiki.intranet.example')).toBe(false);
     expect(allows('admin.intranet.example')).toBe(false);
     expect(allows('10.0.0.5')).toBe(true);
     expect(allows('10.0.0.6')).toBe(false);
@@ -222,6 +225,135 @@ test.describe('the decision', () => {
     expect(parseAuthority('[::1]:8080')).toEqual({ host: '::1', port: 8080 });
     for (const bad of ['example.com', 'a@b:1', 'x:0', 'x:70000', ':443', 'a b:1', '/x:1']) {
       expect(parseAuthority(bad), bad).toBeNull();
+    }
+  });
+});
+
+// A site mode is not network authority (Browser-Command.md § "From inside a
+// sandbox"): an operator entry `corp.example` and an entry a site pack wrote,
+// `supplier.example`, both of mode `agent`. Only `corp.example` itself may
+// reach a local address; `a.corp.example` and `supplier.example` keep their
+// mode on the public network but never reach this host's networks.
+const OPERATOR_AND_PACK_MODES: SitePolicy = parseSiteModesConfig({
+  default: 'read-only',
+  sites: [
+    { site: 'corp.example', mode: 'agent' },
+    { site: 'supplier.example', mode: 'agent', source: 'site-pack:example-extension/supplier' },
+  ],
+});
+
+/** The proxy policy the automation host builds from those modes. */
+function operatorAndPackPolicy(overrides: Partial<EgressPolicy> = {}): EgressPolicy {
+  return policy({
+    allowsLocal: host => siteModesAdmitLocalHost(OPERATOR_AND_PACK_MODES, host),
+    ...overrides,
+  });
+}
+
+test.describe('a site mode is not network authority', () => {
+  test("a domain entry's subdomain and a pack-written entry never reach a local address", () => {
+    const egress = operatorAndPackPolicy();
+    for (const address of ['10.1.2.3', '192.168.1.20', '127.0.0.1', '169.254.1.1', 'fd00::5']) {
+      for (const host of ['a.corp.example', 'supplier.example', 'a.supplier.example']) {
+        const decision = decideEgress(egress, host, 443, [address]);
+        expect(decision.admit, `${host} at ${address}`).toBe(false);
+        expect(decision.admit ? '' : decision.reason, `${host} at ${address}`).toContain(
+          'which the agent session',
+        );
+      }
+      // The operator's entry for the host itself reaches it.
+      expect(decideEgress(egress, 'corp.example', 443, [address]), address).toEqual({
+        admit: true,
+        address,
+      });
+    }
+    // An address of this machine's own interfaces is local too.
+    const own = operatorAndPackPolicy({ hostAddresses: () => new Set(['203.0.113.7']) });
+    expect(decideEgress(own, 'a.corp.example', 443, ['203.0.113.7']).admit).toBe(false);
+    expect(decideEgress(own, 'supplier.example', 443, ['203.0.113.7']).admit).toBe(false);
+    expect(decideEgress(own, 'corp.example', 443, ['203.0.113.7']).admit).toBe(true);
+  });
+
+  test('their modes are unchanged, and they still reach public addresses', () => {
+    const egress = operatorAndPackPolicy();
+    for (const host of ['a.corp.example', 'supplier.example', 'corp.example']) {
+      expect(decideEgress(egress, host, 443, ['93.184.215.14']), host).toEqual({
+        admit: true,
+        address: '93.184.215.14',
+      });
+      expect(siteModeForUrl(OPERATOR_AND_PACK_MODES, `https://${host}/`)?.mode, host).toBe('agent');
+    }
+    expect(siteModeForUrl(OPERATOR_AND_PACK_MODES, 'https://a.corp.example/')?.site).toBe(
+      'corp.example',
+    );
+  });
+
+  test('the proxy refuses them on loopback and reaches the operator-named host', async () => {
+    const site = await fixtureSite();
+    try {
+      // Every name answers its first (and only) lookup with loopback.
+      const resolver: EgressResolver = async () => ['127.0.0.1'];
+      await withProxy(operatorAndPackPolicy(), resolver, async (port, refusals) => {
+        for (const host of ['a.corp.example', 'supplier.example']) {
+          expect((await proxiedGet(port, `http://${host}:${site.port}/`)).status, host).toBe(403);
+          const tunnel = await connectThrough(port, `${host}:${site.port}`);
+          expect(tunnel.status, host).toContain(' 403 ');
+        }
+        expect(refusals.map(r => r.host)).toEqual([
+          'a.corp.example',
+          'a.corp.example',
+          'supplier.example',
+          'supplier.example',
+        ]);
+        const plain = await proxiedGet(port, `http://corp.example:${site.port}/`);
+        expect(plain.status).toBe(200);
+        expect(plain.body).toContain(`site saw host=corp.example:${site.port}`);
+        expect((await connectThrough(port, `corp.example:${site.port}`)).status).toContain(' 200 ');
+        expect(refusals).toHaveLength(4);
+      });
+    } finally {
+      site.server.close();
+    }
+  });
+
+  test('a rebinding subdomain stays refused once its name answers loopback', async () => {
+    const site = await fixtureSite();
+    try {
+      // `a.corp.example` answers its first lookup with a public address and
+      // every later one with loopback; the stand-in connector records what
+      // it is asked to dial and reaches the fixture site in its place.
+      let lookups = 0;
+      const rebinding: EgressResolver = async () => {
+        lookups += 1;
+        return lookups === 1 ? ['93.184.215.14'] : ['127.0.0.1'];
+      };
+      const dialled: string[] = [];
+      const refusals: EgressRefusal[] = [];
+      const proxy = new EgressProxy({
+        policy: operatorAndPackPolicy(),
+        resolve: rebinding,
+        onRefused: r => refusals.push(r),
+        connect: target => {
+          dialled.push(`${target.host}:${target.port}`);
+          return connect(site.port, '127.0.0.1');
+        },
+      });
+      const port = await proxy.start();
+      try {
+        const first = await proxiedGet(port, `http://a.corp.example:${site.port}/`);
+        expect(first.status).toBe(200);
+        expect(dialled).toEqual([`93.184.215.14:${site.port}`]);
+        const rebound = await connectThrough(port, `a.corp.example:${site.port}`);
+        expect(rebound.status).toContain(' 403 ');
+        expect((await proxiedGet(port, `http://a.corp.example:${site.port}/`)).status).toBe(403);
+        expect(lookups).toBe(3);
+        expect(dialled).toEqual([`93.184.215.14:${site.port}`]);
+        expect(refusals.map(r => r.host)).toEqual(['a.corp.example', 'a.corp.example']);
+      } finally {
+        proxy.stop();
+      }
+    } finally {
+      site.server.close();
     }
   });
 });

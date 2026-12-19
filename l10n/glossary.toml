@@ -1,0 +1,31 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Terms never translated (specs/Localization.md § Glossary and term base). The
+# catalog checker verifies that a glossary term in an English message appears
+# unchanged in every translation. Text in code font (commands, flags,
+# configuration keys, environment variables, file paths, error codes) is never
+# translated either; the checker treats text in backticks as such a term.
+
+products = ["Agent Harbor", "AgentHarborFS", "ah"]
+
+tools = [
+  "Claude Code",
+  "Codex",
+  "Goose",
+  "Grok",
+  "MiniMax Code",
+  "Muse",
+  "OpenCode",
+  "ZCode",
+  "VS Code",
+  "Electron",
+  "Git",
+  "GitHub",
+  "Nix",
+  "Reprobuild",
+  "repro",
+  "tmux",
+]
+
+protocols = ["MCP", "ACP"]

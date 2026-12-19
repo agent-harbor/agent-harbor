@@ -1101,7 +1101,7 @@ official base images for each target — see Phase 4 milestones.
 
 ## Milestone tracker
 
-See [Cloud-VM-Adapters.status.md](../milestones/Cloud-VM-Adapters.status.md).
+See [Cloud-VM-Adapters.status.md](../docs/archive/milestone-status/Cloud-VM-Adapters.md).
 
 Milestones are numbered **CV1–CVn** (Cloud-VM-N) so they don't
 collide with the Dev-VM-Sessions M1–M7 numbering. They run in three

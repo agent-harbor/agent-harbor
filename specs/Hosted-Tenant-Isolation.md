@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-29
+last_updated: 2026-12-11
 ---
 
 # Hosted Tenant Isolation
@@ -479,6 +479,34 @@ _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 2: 
 rang (`user_id`), and an owner policy, as the history's `ah_history_owner`, shows
 each member of an organization only their own calls. A call's brief and
 transcript are that user's, as their chats are.
+
+### Hub HA relations
+
+The hub HA presence, route and pre-warm relations
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways))
+are class N. No hosted serving path reads or writes them: multi-replica mode
+runs only on a single-owner hub, never on a hosted database.
+
+| Relation                  | Tenant column       | Class | Forced RLS | `ah_request` | `ah_worker` | `ah_session_delivery_worker` | `ah_executor_gateway` | `ah_maintenance` | Notes                       |
+| ------------------------- | ------------------- | ----- | ---------- | ------------ | ----------- | ---------------------------- | --------------------- | ---------------- | --------------------------- |
+| `daemon_channels`         | `org_id`            | N     | no         | —            | —           | —                            | —                     | S (ungated)      | a daemon's stream presence  |
+| `executor_session_routes` | `org_id` (nullable) | N     | no         | —            | —           | —                            | —                     | S (ungated)      | a session's executor route  |
+| `prewarm_claims`          | `org_id`            | N     | no         | —            | —           | —                            | —                     | S (ungated)      | one warm per scheduled fire |
+
+- `ah-migrate` revokes every privilege of the request login and of PUBLIC on
+  each relation, as it does for `start_token_uses`, so a `full-current`
+  migration converges it and the request login holds nothing on it.
+  Maintenance keeps the platform's read-only SELECT.
+- The hosted boot refuses to start when the request login holds any table or
+  column privilege on one of the three relations.
+- `platform`'s catalog guardrail lists the three as reviewed
+  no-request-access relations.
+- A test runs SELECT, INSERT, UPDATE and DELETE on the three relations
+  through the real request login and is refused each time.
+- Hosted multi-replica HA needs its own coordination login first
+  ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)).
+
+_Decided 2026-12-18 (audit-mgr, SEC-890)._
 
 ## SECURITY DEFINER resolvers
 
@@ -1472,11 +1500,15 @@ host or network. This is the network counterpart of
 
 One classifier decides what is global, for every server-side connection to a
 supplied destination (`ah_rest_server::outbound_address`): the repository state
-fetcher below, the egress proxy of the project materializers' fetches
-([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
-"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
+fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
 channels' install validation and workers, which connect to a tenant's IMAP and
-SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
+SMTP hosts (Email), IRC server and Matrix homeserver. ☐ Planned (WA9 in
+[2026-10-06-Workspace-and-Execution-Profiles.milestones.org](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org)):
+the project materializers' fetches leave through an egress proxy that applies
+the same classifier
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"). Not built: the materializers' fetches are not
+yet held to the classifier. Each user of the classifier resolves the host
 once, refuses it when any resolved address is not global and not allow-listed,
 and pins the connection to the vetted address. Not global, and refused: `0.0.0.0/8`,
 loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,

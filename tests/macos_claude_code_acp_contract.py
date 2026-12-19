@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""The macOS app's bundled claude-code-acp runs without Nix (K1 (a)).
+"""The macOS app's bundled claude-code-acp runs without Nix, on node on PATH until AHE-M3.
 
 The bundle used to ship `bin/claude-code-acp` from `.#ai-coding-agents`: two
 nested Nix shell wrappers that run the store's Node.js on the store's
@@ -10,9 +10,13 @@ claude-agent-acp JS tree and point `CLAUDE_CODE_EXECUTABLE` at the store's
 `claude`, so it could not start on a Mac without Nix
 (issues/2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org).
 The operator decided K1 (a) (Zahary Karadjov, 2026-11-23): bundle the
-adapter's JS and run it with Electron's own Node.js (`ELECTRON_RUN_AS_NODE=1`)
-through a launcher relative to the bundle. specs/Packaging.md "Bundled AI
-agents" describes the layout this test holds the pipeline to:
+adapter's JS and run it through a launcher relative to the bundle. K1 (a) ran
+it on Electron's own Node.js (`ELECTRON_RUN_AS_NODE=1`), which the app's
+`RunAsNode` fuse forbids; the target is `ah-node` (K1 (b), AHE-M3), and until
+then the launcher runs it on `node` on `PATH`, as on Linux and Windows
+(operator, 2026-12-16; specs/Packaging.md PKG-AREQ11 as amended).
+specs/Packaging.md "Bundled AI agents" describes the layout this test holds
+the pipeline to:
 
     Contents/Resources/cli/claude-code-acp                    the launcher
     Contents/Resources/cli/claude-code-acp-runtime/launch.mjs the bootstrap
@@ -40,25 +44,26 @@ This contract checks:
    store path, no `.bin` and no second `claude`, and that it refuses each
    broken shape.
 3. That the staged launcher, run from a fixture app bundle under `env -i`,
-   starts the app's executable with `ELECTRON_RUN_AS_NODE=1`, loads the
-   tree, sets `CLAUDE_CODE_EXECUTABLE` to the bundled `claude` (overriding the
-   caller's, as the Nix wrapper's `--set` does), removes
-   `ELECTRON_RUN_AS_NODE` before the adapter runs, forwards its arguments,
-   works through a symlink, and fails outside an app bundle. The release
-   check script passes on that app and fails without the bundled `claude`
-   or with an executable that ignores `ELECTRON_RUN_AS_NODE`. It reads the
-   app's Electron fuse wire before it starts anything: an app whose
-   `RunAsNode` fuse is disabled (as electron-builder's afterPack flips it,
-   build-resources/fuses.config.cjs) fails at once with a message naming the
-   fuse, because Electron then ignores `ELECTRON_RUN_AS_NODE` and the
-   launcher starts the GUI app (release dry runs 45320467851 and
-   45414257822: SIGKILL after 5 s, no output). An app whose executable is
-   killed names the signal and the processes it had started. Its per-command
-   bound covers a first launch of a freshly signed executable (up to 46 s
-   observed) with margin.
+   runs the adapter on the `node` on `PATH` and never on the app's
+   executable (which, in the fixture, refuses to start as anything but the
+   GUI app, as the fused Electron does), loads the tree, sets
+   `CLAUDE_CODE_EXECUTABLE` to the bundled `claude` (overriding the caller's,
+   as the Nix wrapper's `--set` does), leaves no `ELECTRON_RUN_AS_NODE` for
+   the adapter, forwards its arguments, works through a symlink, fails
+   outside an app bundle, and with no `node` on `PATH` exits 127 with a
+   message that names the fix. The release check script passes on that app,
+   whose `RunAsNode` fuse is disabled as electron-builder's afterPack flips
+   it (build-resources/fuses.config.cjs), and fails without the bundled
+   `claude`, with a wrong Claude Code version, and with a launcher that does
+   not fail cleanly without `node`. It reads the fuse wire before it starts
+   anything and fails at once, naming the fuse, when `RunAsNode` is enabled
+   or the wire cannot be read: the guard that keeps the fuse from quietly
+   coming back. A `node` that is killed makes it name the signal and the
+   processes it had started. Its per-command bound covers a first launch of
+   a freshly signed executable (up to 46 s observed) with margin.
 4. With `--stage-host`, the same on the real flake: it builds this host's
    `ai-coding-agents`, stages it, and runs the real adapter through the
-   launcher with the host's Node.js standing in for Electron: `--version`
+   launcher with the host's Node.js on `PATH`: `--version`
    prints the adapter's version, an ACP `initialize` request is answered,
    `--cli --help` reaches the pinned Claude Code through the adapter, and
    the staged `claude --version` runs.
@@ -66,10 +71,10 @@ This contract checks:
 Why fixtures and stand-ins (mocks must be justified): this runs on Linux CI,
 where neither a macOS app nor Electron's macOS executable exists. The fixture
 output models broken shapes the real flake must not produce; the fixture app's
-executable is a shell script that refuses to start unless
-`ELECTRON_RUN_AS_NODE=1` and then execs a real Node.js, which is the Electron
-behaviour the launcher relies on
-(https://www.electronjs.org/docs/latest/api/environment-variables#electron_run_as_node);
+executable is a shell script that only ever "starts the GUI app" (exits 97),
+standing in for the fused Electron, which ignores `ELECTRON_RUN_AS_NODE`
+(https://www.electronjs.org/docs/latest/tutorial/fuses#runasnode), so a
+launcher that ran it would fail;
 and in (3) the bundled `claude` is replaced, after the staged bytes were
 checked, by a script that prints its version, because a fixture cannot hold
 a real Claude Code. The staging script, the launcher, the bootstrap and the
@@ -437,8 +442,10 @@ def staged_violations(cli: Path, expected_claude: bytes | None) -> list[str]:
         text = launcher.read_bytes()
         if not text.startswith(b"#!/bin/sh\n"):
             found.append("staged claude-code-acp is not the /bin/sh launcher")
-        if b"ELECTRON_RUN_AS_NODE=1" not in text:
-            found.append("staged claude-code-acp does not set ELECTRON_RUN_AS_NODE=1")
+        if b"ELECTRON_RUN_AS_NODE" in text:
+            found.append("staged claude-code-acp still runs the app's Electron as Node.js (ELECTRON_RUN_AS_NODE)")
+        if b"command -v node" not in text:
+            found.append("staged claude-code-acp does not take node from PATH (PKG-AREQ11 until AHE-M3)")
         if not os.access(launcher, os.X_OK):
             found.append("staged claude-code-acp is not executable")
     for path in [launcher, *(p for p in runtime.rglob("*") if p.is_file() and p.name != "claude")]:
@@ -457,12 +464,14 @@ def staged_violations(cli: Path, expected_claude: bytes | None) -> list[str]:
     return found
 
 
-def make_app(root: Path, node: str, executable: str = "Fixture App", honours_run_as_node: bool = True,
-             run_as_node_fuse: bool | None = None, body: str | None = None) -> Path:
-    """A fixture app bundle whose executable behaves like Electron's for ELECTRON_RUN_AS_NODE.
+def make_app(root: Path, executable: str = "Fixture App", run_as_node_fuse: bool | None = False,
+             body: str | None = None, second_slice_fuse: bool | None = None) -> Path:
+    """A fixture app bundle whose executable, like the fused Electron's, only starts the GUI app.
 
-    With `run_as_node_fuse`, the bundle also has an Electron framework whose
-    fuse wire has RunAsNode in that state; `body` replaces the executable's
+    Unless `run_as_node_fuse` is None, the bundle has an Electron framework
+    whose fuse wire has RunAsNode in that state (disabled by default, as the
+    shipped app's is); `second_slice_fuse` adds a second wire, as a
+    universal binary has one per slice; `body` replaces the executable's
     script after its shebang.
     """
     contents = root / "Fixture.app/Contents"
@@ -470,16 +479,20 @@ def make_app(root: Path, node: str, executable: str = "Fixture App", honours_run
     (contents / "Resources/cli").mkdir(parents=True)
     (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": executable, "CFBundleName": "Fixture"}))
     exe = contents / "MacOS" / executable
-    gate = '[ "${ELECTRON_RUN_AS_NODE:-}" = 1 ] || { echo "started as the GUI app" >&2; exit 97; }\n'
     if body is None:
-        body = (gate if honours_run_as_node else "exit 97\n") + f'exec "{node}" "$@"\n'
+        body = 'echo "started as the GUI app" >&2\nexit 97\n'
     exe.write_text("#!/bin/sh\n" + body)
     exe.chmod(0o755)
     if run_as_node_fuse is not None:
         fuse_file = contents.parent / FUSE_FILE
         fuse_file.parent.mkdir(parents=True)
-        wire = (b"1" if run_as_node_fuse else b"0") + b"10011"
-        fuse_file.write_bytes(b"\0" * 64 + FUSE_SENTINEL + bytes([1, len(wire)]) + wire + b"\0" * 64)
+        def wire_bytes(enabled: bool) -> bytes:
+            wire = (b"1" if enabled else b"0") + b"10011"
+            return FUSE_SENTINEL + bytes([1, len(wire)]) + wire
+        image = b"\0" * 64 + wire_bytes(run_as_node_fuse) + b"\0" * 64
+        if second_slice_fuse is not None:
+            image += wire_bytes(second_slice_fuse) + b"\0" * 64
+        fuse_file.write_bytes(image)
     return contents.parent
 
 
@@ -507,8 +520,10 @@ _SYSTEM_PATH: str | None = None
 
 
 def run_env_i(argv: list[str], home: Path, extra: dict[str, str] | None = None, stdin: str | None = None,
-              timeout: int = 120) -> subprocess.CompletedProcess:
-    env = ["/usr/bin/env", "-i", f"PATH={system_path()}", f"HOME={home}"]
+              timeout: int = 120, node_dir: str | None = None) -> subprocess.CompletedProcess:
+    """Run under env -i with SYSTEM_TOOLS on PATH, and `node_dir` after them when given."""
+    path = system_path() + (f":{node_dir}" if node_dir else "")
+    env = ["/usr/bin/env", "-i", f"PATH={path}", f"HOME={home}"]
     env += [f"{k}={v}" for k, v in (extra or {}).items()]
     return subprocess.run([*env, *argv], capture_output=True, text=True, check=False, input=stdin, timeout=timeout)
 
@@ -519,7 +534,8 @@ def launcher_violations(node: str) -> list[str]:
         tmp_path = Path(tmp)
         store = tmp_path / "store"
         out = make_fixture(tmp_path, store)
-        app = make_app(tmp_path, node)
+        app = make_app(tmp_path)
+        node_dir = str(Path(node).parent)
         cli = app / "Contents/Resources/cli"
         proc = run_stage(out, cli, store)
         if proc.returncode != 0:
@@ -540,7 +556,7 @@ def launcher_violations(node: str) -> list[str]:
         real_claude = str(claude.resolve())
 
         def report(argv: list[str], extra: dict[str, str] | None = None) -> dict | str:
-            run = run_env_i(argv, home, extra)
+            run = run_env_i(argv, home, extra, node_dir=node_dir)
             if run.returncode != 0:
                 return f"exited {run.returncode}: {run.stderr.strip()[-800:]}"
             try:
@@ -561,24 +577,37 @@ def launcher_violations(node: str) -> list[str]:
         got = report([str(launcher), "--report", "a b", "c"], {"CLAUDE_CODE_EXECUTABLE": "/elsewhere/claude"})
         if not isinstance(got, dict) or got.get("claude") != real_claude:
             found.append(f"launcher kept the caller's CLAUDE_CODE_EXECUTABLE: {got!r}")
+        # A caller's ELECTRON_RUN_AS_NODE must not reach the adapter (launch.mjs drops it).
+        got = report([str(launcher), "--report", "a b", "c"], {"ELECTRON_RUN_AS_NODE": "1"})
+        if got != expected_report:
+            found.append(f"launcher passed the caller's ELECTRON_RUN_AS_NODE to the adapter: {got!r}")
         link_dir = tmp_path / "bin"
         link_dir.mkdir()
         (link_dir / LAUNCHER).symlink_to(launcher)
         got = report([str(link_dir / LAUNCHER), "--report", "a b", "c"])
         if got != expected_report:
             found.append(f"launcher through a symlink: {got!r}")
-        run = run_env_i([str(launcher), "--version"], home)
+        run = run_env_i([str(launcher), "--version"], home, node_dir=node_dir)
         if run.returncode != 0 or run.stdout.strip() != FIXTURE_ADAPTER_VERSION:
             found.append(f"launcher --version: exit {run.returncode}, {run.stdout!r} {run.stderr!r}")
+        # No node on PATH: the launcher must say what to install, not fall back
+        # to the app's executable or fail with env's bare "not found".
+        run = run_env_i([str(launcher), "--version"], home)
+        if run.returncode != 127 or "Node.js" not in run.stderr or "PATH" not in run.stderr:
+            found.append(f"launcher with no node on PATH: exit {run.returncode}, {run.stderr.strip()[-400:]!r} "
+                         "(expected 127 and a message naming Node.js on PATH)")
 
         outside = tmp_path / "loose/cli"
         shutil.copytree(cli, outside, symlinks=True)
-        run = run_env_i([str(outside / LAUNCHER), "--version"], home)
+        run = run_env_i([str(outside / LAUNCHER), "--version"], home, node_dir=node_dir)
         if run.returncode == 0:
             found.append("launcher outside an app bundle succeeded")
 
         check = [str(ROOT / CHECK_SCRIPT), "--expect-claude-version", FIXTURE_CLAUDE_VERSION, str(app)]
-        check_env = {**os.environ, "AH_CLAUDE_CODE_ACP_CHECK_PATH": system_path()}
+        # The check takes node from its caller's PATH (the runner's), and gives
+        # the launcher only that directory beside the system tools.
+        check_env = {**os.environ, "AH_CLAUDE_CODE_ACP_CHECK_PATH": system_path(),
+                     "PATH": f"{node_dir}:{os.environ.get('PATH', '')}"}
         run = subprocess.run(check, capture_output=True, text=True, check=False, env=check_env)
         if run.returncode != 0:
             found.append(f"{CHECK_SCRIPT} rejected the fixture app ({run.returncode}): {run.stderr.strip()[-800:]}")
@@ -590,43 +619,50 @@ def launcher_violations(node: str) -> list[str]:
             found.append(f"{CHECK_SCRIPT} accepted an app without the bundled claude")
         claude.with_name("claude.away").rename(claude)
 
-        gui = make_app(tmp_path / "gui", node, honours_run_as_node=False)
-        shutil.rmtree(gui / "Contents/Resources/cli")
-        shutil.copytree(cli, gui / "Contents/Resources/cli", symlinks=True)
-        check_gui = [*check[:3], str(gui)]
-        if subprocess.run(check_gui, capture_output=True, text=True, check=False, env=check_env).returncode == 0:
-            found.append(f"{CHECK_SCRIPT} accepted an app executable that ignores ELECTRON_RUN_AS_NODE")
-
         def app_with(name: str, **kwargs) -> Path:
-            other = make_app(tmp_path / name, node, **kwargs)
+            other = make_app(tmp_path / name, **kwargs)
             shutil.rmtree(other / "Contents/Resources/cli")
             shutil.copytree(cli, other / "Contents/Resources/cli", symlinks=True)
             return other
 
-        # The fuse electron-builder's afterPack disables: the check must name
-        # it before it starts anything, because the real executable then
-        # starts the GUI and is killed without a word (run 45414257822).
-        fused = app_with("fused", run_as_node_fuse=False)
-        run = subprocess.run([*check[:3], str(fused)], capture_output=True, text=True, check=False, env=check_env)
-        said = run.stdout + run.stderr
-        if run.returncode == 0:
-            found.append(f"{CHECK_SCRIPT} accepted an app whose RunAsNode fuse is disabled")
-        elif "RunAsNode" not in said or " took " in said:
-            found.append(f"{CHECK_SCRIPT} did not refuse a disabled RunAsNode fuse before starting the launcher: "
-                         f"{said.strip()[-800:]}")
-        unfused = app_with("unfused", run_as_node_fuse=True)
-        run = subprocess.run([*check[:3], str(unfused)], capture_output=True, text=True, check=False, env=check_env)
-        if run.returncode != 0:
-            found.append(f"{CHECK_SCRIPT} rejected an app whose RunAsNode fuse is enabled ({run.returncode}): "
-                         f"{(run.stdout + run.stderr).strip()[-800:]}")
+        def check_says(app_path: Path, env: dict[str, str] | None = None) -> tuple[int, str]:
+            run = subprocess.run([*check[:3], str(app_path)], capture_output=True, text=True, check=False,
+                                 env=env or check_env)
+            return run.returncode, run.stdout + run.stderr
 
-        # An executable that is killed: the check names the signal and the
-        # processes the command started (a GUI app's helpers, on a Mac).
+        # The vacuity guard: the RunAsNode fuse must read disabled. An enabled
+        # fuse, or a wire the check cannot find, fails before anything starts,
+        # so the fuse cannot quietly come back (PKG-AREQ11).
+        cases = (("unfused", {"run_as_node_fuse": True}, "enabled"),
+                 ("no-wire", {"run_as_node_fuse": None}, "unreadable"),
+                 ("mixed-slices", {"run_as_node_fuse": False, "second_slice_fuse": True},
+                  "enabled in one slice of a universal binary"))
+        for name, kwargs, what in cases:
+            code, said = check_says(app_with(name, **kwargs))
+            if code == 0:
+                found.append(f"{CHECK_SCRIPT} accepted an app whose RunAsNode fuse is {what}")
+            elif "RunAsNode" not in said or " took " in said:
+                found.append(f"{CHECK_SCRIPT} did not refuse a RunAsNode fuse that is not disabled ({name}) "
+                             f"before starting the launcher: {said.strip()[-800:]}")
+
+        # A launcher that does not fail cleanly without node is refused.
+        lax = app_with("lax-launcher")
+        # It prints the right version, so only the no-node probe can refuse it.
+        (lax / "Contents/Resources/cli" / LAUNCHER).write_text(f"#!/bin/sh\necho {FIXTURE_ADAPTER_VERSION}\n")
+        code, said = check_says(lax)
+        if code == 0:
+            found.append(f"{CHECK_SCRIPT} accepted a launcher that does not fail without node on PATH: "
+                         f"{said.strip()[-400:]}")
+
+        # A node that is killed: the check names the signal and the processes
+        # the command started.
         sleep = shutil.which("sleep") or "/bin/sleep"
-        killed = app_with("killed", body=f'"{sleep}" 3 &\n"{sleep}" 2\nkill -9 $$\n')
-        run = subprocess.run([*check[:3], str(killed)], capture_output=True, text=True, check=False, env=check_env)
-        said = run.stdout + run.stderr
-        if run.returncode == 0 or "SIGKILL" not in said or "sleep" not in said:
+        bad_node = tmp_path / "killed-node"
+        bad_node.mkdir()
+        (bad_node / "node").write_text(f'#!/bin/sh\n"{sleep}" 3 &\n"{sleep}" 2\nkill -9 $$\n')
+        (bad_node / "node").chmod(0o755)
+        code, said = check_says(app, {**check_env, "PATH": f"{bad_node}:{os.environ.get('PATH', '')}"})
+        if code == 0 or "SIGKILL" not in said or "sleep" not in said:
             found.append(f"{CHECK_SCRIPT} did not name the signal and the started processes of a killed command: "
                          f"{said.strip()[-800:]}")
     return found
@@ -680,7 +716,8 @@ def stage_host_violations(node: str) -> list[str]:
                               cwd=ROOT, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             return [f"nix build .#ai-coding-agents failed ({proc.returncode}):\n{proc.stderr.strip()[-2000:]}"]
-        app = make_app(tmp_path, node)
+        app = make_app(tmp_path)
+        node_dir = str(Path(node).parent)
         cli = app / "Contents/Resources/cli"
         proc = run_stage(link.resolve(), cli, None)
         if proc.returncode != 0:
@@ -690,19 +727,19 @@ def stage_host_violations(node: str) -> list[str]:
         home.mkdir()
         launcher = str(cli / LAUNCHER)
         version = json.loads((cli / RUNTIME / "package/package.json").read_text())["version"]
-        run = run_env_i([launcher, "--version"], home)
+        run = run_env_i([launcher, "--version"], home, node_dir=node_dir)
         if run.returncode != 0 or run.stdout.strip() != version:
             found.append(f"host: launcher --version exited {run.returncode}: {run.stdout!r} {run.stderr[-800:]!r}")
         request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                               "params": {"protocolVersion": 1, "clientCapabilities": {}}})
         try:
-            run = run_env_i([launcher], home, stdin=request + "\n", timeout=60)
+            run = run_env_i([launcher], home, stdin=request + "\n", timeout=60, node_dir=node_dir)
             answers = [json.loads(l) for l in run.stdout.splitlines() if l.startswith("{")]
             if not any(a.get("id") == 1 and "protocolVersion" in (a.get("result") or {}) for a in answers):
                 found.append(f"host: no ACP initialize result: {run.stdout[-800:]!r} {run.stderr[-800:]!r}")
         except subprocess.TimeoutExpired:
             found.append("host: the adapter did not exit within 60 s after stdin closed")
-        run = run_env_i([launcher, "--cli", "--help"], home)
+        run = run_env_i([launcher, "--cli", "--help"], home, node_dir=node_dir)
         if run.returncode != 0 or "Usage: claude" not in run.stdout:
             found.append(f"host: launcher --cli --help exited {run.returncode}: {run.stdout[-400:]!r} {run.stderr[-800:]!r}")
         run = run_env_i([str(cli / RUNTIME / "claude"), "--version"], home)
@@ -729,7 +766,7 @@ def main(argv: list[str]) -> int:
             failures.append(f"mutation not rejected: {name}")
     node = shutil.which("node")
     if node is None:
-        failures.append("node is not on PATH (the fixture app's executable runs it)")
+        failures.append("node is not on PATH (the launcher runs the adapter on it until AHE-M3)")
     else:
         failures.extend(launcher_violations(node))
         failures.extend(refusal_violations())
@@ -742,7 +779,7 @@ def main(argv: list[str]) -> int:
     scope = "static checks, fixture staging and the launcher"
     if stage_host:
         scope += ", and the host's real adapter staged and run"
-    print(f"ok: the macOS app's claude-code-acp runs from the bundle with Electron as Node.js ({scope})")
+    print(f"ok: the macOS app's claude-code-acp runs from the bundle on node on PATH, RunAsNode off ({scope})")
     return 0
 
 

@@ -38,7 +38,7 @@ const CLAUDE_MARKER: &str = "AH-SESSION-NEW-RAN-CLAUDE-4c81";
 /// unconditionally (it is driven through browser automation and has no CLI), so
 /// "configured but not installed" is a property of the code rather than of this
 /// host. Asserted as such below.
-const NEVER_INSTALLED_AGENT: &str = "cloud-jules";
+const NEVER_INSTALLED_AGENT: &str = "cloud-cursor";
 
 /// Write a deterministic stand-in for the `claude` CLI: it answers `--version`
 /// (the agent-catalog probe) and otherwise prints a known line and exits.

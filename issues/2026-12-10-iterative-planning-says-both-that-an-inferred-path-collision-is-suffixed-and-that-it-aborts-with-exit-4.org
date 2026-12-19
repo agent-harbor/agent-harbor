@@ -1,0 +1,48 @@
+#+TITLE: Iterative-Planning.md says an inferred-path collision is suffixed with =-2=, =-3=, and also that it aborts with exit code 4
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Iterative-Planning.md= (§ Output path, § Behaviour notes), =ah-lib/loops/rigid/plan.ts= (=resolveOutputPath=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The code implements the suffix rule: =resolveOutputPath=
+  (ah-lib/loops/rigid/plan.ts:121-137@0abed1535a) walks =collisionCandidates(goal)= and
+  returns the first free =-N= name; =infer_output_path= in crates/ah-cli/src/plan.rs
+  does the same for the editor hint.
+
+* Expected
+
+  The spec decides both ways for the same case:
+  - specs/Iterative-Planning.md:110-111@0abed1535a (§ Output path): "When the inferred
+    path would collide with an existing file, =ah plan= suffixes with =-2=, =-3=, etc.
+    unless =--output= is given."
+  - specs/Iterative-Planning.md:254-258@0abed1535a (§ Behaviour notes, Idempotency):
+    "re-running =ah plan= with the same goal and the same flags ... produces a
+    deterministically named output. If the file already exists, the command aborts with
+    exit code 4 unless =--force= is passed", and exit code 4 at :242-243.
+
+  Proposed: keep the suffix rule for inferred paths (what ships), and limit the exit-4
+  rule to an explicit =--output=.
+
+* Evidence
+
+  Spec reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  - issues/2026-12-10-ah-plan-has-no-exit-codes-3-or-4-and-an-explicit-output-silently-overwrites-an-existing-file.org
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show § Output path
+  (:110-111) suffixing an inferred-path collision and § Behaviour notes (:254-258) aborting
+  the same case with exit code 4; expected: one rule per case, as proposed under the
+  Expected section. No program check can detect the disagreement; once the text is settled,
+  the code side is tested through the linked exit-code issue.

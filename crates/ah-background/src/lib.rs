@@ -46,7 +46,9 @@ mod always_on;
 mod animation;
 mod audio;
 pub mod autostart;
+mod desktop_automation;
 pub mod fleet_popup;
+pub mod l10n;
 mod mentions;
 mod notifications;
 pub mod quit_request;
@@ -56,6 +58,7 @@ pub mod tray;
 pub mod tray_activity;
 pub mod tray_feedback;
 mod view_model;
+mod voice_confirm;
 
 pub use ah_core::resident::autostart::{AutostartPlatform, AutostartSpec, SYSTEM_COMMAND_RUNNER};
 pub use animation::{
@@ -935,6 +938,12 @@ impl LauncherController {
         configure_native_window: bool,
     ) -> anyhow::Result<Self> {
         let ui = LauncherWindow::new().context("failed to create Slint launcher window")?;
+        // The `.slint` text follows the process's interface language, and the
+        // layouts its direction (specs/Localization.md § Slint launcher).
+        crate::l10n::select_slint_translation();
+        ui.global::<Locale>().set_right_to_left(
+            crate::l10n::localizer().direction() == ah_l10n::Direction::RightToLeft,
+        );
         let view_model = Arc::new(Mutex::new(view_model));
         configure_launcher_visuals(&ui);
         sync_view_model_to_ui(&ui, &lock_view_model(&view_model));
@@ -1240,6 +1249,12 @@ impl LauncherController {
     /// integrations that need platform-window metadata.
     pub fn window(&self) -> &slint::Window {
         self.ui.window()
+    }
+
+    /// The launcher's Slint component, for tests that read its element tree.
+    #[doc(hidden)]
+    pub fn ui_for_test(&self) -> &LauncherWindow {
+        &self.ui
     }
 
     /// Show the launcher window.
@@ -2163,6 +2178,9 @@ fn apply_launcher_animation_effect(
                 recover_hidden_after_animation_error(ui, visible, animation);
                 return Err(err).context("failed to show launcher window");
             }
+            // The window (re)appears: a read-back confirm view it shows arms
+            // again from now, and a press begun before counts for nothing.
+            ui.invoke_read_back_rearm();
             configure_launcher_visuals(ui);
             // Placed once: later shows keep wherever the user dragged it.
             if !ui.get_window_placed() {
@@ -2200,6 +2218,8 @@ fn apply_launcher_animation_effect(
             }
         }
         LauncherAnimationEffectKind::StartHide => {
+            // Going away: no press begun before counts after.
+            ui.invoke_read_back_rearm();
             ui.set_animation_duration(duration_to_slint_ms(effect.duration));
             ui.set_animation_opacity(effect.target_opacity);
             ui.set_animation_scale(effect.target_scale);
@@ -2421,10 +2441,16 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         voice.always_on_explicit.then_some(voice.always_on_enabled),
         saved_always_on,
     );
-    let audio_controller = AudioEntryController::spawn(
+    // An always-on command is read back on this device and creates a task
+    // only on a person's own "Run task" there: in a notification of an
+    // allowlisted server, or else in the launcher's confirm view.
+    let confirm_view = Arc::new(LauncherConfirmPresenter::new(&controller));
+    confirm_view.install(&controller.ui);
+    let audio_controller = AudioEntryController::spawn_with_confirm_view(
         voice.clone(),
         audio_event_tx,
         Arc::new(AhCliAudioCommandRunner::from_env()),
+        confirm_view,
     );
     controller.set_audio_controller(audio_controller.clone());
     let always_on_switch = always_on::AlwaysOnSwitch::new(
@@ -3241,6 +3267,29 @@ fn spawn_audio_event_dispatcher(
                             text.chars().count()
                         ));
                     }
+                    AudioEntryEvent::EditRequested { text } => {
+                        write_diagnostic(format_args!(
+                            "ah-background audio: edit requested chars={}",
+                            text.chars().count()
+                        ));
+                    }
+                    AudioEntryEvent::Starting { text } => {
+                        write_diagnostic(format_args!(
+                            "ah-background audio: starting a confirmed request chars={}",
+                            text.chars().count()
+                        ));
+                        // What runs, in our own words, once a person
+                        // confirmed it.
+                        notifications::post_plain("Starting this task", text);
+                    }
+                    AudioEntryEvent::NotStarted { reason } => {
+                        write_diagnostic(format_args!(
+                            "ah-background audio: not started: {reason}"
+                        ));
+                        // The launcher may be hidden, so this notice (which
+                        // has no action) is how the person learns of it.
+                        notifications::post_plain("Agent Harbor did not start that", reason);
+                    }
                 }
                 let launcher = launcher.clone();
                 let view_model = Arc::clone(&view_model);
@@ -3257,13 +3306,323 @@ fn spawn_audio_event_dispatcher(
                             &event,
                         );
                     }
+                    if let AudioEntryEvent::EditRequested { text } = &event {
+                        announce_edit_request(&view_model, text);
+                    }
                 });
             }
         })
         .expect("spawn Tier-1 audio event dispatcher")
 }
 
+/// How long the confirm view's "Run task" stays unarmed after the view
+/// appears or changes (a new read-back, a note, a layout change, the button
+/// moving, the window moving, resizing or gaining or losing focus): a press
+/// that begins sooner is ignored, whenever it is released. A page or app that
+/// plays the leader phrase and baits a click where the launcher appears, or
+/// a layout shift under a pointer already on its way, then confirms nothing
+/// (Firefox's `security.dialog_enable_delay` pattern, 1 s).
+const READ_BACK_ARMING_DELAY: Duration = Duration::from_secs(1);
+
+/// The clock the confirm view arms on.
+type ArmingClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// The read-back the launcher's confirm view shows, and the state of its
+/// "Run task" button. Set and cleared on the UI thread together with what
+/// the view shows, so a click always answers the read-back whose text the
+/// view displays.
+struct ShownReadBack {
+    nonce: String,
+    route: voice_confirm::AnswerRoute,
+    /// When "Run task" arms: [`READ_BACK_ARMING_DELAY`] after the view last
+    /// appeared or changed.
+    armed_at: Instant,
+    /// Bumped on every re-arm: a press counts only for the arming it began
+    /// in. A re-arm leaves a press in progress recorded; this is what voids
+    /// it.
+    arming: u64,
+    /// The press in progress on "Run task": its arming, whether it began
+    /// armed, and whether desktop automation held attestation as it began.
+    press: Option<(u64, bool, voice_confirm::RunPress)>,
+}
+
+type ShownReadBackState = Arc<Mutex<Option<ShownReadBack>>>;
+
+fn lock_shown(
+    shown: &Mutex<Option<ShownReadBack>>,
+) -> std::sync::MutexGuard<'_, Option<ShownReadBack>> {
+    shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The launcher's confirm view as the read-back of an always-on request
+/// wherever no allowlisted notification server is. It shows the read-back
+/// text with "Cancel" and "Run task" buttons in a section of its own above
+/// the composer. "Run task" takes only a pointer click whose press began
+/// after the button armed ([`READ_BACK_ARMING_DELAY`]); the buttons take no
+/// keyboard focus; while the view shows, the composer neither sends (Enter
+/// does nothing) nor changes. It never puts the read-back text into the
+/// composer or reads the draft.
+///
+/// The click is attested in its handler from the view's own window
+/// (`voice_confirm::ConfirmViewWindow::of`): only as a native Wayland client
+/// can the view report a person's click, so it is offered only where its
+/// window will be one.
+pub(crate) struct LauncherConfirmPresenter {
+    launcher: Mutex<slint::Weak<LauncherWindow>>,
+    visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
+    configure_native_window: bool,
+    shown: ShownReadBackState,
+    clock: ArmingClock,
+}
+
+impl LauncherConfirmPresenter {
+    fn new(controller: &LauncherController) -> Self {
+        Self::with_clock(controller, Arc::new(Instant::now))
+    }
+
+    fn with_clock(controller: &LauncherController, clock: ArmingClock) -> Self {
+        Self {
+            launcher: Mutex::new(controller.weak()),
+            visible: Arc::clone(&controller.visible),
+            animation: Arc::clone(&controller.animation),
+            configure_native_window: controller.configure_native_window,
+            shown: Arc::new(Mutex::new(None)),
+            clock,
+        }
+    }
+
+    /// Route the view's buttons and re-arm triggers to the shown read-back.
+    /// Call once, on the UI thread.
+    fn install(&self, ui: &LauncherWindow) {
+        let (shown, clock) = (Arc::clone(&self.shown), Arc::clone(&self.clock));
+        ui.on_read_back_run_pressed(move || read_back_run_pressed(&shown, clock()));
+        let shown = Arc::clone(&self.shown);
+        let weak = ui.as_weak();
+        ui.on_read_back_run(move || {
+            if let Some(ui) = weak.upgrade() {
+                // Attested in the handler of the click itself, from the
+                // window it landed in.
+                let window = voice_confirm::ConfirmViewWindow::of(ui.window());
+                read_back_run_clicked(&shown, window);
+            }
+        });
+        let shown = Arc::clone(&self.shown);
+        ui.on_read_back_cancel(move || {
+            read_back_cancel(&shown);
+        });
+        let (shown, clock) = (Arc::clone(&self.shown), Arc::clone(&self.clock));
+        ui.on_read_back_rearm(move || rearm_read_back(&shown, clock()));
+    }
+}
+
+/// Show `text` as the read-back `nonce` answered through `route`, with "Run
+/// task" unarmed until [`READ_BACK_ARMING_DELAY`] after `now`.
+fn show_read_back(
+    ui: &LauncherWindow,
+    shown: &Mutex<Option<ShownReadBack>>,
+    nonce: String,
+    route: voice_confirm::AnswerRoute,
+    text: &str,
+    now: Instant,
+) {
+    {
+        let mut shown = lock_shown(shown);
+        let arming = shown.as_ref().map_or(0, |previous| previous.arming).wrapping_add(1);
+        *shown = Some(ShownReadBack {
+            nonce,
+            route,
+            armed_at: now + READ_BACK_ARMING_DELAY,
+            arming,
+            press: None,
+        });
+    }
+    ui.set_read_back_note(SharedString::new());
+    set_read_back_view(ui, Some(text));
+}
+
+/// Something about the view changed, or the window (re)appeared: "Run
+/// task" arms again only [`READ_BACK_ARMING_DELAY`] after `now`, and a press
+/// already in progress counts for nothing (its arming is no longer the
+/// current one).
+fn rearm_read_back(shown: &Mutex<Option<ShownReadBack>>, now: Instant) {
+    if let Some(shown) = lock_shown(shown).as_mut() {
+        shown.arming = shown.arming.wrapping_add(1);
+        shown.armed_at = now + READ_BACK_ARMING_DELAY;
+    }
+}
+
+/// A pointer press began on "Run task" at `now`. Desktop automation is
+/// checked now too (`AnswerRoute::press_started`), so a press that began
+/// while it ran confirms nothing, whenever it is released.
+fn read_back_run_pressed(shown: &Mutex<Option<ShownReadBack>>, now: Instant) {
+    let Some((nonce, route, arming)) = lock_shown(shown)
+        .as_ref()
+        .map(|shown| (shown.nonce.clone(), shown.route.clone(), shown.arming))
+    else {
+        return;
+    };
+    // Outside the lock: this reads the automation registry.
+    let press = route.press_started();
+    if let Some(shown) = lock_shown(shown).as_mut() {
+        if shown.nonce == nonce && shown.arming == arming {
+            shown.press = Some((arming, now >= shown.armed_at, press));
+        }
+    }
+}
+
+/// "Run task" was clicked (released over the button after a press on it):
+/// answered only when the press began armed and nothing re-armed the view
+/// since. Returns how the answer was taken, or `None` when it was ignored.
+fn read_back_run_clicked(
+    shown: &Mutex<Option<ShownReadBack>>,
+    window: voice_confirm::ConfirmViewWindow,
+) -> Option<voice_confirm::AnswerOutcome> {
+    let (nonce, route, press) = {
+        let mut guard = lock_shown(shown);
+        let shown = guard.as_mut()?;
+        let (arming, armed, press) = shown.press.take()?;
+        if !armed || arming != shown.arming {
+            return None;
+        }
+        (shown.nonce.clone(), shown.route.clone(), press)
+    };
+    Some(route.run_from_view(&nonce, press, window))
+}
+
+/// "Cancel": answers the shown read-back once; it needs no arming, as it
+/// commits nothing.
+fn read_back_cancel(shown: &Mutex<Option<ShownReadBack>>) -> Option<voice_confirm::AnswerOutcome> {
+    let shown = lock_shown(shown).take()?;
+    Some(shown.route.cancel(&shown.nonce))
+}
+
+/// Show or hide the confirm view; the composer's draft is left alone.
+fn set_read_back_view(ui: &LauncherWindow, text: Option<&str>) {
+    if text.is_none() {
+        ui.set_read_back_note(SharedString::new());
+    }
+    ui.set_read_back_text(text.unwrap_or_default().into());
+    ui.set_read_back_visible(text.is_some());
+}
+
+/// Re-arm "Run task" whenever the window moves, resizes, changes scale or
+/// visibility, or gains or loses focus. Slint replaces an earlier filter, so
+/// installing it on every read-back is harmless; a window that winit does
+/// not back ignores it.
+fn rearm_read_back_on_window_changes(
+    ui: &LauncherWindow,
+    shown: &ShownReadBackState,
+    clock: &ArmingClock,
+) {
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+    let (shown, clock) = (Arc::clone(shown), Arc::clone(clock));
+    ui.window().on_winit_window_event(move |_, event| {
+        if matches!(
+            event,
+            WindowEvent::Focused(_)
+                | WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::Occluded(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            rearm_read_back(&shown, clock());
+        }
+        EventResult::Propagate
+    });
+}
+
+impl voice_confirm::ReadBackPresenter for LauncherConfirmPresenter {
+    fn present(
+        &self,
+        read_back: &voice_confirm::ReadBack,
+        route: voice_confirm::AnswerRoute,
+    ) -> anyhow::Result<voice_confirm::Presentation> {
+        if !voice_confirm::ConfirmViewWindow::may_report_a_person_here() {
+            return Ok(voice_confirm::Presentation::Unverifiable(
+                "this desktop does not report whether a click in the launcher is yours",
+            ));
+        }
+        let launcher = lock_launcher_weak(&self.launcher);
+        let text = read_back.body.clone();
+        let nonce = read_back.nonce.clone();
+        let visible = Arc::clone(&self.visible);
+        let animation = Arc::clone(&self.animation);
+        let configure_native_window = self.configure_native_window;
+        let shown = Arc::clone(&self.shown);
+        let clock = Arc::clone(&self.clock);
+        let to_show = launcher.clone();
+        slint::invoke_from_event_loop(move || {
+            let Some(ui) = to_show.upgrade() else {
+                return;
+            };
+            if !visible.load(Ordering::SeqCst) {
+                if let Err(err) = show_launcher(&ui, &visible, &animation, configure_native_window)
+                {
+                    write_diagnostic(format_args!(
+                        "ah-background could not show the read-back: {err:#}"
+                    ));
+                }
+            }
+            // Armed from now: once the launcher is asked to show.
+            show_read_back(&ui, &shown, nonce, route, &text, clock());
+            rearm_read_back_on_window_changes(&ui, &shown, &clock);
+        })?;
+        let closing = Arc::clone(&self.shown);
+        let to_hide = launcher.clone();
+        Ok(voice_confirm::Presentation::Shown {
+            close: Box::new(move || {
+                lock_shown(&closing).take();
+                let _ = slint::invoke_from_event_loop(move || {
+                    // Also after a show that was still queued.
+                    lock_shown(&closing).take();
+                    if let Some(ui) = to_hide.upgrade() {
+                        set_read_back_view(&ui, None);
+                    }
+                });
+            }),
+            note: Box::new(move |note| {
+                let note = SharedString::from(note);
+                let launcher = launcher.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = launcher.upgrade() {
+                        ui.set_read_back_note(note);
+                    }
+                });
+            }),
+        })
+    }
+}
+
+fn lock_launcher_weak(
+    launcher: &Mutex<slint::Weak<LauncherWindow>>,
+) -> slint::Weak<LauncherWindow> {
+    launcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// Tell the person where the text of an always-on request they chose to
+/// edit went: into the (hidden, unfocused) launcher composer, or nowhere
+/// because the composer already held a draft.
+fn announce_edit_request(view_model: &Arc<Mutex<LauncherViewModel>>, text: &str) {
+    let placed = lock_view_model(view_model).prompt() == text;
+    if placed {
+        notifications::post(
+            "Your request is in the launcher",
+            "Open the launcher to edit and send it.",
+            None,
+        );
+    } else {
+        notifications::post(
+            "Agent Harbor did not place that request",
+            "The launcher already holds a draft. Use hold-to-talk or the launcher.",
+            None,
+        );
+    }
+}
+
 /// Apply an audio event; dictation shows the launcher and fills its prompt.
+/// An always-on "Edit" (`EditRequested`) fills only an empty prompt and
+/// neither shows nor focuses the launcher.
 fn apply_audio_event_to_launcher(
     ui: &LauncherWindow,
     view_model: &Arc<Mutex<LauncherViewModel>>,
@@ -3279,7 +3638,10 @@ fn apply_audio_event_to_launcher(
     {
         let mut view_model = lock_view_model(view_model);
         view_model.apply_audio_entry_event(event);
-        if matches!(event, AudioEntryEvent::Transcript { .. }) {
+        if matches!(
+            event,
+            AudioEntryEvent::Transcript { .. } | AudioEntryEvent::EditRequested { .. }
+        ) {
             ui.set_prompt_text(view_model.prompt().into());
         }
         sync_view_model_to_ui(ui, &view_model);
@@ -4134,17 +4496,19 @@ fn format_signed_bytes(bytes: i128) -> String {
 struct FootprintAudioRunner;
 
 impl AudioCommandRunner for FootprintAudioRunner {
-    fn run_voice_prompt_file(
+    fn transcribe_voice_prompt_file(&self, _wav_path: &std::path::Path) -> anyhow::Result<String> {
+        Ok("footprint measurement".to_owned())
+    }
+
+    /// Never called: the transcript above does not open with a leader
+    /// phrase, so nothing is read back.
+    fn create_confirmed_task(
         &self,
-        _wav_path: &std::path::Path,
+        _commit: ah_voice::ConfirmedAmbientCommit,
     ) -> anyhow::Result<std::process::ExitStatus> {
         Command::new("true")
             .status()
             .context("failed to run footprint no-op audio command")
-    }
-
-    fn transcribe_voice_prompt_file(&self, _wav_path: &std::path::Path) -> anyhow::Result<String> {
-        Ok("footprint measurement".to_owned())
     }
 }
 
@@ -5838,6 +6202,347 @@ mod platform {
 mod tests {
     use super::*;
 
+    /// A hand-moved clock for the confirm view's arming.
+    #[derive(Clone)]
+    struct ArmingTestClock(Arc<Mutex<Instant>>);
+
+    impl ArmingTestClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Instant::now())))
+        }
+
+        fn clock(&self) -> ArmingClock {
+            let now = Arc::clone(&self.0);
+            Arc::new(move || *now.lock().expect("arming clock"))
+        }
+
+        fn now(&self) -> Instant {
+            *self.0.lock().expect("arming clock")
+        }
+
+        fn advance(&self, by: Duration) {
+            *self.0.lock().expect("arming clock") += by;
+        }
+    }
+
+    /// A launcher on the testing backend with its confirm view installed,
+    /// a route to `pending`, and the view's arming clock.
+    struct ConfirmViewHarness {
+        controller: LauncherController,
+        presenter: LauncherConfirmPresenter,
+        pending: Arc<voice_confirm::PendingReadBacks>,
+        route: voice_confirm::AnswerRoute,
+        clock: ArmingTestClock,
+        /// Whether the route's automation probe reports a session.
+        automation: Arc<AtomicBool>,
+    }
+
+    impl ConfirmViewHarness {
+        fn new() -> Self {
+            i_slint_backend_testing::init_no_event_loop();
+            let controller = LauncherController::new_for_test().expect("create launcher");
+            controller.show().expect("show launcher");
+            let clock = ArmingTestClock::new();
+            let presenter = LauncherConfirmPresenter::with_clock(&controller, clock.clock());
+            presenter.install(&controller.ui);
+            let pending = Arc::new(voice_confirm::PendingReadBacks::new(Arc::new(|| {
+                Some(Duration::ZERO)
+            })));
+            let automation = Arc::new(AtomicBool::new(false));
+            let probe_flag = Arc::clone(&automation);
+            let route = voice_confirm::AnswerRoute::for_test(
+                Arc::clone(&pending),
+                Arc::new(move || {
+                    if probe_flag.load(Ordering::SeqCst) {
+                        desktop_automation::DesktopAutomation::Active(vec![
+                            "agent-desktop-1".to_owned(),
+                        ])
+                    } else {
+                        desktop_automation::DesktopAutomation::Inactive
+                    }
+                }),
+            );
+            Self {
+                controller,
+                presenter,
+                pending,
+                route,
+                clock,
+                automation,
+            }
+        }
+
+        /// Show the read-back `nonce` now, and let Slint run the change
+        /// handlers that showing it triggers (they re-arm at this same
+        /// instant).
+        fn show(&self, nonce: &str) -> mpsc::Receiver<voice_confirm::ReadBackAnswer> {
+            let answers = self.pending.expect_answer(nonce);
+            show_read_back(
+                &self.controller.ui,
+                &self.presenter.shown,
+                nonce.to_owned(),
+                self.route.clone(),
+                "delete the staging database",
+                self.clock.now(),
+            );
+            slint::platform::update_timers_and_animations();
+            answers
+        }
+
+        /// A pointer press on "Run task" now, released `held` later.
+        fn click_run(&self, held: Duration) {
+            self.controller.ui.invoke_read_back_run_pressed();
+            self.clock.advance(held);
+            self.controller.ui.invoke_read_back_run();
+        }
+    }
+
+    fn ran(answers: &mpsc::Receiver<voice_confirm::ReadBackAnswer>) -> Option<String> {
+        answers.try_recv().ok().map(|answer| match answer {
+            voice_confirm::ReadBackAnswer::Run(proof) => format!("run:{:?}", proof.origin()),
+            voice_confirm::ReadBackAnswer::NotAttested(_) => "not-attested".to_owned(),
+            other => format!("{other:?}"),
+        })
+    }
+
+    /// Re-showing a hidden launcher re-arms its confirm view: a read-back
+    /// that stayed pending while the launcher was hidden takes no press
+    /// sooner than `READ_BACK_ARMING_DELAY` after the launcher shows again,
+    /// even though the view itself last changed long before; a press after
+    /// that is taken.
+    /// Falsifying mutation: drop `ui.invoke_read_back_rearm()` from the
+    /// `ShowWindow` arm of `apply_launcher_animation_effect` (the early
+    /// press after the re-show is then taken).
+    #[test]
+    fn re_showing_the_launcher_re_arms_the_confirm_view() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-background-confirm-view-reshow-{}.log",
+            std::process::id()
+        ));
+        let harness = ConfirmViewHarness::new();
+        let answers = harness.show("pending");
+        harness.clock.advance(Duration::from_secs(2));
+        harness.controller.hide().expect("hide the launcher");
+        harness.controller.complete_hide_animation_for_test();
+        let hidden = !harness.controller.is_visible();
+        harness.clock.advance(Duration::from_secs(5));
+        harness.controller.show().expect("show the launcher again");
+        slint::platform::update_timers_and_animations();
+        harness.clock.advance(Duration::from_millis(300));
+        harness.click_run(Duration::from_millis(80));
+        let early_after_reshow = ran(&answers);
+        harness.clock.advance(Duration::from_millis(1_100));
+        harness.click_run(Duration::from_millis(80));
+        let armed_after_reshow = ran(&answers);
+        std::fs::write(
+            &log_path,
+            format!(
+                "hidden={hidden} early_after_reshow={early_after_reshow:?} \
+                 armed_after_reshow={armed_after_reshow:?}\n"
+            ),
+        )
+        .expect("write the test log");
+
+        let log = log_path.display();
+        assert!(hidden, "log={log}");
+        assert_eq!(early_after_reshow, None, "log={log}");
+        assert_eq!(
+            armed_after_reshow.as_deref(),
+            Some("run:Undetermined"),
+            "log={log}"
+        );
+    }
+
+    /// The press handler checks desktop automation too: an armed press that
+    /// began while automation drove the desktop, released after it ended,
+    /// is answered as not attested (the read-back stays pending), never as a
+    /// run; a press that begins afterwards is taken.
+    /// Falsifying mutations: call `run_from_view` with a fresh
+    /// `route.press_started()` taken at release in `read_back_run_clicked`
+    /// instead of the press's own, or ignore `press.held` in
+    /// `ConfirmInputs::attest_view_click` (the first click is then a run).
+    #[test]
+    fn a_press_begun_under_automation_does_not_confirm_in_the_view() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-background-confirm-view-press-automation-{}.log",
+            std::process::id()
+        ));
+        let harness = ConfirmViewHarness::new();
+        let answers = harness.show("pending");
+        harness.clock.advance(Duration::from_secs(2));
+        harness.automation.store(true, Ordering::SeqCst);
+        harness.controller.ui.invoke_read_back_run_pressed();
+        harness.automation.store(false, Ordering::SeqCst);
+        harness.clock.advance(Duration::from_millis(80));
+        harness.controller.ui.invoke_read_back_run();
+        let begun_under_automation = ran(&answers);
+        harness.click_run(Duration::from_millis(80));
+        let after_automation = ran(&answers);
+        std::fs::write(
+            &log_path,
+            format!(
+                "begun_under_automation={begun_under_automation:?} \
+                 after_automation={after_automation:?}\n"
+            ),
+        )
+        .expect("write the test log");
+
+        let log = log_path.display();
+        assert_eq!(
+            begun_under_automation.as_deref(),
+            Some("not-attested"),
+            "log={log}"
+        );
+        assert_eq!(
+            after_automation.as_deref(),
+            Some("run:Undetermined"),
+            "log={log}"
+        );
+    }
+
+    /// N2: the confirm view's "Run task" takes only a press that began
+    /// after the view had shown for `READ_BACK_ARMING_DELAY`, unchanged:
+    /// - a press 0.5 s after showing, released after arming: ignored;
+    /// - a press after arming: taken;
+    /// - a click with no press behind it (an action-only invocation): ignored;
+    /// - a re-show (a new read-back) re-arms: a press 0.5 s later is ignored,
+    ///   one 1.1 s later taken;
+    /// - a re-arm between press and release (the `read-back-rearm` callback,
+    ///   which window focus, move and resize, the button moving, and the
+    ///   window showing or starting to hide call) voids the press: the press
+    ///   stays recorded, but for an arming that is no longer current;
+    /// - a change of what the view shows (a note) re-arms through the
+    ///   view's own `changed` handler.
+    ///
+    /// Under the testing backend the window is no native Wayland client, so
+    /// a taken click is attested `Undetermined`, honestly.
+    /// Falsifying mutations: record `armed` as `true` in
+    /// `read_back_run_pressed` (the early press is taken); compare the
+    /// release time instead of the press time (the early press, released
+    /// after arming, is taken); drop the `arming != shown.arming` check in
+    /// `read_back_run_clicked` (the voided press is taken: `rearm_read_back`
+    /// no longer clears the press, so the arming check is the only thing
+    /// that voids it); answer in `read_back_run_clicked` without a recorded
+    /// press (the press-less click is taken); or drop the `changed
+    /// read-back-note` handler from launcher.slint (the press after the note
+    /// is taken).
+    #[test]
+    fn the_confirm_views_run_task_takes_only_a_press_that_began_armed() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-background-confirm-view-arming-{}.log",
+            std::process::id()
+        ));
+        let harness = ConfirmViewHarness::new();
+        let half = Duration::from_millis(500);
+
+        let first = harness.show("first");
+        harness.clock.advance(half);
+        harness.click_run(Duration::from_secs(1));
+        let early = ran(&first);
+        harness.clock.advance(Duration::from_millis(100));
+        harness.click_run(Duration::from_millis(80));
+        let armed = ran(&first);
+        harness.controller.ui.invoke_read_back_run();
+        let without_press = ran(&first);
+
+        let second = harness.show("second");
+        harness.clock.advance(half);
+        harness.click_run(Duration::from_millis(80));
+        let early_after_reshow = ran(&second);
+        harness.clock.advance(Duration::from_millis(1_100));
+        harness.click_run(Duration::from_millis(80));
+        let armed_after_reshow = ran(&second);
+
+        harness.clock.advance(Duration::from_secs(2));
+        harness.controller.ui.invoke_read_back_run_pressed();
+        harness.controller.ui.invoke_read_back_rearm();
+        harness.controller.ui.invoke_read_back_run();
+        let voided_by_rearm = ran(&second);
+
+        harness.clock.advance(Duration::from_secs(2));
+        harness.controller.ui.set_read_back_note("That click did not count.".into());
+        slint::platform::update_timers_and_animations();
+        harness.clock.advance(half);
+        harness.click_run(Duration::from_millis(80));
+        let after_note = ran(&second);
+        std::fs::write(
+            &log_path,
+            format!(
+                "early={early:?} armed={armed:?} without_press={without_press:?} \
+                 early_after_reshow={early_after_reshow:?} \
+                 armed_after_reshow={armed_after_reshow:?} \
+                 voided_by_rearm={voided_by_rearm:?} after_note={after_note:?}\n"
+            ),
+        )
+        .expect("write the test log");
+
+        let log = log_path.display();
+        assert_eq!(early, None, "log={log}");
+        assert_eq!(armed.as_deref(), Some("run:Undetermined"), "log={log}");
+        assert_eq!(without_press, None, "log={log}");
+        assert_eq!(early_after_reshow, None, "log={log}");
+        assert_eq!(
+            armed_after_reshow.as_deref(),
+            Some("run:Undetermined"),
+            "log={log}"
+        );
+        assert_eq!(voided_by_rearm, None, "log={log}");
+        assert_eq!(after_note, None, "log={log}");
+    }
+
+    /// The launcher's confirm view shows the read-back apart from the
+    /// composer: while it shows, typing and Enter neither change nor send
+    /// the draft; "Cancel" answers the shown read-back once; and closing
+    /// hides the view and stops its buttons answering.
+    /// Falsifying mutations: drop `!root.read-back-visible` from `submit()`
+    /// in launcher.slint (Enter then sends the draft) or from the prompt's
+    /// `read-only` (typing then changes it); route `read-back-cancel` to
+    /// `run_from_view` in `LauncherConfirmPresenter::install`; or keep the
+    /// shown read-back in `read_back_cancel` (`as_ref` for `take`: the second
+    /// cancel is answered too).
+    #[test]
+    fn the_launcher_confirm_view_leaves_the_draft_and_answers_once() {
+        use slint::platform::{Key, WindowEvent};
+
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-background-launcher-confirm-view-{}.log",
+            std::process::id()
+        ));
+        let harness = ConfirmViewHarness::new();
+        let controller = &harness.controller;
+        controller.set_prompt_text_for_test("my draft");
+        let answers = harness.show("first");
+        let view_shown = controller.ui.get_read_back_visible();
+        controller.ui.invoke_focus_prompt_for_test();
+        for key in [SharedString::from("x"), Key::Return.into()] {
+            controller.window().dispatch_event(WindowEvent::KeyPressed { text: key });
+        }
+        let draft = controller.prompt_text_for_test();
+        let submitted = controller.submit_count_for_test();
+        controller.ui.invoke_read_back_cancel();
+        controller.ui.invoke_read_back_cancel();
+        let cancelled = ran(&answers);
+        let again = ran(&answers);
+        set_read_back_view(&controller.ui, None);
+        let view_hidden = !controller.ui.get_read_back_visible();
+        std::fs::write(
+            &log_path,
+            format!(
+                "view_shown={view_shown} draft={draft:?} submitted={submitted} \
+                 cancelled={cancelled:?} again={again:?} view_hidden={view_hidden}\n"
+            ),
+        )
+        .expect("write the test log");
+
+        let log = log_path.display();
+        assert!(view_shown, "log={log}");
+        assert_eq!(draft, "my draft", "log={log}");
+        assert_eq!(submitted, 0, "log={log}");
+        assert_eq!(cancelled.as_deref(), Some("Cancel"), "log={log}");
+        assert_eq!(again, None, "log={log}");
+        assert!(view_hidden, "log={log}");
+    }
+
     #[test]
     fn parses_cli_hotkey_override() {
         let config =
@@ -6052,16 +6757,16 @@ mod tests {
 
         let wav_path = PathBuf::from("/tmp/agent-harbor-idle-contract.wav");
         assert_eq!(
-            audio::idle_voice_handoff_command(&wav_path, Some("Harbor, please")),
+            audio::idle_voice_handoff_command(&wav_path),
             vec![
                 OsString::from("task"),
                 OsString::from("create"),
                 OsString::from("--voice-prompt-file"),
                 wav_path.into_os_string(),
-                OsString::from("--voice-required-leader"),
-                OsString::from("Harbor, please"),
+                OsString::from("--print-voice-prompt"),
             ],
-            "resident idle must only hand WAVs to the short-lived CLI task path; log={}",
+            "resident idle must only hand WAVs to the short-lived CLI transcription path, \
+             which creates no task; log={}",
             log_path.display()
         );
     }

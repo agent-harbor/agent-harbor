@@ -482,8 +482,12 @@ pub struct TaskCreateArgs {
     #[arg(long = "voice-prompt-file", value_name = "FILE")]
     pub voice_prompt_file: Option<PathBuf>,
 
-    /// Require a transcribed voice prompt to start with this leader phrase,
-    /// strip it, and use the remainder as the task prompt.
+    /// Require a transcribed voice prompt to start with this leader phrase
+    /// and strip it. A leader phrase marks ambient speech (what an always-on
+    /// microphone heard), so this only transcribes: it needs
+    /// `--print-voice-prompt`. A task is created from ambient speech only by
+    /// the desktop listener, after a person confirms its read-back on the
+    /// device (specs/Slint-Tier1-Launcher-PRD.md, "Always-On Leader Keyword").
     #[arg(long = "voice-required-leader", value_name = "TEXT")]
     pub voice_required_leader: Option<String>,
 
@@ -1591,6 +1595,8 @@ impl TaskCreateArgs {
         if self.print_voice_prompt {
             return self.print_voice_prompt().await;
         }
+        // Refused before anything is resolved, detached or started.
+        self.refuse_ambient_voice_request()?;
 
         // The session a detached launch registers records its priority before
         // the child runs, so the level is resolved here too (`--priority` >
@@ -3060,9 +3066,29 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// `--voice-required-leader` marks the request as ambient: speech an
+    /// always-on microphone heard, which anyone in the room or a recording
+    /// can produce. The CLI never creates a task from it. The desktop
+    /// listener transcribes with `--print-voice-prompt`, reads the command
+    /// back, and only after a person confirms it on the device runs `ah task
+    /// create --prompt=<read-back text>`, a typed request with the same
+    /// authority as any other.
+    fn refuse_ambient_voice_request(&self) -> Result<()> {
+        if self.voice_required_leader.is_some() && !self.print_voice_prompt {
+            anyhow::bail!(
+                "Error: --voice-required-leader marks an ambient voice request, which \
+                 creates no task: use it with --print-voice-prompt, and create the task \
+                 from the transcript once a person confirms its read-back"
+            );
+        }
+        Ok(())
+    }
+
     /// Get prompt content from --prompt, --prompt-file, --voice-input, or
     /// --voice-prompt-file options
     async fn get_prompt_content(&self) -> Result<Option<String>> {
+        // Every path that turns a voice prompt into a task reads it here.
+        self.refuse_ambient_voice_request()?;
         if let Some(prompt) = &self.prompt {
             Ok(Some(prompt.clone()))
         } else if let Some(file_path) = &self.prompt_file {
@@ -5191,6 +5217,8 @@ fi
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
         args.voice_required_leader = Some("Harbor, please".to_string());
+        // The leader phrase is the always-on handoff, which only transcribes.
+        args.print_voice_prompt = true;
 
         let content = args
             .get_prompt_content()
@@ -5240,15 +5268,15 @@ fi
         fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
             .expect("write task test log");
 
+        // An explicit voice file (no leader phrase): the user's own request.
         let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
             std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
-                "Harbor, please launch the transcribed task",
+                "launch the transcribed task",
             )),
         );
         let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
-        args.voice_required_leader = Some("Harbor, please".to_string());
         args.branch = Some("voice-prompt-launch-test".to_string());
         args.non_interactive = true;
         args.push_to_remote = Some("false".to_string());
@@ -5321,7 +5349,6 @@ fi
         let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
-        args.voice_required_leader = Some("Harbor, please".to_string());
         args.branch = Some("voice-prompt-transcription-failure-test".to_string());
         args.non_interactive = true;
         args.push_to_remote = Some("false".to_string());
@@ -5353,6 +5380,107 @@ fi
                 .len(),
             0,
             "routing must not create a session after transcription failure; log={}",
+            log_path.display()
+        );
+        drop(ah_home_dir);
+    }
+
+    /// The CLI entry refuses an ambient voice request,
+    /// `ah task create --voice-prompt-file <wav> --voice-required-leader
+    /// <phrase>` (the always-on listener's old handoff), without creating a
+    /// session, although the transcript opens with the leader phrase and the
+    /// manager would launch it. Red at e7c6710207, where this invocation
+    /// created the task: it was the always-on listener's handoff. A local
+    /// process gains nothing by invoking the CLI with the ambient flag: the
+    /// only task a voice request yields is the one the listener creates
+    /// after a person confirms its read-back, as a typed `--prompt`.
+    /// Falsifying mutation: drop the `refuse_ambient_voice_request`
+    /// calls from `run` and `get_prompt_content` (the task is then launched
+    /// with the prompt "launch the ambient task").
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn ambient_voice_request_creates_no_task() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let ah_home_dir = reset_ah_home().expect("reset AH_HOME for ambient voice test");
+        let (_temp_home, repo_dir, _remote_dir) =
+            setup_git_repo_integration().expect("setup ambient voice git repo");
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("ambient-voice-request.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
+            .expect("encode ambient voice test WAV");
+        fs::write(&audio_path, wav_data).expect("write ambient voice test WAV");
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "ambient_voice_request_creates_no_task-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
+            .expect("write task test log");
+
+        let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
+            std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
+                "Harbor, please launch the ambient task",
+            )),
+        );
+        let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
+        let audio_arg = audio_path.to_string_lossy().into_owned();
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from([
+                "ah",
+                "task",
+                "create",
+                "voice-ambient-refusal-test",
+                "--voice-prompt-file",
+                audio_arg.as_str(),
+                "--voice-required-leader",
+                "Harbor, please",
+                "--non-interactive",
+                "--push-to-remote",
+                "false",
+                "--yes",
+            ])
+        })
+        .expect("the ambient handoff parses");
+        let args = match cli.command {
+            Some(crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            }) => *args,
+            _ => panic!("expected `ah task create`; log={}", log_path.display()),
+        };
+
+        let err = args
+            .run(
+                None,
+                Some(repo_dir.path().to_string_lossy().to_string()),
+                crate::tui::FsSnapshotsType::Disable,
+                false,
+            )
+            .await
+            .expect_err("an ambient voice request must not create a task");
+        let message = format!("{err:#}");
+        let record = format!("audio_path={}\nerror={message}\n", audio_path.display());
+        fs::write(&log_path, record).expect("write task test log");
+        assert!(
+            message.contains("--voice-required-leader marks an ambient voice request"),
+            "unexpected refusal: {message}; log={}",
+            log_path.display()
+        );
+        let db = open_task_tracking_database_for_test().await;
+        let tenant = ah_local_db::TenantContext::default();
+        assert_eq!(
+            ah_local_db::SessionStore::new(db.pool(), &tenant)
+                .list()
+                .await
+                .expect("list sessions after the ambient refusal")
+                .len(),
+            0,
+            "an ambient voice request created a session; log={}",
             log_path.display()
         );
         drop(ah_home_dir);
@@ -5410,6 +5538,8 @@ kind = "fixture"
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
         args.voice_required_leader = Some("Harbor, please".to_string());
+        // The leader phrase is the always-on handoff, which only transcribes.
+        args.print_voice_prompt = true;
 
         let prompt_content = args
             .get_prompt_content()

@@ -26,6 +26,10 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::{debug, error, info};
 
 #[cfg(unix)]
+mod containment;
+#[cfg(unix)]
+mod elevation;
+#[cfg(unix)]
 mod fuse_manager;
 #[cfg(unix)]
 mod helper_bin;

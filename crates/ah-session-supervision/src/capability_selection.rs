@@ -29,7 +29,8 @@
 use ah_domain_types::AgentSoftware;
 use ah_local_db::SessionObligation;
 use ah_recovery_capability::{
-    Backend, CompatibleMigration, ProbeOutcome, RecoverySelection, Refusal, Registry, registry,
+    Backend, CompatibleMigration, DiscoveryMethod, IdFormat, ProbeOutcome, RecoverySelection,
+    Refusal, Registry, registry,
 };
 
 /// The integration kind a native CLI launch records.
@@ -79,6 +80,29 @@ pub struct AdmissionCapability {
     pub agent_executable_digest: Option<String>,
     /// Why selection was refused, when it was.
     pub refusal: Option<Refusal>,
+    /// The launch option with which the selected entry lets AH fix the
+    /// agent's native session id (`DiscoveryMethod::FixedAtLaunch`, section
+    /// 6; Claude Code's `--session-id`), when the entry declares one and the
+    /// id it accepts is a UUID AH can choose. `None` when selection was
+    /// refused: no entry was selected, so no entry's option applies (SS-17).
+    pub fixed_session_id_option: Option<String>,
+}
+
+/// A native session id the launch fixes itself (SS-17): `id`, a fresh UUID
+/// the daemon chose, passed to the agent as `option id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedNativeSessionId {
+    /// The entry's fixed-id launch option (`--session-id`).
+    pub option: String,
+    /// The chosen id, a hyphenated lowercase UUID.
+    pub id: String,
+}
+
+impl FixedNativeSessionId {
+    /// The agent arguments that pass the id: `[option, id]`.
+    pub fn agent_arguments(&self) -> [String; 2] {
+        [self.option.clone(), self.id.clone()]
+    }
 }
 
 impl AdmissionCapability {
@@ -92,6 +116,28 @@ impl AdmissionCapability {
             settings.push((AGENT_EXECUTABLE_SETTING.to_string(), digest.clone()));
         }
         settings
+    }
+
+    /// A fresh native session id for this launch to fix and record before
+    /// its spawn (SS-17, "Chosen by the daemon"), with the option that
+    /// passes it; `None` when the selected entry declares no fixed-id launch
+    /// option, or nothing was selected. Each call chooses a new id: a launch
+    /// calls it once and records the result before anything uses it.
+    pub fn choose_native_session_id(&self) -> Option<FixedNativeSessionId> {
+        self.fixed_session_id_option.as_ref().map(|option| FixedNativeSessionId {
+            option: option.clone(),
+            id: uuid::Uuid::new_v4().hyphenated().to_string(),
+        })
+    }
+}
+
+/// The fixed-id launch option `entry` declares, when the id it accepts is a
+/// UUID (the only format a daemon can choose an id in without the vendor's
+/// own rules; every entry with such an option today takes one).
+fn fixed_session_id_option(entry: &ah_recovery_capability::RecoveryCapability) -> Option<String> {
+    match (&entry.identity.discovery, &entry.identity.format) {
+        (DiscoveryMethod::FixedAtLaunch { flag }, IdFormat::Uuid) => Some(flag.clone()),
+        _ => None,
     }
 }
 
@@ -130,6 +176,7 @@ pub fn admission_capability(
             selection: SELECTED.to_string(),
             agent_executable_digest: Some(selection.executable_digest),
             refusal: None,
+            fixed_session_id_option: fixed_session_id_option(selection.capability),
         },
         Err(refusal) => AdmissionCapability {
             capability_revision: classified.revision_id(),
@@ -137,6 +184,7 @@ pub fn admission_capability(
             selection: format!("refused:{}", refusal_tag(&refusal)),
             agent_executable_digest: probed_digest,
             refusal: Some(refusal),
+            fixed_session_id_option: None,
         },
     })
 }
@@ -237,6 +285,46 @@ mod tests {
         assert_eq!(decided.selection, "selected");
         assert_eq!(decided.agent_executable_digest.as_deref(), Some(DIGEST));
         assert!(decided.refusal.is_none());
+    }
+
+    #[test]
+    fn a_selected_entry_with_a_fixed_id_option_chooses_a_fresh_uuid() {
+        let decided = admission_capability(
+            AgentSoftware::Claude,
+            Backend::NativeCli,
+            Ok(&probe("2.1.312")),
+            "latest",
+        )
+        .expect("claude is classified");
+        assert_eq!(
+            decided.fixed_session_id_option.as_deref(),
+            Some("--session-id")
+        );
+        let first = decided.choose_native_session_id().expect("claude fixes its id");
+        let second = decided.choose_native_session_id().expect("claude fixes its id");
+        assert_eq!(first.option, "--session-id");
+        let parsed = uuid::Uuid::parse_str(&first.id).expect("a UUID");
+        assert_eq!(
+            parsed.hyphenated().to_string(),
+            first.id,
+            "canonical spelling"
+        );
+        assert_ne!(first.id, second.id, "each launch chooses its own id");
+        assert_eq!(
+            first.agent_arguments(),
+            ["--session-id".to_string(), first.id.clone()]
+        );
+
+        // Nothing selected, nothing fixed: a refused selection names no entry.
+        let refused = admission_capability(
+            AgentSoftware::Claude,
+            Backend::NativeCli,
+            Ok(&probe("2.1.313")),
+            "latest",
+        )
+        .expect("claude is classified");
+        assert!(refused.fixed_session_id_option.is_none());
+        assert!(refused.choose_native_session_id().is_none());
     }
 
     #[test]

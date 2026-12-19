@@ -240,6 +240,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // The per-user daemon serves no metrics; a hub does
         // (`ah server start --metrics-listen`).
         metrics_listen: None,
+        // The per-user daemon reports its build at `GET /metrics` on its
+        // REST listener, for a collector on the same host.
+        build_info_component: Some("daemon"),
     };
 
     run_unified_server(config).await
@@ -437,6 +440,8 @@ pub(super) struct HostManagerSettings {
     pub claims: ah_rest_server::inbox_claims::InboxClaims,
     /// `manager.account`.
     pub account: Option<String>,
+    /// `manager.model-fallback` (`true` when unset or malformed).
+    pub model_fallback: bool,
     /// `manager.executor`.
     pub executor: Option<String>,
     /// `manager.acp-command`.
@@ -508,6 +513,7 @@ fn manager_from_host_config(
                 agent: Err(ManagerAgentUnresolved::Unreadable(error)),
                 claims: InboxClaims::default(),
                 account: None,
+                model_fallback: true,
                 executor: None,
                 acp_command: None,
                 agent_ui_style: Default::default(),
@@ -551,6 +557,14 @@ fn manager_from_host_config(
             warn!(error = %format!("{err:#}"), "manager.account: no account is named");
             None
         });
+    let model_fallback = crate::manager_session_agent::layered_model_fallback(&config.provenance)
+        .unwrap_or_else(|err| {
+            warn!(
+                error = %format!("{err:#}"),
+                "manager.model-fallback: Claude Code keeps its model fallback"
+            );
+            true
+        });
     let executor = crate::manager_session_agent::layered_manager_executor(&config.provenance)
         .unwrap_or_else(|err| {
             warn!(error = %format!("{err:#}"), "manager.executor: no executor is named");
@@ -588,6 +602,7 @@ fn manager_from_host_config(
         agent,
         claims,
         account,
+        model_fallback,
         executor,
         acp_command,
         agent_ui_style,
@@ -750,6 +765,7 @@ mod manager_config_tests {
             crate::manager_session_agent::MANAGER_MODEL_ENV_VAR,
             crate::manager_session_agent::MANAGER_CLAIM_LIFETIME_ENV_VAR,
             crate::manager_session_agent::MANAGER_ACCOUNT_ENV_VAR,
+            crate::manager_session_agent::MANAGER_MODEL_FALLBACK_ENV_VAR,
             crate::manager_session_agent::MANAGER_EXECUTOR_ENV_VAR,
             crate::manager_session_agent::MANAGER_ACP_COMMAND_ENV_VAR,
             crate::manager_session_agent::MANAGER_EVENT_FORKING_TTL_ENV_VAR,
@@ -783,6 +799,7 @@ mod manager_config_tests {
             agent,
             claims,
             account,
+            model_fallback: _,
             executor,
             acp_command,
             agent_ui_style,

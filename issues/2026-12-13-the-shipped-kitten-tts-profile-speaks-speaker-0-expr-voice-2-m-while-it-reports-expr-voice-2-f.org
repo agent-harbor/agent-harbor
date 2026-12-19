@@ -1,0 +1,68 @@
+#+TITLE: The shipped Kitten TTS profile speaks speaker 0, =expr-voice-2-m=, while it reports =expr-voice-2-f=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 63d971ac23
+  :area: configs/voice/local-models.toml, crates/ah-voice/src/sherpa_onnx_tts.rs
+  :END:
+
+* Observed
+
+  =configs/voice/local-models.toml= declares the =kitten= TTS profile with
+  =voice = "expr-voice-2-f"= and =speaker_id = 0=. The model it names,
+  =model.int8.onnx= of the sherpa-onnx =tts-models= archive
+  =kitten-nano-en-v0_8-int8.tar.bz2= (the archive the provisioning script
+  pins, SHA-256 =6fa5be852612ce761094ba74ee6123b4fc4acfefa79bf64dc63acae4a83af2fd=),
+  declares in its ONNX metadata:
+
+  : n_speakers=8
+  : speaker2id=expr-voice-2-m->0,expr-voice-2-f->1,expr-voice-3-m->2,expr-voice-3-f->3,expr-voice-4-m->4,expr-voice-4-f->5,expr-voice-5-m->6,expr-voice-5-f->7
+
+  An explicit =speaker_id= wins over the voice name
+  (=SherpaOnnxTtsOptions::from_backend_definition=), so the profile reports
+  =expr-voice-2-f= (=capabilities().voices=) and synthesizes speaker 0, the
+  male =expr-voice-2-m=. A Kitten backend with no voice configured gets the
+  same pair from the code default: voice =expr-voice-2-f=, and, since no
+  Kitten voice name resolves, speaker 0.
+
+  This is the Kitten instance of the defect fixed for Kokoro in 63d971ac23,
+  where the profile reported =af_heart= and spoke the v1.1 speaker 3,
+  =zf_001=.
+
+* Expected
+
+  Not specified for Kitten. Proposed: as for Kokoro
+  (=docs/Voice-Local-Models.md= § Kokoro Voices), a profile's =voice= and
+  =speaker_id= name the same speaker of its model. For this model,
+  =expr-voice-2-f= is speaker 1. If the male voice was the intent, the
+  voice is =expr-voice-2-m=.
+
+* Evidence
+
+  Measured on 2026-12-13 in a cloud session:
+
+  : curl -sSL -o kitten.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_8-int8.tar.bz2
+  : sha256sum kitten.tar.bz2    # 6fa5be85..., the pinned hash
+  : tar -xjf kitten.tar.bz2 kitten-nano-en-v0_8-int8/model.int8.onnx
+
+  then read the =metadata_props= (ModelProto field 14) of =model.int8.onnx=
+  with any ONNX reader, for example =onnx.load(path).metadata_props=. The
+  same metadata gives =speaker_names= in that order and
+  =model_url=https://huggingface.co/KittenML/kitten-tts-nano-0.8-int8=.
+
+* Suggested direction
+
+  Give KittenTTS a per-model speaker table like
+  =crates/ah-voice/src/kokoro_speakers.rs=, so a Kitten voice name resolves
+  to its speaker ID. Then extend the shipped-config check in
+  =crates/ah-voice/tests/kokoro_speaker_map.rs= to the Kitten profile and
+  fix the config's =speaker_id=.
+
+* Related
+
+  - 63d971ac23 =fix(ah-voice): key the Kokoro speaker map by model release=
+    fixes the Kokoro instance.
+  - =issues/2026-12-13-a-sherpa-onnx-tts-model-directory-resolves-to-model-onnx-which-the-shipped-int8-archives-do-not-contain.org=:
+    the same profile cannot load its model at all yet.

@@ -35,6 +35,9 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent's own login expired, which ended its turn; the item goes to
+    /// credential rotation (NI-AREQ3). The agent is stopped.
+    LoginExpired,
     /// The agent waits on a person's approval of an irreversible outward step.
     ApprovalRequest,
     /// The agent asked for feedback and keeps working.
@@ -63,11 +66,12 @@ pub enum InboxItemKind {
 
 impl InboxItemKind {
     /// Every kind, in the table's order.
-    pub const ALL: [InboxItemKind; 12] = [
+    pub const ALL: [InboxItemKind; 13] = [
         InboxItemKind::BlockedQuestion,
         InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest,
+        InboxItemKind::LoginExpired,
         InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired,
@@ -111,6 +115,7 @@ impl InboxItemKind {
             InboxItemKind::EndedTurn => "ended_turn",
             InboxItemKind::PermissionGate => "permission_gate",
             InboxItemKind::LoginRequest => "login_request",
+            InboxItemKind::LoginExpired => "login_expired",
             InboxItemKind::ApprovalRequest => "approval_request",
             InboxItemKind::AsyncFeedback => "async_feedback",
             InboxItemKind::BudgetApprovalRequired => "budget_approval_required",
@@ -141,6 +146,11 @@ pub struct InboxCandidate {
     /// The session's warmth estimate, stake included; `None` when nothing
     /// was observed to estimate from.
     pub warmth: Option<CacheWarmth>,
+    /// A question a running agent is blocked on now (a `blocked_question`
+    /// whose agent process is live). Such items come before every other item,
+    /// whatever their level: answering one unblocks a running agent
+    /// (`specs/Inbox-Prioritization.md` § "Live blocking questions").
+    pub live_blocking: bool,
 }
 
 /// The selector's options (`specs/Inbox-Prioritization.md`
@@ -403,7 +413,7 @@ fn stake_key(item: &RankedItem) -> (u64, u64) {
     }
 }
 
-/// The selector's order (crate docs, rules 2 to 6), then the item id so the
+/// The selector's order (crate docs, rules 0 and 2 to 6), then the item id so the
 /// order is total and independent of the input order.
 fn order(a: &RankedItem, b: &RankedItem) -> Ordering {
     // An open-ended boost sorts after every timed one.
@@ -411,8 +421,10 @@ fn order(a: &RankedItem, b: &RankedItem) -> Ordering {
         let deadline = item.boost_deadline();
         (deadline.is_none(), deadline)
     };
-    b.effective_priority
-        .cmp(&a.effective_priority)
+    b.candidate
+        .live_blocking
+        .cmp(&a.candidate.live_blocking)
+        .then_with(|| b.effective_priority.cmp(&a.effective_priority))
         .then_with(|| b.boosted().cmp(&a.boosted()))
         .then_with(|| {
             if a.boosted() && b.boosted() {

@@ -2611,6 +2611,142 @@ fn with_the_app_bundle_installed_a_registration_never_names_another_build() {
     assert_eq!(registered_program(&fixture), bundle, "{}", log.hint());
 }
 
+fn registered_ah_bin(fixture: &Fixture) -> Option<String> {
+    let plist = fs::read_to_string(fixture.paths.macos_plist_path(&DAEMON_APP)).expect("plist");
+    ah_core::resident::autostart::parse_macos_plist_environment(&plist)
+        .into_iter()
+        .find(|(key, _)| key == "AH_BIN")
+        .map(|(_, value)| value)
+}
+
+/// The registration a process launched through another `ah` writes while the
+/// app bundle is installed: the process identifies by that launcher (its
+/// `AH_BIN`, `specs/Live-Upgrades.md` § Daemon identity), so the spec's
+/// program and its captured `AH_BIN` both name the launcher, here a shell
+/// wrapper standing in for a Homebrew `ah` script that execs other builds.
+fn launcher_spec(fixture: &Fixture, launcher: &Path) -> AutostartSpec {
+    AutostartSpec::new(DAEMON_APP, launcher)
+        .with_args(["server", "start", "--no-access-point-loop"])
+        .with_environment([
+            (
+                "AH_HOME",
+                fixture.root.join("ah-home").display().to_string(),
+            ),
+            ("AH_BIN", launcher.display().to_string()),
+        ])
+}
+
+/// With the app bundle installed, a registration that names the bundle's
+/// daemon binary carries no `AH_BIN` that names another program. The
+/// launchd-started daemon identifies itself by `AH_BIN` when it is set
+/// (`specs/Live-Upgrades.md` § Daemon identity (LU-M1)) and launches its
+/// sessions with it, so a registration whose program is the bundle but whose
+/// `AH_BIN` names the launcher of the process that wrote it would start a
+/// bundle daemon that publishes the launcher as its identity. Clients then
+/// do not recognise the bundle's daemon and replace it (observed on m4,
+/// 2026-12-11, issue
+/// `2026-12-11-a-bundle-daemon-registered-from-a-wrapped-ah-publishes-the-wrapper-as-its-identity-so-clients-replace-it`).
+/// Covers `enable` (the CLI and the daemon's self-heal), the launchd start
+/// of a client, and the rewrite of a registration that already carries the
+/// foreign `AH_BIN`.
+#[test]
+fn a_bundle_registration_never_carries_an_ah_bin_naming_another_program() {
+    let mut log =
+        TestLog::create("a_bundle_registration_never_carries_an_ah_bin_naming_another_program");
+    let mut fixture = Fixture::new();
+    let apps = fixture.root.join("Applications");
+    let bundle = install_app_bundle(&apps);
+    fixture.paths = fixture.paths.clone().with_macos_app_bundle_dirs(vec![apps]);
+    let launcher = fixture.root.join("homebrew").join("bin").join("ah");
+    fs::create_dir_all(launcher.parent().expect("parent")).expect("launcher dir");
+    fs::write(&launcher, b"#!/bin/sh\nexec \"$AH_DOGFOOD_BUILD\" \"$@\"\n").expect("launcher");
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    let bundle_text = bundle.display().to_string();
+
+    // `enable` from the wrapped process.
+    let outcome = engine
+        .enable(&launcher_spec(&fixture, &launcher).with_start_now(false))
+        .expect("enable");
+    log.record(format!("enable: {outcome:?}"));
+    assert_eq!(registered_program(&fixture), bundle, "{}", log.hint());
+    assert_eq!(
+        registered_ah_bin(&fixture).as_deref(),
+        Some(bundle_text.as_str()),
+        "the registration's AH_BIN must name the program it starts; {}",
+        log.hint()
+    );
+
+    // A registration written earlier with the launcher's AH_BIN beside the
+    // bundle program is stale, and a launchd start rewrites it.
+    let plist_path = fixture.paths.macos_plist_path(&DAEMON_APP);
+    let plist = fs::read_to_string(&plist_path).expect("plist");
+    let entry = |value: &str| format!("<key>AH_BIN</key>\n\t\t<string>{value}</string>");
+    assert!(
+        plist.contains(&entry(&bundle_text)),
+        "{plist}; {}",
+        log.hint()
+    );
+    fs::write(
+        &plist_path,
+        plist.replace(
+            &entry(&bundle_text),
+            &entry(&launcher.display().to_string()),
+        ),
+    )
+    .expect("write foreign plist");
+    log.record(format!(
+        "planted: {}",
+        fs::read_to_string(&plist_path).expect("plist")
+    ));
+    assert_eq!(
+        registered_ah_bin(&fixture),
+        Some(launcher.display().to_string()),
+        "the planted registration names the launcher; {}",
+        log.hint()
+    );
+    engine.macos_start_now(&launcher_spec(&fixture, &launcher)).expect("start");
+    log.record(format!(
+        "after start: {}",
+        fs::read_to_string(&plist_path).expect("plist")
+    ));
+    assert_eq!(registered_program(&fixture), bundle, "{}", log.hint());
+    assert_eq!(
+        registered_ah_bin(&fixture).as_deref(),
+        Some(bundle_text.as_str()),
+        "{}",
+        log.hint()
+    );
+
+    // A spec that sets no AH_BIN registers none: the daemon then identifies
+    // by the executable launchd runs, the bundle's.
+    engine.enable(&fixture.spec().with_start_now(false)).expect("enable");
+    assert_eq!(registered_program(&fixture), bundle, "{}", log.hint());
+    assert_eq!(registered_ah_bin(&fixture), None, "{}", log.hint());
+
+    // A spec whose program already is the bundle's daemon binary (a process
+    // of the bundle that inherited the launcher's AH_BIN) is kept with an
+    // AH_BIN naming that binary too.
+    let (kept, note) = engine.keep_app_bundle(
+        &AutostartSpec::new(DAEMON_APP, &bundle)
+            .with_environment([("AH_BIN", launcher.display().to_string())]),
+    );
+    assert_eq!(note, None, "{}", log.hint());
+    assert_eq!(kept.program, bundle, "{}", log.hint());
+    assert_eq!(
+        kept.environment,
+        vec![("AH_BIN".to_owned(), bundle_text.clone())],
+        "{}",
+        log.hint()
+    );
+}
+
 /// With no app bundle installed there is nothing to displace: the
 /// registration names the build that asks (a Nix-store or activation-store
 /// `ah`), so the daemon is still started through launchd.

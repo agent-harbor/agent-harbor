@@ -19,6 +19,9 @@
 //!   replaces it.
 //! - **Subscribing names the surface.** `GET /voice/rings/events?surface=<id>`
 //!   refreshes that surface's last-seen time.
+//! - **A surface is online while a page subscribes as it.** The listing's
+//!   `online` is true while a ring stream named for the surface is open, and
+//!   false once the last one closes.
 //! - **A malformed declaration is refused** (`422`): a kind, screen or input
 //!   outside the spec's lists, an empty label, a body naming another id.
 //!
@@ -299,6 +302,66 @@ async fn vcp_1i_subscribing_refreshes_when_the_surface_was_last_seen() {
         "subscribing refreshed it: {before} -> {after}"
     );
     drop(stream);
+}
+
+/// Polls the listing until surface `id`'s `online` is `expected`, and says
+/// whether it got there. A closed connection reaches the hub when the server
+/// next reads or writes it; 20 s covers the stream's 15 s keep-alive, the
+/// latest it writes.
+async fn wait_online(hub: &Hub, id: &str, expected: bool, log: &mut TestLog) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if hub.surface(id, log).await["online"] == expected {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn vcp_m1k_a_surface_is_online_while_a_page_subscribes_as_it() {
+    let mut log = TestLog::new("online");
+    let hub = Hub::start().await;
+    for id in ["tv-1", "desk-1"] {
+        let (status, body) =
+            hub.put(&format!("/voice/surfaces/{id}"), living_room_tv(), &mut log).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(
+        hub.surface("tv-1", &mut log).await["online"],
+        false,
+        "no page is subscribed as it yet"
+    );
+    let subscribe =
+        |id: &str| hub.client.get(hub.url(&format!("/voice/rings/events?surface={id}"))).send();
+    let first = subscribe("tv-1").await.expect("stream");
+    assert_eq!(first.status(), StatusCode::OK);
+    assert!(
+        wait_online(&hub, "tv-1", true, &mut log).await,
+        "a page is subscribed as tv-1"
+    );
+    assert_eq!(
+        hub.surface("desk-1", &mut log).await["online"],
+        false,
+        "only the surface subscribed as is online"
+    );
+    let second = subscribe("tv-1").await.expect("stream");
+    assert_eq!(second.status(), StatusCode::OK);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        hub.surface("tv-1", &mut log).await["online"],
+        true,
+        "a second page is still subscribed"
+    );
+    drop(second);
+    assert!(
+        wait_online(&hub, "tv-1", false, &mut log).await,
+        "the last page closed"
+    );
 }
 
 #[tokio::test]

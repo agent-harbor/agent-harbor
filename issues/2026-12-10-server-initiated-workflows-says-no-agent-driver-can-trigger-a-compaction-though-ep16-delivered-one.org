@@ -1,0 +1,59 @@
+#+TITLE: Server-Initiated-Workflows.md says no agent driver can trigger a compaction with instructions, though EP16 delivered one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Server-Initiated-Workflows.md, crates/ah-agents/src/agent_compaction/ (trigger_compaction)
+  :spec: =specs/Server-Initiated-Workflows.md= "Persistent Agents"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =ah_agents::agent_compaction= exists. =trigger_compaction=
+  (=crates/ah-agents/src/agent_compaction/trigger.rs:158@421bab188b=) types an
+  agent's compaction command into its terminal. It passes the given
+  =instructions= where the agent takes them, which for Claude Code is
+  =/compact <instructions>=. The rest of the module is a per-agent capability
+  matrix (=capability.rs=), launch hooks (=launch.rs=) and an observer
+  (=observer.rs=).
+
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= EP16 ("Per-agent
+  compaction trigger and observer") is =completed= with every deliverable
+  ticked and its four verification tests =passing=. =specs/Persistent-Agents.md=
+  ("Bounding an Accumulating Agent: Compaction", lines 402-413@421bab188b)
+  already records the per-agent results.
+
+* Expected
+  =specs/Server-Initiated-Workflows.md:204-206@421bab188b= ("Persistent
+  Agents") still lists this as an unmet prerequisite: "**Prerequisite:** a
+  per-agent compaction trigger that carries instructions (...), which no agent
+  driver has today." The paragraph just above it (lines 196-202) records the
+  delivered EP17 feed the same way. This one should say EP16 delivered the
+  trigger and observer, and that Gemini CLI, and Codex on a remote-compaction
+  provider, carry no instructions.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading:
+  =git grep -n "pub async fn trigger_compaction" origin/agents -- crates/ah-agents=
+  finds =trigger.rs:158=. The EP16 entry in
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= reads
+  =:status: completed=. The sentence came in with =211d6451a9= (2026-10-11),
+  before EP16 landed.
+
+* Related
+  None found. Searched =issues/= and the audit-claim ledger for "compaction
+  trigger" and "no agent driver".
+
+* Confirmation
+  Not yet confirmed. A doc check: fail while
+  =specs/Server-Initiated-Workflows.md= still says "which no agent driver has
+  today" and =trigger_compaction= exists in =crates/ah-agents= with EP16
+  =completed=. Control: the EP17 paragraph just above (lines 196-202) and
+  =specs/Persistent-Agents.md= lines 402-413 already record their delivered
+  work, and pass the same check.

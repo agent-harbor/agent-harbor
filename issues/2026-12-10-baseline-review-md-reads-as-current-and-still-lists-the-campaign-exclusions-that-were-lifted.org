@@ -1,0 +1,61 @@
+#+TITLE: baseline-review.md reads as current and still lists the campaign exclusions that were lifted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/baseline-review.md= (spec text); =specs/Design-System/WebUI/campaign-results.md=; checked against =webui/app/src/app.css= (=@font-face=)
+  :spec: =specs/Design-System/WebUI/baseline-review.md= (§ Excluded from fixes in this campaign, § Captures); =specs/Design-System/WebUI/campaign-results.md= (round table)
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  baseline-review.md is the design review of the captures taken at =3d3a0e55ca= on 2026-11-23
+  (=specs/Design-System/WebUI/baseline-review.md:17-19@70a2eb2cae=). It has no line saying that it is
+  a historical snapshot or pointing to campaign-results.md for the outcome, and it states
+  pre-campaign defects in the present tense. Two examples:
+
+  - [ ] *The exclusions* (=baseline-review.md:35-40=): "=feed=, =states-feed= …, =states-top-bar= … and
+    =states-workspace-index= are reviewed here, but the fixes are routed to the teams changing them."
+    campaign-results.md's round table (=specs/Design-System/WebUI/campaign-results.md:52-55@70a2eb2cae=)
+    shows all four "joined later (exclusion lifted)" and rated in rounds R1 to R4.
+  - [ ] *Capture defects* (=baseline-review.md:52-53=): "Manrope is bundled … but no =@font-face= loads it,
+    so every capture (and the app) renders a fallback sans." =webui/app/src/app.css:36-42= now loads
+    Manrope with =@font-face=.
+
+  Of the review's 15 cross-cutting problems (=:81-128=), all but one (text below 10 px, problem 10)
+  are resolved at this commit, yet the file reads as if they were open.
+
+  Severity: low. Spec text; a reader takes a dated snapshot for the current
+  state.
+
+* Expected
+
+  A one-line status under the title, for example: "Historical snapshot at =3d3a0e55ca=
+  (2026-11-23). The outcome is in [[file:campaign-results.md][campaign-results.md]]; the exclusions
+  below were lifted during the campaign." The exclusions section says they were lifted.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-six-webui-components-still-set-9px-text-that-wui-hf-2-says-is-gone.org=
+    (audit ah-ds-a: cross-cutting problem 10, still open).
+  - =issues/2026-12-10-campaign-results-open-items-still-list-fb-8-pop-29-and-deliverable-counts-as-unbuilt.org=
+    (audit ah-ds-a).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

@@ -1,0 +1,94 @@
+#+TITLE: Review plans say `ah review`'s flags resolve through the configuration chain, but they have no keys, and their clap defaults (and AH_AGENT) would override every plan entry
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: crates/ah-cli/src/review/mod.rs (ReviewCommonArgs), crates/ah-cli/src/review/dispatch.rs (forward_common_flags), crates/ah-cli/src/implement.rs (AGENT_ENV)
+  :spec: specs/Code-Review-Agents/Review-Plans.md § What exists today, and stays the source of truth; § Stages ("Flags are shorthands, not a second system")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  Review-Plans.md:46-52@70a2eb2ca: "How a review runs is already set by these
+  layers, resolved through the standard chain of Configuration.md (flag, then
+  environment, then configuration scopes): the `ah review` flags (`--reviewers`,
+  `--agent`, `--model`, ..., `--loop`, `--merge-policy`, `--push-policy`,
+  `--fs-snapshots`, `--home-isolation`, `--detach`)".
+
+  In the code, none of `--reviewers`, `--model`, `--working-copy`, `--jobs`,
+  `--loop`, `--merge-policy`, `--push-policy`, `--fs-snapshots` or
+  `--home-isolation` has an environment variable or configuration key: they
+  are plain clap args on =ReviewCommonArgs= (crates/ah-cli/src/review/mod.rs:349,
+  523, 534, 543, 553, 557, 563, 614), and specs/config.schema.expected.json
+  and specs/configuration-keys-inventory.md define no `[review]` key for them
+  (only `[[review_agents]]` per-role Extensions, inventory line 257-259). The
+  exceptions are `--detach` (=agents.detach=, mod.rs:640-664), `--slow-threshold`
+  (=notifications.slow-threshold=, mod.rs:628-639), `--accounts-strategy`
+  (accounts config) and `--agent` (hidden env =AH_AGENT=, mod.rs:442).
+
+  Several of these flags carry clap defaults, so an unset flag is
+  indistinguishable from a set one -- the file says so itself for
+  `--slow-threshold`: "a clap-supplied default is indistinguishable from an
+  explicit override" (mod.rs:633-636). =--agent= (=default_value = "claude"=,
+  env =AH_AGENT=, mod.rs:442), =--merge-policy= (:534), =--push-policy= (:543),
+  =--fs-snapshots= (:557), =--home-isolation= (:563) and =--loop= (:614) all
+  have one, and =forward_common_flags= always passes them to the loop, where
+  Review-Plans puts plan execution: =args.push(format!("--agent={}", ...))=
+  (crates/ah-cli/src/review/dispatch.rs:761), =--merge-policy= (:802-805),
+  =--fs-snapshots= (:813-816), =--home-isolation= (:817-820), =--loop= (:827).
+
+  =AH_AGENT= is exported by every agentic supervisor to its children
+  (crates/ah-cli/src/implement.rs:932-938 =AGENT_ENV=; crates/ah-cli/src/spec.rs:5986
+  =cmd.env("AH_AGENT", agent)=).
+
+  Severity: medium. The "what exists today" section misstates the current
+  state, and the plan override rule, built as written on today's flags, would
+  silently force one agent/loop/merge policy onto every entry of every plan.
+
+* Expected
+
+  Review-Plans.md:110-112: "With a plan, a flag that is also set in the plan
+  overrides the plan for every entry". Applied to today's flags as written,
+  every plan run gets `--agent claude` (or the campaign's =AH_AGENT=) and
+  `--loop smart` "set", which overrides every entry's `agent`/`contestant` --
+  defeating the per-entry contestants Review-Plans.md:170-173 and
+  Review-Bench/Contestants.md:28-37 rely on.
+
+  Not specified how "set" is decided. Proposed: (1) correct § What exists
+  today: the review flags are command-line only, except the four named above;
+  (2) state that the plan override rule counts only flags present on the
+  command line (not clap defaults, not =AH_AGENT=), and that =AH_AGENT= is a
+  default below a plan entry's own `agent`; (3) make the affected
+  =ReviewCommonArgs= fields =Option= (as `--slow-threshold` already is) and
+  forward them only when given. If `[review]` configuration keys for these
+  flags are intended ("the configuration AH already has for reviews",
+  Review-Plans.md:26-27), name them in Configuration.md.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show origin/agents:specs/Code-Review-Agents/Review-Plans.md | sed -n 42,59p;107,114p=
+  - =git show origin/agents:crates/ah-cli/src/review/mod.rs | sed -n 440,446p;520,565p;610,640p=
+  - =git show origin/agents:crates/ah-cli/src/review/dispatch.rs | sed -n 755,830p=
+  - =git grep -n review origin/agents -- specs/config.schema.expected.json= (no review keys
+    besides Antigravity's artifact-review)
+
+* Related
+
+  - specs/Review-Bench/Current-State.md:40-52 (same "already configurable" framing)
+  - specs/CLI/review-bench.md:20-30 (--plan, --coordination override rule)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (once plans exist): a plan whose entries pin
+    =codex:...= and =claude:...= contestants, run with no `--agent` and with
+    =AH_AGENT=claude= in the environment; assert the recorded plan keeps both
+    agents.

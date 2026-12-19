@@ -31,7 +31,7 @@
     - [ ] =inbound_agent_policies= and =inbound_session_audit= tables (Postgres + SQLite migrations)
     - [ ] =inbound-agent-policy-template.schema.json= under specs/Schemas/
     - [ ] =[[inbound_policy]]= TOML config entries for local/self-hosted mode, merged per Configuration.md precedence
-    - [ ] Built-in policies (=quarantine=, =bound-conversation=, =trusted-task=) seeded and non-deletable
+    - [ ] The five built-in policies of Inbound-Agent-Policies.md § "The built-ins' values" seeded and non-deletable, =quarantine= and =voice-ambient= only strengthened
     - [ ] Policy CRUD in ah-core with version bumps on edit
 
 *** Verification
@@ -39,7 +39,7 @@
       description: Template JSON validates against the published schema; invalid sandbox profile names and delivery-rights values are rejected
       status: pending
     - test_name: inbound_policy_builtin_seed_and_protect
-      description: Built-in policies exist for a fresh tenant; deleting quarantine fails; strengthening it succeeds and bumps version
+      description: Built-in policies exist for a fresh organization; deleting quarantine fails; strengthening it succeeds and bumps version; weakening it fails
       status: pending
 
 ** M1: Policy Resolution in the Inbound Pipeline

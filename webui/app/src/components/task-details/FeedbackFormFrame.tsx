@@ -15,6 +15,11 @@
  * least), the page then scrolls inside it and the kit keeps its submit row
  * at the frame's bottom edge (feedback.md FB-28). Full screen (`fit`) it is
  * laid out at its reference frame and scaled to the box it is given.
+ *
+ * The form follows the WebUI's theme while it is open: `init` carries the
+ * theme of the moment, and each change after it (the root's `data-theme`,
+ * `light` class or token overrides) is posted as `ah.feedback.theme`
+ * (specs/Design-System/UI-Kit.md § How the tokens arrive).
  */
 
 import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -23,6 +28,7 @@ import {
   createFeedbackMessageHandler,
   feedbackInitTheme,
   FEEDBACK_PARENT_INIT_TYPE,
+  FEEDBACK_PARENT_THEME_TYPE,
   FEEDBACK_PROTOCOL,
 } from '@agent-harbor/webui-shared/lib/feedback-postmessage';
 
@@ -77,34 +83,58 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
 
   onMount(() => {
     if (typeof window === 'undefined') return;
+    const root = document.documentElement;
+    // The theme the page was last told (init or a change), so an attribute
+    // write that changes nothing sends nothing.
+    let toldTheme: string | undefined;
+    const post = (type: string, payload: unknown) =>
+      frame?.contentWindow?.postMessage(
+        {
+          protocol: FEEDBACK_PROTOCOL,
+          version: '1.0.0',
+          type,
+          feedbackId: props.feedbackId,
+          payload,
+        },
+        '*',
+      );
+    const themeObserver =
+      typeof MutationObserver === 'function'
+        ? new MutationObserver(() => {
+            if (toldTheme === undefined) return; // not initialized yet: init will carry it
+            const theme = feedbackInitTheme(root);
+            const key = JSON.stringify(theme);
+            if (key === toldTheme) return;
+            toldTheme = key;
+            post(FEEDBACK_PARENT_THEME_TYPE, theme);
+          })
+        : undefined;
+    themeObserver?.observe(root, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'class', 'style'],
+    });
+    onCleanup(() => themeObserver?.disconnect());
     const handler = createFeedbackMessageHandler({
       expectedOrigin: SANDBOXED_IFRAME_ORIGIN,
       feedbackId: props.feedbackId,
       iframeWindow: () => frame?.contentWindow,
       onReady: () => {
-        void loadHostFont().then(font =>
-          frame?.contentWindow?.postMessage(
-            {
-              protocol: FEEDBACK_PROTOCOL,
-              version: '1.0.0',
-              type: FEEDBACK_PARENT_INIT_TYPE,
-              feedbackId: props.feedbackId,
-              payload: {
-                taskId: props.taskId,
-                feedbackId: props.feedbackId,
-                locale: navigator.language,
-                // The WebUI's theme (ThemeContext): its base, its id and the
-                // kit's tokens resolved in it, so the form follows every theme.
-                ...feedbackInitTheme(document.documentElement),
-                ...(font
-                  ? { font: { family: HOST_FONT.family, weight: HOST_FONT.weight, data: font } }
-                  : {}),
-                context: props.context,
-              },
-            },
-            '*',
-          ),
-        );
+        void loadHostFont().then(font => {
+          // The WebUI's theme (ThemeContext): its base, its id and the kit's
+          // tokens resolved in it, so the form follows every theme.
+          const theme = feedbackInitTheme(root);
+          toldTheme = JSON.stringify(theme);
+          post(FEEDBACK_PARENT_INIT_TYPE, {
+            taskId: props.taskId,
+            feedbackId: props.feedbackId,
+            locale: navigator.language,
+            ...theme,
+            ...(font
+              ? { font: { family: HOST_FONT.family, weight: HOST_FONT.weight, data: font } }
+              : {}),
+            context: props.context,
+          });
+        });
       },
       onResize: size => {
         if (!size.height || !Number.isFinite(size.height)) return;
@@ -147,8 +177,11 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
             src={props.src}
             title={props.title}
             sandbox="allow-scripts"
-            class="absolute left-0 top-0 block border-0 bg-surface-popup"
+            class="absolute top-0 block border-0 bg-surface-popup"
+            // Physical `left` on purpose: the scale's origin is the top-left
+            // corner (`0 0`), in either reading direction.
             style={{
+              left: '0',
               width: `${fit().reference.width}px`,
               height: `${fit().reference.height}px`,
               transform: `scale(${fit().box.width / Math.max(1, fit().reference.width)})`,

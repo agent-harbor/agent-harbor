@@ -153,7 +153,8 @@ close its notification. An urgent call also records its outcome
 ([Urgent Calls → Records](#records)).
 
 When the call ends, the thinking assistant writes the call's **verdict**, from the call and what it
-knows: the question in plain words; the decision the user reached, in plain words and as the exact
+knows (where the verdict is read back, as the call ends, before it closes:
+[Voice-Read-Back.md → When a call's verdict is read back](Voice-Read-Back.md#what-is-read-back)): the question in plain words; the decision the user reached, in plain words and as the exact
 option of the brief; the reasons the user gave; any conditions and follow-ups, with who acts; what
 is still open; and its confidence that it understood the user (high, medium or low), citing the
 turns that support it. The verdict is kept with the call's record. The hub keeps every call's record
@@ -1086,6 +1087,19 @@ prepared while the current one is discussed, so moving on does not wait for it. 
 when its snapshot of the item was taken; an item whose question or state changed since then is
 re-briefed before it is discussed.
 
+**The hub asks for each brief by
+a Manager event**, `inbox_item_brief_needed`
+([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)):
+for the first item when the mode starts, and for the next item each time an item becomes current.
+The voice side reads the brief as it reads a call request's
+(`GET /api/v1/manager/inbox-items/{itemId}/brief`). **When no brief is in time** (no Manager is
+configured, or the item becomes current before its brief is written), the call opens the item
+from the item's own summary and says so first: "The Manager hasn't briefed this one yet; here is
+what the item says." Nothing passes the item's summary off as the Manager's brief, on the page or
+aloud. The hub passes each brief to the call engine as it is written, so an item opens with its
+brief whenever the brief is written before the item becomes current; an item already opened from its
+summary stays on it. _Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._
+
 **The thinking assistant** for an item reads the item's session workspace from a read-only
 snapshot taken for the call, never the live workspace: no write access, no git operation or build,
 and none of the session's processes.
@@ -1161,6 +1175,15 @@ The commands, in any mode:
   "next, but tell Alice first" goes to the conversation.
 - While a verdict read-back is pending, "next" is asked about: "Confirm, change or discard this
   one first?". "Skip" leaves the item waiting, with no verdict.
+- ☐ "Back" to an item whose verdict was confirmed reopens the item's discussion. The confirmed
+  verdict stands, since it may already be relayed. A new verdict written for the item is reviewed
+  as a change to it ("Change the decision to …?"), and once confirmed it is relayed as the user's
+  revision of the first.
+- ☐ A decision the user delegated is read back once, as "Recorded: <the decision>", with no
+  question. "Undo" within 10 s takes it back, and the Manager relays it only after those 10 s. A
+  surface with a screen shows it as "Recorded as decided" (WCALL-AREQ5), with Undo for the same
+  10 s.
+  _These two: approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 ### Surface capabilities
 
@@ -1203,6 +1226,20 @@ inputs act on them as the audio surface's would.
 The hub keeps each surface's latest declaration, and uses it to choose the verdict flow, to list
 the targets of **Show on…** (WCALL-AREQ9) and to find the surface that carries a companion
 display's audio.
+
+✓ A surface is **online** while at least one page is subscribed to the user's ring stream as it
+(`?surface=<id>`). The hub counts those subscriptions as they open and close, so a closed tab is
+offline at once, and a hub restart starts every surface offline until its pages reconnect. The last
+seen time says when a surface last subscribed; it cannot say whether it still is, so it is not used
+for this. **Show on…** lists only online surfaces, since only an open page receives the call.
+_Approved 2026-12-12 by ZK (online surfaces)._
+
+☐ A page that cannot subscribe, the display-only page of an older TV browser, polls the hub for
+the call shown on its surface instead (`GET /voice/surfaces/{surfaceId}/display`,
+[WebUI-PRD.md → WCALL-AREQ9](WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed)).
+Each poll counts its surface online for 10 s, five times its 2 s interval, so a TV that stops
+polling is offline within 10 s. _Approved 2026-12-17 by ZK (old-TV display page): an
+addition to the online surfaces approved the same day, so that Show on… reaches a polling TV._
 
 _The three subsections above, the review paragraph of The Inbox Voice Mode and
 `[voice.inbox_mode]`: approved 2026-11-30 by ZK (call-surfaces q4)._

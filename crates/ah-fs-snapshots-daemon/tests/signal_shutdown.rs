@@ -235,6 +235,8 @@ impl TestLog {
 struct CasePaths {
     daemon_socket: PathBuf,
     daemon_pid: PathBuf,
+    user_root_base: PathBuf,
+    user_root: PathBuf,
     fuse_runtime: PathBuf,
     fuse_mount: PathBuf,
     fuse_control: PathBuf,
@@ -250,7 +252,13 @@ struct CasePaths {
 impl CasePaths {
     fn new(root: &Path) -> Self {
         let daemon_socket = root.join("daemon.sock");
-        let fuse_mount = root.join("fuse-mount");
+        // The daemon serves mount points, runtime directories and sockets
+        // only under its per-user root `<base>/<uid>` (`containment`), and
+        // the cases request them as this process's euid.
+        let user_root_base = root.join("run/agentharborfsd");
+        // SAFETY: geteuid has no preconditions.
+        let user_root = user_root_base.join(unsafe { libc::geteuid() }.to_string());
+        let fuse_mount = user_root.join("fuse-mount");
         Self {
             daemon_pid: daemon_socket.with_extension("pid"),
             daemon_socket,
@@ -259,11 +267,13 @@ impl CasePaths {
             fuse_mount,
             fuse_stopped: root.join("fuse-stopped"),
             fuse_descendant_pid: root.join("fuse-descendant.pid"),
-            interpose_runtime: root.join("interpose-runtime"),
-            interpose_socket: root.join("interpose-runtime/agentharborfs.sock"),
+            interpose_runtime: user_root.join("interpose-runtime"),
+            interpose_socket: user_root.join("interpose-runtime/agentharborfs.sock"),
             interpose_repo: root.join("repo"),
             interpose_stopped: root.join("interpose-stopped"),
             interpose_descendant_pid: root.join("interpose-descendant.pid"),
+            user_root_base,
+            user_root,
         }
     }
 }
@@ -595,6 +605,14 @@ fn run_signal_case(
         .tempdir()
         .map_err(|error| format!("create test directory: {error}"))?;
     let paths = CasePaths::new(temp.path());
+    // The base and the per-user root are the daemon's and writable by nobody
+    // else (`UserRoot::open`), whatever the umask.
+    for directory in [&paths.user_root_base, &paths.user_root] {
+        std::fs::create_dir_all(directory)
+            .map_err(|error| format!("create {}: {error}", directory.display()))?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("chmod {}: {error}", directory.display()))?;
+    }
     for directory in [
         &paths.fuse_runtime,
         &paths.fuse_mount,
@@ -628,6 +646,7 @@ fn run_signal_case(
             &paths.interpose_runtime,
         )
         .env("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &fake_interpose)
+        .env("AGENTHARBORFSD_USER_ROOT", &paths.user_root_base)
         .env("SIGNAL_TEST_TRANSPORT_LOG", &log.path)
         .env("SIGNAL_TEST_FUSE_STOPPED", &paths.fuse_stopped)
         .env(

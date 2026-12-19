@@ -168,6 +168,18 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Type a person's answer to the question the session's recorder holds
+    /// under `request_id`, as this machine's own answer route does (the
+    /// `questionAnswer` request). The default serves none.
+    async fn question_answer(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _response: serde_json::Value,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// Deliver the decided `intent` to the live viewers of the session through
     /// this machine's viewer registry, a delivery a server relays (the
     /// `viewerIntent` request). The default serves none.
@@ -3636,6 +3648,23 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::QuestionAnswer {
+            id,
+            session_id,
+            request_id,
+            response,
+        } => {
+            // A delivery, as a gate decision is, and only for a session this
+            // machine sends to this server. Never relayed further.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "question answer", async move {
+                prompt_for_server(sent_there, async move {
+                    local.question_answer(&session_id, &request_id, response).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::ViewerIntent {
             id,
             session_id,
@@ -4803,6 +4832,28 @@ impl LocalSessions for AppStateLocalSessions {
             axum::Json(serde_json::json!({"id": request_id, "resolved": true})).into_response()
         });
         json_answer(decided).await
+    }
+
+    /// A relayed answer is typed into the session's terminal as this
+    /// machine's own answer route types it, after the same check that the
+    /// question is still held here, and is never relayed further.
+    async fn question_answer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> DaemonDiffAnswer {
+        use axum::response::IntoResponse as _;
+        let answered =
+            ah_rest_server::handlers::session_question_answer::answer_held_question_here(
+                &self.state,
+                session_id,
+                request_id,
+                response,
+            )
+            .await
+            .map(|body| axum::Json(body).into_response());
+        json_answer(answered).await
     }
 
     /// A relayed Manager decision is answered as this machine's own

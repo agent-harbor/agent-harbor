@@ -368,28 +368,37 @@ pub fn is_requirement_id(token: &str) -> bool {
 }
 
 /// A milestone id (`ah-lib/specs/Milestones-Files.md` § "Milestone ID
-/// Format"): an optional workflow prefix (`IP-`), uppercase letters, an
-/// optional `.`, digits and an optional letter suffix (`M0`, `M17B`, `F.13`,
-/// `M0b`, `IP-M1`, `CLK1`).
+/// Format"): zero or more uppercase prefixes ending in `-` (`IP-`, `CXP-EVM-`,
+/// `M-S0L-`), then either uppercase letters, an optional `.`, digits and an
+/// optional letter suffix (`M0`, `M17B`, `F.13`, `M0b`, `IP-M1`, `CLK1`), or,
+/// after at least one prefix, digits and an optional letter suffix (`DEL-9`,
+/// `CXP-EVM-6`, `YH-3a`).
 pub fn is_milestone_id(token: &str) -> bool {
-    let body = match token.split_once('-') {
-        Some((prefix, rest))
-            if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_uppercase()) =>
+    // `-` cannot occur in the body, so every `-`-separated segment but the
+    // last is a prefix: an uppercase letter, then uppercase letters and digits.
+    let mut segments = token.split('-');
+    let body = segments.next_back().unwrap_or_default();
+    let mut prefixes = 0usize;
+    for prefix in segments {
+        let mut prefix_bytes = prefix.bytes();
+        if !(matches!(prefix_bytes.next(), Some(b'A'..=b'Z'))
+            && prefix_bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
         {
-            rest
+            return false;
         }
-        Some(_) => return false,
-        None => token,
-    };
+        prefixes += 1;
+    }
     let bytes = body.as_bytes();
     let mut i = 0;
     while i < bytes.len() && bytes[i].is_ascii_uppercase() {
         i += 1;
     }
     if i == 0 {
-        return false;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
+        // A numeric body (`DEL-9`) is valid only after a prefix.
+        if prefixes == 0 {
+            return false;
+        }
+    } else if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
     }
     let digits_start = i;
@@ -551,10 +560,25 @@ mod tests {
         assert!(is_requirement_id("TLINK-AREQ12"));
         assert!(!is_requirement_id("clk-AREQ5"));
         assert!(!is_requirement_id("CLK-AREQ"));
-        for id in ["M0", "M17B", "F.13", "M0b", "IP-M1", "CLK1"] {
+        for id in [
+            "M0",
+            "M17B",
+            "F.13",
+            "M0b",
+            "IP-M1",
+            "CLK1",
+            "IP-1",
+            "DEL-9",
+            "CXP-EVM-6",
+            "YH-3a",
+            "M-S0L-12",
+            "P0-M1",
+        ] {
             assert!(is_milestone_id(id), "{id}");
         }
-        for id in ["M", "m1", "1M", "M1-", "IP-1", "M1bb"] {
+        for id in [
+            "M", "m1", "1M", "9", "M1-", "-9", "DEL-.9", "Del-9", "M4-perf", "M1bb",
+        ] {
             assert!(!is_milestone_id(id), "{id}");
         }
         assert!(is_issue_id("2026-09-26-review-run-hangs"));

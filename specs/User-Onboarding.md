@@ -644,10 +644,26 @@ synced from the user's account.
 }
 
 // POST /api/onboard/complete
+// Request (optional; omitting body or `session_import` defaults to "Import all"):
+{
+  "session_import": {
+    "enabled": true,
+    "agents": ["claude-code", "codex", "cursor", "opencode", "antigravity", "gemini", "copilot", "copilot-chat", "windsurf", "zed", "goose", "grok", "qwen", "muse", "zcode", "minimax-code"]
+  }
+}
 // Response:
 {
   "success": true,
-  "onboarding_completed_at": "2026-10-22T10:35:00Z"
+  "onboarding_completed_at": "2026-10-22T10:35:00Z",
+  "session_import": {
+    "enabled": true,
+    "triggered": true,
+    "in_progress": false,
+    "imported": 12,
+    "skipped": 0,
+    "failed": 0,
+    "agents": ["claude-code", "codex", "cursor", "opencode", "antigravity", "gemini", "copilot", "copilot-chat", "windsurf", "zed", "goose", "grok", "qwen", "muse", "zcode", "minimax-code"]
+  }
 }
 ```
 
@@ -1412,6 +1428,40 @@ Example:
 - macOS (user signs in at Step 2 and vault sync already covers all browser cookies, daemon installed by pkg): skips Daemon and Browser Migration → "Step 1 of 8", ..., "Step 8 of 8" (and one fewer when the account already has a theme)
 - Linux (user signs in at Step 2, vault sync covers browser cookies): skips macOS steps and Browser Migration → "Step 1 of 7", ..., "Step 7 of 7"
 
+### Advanced Settings (Per-Page, Non-Mandatory)
+
+Every page/step of the graphical onboarding wizard — both the WebUI onboarding
+page (`webui/app/src/pages/onboarding/OnboardingPageView.tsx`) and the Electron
+Desktop App onboarding wizard (`electron-app/src/renderer/onboarding/app.tsx`) —
+exposes a subtle, unobtrusive **"Advanced settings"** button in the top-right
+area of the wizard chrome.
+
+- **Non-mandatory:** Users can complete the entire onboarding wizard from start
+  to finish without ever opening or interacting with Advanced settings.
+- **Advanced Settings Dialog (`AdvancedSettingsDialog.tsx`):** Clicking
+  **"Advanced settings"** opens a modal dialog on the shared Design System
+  `Modal` frame (`animateSize`), containing a **tree-organized setting** for
+  importing existing third-party agent sessions:
+  - **Root node:** A parent checkbox with an expand/collapse chevron controlling
+    whether Agent Harbor imports existing local sessions from third-party
+    agents, displaying proper tri-state (`checked`, `indeterminate`, `unchecked`)
+    and a right-aligned summary badge (`"Import all"`, `"N of M"`, or `"Off"`).
+  - **Expandable children:** Expanding the root reveals one checkbox for every
+    canonical third-party agent supported by `crates/ah-cli/src/session_import.rs`
+    (`SessionFileAgent`: `claude-code`, `codex`, `cursor`, `opencode`,
+    `antigravity`, `gemini`, `copilot`, `copilot-chat`, `windsurf`, `zed`,
+    `goose`, `grok`, `qwen`, `muse`, `zcode`, `minimax-code`).
+  - **Default state (`"Import all"`):** The parent checkbox and every supported
+    third-party agent child checkbox are checked by default.
+- **Execution on Onboarding Completion:** When onboarding finishes, the wizard
+  posts `{ session_import: { enabled, agents } }` to `POST /api/onboard/complete`
+  (omitting the body defaults to `"Import all"` on the backend as well). The
+  backend persists `[onboarding.session_import]` to `config.toml` and, when
+  enabled with a non-empty agent set on a single-user local server, triggers the
+  real `session_import_upload` pipeline filtered to the selected agents (or
+  skips import when disabled), publishing session lifecycle creation events so
+  imported third-party sessions appear immediately in `WorkspaceSidebar`.
+
 ### Step-by-Step Details
 
 #### Step 1: Welcome Screen
@@ -2081,6 +2131,7 @@ interface WizardState {
   fskitActivated: boolean;
   selectedAgents: string[];
   agentSetupComplete: boolean;
+  sessionImport?: { enabled: boolean; agents: string[] }; // Advanced settings (default: "Import all")
   lastCheckTime?: string;
 }
 ```
@@ -2738,6 +2789,11 @@ accept-remote-tasks = true
 completed = true
 completed_at = "2026-10-22T10:35:00Z"
 version = "0.1.0"
+
+[onboarding.session_import]
+# Third-party session import preference from onboarding Advanced settings (default: "Import all")
+enabled = true
+agents = ["claude-code", "codex", "cursor", "opencode", "antigravity", "gemini", "copilot", "copilot-chat", "windsurf", "zed", "goose", "grok", "qwen", "muse", "zcode", "minimax-code"]
 ```
 
 **Field Descriptions:**
@@ -2750,6 +2806,8 @@ version = "0.1.0"
 - `onboarding.completed`: Boolean flag (triggers automatic first-use onboarding when `false` or absent)
 - `onboarding.completed_at`: ISO 8601 timestamp
 - `onboarding.version`: Config schema version (for future migrations)
+- `onboarding.session_import.enabled`: Boolean — whether third-party session import ran on onboarding completion (defaults to `true`)
+- `onboarding.session_import.agents`: Array of canonical third-party agent IDs selected for import (defaults to all supported agents)
 
 ---
 

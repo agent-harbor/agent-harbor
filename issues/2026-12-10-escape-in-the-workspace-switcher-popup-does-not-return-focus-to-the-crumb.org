@@ -1,0 +1,65 @@
+#+TITLE: Escape in the workspace switcher popup does not return focus to the crumb
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/layout/WorkspaceSwitcher.tsx= (=onKeyDown=, =setIsOpen=)
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-67 (§ 6 Interaction states); =specs/Design-System/WebUI/top-bar.md= TOP-11
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =WorkspaceSwitcher.tsx:163-169@70a2eb2cae=:
+
+  #+begin_src tsx
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && isOpen()) setIsOpen(false);
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('keydown', onKeyDown);
+  #+end_src
+
+  Closing removes the popup's rows from the DOM. Nothing moves focus back to
+  the trigger (=data-testid="workspace-switcher-trigger"=, =:229=):
+  =git grep -n 'focus' origin/agents -- webui/app/src/components/layout/WorkspaceSwitcher.tsx=
+  finds only a comment (=:214=). If focus was on a row (WSI-67 has Tab reach
+  each row and its counters), it drops to =<body>=. The backdrop click
+  (=:289=) closes the same way.
+
+  Severity: low. A keyboard user who Tabs into the popup and presses Escape
+  loses their place: focus falls to the page body.
+
+* Expected
+
+  =specs/Design-System/WebUI/workspace-index.md:520-523@70a2eb2cae= (WSI-67):
+  "in the switcher popup, Tab reaches each row then its two counters; Escape
+  closes the popup and returns focus to the crumb."
+
+  =specs/Design-System/WebUI/top-bar.md:607@70a2eb2cae=: "every popup obeys
+  arrows/Enter/Escape and returns focus".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of =WorkspaceSwitcher.tsx= at =70a2eb2cae=; the grep above.
+  - Inferred from source, not exercised.
+
+* Related
+
+  - =issues/2026-12-10-the-models-dropdown-is-not-a-combobox-so-screen-readers-do-not-hear-the-highlighted-model.org=
+    (the same popup has no ↑/↓/Enter, POP-16).
+  - modals-and-popups.md POP-17 (Escape closes every popup and returns focus).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: open the popup, Tab to the first workspace row, press Escape,
+    and expect =document.activeElement= to be the
+    =workspace-switcher-trigger= button.

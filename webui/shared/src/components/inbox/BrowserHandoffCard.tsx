@@ -34,6 +34,15 @@ import {
   type HandoffChoice,
   type HandoffMeasurements,
 } from '../../viewmodel/browser-handoff-vm.js';
+import { format, t } from '../../l10n';
+
+/** The site line: the site and the browser profile, either one alone when the other is absent. */
+function siteLine(site: string | undefined, profile: string | undefined): string {
+  const profileText = profile
+    ? format(t({ comment: 'profile: the name of the browser profile' })`profile ${profile}`)
+    : '';
+  return [site, profileText].filter(Boolean).join(' · ');
+}
 
 export interface BrowserHandoffCardProps {
   /** The view model holding the pending handoffs. */
@@ -79,7 +88,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
     void props.revision?.();
   };
   const bump = (): void => {
-    setTick(t => t + 1);
+    setTick(value => value + 1);
   };
 
   async function answer(id: string, choice: HandoffChoice): Promise<void> {
@@ -92,12 +101,21 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
 
   const handoffs = () => (gate(), props.vm.handoffs);
   const recent = () => (gate(), props.vm.recent);
+  const recentSummary = () => {
+    // A string, so the count is shown as written, not as a grouped number.
+    const count = String(recent().length);
+    return format(
+      t({
+        comment: 'count: the number of handoffs that ended in the last day',
+      })`Recent handoffs (${count})`,
+    );
+  };
   // Read on each poll (the revision), so a waiting time keeps counting.
   const now = (): Date => (gate(), props.now?.() ?? new Date());
 
   return (
     <Show when={handoffs().length > 0 || recent().length > 0}>
-      <section data-testid="browser-handoffs" aria-label="Browser handoffs" class="mb-3">
+      <section data-testid="browser-handoffs" aria-label={format(t`Browser handoffs`)} class="mb-3">
         <For each={handoffs()}>
           {handoff => {
             const submitting = () => (gate(), props.vm.getState(handoff.id) === 'submitting');
@@ -115,7 +133,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                     aria-hidden="true"
                   />
                   <span class="text-xs font-bold tracking-wider text-status-waiting-text uppercase">
-                    BROWSER HANDOFF
+                    {format(t`BROWSER HANDOFF`)}
                   </span>
                   <span
                     class="rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
@@ -127,17 +145,20 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                 <p
                   class="mb-1 text-sm font-medium break-words text-primary"
                   data-testid="browser-handoff-title"
+                  dir="auto"
                 >
                   {handoff.payload.title}
                 </p>
                 <Show when={handoff.payload.body}>
-                  {body => <p class="mb-1 text-xs break-words text-secondary">{body()}</p>}
+                  {body => (
+                    <p class="mb-1 text-xs break-words text-secondary" dir="auto">
+                      {body()}
+                    </p>
+                  )}
                 </Show>
                 <Show when={measured?.site || measured?.profile}>
                   <p class="mb-2 text-xs text-muted" data-testid="browser-handoff-site">
-                    {[measured?.site, measured?.profile ? `profile ${measured.profile}` : '']
-                      .filter(Boolean)
-                      .join(' · ')}
+                    {siteLine(measured?.site, measured?.profile)}
                   </p>
                 </Show>
                 <HandoffTimingList measured={measured} now={now} testId="browser-handoff-timings" />
@@ -149,7 +170,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                     class="rounded-lg border border-brand/40 bg-brand/20 px-3 py-1.5 text-sm font-medium text-primary hover:bg-brand/30"
                     data-testid="browser-handoff-open"
                   >
-                    Open live page
+                    {format(t`Open live page`)}
                   </a>
                   <button
                     type="button"
@@ -158,7 +179,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                     class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                     data-testid="browser-handoff-done"
                   >
-                    Done
+                    {format(t({ ctx: 'the person finished the handoff' })`Done`)}
                   </button>
                   <button
                     type="button"
@@ -167,7 +188,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                     class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-primary hover:bg-surface-active disabled:cursor-not-allowed disabled:opacity-50"
                     data-testid="browser-handoff-decline"
                   >
-                    Decline
+                    {format(t({ ctx: 'verb' })`Decline`)}
                   </button>
                 </div>
                 <Show when={error()}>
@@ -187,9 +208,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
         </For>
         <Show when={recent().length > 0}>
           <details class="mt-1" data-testid="browser-handoffs-recent">
-            <summary class="cursor-pointer text-xs text-muted">
-              Recent handoffs ({recent().length})
-            </summary>
+            <summary class="cursor-pointer text-xs text-muted">{recentSummary()}</summary>
             <For each={recent()}>
               {handoff => {
                 const measured = handoff.payload.extras?.handoff;
@@ -200,7 +219,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                     data-notification-id={handoff.id}
                   >
                     <p class="mb-1 text-xs font-medium break-words text-primary">
-                      {handoff.payload.title}
+                      <span dir="auto">{handoff.payload.title}</span>
                       <Show when={measured?.site}>
                         {site => <span class="text-muted"> · {site()}</span>}
                       </Show>

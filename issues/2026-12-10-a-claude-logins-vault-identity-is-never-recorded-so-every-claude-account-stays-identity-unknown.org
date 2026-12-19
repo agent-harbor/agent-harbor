@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor @ 3ea0520f0
+  :observed_in: agent-harbor @ 56b0a9b1b
   :area: crates/ah-credentials/src/vault_account/identity.rs; crates/ah-credentials/src/held.rs (refresh merge, TokenResponse); crates/ah-credentials/src/claude_full_login.rs
   :spec: specs/Vault-Account-Credentials.md § Account identity (Q82)
   :kind: gap
@@ -15,7 +15,7 @@
 * Observed
 
   The vault identity of every login comes from =identity_of=
-  (=crates/ah-credentials/src/vault_account/identity.rs:153@3ea0520f0=), which calls
+  (=crates/ah-credentials/src/vault_account/identity.rs:153@56b0a9b1b=), which calls
   =claimed_identity_hash=. That function has arms for Codex, OpenCode, grok, agy and
   Gemini. Claude falls to =_ => None= (=identity.rs:234=), so a Claude login is always
   =IdentitySource::Unknown=.
@@ -27,7 +27,7 @@
 
   Nothing else feeds it:
   - The held-login refresh parses the answer into =TokenResponse=
-    (=crates/ah-credentials/src/held.rs:658@3ea0520f0=). That struct has =id_token=,
+    (=crates/ah-credentials/src/held.rs:658@56b0a9b1b=). That struct has =id_token=,
     =access_token=, =refresh_token=, =expires_in=, =scope= and
     =refresh_token_expires_in=, and no =account= or =organization=. The Claude arm of the
     merge (=held.rs:577=) writes only tokens, expiry and scopes.
@@ -41,10 +41,13 @@
   only scope strings and URL checks.
 
   Effects, inferred from the code:
-  - Every Claude account is recorded with =identity.source = "unknown"=, for ever.
+  - No Claude account ever gets an identity from claims. Its =identity.source= stays
+    ="unknown"=, or becomes ="asserted"= with no identifier once the operator asserts an
+    attachment (=identity_after_attach=,
+    =crates/ah-credentials/src/vault_account/attach.rs:196-211@56b0a9b1b=).
   - Rule 2 (=account_exists_under_other_name=) never refuses a second name for one
     Claude subscription. =refuse_new_account_of_existing_identity= returns early unless the
-    login's identity is from claims (=crates/ah-cli/src/credentials/vault_accounts.rs:3509@3ea0520f0=).
+    login's identity is from claims (=crates/ah-cli/src/credentials/vault_accounts.rs:3509@56b0a9b1b=).
     The account's limits can then be counted twice.
   - Rule 5's =identity_shared_with= is never reported for Claude accounts.
   - Attaching any second Claude credential always needs the operator's assertion, and a
@@ -53,16 +56,16 @@
 
 * Expected
 
-  =specs/Vault-Account-Credentials.md:359@3ea0520f0=, identity table, Claude row: "The
+  =specs/Vault-Account-Credentials.md:359@56b0a9b1b=, identity table, Claude row: "The
   account and organization UUIDs a token response names (`account.uuid`,
   `organization.uuid`), recorded when Agent Harbor runs the sign-in or a refresh that
   returns them; `.credentials.json` itself does not carry them, so an imported login has
   none until then".
 
-  =specs/Vault-Account-Credentials.md:360@3ea0520f0=, Google row: "The `id_token`'s `sub`,
+  =specs/Vault-Account-Credentials.md:360@56b0a9b1b=, Google row: "The `id_token`'s `sub`,
   or the userinfo `sub` at the holder's first refresh when the login has no `id_token`".
 
-  =specs/Vault-Account-Credentials.md:588@3ea0520f0= (Q76 table) also relies on it: "a
+  =specs/Vault-Account-Credentials.md:588@56b0a9b1b= (Q76 table) also relies on it: "a
   Claude login's identity is unknown until a token response names it".
 
 * Evidence
@@ -74,12 +77,19 @@
     =identity_of=, never the Claude variant); =rg -n '"organization"|organization_uuid'
     crates/ah-credentials/src= (only =claude_full_login.rs=, which keeps its own fingerprint);
     =rg -n userinfo crates/ah-credentials crates/ah-cli= (no userinfo fetch).
-  - Open Question 1 of the spec covers grok's missing =id_token=. No open question or
-    implementation note covers Claude or the Google userinfo fallback.
+  - Open Question 1 of the spec covers grok's missing =id_token=. Open Question 2 is
+    about a Claude login's refresh-token hash, not about recording its identity. No open
+    question or implementation note says the Claude identity or the Google userinfo
+    fallback is left out.
   - The Google row also reads oddly against § Terms (=:154-156=), which makes a Google
     OAuth login a reusable credential with no holder; "the holder's first refresh" then
     has to mean the first device that refreshes it. A fix should say which device asks.
   - The behaviour is inferred from the code, not measured.
+  - Re-verified on 2026-12-11 at 56b0a9b1b, by reading code; nothing was run. Of the
+    cited paths, =git log --oneline 3ea0520f0..56b0a9b1b= changes only
+    =claude_full_login.rs= (a new lock helper, =lock_cloud_login=, which records no
+    identity), and every line cited above is unchanged. One effect was corrected: an
+    asserted attachment makes the source =asserted=, never =claims=.
 
 * Related
 
@@ -95,4 +105,6 @@
   endpoint whose answer carries =account.uuid= and =organization.uuid=. Publish it, and
   assert that the account entry's =entry.identity.source= is =claims=. Then add the same
   login under a second name and expect =account_exists_under_other_name=. Both fail
-  today.
+  today. Control: the same flow with a Codex login whose =id_token= carries its claims
+  already gives =claims= and the second-name refusal, so a failure on the Claude login
+  is the missing identity, not the harness.

@@ -560,6 +560,12 @@ pub fn default_backstore_root(workspace_root: &Path) -> PathBuf {
         .join(backstore_leaf_for_workspace(workspace_root))
 }
 
+/// Longest human-readable half [`backstore_leaf_for_workspace`] keeps of a
+/// workspace's directory name. `session_backstore::is_valid_session_name`
+/// accepts a host session leaf of at most this many characters, so the
+/// two must change together.
+pub(crate) const MAX_BACKSTORE_LEAF_LEN: usize = 48;
+
 /// The per-workspace leaf directory name used under a backstore base.
 /// Split out so the session-private interpose backstore
 /// (`ah-cli`'s `spawn_windows_interpose_daemon`) can reuse the same
@@ -592,7 +598,7 @@ pub fn backstore_leaf_for_workspace(workspace_root: &Path) -> String {
                 '_'
             }
         })
-        .take(48)
+        .take(MAX_BACKSTORE_LEAF_LEN)
         .collect();
 
     format!("{leaf}-{hash}")

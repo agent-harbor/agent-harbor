@@ -11,19 +11,19 @@ use ah_cli::cloud_coding::*;
 #[test]
 fn test_validate_agent_names() {
     // Valid agent names
-    assert!(validate_agent_name_test("jules-cloud").is_ok());
-    assert!(validate_agent_name_test("jules").is_ok());
-    assert!(validate_agent_name_test("cursor-cloud").is_ok());
-    assert!(validate_agent_name_test("cursor").is_ok());
+    assert!(validate_agent_name("cursor-cloud").is_ok());
+    assert!(validate_agent_name("cursor").is_ok());
 
     // Case insensitive
-    assert!(validate_agent_name_test("JULES-CLOUD").is_ok());
-    assert!(validate_agent_name_test("Cursor-Cloud").is_ok());
+    assert!(validate_agent_name("Cursor-Cloud").is_ok());
 
     // Invalid agent names
-    assert!(validate_agent_name_test("unknown-agent").is_err());
-    assert!(validate_agent_name_test("").is_err());
-    assert!(validate_agent_name_test("jules cloud").is_err());
+    assert!(validate_agent_name("unknown-agent").is_err());
+    assert!(validate_agent_name("").is_err());
+    assert!(validate_agent_name("cursor cloud").is_err());
+    // A retired service is refused (specs/Cloud-Environments.md, CENV-AREQ6).
+    let err = validate_agent_name("gemini-cloud").unwrap_err().to_string();
+    assert!(err.contains("Supported agents: cursor-cloud"), "{err}");
 }
 
 #[test]
@@ -79,17 +79,6 @@ fn test_task_status_deserialization() {
 }
 
 // Helper functions for testing (expose internal validation functions)
-fn validate_agent_name_test(agent: &str) -> Result<(), String> {
-    let normalized = agent.to_lowercase();
-    if !matches!(
-        normalized.as_str(),
-        "jules-cloud" | "jules" | "cursor-cloud" | "cursor"
-    ) {
-        return Err(format!("Invalid agent: {}", agent));
-    }
-    Ok(())
-}
-
 fn validate_repo_name_test(repo: &str) -> Result<(), String> {
     if !repo.contains('/') {
         return Err(format!("Invalid repo format: {}", repo));

@@ -1,0 +1,38 @@
+{
+  "artifacts": {
+    ".github/workflows/copilot-setup-steps.yml": {
+      "destination": {
+        "kind": "commit"
+      },
+      "sha256": "4bf4142e67fc930dc6a1991374efd3506214a46ec5b0e8343a7c2550fc0da40e"
+    },
+    "settings/COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS": {
+      "destination": {
+        "kind": "setting",
+        "setting": "repository variable COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS"
+      },
+      "sha256": "68309bb6e15255534713edde5f134fb1a761893453db1c8f26e346e76f37e891"
+    }
+  },
+  "bundle": {
+    "family": "devshell-reprobuild",
+    "selector": "reprobuild"
+  },
+  "credential_secret": "ARTIFACT_READER",
+  "credential_tier": "refreshed",
+  "digest": "sha256:9ee0b7d5c0a3288d9fab316f4b04a9b28b2195884d0d4db35bb2647ab4351204",
+  "environment": "reprobuild",
+  "network_hosts": [
+    "devshells.example.com"
+  ],
+  "network_level": "limited",
+  "repos": [
+    "metacraft-labs/reprobuild",
+    "metacraft-labs/reprobuild-pm"
+  ],
+  "secret_names": [
+    "ARTIFACT_READER"
+  ],
+  "service": "copilot",
+  "service_name": "metacraft-labs/reprobuild"
+}

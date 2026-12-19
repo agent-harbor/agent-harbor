@@ -1,0 +1,205 @@
+#+TITLE: Antigravity Remote Agents (`aicode.googleapis.com`) and Remote Control through the Remote LLM Proxy (RLP-AREQ9) Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-12-16
+  :current_milestone: M3
+  :manager: @agy-cloud-mgr
+  :landing_branch: agents
+  :next_steps: M1-M3 are complete and landed on agents (M3: bidirectional gRPC for agy's voice RPCs); the remaining operator step is the proxy CA rotation on macbook-2012 and the caSha256 update in dotfiles config/llm-proxy.json (see "Rollout" under M2), then a live agy --remote-agent check.
+  :executive_summary: Add aicode.googleapis.com to agy's intercepted remote-proxy host set with Google OAuth Bearer injection, admit Antigravity Remote Control RPCs on Cloud Code hosts, and verify HTTP/2 gRPC forwarding end-to-end so agy --remote-agent and agy --remote-control work under held-login remote-proxy mode without direct-agents opt-out (RLP-AREQ9).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Close RLP-AREQ9 so agy --remote-agent (aicode.googleapis.com) and agy --remote-control (Cloud Code remote-instance RPCs) work seamlessly through Agent Harbor's remote LLM proxy in held-login mode.
+  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-AREQ1, RLP-AREQ9), [[file:../specs/Remote-LLM-Proxy-Google-Logins.md][Remote-LLM-Proxy-Google-Logins.md]], [[file:../specs/Remote-LLM-Proxy-Coverage.md][Remote-LLM-Proxy-Coverage.md]], [[file:../specs/3rd-Party-Agents/AntiGravity-Cloud.md][AntiGravity-Cloud.md]]
+  :END:
+
+  Requirements live in =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9=) and
+  =specs/Remote-LLM-Proxy-Google-Logins.md=; this file plans and verifies
+  their implementation.
+
+** Executor table
+   | Milestone | Executor (host:window@manager) | Workspace | Depends on |
+   |-----------+--------------------------------+-----------+------------|
+   | M1 host allowlist, CA, injection, path policy | arch:agy-remote-proxy-aicode@agy-cloud-mgr | ~/ah/agy-remote-proxy-aicode | none |
+   | M2 H2/gRPC end-to-end verification, scope diagnostics, docs & issue closure | arch:agy-remote-proxy-aicode@agy-cloud-mgr | ~/ah/agy-remote-proxy-aicode | M1 |
+   | M3 bidirectional HTTP/2 gRPC request streaming, agy voice RPCs | nixos-ci-bare-002:agy-proxy-bidi-grpc@agy-cloud-mgr | ~/campaigns/agy-proxy-bidi-grpc | M2 |
+
+* Milestones
+
+** M1: Host allowlist, CA name constraints, credential injection, and path policy
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Add =ProviderHost::new("aicode.googleapis.com", Prod)= to =ANTIGRAVITY= in =crates/ah-domain-types/src/agent.rs= and evaluate/add it to =remote_proxy_optional_ca_hosts()= so pre-rotation proxy CAs continue serving ordinary =agy= Cloud Code launches while surfacing =remote_proxy_ca_rotation_required= if =aicode.googleapis.com= is needed before CA rotation (confirm against =crates/llm-api-proxy/src/remote/ca.rs= and =crates/ah-cli= optional-CA-host checks).
+    - [X] Add =aicode.googleapis.com= to =agy='s Google OAuth credential audience (=agy_google_hosts()= and injection rules) in =crates/llm-api-proxy/src/remote/injection.rs= so the proxy substitutes the refreshed Google OAuth =Authorization: Bearer= token in place of the held-login placeholder (and refuses non-=agy= accounts with =remote_proxy_host_not_served_by_account=).
+    - [X] Add a =HostPolicy= for =aicode.googleapis.com= in =crates/llm-api-proxy/src/remote/path_policy.rs= admitting =POST /google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*= (and verify from the installed =agy= binary or captured traffic whether any other =aicode.googleapis.com= paths are called by =agy --remote-agent=; keep non-allowlisted paths refused =403 remote_proxy_path_refused=).
+    - [X] Remove =/v1internal:listInstances=, =/v1internal:connectInstance=, and =/v1internal:proxyCommand= from =CLOUD_CODE_DENIED= in =crates/llm-api-proxy/src/remote/path_policy.rs= so Antigravity Remote Control RPCs work through the proxy, while keeping credential-minting, device-revocation, web-push, and global user-settings-write methods denied (=getBundleWriteMint=, =listAuthorizedDevices=, =revokeAuthorizedDevice=, =registerWebPush=, =setUserSettings=, =setCodeAssistGlobalUserSetting=).
+    - [X] Update every pinned host-set, CA name-constraint, broker-destination, and path-policy test across =ah-domain-types=, =ah-credential-broker=, and =llm-api-proxy=.
+
+*** Verification
+    - test_name: remote_proxy_intercept_hosts_includes_aicode_googleapis_com
+      file: crates/ah-domain-types/src/agent.rs
+      description: ah-domain-types unit test confirms aicode.googleapis.com is a backend-serviced ANTIGRAVITY host in remote_proxy_provider_hosts, remote_proxy_intercept_hosts (the CA name constraints' source) and remote_proxy_optional_ca_hosts, relayed for every session and not a second-CA host
+      status: passing
+      vacuity_guard: Looks the host up in production_redirect_hosts of both agy variants and fails when it is absent (expect), so an empty table cannot pass
+      negative_control: No other agent routes aicode.googleapis.com, and it is not session-scoped
+    - test_name: aicode_remote_agent_paths_are_allowed_and_the_rest_refused
+      file: crates/llm-api-proxy/src/remote/path_policy.rs
+      description: path_policy admits POST JetskiRemoteAgentProxyService/* and the read and inference methods of ManagementService and PredictionService on aicode.googleapis.com, and refuses the minting, credential-storing, account-settings, account-deletion and quota-reset methods, other services, nested paths and GET; from M3 it admits the bidirectional StreamVoice, StreamAudioTranscription and BidiGenerateContent
+      status: passing
+      vacuity_guard: Asserts has_policy(aicode.googleapis.com) and that each listed allowed path passes before checking refusals
+      negative_control: GET of an allowed path, another service and a Cloud Code path on the aicode host are refused
+    - test_name: cloud_code_remote_control_rpcs_allowed_and_minting_denied
+      file: crates/llm-api-proxy/src/remote/path_policy.rs
+      description: listInstances, connectInstance and proxyCommand pass the policy of all three Cloud Code hosts while getBundleWriteMint, listAuthorizedDevices, revokeAuthorizedDevice, registerWebPush, setUserSettings and setCodeAssistGlobalUserSetting stay refused
+      status: passing
+      negative_control: The six minting, revocation, web-push and settings-write methods stay refused on every Cloud Code host
+    - test_name: intercepted_hosts_without_injection_rule_are_pinned
+      file: crates/llm-api-proxy/src/remote/injection.rs
+      description: pins agy_google_hosts() with aicode.googleapis.com and has_injection_rule for it, and keeps Gemini CLI's Google login off it
+      status: passing
+      negative_control: google_login_hosts(Gemini) does not contain aicode.googleapis.com
+    - test_name: every_injected_host_has_a_path_allowlist
+      file: crates/llm-api-proxy/src/remote/injection.rs
+      description: every intercepted host with an injection rule (aicode.googleapis.com included) has a path allowlist, and every allowlist is of such a host
+      status: passing
+** M2: HTTP/2 gRPC end-to-end verification, OAuth scope diagnostics, and rollout notes
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Add a hermetic end-to-end test in =crates/llm-api-proxy/tests/= driving a real HTTP/2 gRPC request (including streaming / response trailers) to =aicode.googleapis.com= through =DeviceRelay= and =serve-remote= with a placeholder =agy-google= login, proving the upstream receives the real Bearer token and the client receives intact gRPC status/trailers without =401=. Fix any H2/gRPC framing, ALPN, or trailer-forwarding gap discovered in =relay.rs= or =server.rs=.
+    - [X] Check whether =crates/llm-api-proxy/src/remote/injection.rs= / =google_login.rs= handles a missing =aicode= OAuth scope error cleanly (clear diagnostic pointing to re-importing a refreshed =agy= login rather than opaque failure).
+    - [X] Update =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9= status), =specs/Remote-LLM-Proxy-Google-Logins.md=, =specs/Remote-LLM-Proxy-Coverage.md=, and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to reflect the verified implementation, document the operational CA rotation step (=serve-remote rotate-ca= on =macbook-2012= + =caSha256= update in dotfiles =config/llm-proxy.json=), and close =issues/2026-12-14-remote-llm-proxy-omits-aicode-googleapis-com-for-agy-remote-agents.org= once all tests pass and land on =agents=.
+
+*** Verification
+    - test_name: e2e_remote_proxy_aicode_grpc_http2_injection
+      file: crates/llm-api-proxy/tests/remote_google_login.rs
+      description: hermetic end to end through the real DeviceRelay and serve-remote over HTTP/2 to a simulated aicode.googleapis.com (TLS, ALPN h2 only) with a placeholder agy-google login; unary and server-streaming calls reach the device with their messages streamed as they arrive and their trailers (grpc-status, grpc-message, a custom trailer) intact; upstream receives the login's real access token, te trailers and the gRPC framing; a minting method is refused 403 remote_proxy_path_refused before forwarding and a Claude session is refused the host
+      status: passing
+      vacuity_guard: Asserts exactly three calls reached the simulator and that each streamed message and trailer value is present, not merely that the calls succeeded
+      negative_control: The refused minting call and the Claude session's CONNECT reach no upstream (the simulator's call count stays 3)
+      falsifying_mutation: Dropping the upstream trailers in send_h2_upstream_response_stream (mitm.rs, filter to never send them) turns the test red at "the unary call's trailers reach the device" (run 2026-12-15 on arch)
+    - test_name: a_ca_from_before_aicode_keeps_serving_cloud_code_and_names_the_rotation
+      file: crates/llm-api-proxy/tests/remote_google_login.rs
+      description: under a CA generated without aicode.googleapis.com in its name constraints, an agy session opens and Cloud Code is served while a CONNECT to aicode is refused 502 remote_proxy_ca_rotation_required naming the host and rotate-ca; after rotate-ca aicode is routed
+      status: passing
+      negative_control: Cloud Code on the same pre-rotation CA is served (200)
+    - test_name: an_agy_login_without_the_aicode_scope_is_refused_aicode_with_the_fix
+      file: crates/llm-api-proxy/tests/remote_google_login.rs
+      description: an agy login whose refresh answer lacks https://www.googleapis.com/auth/aicode keeps serving Cloud Code and is refused on aicode with 403 remote_proxy_google_login_scope_missing naming the scope, the account and ah credentials import agy, before forwarding; a re-imported login with the scope is served; from M3, a StreamVoice call opened with its request stream still open is refused the same way on its request head
+      status: passing
+      negative_control: A login whose refresh answer grants the scope is served the same call (grpc-status 0)
+    - test_name: just test-rust-package-focused llm-api-proxy -E '(binary_id(=llm-api-proxy) & (test(path_policy) | test(te_trailers) | test(injection::tests) | test(ca::tests) | test(mitm::tests))) | binary_id(=llm-api-proxy::remote_google_login)'
+      description: the touched llm-api-proxy unit suites and the Google-login integration tests (137 tests) pass; ah-domain-types, ah-credentials google_login and the ah-credential-broker destination cross-check pass; clippy and prek pass on the changed files
+      status: passing
+
+*** Spec Changes
+    - spec: specs/Remote-LLM-Proxy.md
+      sections: RLP-AREQ9
+      summary: aicode.googleapis.com is an optional CA host (a pre-RLP-AREQ9 CA refuses it with remote_proxy_ca_rotation_required and keeps serving the rest); gRPC trailers and te trailers are forwarded; bidirectional gRPC (agy's voice RPCs) is part of the requirement, planned in M3.
+      commits: e8915fab38
+      approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
+    - spec: specs/LLM-Request-Capture.md
+      sections: Remote proxy service (Path allowlist); MITM step 4
+      summary: Remote Control's remote-instance methods are allowed on the Cloud Code hosts; aicode.googleapis.com admits JetskiRemoteAgentProxyService/* and the ManagementService and PredictionService reads and inference, refusing credential minting and storing, account-settings writes, DeleteAllUserData and ClaimBankedQuotaReset; HTTP/2 trailers and te trailers are forwarded; gRPC request bodies stream upstream so the voice RPCs are admitted (M3; refused until then).
+      commits: e8915fab38
+      approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
+    - spec: specs/Remote-LLM-Proxy-Google-Logins.md
+      sections: Scopes; Hosts
+      summary: An agy login whose refresh answer lacks auth/aicode is refused on aicode.googleapis.com with 403 remote_proxy_google_login_scope_missing and the fix, keeping its other hosts; aicode.googleapis.com receives the Google token, is relayed for every session and is an optional CA host.
+      commits: e8915fab38
+      approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
+    - spec: specs/Remote-LLM-Proxy-Coverage.md
+      sections: Agents (agy row)
+      summary: The agy row lists aicode.googleapis.com and the Remote Control RPCs as served.
+      commits: e8915fab38
+      approval: editorial
+    - spec: specs/3rd-Party-Agents/AntiGravity-Cloud.md
+      sections: Through the Remote LLM Proxy (RLP-AREQ9)
+      summary: Describes how agy --remote-agent and Remote Control are served, the CA rotation and scope steps, and voice as planned in M3, replacing the bug report.
+      commits: e8915fab38
+      approval: editorial
+
+*** Implementation Details
+    Rollout (operator steps after landing on agents). The proxy CA's X.509 name constraints are compiled from
+    =remote_proxy_intercept_hosts()=, so a proxy whose CA predates this
+    change keeps serving every other host and answers a =CONNECT= to
+    =aicode.googleapis.com= with =remote_proxy_ca_rotation_required=. On the
+    fleet's proxy host:
+
+    1. Deploy an =ah= / =llm-api-proxy= build containing this change to
+       =macbook-2012= (=serve-remote=) and to the devices (the relay and the
+       sandbox egress allowlist derive the host set from the same table).
+    2. On =macbook-2012=: =llm-api-proxy serve-remote rotate-ca --state-dir <state dir>=
+       (the running =serve-remote= reloads the new CA); note the new
+       =sha256= it prints (also in =<state dir>/ca.json=).
+    3. In dotfiles =config/llm-proxy.json=, set =caSha256= to that value,
+       commit, and =home-switch= on every device, so relays pin the new CA.
+    4. Re-import any agy login signed in before agy asked for the =aicode=
+       scope (=ah credentials import agy <account>= after signing in with a
+       current agy); the proxy log names such accounts
+       (=remote_proxy_google_login_scope_missing=).
+    5. Live check from a held-login session: =agy --remote-agent= creates a
+       cloud project without =401=, and =agy --remote-control= lists
+       instances; then remove any =agy= entry from =[llm-proxy] direct-agents=.
+
+    agy's bidirectional voice RPCs are served from M3 on (no extra rollout
+    step beyond deploying a build that contains it).
+
+** M3: Bidirectional HTTP/2 gRPC request streaming and agy voice RPCs
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Stream HTTP/2 request DATA frames upstream as they arrive in =crates/llm-api-proxy/src/mitm.rs= (=handle_h2_request=) for gRPC requests, so a full-duplex bidirectional call neither buffers its whole body nor hangs, with h2 flow-control capacity released as frames are forwarded and response trailers forwarded as in M2.
+    - [X] Admit =JetskiRemoteAgentProxyService/StreamVoice=, =/StreamAudioTranscription= and =PredictionService/BidiGenerateContent= on =aicode.googleapis.com= in =crates/llm-api-proxy/src/remote/path_policy.rs= (remove the =TODO(M3)= refusals).
+    - [X] Add a hermetic full-duplex bidirectional gRPC end-to-end test in =crates/llm-api-proxy/tests/remote_google_login.rs=: the server's reply 1 reaches the client before the client ends its request stream, then client message 2 is answered by reply 2 and the trailers, with a vacuity guard, a negative control and a falsifying mutation.
+    - [X] Update =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9=), =specs/LLM-Request-Capture.md= and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to verified, and close =issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org=.
+
+*** Verification
+    - test_name: e2e_remote_proxy_aicode_grpc_bidirectional_streaming
+      file: crates/llm-api-proxy/tests/remote_google_login.rs
+      description: hermetic end to end through the real DeviceRelay and serve-remote over HTTP/2 (ALPN h2, placeholder agy-google login) to a simulated aicode.googleapis.com; StreamVoice and BidiGenerateContent each send message 1 with the request stream open and receive reply 1 before ending it, then message 2 is answered by reply 2 and the trailers (grpc-status 0, grpc-message, a custom trailer); upstream receives the login's real access token, te trailers, both messages and message 1 while the request was open; a device reset of an open StreamAudioTranscription resets the upstream call
+      status: passing
+      vacuity_guard: Asserts exactly three bidirectional calls reached the simulator, that each recorded first_message_while_open, and the exact messages and end of each (end, end, reset), not merely that the calls succeeded
+      negative_control: GeneratePluginAccessToken opened as a bidirectional call is refused 403 remote_proxy_path_refused on its request head while its stream is open and reaches no upstream; a Claude session's CONNECT to aicode is refused remote_proxy_host_not_served_by_account
+      falsifying_mutation: Forcing streams_body to false in handle_h2_request (mitm.rs; every gRPC body read whole first) turns the test red at "the answer to the first message reaches the device while its request stream is open" after the 10 s bound (run 2026-12-15 on nixos-ci-bare-002)
+    - test_name: only_amp_internal_is_decided_by_its_body
+      file: crates/llm-api-proxy/src/remote/path_policy.rs
+      description: rpc_reads_body is true only for Amp's /api/internal, so the remote proxy never streams a request its allowlist decides by the body
+      status: passing
+      negative_control: aicode's StreamVoice and another Amp path are not body-decided
+    - test_name: just test-rust-package-focused llm-api-proxy -E '(binary_id(=llm-api-proxy) & (test(path_policy) | test(te_trailers) | test(injection::tests) | test(ca::tests) | test(mitm::tests))) | binary_id(=llm-api-proxy::remote_google_login)'
+      description: the touched llm-api-proxy unit suites and the Google-login integration tests (139 tests) pass; the llm-api-proxy package suite passes; clippy and prek pass on the changed files
+      status: passing
+
+*** Spec Changes
+    - spec: specs/Remote-LLM-Proxy.md
+      sections: RLP-AREQ9
+      summary: Status: unary, server-streaming and bidirectional gRPC implemented and verified (M1-M3); agy's voice RPCs are served full duplex, minting methods and a missing aicode scope still refused on the request head.
+      commits: f9a3eab3b7
+      approval: editorial
+    - spec: specs/LLM-Request-Capture.md
+      sections: MITM step 4; Remote proxy service (Path allowlist, aicode.googleapis.com)
+      summary: Which requests stream (application/grpc[+fmt][;params], not gRPC-Web) and which are still read whole (inference requests, Amp's body-decided /api/internal, auth hosts the proxy answers); head checks run before the upstream opens; flow-control release, reset propagation, no clean end for a cut request; a streamed request is sent once (a 401/403/429 is passed on, not replayed on another account, its status still observed); traffic capture and plaintext recorder get it without its body; request trailers are not forwarded. The three voice methods move to Allowed.
+      commits: f9a3eab3b7
+      approval: approved 2026-12-16 by operator (relayed by fleet-campaign)
+    - spec: specs/3rd-Party-Agents/AntiGravity-Cloud.md
+      sections: Through the Remote LLM Proxy (RLP-AREQ9), item 6
+      summary: Voice is served full duplex.
+      commits: f9a3eab3b7
+      approval: editorial

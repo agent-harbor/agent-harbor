@@ -190,6 +190,17 @@ pub struct AskArgs {
     )]
     pub session: Option<String>,
 
+    /// Attach to an EXISTING conversation by its URL or id: print its history,
+    /// then follow it live (messages sent from the service's own page appear
+    /// as they arrive) until Ctrl-C or `--timeout` seconds. Asks nothing and
+    /// leaves the conversation as it is when it stops.
+    #[arg(
+        long,
+        value_name = "URL_OR_ID",
+        conflicts_with_all = ["session", "continue_session", "all", "only_agents", "with_agents"]
+    )]
+    pub attach: Option<String>,
+
     /// Per-service timeout in seconds (default: 120).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
@@ -331,6 +342,9 @@ impl AskArgs {
     /// Execute the `ah ask` command.
     #[allow(clippy::disallowed_methods)]
     pub async fn run(self, config: &Config) -> Result<()> {
+        if let Some(target) = self.attach.clone() {
+            return self.run_attach(config, &target).await;
+        }
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
 
@@ -561,6 +575,85 @@ impl AskArgs {
     /// Resolve the question from attached files (`-f`/`--file`), `--prompt-file`,
     /// positional `QUESTION`, or stdin.
     #[allow(clippy::disallowed_methods)]
+    /// `ah ask --attach <URL_OR_ID>`: replay an existing conversation's
+    /// history, then follow it live (`specs/Cloud-Session-Event-Capture.md`
+    /// CACP-AREQ2), and detach without touching it.
+    async fn run_attach(&self, config: &Config, target: &str) -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ask_config = config.ask().cloned().unwrap_or_default();
+        let service = match self.service.or_else(|| service_of_url(target)) {
+            Some(service) => service,
+            None => anyhow::bail!(
+                "cannot tell the chat service of {target:?}; pass --service (chatgpt, claude, gemini, grok)"
+            ),
+        };
+        let browser_profile =
+            self.browser_profile.as_deref().or(ask_config.browser_profile.as_deref());
+        let profile = provider_discovery::discover_chat_services(browser_profile)
+            .into_iter()
+            .find(|(candidate, _)| *candidate == service)
+            .map(|(_, profile)| profile.path)
+            .with_context(|| {
+                format!(
+                    "no Agent Browser Profile offers {}",
+                    service.to_provider_string()
+                )
+            })?;
+        let request = crate::chat_attach::AttachRequest {
+            service,
+            target: target.to_owned(),
+            profile,
+            cursor: None,
+        };
+        let display = crate::display_session::DisplaySession::ensure()
+            .context("starting the display session the automation host draws on")?;
+        let json = self.json;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let worker = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+            let mut attachment =
+                crate::chat_attach::ChatAttachment::attach(&request, &display, &mut |_| {})
+                    .map_err(|failure| anyhow::anyhow!("attach failed: {failure}"))?;
+            for item in attachment.history() {
+                print_attached(json, "history", item);
+            }
+            while !thread_stop.load(Ordering::SeqCst) {
+                if let Some(event) = attachment.next_event(std::time::Duration::from_millis(200))? {
+                    print_attached(json, "live", &event);
+                }
+            }
+            attachment.detach()
+        });
+        let limit = self.timeout.map(std::time::Duration::from_secs);
+        tokio::pin!(worker);
+        let finished_early = tokio::select! {
+            result = &mut worker => Some(result),
+            _ = tokio::signal::ctrl_c() => None,
+            _ = async {
+                match limit {
+                    Some(limit) => tokio::time::sleep(limit).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => None,
+        };
+        let result = match finished_early {
+            Some(result) => result,
+            None => {
+                stop.store(true, Ordering::SeqCst);
+                worker.await
+            }
+        };
+        let detached = result.context("the attach thread failed")??;
+        debug!(?detached, "detached from the conversation");
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("Detached; the conversation was left as it is.");
+        }
+        Ok(())
+    }
+
     fn resolve_question(&self) -> Result<String> {
         let mut sections: Vec<String> = Vec::new();
 
@@ -835,6 +928,40 @@ fn parse_boolish_flag(raw: &str) -> std::result::Result<bool, String> {
         other => Err(format!(
             "invalid boolean value '{other}' (expected yes/no/true/false/1/0)"
         )),
+    }
+}
+
+/// The chat service a conversation URL belongs to.
+fn service_of_url(target: &str) -> Option<ChatService> {
+    let host = url::Url::parse(target).ok()?.host_str()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    match host.as_str() {
+        "chatgpt.com" | "chat.openai.com" => Some(ChatService::ChatGpt),
+        "claude.ai" => Some(ChatService::Claude),
+        "gemini.google.com" => Some(ChatService::Gemini),
+        "grok.com" | "x.com" => Some(ChatService::Grok),
+        _ => None,
+    }
+}
+
+/// Print one attached history item or live event: NDJSON with `--json`,
+/// else its text (user turns under a `## User` heading, as `ah threads get`
+/// renders them).
+#[allow(clippy::disallowed_methods)]
+fn print_attached(json: bool, phase: &str, item: &serde_json::Value) {
+    if json {
+        println!("{}", serde_json::json!({"phase": phase, "item": item}));
+        return;
+    }
+    match crate::chat_attach::display_text(item) {
+        Some(("user", text)) => println!("\n## User\n\n{text}\n\n## Assistant\n"),
+        Some((_, text)) if phase == "history" => println!("{text}"),
+        Some((_, text)) => {
+            use std::io::Write as _;
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+        None => {}
     }
 }
 

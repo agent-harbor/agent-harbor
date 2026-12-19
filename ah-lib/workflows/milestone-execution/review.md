@@ -22,7 +22,8 @@ Record") is what the operator reads instead of the diff. Check it against the wo
 - every spec change in the diff has an entry whose `summary` states what the change does
   to the specified behaviour — a summary that misstates or understates a spec change is a
   **blocking** finding, because the operator approves specs from it;
-- an entry marked `approved` cites a feedback response, and one marked `editorial` changes
+- an entry marked `approved` records an approval the operator actually gave (its
+  parenthesised note is free text and may be absent), and one marked `editorial` changes
   no behaviour;
 - the tests listed are the tests added, with the status they really have;
 - Implementation Details describes the architecture that was built, not the plan.

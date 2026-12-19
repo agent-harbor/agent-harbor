@@ -1667,3 +1667,292 @@ button.af-divider-label:hover {
   overflow-wrap: anywhere;
   line-height: var(--af-line-height, 1.55);
 }
+
+/* ---- Anti-halting work rows (expandable in-place + interactive PTY) ----- */
+
+.af-ah-shield {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.af-ah-shield[data-tone='warning'] {
+  color: var(--status-warning);
+}
+
+.af-ah-shield[data-tone='danger'] {
+  color: var(--status-error);
+}
+
+.af-ah-shield[data-tone='success'] {
+  color: var(--status-success);
+}
+
+.af-ah-shield[data-tone='info'] {
+  color: var(--brand-primary);
+}
+
+.af-ah-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+  border: 1px solid var(--af-edge);
+  background: var(--af-surface);
+  color: var(--text-primary);
+}
+
+.af-ah-badge[data-tone='warning'] {
+  color: var(--status-warning-text);
+  border-color: color-mix(in oklch, var(--status-warning) 36%, transparent);
+  background: color-mix(in oklch, var(--status-warning) 10%, transparent);
+}
+
+.af-ah-badge[data-tone='danger'] {
+  color: var(--status-error-text);
+  border-color: color-mix(in oklch, var(--status-error) 36%, transparent);
+  background: color-mix(in oklch, var(--status-error) 10%, transparent);
+}
+
+.af-ah-badge[data-tone='success'] {
+  color: var(--status-success-text);
+  border-color: color-mix(in oklch, var(--status-success) 36%, transparent);
+  background: color-mix(in oklch, var(--status-success) 10%, transparent);
+}
+
+.af-ah-badge[data-tone='info'] {
+  color: var(--brand-primary);
+  border-color: color-mix(in oklch, var(--brand-primary) 34%, transparent);
+  background: color-mix(in oklch, var(--brand-primary) 9%, transparent);
+}
+
+.af-ah-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0 4px 20px;
+}
+
+.af-ah-summary {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  margin: 0;
+}
+
+.af-ah-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--af-edge);
+  background: var(--af-surface);
+}
+
+.af-ah-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.af-ah-k {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.af-ah-v {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.af-ah-v[data-mono] {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+/*
+ * Anti-halting work rows: size the right metadata to its content (so short
+ * tags like `93% · L1` do not starve the command subject), and keep the hover
+ * timestamp chip from colliding with multi-part metadata (`Terminated · 96% · L2`)
+ * or popping up while the operator interacts with an expanded card/terminal.
+ */
+[data-anti-halting-row] > .af-line > .af-detail {
+  width: auto;
+  max-width: var(--af-meta);
+  transition: opacity var(--af-d-fade) var(--motion-ease-out);
+}
+
+[data-activity-feed]
+  .af-feed
+  [data-feed-row][data-row-kind='anti-halting'][data-af-level='1']:hover:not(
+    :has(> [data-anti-halting-row] > .af-line:hover)
+  )
+  .af-d-time:not([data-newest]) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-activity-feed]
+  .af-feed
+  [data-feed-row][data-row-kind='anti-halting']:has(> [data-anti-halting-row] > .af-line:hover)
+  > [data-anti-halting-row]
+  > .af-line:has(> .af-rail:not([data-flow]))
+  > .af-detail,
+[data-activity-feed]
+  .af-feed
+  [data-feed-row][data-row-kind='anti-halting']:is(
+    :focus-visible,
+    :has(> [data-anti-halting-row] > .af-line :focus-visible)
+  )
+  > [data-anti-halting-row]
+  > .af-line:has(> .af-rail:not([data-flow]))
+  > .af-detail {
+  opacity: 0;
+}
+
+.af-ah-note {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.af-ah-note-text {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.af-ah-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.af-ah-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.af-ah-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+}
+
+.af-ah-pre {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--af-edge);
+  background: var(--surface-page);
+  font-family: var(--font-mono);
+  font-size: var(--af-d-code-size, 12px);
+  line-height: 1.38;
+  color: var(--text-primary);
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.af-ah-feedback {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--af-edge);
+  background: var(--surface-page);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.af-ah-inline-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--af-edge);
+  background: var(--af-surface);
+  color: var(--text-primary);
+}
+
+.af-ah-returned-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid color-mix(in oklch, var(--status-success) 38%, transparent);
+  background: color-mix(in oklch, var(--status-success) 10%, transparent);
+  color: var(--status-success-text);
+}
+
+.af-ah-returned-banner[data-tone='danger'] {
+  border-color: color-mix(in oklch, var(--status-error) 38%, transparent);
+  background: color-mix(in oklch, var(--status-error) 10%, transparent);
+  color: var(--status-error-text);
+}
+
+.af-ah-terminal-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.af-ah-inspect-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-interactive, var(--af-edge));
+  background: var(--af-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.af-ah-inspect-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--brand-primary);
+  background: var(--af-surface-2);
+}
+
+.af-ah-inspect-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--border-active);
+  outline-offset: 2px;
+}

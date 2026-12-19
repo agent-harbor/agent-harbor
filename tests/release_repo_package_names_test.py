@@ -80,9 +80,11 @@ class RepoPackageNamesTest(unittest.TestCase):
         cls.nfpm = cls.work / "nfpm"
         cls.nfpm.mkdir()
         cls.built: dict[tuple[str, str], Path] = {}
-        for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"):
+        # The keyring package is a .deb and an .rpm only (specs/Packaging.md
+        # § "The release key and its keyring package").
+        for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", "agent-harbor-archive-keyring"):
             text = config_text(name, variables)
-            for packager in PACKAGERS:
+            for packager in PACKAGERS if name != "agent-harbor-archive-keyring" else ("deb", "rpm"):
                 package = build(text, packager, cls.work / "out" / f"{name}-{packager}")
                 cls.built[(name, packager)] = shutil.copy2(package, cls.nfpm / package.name)
         # electron-builder's .deb and .rpm, header name agent-harbor, version
@@ -122,9 +124,13 @@ class RepoPackageNamesTest(unittest.TestCase):
 
     def test_declared_names_are_the_nfpm_configs(self) -> None:
         self.assertEqual(self.guard.declared_names(ROOT / "packaging/nfpm"),
-                         {"agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"})
+                         {"agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", "agent-harbor-archive-keyring"})
 
     def test_the_nfpm_set_is_accepted(self) -> None:
+        # Vacuity guard: the set holds the keyring package's .deb and .rpm.
+        self.assertIn(("agent-harbor-archive-keyring", "rpm"), self.built)
+        header = self.guard.read_header(self.built[("agent-harbor-archive-keyring", "rpm")])
+        self.assertEqual((header.name, header.arch), ("agent-harbor-archive-keyring", "noarch"))
         result = self.run_cli(self.nfpm)
         self.assertEqual(result.returncode, 0, result.stderr)
 

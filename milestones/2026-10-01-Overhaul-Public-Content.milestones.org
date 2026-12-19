@@ -139,3 +139,17 @@
     - .github/workflows/
     - Justfile
     - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md
+
+** LEGACY-M20: Docs Site legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Docs-Site.md][Docs Site historical record]].
+
+*** Deliverables
+    - [ ] Retain unfinished navigation, authoring, content, branding, version surfacing and build/search verification from the Docs Site plan. Localization L10N.T8 owns the separately tracked i18n item and its dependency.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

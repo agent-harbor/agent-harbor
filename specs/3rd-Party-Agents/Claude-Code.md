@@ -561,6 +561,24 @@ In this mode, Claude Code:
 | non-interactive | stream-json   | native        | ✓         | `--print --output-format stream-json` |
 | \*              | \*            | ah            | ✓         | Normalized by Agent Harbor            |
 
+**Standard input in print mode (measured).** These records serve the rules in
+[direct-launchers.md § One-shot launches fail fast](../CLI/direct-launchers.md#one-shot-launches-fail-fast),
+which speak of an agent's one-shot mode in general:
+
+- **It refuses a terminal on stdin.** Claude Code 2.1.322, measured 2026-12-10:
+  `claude -p --input-format stream-json --output-format stream-json` with its
+  stdin a pseudo-terminal, in raw or canonical mode, exits at once with status 1
+  and `Error: Input must be provided either through stdin or as a prompt argument
+when using --print`, before any request. With stdin a pipe, the same session
+  answered three questions, one of them 20,000 characters, and ended cleanly when
+  the pipe was closed. Measured against a local stub of the Messages API.
+- **It reads its prompt from stdin.** Agent Harbor's adapter gives a
+  `--non-interactive` launch its prompt as a file on stdin
+  (`write_prompt_stdin_file`, crates/ah-agents/src/claude.rs), observed by the
+  end-to-end test `recorded_launch_gives_the_agent_its_piped_stdin` on 2026-12-11.
+
+_Approved 2026-12-11 by ZK (stdin by capability; Claude Code measured records)._
+
 Notes:
 
 - Claude Code supports all output format combinations
@@ -734,3 +752,16 @@ records for each version range.
 | `draft`            | assumption: read from the input box on screen; a long paste is collapsed into a placeholder and counts as not readable; no draft store known.                                                                                                                                                                                                                                                                                                                                                                                         |
 | `quirks`           | the agent reported an auto-backgrounded task as ended (exit 130) while its relay keeper kept the process running for 8 minutes (verified): a `session.activity.discrepancy`.                                                                                                                                                                                                                                                                                                                                                          |
 | `tested_versions`  | 2.1.312 (observations above and the lab measurements of resume_behavior); native resume by `test_session_supervision_native_resume_history_matrix` on 2.1.312 and 2.1.322, whose entry declares none of the 2.1.312 observations.                                                                                                                                                                                                                                                                                                     |
+
+## Composer paste limit
+
+The largest paste Claude Code's composer takes whole, as one draft that a single
+Enter submits. Agent-Notification-Channel.md ANC-AREQ7's idle backstop types
+a message with the events queued before it in one paste and relies on this
+limit; each record names the version range, the date and the method.
+
+_Approved 2026-12-11 by ZK (notif-routing q16)._
+
+| Versions | Limit        | Measured | Method                                                                                                                                                         |
+| -------- | ------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| none     | not measured | —        | pending: a bracketed paste of 10, 20 and 40 KB typed by TUI injection into the real agent under the recorder, checking that the submitted prompt arrives whole |

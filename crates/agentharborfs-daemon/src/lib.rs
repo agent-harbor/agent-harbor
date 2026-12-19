@@ -9,6 +9,8 @@
 
 pub mod bound_scope;
 pub mod daemon;
+#[cfg(unix)]
+pub mod export_dir;
 pub mod handshake;
 #[cfg(target_os = "macos")]
 pub mod macos;

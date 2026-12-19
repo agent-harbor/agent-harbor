@@ -529,12 +529,13 @@ pub struct ListeningMenu {
 
 impl ListeningMenu {
     pub fn label(&self) -> String {
-        let label = format!("Listen for \u{201c}{}\u{201d}", self.phrase);
-        if self.managed {
-            format!("{label} (managed)")
+        let phrase = self.phrase.as_str();
+        let msg = if self.managed {
+            crate::l10n::msg::launcher::tray_listen_for_managed(phrase)
         } else {
-            label
-        }
+            crate::l10n::msg::launcher::tray_listen_for(phrase)
+        };
+        crate::l10n::tr(&msg)
     }
 }
 
@@ -1046,6 +1047,7 @@ pub const TRAY_MENU_ACTION_IDS: &[&str] = &[
 /// fleet machines the daemon reports, then the app and Quit (the order of
 /// specs/Agent-Harbor-GUI.md "Tooltip + context menu").
 pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
+    use crate::l10n::{msg::launcher, tr};
     let item = |id: &str, label: &str, enabled: bool| TrayMenuEntry::Item {
         id: id.to_owned(),
         label: label.to_owned(),
@@ -1053,8 +1055,8 @@ pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
         checked: None,
     };
     let mut entries = vec![
-        item(TRAY_MENU_NEW_TASK_ID, "New Task…", true),
-        item(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true),
+        item(TRAY_MENU_NEW_TASK_ID, &tr(&launcher::tray_new_task()), true),
+        item(TRAY_MENU_NEW_CHAT_ID, &tr(&launcher::tray_new_chat()), true),
     ];
     if !sections.shortcut_failures.is_empty() {
         entries.push(TrayMenuEntry::Separator);
@@ -1093,10 +1095,18 @@ pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
         }
     }
     entries.push(TrayMenuEntry::Separator);
-    entries.push(item(TRAY_MENU_ACCOUNT_LIMITS_ID, "Account limits", true));
-    entries.push(item(TRAY_MENU_OPEN_APP_ID, "Open Agent Harbor", true));
+    entries.push(item(
+        TRAY_MENU_ACCOUNT_LIMITS_ID,
+        &tr(&launcher::tray_account_limits()),
+        true,
+    ));
+    entries.push(item(
+        TRAY_MENU_OPEN_APP_ID,
+        &tr(&launcher::tray_open_app()),
+        true,
+    ));
     entries.push(TrayMenuEntry::Separator);
-    entries.push(item(TRAY_MENU_QUIT_ID, "Quit Agent Harbor", true));
+    entries.push(item(TRAY_MENU_QUIT_ID, &tr(&launcher::tray_quit()), true));
     entries
 }
 

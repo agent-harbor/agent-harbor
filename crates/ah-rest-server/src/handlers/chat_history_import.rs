@@ -64,7 +64,8 @@
 //! # Answers
 //!
 //! `200` with the import report in the JSON form of
-//! `ah chat-history import --json` without `file` ([`ImportReport::to_json`]).
+//! `ah chat-history import --json` without `file` ([`ImportReport::to_json`]),
+//! plus `uploader`, who sent the bundle ([`ChatImportUploader`]).
 //! A refusal is `{"error": {"code", "message"}}`:
 //!
 //! | Status | Codes                                                                        |
@@ -80,6 +81,16 @@
 //! The credential's `401` and `403` and the limit's `429` are the
 //! authentication, tenant and rate-limit layers' own answers, with their
 //! problem-document body ([`crate::error::ServerError`]'s `ProblemDetails`).
+//!
+//! # The uploader
+//!
+//! The route records who uploaded each bundle, so a bad bundle can be traced
+//! to its device (`specs/Hub-Synced-Session-Search.md` § "How a device
+//! obtains the import token", "The uploader is recorded"): the executor id an
+//! enrollment's `chat_history_import` token carries, or the principal of the
+//! owner's API key or login session ([`ChatImportUploader`]). It is in the
+//! route's log line, of an import and of a refusal alike, and in the `200`
+//! body.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -102,6 +113,7 @@ use crate::config::DeploymentMode;
 use crate::data_auth::DataPrincipal;
 use crate::error::ServerError;
 use crate::handlers::chat_history::{HistoryAudience, open_session_store_for_tenant};
+use crate::recording_upload_auth::RecordingUploadAuthorization;
 use crate::session_credentials::{VaultUnlockFailure, unlock_vault};
 use crate::state::AppState;
 
@@ -346,20 +358,188 @@ impl IntoResponse for ImportRefusal {
     }
 }
 
+/// Who uploaded a bundle (module documentation, "The uploader"): the
+/// credential the authentication and tenant layers admitted, as the `200`
+/// body's `uploader` names it ([`Self::to_json`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatImportUploader {
+    /// An enrollment's `chat_history_import` token: the executor id it
+    /// carries, which the gateway took from the executor's SVID.
+    /// `{"kind": "enrollment", "executorId"}`.
+    Enrollment { executor_id: String },
+    /// The owner's API key: the user a per-user key attributes requests to,
+    /// else the deployment owner (`single-user`), and the client name of a
+    /// named key. `{"kind": "api-key", "principal", "keyName"?}`.
+    ApiKey {
+        principal: String,
+        key_name: Option<String>,
+    },
+    /// A login session (`ah login`, a `Bearer` JWT): its subject, and the
+    /// client name of the named key it was exchanged for.
+    /// `{"kind": "login-session", "principal", "keyName"?}`.
+    LoginSession {
+        principal: String,
+        key_name: Option<String>,
+    },
+}
+
+impl ChatImportUploader {
+    /// The uploader of a request the layers admitted: the enrollment token's
+    /// claims (`RecordingUploadAuthorization`, inserted by the tenant
+    /// middleware), else the owner's `ApiKey` or `Bearer` credential, resolved
+    /// as the tenant middleware validated it
+    /// ([`crate::auth::AuthConfig::authenticate_api_key`],
+    /// [`crate::auth::AuthConfig::validate_key_bound_jwt`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Auth`] for a request whose credential does not resolve,
+    /// which the layers before the handler never admit: the route imports
+    /// nothing it cannot attribute.
+    pub fn of_request(
+        state: &AppState,
+        enrollment: Option<&RecordingUploadAuthorization>,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Self, ServerError> {
+        if let Some(RecordingUploadAuthorization(claims)) = enrollment {
+            return Ok(Self::Enrollment {
+                executor_id: claims.executor_id.clone(),
+            });
+        }
+        let auth = crate::auth::AuthConfig::from_server_config(&state.config);
+        let presented = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        // The credential is read exactly as the tenant middleware read it
+        // (`resolve_single_user_tenant_context`: every leading scheme word
+        // stripped, then trimmed), so every credential it admitted resolves
+        // here to the same identity.
+        if presented.starts_with("ApiKey ") {
+            let key = presented.trim_start_matches("ApiKey ").trim();
+            let identity = auth.authenticate_api_key(key)?;
+            return Ok(Self::ApiKey {
+                principal: identity.user_id.unwrap_or_else(|| {
+                    crate::handlers::executor_enrollment::SINGLE_USER_PRINCIPAL_ID.to_string()
+                }),
+                key_name: identity.key_name,
+            });
+        }
+        if presented.starts_with("Bearer ") {
+            let token = presented.trim_start_matches("Bearer ").trim();
+            let claims = auth.validate_key_bound_jwt(token)?;
+            return Ok(Self::LoginSession {
+                principal: claims.claims.sub,
+                key_name: claims.api_key_name,
+            });
+        }
+        Err(ServerError::Auth(
+            "the chat-history import could not attribute the request to a credential".to_string(),
+        ))
+    }
+
+    /// The `uploader` of the `200` body.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Enrollment { executor_id } => {
+                json!({ "kind": "enrollment", "executorId": executor_id })
+            }
+            Self::ApiKey {
+                principal,
+                key_name,
+            } => principal_json("api-key", principal, key_name.as_deref()),
+            Self::LoginSession {
+                principal,
+                key_name,
+            } => principal_json("login-session", principal, key_name.as_deref()),
+        }
+    }
+}
+
+/// `{"kind", "principal", "keyName"?}`.
+fn principal_json(kind: &str, principal: &str, key_name: Option<&str>) -> Value {
+    let mut value = json!({ "kind": kind, "principal": principal });
+    if let Some(key_name) = key_name {
+        value["keyName"] = json!(key_name);
+    }
+    value
+}
+
+/// The uploader in a log line: `enrollment executor <id>`,
+/// `api-key <principal>[ key <name>]` or `login-session <principal>[ key
+/// <name>]`.
+impl std::fmt::Display for ChatImportUploader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, principal, key_name) = match self {
+            Self::Enrollment { executor_id } => {
+                return write!(f, "enrollment executor {executor_id}");
+            }
+            Self::ApiKey {
+                principal,
+                key_name,
+            } => ("api-key", principal, key_name),
+            Self::LoginSession {
+                principal,
+                key_name,
+            } => ("login-session", principal, key_name),
+        };
+        write!(f, "{kind} {principal}")?;
+        if let Some(key_name) = key_name {
+            write!(f, " key {key_name}")?;
+        }
+        Ok(())
+    }
+}
+
 /// `POST /api/v1/chat-history/import[?dry_run=true]` (module documentation).
 pub async fn import_chat_history(
     State(state): State<AppState>,
     tenant: Option<Extension<TenantContext>>,
     principal: Option<Extension<DataPrincipal>>,
+    enrollment: Option<Extension<RecordingUploadAuthorization>>,
     Query(params): Query<ChatHistoryImportParams>,
     request: Request,
 ) -> Response {
+    // 1. The deployment. The authentication layer answered this already;
+    //    checked again so the handler never imports on a multi-tenant server
+    //    whatever layer reaches it.
+    if state.config.deployment_mode == DeploymentMode::MultiTenant {
+        return ImportRefusal::not_served().into_response();
+    }
+    // Who uploads, before anything of the bundle is read: every log line
+    // below names it.
+    let enrollment = enrollment.map(|Extension(enrollment)| enrollment);
+    let uploader =
+        match ChatImportUploader::of_request(&state, enrollment.as_ref(), request.headers()) {
+            Ok(uploader) => uploader,
+            Err(error) => {
+                tracing::warn!(
+                    event = "chat_history_import_refused",
+                    reason = %error,
+                    "refused a chat history bundle it could not attribute"
+                );
+                return error.into_response();
+            }
+        };
     let principal = principal.map(|Extension(principal)| principal);
-    match import(&state, tenant.as_ref(), principal.as_ref(), params, request).await {
-        Ok(report) => (StatusCode::OK, axum::Json(report)).into_response(),
+    match import(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref(),
+        params,
+        request,
+        &uploader,
+    )
+    .await
+    {
+        Ok(mut report) => {
+            report["uploader"] = uploader.to_json();
+            (StatusCode::OK, axum::Json(report)).into_response()
+        }
         Err(refusal) => {
             tracing::warn!(
                 event = "chat_history_import_refused",
+                uploader = %uploader,
                 code = refusal.code,
                 status = refusal.status.as_u16(),
                 reason = %refusal.message,
@@ -376,13 +556,8 @@ async fn import(
     principal: Option<&DataPrincipal>,
     params: ChatHistoryImportParams,
     request: Request,
+    uploader: &ChatImportUploader,
 ) -> Result<Value, ImportRefusal> {
-    // 1. The deployment. The authentication layer answered this already;
-    //    checked again so the handler never imports on a multi-tenant server
-    //    whatever layer reaches it.
-    if state.config.deployment_mode == DeploymentMode::MultiTenant {
-        return Err(ImportRefusal::not_served());
-    }
     // 3. The media type, then the size: both are refused before any byte is
     //    read (an announced length over the limit), and a body that grows
     //    past the limit as soon as it does.
@@ -445,6 +620,7 @@ async fn import(
     let header = verified.header();
     tracing::info!(
         event = "chat_history_import",
+        uploader = %uploader,
         source_device = %header.source_device,
         dry_run = report.dry_run,
         sessions = header.session_count,

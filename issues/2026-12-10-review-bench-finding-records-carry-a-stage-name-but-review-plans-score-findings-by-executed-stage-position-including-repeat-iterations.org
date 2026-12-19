@@ -1,0 +1,56 @@
+#+TITLE: Review-bench finding records carry a stage name, but Review Plans score findings by executed stage position, which repeats and gotos make different
+# cspell:ignore gotos
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: specs/Review-Bench/Adjudication.md (finding record), specs/Review-Bench/Scoring.md § Counts, specs/Code-Review-Agents/Review-Plans.md § How plans meet measurement
+  :spec: specs/Code-Review-Agents/Review-Plans.md § How plans meet measurement
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  The finding record has one field for this: "`stage` | The review plan stage
+  the reviewer ran in." (specs/Review-Bench/Adjudication.md:36@70a2eb2ca).
+  Scoring.md:31-36 scores "by **stage position**" ("A stage-2 reviewer ...").
+
+  Severity: low. Planned design; a finding record built from Adjudication.md
+  cannot be scored the way Review-Plans requires.
+
+* Expected
+
+  Review-Plans.md:181-185: "Findings are scored by executed stage position
+  ... Skipped stages do not count as positions, and repeat iterations are
+  positions of their own." With =repeat= (Review-Plans.md:138) and =goto=
+  (:141) one stage name runs at several positions, and a skipped stage shifts
+  later positions, so a stage name does not determine the position. Review-Plans
+  also says =ah session report= names "the stage and iteration each reviewer
+  ran in" (:123-124).
+
+  Proposed: the finding record carries the executed position (and the stage
+  name and iteration), and Scoring.md says "executed stage position" with
+  Review-Plans' skip/repeat rule.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show origin/agents:specs/Review-Bench/Adjudication.md | sed -n 25,37p=
+  - =git show origin/agents:specs/Review-Bench/Scoring.md | sed -n 24,37p=
+  - =git show origin/agents:specs/Code-Review-Agents/Review-Plans.md | sed -n 135,141p;181,185p=
+
+* Related
+
+  - specs/Adversarial-Review-Measurement.md (owner of RVB)
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree.

@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator BASHPID -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator BASHPID Homeostate bootevt Cardano recognising -->
 
 <!-- cspell:words omnibox -->
 
@@ -2924,3 +2924,96 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 
 - Decision: late events are accepted for a bounded time and marked late, then dropped and counted.
 - Applies to: the codetracer-pm shell recorder spec named in `Q-1030.md`.
+
+### Q-1034 — a lost Homeostate dispatch is reconciled by key (answered 2026-12-04)
+
+- Decision (the broker's pick, accepted): re-send under the same `Idempotency-Key` until `ResendGiveUpSeconds`, then
+  `response_lost`; keep its trace and report directories until reconciled.
+- Applies to: the platform Homeostate dispatch spec (§9.1, the Incidents page and CLI rows in §9 and §14,
+  C-DISPATCH-5), and Agent Harbor's statement of its key retention window.
+
+### Q-1035 — a bare `Acknowledge` never answers an expected response (answered 2026-12-04)
+
+- Decision (the broker's pick, accepted): `/respond` refuses it; the notification stays `AwaitingResponse`.
+- Applies to: the agent-harbor notification spec named in `Q-1035.md` and the d015 confirmation plan's test.
+
+### Q-1036 — PgBouncer: peer on the socket, SCRAM over TCP (answered 2026-12-04)
+
+- Decision: `peer` for Unix-socket clients; SCRAM via `auth_query` under a module-provisioned `auth_user` for TCP.
+- Applies to: agent-harbor's NixOS module (PgBouncer HBA and auth settings) and its README's production section.
+
+### Q-1037 — an Aztec ChainSnapshot carries everything needed to resume (answered 2026-12-04)
+
+- Decision (the broker's pick, accepted): queued transactions, unsealed L1-to-L2 messages and facade-registered
+  contracts are in the snapshot; the round-trip test covers each.
+- Applies to: the codetracer-pm BlockTracer Aztec snapshot spec (the F21 remainder of `reports/d021`).
+
+### Q-1040 — Windows IOCTL replay: reviewer error (2026-12-07)
+
+- Decision (the operator's correction): replay serves every `NtDeviceIoControlFile`/`NtFsControlFile` from the
+  recording and hard-fails on a consume failure (`MCR-Emulator-Replay-Contract-Windows.md:12089`); later reads are
+  recorded calls too, so no device state is recreated and no per-code policy is needed. The finding (re041/new:2,
+  d030 F15) closes as a reviewer error; no spec change. The real record-side capture gap stays in codetracer-pm
+  `issues/2026-11-30-windows-device-io-control-captures-output-only-on-status-success-and-drops-warning-partial-output.md`.
+
+### Q-1038 — the load balancer's multi-host transport is specified first (2026-12-07)
+
+- Decision (not the recommendation): the owning spec defines the backend transport (authenticated TLS or a named
+  private network), then the NixOS module enforces it.
+- Applies to: agent-harbor `specs/Durable-Execution-State-and-HA.md` (replicas behind a load balancer) or the
+  load-balancer spec, and `services.agent-harbor.load-balancer`; M10's "private network" gate is re-checked.
+
+### Q-1039 — `bootevt.bin` gets a version bump; one class bit per slot (2026-12-07)
+
+- Decision (not the recommendation): a format version bump, bit flags kept with exactly one class bit required, and a
+  run binding for the sidecar.
+- Applies to: the codetracer-pm spec of `bootevt.bin` named in `Q-1039.md`, its reader and writer.
+
+### Q-1041 — the binary cache gets a multi-tenant authorization design (2026-12-07)
+
+- Decision (operator: "Specify it. Existing nix binary cache designs may be used as influence here. I know that Cachix
+  has user authentication for example"): a multi-tenant authorization section with branch-scoped write namespaces,
+  modelled on existing Nix caches (Cachix: per-user and per-cache tokens, read and write scopes, signing keys). The
+  launch copy stays.
+- Applies to: reprobuild-pm `spec/Binary-Caches.md`.
+
+### Q-1043 — early CPU-identity readers are matched by creation provenance (2026-12-07)
+
+- Decision (not the recommendation): each founding thread's creation provenance is recorded and replay threads are
+  matched by it; no refusal.
+- Applies to: the codetracer-pm macOS recorder spec named in `Q-1043.md` (inbox `re043/new:1`).
+
+### Q-1044 — a turn owner's creator chain is released now (2026-12-07)
+
+- Decision: release the nearest runnable ancestor until the chain's creations complete; refuse cycles and inconsistent
+  creation records; test three generations.
+- Applies to: the codetracer-pm replay scheduling spec named in `Q-1044.md` (inbox `re043/new:2`).
+
+### Q-1045 — writes in flight at exit are published at the exit barrier (2026-12-07)
+
+- Decision: inside the contract; the disclosed exception goes.
+- Applies to: the codetracer-pm recorder spec named in `Q-1045.md` (inbox `re043/new:3`).
+
+### Q-1046 — Journal in the reconciler (2026-12-17)
+
+- Decision: reprobuild's hook reconciler journals a hook-set transition before its first write and defines which interrupted states resume and which refuse for the operator, for every repository that uses it (Cardano and Fuel included). `just install-hooks` relies on it rather than recognising states itself.
+- Spec files: codetracer-pm `spec/Testing/Cardano-Fuel-Canonical-Prek-Execution.md` item 4 (points to the reconciler); reprobuild-pm hooks spec (the reconciler's journal and resumable/refuse state set); `EVM-Canonical-Managed-Hook-Factory-Transition.md`. Record: d044 F2.
+- Drafted wording (reprobuild-pm hooks spec, reconciler): "Before its first write, the reconciler journals the intended transition (old and new hook sets). An interrupted transition found by the next `hooks ensure`, commit or installer run resumes when the journal names it and the on-disk state is one of its recorded intermediate states; any other state refuses by name and points the operator at the journal."
+
+### Q-1047 — Bind source digests (2026-12-17)
+
+- Decision: the Fuel variable-identity map v1 binds the SHA-256 of each source file it names, checked against the recorded sources before use; the source set is the files the map names.
+- Spec file: codetracer-pm `spec/Testing/Fuel-Pinned-Variable-Identity-Producer.md`. Record: d044 F15.
+- Drafted wording: "Map v1 also binds the SHA-256 of each source file the map names; before use the reader checks each against the recorded sources and refuses a map whose sources differ, even when the bytecode hash matches."
+
+### Q-1048 — A `valuesError` field (2026-12-17)
+
+- Decision: in `ct-print --json`, a step whose values failed to decode carries a `valuesError` field (absent when values decoded); the stderr warning stays. The JSON says what is known (as under Q-1078).
+- Spec: the `ct-print --json` public contract in codetracer-trace-format-nim; codetracer-pm `spec/Testing/Known-Test-Failures.md` (`assign` records). Record: d044 F19 (residual).
+- Drafted wording: "A JSON step carries `valuesError` (a string naming the decode failure) when its values could not be decoded, and omits it otherwise, so a reader can tell decoded-empty (`values: []`, no `valuesError`) from undecodable."
+
+### Q-1049 — Separate namespace (2026-12-17)
+
+- Decision: logical-context (coroutine) switches get their own record or tag; `ThreadSwitch` and a crossing's `thread_id` carry only OS thread ids, so the two id spaces cannot collide by construction.
+- Spec files: codetracer-trace-format-spec `nested-trace-correlation.md` §1.5 items 1-2 (public); codetracer-pm `Mixed-Trace-Lua.md` §2.1 follows it. Record: d052 F1.
+- Drafted wording (§1.5): "OS threads and logical contexts (coroutines, fibers) have separate id spaces. `ThreadSwitch` and a crossing's `thread_id` name OS threads only; a switch of logical context is recorded by its own context-switch record carrying the context id and the OS thread it runs on, so a context that moves between OS threads is visible."

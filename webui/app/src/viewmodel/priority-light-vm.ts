@@ -13,6 +13,7 @@
  */
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 export type PriorityLightTone = 'urgent' | 'high' | 'normal' | 'low';
 
@@ -30,6 +31,22 @@ const CHEVRONS = 3;
 
 const LIT: Record<SessionPriority, number> = { urgent: 3, high: 2, normal: 1, low: 0 };
 
+/** The light's accessible name per level, one whole message each so no level word is composed in. */
+const LABEL: Record<SessionPriority, Msg> = {
+  urgent: t({ comment: "The priority light's accessible name" })`Priority: urgent`,
+  high: t({ comment: "The priority light's accessible name" })`Priority: high`,
+  normal: t({ comment: "The priority light's accessible name" })`Priority: normal`,
+  low: t({ comment: "The priority light's accessible name" })`Priority: low`,
+};
+
+/** The priority menu's entry per level. */
+const LEVEL_NAME: Record<SessionPriority, Msg> = {
+  urgent: t({ ctx: 'priority', comment: 'A priority level in the priority menu' })`Urgent`,
+  high: t({ ctx: 'priority', comment: 'A priority level in the priority menu' })`High`,
+  normal: t({ ctx: 'priority', comment: 'A priority level in the priority menu' })`Normal`,
+  low: t({ ctx: 'priority', comment: 'A priority level in the priority menu' })`Low`,
+};
+
 /** The light for `level`; a session without one is `normal`. */
 export function priorityLight(level: SessionPriority | undefined): PriorityLight {
   const resolved: SessionPriority = level ?? 'normal';
@@ -38,22 +55,25 @@ export function priorityLight(level: SessionPriority | undefined): PriorityLight
     lit: LIT[resolved],
     total: CHEVRONS,
     tone: resolved,
-    label: `Priority: ${resolved}`,
+    label: format(LABEL[resolved]),
   };
 }
 
 export interface PriorityLightLevel {
   level: SessionPriority;
-  /** The menu entry's text. */
-  name: string;
   /** The inbox's keyboard shortcut for this level. */
   key: string;
 }
 
-/** The menu's entries, most urgent first. */
+/** The menu's entries, most urgent first; `priorityLevelName` names each. */
 export const PRIORITY_LIGHT_LEVELS: readonly PriorityLightLevel[] = [
-  { level: 'urgent', name: 'Urgent', key: '1' },
-  { level: 'high', name: 'High', key: '2' },
-  { level: 'normal', name: 'Normal', key: '3' },
-  { level: 'low', name: 'Low', key: '4' },
+  { level: 'urgent', key: '1' },
+  { level: 'high', key: '2' },
+  { level: 'normal', key: '3' },
+  { level: 'low', key: '4' },
 ];
+
+/** The menu entry's text for `level`, in the current locale. */
+export function priorityLevelName(level: SessionPriority): string {
+  return format(LEVEL_NAME[level]);
+}

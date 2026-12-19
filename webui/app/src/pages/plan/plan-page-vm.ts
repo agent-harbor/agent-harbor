@@ -36,8 +36,10 @@ import {
   PLAN_ITERATION_SINGLE,
   PlanModalVM,
   formatPlanEditorTemplate,
+  inferredFromGoalPlaceholder,
   type PlanIteration,
 } from '@agent-harbor/webui-shared/viewmodel/plan-modal-vm';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { apiClient } from '../../lib/api.js';
 
@@ -105,7 +107,7 @@ export function createPlanPageVM(services: PlanPageServices): PlanPageVM {
   // `PlanModalViewModel::new`).
   createEffect(() => {
     if (state().goal.length === 0) {
-      const initial = formatPlanEditorTemplate('<inferred from goal>', 'auto');
+      const initial = formatPlanEditorTemplate(inferredFromGoalPlaceholder(), 'auto');
       setState(prev => ({ ...prev, goal: initial }));
     }
   });
@@ -135,7 +137,7 @@ export function createPlanPageVM(services: PlanPageServices): PlanPageVM {
 
   const submit = async () => {
     if (!vm().isSubmittable) {
-      setSubmitError(vm().validationErrors.join(', ') || 'Cannot submit yet');
+      setSubmitError(vm().validationErrors.join(', ') || format(t`Cannot submit yet`));
       return;
     }
     setIsSubmitting(true);
@@ -158,7 +160,8 @@ export function createPlanPageVM(services: PlanPageServices): PlanPageVM {
       const sessionId = response.session_ids[0] ?? response.task_id;
       services.navigate(`/tasks/${sessionId}`);
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to create plan task';
+      const message =
+        error instanceof Error ? error.message : format(t`Failed to create plan task`);
       setSubmitError(message);
     } finally {
       setIsSubmitting(false);
