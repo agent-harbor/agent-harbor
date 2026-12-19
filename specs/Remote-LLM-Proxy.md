@@ -387,7 +387,9 @@ issued, verified by the hub.
   `--token-verifier file:FILE` take the values, the files and the defaults
   they take on `serve-remote`
   ([LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)),
-  and the hub outage rule is the same (decision Q117). `--client-auth none`
+  except that `--token-revalidate-interval 0`, which turns revalidation off
+  there, is a start failure here, and the hub outage rule is the same
+  (decision Q117). `--client-auth none`
   turns client authentication off; it is accepted only by name. The public
   `GET /health` answer states the mode,
   `"client_authentication": "device-token"` or `"none"`.
@@ -418,13 +420,23 @@ issued, verified by the hub.
     expired key, or a device token is answered `401` before the body is read
     and before any upstream connection; a request without a session is never
     served on the proxy's own provider key.
+  - The proxy reads an admitted key in one form only: the request goes on
+    with the key in `Authorization: Bearer <key>` and every other header
+    that carries a key removed, so the session it is served under is the
+    one the key was admitted for, however the agent spelled the header. A
+    registered key for which the proxy holds no session (ended or expired
+    there) is answered `401` `no_session` and ends; while client
+    authentication is on, no request is served on the proxy's default
+    provider.
   - Refusals carry their real status, never `200` with an error body.
 - **Lifetime.** A session key ends at the first of: `/end-session` for it;
   the refusal of its device token, which the proxy asks the hub about again
   every `--token-revalidate-interval` seconds (default 30) once
   `--token-cache-ttl` (default 30) has passed; `--session-key-idle-ttl`
   without use (default 3 days); and `--session-key-max-ttl` after it was
-  minted (default 30 days; never extended). Revoking a device on the hub
+  minted (default 30 days; never extended). `--session-key-idle-ttl` may not
+  exceed the proxy's own session idle timeout (3 days), so a key never
+  outlives its session; a larger value is a start failure. Revoking a device on the hub
   therefore ends its session keys within `--token-cache-ttl` plus
   `--token-revalidate-interval` (60 s with the defaults) while the hub
   answers. While the hub does not answer, a session key keeps working on its

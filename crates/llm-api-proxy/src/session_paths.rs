@@ -309,7 +309,7 @@ mod tests {
         );
         assert_eq!(roots.check(&root.join("not/yet/created.sqlite")), Ok(()));
         assert_eq!(
-            roots.check(Path::new("/etc/passwd")),
+            roots.check(Path::new("/opt/elsewhere/notes.txt")),
             Err(PathRefusal::OutsideRoots)
         );
         assert_eq!(
@@ -317,7 +317,7 @@ mod tests {
             Err(PathRefusal::NotAbsolute)
         );
         assert_eq!(
-            roots.check(&root.join("capture/../../../etc/passwd")),
+            roots.check(&root.join("capture/../../../opt/elsewhere/notes.txt")),
             Err(PathRefusal::DotComponent)
         );
         assert_eq!(
@@ -373,7 +373,7 @@ mod tests {
         let body = |outside_at: Option<&str>| {
             let path = |pointer: &str| {
                 if Some(pointer) == outside_at {
-                    "/etc/passwd".to_string()
+                    "/opt/elsewhere/notes.txt".to_string()
                 } else {
                     inside.clone()
                 }

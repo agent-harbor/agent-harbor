@@ -152,6 +152,46 @@ async fn answer_messages(State(provider): State<Provider>, headers: HeaderMap) -
 // The real proxy process
 // ---------------------------------------------------------------------------
 
+/// The proxy's default provider (`api.anthropic.com`), reached only through
+/// this HTTP proxy (`HTTPS_PROXY`), which records each `CONNECT` target and
+/// refuses it: a request served on the default provider is seen and never
+/// sent. Justification: the default provider cannot be pointed at a local
+/// server, and no request may leave the host.
+#[derive(Clone, Default)]
+struct ConnectRecorder {
+    targets: Arc<Mutex<Vec<String>>>,
+}
+
+impl ConnectRecorder {
+    async fn start() -> (Self, String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let recorder = Self::default();
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the recorder");
+        let addr = listener.local_addr().expect("recorder address");
+        let targets = recorder.targets.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = vec![0u8; 4096];
+                let read = stream.read(&mut head).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&head[..read])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                targets.lock().unwrap().push(line);
+                let _ =
+                    stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+            }
+        });
+        (recorder, format!("http://{addr}"), task)
+    }
+
+    fn targets(&self) -> Vec<String> {
+        self.targets.lock().unwrap().clone()
+    }
+}
+
 struct Proxy {
     url: String,
     dir: PathBuf,
@@ -160,6 +200,11 @@ struct Proxy {
 }
 
 fn proxy_command(dir: &Path, args: &[&str]) -> tokio::process::Command {
+    proxy_command_env(dir, args, &[])
+}
+
+/// [`proxy_command`] with `env` set on the proxy's process.
+fn proxy_command_env(dir: &Path, args: &[&str], env: &[(&str, String)]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"));
     for (name, _) in std::env::vars_os() {
         let inherited = name.to_str().is_some_and(|name| {
@@ -190,6 +235,7 @@ fn proxy_command(dir: &Path, args: &[&str]) -> tokio::process::Command {
         ])
         .args(args)
         .env("RUST_LOG", "trace")
+        .envs(env.iter().map(|(name, value)| (*name, value.as_str())))
         .stdout(std::fs::File::create(dir.join("proxy.stdout")).expect("stdout file"))
         .stderr(std::fs::File::create(dir.join("proxy.stderr")).expect("stderr file"))
         .kill_on_drop(true);
@@ -224,8 +270,12 @@ fn verifier_args(dir: &Path, hub_url: &str) -> Vec<String> {
 
 impl Proxy {
     async fn start(dir: &Path, args: &[String]) -> Self {
+        Self::start_env(dir, args, &[]).await
+    }
+
+    async fn start_env(dir: &Path, args: &[String], env: &[(&str, String)]) -> Self {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let child = proxy_command(dir, &args).spawn().expect("start llm-api-proxy");
+        let child = proxy_command_env(dir, &args, env).spawn().expect("start llm-api-proxy");
         let started = Instant::now();
         let port = loop {
             let announced = std::fs::read_to_string(dir.join("proxy.stdout")).unwrap_or_default();
@@ -302,6 +352,22 @@ impl Proxy {
             .expect("end-session")
             .status()
             .as_u16()
+    }
+
+    /// One Anthropic Messages request carrying `headers` (each appended, so a
+    /// name given twice is sent twice).
+    async fn turn_with(&self, headers: &[(&str, String)]) -> (u16, String) {
+        let mut request = self.http.post(format!("{}/v1/messages", self.url)).json(&json!({
+            "model": "claude-fixture",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hello"}]
+        }));
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = request.send().await.expect("messages through the proxy");
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap_or_default())
     }
 
     /// One Anthropic Messages request with `key` as its `x-api-key`.
@@ -671,12 +737,12 @@ async fn session_paths_stay_beneath_the_roots() {
     let refused = |extra: Value| prepare_with(&proxy, &provider_url, None, extra);
     let mut cases = vec![
         (
-            "/etc/passwd as the primary credential file",
+            "a file outside the roots as the primary credential file",
             json!({ "provider": { "dynamic_credential_source": {
                 "agent": "claude", "primary_account_name": "primary", "provider_name": "anthropic",
                 "auth_mode": "api_key",
                 "credentials_storage_path": root.join("credentials").display().to_string(),
-                "primary_credential_path": "/etc/passwd",
+                "primary_credential_path": "/opt/elsewhere/notes.txt",
             }}}),
         ),
         (
@@ -729,4 +795,85 @@ async fn session_paths_stay_beneath_the_roots() {
             && kind != Some("credential_source_not_local"),
         "a credential source beneath a root on a local proxy: {status} {answer}"
     );
+}
+
+/// However the agent spells the header that carries its session key, the
+/// request is served by that key's session and its provider, never by the
+/// proxy's default provider (RLP-AREQ10: the key admitted is the key the
+/// proxy reads).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_key_in_any_spelling_is_served_only_by_its_own_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (hub, hub_url, _hub_task) = Hub::start().await;
+    hub.issue(DEVICE_TOKEN, "device-1");
+    let (provider, provider_url, _provider_task) = Provider::start().await;
+    let (default_provider, recorder_url, _recorder_task) = ConnectRecorder::start().await;
+    let env = [
+        ("HTTPS_PROXY", recorder_url.clone()),
+        ("HTTP_PROXY", recorder_url.clone()),
+        ("NO_PROXY", "127.0.0.1,localhost".to_string()),
+    ];
+    let proxy = Proxy::start_env(dir.path(), &verifier_args(dir.path(), &hub_url), &env).await;
+    let (status, answer) = proxy.prepare(&provider_url, Some(DEVICE_TOKEN), None).await;
+    assert_eq!(status, 200, "{answer}");
+    let key = answer["session_api_key"].as_str().expect("a minted key").to_string();
+
+    for (what, headers) in [
+        (
+            "a lower-case scheme",
+            vec![("authorization", format!("bearer {key}"))],
+        ),
+        (
+            "two spaces",
+            vec![("authorization", format!("Bearer  {key}"))],
+        ),
+        (
+            "x-goog-api-key on the Messages route",
+            vec![("x-goog-api-key", key.clone())],
+        ),
+        (
+            "a repeated x-api-key",
+            vec![("x-api-key", key.clone()), ("x-api-key", key.clone())],
+        ),
+    ] {
+        let before = provider.requests().len();
+        let (status, body) = proxy.turn_with(&headers).await;
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(
+            provider.requests().len(),
+            before + 1,
+            "{what}: served by the session's provider"
+        );
+    }
+    assert_eq!(
+        default_provider.targets(),
+        Vec::<String>::new(),
+        "nothing went to the default provider"
+    );
+}
+
+/// A session key never outlives its session, and revalidation cannot be
+/// turned off: either is a start failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_lifetimes_stay_within_the_session_and_revalidation_stays_on() {
+    let (_hub, hub_url, _hub_task) = Hub::start().await;
+    for (flag, value, refusal) in [
+        ("--session-key-idle-ttl", "259201", "session idle timeout"),
+        ("--token-revalidate-interval", "0", "never revalidate"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut args = verifier_args(dir.path(), &hub_url);
+        match args.iter().position(|arg| arg == flag) {
+            Some(at) => args[at + 1] = value.to_string(),
+            None => args.extend([flag.to_string(), value.to_string()]),
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let status = tokio::time::timeout(DEADLINE, proxy_command(dir.path(), &args).status())
+            .await
+            .expect("the proxy exits instead of serving")
+            .expect("run llm-api-proxy");
+        assert!(!status.success(), "{flag} {value} started");
+        let stderr = std::fs::read_to_string(dir.path().join("proxy.stderr")).unwrap_or_default();
+        assert!(stderr.contains(refusal), "{flag} {value}: {stderr}");
+    }
 }

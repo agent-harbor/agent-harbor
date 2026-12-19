@@ -2540,6 +2540,19 @@ fn optional_interval(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// The proxy's session table, for the client authentication's check that an
+/// admitted key has a session (RLP-AREQ10).
+struct ProxySessions(Arc<tokio::sync::RwLock<LlmApiProxy>>);
+
+impl llm_api_proxy::client_auth::SessionDirectory for ProxySessions {
+    fn has_session<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { self.0.read().await.get_session_config(key).await.is_some() })
+    }
+}
+
 /// A device token verifier, and the hub client behind it when it asks a hub.
 type DeviceTokenVerification = (
     Arc<dyn llm_api_proxy::remote::DeviceTokenVerifier>,
@@ -2634,6 +2647,24 @@ fn resolve_client_auth(
     };
     if args.client_auth.is_some() {
         return Err("--client-auth none and --token-verifier exclude each other".into());
+    }
+    // RLP-AREQ10: a key never outlives its session, and a revoked device's
+    // keys always end (revalidation cannot be turned off here).
+    let session_timeout = llm_api_proxy::proxy::SESSION_IDLE_TIMEOUT.as_secs();
+    if args.session_key_idle_ttl > session_timeout {
+        return Err(format!(
+            "--session-key-idle-ttl {} exceeds the proxy's session idle timeout ({session_timeout} \
+             s); a session key may not outlive its session",
+            args.session_key_idle_ttl
+        )
+        .into());
+    }
+    if args.token_revalidate_interval == 0 {
+        return Err(
+            "--token-revalidate-interval 0 would never revalidate the device tokens, so a \
+             revoked device would keep its session keys; pass a number of seconds"
+                .into(),
+        );
     }
     let state_dir = match (&spec, args.state_dir) {
         (_, Some(dir)) => dir,
@@ -6395,6 +6426,11 @@ async fn run_proxy_server(
         }
     };
     let proxy = std::sync::Arc::new(tokio::sync::RwLock::new(proxy));
+    // RLP-AREQ10: an admitted session key is served only when the proxy holds
+    // its session, never on the default provider.
+    if let Some(auth) = &client_auth {
+        auth.set_session_directory(Arc::new(ProxySessions(proxy.clone())));
+    }
 
     // Start notification socket server if configured.
     // The event sender is wrapped in Arc for sharing across request handlers.

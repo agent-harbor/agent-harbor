@@ -16,6 +16,11 @@
 //!   session key, in the header the agent sends its API key in. The admin
 //!   routes and `GET /health` are merged outside this layer
 //!   ([`crate::proxy_admin`]) and keep their own authentication.
+//! - An admitted request goes on with the key in one form only,
+//!   `Authorization: Bearer <key>` ([`canonicalize_session_key`]), so the
+//!   proxy serves it under the session the key was admitted for, and only
+//!   when the proxy holds that session ([`SessionDirectory`]): no request is
+//!   served on the proxy's default provider.
 //!
 //! A key ends at the first of: `/end-session` for it, the refusal of its
 //! device token on revalidation ([`ClientAuth::revalidate`]), the idle
@@ -28,8 +33,10 @@
 //! written to disk or logged except by `credential_digest`.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -53,7 +60,7 @@ pub const PREPARE_SESSION_PATH: &str = "/prepare-session";
 pub const END_SESSION_PATH: &str = "/end-session";
 
 /// The default idle lifetime of a session key: the documented session expiry.
-pub const DEFAULT_SESSION_KEY_IDLE_TTL: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+pub const DEFAULT_SESSION_KEY_IDLE_TTL: Duration = crate::proxy::SESSION_IDLE_TIMEOUT;
 /// The default absolute lifetime of a session key; it is never extended.
 pub const DEFAULT_SESSION_KEY_MAX_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -132,6 +139,8 @@ pub enum KeyRefusal {
     Unknown,
     /// Its idle or absolute lifetime has passed.
     Expired,
+    /// The proxy holds no session for it (ended or expired there).
+    NoSession,
 }
 
 impl KeyRefusal {
@@ -142,8 +151,16 @@ impl KeyRefusal {
             Self::Ambiguous => "ambiguous_session_key",
             Self::Unknown => "unknown_session_key",
             Self::Expired => "expired_session_key",
+            Self::NoSession => "no_session",
         }
     }
+}
+
+/// The proxy's own session table, as the client authentication asks it:
+/// whether it holds a session for a key.
+pub trait SessionDirectory: Send + Sync {
+    /// Whether the proxy holds a session for `key`.
+    fn has_session<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 }
 
 /// The client authentication of one `proxy` process.
@@ -151,6 +168,7 @@ pub struct ClientAuth {
     verifier: Arc<dyn DeviceTokenVerifier>,
     lifetime: KeyLifetime,
     registry: Mutex<Registry>,
+    sessions: OnceLock<Arc<dyn SessionDirectory>>,
 }
 
 impl ClientAuth {
@@ -161,7 +179,15 @@ impl ClientAuth {
             verifier,
             lifetime,
             registry: Mutex::new(Registry::default()),
+            sessions: OnceLock::new(),
         })
+    }
+
+    /// The proxy's session table, which every admitted request is checked
+    /// against (set once, when the proxy exists; a later call changes
+    /// nothing).
+    pub fn set_session_directory(&self, sessions: Arc<dyn SessionDirectory>) {
+        let _ = self.sessions.set(sessions);
     }
 
     fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
@@ -355,6 +381,21 @@ pub fn session_key(headers: &HeaderMap) -> Result<String, KeyRefusal> {
     found.ok_or(KeyRefusal::Missing)
 }
 
+/// Rewrite an admitted request's key headers into the one form the proxy
+/// reads, `Authorization: Bearer <key>`: every other header that carries a
+/// key ([`KEY_HEADERS`], any other `Authorization`) is removed, so a spelling
+/// the proxy would read differently (a lower-case scheme, extra spaces, a
+/// repeated header) cannot select another session or none.
+pub fn canonicalize_session_key(headers: &mut HeaderMap, key: &str) {
+    headers.remove(header::AUTHORIZATION);
+    for name in KEY_HEADERS {
+        headers.remove(name);
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+}
+
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -403,7 +444,7 @@ fn log_refused(peer: Option<SocketAddr>, reason: &str, client: RefusedClient<'_>
 /// `axum::middleware::from_fn_with_state`.
 pub async fn middleware(
     State(auth): State<Arc<ClientAuth>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let peer = request
@@ -416,7 +457,18 @@ pub async fn middleware(
     }
     let refused = match session_key(request.headers()) {
         Ok(key) => match auth.admit(&key, Instant::now()) {
-            Ok(()) => return next.run(request).await,
+            Ok(()) => {
+                canonicalize_session_key(request.headers_mut(), &key);
+                let held = match auth.sessions.get() {
+                    Some(sessions) => sessions.has_session(&key).await,
+                    None => true,
+                };
+                if held {
+                    return next.run(request).await;
+                }
+                auth.end(&key);
+                (KeyRefusal::NoSession, Some(sha256_hex(&key)))
+            }
             Err(refusal) => (refusal, Some(sha256_hex(&key))),
         },
         Err(refusal) => (refusal, None),
@@ -686,5 +738,99 @@ mod tests {
             Err(KeyRefusal::Unknown)
         );
         assert_eq!(key(&[]), Err(KeyRefusal::Missing));
+    }
+
+    struct Directory(bool);
+
+    impl SessionDirectory for Directory {
+        fn has_session<'a>(
+            &'a self,
+            _key: &'a str,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            let held = self.0;
+            Box::pin(async move { held })
+        }
+    }
+
+    /// The route behind the layer, answering the key headers it was given.
+    fn behind_the_layer(auth: Arc<ClientAuth>) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/v1/messages",
+                axum::routing::post(|headers: HeaderMap| async move {
+                    let mut seen: Vec<String> = headers
+                        .iter()
+                        .filter(|(name, _)| {
+                            *name == header::AUTHORIZATION || KEY_HEADERS.contains(&name.as_str())
+                        })
+                        .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap_or("?")))
+                        .collect();
+                    seen.sort();
+                    seen.join("\n")
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(auth, middleware))
+    }
+
+    async fn send(app: &axum::Router, headers: &[(&str, &str)]) -> (StatusCode, String) {
+        use tower::ServiceExt as _;
+        let mut request = axum::http::Request::post("/v1/messages");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn an_admitted_key_reaches_the_route_in_one_form_and_only_with_a_session() {
+        let auth = ClientAuth::new(verifier(), KeyLifetime::default());
+        let key = mint_session_key();
+        auth.register(
+            &key,
+            &device(),
+            DeviceToken::new("device-token"),
+            Instant::now(),
+        );
+        auth.set_session_directory(Arc::new(Directory(true)));
+        let app = behind_the_layer(auth.clone());
+        let lower = format!("bearer {key}");
+        let spaced = format!("Bearer  {key}");
+        let canonical = format!("authorization: Bearer {key}");
+        for (what, headers) in [
+            (
+                "a lower-case scheme",
+                vec![("authorization", lower.as_str())],
+            ),
+            ("two spaces", vec![("authorization", spaced.as_str())]),
+            ("x-goog-api-key", vec![("x-goog-api-key", key.as_str())]),
+            (
+                "a repeated x-api-key",
+                vec![("x-api-key", key.as_str()), ("x-api-key", key.as_str())],
+            ),
+            ("api-key", vec![("api-key", key.as_str())]),
+        ] {
+            let (status, seen) = send(&app, &headers).await;
+            assert_eq!(status, StatusCode::OK, "{what}: {seen}");
+            assert_eq!(seen, canonical, "{what}");
+        }
+
+        // A key the proxy holds no session for ends, and nothing is served.
+        let auth = ClientAuth::new(verifier(), KeyLifetime::default());
+        let key = mint_session_key();
+        auth.register(
+            &key,
+            &device(),
+            DeviceToken::new("device-token"),
+            Instant::now(),
+        );
+        auth.set_session_directory(Arc::new(Directory(false)));
+        let app = behind_the_layer(auth.clone());
+        let (status, body) = send(&app, &[("x-api-key", key.as_str())]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(body.contains("no_session"), "{body}");
+        assert_eq!(auth.session_keys(), 0, "the key ended with its session");
     }
 }

@@ -1529,12 +1529,18 @@ pub struct SessionManager {
     session_timeout: Duration,
 }
 
+/// How long a prepared session lives without use before
+/// [`SessionManager::cleanup_expired_sessions`] ends it. A session key's
+/// idle lifetime may not exceed it (`crate::client_auth`), so a key never
+/// outlives its session.
+pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
 impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             config_cache: RwLock::new(HashMap::new()),
-            session_timeout: Duration::from_secs(3 * 24 * 60 * 60), // 3 days
+            session_timeout: SESSION_IDLE_TIMEOUT,
         }
     }
 
