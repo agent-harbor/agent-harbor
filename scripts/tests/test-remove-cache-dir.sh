@@ -21,6 +21,10 @@
 # 7. Called as root, as under an automation wrapper's sudo with the
 #    developer's $HOME: cases 5 and 1 again, without sudo. Needs root;
 #    skipped otherwise, which the log says.
+# 8. (F6) In cases 5 and 6 a `sudo` planted first on the caller's PATH never
+#    runs: the removal runs the library's AH_SUDO_BIN (here the stand-in,
+#    standing in for the root-owned sudo ah_resolve_sudo finds). Replace
+#    `"$sudo_bin"` with a bare `sudo` in ah_remove_cache_dir and case 5 fails.
 #
 # Cases 1-6 run as the developer: uid 65534 through setpriv when the test runs
 # as root, else the current user. A stand-in `rm` makes the removal as the
@@ -56,7 +60,8 @@ REAL_PATH="$PATH"
 SUDO_LOG="$TMP_ROOT/sudo.log"
 
 # The libraries, where the unprivileged developer can read them.
-mkdir -p "$TMP_ROOT/lib" "$TMP_ROOT/stubs"
+mkdir -p "$TMP_ROOT/lib" "$TMP_ROOT/stubs" "$TMP_ROOT/trusted"
+PLANTED_LOG="$TMP_ROOT/planted.log"
 cp "$REPO_ROOT/scripts/lib/remove-cache-dir.sh" "$REPO_ROOT/scripts/lib/root-owned-install.sh" "$TMP_ROOT/lib/"
 
 cat >"$TMP_ROOT/stubs/rm" <<'EOF'
@@ -64,7 +69,14 @@ cat >"$TMP_ROOT/stubs/rm" <<'EOF'
 echo "rm: cannot remove: Permission denied (test stand-in)" >&2
 exit 1
 EOF
-cat >"$TMP_ROOT/stubs/sudo" <<'EOF'
+# A sudo another process planted on the caller's PATH: records and refuses.
+cat >"$TMP_ROOT/stubs/sudo" <<EOF
+#!/bin/sh
+echo "planted sudo \$*" >>"$PLANTED_LOG"
+exit 1
+EOF
+# The stand-in for the root-owned sudo (AH_SUDO_BIN).
+cat >"$TMP_ROOT/trusted/sudo" <<'EOF'
 #!/usr/bin/env bash
 printf '%q ' "$@" >>"$AH_TEST_SUDO_LOG"
 echo >>"$AH_TEST_SUDO_LOG"
@@ -75,12 +87,14 @@ fi
 [ "${1:-}" = "--" ] && shift
 PATH="$AH_TEST_REAL_PATH" exec "$@"
 EOF
-chmod 0755 "$TMP_ROOT/stubs/rm" "$TMP_ROOT/stubs/sudo"
+chmod 0755 "$TMP_ROOT/stubs/rm" "$TMP_ROOT/stubs/sudo" "$TMP_ROOT/trusted/sudo"
 chmod -R a+rX "$TMP_ROOT/lib"
 
 # What each case runs, in a fresh bash: $1 the library directory, $2 the path.
+# AH_SUDO_BIN is set after sourcing, as the library expects (it never takes it
+# from the environment).
 # shellcheck disable=SC2016 # expanded by that bash
-CALL='source "$1/remove-cache-dir.sh" && ah_remove_cache_dir "$2"'
+CALL='source "$1/remove-cache-dir.sh" && AH_SUDO_BIN="$AH_TEST_SUDO_BIN" && ah_remove_cache_dir "$2"'
 
 DEVELOPER=()
 if [ "$(id -u)" = "0" ]; then
@@ -112,7 +126,7 @@ run_as_developer() {
   fi
   set +e
   ${DEVELOPER[@]+"${DEVELOPER[@]}"} env HOME="$HOME_DIR" PATH="$TMP_ROOT/stubs:$REAL_PATH" \
-    AH_TEST_REAL_PATH="$REAL_PATH" AH_TEST_SUDO_LOG="$SUDO_LOG" \
+    AH_TEST_REAL_PATH="$REAL_PATH" AH_TEST_SUDO_LOG="$SUDO_LOG" AH_TEST_SUDO_BIN="$TMP_ROOT/trusted/sudo" \
     AH_TEST_SWAP_FROM="${2:-}" AH_TEST_SWAP_TO="${3:-}" \
     bash -c "$CALL" bash "$TMP_ROOT/lib" "$1" \
     >>"$LOG_FILE" 2>&1
@@ -196,7 +210,7 @@ if [ "$(id -u)" = "0" ]; then
   run_as_root() {
     set +e
     env HOME="$HOME_DIR" PATH="$TMP_ROOT/stubs:$REAL_PATH" AH_TEST_REAL_PATH="$REAL_PATH" AH_TEST_SUDO_LOG="$SUDO_LOG" \
-      bash -c "$CALL" bash "$TMP_ROOT/lib" "$1" >>"$LOG_FILE" 2>&1
+      AH_TEST_SUDO_BIN="$TMP_ROOT/trusted/sudo" bash -c "$CALL" bash "$TMP_ROOT/lib" "$1" >>"$LOG_FILE" 2>&1
     RC=$?
     set -e
   }
@@ -216,4 +230,6 @@ else
   echo "case 7 skipped: needs root" >>"$LOG_FILE"
 fi
 
+[ ! -s "$PLANTED_LOG" ] || fail "case 8: the sudo planted on the caller's PATH ran: $(cat "$PLANTED_LOG")"
+echo "case 8 ok" >>"$LOG_FILE"
 echo PASS >>"$LOG_FILE"

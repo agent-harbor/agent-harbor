@@ -594,6 +594,10 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         "AH_REQUEST_CAPTURE_ROUTE",
         "AH_REQUEST_CAPTURE_ORIGINS",
         "AH_REQUEST_CAPTURE_OUT_DIR",
+        "AH_REQUEST_CAPTURE_ROOT",
+        "AH_REQUEST_CAPTURE_MAX_BYTES",
+        "AH_REQUEST_CAPTURE_RETENTION_DAYS",
+        "AH_REQUEST_FIXTURES",
         "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
         "AH_REQUEST_CAPTURE_CODEX_API_KEY",
         "AH_LLM_API_PROXY_BIN",
@@ -908,19 +912,33 @@ fn inherited_notification_socket() -> Option<String> {
 /// statically linked Rust agent. The latter can still load the command trace
 /// shim in its launcher and tool subprocesses, but not around its own provider
 /// connections.
-fn append_raw_mitm_proxy_child_env(wrapper_args: &mut Vec<String>) {
+///
+/// The proxy is bypassed for loopback, except for `own_endpoint_host`: an
+/// endpoint of the launch's own on a loopback address (a local backend) is
+/// captured like any other (HL24, specs/LLM-Request-Capture.md § "When
+/// capture runs: the default and the opt-outs"), so the agent must send it
+/// through the proxy.
+fn append_raw_mitm_proxy_child_env(
+    wrapper_args: &mut Vec<String>,
+    own_endpoint_host: Option<&str>,
+) {
+    let bypass = ["localhost", "127.0.0.1", "::1"]
+        .into_iter()
+        .filter(|host| own_endpoint_host.is_none_or(|own| !own.eq_ignore_ascii_case(host)))
+        .collect::<Vec<_>>()
+        .join(",");
     for assignment in [
-        "HTTPS_PROXY=http://{mitm_addr}",
-        "HTTP_PROXY=http://{mitm_addr}",
-        "ALL_PROXY=http://{mitm_addr}",
-        "https_proxy=http://{mitm_addr}",
-        "http_proxy=http://{mitm_addr}",
-        "all_proxy=http://{mitm_addr}",
-        "NO_PROXY=localhost,127.0.0.1,::1",
-        "no_proxy=localhost,127.0.0.1,::1",
+        "HTTPS_PROXY=http://{mitm_addr}".to_string(),
+        "HTTP_PROXY=http://{mitm_addr}".to_string(),
+        "ALL_PROXY=http://{mitm_addr}".to_string(),
+        "https_proxy=http://{mitm_addr}".to_string(),
+        "http_proxy=http://{mitm_addr}".to_string(),
+        "all_proxy=http://{mitm_addr}".to_string(),
+        format!("NO_PROXY={bypass}"),
+        format!("no_proxy={bypass}"),
     ] {
         wrapper_args.push("--child-env-template".to_string());
-        wrapper_args.push(assignment.to_string());
+        wrapper_args.push(assignment);
     }
 }
 
@@ -1438,6 +1456,87 @@ pub(crate) fn proxy_silence_investigator_json_from(
             );
         })
         .ok()
+}
+
+/// The `--rewrite-sync-questions*` proxy launch flags the
+/// `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment `env` selects
+/// (`specs/Active-Proxy.md` § "Asynchronous question rewrite"). Empty when the
+/// rewrite is off. An invalid value is logged and leaves the rewrite off,
+/// the safe default: questions then stay synchronous.
+pub(crate) fn question_rewrite_launch_args(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    use ah_config_types::active_proxy::RewriteSyncQuestionsConfig;
+    match RewriteSyncQuestionsConfig::default().with_env(env).and_then(|c| c.resolve()) {
+        Ok(Some(resolved)) => resolved.proxy_args(),
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            tracing::error!(%error, "the asynchronous question rewrite is misconfigured; it stays off");
+            Vec::new()
+        }
+    }
+}
+
+/// The `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment a launch carries:
+/// the layered `[active-proxy.rewrite-sync-questions]` table with the
+/// invoking environment `env` overriding it key by key. Empty when the
+/// effective rewrite is off. A misconfiguration fails the launch, naming the
+/// key.
+pub(crate) fn question_rewrite_env_exports(
+    layered: Option<&ah_config_types::active_proxy::RewriteSyncQuestionsConfig>,
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let effective = layered
+        .cloned()
+        .unwrap_or_default()
+        .with_env(env)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(effective
+        .resolve()
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .map(|resolved| resolved.env_exports())
+        .unwrap_or_default())
+}
+
+/// The layered `[active-proxy.rewrite-sync-questions]` table, taken only when
+/// the host's own layers (built-in defaults, system, managed and user files)
+/// set every key of `[active-proxy]` that has a value.
+///
+/// The configuration's key scopes already keep repository, workspace and
+/// database layers out of `[active-proxy]` (`specs/Configuration.md` § Key
+/// scopes). This checks the merged result again where it is used, so the
+/// rewrite's target can only ever come from the host, whatever a later change
+/// to the scopes does. A table any other layer won is dropped whole, and the
+/// launch says so.
+pub(crate) fn host_layer_question_rewrite(
+    config: &crate::config::Config,
+    provenance: &config_core::provenance::Provenance,
+) -> Option<ah_config_types::active_proxy::RewriteSyncQuestionsConfig> {
+    let rewrite = config.rewrite_sync_questions()?;
+    let outside_host = crate::config::keys_set_outside_host_layers(provenance, "active-proxy");
+    if !outside_host.is_empty() {
+        tracing::warn!(
+            keys = ?outside_host,
+            "[active-proxy] is read only from the host's own configuration files; \
+             the question rewrite is off for this launch"
+        );
+        return None;
+    }
+    Some(rewrite.clone())
+}
+
+/// [`question_rewrite_env_exports`] for a launch in `repo_path`, reading the
+/// layered config like [`resolve_effective_secret_shielding`] does. An
+/// unreadable config leaves only the environment.
+pub(crate) fn question_rewrite_env_exports_for_launch(
+    repo_path: Option<&str>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let layered = match crate::config::load_config(repo_path, None, None) {
+        Ok(result) => host_layer_question_rewrite(&result.config, &result.provenance),
+        Err(error) => {
+            tracing::warn!(%error, "config unreadable; the question rewrite reads only the environment");
+            None
+        }
+    };
+    question_rewrite_env_exports(layered.as_ref(), |key| std::env::var(key).ok())
 }
 
 /// Export the resolved Outbound Secret Shielding config as the
@@ -2569,10 +2668,42 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
             None => append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1"),
         }
     }
+    // An agent redirected at the network (its connects, an environment
+    // proxy) with an endpoint of its own: the launch's route covers the
+    // endpoint's host and port, with the endpoint as its upstream, besides
+    // the production hosts (HL24, specs/LLM-Request-Capture.md § "When capture
+    // runs", second bullet). The proxy keys the route by host and port, so
+    // the host's other ports are left alone.
+    let own_network_endpoint = match own_endpoint.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(endpoint) if !claude_transport => {
+            let Some(route) = OwnEndpointRoute::parse(endpoint) else {
+                tracing::warn!(
+                    endpoint,
+                    "the launch's own endpoint is not an http(s) URL; it is not wrapped, so \
+                     the agent reaches it as given"
+                );
+                return None;
+            };
+            let key = route.key();
+            routes.retain(|existing| route_host(existing) != Some(key.as_str()));
+            routes.push(format!("{key}={}", route.origin));
+            Some(route)
+        }
+        _ => None,
+    };
     if routes.is_empty() {
         return None;
     }
-    let origins = request_capture_origins(&routes);
+    let mut origins = request_capture_origins(&routes);
+    if let Some(route) = &own_network_endpoint {
+        // The connects the shims redirect: the endpoint's own address and
+        // port, whatever the origins otherwise are.
+        for addr in (route.host.as_str(), route.port).to_socket_addrs().into_iter().flatten() {
+            if !origins.contains(&addr) {
+                origins.push(addr);
+            }
+        }
+    }
     if origins.is_empty() {
         return None;
     }
@@ -2581,6 +2712,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // supplied one) its notification socket here. A launch that cannot write
     // them, such as one in a read-only static sandbox, is not captured: it
     // fails open rather than handing the agent a wrapper that cannot start.
+    // LRC-AREQ8: the closed sessions' directories past their retention are
+    // removed by the next launch, before it makes its own.
+    let capture_settings = crate::llm_proxy_client::local_capture_settings_from_env();
+    llm_api_proxy::capture_dir::remove_expired_session_dirs(
+        &llm_api_proxy::capture_dir::default_capture_root(),
+        std::time::Duration::from_secs(u64::from(capture_settings.retention_days) * 86_400),
+        std::time::SystemTime::now(),
+    );
     let out_dir = request_capture_out_dir(agent, session_id);
     if !capture_dir_is_writable(&out_dir) {
         return None;
@@ -2661,8 +2800,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     //
     // The marker classifier errs toward `Present`, so a marker spelling nobody
     // anticipated omits the flag rather than requesting the writer.
-    if ah_config_types::session_trust::third_party_grant_presence_from_env()
-        == ah_config_types::session_trust::ThirdPartyGrantPresence::Absent
+    //
+    // LRC-AREQ8 (`specs/LLM-Request-Capture.md`): and only when fixtures are
+    // asked for. The writer makes four files per request; on arch on
+    // 2026-12-10 about 190,000 of them exhausted the btrfs metadata of
+    // `/home` and turned it read-only. An ordinary session writes none.
+    if capture_settings.request_fixtures
+        && ah_config_types::session_trust::third_party_grant_presence_from_env()
+            == ah_config_types::session_trust::ThirdPartyGrantPresence::Absent
     {
         wrapper_args.push("--plaintext-artifacts".to_string());
     }
@@ -2694,6 +2839,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     wrapper_args.extend(agent_overload_timing_args(agent, agent_version));
     wrapper_args.push("--request-log".to_string());
     wrapper_args.push(out_dir.join("requests.jsonl").to_string_lossy().to_string());
+    // LRC-AREQ8: the log keeps whole bodies only when fixtures are asked for
+    // (`llm-proxy.request-fixtures`, `AH_REQUEST_FIXTURES=1`), and the
+    // recovery bodies are capped per session.
+    if capture_settings.request_fixtures {
+        wrapper_args.push("--request-fixtures".to_string());
+    }
+    wrapper_args.push("--capture-dir-max-bytes".to_string());
+    wrapper_args.push(capture_settings.max_bytes.to_string());
     // NATIVE-TUI single-wrapper-hop (this proxy launches the AGENT directly, NO
     // intermediate `ah tui acp-client`): strip the command-trace passthrough
     // skip-guard from the agent child so the agent's OWN tool commands are still
@@ -2783,10 +2936,16 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // Its CONNECT+HTTP/2 streaming path currently wedges the raw MITM before
         // the /v1/responses capture is published, so keep only Grok on HTTP/1.1.
         wrapper_args.push("--disable-http2".to_string());
-        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+        append_raw_mitm_proxy_child_env(
+            &mut wrapper_args,
+            own_network_endpoint.as_ref().map(|route| route.host.as_str()),
+        );
     }
     if matches!(agent, AgentSoftware::AntiGravity) {
-        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+        append_raw_mitm_proxy_child_env(
+            &mut wrapper_args,
+            own_network_endpoint.as_ref().map(|route| route.host.as_str()),
+        );
     }
     // ACP is a generic wrapper, but the transport policy still belongs to the
     // nested agent. Cursor is Node/libuv based and its ACP `Run` stream must use
@@ -2817,7 +2976,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // Keep the native shim for its dynamic wrapper and tool subprocesses,
         // but route the agent's own HTTPS/WebSocket transport through the MITM
         // proxy because LD_PRELOAD cannot interpose a static executable.
-        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+        append_raw_mitm_proxy_child_env(
+            &mut wrapper_args,
+            own_network_endpoint.as_ref().map(|route| route.host.as_str()),
+        );
 
         // With a credential of its own, Codex keeps it and its own provider
         // origin: `api.openai.com` for a key, `chatgpt.com/backend-api/codex`
@@ -2828,9 +2990,11 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // Responses traffic deterministically. Without a scenario key nothing
         // is pinned: there is no placeholder to fall back to, because a
         // placeholder at the real provider is only a 401.
-        let scenario_key = (codex_auth == CodexCaptureAuth::ScenarioKey)
-            .then(request_capture_codex_api_key)
-            .flatten();
+        // A launch with an endpoint of its own keeps it, and its own key.
+        let scenario_key = (codex_auth == CodexCaptureAuth::ScenarioKey
+            && own_network_endpoint.is_none())
+        .then(request_capture_codex_api_key)
+        .flatten();
         if let Some(codex_api_key) = scenario_key {
             for assignment in [
                 "OPENAI_BASE_URL=https://api.openai.com/v1",
@@ -2890,6 +3054,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // the transform end-to-end when `mode != off`.
     let (shield_args, shield_secrets_file) = secret_shielding_launch_args();
     wrapper_args.extend(shield_args);
+    // Asynchronous question rewrite (specs/Active-Proxy.md AP-AREQ1): the
+    // `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment the launch carries
+    // becomes the proxy's `--rewrite-sync-questions*` flags.
+    wrapper_args.extend(question_rewrite_launch_args(|key| std::env::var(key).ok()));
     wrapper_args.push("--".to_string());
     wrapper_args.push(command);
     wrapper_args.extend(args);
@@ -2986,7 +3154,7 @@ impl CollectionCapturePlan {
             "--inject-codex-ca".to_string(),
             "--inject-goose-ca".to_string(),
         ];
-        append_raw_mitm_proxy_child_env(&mut wrapper);
+        append_raw_mitm_proxy_child_env(&mut wrapper, None);
         for route in &self.routes {
             wrapper.push("--route".to_string());
             wrapper.push(route.clone());
@@ -3177,6 +3345,31 @@ pub(crate) fn with_proxy_note_args(
     wrapper_args
 }
 
+/// Add Shared Agent Configuration's proxy delivery spec
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § Start and
+/// lifecycle) to a transparent-capture wrapper command line, as
+/// `--agent-config-delivery <json>` (and `--ah-session-id`, when the command
+/// line has none) before the `--` that starts the child command. Like the
+/// monitor bootstrap's, a command line with nowhere to put it is returned
+/// unchanged: the launch runs, and its responses are not edited.
+pub(crate) fn with_agent_config_delivery_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::agent_config_delivery::ProxyDeliverySpec,
+) -> Vec<String> {
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let Ok(json) = serde_json::to_string(spec) else {
+        return wrapper_args;
+    };
+    let mut inserted = vec!["--agent-config-delivery".to_string(), json];
+    if !wrapper_args[..separator].iter().any(|arg| arg == "--ah-session-id") {
+        inserted.extend(["--ah-session-id".to_string(), spec.session_id.clone()]);
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
 /// Where a capture wrapper's limit recorder sends its observations
 /// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
 /// proxy", "Sink").
@@ -3236,6 +3429,48 @@ pub struct AccountLimitsRecording {
     pub agent: AgentSoftware,
     /// The stored account the launch runs on.
     pub account: String,
+}
+
+/// Where a launch's capture wrapper records the organization refusal
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 1): the agent, the launch's stored account, and the store or marker
+/// it goes to. Independent of [`AccountLimitsRecording`]: a launch with no
+/// daemon database, no device id or a refused limit-ingest capability still
+/// records the refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchAccountHealth {
+    /// The agent whose account it is.
+    pub agent: AgentSoftware,
+    /// The stored account the launch runs on.
+    pub account: String,
+    /// Where the refusal goes.
+    pub target: LaunchHealthTarget,
+}
+
+/// Where [`LaunchAccountHealth`] puts the refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchHealthTarget {
+    /// The device's credential store, which a wrapper on the host writes.
+    Store(PathBuf),
+    /// A marker in the session's capture directory, which a sandboxed
+    /// wrapper writes; the launcher keeps a launch record of the session in
+    /// `credentials_dir`, outside the sandbox.
+    Marker {
+        /// The device's credential store.
+        credentials_dir: PathBuf,
+    },
+}
+
+/// The launch's credential store directory, from the environment as the
+/// launch resolves it (`AH_HOME`, else the configuration directory). Called
+/// while the launch's environment still names it.
+pub(crate) fn launch_credentials_dir() -> Option<PathBuf> {
+    crate::agent::start::AgentStartArgs::credentials_config_from_env()
+        .and_then(|config| config.storage_dir().map_err(anyhow::Error::from))
+        .inspect_err(|error| {
+            tracing::warn!(%error, "no credential store: organization refusals are not recorded")
+        })
+        .ok()
 }
 
 impl AccountLimitsRecording {
@@ -3455,6 +3690,102 @@ pub(crate) fn with_account_limits_args(
     wrapper_args
 }
 
+/// Add the organization refusal's options to a transparent-capture wrapper
+/// command line (`specs/Credentials-Management.md` § Accounts their
+/// organization refuses, rule 1), whatever its limit recording: the agent
+/// (`--account-health-agent`), the launch's stored account
+/// (`--credential-account`, unless the line already names an account,
+/// [`WRAPPER_ACCOUNT_OPTIONS`]) and where the refusal goes:
+///
+/// - [`LaunchHealthTarget::Store`]: `--account-health-dir=<store>`, which a
+///   wrapper on the host writes;
+/// - [`LaunchHealthTarget::Marker`]: `--organization-refusal-marker`, with
+///   which a sandboxed wrapper writes a marker in its `--out-dir`. The
+///   launcher first writes the session's launch record (that capture
+///   directory and the account) in the store, outside the sandbox: a marker
+///   counts only for the account that record names. When the record cannot
+///   be written, or the line has no `--out-dir`, the option is left out
+///   (a marker nothing would honour) and a warning says so.
+///
+/// Without `health` or the `--` that starts the child command, the line is
+/// returned unchanged. Every option is one `--option=value` token.
+pub(crate) fn with_account_health_args(
+    mut wrapper_args: Vec<String>,
+    health: Option<&LaunchAccountHealth>,
+) -> Vec<String> {
+    let Some(health) = health else {
+        return wrapper_args;
+    };
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let where_to = match &health.target {
+        LaunchHealthTarget::Store(credentials_dir) => {
+            format!("--account-health-dir={}", credentials_dir.to_string_lossy())
+        }
+        LaunchHealthTarget::Marker { credentials_dir } => {
+            let out_dir = wrapper_option_value(&wrapper_args[..separator], "--out-dir");
+            let account_id = ah_account_limits::account_id(
+                health.agent,
+                ah_domain_types::account_label(&health.account),
+            );
+            let recorded = out_dir.as_deref().map(|out_dir| {
+                ah_credentials::account_health::write_launch_capture_record(
+                    credentials_dir,
+                    Path::new(out_dir),
+                    &account_id,
+                )
+            });
+            match recorded {
+                Some(Ok(())) => "--organization-refusal-marker".to_string(),
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        %error,
+                        "could not write the session's launch record; its capture wrapper \
+                         records no organization refusal"
+                    );
+                    return wrapper_args;
+                }
+                None => {
+                    tracing::warn!(
+                        "the capture wrapper has no --out-dir; it records no organization \
+                         refusal"
+                    );
+                    return wrapper_args;
+                }
+            }
+        }
+    };
+    let names_an_account = wrapper_args[..separator].iter().any(|arg| {
+        WRAPPER_ACCOUNT_OPTIONS.iter().any(|option| {
+            arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    let mut inserted = vec![
+        where_to,
+        format!("--account-health-agent={}", health.agent.cli_arg()),
+    ];
+    if !names_an_account {
+        inserted.push(format!("--credential-account={}", health.account));
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
+/// The value of `option` among wrapper `options`, written as
+/// `--option value` or `--option=value`.
+fn wrapper_option_value(options: &[String], option: &str) -> Option<String> {
+    options.iter().enumerate().find_map(|(index, arg)| {
+        if arg == option {
+            options.get(index + 1).cloned()
+        } else {
+            arg.strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::to_string)
+        }
+    })
+}
+
 /// The wrapper environment of a sandboxed launch's limit recorder (sink (b),
 /// milestone AL2c): the session listener's URL and the limit-ingest token,
 /// as `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`.
@@ -3565,6 +3896,44 @@ pub(crate) fn launch_own_endpoint(
 /// non-default port) and the path prefix a base URL pointing at the MITM keeps
 /// (without a trailing `/`, empty for none). `None` for anything but an http(s)
 /// URL with a host.
+/// An endpoint of the launch's own, as a network-redirected agent's capture
+/// route needs it: the host (an IPv6 literal without brackets), the port
+/// (the scheme's default when the URL names none) and the origin forwarded
+/// to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnEndpointRoute {
+    host: String,
+    port: u16,
+    origin: String,
+}
+
+impl OwnEndpointRoute {
+    fn parse(endpoint: &str) -> Option<Self> {
+        let url = url::Url::parse(endpoint.trim()).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = match url.host()? {
+            url::Host::Ipv6(address) => address.to_string(),
+            host => host.to_string().to_ascii_lowercase(),
+        };
+        Some(Self {
+            host,
+            port: url.port_or_known_default()?,
+            origin: url.origin().ascii_serialization(),
+        })
+    }
+
+    /// The `--route` host: `host:port`, an IPv6 literal bracketed.
+    fn key(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 fn own_endpoint_origin_and_path(endpoint: &str) -> Option<(String, String)> {
     let url = url::Url::parse(endpoint).ok()?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -4588,6 +4957,17 @@ impl AgentLaunch {
             env_vars.push(format!("{key}={value}"));
         }
 
+        // Asynchronous question rewrite (specs/Active-Proxy.md AP-AREQ1): the
+        // layered `[active-proxy.rewrite-sync-questions]` table, overridden by
+        // the invoking environment, travels as the
+        // `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment to the wrapped
+        // proxy (`question_rewrite_launch_args`).
+        for (key, value) in question_rewrite_env_exports_for_launch(
+            self.common.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string()).as_deref(),
+        )? {
+            env_vars.push(format!("{key}={value}"));
+        }
+
         // Remote LLM proxy (milestone M5, decision Q15): the capture session
         // is opened before the recorder starts, so the recording's session
         // metadata names it, and the inner launch joins it.
@@ -5361,6 +5741,123 @@ mod tests {
         );
     }
 
+    /// `specs/Credentials-Management.md` § Accounts their organization
+    /// refuses, rule 1: every capture wrapper of a launch on a stored
+    /// account gets the refusal's options, whatever its limit recording. A
+    /// host wrapper writes the store; a sandboxed one writes a marker in its
+    /// `--out-dir`, for which the launcher first writes the session's launch
+    /// record in the store. Without a launch account health, or for a
+    /// sandboxed line with no `--out-dir`, the line is unchanged.
+    #[test]
+    fn every_capture_wrapper_on_a_stored_account_records_the_organization_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        let host = LaunchAccountHealth {
+            agent: AgentSoftware::Claude,
+            account: "work-fixture".to_string(),
+            target: LaunchHealthTarget::Store(store.clone()),
+        };
+
+        // ---- on the host, with no limit recording at all ----
+        // As a launch builds it: no daemon database, or a database and no
+        // device id, gives no recording and no limit options (AL2b)...
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        for (why, database) in [
+            ("no daemon database", None),
+            ("no device id", Some(&database)),
+        ] {
+            let recording = AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                database.map(PathBuf::as_path),
+                || None::<String>,
+            );
+            assert_eq!(recording, None, "{why}: no limit recording");
+            let limits_line = with_account_limits_args(wrapper_line(&[]), recording.as_ref());
+            assert_eq!(limits_line, wrapper_line(&[]), "{why}: no limit options");
+            // ...and the wrapper still records the refusal.
+            let line = with_account_health_args(limits_line, Some(&host));
+            for expected in [
+                format!("--account-health-dir={}", store.to_string_lossy()),
+                "--account-health-agent=claude".to_string(),
+                "--credential-account=work-fixture".to_string(),
+            ] {
+                assert!(
+                    wrapper_options(&line).contains(&expected.as_str()),
+                    "{why}: {expected}"
+                );
+            }
+        }
+        let line = with_account_health_args(wrapper_line(&[]), Some(&host));
+        let options = wrapper_options(&line);
+        for expected in [
+            format!("--account-health-dir={}", store.to_string_lossy()),
+            "--account-health-agent=claude".to_string(),
+            "--credential-account=work-fixture".to_string(),
+        ] {
+            assert!(options.contains(&expected.as_str()), "{expected}: {line:?}");
+        }
+        assert_eq!(&line[line.len() - 3..], ["--", "claude", "--print"]);
+        // A line that already names the account keeps its own.
+        let named = with_account_health_args(
+            wrapper_line(&["--credential-account=work-other"]),
+            Some(&host),
+        );
+        assert!(
+            !wrapper_options(&named).contains(&"--credential-account=work-fixture"),
+            "{named:?}"
+        );
+        assert_eq!(
+            with_account_health_args(wrapper_line(&[]), None),
+            wrapper_line(&[])
+        );
+
+        // ---- in a sandbox: a marker, and the launch record outside it ----
+        let sandboxed = LaunchAccountHealth {
+            target: LaunchHealthTarget::Marker {
+                credentials_dir: store.clone(),
+            },
+            ..host.clone()
+        };
+        let capture = dir.path().join("capture").join("session-a");
+        let mut sandbox_line = wrapper_line(&[]);
+        sandbox_line[2] = capture.to_string_lossy().into_owned(); // `--out-dir <capture>`
+        let line = with_account_health_args(sandbox_line.clone(), Some(&sandboxed));
+        let options = wrapper_options(&line);
+        assert!(
+            options.contains(&"--organization-refusal-marker"),
+            "{line:?}"
+        );
+        assert!(
+            options.iter().all(|option| !option.starts_with("--account-health-dir")),
+            "a sandboxed wrapper is never handed the store: {line:?}"
+        );
+        assert!(
+            options.contains(&"--credential-account=work-fixture"),
+            "{line:?}"
+        );
+        let record_path =
+            ah_credentials::account_health::launch_capture_record_path(&store, &capture);
+        let record: ah_credentials::account_health::LaunchCaptureRecord = serde_json::from_slice(
+            &std::fs::read(&record_path).expect("the launch record, in the store"),
+        )
+        .expect("a launch record");
+        assert_eq!(
+            (record.capture_dir.as_path(), record.account_id.as_str()),
+            (capture.as_path(), "claude:work-fixture")
+        );
+        // With no --out-dir there is nothing to name in a record: no marker.
+        let no_out_dir: Vec<String> = ["raw-tls-mitm-launch", "--", "claude"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        assert_eq!(
+            with_account_health_args(no_out_dir.clone(), Some(&sandboxed)),
+            no_out_dir
+        );
+    }
+
     /// Account Limits Dashboard AL2b: a launch on a stored account hands the
     /// capture wrapper all three `--account-limits-*` options and names the
     /// account, so `llm-api-proxy` builds its recorder and attributes every
@@ -5905,6 +6402,58 @@ mod tests {
 
         let no_child = vec!["raw-tls-mitm-launch".to_string()];
         assert_eq!(with_proxy_note_args(no_child.clone(), &spec), no_child);
+    }
+
+    /// SAC-M16 (Proxy-Delivery.md § Start and lifecycle): the proxy delivery
+    /// spec goes to the capture wrapper before the child command, naming the
+    /// session once, and a line with no child command is left as it is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_agent_config_delivery_goes_to_the_wrapper_before_the_child_command() {
+        let spec = ah_domain_types::agent_config_delivery::ProxyDeliverySpec {
+            session_id: "ses_m16".into(),
+            ledger: None,
+            event_socket: Some("/run/ah/tm.sock".into()),
+            experiment_flag: Some(ah_domain_types::agent_config_delivery::ExperimentFlagEdit {
+                values: vec!["agent-config.instructions.agents-md".into()],
+            }),
+        };
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "agy",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_agent_config_delivery_args(args.clone(), &spec);
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--agent-config-delivery");
+        let parsed: ah_domain_types::agent_config_delivery::ProxyDeliverySpec =
+            serde_json::from_str(&spliced[4]).expect("the spec round-trips as JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..7], ["--ah-session-id", "ses_m16"]);
+        assert_eq!(&spliced[7..], &args[3..], "the child command is untouched");
+        let named: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--ah-session-id",
+            "ses_m16",
+            "--",
+            "agy",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_agent_config_delivery_args(named, &spec);
+        assert_eq!(
+            spliced.iter().filter(|arg| *arg == "--ah-session-id").count(),
+            1
+        );
+        let no_child = vec!["raw-tls-mitm-launch".to_string()];
+        assert_eq!(
+            with_agent_config_delivery_args(no_child.clone(), &spec),
+            no_child
+        );
     }
 
     /// `define_agent_launcher!` produces `--branch` and `--role` on **every**
@@ -7971,6 +8520,61 @@ mod tests {
         );
     }
 
+    /// LRC-AREQ8: an ordinary launch asks the wrapper for no request bodies,
+    /// neither the per-request `plaintext/` files nor bodies in the request
+    /// log, and caps what it keeps; `AH_REQUEST_FIXTURES=1` asks for both.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_asks_for_bodies_only_with_fixtures() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let out_dir = std::env::temp_dir().join("agent-harbor-fixtures-flags-test");
+        let _out = EnvGuard::set("AH_REQUEST_CAPTURE_OUT_DIR", &out_dir.to_string_lossy());
+        let _grant = EnvGuard::unset(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        let _max = EnvGuard::unset(crate::llm_proxy_client::CAPTURE_MAX_BYTES_ENV);
+        let wrap = || {
+            wrap_command_with_transparent_request_capture(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                Some("0.137.0"),
+            )
+            .expect("wrapper should be configured")
+            .1
+        };
+
+        let _fixtures = EnvGuard::unset(crate::llm_proxy_client::REQUEST_FIXTURES_ENV);
+        let ordinary = wrap();
+        assert!(
+            !ordinary.iter().any(|arg| arg == "--plaintext-artifacts"),
+            "an ordinary session writes no plaintext/ files: {ordinary:?}"
+        );
+        assert!(!ordinary.iter().any(|arg| arg == "--request-fixtures"));
+        assert!(
+            ordinary
+                .windows(2)
+                .any(|pair| pair[0] == "--capture-dir-max-bytes"
+                    && pair[1] == (2u64 << 30).to_string()),
+            "the default 2 GiB cap: {ordinary:?}"
+        );
+
+        let _fixtures = EnvGuard::set(crate::llm_proxy_client::REQUEST_FIXTURES_ENV, "1");
+        let fixtures = wrap();
+        assert!(fixtures.iter().any(|arg| arg == "--plaintext-artifacts"));
+        assert!(fixtures.iter().any(|arg| arg == "--request-fixtures"));
+    }
+
     /// HD-AREQ7: a Codex session at a version the capability record measured
     /// hands the capture proxy that version's overload timing
     /// (`--agent-overload-timing`), so the hold's deadline follows the
@@ -9213,6 +9817,122 @@ mod tests {
         );
     }
 
+    /// HL24, an agent redirected at the network (Codex: an environment proxy,
+    /// the native shim for its other processes) with its own endpoint
+    /// (specs/LLM-Request-Capture.md § "When capture runs", second bullet):
+    /// the launch's route covers the endpoint's host and port with the
+    /// endpoint as its upstream, besides the production hosts; the endpoint is
+    /// a redirect origin; the environment proxy no longer bypasses the
+    /// endpoint's host (a loopback endpoint was in `NO_PROXY`); and the
+    /// scenario key's base-URL pins do not move the agent off its endpoint.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_routes_a_network_agent_to_its_own_endpoint() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _key = EnvGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", "sk-scenario");
+
+        let wrap = |own_endpoint: Option<&str>| {
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                own_endpoint,
+                CodexCaptureAuth::ScenarioKey,
+                WrapperSandbox::None,
+            )
+            .expect("wrapper should be configured")
+            .into_parts()
+            .1
+        };
+        let pairs = |args: &[String], flag: &str| -> Vec<String> {
+            args.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+        // The value the child ends up with: the proxy sets the templates in
+        // order, so the last one for a variable wins.
+        let child_env = |args: &[String], key: &str| -> Option<String> {
+            pairs(args, "--child-env-template")
+                .into_iter()
+                .filter_map(|template| {
+                    template.strip_prefix(&format!("{key}=")).map(ToOwned::to_owned)
+                })
+                .next_back()
+        };
+
+        let args = wrap(Some("http://127.0.0.1:18082/v1"));
+        let routes = pairs(&args, "--route");
+        assert!(
+            routes.iter().any(|route| route == "127.0.0.1:18082=http://127.0.0.1:18082"),
+            "the endpoint's host and port forward to the endpoint: {routes:?}"
+        );
+        assert!(
+            routes.iter().any(|route| route.starts_with("api.openai.com=")),
+            "the production hosts keep their routes: {routes:?}"
+        );
+        assert!(
+            pairs(&args, "--origin").iter().any(|origin| origin == "127.0.0.1:18082"),
+            "{:?}",
+            pairs(&args, "--origin")
+        );
+        assert_eq!(
+            child_env(&args, "HTTP_PROXY").as_deref(),
+            Some("http://{mitm_addr}")
+        );
+        for key in ["NO_PROXY", "no_proxy"] {
+            let bypass = child_env(&args, key).unwrap_or_default();
+            assert!(
+                !bypass.split(',').any(|host| host == "127.0.0.1"),
+                "{key} must not bypass the endpoint's host: {bypass}"
+            );
+            assert!(
+                bypass.split(',').any(|host| host == "localhost"),
+                "{bypass}"
+            );
+        }
+        assert_eq!(
+            child_env(&args, "OPENAI_BASE_URL"),
+            None,
+            "the endpoint stays the agent's"
+        );
+        assert_eq!(child_env(&args, "OPENAI_API_KEY"), None);
+
+        let args = wrap(Some("https://inference.example:8443/v1"));
+        assert!(
+            pairs(&args, "--route")
+                .iter()
+                .any(|route| route == "inference.example:8443=https://inference.example:8443")
+        );
+        assert_eq!(
+            child_env(&args, "NO_PROXY").as_deref(),
+            Some("localhost,127.0.0.1,::1"),
+            "a remote endpoint changes no bypass"
+        );
+
+        let args = wrap(None);
+        assert_eq!(
+            child_env(&args, "NO_PROXY").as_deref(),
+            Some("localhost,127.0.0.1,::1")
+        );
+        assert_eq!(
+            child_env(&args, "OPENAI_BASE_URL").as_deref(),
+            Some("https://api.openai.com/v1"),
+            "without an endpoint of its own, the scenario key still pins the provider"
+        );
+    }
+
     /// Claude Code under its ACP adapter is captured the way native Claude
     /// is: through `ANTHROPIC_BASE_URL` at the MITM's loopback address, with a
     /// `127.0.0.1` route. A redirected connect to `api.anthropic.com` is
@@ -10131,5 +10851,134 @@ from-env = ["DATABASE_URL"]
         );
         assert_eq!(&spliced[5..], &args[3..], "the child command is untouched");
         assert!(with_prefix_normalization_args(vec!["raw-tls-mitm-launch".into()], &spec).is_err());
+    }
+}
+
+#[cfg(test)]
+mod question_rewrite_launch_tests {
+    use super::{question_rewrite_env_exports, question_rewrite_launch_args};
+    use ah_config_types::active_proxy::RewriteSyncQuestionsConfig;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs.into_iter().collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn off_by_default_adds_no_flags() {
+        assert!(question_rewrite_env_exports(None, |_| None).unwrap().is_empty());
+        assert!(question_rewrite_launch_args(|_| None).is_empty());
+    }
+
+    #[test]
+    fn config_file_table_reaches_the_proxy_flags() {
+        let file = RewriteSyncQuestionsConfig {
+            enabled: Some(true),
+            target_cmd: Some("ah feedback create --from-tool".into()),
+            extra_args: Some(vec!["--queue".into(), "two words".into()]),
+            ..Default::default()
+        };
+        let exports = question_rewrite_env_exports(Some(&file), |_| None).unwrap();
+        let args = question_rewrite_launch_args(lookup(exports));
+        assert_eq!(args[0], "--rewrite-sync-questions");
+        let target = args.iter().position(|a| a == "--rewrite-sync-questions-target-cmd").unwrap();
+        assert_eq!(args[target + 1], "ah feedback create --from-tool");
+        let extras: Vec<&String> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i > 0 && args[i - 1] == "--rewrite-sync-questions-extra-arg")
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(extras, ["--queue", "two words"]);
+    }
+
+    #[test]
+    fn environment_overrides_the_file() {
+        let file = RewriteSyncQuestionsConfig {
+            enabled: Some(true),
+            ..Default::default()
+        };
+        let off = vec![(
+            ah_config_types::active_proxy::ENV_ENABLED.to_string(),
+            "off".to_string(),
+        )];
+        assert!(question_rewrite_env_exports(Some(&file), lookup(off)).unwrap().is_empty());
+        let bad = vec![(
+            ah_config_types::active_proxy::ENV_TARGET_CMD.to_string(),
+            "ask; rm -rf /".to_string(),
+        )];
+        assert!(question_rewrite_env_exports(Some(&file), lookup(bad.clone())).is_err());
+        // The proxy side refuses it too and stays off.
+        let mut bad_on = bad;
+        bad_on.push((
+            ah_config_types::active_proxy::ENV_ENABLED.to_string(),
+            "on".into(),
+        ));
+        assert!(question_rewrite_launch_args(lookup(bad_on)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod host_layer_question_rewrite_tests {
+    use super::host_layer_question_rewrite;
+    use config_core::Scope;
+    use config_core::provenance::Provenance;
+
+    /// A configuration with the rewrite on and a target, built the way the
+    /// loader builds one: from the merged JSON.
+    fn config() -> crate::config::Config {
+        serde_json::from_value(serde_json::json!({
+            "active-proxy": {
+                "rewrite-sync-questions": { "enabled": true, "target-cmd": "some-command" }
+            }
+        }))
+        .expect("a configuration")
+    }
+
+    fn won_by(scope: Scope) -> Provenance {
+        let mut provenance = Provenance::default();
+        provenance.winner.insert(
+            "active-proxy.rewrite-sync-questions.enabled".into(),
+            Scope::User,
+        );
+        provenance.winner.insert(
+            "active-proxy.rewrite-sync-questions.target-cmd".into(),
+            scope,
+        );
+        provenance
+    }
+
+    /// A target any layer but the host's own won is not used, whichever it is.
+    #[test]
+    fn a_target_from_a_repository_workspace_or_database_layer_is_not_used() {
+        for scope in [
+            Scope::Repo,
+            Scope::RepoUser,
+            Scope::WorkspaceFile,
+            Scope::DbOrg,
+            Scope::DbTeam,
+            Scope::DbWorkspace,
+            Scope::DbRepo,
+        ] {
+            assert_eq!(
+                host_layer_question_rewrite(&config(), &won_by(scope)),
+                None,
+                "{scope:?}"
+            );
+        }
+    }
+
+    /// Control: the same table from the host's own files is used as it is.
+    #[test]
+    fn a_target_from_the_host_layers_is_used() {
+        for scope in [Scope::System, Scope::Managed, Scope::User] {
+            let taken = host_layer_question_rewrite(&config(), &won_by(scope));
+            assert_eq!(
+                taken.and_then(|rewrite| rewrite.target_cmd),
+                Some("some-command".to_string()),
+                "{scope:?}"
+            );
+        }
     }
 }

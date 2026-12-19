@@ -11,6 +11,7 @@
 
 import { Show, createEffect, createSignal } from 'solid-js';
 
+import { format, t, tn } from '../../l10n';
 import { LINES_ADDED_CLASS, LINES_REMOVED_CLASS } from './file-types.js';
 
 import type { SessionDiffResponse } from '../../api.js';
@@ -65,6 +66,14 @@ export const TaskDiffSummary = (props: TaskDiffSummaryProps) => {
   };
 
   const vm = () => new TaskDiffSummaryVM(diffData());
+  const untrackedLabel = () => {
+    const count = vm().untrackedCount;
+    return format(tn('{$count} untracked file', '{$count} untracked files', { count }));
+  };
+  const filesChangedLabel = () => {
+    const count = vm().filesChanged;
+    return format(tn('{$count} file changed', '{$count} files changed', { count }));
+  };
 
   return (
     <Show
@@ -75,11 +84,9 @@ export const TaskDiffSummary = (props: TaskDiffSummaryProps) => {
             class="flex items-center gap-3 border-b border-bdr-subtle bg-surface-inset px-4 py-2 text-xs text-muted"
             data-testid="task-diff-summary-empty"
           >
-            No changes
+            {format(t`No changes`)}
             <Show when={vm().untrackedCount > 0}>
-              <span>
-                · {vm().untrackedCount} untracked {vm().untrackedCount === 1 ? 'file' : 'files'}
-              </span>
+              <span>· {untrackedLabel()}</span>
             </Show>
           </div>
         </Show>
@@ -89,9 +96,7 @@ export const TaskDiffSummary = (props: TaskDiffSummaryProps) => {
         class="flex items-center gap-3 border-b border-bdr-subtle bg-surface-inset px-4 py-2"
         data-testid="task-diff-summary"
       >
-        <span class="text-xs text-secondary">
-          {vm().filesChanged} {vm().filesChanged === 1 ? 'file' : 'files'} changed
-        </span>
+        <span class="text-xs text-secondary">{filesChangedLabel()}</span>
         <span class={`font-mono text-xs ${LINES_ADDED_CLASS}`}>
           {formatLineCount(vm().linesAdded, 'added')}
         </span>

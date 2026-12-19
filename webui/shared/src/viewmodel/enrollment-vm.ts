@@ -27,6 +27,8 @@ import type {
   LoginEnrollmentStatusResponse,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 /** Seconds between status polls while an enrollment is pending. */
 export const ENROLLMENT_POLL_INTERVAL_MS = 2000;
 
@@ -37,19 +39,36 @@ export const ENROLLMENT_POLL_INTERVAL_MS = 2000;
  */
 const COMMAND_PATTERN = /^ah credentials enroll --request [0-9a-fA-F-]{1,64}$/;
 
-/** What the developer sees for each credential. */
+/**
+ * What the developer sees for each credential. Each entry is a getter, so the
+ * label is formatted in the current locale when it is read.
+ */
 export const ENROLLMENT_FACTOR_LABEL: Record<LoginEnrollmentFactor, string> = {
-  passkey: 'Agent Harbor passkey',
-  totp: 'Authenticator (2FA) code generator',
-  email_channel: 'Sign-in email forwarding address',
-  setup_token: 'Long-lived access token',
+  get passkey() {
+    return format(t`Agent Harbor passkey`);
+  },
+  get totp() {
+    return format(t`Authenticator (2FA) code generator`);
+  },
+  get email_channel() {
+    return format(t`Sign-in email forwarding address`);
+  },
+  get setup_token() {
+    return format(t`Long-lived access token`);
+  },
 };
 
-/** Display text of each state. */
+/** Display text of each state (getters: formatted when read). */
 export const ENROLLMENT_STATE_LABEL: Record<LoginEnrollmentFactorState, string> = {
-  pending: 'Waiting',
-  established: 'Set up',
-  failed: 'Failed - run the command again',
+  get pending() {
+    return format(t({ ctx: 'credential enrollment state' })`Waiting`);
+  },
+  get established() {
+    return format(t({ ctx: 'credential enrollment state' })`Set up`);
+  },
+  get failed() {
+    return format(t`Failed - run the command again`);
+  },
 };
 
 /** One credential row of the enrollment step. */
@@ -82,13 +101,36 @@ const FACTORS: readonly LoginEnrollmentFactor[] = [
 ];
 const STATES: readonly LoginEnrollmentFactorState[] = ['pending', 'established', 'failed'];
 
-/** Extension flags per credential, shown only while that credential is not set up. */
-const FLAG_HINT: Partial<Record<LoginEnrollmentFactor, string>> = {
-  passkey:
-    "--pages <file>: a JSON file describing the provider's passkey page (a window opens on that computer).",
-  totp: "--pages <file>: the provider's authenticator-app setup page, or --totp-key-stdin to paste your setup key.",
-  email_channel: '--server <name>: the Agent Harbor server that receives the forwarded mail.',
-  setup_token: "--consent-url <url>: the provider's CLI-token consent page.",
+/**
+ * Extension flags per credential, shown only while that credential is not set
+ * up. The flags themselves are command syntax a translation keeps unchanged.
+ */
+const FLAG_HINT: Partial<Record<LoginEnrollmentFactor, () => string>> = {
+  passkey: () =>
+    format(
+      t({
+        comment: '--pages and <file> are command-line syntax; keep them unchanged.',
+      })`--pages <file>: a JSON file describing the provider's passkey page (a window opens on that computer).`,
+    ),
+  totp: () =>
+    format(
+      t({
+        comment:
+          '--pages, <file> and --totp-key-stdin are command-line syntax; keep them unchanged.',
+      })`--pages <file>: the provider's authenticator-app setup page, or --totp-key-stdin to paste your setup key.`,
+    ),
+  email_channel: () =>
+    format(
+      t({
+        comment: '--server and <name> are command-line syntax; keep them unchanged.',
+      })`--server <name>: the Agent Harbor server that receives the forwarded mail.`,
+    ),
+  setup_token: () =>
+    format(
+      t({
+        comment: '--consent-url and <url> are command-line syntax; keep them unchanged.',
+      })`--consent-url <url>: the provider's CLI-token consent page.`,
+    ),
 };
 
 /** Whether the page should poll the status route for `response`. */
@@ -134,13 +176,13 @@ export function toEnrollmentRenderModel(
     ? []
     : rows
         .filter(row => row.status !== 'established')
-        .map(row => FLAG_HINT[row.factor])
+        .map(row => FLAG_HINT[row.factor]?.())
         .filter((hint): hint is string => hint !== undefined);
   return {
     state: response.state,
     headline: complete
-      ? 'Your sign-in credentials are set up'
-      : 'One more step: set up your sign-in credentials',
+      ? format(t`Your sign-in credentials are set up`)
+      : format(t`One more step: set up your sign-in credentials`),
     command,
     flagHints,
     rows,

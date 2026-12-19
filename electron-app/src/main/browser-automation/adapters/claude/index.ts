@@ -23,7 +23,8 @@
  * - Projects feature for Pro/Max users
  * - URL structure: /chat/{uuid} for conversations, /new for new chat
  *
- * @see Claude.status.md for the full design specification and milestones
+ * @see ../docs/Claude.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import type { Frame } from 'playwright';

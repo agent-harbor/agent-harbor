@@ -88,6 +88,19 @@
 //! every `CLONE_NEW*` flag is denied, matching the outright `unshare` denial
 //! and not relying on the workload's capability set.
 //!
+//! ## The namespace-creation program
+//!
+//! [`build_deny_namespace_creation_seccomp_program`] compiles the namespace
+//! rules above **alone**: `unshare` and `setns` outright, `clone` with any
+//! `CLONE_NEW*` flag and every `clone3` (`ENOSYS`), on the same default-allow
+//! base. sandbox-core's `ProcessManager::with_namespace_creation_denied`
+//! installs it on the workload of a sandbox whose `containers` setting is
+//! off (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §9): such a sandbox
+//! must not create the user namespace a rootless container runtime starts
+//! with, and must keep everything else the full program denies (`ptrace`
+//! under `debug = true`, `mount`, `io_uring`, `keyctl`, the socket families,
+//! ...), which `containers` does not govern.
+//!
 //! Building this program never requires kernel privileges — `libseccomp`
 //! compiles it entirely in user space and we only *export* the bytes — so
 //! it is safe to construct in the supervisor before it forks the sandbox.
@@ -141,7 +154,8 @@ const DENIED_SYSCALLS: &[&str] = &[
     "fsmount",
     "pivot_root",
     "chroot",
-    // Namespace creation beyond the sandbox's initial setup.
+    // Namespace creation beyond the sandbox's initial setup (the same
+    // names as [`NAMESPACE_SYSCALLS`]).
     "unshare",
     "setns",
     // Misc privileged / dangerous.
@@ -153,6 +167,11 @@ const DENIED_SYSCALLS: &[&str] = &[
     "nfsservctl",
     "personality",
 ];
+
+/// The syscalls that create or enter a namespace whatever their arguments,
+/// hard-denied with `EPERM` by both programs; `clone(2)` and `clone3(2)` are
+/// denied by argument ([`add_namespace_rules`]).
+const NAMESPACE_SYSCALLS: &[&str] = &["unshare", "setns"];
 
 /// The address families `socket(2)` may create, in ascending order (see the
 /// module documentation). Every other family fails with `EAFNOSUPPORT`, as
@@ -288,15 +307,39 @@ impl DenyRiskySeccompProgram {
 /// is returned to the caller, which MUST refuse to launch the sandbox
 /// rather than run the agent unfiltered.
 pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
+    build_program("deny-risky", DENIED_SYSCALLS, add_argument_rules)
+}
+
+/// Build the namespace-creation program (see the module documentation):
+/// the deny-risky program's namespace rules alone, so that the workload
+/// cannot create a namespace, a user namespace in particular, and every
+/// other syscall keeps its default. Fails closed, as
+/// [`build_deny_risky_seccomp_program`] does.
+pub fn build_deny_namespace_creation_seccomp_program() -> Result<DenyRiskySeccompProgram> {
+    build_program(
+        "namespace-creation",
+        NAMESPACE_SYSCALLS,
+        add_namespace_rules,
+    )
+}
+
+/// Compile a default-allow program that denies each of `denied` with
+/// `EPERM` and whatever `argument_rules` adds, and export it into a fresh
+/// anonymous memory fd. `label` names the program in errors and logs.
+fn build_program(
+    label: &str,
+    denied: &[&str],
+    argument_rules: fn(scmp_filter_ctx) -> Result<usize>,
+) -> Result<DenyRiskySeccompProgram> {
     // Default action ALLOW: we are a deny-risky filter, not a strict
     // allowlist (a supervisor-less allowlist that lets an arbitrary agent
     // run would have to enumerate the entire libc/runtime syscall surface
     // and would break constantly; the spec prescribes deny-risky here).
     let ctx = unsafe { seccomp_init(SCMP_ACT_ALLOW) };
     if ctx.is_null() {
-        return Err(Error::FilterInstall(
-            "seccomp_init failed for the deny-risky program".into(),
-        ));
+        return Err(Error::FilterInstall(format!(
+            "seccomp_init failed for the {label} program"
+        )));
     }
     // RAII guard so every early return releases the context.
     struct CtxGuard(scmp_filter_ctx);
@@ -309,7 +352,7 @@ pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
 
     let deny_action = SCMP_ACT_ERRNO(libc::EPERM as u16);
     let mut added = 0usize;
-    for name in DENIED_SYSCALLS {
+    for name in denied {
         let cname = std::ffi::CString::new(*name)
             .map_err(|e| Error::FilterInstall(format!("syscall name {name:?}: {e}")))?;
         let nr = unsafe { seccomp_syscall_resolve_name(cname.as_ptr()) };
@@ -326,13 +369,13 @@ pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
         }
         added += 1;
     }
-    added += add_argument_rules(guard.0)?;
-    debug!("seccomp: deny-risky filter added {added} rules");
+    added += argument_rules(guard.0)?;
+    debug!("seccomp: {label} filter added {added} rules");
     if added == 0 {
         // Defensive: a filter that denies nothing is not a sandbox.
-        return Err(Error::FilterInstall(
-            "deny-risky seccomp program ended up empty (no risky syscalls resolved)".into(),
-        ));
+        return Err(Error::FilterInstall(format!(
+            "{label} seccomp program ended up empty (no syscalls resolved)"
+        )));
     }
 
     // Create an anonymous in-memory fd to hold the exported cBPF program.
@@ -354,16 +397,98 @@ pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
     Ok(DenyRiskySeccompProgram { fd })
 }
 
-/// Add the argument-conditioned denials: namespace creation through
-/// `clone(2)` (and `clone3(2)`, whose flags cannot be inspected), terminal
-/// input injection through `ioctl(2)` and `socket(2)` outside
-/// [`ALLOWED_SOCKET_FAMILIES`]. Returns the number of rules added.
+/// Resolve `name` to its syscall number on the native architecture. Unlike
+/// the plain denials, an argument rule is not optional: an arch without
+/// `ioctl` or `socket` as syscalls (i386's `socketcall`) would leave the
+/// rule silently unenforced, and a libseccomp too old to know `clone3`
+/// (before 2.5) would let it through.
+fn resolve_required(name: &str) -> Result<libc::c_int> {
+    let cname = std::ffi::CString::new(name)
+        .map_err(|e| Error::FilterInstall(format!("syscall name {name:?}: {e}")))?;
+    let nr = unsafe { seccomp_syscall_resolve_name(cname.as_ptr()) };
+    if nr == __NR_SCMP_ERROR {
+        return Err(Error::FilterInstall(format!(
+            "syscall {name} does not resolve on this architecture"
+        )));
+    }
+    Ok(nr)
+}
+
+/// Add one exact rule (`cmps` empty: whatever the arguments), failing rather
+/// than letting libseccomp rewrite it ([`add_argument_rules`]).
+fn add_exact(
+    ctx: scmp_filter_ctx,
+    label: &str,
+    action: u32,
+    nr: libc::c_int,
+    cmps: &[scmp_arg_cmp],
+) -> Result<()> {
+    let count = u32::try_from(cmps.len())
+        .map_err(|_| Error::FilterInstall(format!("too many comparisons for {label}")))?;
+    let pointer = if cmps.is_empty() {
+        std::ptr::null()
+    } else {
+        cmps.as_ptr()
+    };
+    let ret = unsafe { seccomp_rule_add_exact_array(ctx, action, nr, count, pointer) };
+    if ret != 0 {
+        return Err(Error::FilterInstall(format!(
+            "seccomp_rule_add_exact for {label} failed: {ret}"
+        )));
+    }
+    Ok(())
+}
+
+/// Add the namespace-creation denials that depend on arguments: `clone(2)`
+/// with any of [`CLONE_NAMESPACE_FLAGS`] (`EPERM`), and every `clone3(2)`,
+/// whose flags cannot be inspected (`ENOSYS`, see the module
+/// documentation). Returns the number of rules added.
 ///
 /// The `clone` rules are one masked test per namespace flag (`(flags & bit)
 /// == bit`; libseccomp ORs the rules of one syscall), so the rest of the
 /// flags word is free. The kernel reads only the low 32 bits of the legacy
 /// `clone` flags (`lower_32_bits(clone_flags)` in `kernel/fork.c`), and
 /// every namespace bit is among them, so upper bits cannot hide a request.
+fn add_namespace_rules(ctx: scmp_filter_ctx) -> Result<usize> {
+    let mut added = 0usize;
+    let eperm = SCMP_ACT_ERRNO(libc::EPERM as u16);
+
+    let clone = resolve_required("clone")?;
+    for (name, flag) in CLONE_NAMESPACE_FLAGS {
+        let flag = u64::try_from(*flag)
+            .map_err(|_| Error::FilterInstall(format!("negative clone flag {name}")))?;
+        add_exact(
+            ctx,
+            &format!("clone({name})"),
+            eperm,
+            clone,
+            &[scmp_arg_cmp {
+                arg: CLONE_FLAGS_ARG,
+                op: scmp_compare::SCMP_CMP_MASKED_EQ,
+                datum_a: flag,
+                datum_b: flag,
+            }],
+        )?;
+        added += 1;
+    }
+    // `ENOSYS`, not `EPERM`, so that the C libraries fall back to `clone`
+    // (see the module documentation).
+    let clone3 = resolve_required("clone3")?;
+    add_exact(
+        ctx,
+        "clone3",
+        SCMP_ACT_ERRNO(libc::ENOSYS as u16),
+        clone3,
+        &[],
+    )?;
+    added += 1;
+    Ok(added)
+}
+
+/// Add the argument-conditioned denials: namespace creation through
+/// `clone(2)` and `clone3(2)` ([`add_namespace_rules`]), terminal input
+/// injection through `ioctl(2)` and `socket(2)` outside
+/// [`ALLOWED_SOCKET_FAMILIES`]. Returns the number of rules added.
 ///
 /// `ioctl` and `socket` take the argument as a 32-bit value (`unsigned int
 /// cmd`, `int family`), and the kernel ignores the upper half of the 64-bit
@@ -389,29 +514,8 @@ pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
 fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
     const LOW_32_BITS: u64 = 0xffff_ffff;
 
-    let resolve = |name: &str| -> Result<libc::c_int> {
-        let cname = std::ffi::CString::new(name)
-            .map_err(|e| Error::FilterInstall(format!("syscall name {name:?}: {e}")))?;
-        let nr = unsafe { seccomp_syscall_resolve_name(cname.as_ptr()) };
-        if nr == __NR_SCMP_ERROR {
-            // Unlike the plain denials, these are not optional: an arch
-            // without `ioctl` or `socket` as syscalls (i386's `socketcall`)
-            // would leave the rule silently unenforced, and a libseccomp
-            // too old to know `clone3` (before 2.5) would let it through.
-            return Err(Error::FilterInstall(format!(
-                "syscall {name} does not resolve on this architecture"
-            )));
-        }
-        Ok(nr)
-    };
     let add = |label: &str, action: u32, nr: libc::c_int, cmp: scmp_arg_cmp| -> Result<()> {
-        let ret = unsafe { seccomp_rule_add_exact_array(ctx, action, nr, 1, &cmp) };
-        if ret != 0 {
-            return Err(Error::FilterInstall(format!(
-                "seccomp_rule_add_exact for {label} failed: {ret}"
-            )));
-        }
-        Ok(())
+        add_exact(ctx, label, action, nr, &[cmp])
     };
     let low_32_bits_equal = |arg: u32, value: u64| scmp_arg_cmp {
         arg,
@@ -420,46 +524,10 @@ fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
         datum_b: value & LOW_32_BITS,
     };
 
-    let mut added = 0usize;
+    let mut added = add_namespace_rules(ctx)?;
     let eperm = SCMP_ACT_ERRNO(libc::EPERM as u16);
 
-    let clone = resolve("clone")?;
-    for (name, flag) in CLONE_NAMESPACE_FLAGS {
-        let flag = u64::try_from(*flag)
-            .map_err(|_| Error::FilterInstall(format!("negative clone flag {name}")))?;
-        add(
-            &format!("clone({name})"),
-            eperm,
-            clone,
-            scmp_arg_cmp {
-                arg: CLONE_FLAGS_ARG,
-                op: scmp_compare::SCMP_CMP_MASKED_EQ,
-                datum_a: flag,
-                datum_b: flag,
-            },
-        )?;
-        added += 1;
-    }
-    // `ENOSYS`, not `EPERM`, so that the C libraries fall back to `clone`
-    // (see the module documentation).
-    let clone3 = resolve("clone3")?;
-    let ret = unsafe {
-        seccomp_rule_add_exact_array(
-            ctx,
-            SCMP_ACT_ERRNO(libc::ENOSYS as u16),
-            clone3,
-            0,
-            std::ptr::null(),
-        )
-    };
-    if ret != 0 {
-        return Err(Error::FilterInstall(format!(
-            "seccomp_rule_add_exact for clone3 failed: {ret}"
-        )));
-    }
-    added += 1;
-
-    let ioctl = resolve("ioctl")?;
+    let ioctl = resolve_required("ioctl")?;
     for (name, request) in DENIED_TERMINAL_IOCTLS {
         add(
             &format!("ioctl({name})"),
@@ -470,7 +538,7 @@ fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
         added += 1;
     }
 
-    let socket = resolve("socket")?;
+    let socket = resolve_required("socket")?;
     let unsupported = SCMP_ACT_ERRNO(libc::EAFNOSUPPORT as u16);
     let mut next_denied: u64 = 0;
     for &family in ALLOWED_SOCKET_FAMILIES {
@@ -580,6 +648,30 @@ mod tests {
             bytes.len() >= 16 && bytes.len() % 8 == 0,
             "exported cBPF must be a non-empty multiple of sock_filter size, got {}",
             bytes.len()
+        );
+    }
+
+    /// The namespace-creation program builds, reads back, and is smaller
+    /// than the deny-risky program, whose namespace rules it is: each name
+    /// it denies outright is one the deny-risky program denies too.
+    #[test]
+    fn namespace_creation_program_is_the_deny_risky_namespace_rules() {
+        for name in NAMESPACE_SYSCALLS {
+            assert!(DENIED_SYSCALLS.contains(name), "{name}");
+        }
+        let narrow = build_deny_namespace_creation_seccomp_program()
+            .expect("namespace-creation program builds")
+            .instructions()
+            .expect("program reads back");
+        let full = build_deny_risky_seccomp_program()
+            .expect("deny-risky program builds")
+            .instructions()
+            .expect("program reads back");
+        assert!(
+            !narrow.is_empty() && narrow.len() < full.len(),
+            "{} instructions against the deny-risky program's {}",
+            narrow.len(),
+            full.len()
         );
     }
 

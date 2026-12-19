@@ -1,0 +1,80 @@
+#+TITLE: The changes sidebar's error banner has no Retry, and a hidden or inactive sidebar never recovers
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/changes-sidebar/ChangesSidebar.tsx= (=ChangesSidebar=, =refresh=, the poll in =onMount=)
+  :spec: =specs/Design-System/WebUI/right-sidebar.md= RSB-51 (2.6 Whole-sidebar states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  A failed read shows a banner with text only:
+
+  =webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:433-442@70a2eb2cae=:
+  #+begin_src tsx
+  <Show when={error()}>
+    {message => (
+      <div class="… border-status-error/60 bg-status-error/[0.08] … text-xs text-primary"
+           role="alert">
+        Changes unavailable: {message()}
+      </div>
+  #+end_src
+
+  =ChangesSidebar.tsx= has no Retry control (=git grep -n -i retry= finds
+  nothing). Keeping earlier data is honoured: the =catch= in =refresh=
+  (=:298-303@70a2eb2cae=) sets =error= and leaves the loaded data in place.
+
+  The only way back is the 5 s poll, and the poll skips its turn while the
+  sidebar is inactive or the document is hidden
+  (=ChangesSidebar.tsx:327-329@70a2eb2cae=):
+  #+begin_src tsx
+  if (props.active && !props.active()) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  void refresh();
+  #+end_src
+
+  So a sidebar that failed while hidden or collapsed keeps the stale banner
+  until it is shown again and the next tick succeeds. The operator cannot
+  ask for a new read.
+
+  Severity: medium. The operator has no way to recover from a failed read
+  except waiting for a poll that may not run.
+
+* Expected
+
+  =specs/Design-System/WebUI/right-sidebar.md:386-389@70a2eb2cae= (RSB-51):
+  "**Error:** a one-line banner under the tab bar (role `alert`, error tint,
+  ≥ 12 px, ≥ 4.5:1) "Changes unavailable: <reason>" with a **Retry** button;
+  data loaded earlier stays shown beneath it (never blanked; the TDP-AREQ12
+  rule applied here)."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of =ChangesSidebar.tsx:280-332@70a2eb2cae= and =:430-442@70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:646-650@70a2eb2cae= (spec gap:
+    no PRD-level spec states loading/error states for this sidebar).
+  - =issues/2026-12-10-the-changes-sidebar-shows-the-bare-text-loading-changes-instead-of-a-skeleton-of-the-tab.org=
+    (RSB-50, the loading state of the same sidebar).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: an API stub whose =listAreqs= rejects once. Assert the
+  =role="alert"= element contains a button named "Retry", and that clicking
+  it calls =listAreqs= again and clears the banner when the read succeeds. The
+  story =changes-sidebar--error= is listed as missing in §9
+  (=right-sidebar.md:685-687@70a2eb2cae=); the Retry control is not listed as
+  planned.

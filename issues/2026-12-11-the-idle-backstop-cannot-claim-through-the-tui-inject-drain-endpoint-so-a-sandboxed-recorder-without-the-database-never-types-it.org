@@ -1,0 +1,60 @@
+#+TITLE: The idle backstop cannot claim through the =tui-inject= drain endpoint, so a sandboxed recorder that cannot reach the database never types a message
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor =m16-idle-backstop= @ 17a6f146b504 (M16 of =milestones/2026-09-26-Agent-Notification-Channel.milestones.org=, in the landing queue)
+  :area: =crates/ah-tui/src/notification_inject.rs= (=Injector::backstop=), =crates/ah-cli/src/notification_drain.rs= (the drain endpoint's claim), =crates/ah-notification-routing/src/agent_event_queue.rs= (=BatchClaim::backstop=)
+  :END:
+
+* Observed
+
+  =Injector::backstop= claims as =TUI_BACKSTOP_READER= on the daemon
+  database only, with =endpoint: None=. The drain endpoint's claim request
+  has no backstop form: =notification_drain.rs= builds its =BatchClaim=
+  with =backstop: false=, so the endpoint would apply the monitor-attached
+  refusal and the monitor-delivered floor that the backstop must skip.
+
+  A recorder normally runs outside the agent's sandbox and claims on the
+  database directly, so the backstop works there. A recorder that runs
+  inside a sandbox hosted by an enclosing =ah sandbox --session-id= claims
+  through the =tui-inject= drain endpoint
+  (=ENV_NOTIFICATION_TUI_DRAIN_SOCKET=), and falls back to the database only
+  when the endpoint is unreachable. In that recorder the backstop has no
+  endpoint path. If the database is not reachable from inside the sandbox,
+  the backstop's peek or claim fails on every offer, and a message to the
+  idle agent is never typed. Nothing reports it beyond a per-offer log line.
+
+** The sender status never reaches =processed= on the endpoint route
+
+   Added 2026-12-11. M16's follow-up (in review with ra-cli-start, not yet
+   landed) marks a backstop-typed message =processed= when the agent starts
+   the turn the paste began. It finds the message's delivery operation from
+   the event's correlation id (=delivery:<operation id>=), which the
+   database peek returns as =PeekedBatch.delivery_operations=. The drain
+   endpoint's peek and claim responses carry no delivery operations. So even
+   once the endpoint gains the backstop flag, a recorder that claims through
+   it types the message but never reports it =processed=, and its sender
+   sees =delivered= for good.
+
+* Expected
+
+  =specs/Agent-Notification-Channel.md= ANC-AREQ7, "Every channel has an
+  idle backstop": a session idle at its prompt, with no turn started since
+  a =session.messaged= event was appended, for
+  =notifications.idle-backstop=, has the event typed once by TUI injection.
+  The only exception it names is a session with no recorder. A recorder
+  that claims through the drain endpoint has a recorder, so it should get
+  the backstop.
+
+* Proposed fix
+
+  Give the drain endpoint's claim request the backstop flag (serde-defaulted
+  to =false=, as =BatchClaim::backstop= already is), have the endpoint pass
+  it to =claim_unless_delivered_elsewhere_directly=, and build
+  =Injector::backstop= with the endpoint claimer when the scope has one, as
+  =Injector::new= does. Have the endpoint's peek return the batch's
+  delivery operations as the database peek does, so the endpoint route can
+  report =processed=. Until then, =Injector::backstop= should warn once
+  when it has to rely on the database and the database is unreachable.

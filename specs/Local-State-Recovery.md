@@ -104,7 +104,7 @@ else ever deletes one.
 
 ## The lineage reset
 
-Serves: DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ6.
+Serves: DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ21.
 
 A store classified `retired`
 ([Local-State-Classes.md § Classes](Local-State-Classes.md#classes)) is
@@ -127,8 +127,8 @@ is lost or hidden:
   command, which receives it in the daemon handshake (the daemon then records
   it as shown in `ah_store_imports`). `ah health` reports the reset for as
   long as it is the store's newest import, with the path, the reason, the
-  quarantine and the counts: `ok` when every table imported, `warn` when any
-  failed.
+  quarantine and the counts: `ok` when every row was imported or kept, `warn`
+  when any row was refused.
 - **Not now when it cannot be done safely.** When step 1 finds the file held
   (a pre-flatten process still running against it), or the build is sharing,
   or a dev build reached an unstamped store through an override, nothing is
@@ -158,6 +158,28 @@ database to `<name>_retired_<yyyymmddThhmmssZ>` (after terminating its other
 sessions, as the legacy path does) and creates a fresh one with the same
 owner, encoding and locale. Importing a retired PostgreSQL database is not in
 this initiative ([Database-Promotion-Gates.md § Open questions](Database-Promotion-Gates.md#open-questions)).
+
+A database of a production deployment is never reset (DBISO-AREQ21). Every
+hosted deployment declares its environment, `development` or `production`, in
+the `ah-migrate` one-shot's environment as `AH_DEPLOYMENT_ENVIRONMENT`. The
+variable is required and has no default: a missing or unknown value stops the
+migrator before it connects. The migrator records the declared value in the
+database (`ah_deployment_environment`, one row) on its first run against it,
+and a database recorded as `production` stays production: a run that declares
+`development` against it is refused. `ah-migrate run --phase full-current`
+refuses to retire a database, or to drop one of the pre-genesis chain, when
+the declared or the recorded environment is `production`. The refusal names
+the database, the genesis it found and the environment, changes nothing, and
+exits non-zero, so the serving release it gates does not start. No flag or
+variable overrides it. A production database reaches each new schema by
+forward migrations only
+([Database-Promotion-Gates.md § The flatten](Database-Promotion-Gates.md#the-flatten)).
+
+The local stores of a released build are production databases too, once a
+production release of their lineage has shipped (DBISO-AREQ21). That release
+lists the SQLite genesis in `production_geneses.toml`, no flatten can retire a
+listed genesis, and so no later build classifies such a store `retired` or
+resets it: it reaches each new schema by forward migrations only.
 
 ## Repair
 
@@ -228,16 +250,26 @@ move-aside procedure and by `ah db import`.
 - **Merge rule:** a row whose key is absent from the target is inserted; on a
   key present in both, the target row is kept and the conflict is counted. A
   repeated import of the same source therefore changes nothing.
-- **One transaction per table**, so a table that fails (a constraint the
-  source rows violate) is rolled back and reported, and the others still land.
 - **Parents first, foreign keys enforced.** Tables are imported in the order
   of their foreign keys, a referenced table before the tables that reference
-  it. A row whose remapped parent is not in the target is not inserted and is
-  counted as failed with that reason, so a table that failed leaves no row of
-  another table pointing at a row that is not there.
-- **Result:** per table, rows read, inserted, kept on conflict, failed; plus
-  the source tables and columns not imported. It is printed and recorded in
-  `ah_store_imports`.
+  it. A row whose remapped parent is not in the target is refused with that
+  reason, so a refused row leaves no row of another table pointing at a row
+  that is not there.
+- **Per-row import.** An import runs in one transaction and inserts each
+  table's rows one by one, parents first. A row the target refuses (a
+  constraint, a type, a missing parent) is skipped and counted in the import
+  result by table and reason; it never rolls back other rows, so a refused
+  child row never holds back its parent's rows or its siblings. SQLite backs
+  out only the failing statement and keeps the transaction open
+  ([conflict resolution](https://www.sqlite.org/lang_conflict.html), `ABORT`).
+  Foreign keys are checked as each row is inserted, never deferred to
+  `COMMIT`, because a deferred violation fails the whole transaction there
+  ([deferred foreign keys](https://www.sqlite.org/foreignkeys.html#fk_deferred)).
+  The source database is kept unchanged in quarantine, so a refused row can
+  be imported later by a build that accepts it.
+- **Result:** per table, rows read, inserted, kept on conflict, refused (with
+  the count per reason); plus the source tables and columns not imported. It
+  is printed and recorded in `ah_store_imports`.
 
 ## Implementation
 

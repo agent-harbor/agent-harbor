@@ -8,6 +8,7 @@ import {
   STATUS_DOT_CLASS,
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { useSession } from '../../contexts/SessionContext';
 import { FilterSelect } from '../layout/FilterSelect';
@@ -94,12 +95,12 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
     <div
       class="mt-4 mb-2 flex flex-wrap items-center gap-2"
       role="group"
-      aria-label="Task filters"
+      aria-label={format(t`Task filters`)}
       data-testid="task-feed-filters"
     >
       <FilterSelect
         testId="repo-filter"
-        ariaLabel="Filter sessions by repository"
+        ariaLabel={format(t`Filter sessions by repository`)}
         value={currentRepoFilter()}
         onChange={setRepoFilter}
         active={currentRepoFilter() !== ''}
@@ -109,7 +110,7 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
           </span>
         }
       >
-        <option value="">All repos</option>
+        <option value="">{format(t`All repos`)}</option>
         <Show when={hydrated()}>
           <For each={repoOptions()}>{repo => <option value={repo.url}>{repo.name}</option>}</For>
         </Show>
@@ -118,7 +119,7 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
       <FilterSelect
         id="status-filter"
         testId="status-filter"
-        ariaLabel="Filter sessions by status"
+        ariaLabel={format(t`Filter sessions by status`)}
         value={statusFilter()}
         onChange={setStatusFilter}
         active={statusFilter() !== ''}
@@ -131,13 +132,13 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
 
       <FilterSelect
         testId="sort-order"
-        ariaLabel="Order the sessions"
+        ariaLabel={format(t`Order the sessions`)}
         value={sortOrder()}
         onChange={value => setSortOrder(value === 'inbox' ? 'inbox' : 'newest')}
         active={sortOrder() !== 'newest'}
       >
-        <option value="newest">Newest</option>
-        <option value="inbox">Inbox order</option>
+        <option value="newest">{format(t({ ctx: 'sort order' })`Newest`)}</option>
+        <option value="inbox">{format(t`Inbox order`)}</option>
       </FilterSelect>
     </div>
   );

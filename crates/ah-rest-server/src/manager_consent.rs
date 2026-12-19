@@ -62,6 +62,12 @@ pub enum ActKind {
     AnswerQuestion,
     /// Deciding a permission gate, `permissions` (`allow_answer_permission`).
     DecidePermission,
+    /// Answering an async feedback request, one the session sent and keeps
+    /// working past rather than one it is held on: `feedback`
+    /// (`allow_async_feedback`; `specs/REST-Service/API.md` § A Manager
+    /// session's own claim and `specs/Manager-Agent.md` § The evaluation
+    /// scheduler, q7, approved 2026-12-10).
+    AnswerFeedback,
 }
 
 impl ActKind {
@@ -70,6 +76,7 @@ impl ActKind {
             ActKind::Prompt => "prompt it",
             ActKind::AnswerQuestion => "answer its questions",
             ActKind::DecidePermission => "decide its permission requests",
+            ActKind::AnswerFeedback => "answer its feedback requests",
         }
     }
 
@@ -78,6 +85,7 @@ impl ActKind {
             ActKind::Prompt => "any auto-answer category",
             ActKind::AnswerQuestion => "`questions`",
             ActKind::DecidePermission => "`permissions`",
+            ActKind::AnswerFeedback => "`feedback`",
         }
     }
 }
@@ -104,6 +112,7 @@ pub fn consent_permits(block: Option<&ManagerRequest>, act: ActKind) -> bool {
         ActKind::Prompt => boundary.allow_continue,
         ActKind::AnswerQuestion => boundary.allow_answer_blocking,
         ActKind::DecidePermission => boundary.allow_answer_permission,
+        ActKind::AnswerFeedback => boundary.allow_async_feedback,
     }
 }
 
@@ -130,10 +139,12 @@ pub fn act_for_item(kind: ah_inbox::InboxItemKind, has_question: bool) -> Option
             }
         }
         InboxItemKind::EndedTurn => Some(ActKind::Prompt),
+        // An async feedback request is answered under `feedback` (q7).
+        InboxItemKind::AsyncFeedback => Some(ActKind::AnswerFeedback),
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
-        | InboxItemKind::AsyncFeedback
         | InboxItemKind::SecurityApproval
         | InboxItemKind::AreqApproval
         | InboxItemKind::InteractiveCommand
@@ -193,6 +204,48 @@ pub async fn enforce_manager_consent(
          Manager act",
         act.describe(),
         act.category(),
+    ))
+}
+
+/// Enforce the consent a Manager caller needs to answer, or claim, a feedback
+/// request of task `task_id` that names no session (an `async_feedback` item
+/// `feedback:<requestId>`; q7, approved 2026-12-10, `specs/REST-Service/API.md`
+/// § A Manager session's own claim). No session consents for it: the default
+/// auto-answer set of the user who created the task does
+/// ([`task_creator_allows_feedback`]). The token must still name a Manager
+/// session of `tenant`, as for any Manager act ([`enforce_manager_consent`]).
+/// `Ok` for a caller that is not a Manager.
+pub async fn enforce_default_set_consent(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: Option<&ManagerCaller>,
+    task_id: &str,
+) -> ServerResult<()> {
+    let Some(claimed) = caller.and_then(|caller| caller.0.as_deref()) else {
+        return Ok(());
+    };
+    let refuse = |why: String| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "manager_consent_refused",
+            manager_session = %claimed,
+            target_task = %task_id,
+            reason = %why,
+            "refused a Manager's act on a request that names no session"
+        );
+        Err(ServerError::Forbidden(why))
+    };
+    if let Err(why) = verify_manager_session(state, tenant, claimed).await? {
+        return refuse(why);
+    }
+    if task_creator_allows_feedback(state, tenant, task_id).await? {
+        return Ok(());
+    }
+    refuse(format!(
+        "this feedback request of task {task_id} names no session, and the default auto-answer \
+         set of the task's creator (manager_default_auto_answer) does not give the Manager its \
+         consent: it holds neither {} nor `all`",
+        ActKind::AnswerFeedback.category(),
     ))
 }
 
@@ -1038,6 +1091,34 @@ pub async fn redact_manager_response(
 /// ordinary handler behind [`enforce_manager_consent`]. They wrap the ordinary
 /// handlers instead of changing them, so those keep their signatures for their
 /// direct callers; the router mounts these.
+/// Whether the user who created `task_id` lets a Manager answer that task's
+/// feedback requests that name no session: their default auto-answer set
+/// (`manager_default_auto_answer`, or its default when unset) names
+/// `feedback` or `all` (q7, approved 2026-12-10; `specs/REST-Service/API.md`
+/// § A Manager session's own claim and § User Preferences). A task with no
+/// recorded creator reads the deployment owner's document.
+pub async fn task_creator_allows_feedback(
+    state: &AppState,
+    tenant: &TenantContext,
+    task_id: &str,
+) -> ServerResult<bool> {
+    let task = ah_local_db::TaskStore::for_database(state.db.as_ref(), tenant)
+        .get(&ah_local_db::TaskId(task_id.to_string()))
+        .await
+        .map_err(|error| ServerError::Internal(format!("read task {task_id}: {error}")))?;
+    let Some(task) = task else {
+        return Ok(false);
+    };
+    let preferences = crate::handlers::user::read_preferences_of(
+        &state.config,
+        tenant,
+        task.created_by_user_id.as_deref(),
+    )?;
+    Ok(crate::handlers::user::default_set_allows_feedback(
+        &preferences,
+    ))
+}
+
 pub mod guarded {
     use axum::{
         Extension, Json,
@@ -1051,7 +1132,6 @@ pub mod guarded {
 
     use super::{ActKind, ManagerCaller, enforce_manager_consent, manager_feedback_session};
     use crate::ServerResult;
-    use crate::error::ServerError;
     use crate::handlers::{feedback, running_agent, session_question_answer, sessions};
     use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
     use crate::state::AppState;
@@ -1060,6 +1140,38 @@ pub mod guarded {
         CreateFeedbackRequest, CreateFeedbackResponse, RespondToFeedbackRequest,
         RespondToFeedbackResponse, SessionPromptRequest,
     };
+
+    /// The act a Manager's answer to `request` on `session_id` is: deciding a
+    /// held permission gate (`permissions`), answering a question the session
+    /// is held on (`questions`), or answering an async feedback request it
+    /// sent and kept working past (`feedback`; q7, approved 2026-12-10).
+    async fn answer_act(
+        state: &AppState,
+        tenant_ctx: &TenantContext,
+        session_id: &str,
+        request: &str,
+    ) -> ServerResult<ActKind> {
+        if session_question_answer::request_is_permission_gate(state, session_id, request).await? {
+            return Ok(ActKind::DecidePermission);
+        }
+        if session_question_answer::request_is_held(state, session_id, request).await? {
+            return Ok(ActKind::AnswerQuestion);
+        }
+        // Not held on it: a feedback request of the session is async; any
+        // other id stays a question, as before.
+        let feedback = match request.parse::<i64>() {
+            Ok(fid) => FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx)
+                .get(FeedbackRequestId(fid))
+                .await?
+                .is_some_and(|record| record.session_id.as_deref() == Some(session_id)),
+            Err(_) => false,
+        };
+        Ok(if feedback {
+            ActKind::AnswerFeedback
+        } else {
+            ActKind::AnswerQuestion
+        })
+    }
 
     /// Whether the caller's send is the user's: neither a Manager's (its
     /// token names its session) nor an agent's (a session capability token
@@ -1285,11 +1397,8 @@ pub mod guarded {
         // A gate's answer decides a permission, not a question: it needs
         // `permissions`, whichever route carries it (`answer_text` maps "Allow
         // once", `confirm` and the like onto a gate's options).
-        let act = if caller.is_some_and(|caller| caller.0.is_some())
-            && session_question_answer::request_is_permission_gate(&state, &session_id, &request_id)
-                .await?
-        {
-            ActKind::DecidePermission
+        let act = if caller.is_some_and(|caller| caller.0.is_some()) {
+            answer_act(&state, &tenant_ctx, &session_id, &request_id).await?
         } else {
             ActKind::AnswerQuestion
         };
@@ -1305,10 +1414,10 @@ pub mod guarded {
         sent(&state, &headers, caller, &session_id, send).await
     }
 
-    /// `POST /api/v1/tasks/{id}/feedback/{fid}/respond`:
-    /// [`ActKind::AnswerQuestion`] on the session the request names; a request
-    /// that names none has no session to consent, so a Manager caller is
-    /// refused.
+    /// `POST /api/v1/tasks/{id}/feedback/{fid}/respond`: the act
+    /// [`answer_act`] names, on the session the request names; a request that
+    /// names none is opted in by its task creator's default auto-answer set
+    /// instead ([`enforce_default_set_consent`], q7).
     #[allow(clippy::too_many_arguments)] // Each argument is one axum extractor.
     pub async fn respond_to_feedback(
         Extension(tenant_ctx): Extension<TenantContext>,
@@ -1335,26 +1444,27 @@ pub mod guarded {
             if let Some(record) = record {
                 match record.session_id.as_deref() {
                     Some(session_id) => {
-                        enforce_manager_consent(
-                            &state,
-                            &tenant_ctx,
-                            caller,
-                            session_id,
-                            ActKind::AnswerQuestion,
-                        )
-                        .await?;
+                        let act =
+                            answer_act(&state, &tenant_ctx, session_id, &record.id.0.to_string())
+                                .await?;
+                        enforce_manager_consent(&state, &tenant_ctx, caller, session_id, act)
+                            .await?;
                     }
+                    // A request with no session is opted in by the default
+                    // auto-answer set of the user who created its task (q7).
                     None => {
-                        return Err(ServerError::Forbidden(
-                            "this feedback request names no session, so no session has given \
-                             the Manager its consent to answer it (a session without an \
-                             auto-answer block takes no Manager act)"
-                                .to_string(),
-                        ));
+                        super::enforce_default_set_consent(&state, &tenant_ctx, caller, &task_id)
+                            .await?;
                     }
                 }
             }
         }
+        // Boxed: answering delivers to the session, and that future is large
+        // in an unoptimized build. Held inline it was laid out in this frame,
+        // in `sent`'s and in axum's handler frame, about 500 KB of a 2 MiB
+        // test-thread or worker stack, which overflowed once every request
+        // names a session (measured in gdb at the overflow;
+        // issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org).
         let send = Box::pin(feedback::respond_to_feedback(
             Extension(tenant_ctx),
             Extension(principal),

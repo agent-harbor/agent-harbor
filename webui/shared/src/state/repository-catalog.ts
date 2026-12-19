@@ -41,6 +41,8 @@
 
 import { createSignal } from 'solid-js';
 
+import { format, t } from '../l10n';
+
 import type {
   RepositoriesListResponse,
   RepositoryBranchesResponse,
@@ -344,7 +346,7 @@ export function createRepositoryCatalog(options: RepositoryCatalogOptions): Repo
     } catch (error) {
       selector.setLoadingState(
         'error',
-        error instanceof Error ? error.message : 'Failed to load branches',
+        error instanceof Error ? error.message : format(t`Failed to load branches`),
       );
       reportError(error, `list branches for ${repository.id}`);
     } finally {
@@ -442,7 +444,7 @@ export function createRepositoryCatalog(options: RepositoryCatalogOptions): Repo
     if (!selector) {
       // No repository resolved yet: mirror the ViewModel's own wording for the
       // "no repository linked" case rather than inventing a new string.
-      return { state: 'idle', message: 'Select a repository first' };
+      return { state: 'idle', message: format(t`Select a repository first`) };
     }
     return { state: selector.loadingState, message: selector.emptyStateMessage };
   };

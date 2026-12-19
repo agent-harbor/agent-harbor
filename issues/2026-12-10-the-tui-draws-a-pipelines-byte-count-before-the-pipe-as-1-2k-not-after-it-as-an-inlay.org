@@ -1,0 +1,59 @@
+#+TITLE: The TUI draws a pipeline's byte count before the pipe as "1.2K", not after it as a "~1.2 KB" inlay hint
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-tui/src/view/agent_session_view.rs, crates/ah-tui/src/view_model/task_execution.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Activity-TUI-PRD.md vs crates/ah-tui/src/view/agent_session_view.rs
+  :END:
+
+* Observed
+  specs/Agent-Activity-TUI-PRD.md § Visual Structure, "Pipeline Byte Indicators"
+  (lines 142-143@0abed1535a): "For pipelines (=cmd1 | 1.2 KB cmd2=), the pipe
+  symbol =|= is drawn normally and is immediately followed by the byte count as
+  a dim inlay hint ... then the next command follows"; "Content: Shows the
+  output size in human-friendly units rounded to about two significant digits,
+  marked =~= when rounded (e.g., =213 B=, =~1.2 KB=, =~14 KB=, =~3.4 MB=); the
+  exact count is in the tooltip."
+
+  =format_command_line= (crates/ah-tui/src/view/agent_session_view.rs:709-795@0abed1535a)
+  splits the command on ='|'=, and for each segment pushes the words, then the
+  segment's size (lines 767-783: "Attach per-segment output size"), then the
+  =|= (lines 785-791). The count therefore sits *before* the pipe, after the
+  command that wrote it: =cmd1 1.2K | cmd2=. When only a total is known it is
+  attached once, after the first segment. Sizes come from =format_bytes=
+  (crates/ah-tui/src/view_model/task_execution.rs:576-597), which prints
+  =1.2K=, =15K=, =3.4M= (binary units, no space, no =B=, no =~=). For a command
+  with no pipe, the total goes after the command's last word.
+
+  The WebUI draws the PRD form (webui/shared/src/components/task-details/cards/CommandLine.tsx
+  lines 16, 270-280: =| ~2.1 KB=), so the two UIs disagree on the same session.
+
+* Expected
+  The PRD's form, as quoted: the count after the pipe, rounded with =~=, in
+  =B=/=KB=/=MB=.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Unchanged at
+  origin/agents e7c6710207. milestones/Agent-Activity-TUI-Integration-Tests.plan.org
+  S4 ("Size indicator shows '15K'") predates the PRD's 2026-11-23 amendment.
+
+* Suggested direction
+  Emit the size span after the =|= of the stage that wrote it, and format with
+  the WebUI's =formatBytes= rules (lib/pipe-bytes.ts) ported to Rust, sharing
+  test vectors. Splitting on ='|'= also mis-splits =||=; parse operators as
+  AFP-AREQ7 lists them (=|=, =&&=, =||=, =;=).
+
+* Related
+  - 2026-12-10-afp-areq7-draws-pipe-byte-counts-between-doubled-pipes-which-the-tui-prd-forbids.org (same audit).
+
+* Confirmation
+  Not yet confirmed. Test idea: a unit test beside =format_command_line= in
+  agent_session_view.rs: input =cargo test | grep FAIL= with a =PipelineMeta=
+  whose first segment has 1234 output bytes; assert the rendered line text is
+  =cargo test | ~1.2 KB grep FAIL= (today =cargo test 1.2K | grep FAIL=).
+  A second test for =format_bytes(213)= == ="213 B"= and =format_bytes(14_000)= ==
+  ="~14 KB"=. Exact string comparison; all platforms.

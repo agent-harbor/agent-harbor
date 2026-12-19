@@ -187,7 +187,7 @@ jobs:
     # this job landed on one and failed after 5.5 h, building fpm from source
     # (run 39236373898, attempt 2). The job's heaviest derivation builds in
     # 22 minutes on gpu-server-001.
-    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
+    runs-on: [self-hosted, linux, x64, nixos, bare-metal, gpu]
     # After a version bump nothing is cached and the job builds every package
     # format (and, until BPP-M2m, the Electron app): the 0.6.2 dry run
     # (37703648951) ran out of its 240 minutes on the last Nix-bundled .deb,
@@ -297,6 +297,16 @@ jobs:
       # agent-harbor-cli is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
       # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
+      # The keys that sign the APT and YUM repositories, from packaging/keys/
+      # (specs/Packaging.md § "The release key and its keyring package"):
+      # agent-harbor depends on this package at its own version in the .deb
+      # and .rpm. Architecture-independent, and built from no Nix output.
+      - name: Build agent-harbor-archive-keyring .deb package
+        run: just bundle-archive-keyring-deb
+
+      - name: Build agent-harbor-archive-keyring .rpm package
+        run: just bundle-archive-keyring-rpm
+
       - name: Build lightweight agent-harbor-fs .deb package
         run: just bundle-deb-fs
 
@@ -345,8 +355,10 @@ jobs:
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
-      # IS-M9: the twelve nFPM packages themselves, before anything uploads
-      # them: each package in all four formats with identical files (G3),
+      # IS-M9: the fourteen nFPM packages themselves, before anything uploads
+      # them: each package in its formats with identical files (G3; the
+      # keyring package in the .deb and .rpm only, carrying exactly the keyring
+      # of packaging/keys),
       # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor (G5),
       # the Arch and apk upgrade hooks that activate the new version (G2), and
       # an `ah` that reports the release channel; BPP-M2p: no path in two
@@ -413,6 +425,16 @@ jobs:
 
       - name: Verify musl static binary on Alpine
         run: just verify-musl-alpine result-ah-musl
+
+      # Refuse an `ah` that names a machine of the internal fleet: string
+      # literals, the embedded WebUI bundle and the embedded ah-lib tree all
+      # land in the binary verbatim, and a dev-channel build once carried
+      # host names and milestone measurement notes in all three
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # The names are listed once, in scripts/release-fleet-names.txt. Pinned
+      # by tests/release_fleet_names_test.py.
+      - name: Refuse internal fleet host names in the shipped ah
+        run: just check-release-fleet-names result-ah-portable/bin/ah result-ah-musl/bin/ah
 
       # Package all portable binaries into a single tarball for easy distribution.
       # The binaries are fully static musl builds — no lib/ directory needed.
@@ -558,6 +580,11 @@ jobs:
   build-portable-linux-aarch64:
     name: Build portable Linux binaries (aarch64)
     needs: release-ref-check
+    # The repository variable RELEASE_SKIP_LINUX_ARM64 = 'true' skips this job,
+    # and publish accepts the skip (SEC-787 exception, 2026-12-17): a release
+    # then ships without Linux arm64, e.g. while no eph-linux-arm64 runner
+    # exists. A variable, not an input, because a tag push has no inputs.
+    if: ${{ vars.RELEASE_SKIP_LINUX_ARM64 != 'true' }}
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -681,6 +708,16 @@ jobs:
       - name: Verify portable ah serves the embedded WebUI
         run: ./scripts/assert-ah-webui-embedded.sh result-ah-portable/bin/ah
 
+      # As in build-linux: refuse an `ah` that names a machine of the internal fleet: string
+      # literals, the embedded WebUI bundle and the embedded ah-lib tree all
+      # land in the binary verbatim, and a dev-channel build once carried
+      # host names and milestone measurement notes in all three
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # The names are listed once, in scripts/release-fleet-names.txt. Pinned
+      # by tests/release_fleet_names_test.py.
+      - name: Refuse internal fleet host names in the shipped ah
+        run: just check-release-fleet-names result-ah-portable/bin/ah
+
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
         with:
@@ -714,7 +751,7 @@ jobs:
     # Pinned to the GPU servers for the same reason as build-linux. v0.6.12's
     # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
     # gpu-server-001-agent-harbor-002 passed in 1h12m.
-    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
+    runs-on: [self-hosted, linux, x64, nixos, bare-metal, gpu]
     # Same reasoning as build-linux: this job compiles the static-musl
     # portable CLI it bundles, and after a version bump it is in no cache.
     # Until BPP-M2m it also compiled a glibc CLI first, which the portable
@@ -818,6 +855,11 @@ jobs:
   build-electron-linux-arm64:
     name: Build Electron Linux (arm64)
     needs: release-ref-check
+    # The repository variable RELEASE_SKIP_LINUX_ARM64 = 'true' skips this job,
+    # and publish accepts the skip (SEC-787 exception, 2026-12-17): a release
+    # then ships without Linux arm64, e.g. while no eph-linux-arm64 runner
+    # exists. A variable, not an input, because a tag push has no inputs.
+    if: ${{ vars.RELEASE_SKIP_LINUX_ARM64 != 'true' }}
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -1324,10 +1366,12 @@ jobs:
           nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
               "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
-      # The bundled claude-code-acp (K1 (a), specs/Packaging.md "Bundled AI
-      # agents") runs from the signed app without Nix: the app's executable
-      # started as Node.js under the hardened runtime loads the adapter, and
-      # the adapter runs the bundled Claude Code, which must be the pinned
+      # The bundled claude-code-acp (specs/Packaging.md "Bundled AI agents")
+      # runs from the signed app without Nix: until ah-node ships (AHE-M3) its
+      # launcher runs the adapter on the node on PATH (PKG-AREQ11, amended
+      # 2026-12-16; here the dev shell's, which Setup Nix exports), the app's
+      # RunAsNode fuse must read off (the check fails if it is on), and the
+      # adapter runs the bundled Claude Code, which must be the pinned
       # claude-code-default. Every earlier step would let a broken launcher,
       # a missing npm tree or a Claude Code signed without its entitlements
       # through.
@@ -1370,7 +1414,16 @@ jobs:
         run: |
           AH_BIN="ah-macos-arm64/ah"
           [[ -x "$AH_BIN" ]] || AH_BIN="target/aarch64-apple-darwin/release/ah"
-          ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
+          # Test this build, never an Agent Harbor app installed on the runner:
+          # a daemon started outside an installed bundle re-execs into it
+          # (crates/ah-server/src/exec_handover.rs, redirect_to_installed_bundle),
+          # which in dry run 49976735281 ran m3's older app CLI instead. An
+          # empty directory of the step's own is the only bundle location
+          # looked in (the variable is read by that redirect alone), and the
+          # server must report this checkout's version, so a redirect fails.
+          AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIRS="$(mktemp -d)" \
+          AH_WEBUI_EXPECT_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)" \
+            ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
 
       # Kept also when the check fails: a slow or failed first launch is the
       # case the capture explains.
@@ -1773,6 +1826,14 @@ jobs:
           Write-Host "reprobuild sibling: $dir at $head"
 
       - name: Set up the Reprobuild dev environment
+        # This step is slow on every run: `repro exec` builds the dev environment
+        # from scratch on an ephemeral VM with no shared repro cache (about 45
+        # min silent, then the preparation). Successful runs took 68-117 min
+        # (2026-11-25..11-27). x64 is required for publish, so the bound sits
+        # above that, and only a real stall ends here rather than at the job's
+        # 18-hour limit (metacraft-github-actions issues/2026-12-17-on-eph-win-
+        # arm64-the-setup-dev-env-repro-exec-witness-never-returns.md).
+        timeout-minutes: 180
         uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
@@ -2088,6 +2149,13 @@ jobs:
           Write-Host "reprobuild sibling: $dir at $head"
 
       - name: Set up the Reprobuild dev environment
+        # `repro exec` in this step can hang on eph-win-arm64 (metacraft-github-actions
+        # issues/2026-12-17-on-eph-win-arm64-the-setup-dev-env-repro-exec-witness-never-returns.md).
+        # The job is best-effort, but publish waits for it to end, so a hang
+        # ends here instead of at the job's 18-hour limit. A healthy run of
+        # this step took 72.5 min (release dry run 44977765846); the hangs ran
+        # for 9 h and more.
+        timeout-minutes: 120
         uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
@@ -2284,7 +2352,7 @@ jobs:
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
     # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
     # buildx build/save/load, --privileged --network host with /dev/fuse).
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     # 90, not 60: the agent-harbor app checks (BPP-M2p) install the package
     # with its Electron libraries and sway in two more containers.
     timeout-minutes: 90
@@ -2373,10 +2441,78 @@ jobs:
   #
   # See docs/Linux-Repository-Setup.md for detailed documentation.
   # --------------------------------------------------------------------------
+  # --------------------------------------------------------------------------
+  # No published artifact names a machine of the internal fleet
+  # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+  # Every artifact a later job publishes is scanned here, with every package,
+  # installer and archive in it opened (scripts/check-release-fleet-names.py),
+  # and every job that publishes or stages anything requires this job's
+  # success. tests/release_fleet_names_test.py pins the list below to the
+  # artifacts those jobs download.
+  # --------------------------------------------------------------------------
+  release-fleet-names-gate:
+    name: Refuse internal fleet host names in every published artifact
+    needs:
+      [
+        build-linux,
+        build-portable-linux-aarch64,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        build-macos,
+        build-windows-x64,
+        build-windows-arm64,
+        generate-install-script,
+      ]
+    # Runs whatever built, so a dry run proves it too; each publishing job
+    # also requires its own build jobs. A republish publishes files a gated
+    # release already published, so it skips this job.
+    if: ${{ always() && !cancelled() && inputs.republish_tag == '' }}
+    runs-on: [self-hosted, linux, x64, nixos]
+    # Every package, installer and archive is opened: 11 of the 0.6.17
+    # assets (2.5 GB) took 53 minutes on a loaded runner-class host, and a
+    # release publishes about three times as much.
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Reclaim runner disk space
+        run: |
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 30 --generations-older-than 2d
+          just sweep-cargo-target --max-age-hours=0 --orphans || true
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts/
+
+      # Windows arm64 is best-effort (see the publish job): its artifact may be
+      # absent, and is then not published either. Every other artifact listed
+      # here is required by the jobs that publish it.
+      - name: Refuse internal fleet host names in every published artifact
+        run: |
+          scan=()
+          for name in linux-packages linux-repo-packages portable-linux-x86_64 static-linux-x86_64 portable-linux-aarch64 electron-linux-x64 electron-linux-arm64 macos-cli-tarball macos-dmg electron-windows-x64 electron-windows-arm64 install-script install-script-site; do
+            if [[ -d "all-artifacts/$name" ]]; then
+              scan+=("all-artifacts/$name")
+            else
+              echo "not built, so not published: $name"
+            fi
+          done
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names "${scan[@]}"
+
   build-and-upload-repos:
     name: Build and upload package repositories
     needs:
-      [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
+      [
+        build-linux,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        verify-electron-linux,
+        release-fleet-names-gate,
+      ]
     # The repositories carry only the nFPM packages build-linux uploaded as
     # linux-repo-packages (BPP-M2p, PKG-AREQ10: electron-builder builds no
     # Linux .deb or .rpm). The Electron jobs are still required, like the
@@ -2388,9 +2524,10 @@ jobs:
       && (inputs.republish_tag != ''
       || (needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
-      && needs.build-electron-linux-arm64.result == 'success'
-      && needs.verify-electron-linux.result == 'success')) }}
-    runs-on: [self-hosted, linux, x64]
+      && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
+      && needs.verify-electron-linux.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success')) }}
+    runs-on: [self-hosted, linux, x64, nixos]
     # Read-only: the job only downloads artifacts or, on a republish, the
     # release's package files. It never writes to this repository.
     permissions:
@@ -2495,6 +2632,12 @@ jobs:
       - name: Check that every package name is declared and unique
         run: just check-repo-package-names dist/packages
 
+      # build-apt-repo.sh and build-yum-repo.sh refuse to sign unless
+      # GPG_KEY_ID names a key in packaging/keys/, serve the keyring built from
+      # that directory (agent-harbor-archive-keyring.pgp and .asc) at each
+      # root, and verify InRelease, Release.gpg, repomd.xml.asc and every .rpm
+      # against that keyring, not against the signing key's own export
+      # (specs/Packaging.md § "The release key and its keyring package").
       - name: Import GPG signing key
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
@@ -2564,8 +2707,8 @@ jobs:
       # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7): agent-harbor, the
       # one Agent Harbor package, which pulls agent-harbor-fs and
       # agent-harbor-ai-tools from the repository (BPP-M2p). On Arch its
-      # desktop stack is hard (nFPM writes no optdepends); the .apk declares
-      # none.
+      # desktop stack is hard and the other soft dependencies are optdepends,
+      # which pacman does not install; the .apk declares none.
       - name: Verify Arch Linux repository installation
         # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
         # is fixed (IS-M4): with no gpg-key.asc the script sets SigLevel = Never.
@@ -2583,7 +2726,9 @@ jobs:
 
           # Verify required files exist
           test -f dist/apt-repo/dists/stable/InRelease || test -f dist/apt-repo/dists/stable/Release
-          test -f dist/apt-repo/gpg-key.asc
+          test -f dist/apt-repo/agent-harbor-archive-keyring.pgp
+          test -f dist/apt-repo/agent-harbor-archive-keyring.asc
+          test ! -e dist/apt-repo/gpg-key.asc
           echo "APT repository structure verified"
 
       - name: Verify YUM repository structure
@@ -2593,7 +2738,9 @@ jobs:
 
           # Verify required files exist
           test -f dist/yum-repo/repodata/repomd.xml
-          test -f dist/yum-repo/gpg-key.asc
+          test -f dist/yum-repo/agent-harbor-archive-keyring.asc
+          test -f dist/yum-repo/agent-harbor-archive-keyring.pgp
+          test ! -e dist/yum-repo/gpg-key.asc
           echo "YUM repository structure verified"
 
       # Generate index.html landing pages for each repository domain.
@@ -2637,13 +2784,17 @@ jobs:
   # --------------------------------------------------------------------------
   stage-homebrew-tap-release-assets:
     name: Stage macOS CLI tarballs and cask in Homebrew tap
-    needs: [build-macos]
+    needs: [build-macos, release-fleet-names-gate]
     # `republish_tag` stages an existing release again, from its own files:
     # the build jobs are skipped then, so this job must not wait on them.
+    # Otherwise it waits for the fleet-name gate, which scans every artifact
+    # of the release, the Linux ones included: the tap is public, and must
+    # not move to a release whose publish job cannot run.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
-      || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success')) }}
+      || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     # Read-only for the same reason as build-and-upload-repos; the tap is
@@ -2722,11 +2873,19 @@ jobs:
   generate-install-script:
     name: Generate install script
     needs: release-ref-check
-    runs-on: [self-hosted, linux, x64]
-    # The bundler (scripts/bundle-install-script.sh) is bash, sed and grep over
-    # install/: it evaluates nothing (IS-M2: no Nix store paths), so this job
-    # needs no Nix, no submodules and no store reclamation.
+    runs-on: [self-hosted, linux, x64, nixos]
+    # The bundler (scripts/bundle-install-script.sh) evaluates nothing (IS-M2:
+    # no Nix store paths), so this job needs no dev shell, no submodules and
+    # no store reclamation. It needs python3 for the pinned key fingerprints
+    # (scripts/archive_keyring.py), which the release runners do not carry, so
+    # each step brings its tools with `nix shell --inputs-from .`.
+    #
+    # This job only builds, scans and uploads the script. deploy-install-script
+    # puts it live, after the repositories serve the keys it checks
+    # (specs/Packaging.md, Publishing the install script).
     timeout-minutes: 10
+    outputs:
+      windows-live: ${{ steps.windows-route.outputs.live }}
 
     steps:
       - uses: actions/checkout@v5
@@ -2756,14 +2915,19 @@ jobs:
           mkdir -p dist
           if [[ "$WINDOWS_LIVE" == true ]]; then
             # pwsh checks that install.ps1 parses; the flake's own nixpkgs.
-            AH_BUNDLE_REQUIRE_PWSH=1 nix shell --inputs-from . nixpkgs#powershell -c scripts/bundle-install-script.sh dist
+            AH_BUNDLE_REQUIRE_PWSH=1 nix shell --inputs-from . nixpkgs#python3 nixpkgs#powershell -c scripts/bundle-install-script.sh dist
           else
-            scripts/bundle-install-script.sh --without-windows dist
+            nix shell --inputs-from . nixpkgs#python3 -c scripts/bundle-install-script.sh --without-windows dist
           fi
           # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
           # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
           cp dist/install.sh dist/index.html
           printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' > dist/_headers
+
+      # Scanned here, where it is built; the release-wide fleet-name gate
+      # scans the uploaded artifacts again before deploy-install-script runs.
+      - name: Refuse internal fleet host names in the install script
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist
 
       - name: Upload install script
         uses: actions/upload-artifact@v4
@@ -2775,13 +2939,52 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # What deploy-install-script puts live, as built and scanned here.
+      - name: Upload the install site
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-script-site
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
+  # Put the install script live (specs/Packaging.md, Publishing the install
+  # script): only after every repository it points at serves the keys it
+  # checks, which build-and-upload-repos publishes, and after the release-wide
+  # fleet-name gate. If the release fails before that, the previous install
+  # script stays live. Never on a dry run; a republish does not rebuild it.
+  # _design choice, agent-upgrades 2026-12-16; the operator may overrule_
+  # --------------------------------------------------------------------------
+  deploy-install-script:
+    name: Deploy the install script
+    needs: [generate-install-script, build-and-upload-repos, release-fleet-names-gate]
+    if: >-
+      ${{ always() && !inputs.dry_run && inputs.republish_tag == ''
+      && needs.generate-install-script.result == 'success'
+      && needs.build-and-upload-repos.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success' }}
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the install site
+        uses: actions/download-artifact@v4
+        with:
+          name: install-script-site
+          path: dist/
+
       # Wrangler comes from the flake's pinned nixpkgs, as PowerShell does in
       # the bundle step. Cloudflare's Wrangler action ran `yarn` (the repository
       # has a yarn.lock), which this job, with no dev shell since IS-M2, does
       # not have: release run 47553558733 (v0.6.18) failed here with
       # "Unable to locate executable file: yarn".
       - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
-        if: ${{ !inputs.dry_run }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -2790,7 +2993,7 @@ jobs:
           --commit-hash=${{ github.sha }}
 
       - name: Purge Cloudflare cache for install.agent-harbor.com
-        if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' }}
+        if: ${{ vars.CLOUDFLARE_ZONE_ID != '' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
@@ -2806,7 +3009,7 @@ jobs:
             --data '{"hosts":["install.agent-harbor.com"]}' || true
 
       - name: Check that /windows serves the PowerShell install script
-        if: ${{ !inputs.dry_run && steps.windows-route.outputs.live == 'true' }}
+        if: ${{ needs.generate-install-script.outputs.windows-live == 'true' }}
         run: |
           nix shell --inputs-from . nixpkgs#python3 nixpkgs#powershell -c \
             python3 -I tests/install_script_windows_served_test.py --base-url https://install.agent-harbor.com --dist dist
@@ -2833,6 +3036,7 @@ jobs:
         stage-homebrew-tap-release-assets,
         build-and-upload-repos,
         generate-install-script,
+        release-fleet-names-gate,
       ]
     # `republish_tag` never reaches this job: it is the one that creates the
     # GitHub release and mirrors it to the public repository, and a republish
@@ -2858,14 +3062,15 @@ jobs:
       && inputs.republish_tag == ''
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-linux.result == 'success'
-      && needs.build-portable-linux-aarch64.result == 'success'
+      && (needs.build-portable-linux-aarch64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-portable-linux-aarch64.result == 'skipped'))
       && needs.build-electron-linux-x64.result == 'success'
-      && needs.build-electron-linux-arm64.result == 'success'
+      && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
       && needs.build-and-upload-repos.result == 'success'
       && needs.build-macos.result == 'success'
       && needs.stage-homebrew-tap-release-assets.result == 'success'
       && needs.build-windows-x64.result == 'success'
-    runs-on: [self-hosted, linux, x64]
+      && needs.release-fleet-names-gate.result == 'success'
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 120
     permissions:
       contents: write
@@ -2886,6 +3091,7 @@ jobs:
           path: dist/
 
       - name: Download Electron Linux arm64 artifacts
+        if: needs.build-electron-linux-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-arm64
@@ -2944,6 +3150,7 @@ jobs:
           path: dist/
 
       - name: Download portable Linux binaries (aarch64)
+        if: needs.build-portable-linux-aarch64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: portable-linux-aarch64
@@ -3134,7 +3341,7 @@ jobs:
   republish-windows:
     name: Republish the Windows MSIs on channel 3
     if: ${{ !inputs.dry_run && inputs.republish_tag != '' }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -3220,9 +3427,11 @@ jobs:
   # --------------------------------------------------------------------------
   stage-windows-dry-run:
     name: Stage the Windows MSI for the dry run and probe it
-    needs: build-windows-x64
-    if: ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success' }}
-    runs-on: [self-hosted, linux, x64]
+    needs: [build-windows-x64, release-fleet-names-gate]
+    if: >-
+      ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success' }}
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -3333,6 +3542,7 @@ jobs:
         build-and-upload-repos,
         stage-homebrew-tap-release-assets,
         generate-install-script,
+        deploy-install-script,
         nixpkgs-package-bump,
         republish-windows,
       ]
@@ -3387,7 +3597,7 @@ jobs:
       always()
       && inputs.dry_run
       && needs.build-linux.result == 'success'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5

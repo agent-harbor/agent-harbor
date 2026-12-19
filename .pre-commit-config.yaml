@@ -271,6 +271,19 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-webui-deps-pin\.py|scripts/test_check_webui_deps_pin\.py)$
         pass_filenames: false
 
+      - id: webui-sw-notes-bundle
+        name: the service worker's notes bundle compiles its t tags
+        # Builds the worker's AHNotes bundle with webui/app/sw-notes.config.ts
+        # through Vite (seconds) and requires its `t` tags compiled, with the
+        # l10n plugin removed as the negative control (specs/Localization.md
+        # § Message API). A plain esbuild bundle broke every hermetic WebUI
+        # build (issues/2026-12-14-the-service-workers-notes-bundle-*). Needs
+        # the workspace's node_modules, like eslint.
+        entry: node tests/webui-sw-notes-bundle.test.mjs
+        language: system
+        files: ^(?:tests/webui-sw-notes-bundle\.test\.mjs|webui/app/(?:sw-notes\.config\.ts|source-aliases\.ts|scripts/build-csr\.sh|src/lib/notes/note-queue\.ts)|webui/shared/src/l10n/.*)$
+        pass_filenames: false
+
       - id: webui-csr-deps-contract
         name: the WebUI dependency oracle agrees with nix/webui-csr.nix
         # The oracle hard-codes both pins; a repin that moves only the Nix
@@ -280,6 +293,21 @@ repos:
         files: ^(?:nix/webui-csr\.nix|tests/webui_csr_deps_contract\.py)$
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
+
+      - id: milestone-tracker-format
+        name: Milestone trackers use Org
+        entry: python3 scripts/hooks/check_milestone_tracker_format.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: verify-milestone-tracker-format
+        name: Verify the milestone tracker format guard
+        entry: python3 -m unittest scripts.test_check_milestone_tracker_format
+        language: system
+        files: ^(\.pre-commit-config\.yaml|scripts/hooks/check_milestone_tracker_format\.py|scripts/test_check_milestone_tracker_format\.py)$
+        pass_filenames: false
 
       - id: windows-path-length
         name: tracked paths fit the Windows runners' MAX_PATH
@@ -325,6 +353,19 @@ repos:
         language: system
         files: \.(rs|ts|tsx|toml|org|md)$
         types: [file]
+
+      - id: hard-credential-spec
+        name: hard-credential spec statuses follow the shipped CLI
+        # scripts/check-hard-credential-spec.py keeps the M20/M23 status rows,
+        # the sealed browser-profile object name and the batch-mint wording of
+        # specs/Hard-Credential-Enrollment-and-Transfer.md in step with the
+        # clap sources it reads. It runs when the spec, one of those sources or
+        # the check itself changes; `--self-test` first proves each scanner
+        # flags its sample, so "read nothing" never passes as "found nothing".
+        entry: python3 scripts/check-hard-credential-spec.py --self-test
+        language: system
+        files: ^(specs/Hard-Credential-Enrollment-and-Transfer\.md|crates/ah-cli/src/credentials/(commands|email_forwarding)\.rs|scripts/check-hard-credential-spec\.py)$
+        pass_filenames: false
 
       - id: migrations-append-only
         name: migrations in the freeze set are frozen (comment edits excepted)
@@ -552,6 +593,28 @@ repos:
         files: ^(?:\.github/workflows/release\.yml|scripts/(?:check-macos-background-process\.py|test_check_macos_background_process\.py|stage-darwin-cli-binaries\.sh|fix-macos-nix-refs\.sh|lib/macos-binary-utils\.sh)|crates/ah-background/macos/(?:Info\.plist\.in|entitlements\.plist))$
         pass_filenames: false
 
+      - id: verify-windows-ci-runs-once-per-commit
+        name: verify push-triggered Windows CI jobs run once per commit
+        # The small Windows pool queued the same commit twice (a -wip push and
+        # the branch it lands as). Each Windows job of the push-triggered
+        # Windows workflows carries a job-level concurrency group keyed on the
+        # sha for feature-branch pushes, beside the per-ref workflow group
+        # (SEC-787 exception, 2026-12-17).
+        entry: python3 tests/windows_ci_same_commit_concurrency_contract.py
+        language: system
+        files: ^(?:\.github/workflows/[^/]+\.ya?ml|tests/windows_ci_same_commit_concurrency_contract\.py)$
+        pass_filenames: false
+
+      - id: verify-release-linux-arm64-skip
+        name: verify a release can skip Linux arm64 only by the repository variable
+        # release.yml: RELEASE_SKIP_LINUX_ARM64 = 'true' skips the two Linux
+        # arm64 jobs and publish accepts exactly that skip; Windows arm64's
+        # setup step is bounded (SEC-787 exception, 2026-12-17).
+        entry: python3 tests/release_linux_arm64_skip_contract.py
+        language: system
+        files: ^(?:\.github/workflows/release\.yml|tests/release_linux_arm64_skip_contract\.py)$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
@@ -647,8 +710,8 @@ repos:
         files: ^(?:Justfile|\.pre-commit-config\.yaml|scripts/(?:test_just_variadic_args\.py|nix-env\.sh))$
         pass_filenames: false
 
-      # The clippy hook sets a variable that works around a toolchain bug
-      # (scripts/hooks/clippy-lint-args.sh). This hook rebuilds a two-crate
+      # The clippy hook sets variables that work around a toolchain bug
+      # (scripts/hooks/clippy-lint-args.sh). This hook rebuilds a three-crate
       # probe workspace with the hook's arguments whenever the toolchain pin or
       # the workaround changes, and prints a WARNING when the toolchain no
       # longer needs the workaround or the workaround no longer matches. It
@@ -813,15 +876,24 @@ repos:
           # The clippy arguments come from scripts/hooks/clippy-lint-args.sh,
           # together with a workaround derived from them for toolchain 1.94.1
           # (e408947bf): under --no-deps it records them in the dep-info of a
-          # non-primary path dependency as the variable `linux`, so every run
-          # re-checks that crate and every crate above it. Setting `linux` to
-          # the recorded value, for this one cargo only, keeps repeated runs
-          # warm. Remove it once the pinned toolchain records CLIPPY_ARGS for
-          # such crates, which the clippy-depinfo-workaround-check hook reports
-          # (issues/2026-12-04-under-no-deps-clippy-records-clippy-args-as-linux-so-every-run-re-checks-path-dependencies.org).
+          # non-primary path dependency under a variable name that is not
+          # CLIPPY_ARGS and differs by platform and crate (`linux`, `macos`,
+          # `64`, a feature name, ...), so every run re-checks that crate and
+          # every crate above it. The workaround reads those names from the
+          # dep-info earlier runs left in the target directory, and the entry
+          # sets each to the recorded value for this one cargo only, which
+          # keeps repeated runs warm. cargo resolves a relative target
+          # directory against this one. Remove it once the pinned toolchain
+          # records CLIPPY_ARGS for such crates, which the
+          # clippy-depinfo-workaround-check hook reports
+          # (issues/2026-12-15-clippy-records-clippy-args-under-names-other-than-linux-so-the-depinfo-workaround-misses-some-crates.org).
           . scripts/hooks/clippy-lint-args.sh || exit 1
+          clippy_depinfo_workaround_env "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"
+          if [ "${#CLIPPY_DEPINFO_WORKAROUND_REFUSED[@]}" -gt 0 ]; then
+            echo "clippy: the dep-info workaround may not set ${CLIPPY_DEPINFO_WORKAROUND_REFUSED[*]}, so the crates recording CLIPPY_ARGS under that name are re-checked on every run (scripts/hooks/clippy-lint-args.sh)" >&2
+          fi
           STARTED=$SECONDS
-          env "$CLIPPY_DEPINFO_WORKAROUND_VAR=$CLIPPY_DEPINFO_WORKAROUND_VALUE" cargo clippy --locked $SCOPE --tests --all-targets $FEATURES "${CLIPPY_HOOK_CARGO_ARGS[@]}" -- "${CLIPPY_HOOK_LINT_ARGS[@]}"
+          env "${CLIPPY_DEPINFO_WORKAROUND_ENV[@]}" cargo clippy --locked $SCOPE --tests --all-targets $FEATURES "${CLIPPY_HOOK_CARGO_ARGS[@]}" -- "${CLIPPY_HOOK_LINT_ARGS[@]}"
           STATUS=$?
           # The pre-push run adds the result and its duration to the report of
           # the push, which the verbose clippy-push-gate-report hook prints.
@@ -1020,7 +1092,8 @@ repos:
         files: \.(md)$
         # The pinned branching-policy snapshot is upstream text checked by
         # SHA-256 (fixtures/metacraft-branching-policy/SOURCE.toml).
-        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records preserve historical wording.
+        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1066,7 +1139,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       - id: markdownlint-fix
@@ -1082,7 +1156,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1113,7 +1188,8 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py prettier --check --ignore-unknown --log-level warn --write --
         language: system
         types: [text]
-        exclude: (\.yarn|^third_party/)
+        # Keep line references in archived milestone records.
+        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$)|^crates/ah-cloud-sessions/tests/golden/)
 
       # ========================================================================
       # Rust formatting
@@ -1139,7 +1215,8 @@ repos:
         entry: shfmt -w
         language: system
         files: \.(sh|bash)$
-        exclude: ^third_party/
+        # Rendered golden output is compared byte for byte (CENV-M3).
+        exclude: (^third_party/|^crates/ah-cloud-sessions/tests/golden/)
         types: [shell]
 
       # ========================================================================
@@ -1192,7 +1269,10 @@ repos:
         files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
         # The public integration surface ships under Apache-2.0 (see
         # spdx-addlicense-apache below), so keep the AGPL stamper away from it.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
+        # l10n/*-vectors.toml are generated test data shared byte for byte with
+        # IsoNim (l10n/tools/l10n_vectors.py writes them; its --check compares),
+        # so they carry no header of their own.
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$|^crates/ah-cloud-sessions/tests/golden/)
         types: [file]
 
       - id: spdx-addlicense-apache
@@ -1376,6 +1456,31 @@ repos:
           ^tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org$
         types: [file]
 
+      # ========================================================================
+      # Localization catalogs (specs/Localization.md § Catalog checker)
+      # ========================================================================
+      - id: l10n-check
+        name: Check the WebUI localization catalogs
+        # Rules 1-6 over webui/l10n (PO, MessageFormat 2) with the first wave
+        # and glossary of l10n/. The Rust crates' Fluent catalogs are checked
+        # when they build; `just l10n-check` also checks their literal files.
+        entry: yarn tsx scripts/l10n-check.ts
+        language: system
+        pass_filenames: false
+        files: ^(webui/l10n/.*\.(po|pot|json)|l10n/(locales|glossary)\.toml|webui/shared/src/l10n/tooling/(check|po|keys)\.ts|scripts/l10n-check\.ts)$
+      - id: l10n-extract-check
+        name: The WebUI's localization templates are current
+        # Re-extracts the t`…`/tn literals and typed IDs and fails when a
+        # webui/l10n/templates/*.pot, a merged locale catalog or the generated
+        # msg typings differ from what `just l10n-extract` writes
+        # (specs/Localization.md § Message API, "Extraction"). Runs on any
+        # WebUI source, catalog or tooling change; CI runs it through
+        # `prek run --all-files` (ci.yml). Fix: run `just l10n-extract` and
+        # commit the result.
+        entry: yarn tsx scripts/l10n-extract-webui.ts --check
+        language: system
+        pass_filenames: false
+        files: ^(webui/(app|shared|admin)/src/.*\.(ts|tsx)|webui/l10n/.*\.(po|pot|json)|scripts/l10n-extract-webui\.ts)$
       - id: milestone-status-gate
         name: Milestone status gate (evidence-derived)
         # Durable-Execution-State-and-HA M8 CI status gate: a milestone may only

@@ -551,6 +551,12 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
+    /// The user configuration layer this server reads for its own user
+    /// (`crate::captcha_ledger::resolve_provider`: the user's own captcha
+    /// cap); `None` discovers it as every command does. An embedder that
+    /// serves another user's daemon names that user's file.
+    pub user_config_path: Option<std::path::PathBuf>,
+
     /// SDS5: the address of the token-only session listener, when the
     /// embedder binds and serves it itself (`ah daemon` through
     /// `BoundServer::with_session_listener`, `ah acp` through
@@ -567,6 +573,14 @@ pub struct ServerConfig {
     /// (`specs/CLI/server.md` `--metrics-listen`, HHP-M1).
     pub metrics_listen: Option<SocketAddr>,
 
+    /// The `component` label of the `ah_build_info` series this server
+    /// serves at `GET /metrics` on its own REST listener; `None` (the
+    /// default) serves no such route. The per-user daemon sets `daemon`, so
+    /// a collector on the same host reads which build it runs without a
+    /// listener of its own (`specs/Versioning-Strategy.md` § Build info
+    /// metric). The response is the one series and carries no credential.
+    pub build_info_component: Option<&'static str>,
+
     /// Path to SQLite database
     pub database_path: String,
 
@@ -581,12 +595,14 @@ pub struct ServerConfig {
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
 
-    /// This hub replica's node id when the hub runs as one of several
-    /// replicas on one database (`specs/Durable-Execution-State-and-HA.md`
-    /// § 10, FHA-M8): every session this server inserts is recorded as owned
-    /// by it (`ah_local_db::SessionOwnerStore`), so a peer's restart leaves
-    /// it alone. `None` on a single-node server, which owns every session.
-    pub replica_node_id: Option<String>,
+    /// This server as one replica of a hub that several replicas serve from
+    /// one database (`specs/Durable-Execution-State-and-HA.md` § 10, FHA-M8);
+    /// `None` on a single-node server. Every session this server inserts is
+    /// recorded as owned by the replica's node
+    /// (`ah_local_db::SessionOwnerStore`), and per-account history syncs hold
+    /// a database lease, so a peer neither interrupts the one nor runs the
+    /// other at the same time.
+    pub replica: Option<ah_local_db::ReplicaIdentity>,
 
     /// Enable CORS headers for development
     pub enable_cors: bool,
@@ -942,6 +958,13 @@ pub struct ServerConfig {
     /// so a baseline and the forks of it share one provider prompt cache.
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
+
+    /// Whether Claude Code may run the Manager's sessions on another model
+    /// when theirs is refused (`manager.model-fallback`,
+    /// `specs/Configuration.md` → `[manager]` Section). `true` by default;
+    /// `false` sets `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session
+    /// this server starts.
+    pub manager_model_fallback: bool,
 
     /// The executor an unpinned Manager session runs on (`manager.executor`,
     /// `specs/Configuration.md` → `[manager]` Section; a name or id, as
@@ -1763,11 +1786,13 @@ impl Default for ServerConfig {
             DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
+            user_config_path: None,
             session_listener_addr: None,
             metrics_listen: None,
+            build_info_component: None,
             database_path,
             single_owner_postgres: false,
-            replica_node_id: None,
+            replica: None,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,
@@ -1825,6 +1850,7 @@ impl Default for ServerConfig {
             ),
             manager_spawn: None,
             manager_account: None,
+            manager_model_fallback: true,
             manager_executor: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
@@ -3087,7 +3113,9 @@ impl ApiKeySources {
 /// or by root that neither its group nor others can access, but for the group
 /// read of a systemd credential ([`key_file_access_problem`]). Checked on the opened descriptor, so what is checked is
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
-/// server's start. A key anyone else can read is not a credential.
+/// server's start. A key anyone else can read is not a credential. Each file
+/// of the named-key directory is read the same way
+/// ([`crate::auth::NamedApiKeys::load_dir`]).
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     read_private_secret_file(path, "API key file")
 }
@@ -3163,16 +3191,14 @@ pub(crate) fn read_private_secret_file(
 ///   `fd_add_uid_acl_permission(uid, ACL_READ)`). The same rule as
 ///   `ah_proxy_ca_custody::systemd_credential::file_protection`.
 #[cfg(unix)]
-fn key_file_access_problem(
+pub(crate) fn key_file_access_problem(
     mode: u32,
     owner: u32,
     euid: u32,
     in_credentials_dir: bool,
 ) -> Option<String> {
-    if owner != euid && owner != 0 {
-        return Some(format!(
-            "is owned by uid {owner}, neither root nor this server's uid {euid}"
-        ));
+    if let Some(problem) = key_owner_problem(owner, euid) {
+        return Some(problem);
     }
     let mode = mode & 0o777;
     if owner == 0 && in_credentials_dir {
@@ -3195,6 +3221,37 @@ fn key_file_access_problem(
              alone{credential_hint}"
         )
     })
+}
+
+/// Why a directory of key files (`AH_API_KEYS_DIR`) with this `st_mode` and
+/// owner must not be used by `euid`.
+///
+/// The directory decides who can add, remove or replace a key and who can
+/// learn the clients' names, so it is held to the key-file rule
+/// ([`key_file_access_problem`]) without the systemd-credential exception:
+/// owned by `euid` or by root, and neither its group nor others may read,
+/// write or enter it (`mode & 0o077 == 0`).
+#[cfg(unix)]
+pub(crate) fn key_directory_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
+    key_owner_problem(owner, euid).or_else(|| {
+        let mode = mode & 0o777;
+        (mode & 0o077 != 0).then(|| {
+            format!(
+                "is accessible to its group or others (mode {mode:03o}); it must be its owner's \
+                 alone"
+            )
+        })
+    })
+}
+
+/// Why a key file or key directory owned by `owner` must not be used by
+/// `euid`: it must be `euid`'s or root's. Another user could rewrite it, so a
+/// root server would accept a key that user chose; root can rewrite any file
+/// anyway, so a root-owned key is no one else's choice.
+#[cfg(unix)]
+fn key_owner_problem(owner: u32, euid: u32) -> Option<String> {
+    (owner != euid && owner != 0)
+        .then(|| format!("is owned by uid {owner}, neither root nor this server's uid {euid}"))
 }
 
 /// The canonical path of the file `path` names, with the metadata of
@@ -4555,6 +4612,16 @@ mod toml_tests {
         let keys_dir = dir.path().join("keys");
         std::fs::create_dir(&keys_dir).unwrap();
         std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                keys_dir.join("laptop"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
 
         let config = ServerConfig::default()
             .with_api_key_sources(&ApiKeySources {

@@ -1,0 +1,58 @@
+#+TITLE: =ah agent record export --include-snapshot none= writes an empty AHR and ignores the session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/record_snapshot_cmd.rs= (=export_record=, =IncludeSnapshotMode::None=)
+  :spec: =specs/CLI/server.md= § ah agent record, lines 3651 and 3686 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  For =IncludeSnapshotMode::None= — the default of =--include-snapshot= —
+  =export_record= (=crates/ah-cli/src/record_snapshot_cmd.rs:97@0abed1535a=)
+  does only
+  =ah_recorder::AhrWriter::create(&args.out, WriterConfig::default())?.finalize()?=.
+  It never contacts the daemon (=args.rest.client(config)= is built but not
+  used on this branch) and never reads =SESSION_ID=. The result is an AHR with
+  no records, reported as "exported <file> (snapshot=None, carried_blobs=0, …)"
+  with exit 0, for any session id, existing or not. The =slim= / =full= modes
+  carry only =SNAPSHOT_*= records, so no mode exports the session's terminal
+  recording.
+
+* Expected
+
+  =specs/CLI/server.md:3651@0abed1535a=:
+  =ah agent record export <SESSION_ID> --include-snapshot <none|slim|full> --out <FILE>=;
+  line 3686: "=--include-snapshot=none= preserves the default non-snapshot
+  export behavior." =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:296-300=
+  calls =none= the "current behaviour" and the default "for backwards
+  compatibility". An export of a session that contains nothing of the session
+  and succeeds for an unknown id is not an export behaviour a script can rely
+  on.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading of =record_snapshot_cmd.rs:84-140=.
+
+* Related
+
+  - =milestones/Editor-Support/Editor-Support.milestones.org= (the
+    =record export= deliverable, which tested =slim= only).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent record export no-such-session --out /tmp/x.ahr; echo $?= prints
+  "exported /tmp/x.ahr …" and =0=; the file holds only the AHR header. Either
+  export the session's recording (and fail for an unknown session) or have the
+  spec say what =none= produces.

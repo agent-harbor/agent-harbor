@@ -445,9 +445,28 @@ mod fuse_impl {
             )));
         }
 
-        // Create unique mount point
-        let mount_point = PathBuf::from(format!("/tmp/agentharborfs-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&mount_point)?;
+        // A unique mount point beneath this user's per-user root, which the
+        // daemon names: it serves a mount point nowhere else, and makes this
+        // one itself (the directories above it are the daemon's). A daemon
+        // that predates `ResolveUserRoot` also predates that rule and gets
+        // the former mount point under /tmp, made here.
+        // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let leaf = format!("agentharborfs-test-{}", Uuid::new_v4());
+        let mount_point = match client.user_root_if_supported(uid, gid) {
+            Ok(Some(user_root)) => user_root.join(leaf),
+            Ok(None) => {
+                let mount_point = PathBuf::from("/tmp").join(leaf);
+                std::fs::create_dir_all(&mount_point)?;
+                mount_point
+            }
+            Err(e) => {
+                return Err(AgentHarborFsError::DaemonError(format!(
+                    "Failed to resolve the daemon's per-user root: {}",
+                    e
+                )));
+            }
+        };
 
         info!(
             "Mounting AgentHarborFS FUSE via daemon: socket={}, mount_point={}",
@@ -473,8 +492,8 @@ mod fuse_impl {
                 })?
                 .as_bytes()
                 .to_vec(),
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
+            uid,
+            gid,
             allow_other: true,
             allow_root: false,
             auto_unmount: true,

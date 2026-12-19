@@ -533,7 +533,12 @@ ENVIRONMENT (REST authentication)
                               read at start: a change takes effect at
                               the next start (no live reload). An
                               empty directory still requires
-                              authentication.
+                              authentication. Each key file is held
+                              to AH_API_KEY_FILE's rule, and the
+                              directory must be its owner's alone
+                              (owned by the server's user or root);
+                              otherwise the server does not start
+                              (Self-Hosted-Fleet.md §3.3).
   AH_JWT_SECRET               HS256 session secret (see
                               `--server-token-key` for the default).
 
@@ -633,13 +638,67 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
   AH_NODE_ID                  This replica's id: stable across its
                               restarts, distinct between replicas.
                               Required in `db-claimed` mode; a single
-                              node defaults to `<hostname>-<pid>`.
+                              node defaults to `<hostname>-<pid>`. In
+                              `db-claimed` mode the state directory
+                              belongs to one node: the first start
+                              records the id in `node-id` beside the
+                              PID file, and the PID file carries it
+                              too. A start under another id is refused,
+                              naming both ids and
+                              AH_ADOPT_STATE_FROM_NODE as the remedy, so
+                              two replicas never share one state
+                              directory, even one after the other.
+  AH_ADOPT_STATE_FROM_NODE    Adopt a dead replica's state directory:
+                              the id recorded in its `node-id`. The
+                              start proceeds only when the value names
+                              exactly the recorded node and the
+                              database shows that node's lease expired
+                              (database time, the expiry rule of
+                              reconciliation above). It then rewrites
+                              `node-id` to AH_NODE_ID, logs a warning
+                              naming both ids, and starts; the old
+                              node's sessions are adopted as every
+                              expired node's are. A live lease, a value
+                              that is not the recorded node, or the
+                              variable outside `db-claimed` mode is
+                              refused.
   AH_DEPLOYMENT_ID            The deployment the replicas form, carried
                               on its leases and cloud resources.
                               Required in `db-claimed` mode; a single
                               node defaults to `ah-local`.
+                              In `db-claimed` mode every part of the
+                              server that names its node or deployment
+                              (the executor gateway's ownership, the
+                              reconciler, cloud-VM sandbox jobs, ZFS
+                              workspace ownership records) takes
+                              AH_NODE_ID and AH_DEPLOYMENT_ID from this
+                              one resolution: a replica never runs
+                              under `<hostname>-<pid>` or `ah-local`.
   AH_NODE_LEASE_TTL_SECS      The node lease's lifetime, at least 3.
                               Default: 30.
+  AH_INTERNAL_LISTEN          The address and port this replica serves
+                              its peers on: the requests they forward
+                              for a daemon or executor connected here
+                              (Durable-Execution-State-and-HA.md § 4,
+                              "Requests for a connection another hub
+                              replica holds"). Required in `db-claimed`
+                              mode, refused otherwise.
+  AH_INTERNAL_URL             The `https://` URL peers reach that
+                              listener at, recorded as this replica's
+                              `server_nodes` endpoint. Required with
+                              AH_INTERNAL_LISTEN.
+  AH_INTERNAL_TLS_CERT, AH_INTERNAL_TLS_KEY
+                              This replica's certificate and key (PEM),
+                              presented both by its listener and when it
+                              forwards to a peer. Required with
+                              AH_INTERNAL_LISTEN.
+  AH_INTERNAL_TLS_CA          The deployment's internal CA (PEM). Both
+                              sides of a forward must present a
+                              certificate it signed; any other peer is
+                              refused. Required with AH_INTERNAL_LISTEN.
+                              The deployment delivers the same CA to
+                              every replica, and nothing of it is
+                              written to the state directory.
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
@@ -1079,6 +1138,84 @@ status) and nothing else, never a token or a key. It is hidden from `--help`.
 It never skips verification. The certificates the first-start init creates cover
 `127.0.0.1` and `localhost`, so the default probe validates in full.
 
+### ah server restore-barrier
+
+```text
+ah server restore-barrier raise --restore-id <ID> --horizon <TIME|latest> [--json]
+ah server restore-barrier status [--json]
+ah server restore-barrier exclude --restore-id <ID> --account <ACCOUNT> --operator <NAME> [--note <TEXT>] [--json]
+ah server restore-barrier approve --restore-id <ID> --operator <NAME> [--note <TEXT>] [--json]
+```
+
+DESCRIPTION
+
+_Approved by the operator (relayed by agent-upgrades), 2026-12-10: this command,
+its exit codes, and `exclude`._
+
+The durable restore barrier of a hub on PostgreSQL
+([Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md)
+§ 3, "Database restore is a special, dangerous case", and "The barrier row and
+its lifecycle"). Each subcommand opens the hub's database from
+`AH_HUB_POSTGRES_URL` and holds no server running. They log to stderr,
+not to the server's log file: the database manager runs `raise` under its
+own service user, whose home need not be writable, and records the hook's
+output in its own journal (`--log-file`, `--log-dir` or `AH_LOG_FILE` still
+select a file).
+
+- `raise`: the restore hook's command, run against the restored database
+  before any replica serves (the database manager runs it on the restored,
+  promoted node before the node takes the leader key, as
+  `<command> --restore-id <ID> --horizon <TIME|latest>`; a non-zero exit
+  keeps the node out of service). It first applies the hub's normal
+  migrations, as a server start does, so a backup from before the barrier
+  table existed is raised too. Then it writes the barrier row for
+  `--restore-id`, closed, with `--horizon`: the point in time the database
+  was restored to, or `latest` when every archived change was replayed.
+  The point in time is read by PostgreSQL's `timestamptz` input rules, the
+  ones the restore's `recovery_target_time` uses, so the hook can pass the
+  target verbatim (`2026-12-01 10:15:00+00`, or RFC 3339); the row records
+  it in UTC RFC 3339 with microseconds, and a value PostgreSQL cannot read
+  fails the command with nothing written. Objects the migrations create
+  belong to the role the command connects as, so `AH_HUB_POSTGRES_URL` must
+  act as the hub's role (a superuser connection sets it with
+  `options=-c role=<hub role>`). The hook may run again after a failure:
+  the same id with the same horizon, in any spelling of the same instant,
+  changes nothing and exits `0`; the same id with another
+  horizon is refused with exit **3**, naming both horizons; another id while
+  one is closed is refused with exit **3**, naming the open one.
+- `status`: the barrier's rows: each one's restore id, horizon, whether it
+  is reconciled, its approval, and every account the reconciler recorded,
+  with its state: inventoried; deferred, with the last deferral's reason and
+  the `exclude` command that would let the restore proceed if the operator
+  knows the deployment has nothing in that account; or excluded, with who,
+  when and the note. Exits `0`
+  when the barrier is open and **4** while it is closed, so an operator or a
+  script can wait on it after the restore. Never inside the restore hook:
+  the node takes the leader key only once the hook exits, so no replica can
+  reconcile before then, and a hook waiting on `status` would never finish.
+- `exclude`: records `--account` as excluded on the closed row, with
+  `--operator`, the time and `--note`, so the reconciler counts it toward
+  reconciled on its next pass and stays out of it on later ones. For an
+  account the reconciler cannot inventory and the operator knows holds
+  nothing of this deployment, such as `nomad-job` on its built-in default
+  endpoint where no Nomad runs. Logs the exclusion as an `ah_audit` event on
+  stderr; the row is its durable record. Refused (exit **3**) when
+  `--restore-id` is not the closed row, when the row is approved, and when
+  the reconciler has not recorded `--account` on the row (`status` lists the
+  accounts). Excluding an account that was inventoried changes nothing,
+  says so and exits `0`.
+- `approve`: the operator's step 5. Refused (exit **3**) unless
+  `--restore-id` names a closed row that is reconciled, every account
+  inventoried or excluded. Records `--operator`
+  and `--note` with the approval, advances the row's `deletion_enabled`
+  generation, and logs the approval as an `ah_audit` event on stderr; the
+  row is the approval's durable audit record. Destructive reconciliation
+  resumes on each worker's next claim.
+
+`--json` prints the row (or rows) as JSON. A database that is not PostgreSQL
+is refused: a single node restores from its own backup with no replicas to
+hold back.
+
 ### ah server tls-internal
 
 ```text
@@ -1161,6 +1298,16 @@ messages. A refusal exits non-zero with the message on stderr.
   there is nothing to remove and exits `0`. It requires the state directory to
   be the mounted data volume, like the selection. It does not combine with
   `--owner` or `--postgres-url`, and it never reads the launcher file.
+- **A hub replica's volume** (Durable-Execution-State-and-HA.md § 10). When the
+  selection is `AH_COORDINATION_MODE=db-claimed` with `AH_HUB_POSTGRES_URL`,
+  the volume belongs to one replica of a hub on an external PostgreSQL. The
+  selection decides this, not the files on the volume: no local cluster is
+  expected, and a `db/daemon.sqlite` is the replica's per-host file (its
+  recorder database and keying, until FHA-M4 leaves the state directory
+  read-only), not SQLite hub data, so it does not refuse the PostgreSQL
+  choice. A volume holding the queue-location marker and a per-host
+  `db/daemon.sqlite`, and one with no `db/daemon.sqlite`, are both
+  accepted. Every other volume is checked by the rules above, unchanged.
 
 ### ah server show-launcher
 
@@ -2436,7 +2583,7 @@ The `ah sandbox` command provides a seamless workflow for launching a process (e
 **Integration Points:**
 
 - **FS Snapshots**: Leverages the `ah-fs-snapshots-daemon` for sudo-less privileged operations
-- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md)
+- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Linux.md)
 - **TUI Dashboard**: Provides the interactive interface described in [TUI-PRD.md](../TUI-PRD.md)
 - **Security Model**: Maximum isolation by default with explicit opt-in for additional capabilities
 
@@ -2481,7 +2628,7 @@ See also: Local-Sandboxing-on-Linux.md for detailed semantics.
 > **Status: provisional / unverified.** This command exists in the
 > spec only. The injection mechanisms it relies on (`ptrace`
 > syscall interpose, `LD_PRELOAD` re-exec, PATH-wrap shim) and the
-> per-provider permission posture (Codex Cloud / Jules / GitHub
+> per-provider permission posture (Codex Cloud / Antigravity / GitHub
 > Coding Agent / Claude.ai Code / Cursor) have not been validated
 > end-to-end against any real provider sandbox. Operators MUST
 > NOT depend on it for production observability of managed-agent
@@ -2509,7 +2656,7 @@ DESCRIPTION
   lives in the attached parent, not in this CLI.
 
   Intended ONLY for invocation by agent processes running inside
-  a managed-agent sandbox (Class 3 executor; Codex Cloud / Jules
+  a managed-agent sandbox (Class 3 executor; Codex Cloud / Antigravity
   / GitHub Coding Agent / Claude.ai Code / Cursor hosted agents).
   Humans operating the CLI directly should not invoke this — for
   observing agent runs the user controls themselves, use
@@ -2822,7 +2969,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
    - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt` and no `--model`, runs no viewer and forwards no session events: the caller records the session from the ACP stream, and chooses each session's model itself (`session/set_model`), since `ah` opens no session to apply one to. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt` or `--model`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
-   - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
+   - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context. With a terminal, the session is shown in a pinned window ([TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager), TWK-AREQ2), its first view chosen by `--agent-ui-style`.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:
      - `--output-format`: Controls both TUI style and serialization format

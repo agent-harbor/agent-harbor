@@ -188,8 +188,7 @@ pub fn launcher_approval(agent: AgentSoftware, config: &AgentLaunchConfig) -> La
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => Unattended,
+        | AgentSoftware::CloudCursor => Unattended,
     }
 }
 
@@ -226,8 +225,7 @@ pub fn unattended_flag(agent: AgentSoftware) -> &'static str {
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => "the launcher's approve-everything posture",
+        | AgentSoftware::CloudCursor => "the launcher's approve-everything posture",
     }
 }
 

@@ -35,6 +35,7 @@ import type {
   SessionPriority,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
 import { sessionHandleDisplay } from '../lib/session-handle.js';
 
 /** The session an inbox item belongs to, when a session raised it. */
@@ -60,11 +61,34 @@ export function inboxItemKey(item: InboxItem): string {
 }
 
 /**
- * How an item no session raised is named: what it stands for, as its
- * explanation begins (specs/Inbox-Prioritization.md § Inbox Items, "What it
- * shows").
+ * How an item no session raised is named, in the current locale: what it
+ * stands for, as its explanation begins (specs/Inbox-Prioritization.md
+ * § Inbox Items, "What it shows").
  */
 function sessionlessTitle(item: InboxItem): string {
+  if (item.kind === 'unreviewed_note') {
+    const excerpt = item.note?.excerpt;
+    return excerpt
+      ? format(
+          t({ comment: 'excerpt: the start of a voice note’s transcript.' })`Note · ${excerpt}`,
+        )
+      : format(t`Note · couldn't transcribe`);
+  }
+  if (item.kind === 'call_verdict' && item.call) {
+    const title = item.call.title;
+    return format(
+      t({ comment: 'title: the title of the call the verdict is for.' })`Call verdict · ${title}`,
+    );
+  }
+  return item.explanation;
+}
+
+/**
+ * The name the server's own (English) explanation of an item no session
+ * raised begins with, which {@link inboxItemExplanation} strips. It matches
+ * server text, so it is never localized.
+ */
+function sessionlessExplanationPrefix(item: InboxItem): string {
   if (item.kind === 'unreviewed_note') {
     const excerpt = item.note?.excerpt;
     return excerpt ? `Note · ${excerpt}` : "Note · couldn't transcribe";
@@ -113,8 +137,21 @@ export function formatCountdown(leftMs: number): string {
 /** `12m`, or `1h05m` from an hour, for the compact card indicator. */
 export function formatMinutesLeft(leftMs: number): string {
   const minutes = Math.max(0, Math.floor(leftMs / 60_000));
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`;
+  if (minutes < 60) {
+    return format(
+      t({
+        comment: 'Compact time left: minutes is a number of minutes, m abbreviates minutes.',
+      })`${minutes}m`,
+    );
+  }
+  const hours = Math.floor(minutes / 60);
+  const mm = String(minutes % 60).padStart(2, '0');
+  return format(
+    t({
+      comment:
+        'Compact time left: hours is a number of hours, mm two-digit minutes; h and m abbreviate hours and minutes.',
+    })`${hours}h${mm}m`,
+  );
 }
 
 export type PriorityTone = 'urgent' | 'high' | 'low';
@@ -129,17 +166,20 @@ export interface PriorityChip {
 export function priorityChip(level: SessionPriority | undefined): PriorityChip | null {
   switch (level) {
     case 'urgent':
-      return { level, label: 'Urgent', tone: 'urgent' };
+      return { level, label: format(t({ ctx: 'session priority' })`Urgent`), tone: 'urgent' };
     case 'high':
-      return { level, label: 'High', tone: 'high' };
+      return { level, label: format(t({ ctx: 'session priority' })`High`), tone: 'high' };
     case 'low':
-      return { level, label: 'Low', tone: 'low' };
+      return { level, label: format(t({ ctx: 'session priority' })`Low`), tone: 'low' };
     default:
       return null;
   }
 }
 
 export type WarmthTone = 'warm' | 'expiring' | 'cold';
+
+/** The chip text of a cold prompt cache. */
+const coldLabel = () => format(t({ ctx: 'prompt cache' })`cold`);
 
 export interface WarmthChip {
   tone: WarmthTone;
@@ -170,21 +210,42 @@ export function warmthChip(
   // The server's state was computed at its read; past the deadline the cache
   // is cold whatever it said.
   if ((warmth.state === 'warm' || warmth.state === 'expiring') && timed && left <= 0) {
-    return { tone: 'cold', label: 'cold' };
+    return { tone: 'cold', label: coldLabel() };
   }
   switch (warmth.state) {
     case 'warm': {
-      if (!timed) return { tone: 'warm', label: 'likely warm' };
+      if (!timed) return { tone: 'warm', label: format(t({ ctx: 'prompt cache' })`likely warm`) };
       const countdown = compact ? formatMinutesLeft(left) : formatCountdown(left);
-      return { tone: 'warm', label: `warm ${countdown}`, countdown };
+      return {
+        tone: 'warm',
+        label: format(
+          t({
+            ctx: 'prompt cache',
+            comment:
+              'The prompt cache is warm; countdown: the time until it expires, e.g. 3:12 or 12m.',
+          })`warm ${countdown}`,
+        ),
+        countdown,
+      };
     }
     case 'expiring': {
-      if (compact || !timed) return { tone: 'expiring', label: 'expiring' };
+      if (compact || !timed) {
+        return { tone: 'expiring', label: format(t({ ctx: 'prompt cache' })`expiring`) };
+      }
       const countdown = formatCountdown(left);
-      return { tone: 'expiring', label: `expiring ${countdown}`, countdown };
+      return {
+        tone: 'expiring',
+        label: format(
+          t({
+            ctx: 'prompt cache',
+            comment: 'The prompt cache is about to expire; countdown: the time left, e.g. 0:41.',
+          })`expiring ${countdown}`,
+        ),
+        countdown,
+      };
     }
     case 'cold':
-      return { tone: 'cold', label: 'cold' };
+      return { tone: 'cold', label: coldLabel() };
     default:
       return null;
   }
@@ -219,10 +280,25 @@ export function inboxSessionTooltip(session: InboxSession): string {
 export function inboxSessionLabel(session: InboxSession): string {
   if (session.label) return session.label;
   const host = session.host;
-  if (session.title) return host ? `${session.title} (${host})` : session.title;
+  const title = session.title;
+  if (title) {
+    return host
+      ? format(
+          t({
+            comment: 'title: the session’s title; host: the machine it runs on.',
+          })`${title} (${host})`,
+        )
+      : title;
+  }
   const first = session.id.split('-')[0] ?? '';
   const short = first.length >= 6 ? first : session.id;
-  return host ? `${short} on ${host}` : short;
+  return host
+    ? format(
+        t({
+          comment: 'short: a short session id; host: the machine the session runs on.',
+        })`${short} on ${host}`,
+      )
+    : short;
 }
 
 /**
@@ -235,6 +311,8 @@ export function liveExplanation(item: InboxItem, serverNowMs: number): string {
   if (!deadline || item.cacheWarmth?.confidence === 'learned') return item.explanation;
   const left = Date.parse(deadline) - serverNowMs;
   if (!Number.isFinite(left)) return item.explanation;
+  // The explanation is the server's English text, so the countdown spliced
+  // into it stays English too.
   return item.explanation.replace(
     /cache warm, \d+(?::\d{2}){1,2} left/,
     left > 0 ? `cache warm, ${formatCountdown(left)} left` : 'cache cold',
@@ -250,7 +328,7 @@ export function liveExplanation(item: InboxItem, serverNowMs: number): string {
 export function inboxItemExplanation(item: InboxItem, serverNowMs: number): string {
   const line = liveExplanation(item, serverNowMs);
   if (item.session) return line;
-  const name = `${sessionlessTitle(item)} · `;
+  const name = `${sessionlessExplanationPrefix(item)} · `;
   return line.startsWith(name) ? line.slice(name.length) : line;
 }
 

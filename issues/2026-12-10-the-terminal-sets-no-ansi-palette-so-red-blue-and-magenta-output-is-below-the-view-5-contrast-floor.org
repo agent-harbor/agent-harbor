@@ -1,0 +1,86 @@
+#+TITLE: The terminal sets no ANSI palette, so red, blue and magenta output is below the VIEW-5 contrast floor
+# cspell:ignore mblue mgrey mmagenta mred taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/lib/terminal-theme.ts= (=TerminalThemeColors=, =terminalThemeColors=, =followTerminalTheme=), =webui/app/src/app.css= (=--terminal-*= tokens), =webui/app/src/components/task-details/TerminalPanel.tsx=, =TerminalSeekPreview.tsx=
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-5 (TUI view)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The terminal's theme sets five colours and no ANSI colours.
+
+  - =webui/app/src/lib/terminal-theme.ts:19-25@70a2eb2cae=: =interface TerminalThemeColors= has only
+    =background=, =foreground=, =cursor=, =cursorAccent= and =selectionBackground=.
+    =terminalThemeColors()= (=:42-55=) reads =--terminal-bg=, =--terminal-fg= and =--terminal-selection= and
+    returns those five.
+  - =webui/app/src/app.css:373-376@70a2eb2cae= (dark) and =:582-585= (light), and the same four tokens in
+    every other theme block: =--terminal-bg=, =--terminal-fg=, =--terminal-selection=, =--terminal-frame=.
+    There is no ANSI token.
+  - Both xterm instances take that theme: =TerminalPanel.tsx:742-745@70a2eb2cae= and
+    =TerminalSeekPreview.tsx:82-85@70a2eb2cae=.
+  - =git grep -n -i 'brightBlack\|brightBlue\|minimumContrastRatio\|ansi' -- webui/app/src webui/shared/src=
+    finds nothing. =minimumContrastRatio= (xterm's own contrast guard) is not set either.
+
+  So xterm.js (=@xterm/xterm= =^5.5.0=, =webui/app/package.json:69=) uses its built-in Tango palette
+  (=DEFAULT_ANSI_COLORS= in =src/browser/services/ThemeService.ts=: =#2e3436 #cc0000 #4e9a06 #c4a000 #3465a4
+  #75507b #06989a #d3d7cf= / =#555753 #ef2929 #8ae234 #fce94f #729fcf #ad7fa8 #34e2e2 #eeeeec=).
+
+  Contrast of those colours (WCAG formula, computed, not measured on screen):
+
+  | colour         | on dark =#0b1222= | on light theme's =#151a24= | floor |
+  |----------------+-------------------+----------------------------+-------|
+  | red =#cc0000=    | 3.17              | 2.96                       | 4.5   |
+  | blue =#3465a4=   | 3.15              | 2.94                       | 4.5   |
+  | magenta =#75507b=| 2.84              | 2.65                       | 4.5   |
+  | bright red     | 4.47              | 4.17                       | 4.5   |
+  | black =#2e3436=  | 1.48              | 1.38                       | 3     |
+  | bright black   | 2.56              | 2.39                       | 3     |
+
+  Green (5.29), cyan (5.31) and the other bright colours pass.
+
+  Severity: medium. Agent diffs and errors are printed in red, and many TUIs
+  use blue and magenta; at about 3:1 and below they are hard to read, in every
+  theme.
+
+* Expected
+
+  =specs/Design-System/WebUI/center-views.md:121-125@70a2eb2cae= (VIEW-5, TUI view): "The terminal's ANSI
+  palette is defined per theme (16 colours plus foreground, background, cursor, selection), each ANSI
+  foreground colour ≥ 4.5:1 on the terminal background except the "black/bright black" pair, which is
+  ≥ 3:1; selection is visible (≥ 3:1 against the background) and does not hide the text."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read =terminal-theme.ts=, the =--terminal-*= blocks of =app.css= and the two xterm call sites at
+  =70a2eb2cae=; the default palette was read from the xterm.js source in the local yarn cache. The ratios
+  were computed with the WCAG relative-luminance formula. Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/baseline-review.md:2272@70a2eb2cae= passed VIEW-5 "on the samples (ANSI cyan
+    5.5:1, grey 5.3:1)". Those two colours do pass; the failing hues were not sampled.
+  - =specs/Design-System/WebUI/spec-audit.md:673-677@70a2eb2cae= records only that no PRD requirement states
+    the palette target.
+  - The light theme deliberately draws a dark terminal (=terminal-theme.ts:12-15=, Themes.md), so one dark
+    palette per theme block is enough; no light ANSI palette is needed.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: open =pages-taskdetails--recorded-codex-tui= (or any live session) and print
+  =printf '\e[31mred \e[34mblue \e[35mmagenta \e[90mgrey\e[0m\n'=. Sample the glyph colours against the pane.
+
+  Test idea: a unit test that =terminalThemeColors()= returns all 16 ANSI keys, and that for every theme
+  block in =app.css= each ANSI token is ≥ 4.5:1 (≥ 3:1 for black and bright black) on that block's
+  =--terminal-bg=, in the style of =webui/app/src/__tests__/theme-contrast.test.ts=.

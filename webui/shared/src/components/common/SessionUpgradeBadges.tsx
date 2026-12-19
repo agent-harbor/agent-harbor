@@ -6,6 +6,7 @@
 import { Show, type JSX } from 'solid-js';
 
 import { Present } from './Present';
+import { format, t } from '../../l10n';
 import type { SessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm.js';
 
 export interface SessionUpgradeBadgesProps {
@@ -29,10 +30,12 @@ export function SessionUpgradeBadges(props: SessionUpgradeBadgesProps): JSX.Elem
           <Show when={state().reconnecting}>
             <span
               class={`${BADGE} border-status-queued/25 bg-status-queued-bg text-status-queued-text`}
-              title="The daemon restarted; the session's recorder still runs and is expected to reconnect"
+              title={format(
+                t`The daemon restarted; the session's recorder still runs and is expected to reconnect`,
+              )}
               data-testid="session-reconnecting"
             >
-              reconnecting
+              {format(t({ ctx: 'session state badge' })`reconnecting`)}
             </span>
           </Show>
           <Present when={state().upgrade}>
@@ -45,8 +48,12 @@ export function SessionUpgradeBadges(props: SessionUpgradeBadgesProps): JSX.Elem
                 }`}
                 title={
                   upgrade().kind === 'agent-pending'
-                    ? 'A new launch of this agent would run a newer executable; `ah upgrade status` probes its version'
-                    : 'The session runs on an older Agent Harbor build; it moves to the installed one when its agent next restarts'
+                    ? format(
+                        t`A new launch of this agent would run a newer executable; \`ah upgrade status\` probes its version`,
+                      )
+                    : format(
+                        t`The session runs on an older Agent Harbor build; it moves to the installed one when its agent next restarts`,
+                      )
                 }
                 data-testid="session-upgrade-state"
                 data-kind={upgrade().kind}

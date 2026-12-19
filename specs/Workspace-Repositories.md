@@ -263,7 +263,9 @@ through discovery. A descriptor is registered from exactly three places:
   (System, User, the database layers, or the workspace file at its enrolled
   revision). An entry a repository scope, an unenrolled workspace file, the
   environment, `--config` or a flag declared or changed is refused as a whole and
-  reported with the offending scopes. Installing an executable is not the same
+  reported with the offending scopes. ☐ Planned (WA9 in the
+  [implementation campaign](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org)):
+  installing an executable is not the same
   authority as selecting one: on a multi-tenant server the keys that decide what
   runs and what it may reach (`argv`, `protocol-version`,
   `required-capabilities`) are honoured only from the deployment's own layers
@@ -272,7 +274,8 @@ through discovery. A descriptor is registered from exactly three places:
   validated against the schema `describe` publishes, never an executable or an
   argument template; an entry whose executable keys come from them is refused.
   On a single-user installation the database layers are the operator's own and
-  hold the full entry.
+  hold the full entry. Not built: the registry does not yet restrict executable
+  keys to the deployment's layers.
 - **Extension activation:** a `[[project_materializers]]` part (`id`, an
   Extension-relative `executable`, `args`, `protocol_version`,
   `required_capabilities`) of an installed Extension whose enablement
@@ -323,13 +326,15 @@ them all (the workspace event feed's sweep, below).
 
 ✓ The preparer records every snapshot it resolves under its state directory
 (`snapshots/`, indexed by materializer and source repository and revision, and
-by materializer and the commit the source resolved to). Every index key also
+by materializer and the commit the source resolved to). ☐ Planned (WA9):
+every index key also
 carries the digest of the materializer's resolved descriptor and configuration
 (its executable identity and its settings, such as `plain-git`'s
 `membership-path`), and on a server the workspace the resolution was made for
 (organization, team and `ws_<ULID>`), so a lookup finds only a snapshot resolved
 for that workspace under the configuration it has now; identical snapshot bytes
-are still stored once. A pure
+are still stored once. Not built: index keys carry neither the workspace nor the
+configuration digest, and a server keeps one index for all organizations. A pure
 [execution profile preview](Execution-Profiles.md#pure-preview) plans from the
 latest recorded snapshot instead of calling `resolve`, which fetches: locally by
 the checkout and `HEAD` (what `ah workspace materialize` resolves), on a server
@@ -429,13 +434,16 @@ run in the sandbox.
   either is refused rather than silently missing.
 - **Network.** Network access only when the descriptor declares
   `network.fetch` and the preparer grants it; otherwise a private network with
-  only loopback. On a multi-tenant server a granted fetch leaves only through
-  the preparer's egress proxy, which applies the server's rule for
-  tenant-supplied destinations
+  only loopback. ☐ Planned (WA9): on a multi-tenant server a granted fetch
+  leaves only through an egress proxy of the preparer, which applies the
+  server's rule for tenant-supplied destinations
   ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-network-position)):
   every connection, including a redirect's and a submodule's, goes to a vetted,
   pinned global address unless the deployment allow-lists the host or network
-  (a private mirror). A developer machine grants the host network.
+  (a private mirror). Not built: a granted fetch shares the server host's
+  network with no destination check. Until WA9 lands, an operator of a
+  multi-tenant server must block, at the host, every destination a tenant must
+  not reach (instance metadata, internal services). A developer machine grants the host network.
 - **Credentials.** Only through the preparer's credential broker (below), for
   the repositories whose credential reference the caller releases.
 
@@ -489,10 +497,12 @@ get no credential in a confined fetch.
   paths and commits, the plan's dependency links, `git-head` evidence for each;
   and on disk every planned repository is a real directory (no symlink on the
   way) that is the top level of its own Git repository at the pinned commit with
-  the reported tree, its working files match that tree in content and mode (no
-  modified, deleted or untracked file inside it, and no repository-local Git
-  configuration, hook or alternate the plan did not produce), and nothing else
-  exists outside the repositories. Prepared assets and a dirty delta are
+  the reported tree, and nothing else exists outside the repositories. ☐ Planned
+  (WA9): its working files match that tree in content and mode (no modified,
+  deleted or untracked file inside it, and no repository-local Git
+  configuration, hook or alternate the plan did not produce). Not built: the
+  check does not yet look inside a repository beyond its top level, `HEAD` and
+  tree. Prepared assets and a dirty delta are
   published only through their own verified manifests, never as differences the
   adapter left behind.
 
@@ -514,18 +524,24 @@ Invoke argv directly, never through a shell; a configured `argv[0]` is an
 absolute path or a bare program name looked up on `PATH`, never a path relative
 to the working directory, which a checkout could supply.
 
-**Trust model.** A registered materializer is trusted code: registration (above)
-is the gate, and a checkout cannot pass it. Every operation still runs confined
+**Trust model.** A registered materializer is trusted code (on a multi-tenant
+server, once WA9 restricts executable keys): registration (above) is the gate, and a checkout cannot pass it. Every operation still runs confined
 (✓ WA5 for the fetching half): `describe` and `plan` purely, `resolve` and
 `materialize` with destination-only writes (`resolve` confined to the cache,
 `materialize` to its staging directory with a read-only view of the cache),
 network only with `network.fetch`, and only the scoped repository credentials the
 admitted contract releases for the plan ("Isolation of each operation" above).
-On top of that, nothing is _published_ unless it is exactly the plan:
+On top of that, nothing is _published_ unless its layout, commits and trees
+match the plan:
 `materialize` is pointed at the staging directory, which is inspected before it
 is renamed onto the destination. Remaining limits: the broker serves HTTP(S)
-credentials only, and the interactive `ah workspace materialize` runs fetches
-unconfined with its user's own rights, which it reports.
+credentials only, the interactive `ah workspace materialize` runs fetches
+unconfined with its user's own rights, which it reports, the inspection does
+not yet look inside a repository beyond its `HEAD` and tree (☐ WA9, "Checks
+shared by every adapter" above), and on a multi-tenant
+server the three multi-tenant safeguards marked ☐ (WA9) above are not built: the egress
+proxy, executable keys from the deployment's layers only, and snapshot index
+keys per workspace and configuration.
 
 A multi-tenant server's repository state fetcher, which fetches the URLs a
 membership declares for the workspace feed, never fetches with the server
@@ -630,7 +646,8 @@ workspace enroll --materializer`), and an enrollment that names none uses the
 built-in plain Git materializer. The id is only a name: the server looks it up in
 its **own** registry (the built-in adapter and the trusted
 `[project-materializers.<id>]` entries, whose executable keys on a multi-tenant
-server come only from the deployment's layers, above), so a workspace never
+server are to come only from the deployment's layers, above; ☐ WA9, today the
+tenant's database layers can supply them too), so, once WA9 lands, a workspace never
 chooses what runs on the server. The sweep plans each
 workspace from the snapshot _its_ materializer recorded for the accepted commit,
 and execution profile previews plan through the same one
@@ -1025,7 +1042,8 @@ contract, and would launch unprepared and without the grant re-check.
   stop or cancel (a session that ended on its own keeps its workspace for
   inspection until then, as a provisioned one does). The release removes exactly
   `<project-materializer-dir>/sessions/<org-id>/<session-id>/` (a real directory,
-  never followed through a symbolic link). Every session that works inside it
+  never followed through a symbolic link). ☐ Planned (WA9): every session that
+  works inside it
   (the one it was prepared for, and each continuation that inherited it) holds a
   durable claim on it in the organization's records, taken in the transaction
   that makes the session runnable and dropped only when that session's own
@@ -1033,7 +1051,15 @@ contract, and would launch unprepared and without the grant re-check.
   §6): a session that ended but keeps its workspace for inspection or resume
   (`finished`, `stopped`, `interrupted`) still holds it. The directory is
   removed only by the release that drops the last claim, decided in one
-  transaction, whichever server replica runs each session. The materializer's cache, its state
+  transaction, whichever server replica runs each session. Not built: there is
+  no claim record. The release lists the organization's sessions and keeps the
+  directory only while another session whose status is not terminal works
+  inside it (`release_prepared_workspace` and `active_session_in`,
+  `crates/ah-rest-server/src/executor.rs`); `finished`, `stopped` and
+  `interrupted` count as terminal, so the owner's stop or cancel of the session
+  a directory was prepared for removes it under a continuation that ended but
+  keeps it, and the listing and the removal are separate steps outside any
+  transaction. The materializer's cache, its state
   (snapshot and invocation records) and the credential store are never removed,
   and a prepared clone is self-contained, so no shared object store is reached.
 

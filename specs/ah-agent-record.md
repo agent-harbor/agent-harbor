@@ -83,6 +83,35 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 - Replay stops at the first record later than `TIME`, so a clock that stepped back mid-recording cannot apply later output after a gap. `--at` does not combine with `--viewer`.
 - The LLM traffic views use the same replay for their Terminal tab ([LLM-Traffic-Visualizer.md § Terminal at an exchange](LLM-Traffic-Visualizer.md#terminal-at-an-exchange)).
 
+#### `--viewer` with `--ui`, `--theme` and `--frozen` `[status:proposed]`
+
+For the Storybook captures of the TUI
+([WebUI-Testing-Architecture.md → WTA-AREQ15](WebUI-Testing-Architecture.md#wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts)),
+proposed 2026-12-05:
+
+- `--ui native|activity` (with `--viewer`): the view the viewer opens in;
+  default `native`. The runtime switch between them still works.
+- `--theme <NAME|FILE>`: the theme for this run, overriding the `[tui]`
+  `theme` setting ([TUI-Color-Theme.md → TCT-AREQ1](TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+- `--frozen` (with `--viewer`): the viewer opens with the whole recording
+  applied, its clock stopped at the recording's last record (relative times
+  and durations read from it), animations shown at their first frame, and no
+  OSC 11 query; keys still work. A capture of the same recording with the
+  same keys is then the same screen byte for byte.
+- With `--ui` or `--frozen` the replay runs in the session viewer that
+  `ah agent record` opens after a recording: the native view's terminal as
+  the recording left it, and the Agent Activity view folded from the
+  recording's session events (its `AgentEvent` records; the recorder's own
+  `session_activity_observation` records and debug- and trace-level lines,
+  such as captured LLM traffic, are left out, as the WebUI's export leaves
+  them out; a tool's result stamped before its call is folded after it,
+  as the export does), with `F4` and the
+  status row's switch between them and no composer. The events are folded
+  on a clock that steps with their record times, so a card's start, end and
+  duration are the recorded ones and the clock ends at the recording's last
+  record. Without either flag `--viewer` is the replay viewer of the native
+  view alone, as before; `--theme` applies to both.
+
 #### `--no-colors`
 
 Don't emit ANSI color codes when replaying or emitting the final state. With `--fast`, each line is the plain text the colored line shows on a terminal, with no escape sequence and no trailing reset; cells the agent never wrote between two written ones are spaces.
@@ -335,6 +364,38 @@ struct AhrTailHint {      // 56 bytes, little-endian
   hints, because it no longer knows the file's PTY byte offset. The last hint
   stays a valid checkpoint.
 - **Removal.** Creating (truncating) a recording removes its hint.
+
+#### 5.1.4 Reading from the end
+
+A reader that wants only the newest records walks the
+blocks back from the end of the file without reading what precedes them:
+
+- It reads a window at the end of the file, of a size it chooses, and finds the
+  block that ends exactly at the end of the file: a position in the window that
+  holds `magic`, a `version` it reads, `header_len` = 48, `flags` with no bit
+  set but bit 0, zero `reserved` bytes, and a `compressed_len` that makes the
+  block end exactly there. The header's fields are encoded in 44 bytes (the
+  `header_len` of 48 is the aligned structure's size), and the payload starts
+  right after them, as every reader and the writer's tail recovery read it. The block before it is the one that ends exactly where
+  this one starts, found the same way, and so on back.
+- A file that ends in a block cut short (§ 5.1, crash safety) has no block
+  ending at its end. The walk then starts at the latest position holding the
+  magic at which a complete block ends.
+- Each block found is decoded and its records checked against its
+  `record_count`, as a forward read checks them. A block that fails to decode,
+  or a window in which no block ends where the walk needs one, ends the walk
+  without an answer: the reader reads the file forward instead, or leaves the
+  question to a reader that does.
+- The walk is complete when it reaches offset 0. It stops without an answer
+  when the next block back starts before its window, or its decoded size would
+  exceed what the reader allows.
+
+The header fields checked make a false block boundary inside a compressed
+payload as unlikely as a random match of well over 100 bits, and decoding rules out one
+that passes them. The daemon's start reads each `events.ahr` this way
+(`specs/Auto-Daemonization.md` § Foreground reconnection, "Adoption", step 1).
+
+_Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
 
 #### 5.1.2 Records Segment (uncompressed, then Brotli-compressed)
 
@@ -905,7 +966,7 @@ exception to LRK-AREQ1: while inbox navigation is available to the viewer
 (an inbox source is attached: the server's inbox order of
 [Inbox-Prioritization.md](Inbox-Prioritization.md)), they act without the
 leader, and the status bar's left group shows the bell with its count
-(`🔔 N`) and `Alt+] Next in inbox` of
+(`◉ N`) and `Alt+] Next in inbox` of
 [Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line);
 a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
 (placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),

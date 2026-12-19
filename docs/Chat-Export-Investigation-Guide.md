@@ -8,7 +8,7 @@ This guide documents the patterns to look for when investigating new chat servic
 2. **Take accessibility snapshot** to see the DOM structure
 3. **Identify selectors** for each component (documented below)
 4. **Test extraction** with sample chats
-5. **Document findings** in service status file
+5. **Document findings** in the service adapter documentation
 6. **Implement extraction function** in `download-chats.ts`
 7. **Test with --limit 1 --debug** to verify
 
@@ -298,7 +298,7 @@ editButtons.forEach(btn => {
 
 ### Step 7: Document Findings
 
-Update the service's status file with:
+Record these findings in the service adapter documentation.
 
 - Discovered selectors
 - Extraction pattern

@@ -45,6 +45,11 @@ pub struct InferenceReply {
     /// counted under (`unscripted` when unset).
     #[serde(default)]
     pub account: Option<String>,
+    /// The response body, replacing the endpoint's own (a message for a
+    /// `200`, the fixture's rate-limit error for a `429`): a provider error
+    /// a test scripts verbatim, such as Anthropic's organization refusal.
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
 }
 
 impl InferenceReply {
@@ -54,6 +59,7 @@ impl InferenceReply {
             status: 200,
             headers,
             account: None,
+            body: None,
         }
     }
 
@@ -63,6 +69,17 @@ impl InferenceReply {
             status: 429,
             headers,
             account: None,
+            body: None,
+        }
+    }
+
+    /// An error answer: `status` with `body`, and no headers.
+    pub fn error(status: u16, body: serde_json::Value) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            account: None,
+            body: Some(body),
         }
     }
 
@@ -281,7 +298,9 @@ pub(crate) async fn anthropic_messages(
             }
         }
     }
-    let body = if reply.status == 429 {
+    let body = if let Some(body) = reply.body.clone() {
+        body
+    } else if reply.status == 429 {
         serde_json::json!({
             "type": "error",
             "error": {"type": "rate_limit_error", "message": "Fixture rate limit reached."}

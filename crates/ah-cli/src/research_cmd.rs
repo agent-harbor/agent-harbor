@@ -717,6 +717,7 @@ impl DiscoverArgs {
             // `ah research` always starts fresh conversations.
             continue_session: false,
             session: None,
+            attach: None,
             timeout: self.timeout,
             stream: self.stream,
             no_stream: self.no_stream,

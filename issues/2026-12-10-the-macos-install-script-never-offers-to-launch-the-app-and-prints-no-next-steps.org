@@ -1,0 +1,88 @@
+#+TITLE: The macOS install script never offers to launch the app and prints no next steps
+# cspell:ignore launchdaemon
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =install/install.sh= (=main=, =print_completion_message=), =install/install-native.sh= (=install_macos=)
+  :spec: =specs/Packaging.md= § Install Script Specification → Native Installation Flow → macOS (DMG/App Bundle), steps 12, 13a and 13b; § Packaging-Specific Requirements, "Install Scripts"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  After =install_macos= returns (install/install-native.sh:163-324@421bab188),
+  =main= calls =print_completion_message "$(detect_os)"=
+  (install/install.sh:310@421bab188). For macOS that function prints one line
+  and returns (install/install.sh:327-330@421bab188):
+
+  #+begin_src bash
+  if [[ "$family" == "darwin" ]]; then
+    info "Agent Harbor installed. Run 'ah --help' to get started."
+    return 0
+  fi
+  #+end_src
+
+  There is no completion box, no "Launch Agent Harbor now? [Y/n]" prompt, no
+  =open -a "Agent Harbor"=, and no next steps (Finder, Spotlight, =ah onboard=,
+  =ah tui=). =git grep -n 'open -a' 421bab188 -- install/= finds nothing. The
+  only prompt in the macOS route is "Open System Settings now? [y/N]" for the
+  FSKit extension (install/install-native.sh:317-323@421bab188).
+
+* Expected
+
+  specs/Packaging.md:4005-4045@421bab188, step 12 "Prompt to launch GUI app":
+  a completion box naming =/Applications/Agent Harbor.app= and
+  =/usr/local/bin/ah=, then "Launch Agent Harbor now? [Y/n]:", default Yes,
+  accepting =Y=, =y=, =yes=, =YES= or Enter for yes and =N=, =n=, =no=, =NO= for
+  no, re-prompting on anything else. 13a: "Execute: =open -a "Agent Harbor"= -
+  Print: "Opening Agent Harbor..."". 13b: print where to launch it from and
+  "Or run CLI onboarding wizard: ah onboard ... Then launch TUI dashboard: ah
+  tui ... For help: ah --help".
+
+  specs/Packaging.md:3632@421bab188 (Packaging-Specific Requirements, Install
+  Scripts): "macOS: Prompts to launch GUI app after installation".
+
+  The spec does not say what the prompt does with =--yes= or with no
+  terminal; the fix needs that decided (probably: no prompt, no launch, print
+  13b).
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188b; nothing was built or run. Read with
+  =git show 421bab188:install/install.sh= and =install/install-native.sh=.
+
+* Related
+
+  - =issues/2026-12-10-the-macos-install-script-does-not-install-the-snapshot-daemons-launchdaemon.org=
+    (step 7; the box's "The daemon has been installed and is running" depends on it)
+  - =issues/2026-11-19-packaging-md-says-usr-local-bin-ah-is-not-a-symlink-but-the-macos-installer-symlinks-it.org= (step 9)
+  - =milestones/Packaging.plan.org= M27 (marked completed)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: the test idea recorded with
+  the finding. In =tests/install-script-intel-macos-test= (faked Apple
+  Silicon, faked =hdiutil=, =brew= and =open=), run the bundle with a
+  terminal and answer Enter; expect =open -a "Agent Harbor"= recorded and
+  the step 12 box on stdout. Today the run ends with the one =[INFO]= line
+  and records no =open=. Further assertions, one per claim:
+
+  - answering =n= records no =open= and prints the 13b next steps
+    (Finder, Spotlight, =ah onboard=, =ah tui=, =ah --help=);
+  - an answer outside the accepted set (for example =maybe=) re-prompts;
+  - the completion box names =/Applications/Agent Harbor.app= and
+    =/usr/local/bin/ah=.
+
+  Control: the same harness on the Linux route (a faked Debian host) still
+  ends with its existing completion message and never runs =open=; and the
+  macOS route still prompts "Open System Settings now? [y/N]" for the FSKit
+  extension, as today. The =--yes= and no-terminal behaviour is to be
+  decided first (see * Expected) and then asserted the same way. Bash
+  harness on Linux CI with the machine faked as a Mac; exact output match
+  on the prompt line.

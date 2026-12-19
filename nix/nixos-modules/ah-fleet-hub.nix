@@ -646,11 +646,14 @@ let
   # environment.
   #
   # The server accepts a key file only if this unit's user owns it and its mode
-  # is 0600 or stricter (read_private_key_file in ah-rest-server). A
-  # LoadCredential= file is neither: systemd makes it root-owned, and grants the
-  # unit's user read access through an ACL whose mask shows as mode 0440. So
-  # each key is copied, by this script running as the unit's user, into the
-  # unit's 0700 RuntimeDirectory, where the copy is the user's own and 0600.
+  # is 0600 or stricter (read_private_key_file in ah-rest-server), and holds
+  # each file of the named-key directory (AH_API_KEYS_DIR) to the same rule and
+  # the directory itself to its owner's alone (0700 or stricter), refusing to
+  # start otherwise. A LoadCredential= file is neither: systemd makes it
+  # root-owned, and grants the unit's user read access through an ACL whose
+  # mask shows as mode 0440. So each key is copied, by this script running as
+  # the unit's user, into the unit's 0700 RuntimeDirectory, where the copy is
+  # the user's own and 0600, and the named keys into a 0700 directory there.
   startScript = pkgs.writeShellScript "ah-fleet-hub-start" ''
     set -euo pipefail
     ${lib.optionalString (cfg.apiKeyFile != null) ''
@@ -2019,6 +2022,13 @@ in
       // lib.optionalAttrs cluster { AH_HUB_POSTGRES_URL = clusterPostgresUrl; }
       // lib.optionalAttrs cfg.bootstrap.enable bootstrapEnvironment
       // lib.optionalAttrs (cfg.gatewayUrl != null) { AH_EXECUTOR_GATEWAY_URL = cfg.gatewayUrl; }
+      # The hub answers the public domain it is reached under: its listeners
+      # refuse any other name (SEC-858; specs/REST-Service/API.md § Security
+      # and Tenancy, Host). Under runtime selection the selector writes it to
+      # hub.env instead.
+      // lib.optionalAttrs (!rt && tlsCfg.publicDomain != null) {
+        AH_DAEMON_ALLOWED_HOSTS = tlsCfg.publicDomain;
+      }
       // cfg.environment;
 
       serviceConfig = {
@@ -2032,7 +2042,11 @@ in
         # `-`: absent outside runtime selection. Read at start, after the
         # selection unit finished (`hub.env` carries AH_HUB_POSTGRES_URL for
         # the PostgreSQL choice and is empty otherwise).
-        EnvironmentFile = lib.optional rt "-${selectionDir}/hub.env";
+        # hub.env (runtime selection), and the internal CA's file: the hub
+        # answers the names in its AH_TLS_SANS (SEC-858 host check).
+        EnvironmentFile =
+          lib.optional rt "-${selectionDir}/hub.env"
+          ++ lib.optional (tlsCfg.internalCa.environmentFile != null) "-${tlsCfg.internalCa.environmentFile}";
 
         LoadCredential =
           lib.optional (cfg.apiKeyFile != null) "api-key:${toString cfg.apiKeyFile}"

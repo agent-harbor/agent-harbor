@@ -13,10 +13,10 @@ use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::policy_decision_log::GENESIS_PREV_HASH;
 use ah_local_db::{
     CloudImageIntentStatusStore, CreateLoginRequestParams, Database, DraftRecord, DraftStore,
-    FsSnapshotRecord, FsSnapshotStore, ImageGcReconciliationSource, ImageGcReconciliationStatus,
-    ImageGcReconciliationStore, LoginRequestFilter, LoginRequestStore, LoginStatus,
-    NewSessionSuggestion, NewShareGrant, OrgExecutorPolicy, OrgExecutorPolicyStore, PolicyDecision,
-    PolicyDecisionLogStore, PolicyDecisionOutcome, PoolConfig, ResolvedShareGrant,
+    FleetRemedies, FsSnapshotRecord, FsSnapshotStore, ImageGcReconciliationSource,
+    ImageGcReconciliationStatus, ImageGcReconciliationStore, LoginRequestFilter, LoginRequestStore,
+    LoginStatus, NewSessionSuggestion, NewShareGrant, OrgExecutorPolicy, OrgExecutorPolicyStore,
+    PolicyDecision, PolicyDecisionLogStore, PolicyDecisionOutcome, PoolConfig, ResolvedShareGrant,
     ResourceIntentPlan, ResourceIntentStore, ResourceProvider, SessionSuggestionStore,
     ShareGrantStore, TeamId, TenantContext, TenantId, TenantResourceIntentStore,
     TenantTransactionContext, hash_actor,
@@ -1097,6 +1097,351 @@ impl ExecutorPolicyFixture {
         self.cluster_admin.close().await;
         self.guard.release().await;
     }
+}
+
+/// A Fleet Balance remedy record `n` of `action` (FBAL-M4), offered.
+fn fleet_remedy(n: u8, action: &str) -> ah_rest_api_contract::fleet_remedies::Remedy {
+    use ah_rest_api_contract::fleet_remedies::{
+        Remedy, RemedyAutonomy, RemedyCategory, RemedyId, RemedyOption, RemedyStatus,
+    };
+    let created = chrono::Utc::now();
+    Remedy {
+        id: RemedyId::from_parts(created.timestamp_millis(), [n; 10]),
+        kind: RemedyCategory::of_action(action).expect("catalogue name"),
+        action: action.to_string(),
+        pool: "any".to_string(),
+        condition: "balance:deficit:any:compute".to_string(),
+        options: vec![RemedyOption {
+            effect_sessions: 4.0,
+            time_to_effect_seconds: 600,
+            price: None,
+            detail: serde_json::json!({}),
+        }],
+        autonomy: RemedyAutonomy::Prepare,
+        status: RemedyStatus::Offered,
+        accepted_by: None,
+        accepted_option: None,
+        accepted_at: None,
+        evidence: Vec::new(),
+        created_at: created,
+        updated_at: created,
+        summary: "Get more throughput by testing".to_string(),
+        runs_inline: false,
+        href: None,
+    }
+}
+
+/// FBAL-M4 (Hosted-Tenant-Isolation.md, "a cross-tenant negative test
+/// through the real request login"): the Fleet Balance remedies, their
+/// snoozes and rules (`fleet_remedies`, `fleet_remedy_snoozes`,
+/// `fleet_remedy_rules`) are under the forced tenant floor, and the
+/// server's remedy store (`ah_rest_server::fleet_remedies`) reaches them
+/// through the request login in the organization's signed transaction:
+/// organization A inserts, lists, reads and dismisses its remedy (a snooze
+/// and a rule, then the rule removed), organization B sees and changes none
+/// of it, and an unsigned request reads nothing of any of the three tables.
+#[tokio::test]
+async fn fleet_remedies_use_signed_request_role_transactions() {
+    use ah_rest_api_contract::fleet_remedies::{RemedyQuery, RemedyStatus};
+    use ah_rest_server::fleet_remedies::{self, Dismissal, RemedyError, RemedyEvents};
+
+    let mut log = FailureLog::new("draft-store-request-role-pg", "fleet-remedies");
+    let fixture = executor_policy_fixture("fleetremedies").await;
+    let db = &fixture.request_db;
+    let events = RemedyEvents::default();
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+
+    // The three relations carry the forced floor.
+    for table in [
+        "fleet_remedies",
+        "fleet_remedy_snoozes",
+        "fleet_remedy_rules",
+    ] {
+        let (enabled, forced): (bool, bool) = sqlx::query_as(&format!(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+             WHERE oid = 'public.{table}'::regclass"
+        ))
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("inspect the RLS posture");
+        log.record(format_args!("{table}: enabled={enabled} forced={forced}"));
+        assert!(enabled && forced, "{table} must be ENABLE+FORCE RLS");
+    }
+
+    let of_a = fleet_remedy(1, "compute.rent_managed");
+    let of_b = fleet_remedy(2, "backlog.hunt");
+    fleet_remedies::insert(db, &events, &org_a, &of_a, Some(0))
+        .await
+        .expect("org A inserts its remedy through the request login");
+    fleet_remedies::insert(db, &events, &org_b, &of_b, Some(0))
+        .await
+        .expect("org B inserts its remedy");
+
+    let listed_a = fleet_remedies::list(db, &org_a, &RemedyQuery::default()).await.expect("list A");
+    let listed_b = fleet_remedies::list(db, &org_b, &RemedyQuery::default()).await.expect("list B");
+    log.record(format_args!("listed_a={listed_a:?} listed_b={listed_b:?}"));
+    assert_eq!(
+        listed_a,
+        vec![of_a.clone()],
+        "A lists exactly its own remedy"
+    );
+    assert_eq!(
+        listed_b,
+        vec![of_b.clone()],
+        "B lists exactly its own remedy"
+    );
+    assert_eq!(
+        fleet_remedies::get(db, &org_b, of_a.id.as_str()).await.expect("get as B"),
+        None,
+        "B must not read A's remedy"
+    );
+    let dismissal = Dismissal {
+        snooze: chrono::Duration::hours(24),
+        rule: true,
+        by: "alice".to_string(),
+    };
+    let foreign = fleet_remedies::dismiss(
+        db,
+        &events,
+        &org_b,
+        of_a.id.as_str(),
+        &dismissal,
+        chrono::Utc::now(),
+    )
+    .await;
+    assert!(
+        matches!(foreign, Err(RemedyError::NotFound(_))),
+        "B must not dismiss A's remedy: {foreign:?}"
+    );
+
+    let dismissed = fleet_remedies::dismiss(
+        db,
+        &events,
+        &org_a,
+        of_a.id.as_str(),
+        &dismissal,
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("A dismisses its remedy through the request login");
+    assert_eq!(dismissed.status, RemedyStatus::Dismissed);
+
+    {
+        let mut tx = db.begin_tenant_tx(&org_a).await.expect("A's signed transaction");
+        assert!(
+            FleetRemedies::snoozed_until(tx.as_mut(), &org_a, "any", "compute.rent_managed")
+                .await
+                .expect("A reads its snooze")
+                .is_some()
+        );
+        assert!(
+            FleetRemedies::remove_rule(tx.as_mut(), &org_a, "any", "compute.rent_managed")
+                .await
+                .expect("A removes its rule (DELETE through the request login)")
+        );
+        tx.commit().await.expect("commit A");
+    }
+    {
+        let mut tx = db.begin_tenant_tx(&org_b).await.expect("B's signed transaction");
+        assert_eq!(
+            FleetRemedies::snoozed_until(tx.as_mut(), &org_b, "any", "compute.rent_managed")
+                .await
+                .expect("B reads"),
+            None,
+            "B must not read A's snooze"
+        );
+        // Even naming A's organization, B's signed transaction reaches no
+        // row of it: the database, not the WHERE clause, isolates.
+        assert_eq!(
+            FleetRemedies::find(tx.as_mut(), &org_a, of_a.id.as_str()).await.expect("find"),
+            None,
+            "B's transaction must not read A's row by naming A"
+        );
+        assert!(
+            FleetRemedies::list(tx.as_mut(), &org_a, &Default::default())
+                .await
+                .expect("list")
+                .is_empty()
+        );
+        tx.commit().await.expect("commit B");
+    }
+
+    // Unsigned, the request login reads nothing of the three tables.
+    for table in [
+        "fleet_remedies",
+        "fleet_remedy_snoozes",
+        "fleet_remedy_rules",
+    ] {
+        let unsigned: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(db.pool())
+            .await
+            .expect("unsigned request-login read");
+        log.record(format_args!("unsigned {table}: {unsigned}"));
+        assert_eq!(
+            unsigned, 0,
+            "an unsigned request must read no row of {table}"
+        );
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fleet_remedies")
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("count through the migration identity");
+    assert_eq!(stored, 2, "both remedies are persisted");
+
+    fixture.release().await;
+}
+
+/// FBAL-M4 (Hosted-Tenant-Isolation.md, "a cross-tenant negative test
+/// through the real request login"): the fleet balance history
+/// (`fleet_balance_samples`, `fleet_balance_rollups`, `fleet_balance_waste`)
+/// is under the forced tenant floor, and its store reaches it through the
+/// request login in the organization's signed transaction: organization A
+/// records and reads its samples, rollups and waste, prunes them, organization
+/// B sees and removes none of them, even naming A, and an unsigned request
+/// reads nothing of any of the three tables.
+#[tokio::test]
+async fn fleet_balance_history_uses_signed_request_role_transactions() {
+    use ah_local_db::{BalanceRollupRow, BalanceSampleRow, FleetBalanceHistory, WasteRow};
+
+    let mut log = FailureLog::new("draft-store-request-role-pg", "fleet-balance-history");
+    let fixture = executor_policy_fixture("fleethistory").await;
+    let db = &fixture.request_db;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    const TABLES: [&str; 3] = [
+        "fleet_balance_rollups",
+        "fleet_balance_samples",
+        "fleet_balance_waste",
+    ];
+    for table in TABLES {
+        let (enabled, forced): (bool, bool) = sqlx::query_as(&format!(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+             WHERE oid = 'public.{table}'::regclass"
+        ))
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("inspect the RLS posture");
+        log.record(format_args!("{table}: enabled={enabled} forced={forced}"));
+        assert!(enabled && forced, "{table} must be ENABLE+FORCE RLS");
+    }
+
+    let at = "2026-12-11T10:00:00.000000Z";
+    let sample = BalanceSampleRow {
+        pool: "any".to_string(),
+        at: at.to_string(),
+        document: "{}".to_string(),
+    };
+    let rollup = BalanceRollupRow {
+        pool: "any".to_string(),
+        hour: at.to_string(),
+        samples: 12,
+        document: "{}".to_string(),
+    };
+    let waste = WasteRow {
+        kind: "quota_expired".to_string(),
+        dedupe_key: "claude:a|rolling_5h|1".to_string(),
+        at: at.to_string(),
+        subject: "claude:a".to_string(),
+        amount: 6.0,
+        tag: None,
+    };
+    for org in [&org_a, &org_b] {
+        let mut tx = db.begin_tenant_tx(org).await.expect("signed transaction");
+        assert!(
+            FleetBalanceHistory::insert_sample(tx.as_mut(), org, &sample)
+                .await
+                .expect("insert a sample through the request login")
+        );
+        FleetBalanceHistory::upsert_rollup(tx.as_mut(), org, &rollup)
+            .await
+            .expect("upsert a rollup through the request login");
+        FleetBalanceHistory::upsert_rollup(tx.as_mut(), org, &rollup)
+            .await
+            .expect("replace it (UPDATE through the request login)");
+        assert!(
+            FleetBalanceHistory::record_waste(tx.as_mut(), org, &waste)
+                .await
+                .expect("record waste through the request login")
+        );
+        tx.commit().await.expect("commit");
+    }
+
+    {
+        // B's signed transaction, naming A: nothing of A's is read or removed.
+        let mut tx = db.begin_tenant_tx(&org_b).await.expect("B's signed transaction");
+        let (from, to) = ("0000", "9999");
+        assert!(
+            FleetBalanceHistory::samples(tx.as_mut(), &org_a, "any", from, to)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        assert!(
+            FleetBalanceHistory::rollups(tx.as_mut(), &org_a, "any", "", to)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        assert!(
+            FleetBalanceHistory::waste(tx.as_mut(), &org_a, from, to)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        assert_eq!(
+            FleetBalanceHistory::delete_samples_before(tx.as_mut(), &org_a, to)
+                .await
+                .expect("delete"),
+            0
+        );
+        assert_eq!(
+            FleetBalanceHistory::prune_before(tx.as_mut(), &org_a, to).await.expect("prune"),
+            (0, 0)
+        );
+        tx.commit().await.expect("commit B");
+    }
+    {
+        // A reads its own and prunes it (DELETE through the request login).
+        let mut tx = db.begin_tenant_tx(&org_a).await.expect("A's signed transaction");
+        assert_eq!(
+            FleetBalanceHistory::samples(tx.as_mut(), &org_a, "any", "0000", "9999")
+                .await
+                .expect("read")
+                .len(),
+            1
+        );
+        assert_eq!(
+            FleetBalanceHistory::delete_samples_before(tx.as_mut(), &org_a, "9999")
+                .await
+                .expect("delete own samples"),
+            1
+        );
+        assert_eq!(
+            FleetBalanceHistory::prune_before(tx.as_mut(), &org_a, "9999")
+                .await
+                .expect("prune own"),
+            (1, 1)
+        );
+        tx.commit().await.expect("commit A");
+    }
+
+    for table in TABLES {
+        let unsigned: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(db.pool())
+            .await
+            .expect("unsigned request-login read");
+        log.record(format_args!("unsigned {table}: {unsigned}"));
+        assert_eq!(
+            unsigned, 0,
+            "an unsigned request must read no row of {table}"
+        );
+        let stored: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&fixture.owner)
+            .await
+            .expect("count through the migration identity");
+        assert_eq!(stored, 1, "B's {table} row is untouched");
+    }
+
+    fixture.release().await;
 }
 
 fn decision_for(org_id: &str, actor: &str, allow: bool, decided_at: i64) -> PolicyDecision {

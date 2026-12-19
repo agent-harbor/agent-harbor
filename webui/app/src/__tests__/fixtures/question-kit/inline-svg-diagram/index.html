@@ -1,0 +1,136 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Portable fixture: an inline SVG diagram (specs/Agent-Feedback.md AFB-AREQ7,
+§ The portable subset). It uses every element of the safe vector subset, and
+shows the same diagram as an SVG file and as a data: URL through img, so a
+FastHTML client with its SVG module draws it natively. Used by
+webui/app/src/__tests__/question-kit.test.ts.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cache topology</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <script src="/api/v1/feedback-client.js"></script>
+  </head>
+  <body>
+    <form class="ah-stack">
+      <div>
+        <h2 data-ah-title>Which cache topology should the builders use?</h2>
+        <p class="ah-muted">A shared cache saves about 40 % of cold builds and adds one hop.</p>
+      </div>
+
+      <figure>
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          viewBox="0 0 320 160"
+          preserveAspectRatio="xMidYMid meet"
+          width="320"
+          height="160"
+          role="img"
+          aria-label="Two builders reading one shared cache"
+        >
+          <defs>
+            <clipPath id="frame" clipPathUnits="userSpaceOnUse">
+              <rect x="0" y="0" width="320" height="160" rx="8" ry="8" />
+            </clipPath>
+          </defs>
+          <g clip-path="url(#frame)" class="diagram" transform="translate(0 0)">
+            <rect
+              x="10"
+              y="20"
+              width="80"
+              height="40"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            />
+            <rect
+              x="10"
+              y="100"
+              width="80"
+              height="40"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            />
+            <ellipse
+              cx="240"
+              cy="80"
+              rx="50"
+              ry="30"
+              fill="currentColor"
+              fill-opacity="0.15"
+              stroke="currentColor"
+            />
+            <line
+              x1="90"
+              y1="40"
+              x2="190"
+              y2="70"
+              stroke="currentColor"
+              stroke-dasharray="4 2"
+              stroke-linecap="round"
+            />
+            <polyline
+              points="90,120 140,110 190,90"
+              fill="none"
+              stroke="currentColor"
+              stroke-linejoin="round"
+              stroke-opacity="0.8"
+            />
+            <polygon points="186,66 194,70 186,74" fill="currentColor" />
+            <circle cx="240" cy="80" r="4" fill="currentColor" opacity="0.6" />
+            <path d="M 186 86 L 194 90 L 186 94 Z" fill="currentColor" />
+            <text
+              x="50"
+              y="44"
+              text-anchor="middle"
+              dominant-baseline="middle"
+              font-family="sans-serif"
+              font-size="12"
+              font-weight="600"
+            >
+              builder-a
+            </text>
+            <text x="50" y="124" text-anchor="middle" font-size="12">
+              builder-
+              <tspan dx="1" dy="0" font-weight="700">b</tspan>
+            </text>
+            <text x="240" y="80" text-anchor="middle" font-size="12" aria-hidden="true">cache</text>
+          </g>
+        </svg>
+        <figcaption>The shared cache</figcaption>
+      </figure>
+
+      <div class="ah-grid">
+        <figure>
+          <img src="files/topology-local.svg" alt="Each builder with its own cache" width="160" />
+          <figcaption>Local caches (an SVG file)</figcaption>
+        </figure>
+        <figure>
+          <img
+            src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Ccircle cx='5' cy='5' r='4'/%3E%3C/svg%3E"
+            alt="A dot"
+            width="40"
+          />
+          <figcaption>An inline data: SVG</figcaption>
+        </figure>
+      </div>
+
+      <fieldset>
+        <legend>Topology</legend>
+        <label><input type="radio" name="topology" value="shared" data-ah-required /> Shared</label>
+        <label><input type="radio" name="topology" value="local" /> Local</label>
+      </fieldset>
+
+      <div class="ah-actions">
+        <button type="submit" class="ah-btn-primary" data-ah-submit>Choose</button>
+      </div>
+    </form>
+  </body>
+</html>

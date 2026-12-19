@@ -9,27 +9,41 @@ directory and $HOME. A ``NOPASSWD`` rule that names such a file, keeps part
 of the caller's environment, or lets a general-purpose tool take open
 arguments is therefore a passwordless root shell for all of them. The
 drop-ins this repository generates (scripts/manage-agent-iteration-sudoers.sh,
-scripts/manage-bpf-debug-sudoers.sh; ``render`` prints them) must pass:
+scripts/manage-bpf-debug-sudoers.sh; ``render`` prints them) must pass.
 
-* every ``NOPASSWD`` command is an absolute path under a root-owned system
-  directory or under the installed-copies prefix
-  (/usr/local/libexec/agent-harbor/), and never inside a repository root,
-  a build directory, $HOME, /tmp, /var/tmp or /dev/shm (``--repo-root``,
-  ``--forbid``);
-* no ``Defaults`` entry keeps or sets environment variables (``env_keep``,
-  ``setenv``, ``!env_reset``, ``env_file``, ``env_delete``), and no rule has
-  the ``SETENV`` tag;
-* no ``NOPASSWD`` entry for an interpreter, shell, file reader or writer,
-  tracer or command runner (``GENERAL_PURPOSE``) has open arguments: it must
-  list them literally, or forbid them with ``""``;
-* any other ``NOPASSWD`` command lists its arguments too, except that an
-  installed helper under the prefix may end its literal subcommand with a
-  wildcard (``helper install *``), since it validates the rest itself;
-* no ``NOPASSWD`` entry is ``ALL``, ``sudoedit``, a directory or a wildcard
-  path, and no fragment includes other files.
+The checker does not parse sudoers in general. sudoers(5) has more ways to
+grant root, keep the environment or widen a rule than a partial parser can
+follow (run-as lists with groups, digests, options such as ``CHROOT=`` or
+``TIMEOUT =``, negation, ``Defaults`` in all its spellings, line
+continuations, ``#<uid>`` users), and every form it misread passed. So it
+accepts exactly the shapes the installers generate, and refuses every other
+line:
 
-The parser covers the sudoers grammar these fragments use (aliases, sticky
-tags, escapes, line continuations), not every corner of sudoers(5):
+* blank lines and comment lines (``#`` followed by white space or nothing);
+* ``Cmnd_Alias NAME = CMD, CMD, ...``, each ``CMD`` one of the commands
+  the installers generate, and nothing else (an allowlist, ``INSTALLED_COMMANDS``
+  and ``ARGUMENT_FREE_TOOLS``):
+
+  - ``/usr/local/libexec/agent-harbor/iteration-<id>/ah-iteration-daemon``
+    with exactly ``start``, ``stop`` or ``restart``;
+  - ``/usr/local/libexec/agent-harbor/bpf-debug-<id>/ah-tracefs-kprobe`` with
+    exactly ``list`` or ``pipe``, or ``install``, ``enable``, ``disable`` or
+    ``remove`` followed by a single wildcard the helper validates itself;
+  - ``<root-owned system directory>/dmesg ""``: the one system tool granted,
+    without arguments. Any other tool is refused, whatever its name: a
+    blocklist of dangerous tools misses versioned interpreters
+    (``python3.12``), editor variants (``vim.tiny``) and tools that take a
+    job, a password or commands on stdin (``crontab``, ``at``, ``passwd``,
+    ``openssl``, ``tmux``);
+
+* ``<user> ALL=(root) NOPASSWD: NAME`` with ``NAME`` an alias defined in the
+  same fragment.
+
+Within those lines no ``\\``, ``!``, ``#``, ``:`` (in an alias), ``.`` or
+``..`` path segment, ``//`` or wildcard in a path may appear, and no command
+may sit in a repository root, a build directory, $HOME, /tmp, /var/tmp or
+/dev/shm (``--repo-root``, ``--forbid``). Any line the checker does not
+recognise is refused: it fails closed. Sudoers grammar:
 https://www.sudo.ws/docs/man/sudoers.man/ ("SUDOERS FILE FORMAT").
 
 Usage: check_sudoers_dropins.py [--repo-root DIR]... [--forbid DIR]... FILE...
@@ -42,321 +56,155 @@ import argparse
 import os
 import re
 import sys
-from dataclasses import dataclass, field
 
 INSTALL_PREFIX = "/usr/local/libexec/agent-harbor/"
 
-# Directories a NOPASSWD command may live in. All are root-owned on a sane
+# Directories a NOPASSWD system tool may live in. All are root-owned on a sane
 # host; the installers additionally check ownership when they resolve a tool.
 TRUSTED_COMMAND_DIRS = (
-    INSTALL_PREFIX,
     "/usr/bin/",
     "/usr/sbin/",
     "/bin/",
     "/sbin/",
     "/run/current-system/sw/bin/",
     "/run/wrappers/bin/",
-    "/nix/store/",
 )
 
 ALWAYS_FORBIDDEN_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/")
 
-# Tools that, given open arguments, run other programs, read or write any
-# file, or load kernel programs. Matched on the command's basename.
-GENERAL_PURPOSE = frozenset(
-    """
-    sh bash dash zsh ksh mksh csh tcsh fish busybox env
-    python python2 python3 perl ruby node nodejs deno bun lua php tclsh
-    awk gawk mawk nawk sed ed ex vi vim nvim view emacs nano less more most man pager
-    git make cmake ninja cargo gdb lldb strace ltrace valgrind
-    perf bpftrace bpftool trace-cmd bcc stap
-    systemd-run systemctl nsenter unshare chroot setpriv runuser su sudo doas pkexec
-    nice ionice timeout nohup xargs find tar cpio zip unzip rsync scp ssh
-    script expect flock watch stdbuf taskset chrt prlimit choom
-    cat tac head tail ls dir stat od xxd hexdump strings base64 base32 nl cut
-    sort uniq grep egrep fgrep rg dmesg journalctl file diff cmp dd
-    cp mv install tee ln chmod chown chgrp rm rmdir mkdir touch truncate mount umount
-    """.split()
+# The installed helpers a NOPASSWD rule may name, as (install directory
+# prefix, file name) -> {subcommand: whether a final `*` follows}. Exactly the
+# commands scripts/manage-agent-iteration-sudoers.sh and
+# scripts/manage-bpf-debug-sudoers.sh generate.
+INSTALLED_COMMANDS = {
+    ("iteration-", "ah-iteration-daemon"): {"start": False, "stop": False, "restart": False},
+    ("bpf-debug-", "ah-tracefs-kprobe"): {
+        "list": False,
+        "pipe": False,
+        "install": True,
+        "enable": True,
+        "disable": True,
+        "remove": True,
+    },
+}
+
+# The system tools a NOPASSWD rule may name, each only with `""` (no
+# arguments). An allowlist: see the module documentation.
+ARGUMENT_FREE_TOOLS = frozenset({"dmesg"})
+
+WORD = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+COMMENT = re.compile(r"[ \t]*#(?:[ \t].*)?")
+CMND_ALIAS = re.compile(r"Cmnd_Alias[ \t]+(?P<name>[A-Z][A-Z0-9_]*)[ \t]*=[ \t]*(?P<body>.+)")
+RULE = re.compile(
+    rf"(?P<user>{WORD})[ \t]+ALL[ \t]*=[ \t]*\(root\)[ \t]*NOPASSWD:[ \t]*(?P<alias>[A-Z][A-Z0-9_]*)[ \t]*"
 )
-
-ENV_DEFAULTS = re.compile(r"(^|[\s,!])(env_keep|setenv|env_reset|env_file|env_delete)\b")
-TAG = re.compile(
-    r"^(NOPASSWD|PASSWD|SETENV|NOSETENV|NOEXEC|EXEC|FOLLOW|NOFOLLOW|"
-    r"LOG_INPUT|NOLOG_INPUT|LOG_OUTPUT|NOLOG_OUTPUT|MAIL|NOMAIL|INTERCEPT|NOINTERCEPT)\s*:\s*"
+INSTALLED = re.compile(
+    rf"{re.escape(INSTALL_PREFIX)}(?P<dir>{WORD})/(?P<file>{WORD})"
+    r"[ \t]+(?P<sub>[a-z][a-z0-9-]*)(?P<wild>[ \t]+\*)?"
 )
-OPTION = re.compile(r"^(ROLE|TYPE|PRIVS|LIMITPRIVS|NOTBEFORE|NOTAFTER|TIMEOUT|CWD|CHROOT|APPARMOR_PROFILE)=\S+\s*")
-ALIAS_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
-
-
-@dataclass
-class Command:
-    """One command of a rule: its path and argument specification."""
-
-    text: str
-    path: str
-    # None: no argument list (any arguments allowed); []: `""` (none allowed).
-    args: list[str] | None
-    negated: bool = False
-
-
-@dataclass
-class Fragment:
-    """What the checks need from one sudoers fragment."""
-
-    cmnd_aliases: dict[str, list[str]] = field(default_factory=dict)
-    # (line number, command text, effective NOPASSWD, SETENV)
-    rule_commands: list[tuple[int, str, bool, bool]] = field(default_factory=list)
-    problems: list[tuple[int, str]] = field(default_factory=list)
-
-
-def logical_lines(text: str):
-    """Yield (first line number, line) with comments removed and `\\` continuations joined."""
-    buf, start = "", 0
-    for number, raw in enumerate(text.splitlines(), 1):
-        line = strip_comment(raw)
-        if not buf:
-            start = number
-        if line.endswith("\\") and not line.endswith("\\\\"):
-            buf += line[:-1] + " "
-            continue
-        buf += line
-        if buf.strip():
-            yield start, buf.strip()
-        buf = ""
-    if buf.strip():
-        yield start, buf.strip()
-
-
-def strip_comment(line: str) -> str:
-    """Drop a `#` comment; keep `#include`/`#includedir` lines and `#<uid>` user ids."""
-    stripped = line.lstrip()
-    if stripped.startswith("#include"):
-        return line
-    lead = len(line) - len(stripped)
-    escaped = False
-    for i, ch in enumerate(line):
-        if escaped:
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
-            if i == lead and line[i + 1 : i + 2].isdigit():
-                continue  # `#1000 ALL=...`: a uid, not a comment
-            return line[:i]
-    return line
-
-
-def split_unescaped(text: str, sep: str) -> list[str]:
-    """Split on `sep` where it is neither backslash-escaped nor inside double quotes."""
-    parts, cur, escaped, quoted = [], "", False, False
-    for ch in text:
-        if escaped:
-            cur += "\\" + ch
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == '"':
-            quoted = not quoted
-            cur += ch
-        elif ch == sep and not quoted:
-            parts.append(cur)
-            cur = ""
-        else:
-            cur += ch
-    parts.append(cur + ("\\" if escaped else ""))
-    return parts
-
-
-def unescape(word: str) -> str:
-    return re.sub(r"\\(.)", r"\1", word)
-
-
-def parse_command(text: str) -> Command:
-    text = text.strip()
-    negated = False
-    while text.startswith("!"):
-        negated = not negated
-        text = text[1:].lstrip()
-    # The path ends at the first unescaped white space.
-    match = re.match(r"((?:\\.|[^\s\\])+)\s*(.*)$", text)
-    if not match:
-        return Command(text, "", None, negated)
-    path, rest = unescape(match.group(1)), match.group(2).strip()
-    if rest == "":
-        args = None
-    elif rest == '""':
-        args = []
-    else:
-        args = [unescape(a) for a in re.findall(r'(?:\\.|[^\s\\])+', rest)]
-    return Command(text, path, args, negated)
-
-
-def parse_fragment(text: str) -> Fragment:
-    frag = Fragment()
-    for number, line in logical_lines(text):
-        if re.match(r"^(@include|#include)", line):
-            frag.problems.append((number, f"includes another file: {line}"))
-            continue
-        defaults = re.match(r"^Defaults([:@>!]\S+)?\s+(.*)$", line)
-        if defaults:
-            if ENV_DEFAULTS.search(defaults.group(2)):
-                frag.problems.append(
-                    (number, f"keeps, sets or stops resetting environment variables: {line}")
-                )
-            continue
-        alias = re.match(r"^(Cmnd_Alias|Cmd_Alias|User_Alias|Runas_Alias|Host_Alias)\s+(.*)$", line)
-        if alias:
-            if alias.group(1) in ("Cmnd_Alias", "Cmd_Alias"):
-                for definition in split_unescaped(alias.group(2), ":"):
-                    name, _, value = definition.partition("=")
-                    frag.cmnd_aliases[name.strip()] = [
-                        c.strip() for c in split_unescaped(value, ",") if c.strip()
-                    ]
-            continue
-        parse_user_spec(frag, number, line)
-    return frag
-
-
-TAG_NAMES = frozenset(
-    "NOPASSWD PASSWD SETENV NOSETENV NOEXEC EXEC FOLLOW NOFOLLOW LOG_INPUT NOLOG_INPUT "
-    "LOG_OUTPUT NOLOG_OUTPUT MAIL NOMAIL INTERCEPT NOINTERCEPT".split()
-)
-
-
-def spec_items(rest: str) -> list[tuple[str, int]]:
-    """Split `cmnd_spec, ... : hosts = cmnd_spec, ...` into (item, section index).
-
-    An unescaped `:` after a tag name (`NOPASSWD:`) belongs to the item; any
-    other unescaped `:` starts a new host section, whose `hosts =` is skipped.
-    """
-    items, cur, section = [], "", 0
-    escaped = skipping_hosts = False
-    for ch in rest:
-        if escaped:
-            cur += "\\" + ch
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif skipping_hosts:
-            skipping_hosts = ch != "="
-        elif ch == ",":
-            items.append((cur, section))
-            cur = ""
-        elif ch == ":":
-            words = re.split(r"[\s()]+", cur.strip())
-            if words and words[-1] in TAG_NAMES:
-                cur += ":"
-            else:
-                items.append((cur, section))
-                cur, section, skipping_hosts = "", section + 1, True
-        else:
-            cur += ch
-    items.append((cur, section))
-    return [(item.strip(), sec) for item, sec in items if item.strip()]
-
-
-def parse_user_spec(frag: Fragment, number: int, line: str) -> None:
-    """`users hosts = (runas) TAGS: cmnd, cmnd : hosts = ...`; tags are sticky per section."""
-    _head, sep, rest = line.partition("=")
-    if not sep:
-        frag.problems.append((number, f"unrecognised line: {line}"))
-        return
-    nopasswd = setenv = False
-    current = 0
-    for item, section in spec_items(rest):
-        if section != current:
-            nopasswd = setenv = False
-            current = section
-        item = re.sub(r"^\([^)]*\)\s*", "", item)  # runas list
-        while True:
-            tag = TAG.match(item)
-            option = OPTION.match(item)
-            if tag:
-                name = tag.group(1)
-                if name == "NOPASSWD":
-                    nopasswd = True
-                elif name == "PASSWD":
-                    nopasswd = False
-                elif name == "SETENV":
-                    setenv = True
-                elif name == "NOSETENV":
-                    setenv = False
-                item = item[tag.end() :]
-            elif option:
-                item = item[option.end() :]
-            else:
-                break
-        frag.rule_commands.append((number, item.strip(), nopasswd, setenv))
+SYSTEM_TOOL = re.compile(r'(?P<path>/\S+)[ \t]+""')
 
 
 def under(path: str, prefixes) -> bool:
     return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in prefixes)
 
 
-def check_command(cmd: Command, forbidden: list[str]) -> list[str]:
-    """Reasons a NOPASSWD command is refused; empty when it passes."""
-    path = cmd.path
-    if path in ("ALL", "sudoedit") or path.startswith("sudoedit"):
-        return [f"grants {path}"]
-    if not path.startswith("/"):
-        return [f"is not an absolute path: {cmd.text}"]
-    if path.endswith("/") or re.search(r"[*?\[\]]", path) or path.startswith("^"):
-        return [f"names a directory or a wildcard path: {cmd.text}"]
-    reasons = []
+def path_reasons(path: str, forbidden: list[str]) -> list[str]:
+    """Reasons a command path is refused, whatever its directory."""
+    segments = path.split("/")[1:]
+    if not path.startswith("/") or any(seg in ("", ".", "..") for seg in segments):
+        return [f"is not a normalized absolute path (no '.', '..' or '//'): {path}"]
+    if re.search(r"[*?\[\]^$]", path):
+        return [f"names a wildcard or regular-expression path: {path}"]
     if under(path, forbidden) or under(path, ALWAYS_FORBIDDEN_DIRS):
-        reasons.append(f"points into a directory the developer can write: {cmd.text}")
-    elif not under(path, TRUSTED_COMMAND_DIRS):
-        reasons.append(
-            f"is outside the root-owned command directories ({', '.join(TRUSTED_COMMAND_DIRS)}): {cmd.text}"
-        )
-    base = os.path.basename(path)
-    wild = cmd.args is not None and any(re.search(r"[*?\[\]]", a) or a.startswith("^") for a in cmd.args)
-    if base in GENERAL_PURPOSE and not under(path, (INSTALL_PREFIX,)):
-        if cmd.args is None or wild:
-            reasons.append(f"lets a general-purpose tool ({base}) take open arguments: {cmd.text}")
-    elif under(path, (INSTALL_PREFIX,)):
-        if cmd.args is None:
-            reasons.append(f"lists no arguments for an installed helper: {cmd.text}")
-        elif cmd.args and re.search(r"[*?\[\]]", cmd.args[0]):
-            reasons.append(f"has no literal subcommand before its wildcard: {cmd.text}")
-    elif cmd.args is None or wild:
-        reasons.append(f"has open arguments: {cmd.text}")
-    if cmd.args:
-        for arg in cmd.args:
-            if arg.startswith("/") and (under(arg, forbidden) or under(arg, ALWAYS_FORBIDDEN_DIRS)):
-                reasons.append(f"passes a path the developer can write ({arg}): {cmd.text}")
-    return reasons
+        return [f"points into a directory the developer can write: {path}"]
+    return []
 
 
-def expand(frag: Fragment, text: str, seen=()) -> list[str]:
-    name = text.lstrip("!").strip()
-    if ALIAS_NAME.match(name) and name != "ALL":
-        if name in seen or name not in frag.cmnd_aliases:
-            return [text]
-        out = []
-        for member in frag.cmnd_aliases[name]:
-            out.extend(expand(frag, member, seen + (name,)))
-        return out
-    return [text]
+def check_member(member: str, forbidden: list[str]) -> list[str]:
+    """Reasons one Cmnd_Alias member is refused; empty when it passes."""
+    installed = INSTALLED.fullmatch(member)
+    if installed:
+        reasons = path_reasons(member.split()[0], forbidden)
+        if reasons:
+            return reasons
+        directory, name, sub = installed.group("dir"), installed.group("file"), installed.group("sub")
+        for (dir_prefix, file_name), subcommands in INSTALLED_COMMANDS.items():
+            if name == file_name and directory.startswith(dir_prefix) and len(directory) > len(dir_prefix):
+                if sub in subcommands and subcommands[sub] == bool(installed.group("wild")):
+                    return []
+                break
+        return [f"is not one of the installed commands the installers generate: {member}"]
+    tool = SYSTEM_TOOL.fullmatch(member)
+    if not tool:
+        return [
+            "is neither an installed helper with one literal subcommand "
+            f"({INSTALL_PREFIX}<dir>/<file> <subcommand> [*]) nor a system tool "
+            f'without arguments (<dir>/<tool> ""): {member}'
+        ]
+    path = tool.group("path")
+    reasons = path_reasons(path, forbidden)
+    if reasons:
+        return reasons
+    directory, base = path.rsplit("/", 1)
+    if directory + "/" not in TRUSTED_COMMAND_DIRS or not re.fullmatch(WORD, base):
+        return [f"is not a tool directly in a root-owned command directory ({', '.join(TRUSTED_COMMAND_DIRS)}): {path}"]
+    if base not in ARGUMENT_FREE_TOOLS:
+        return [f"grants a system tool other than {', '.join(sorted(ARGUMENT_FREE_TOOLS))} ({base}): {member}"]
+    return []
 
 
 def check_text(text: str, forbidden: list[str]) -> list[tuple[int, str]]:
-    frag = parse_fragment(text)
-    problems = list(frag.problems)
-    for number, item, nopasswd, setenv in frag.rule_commands:
-        if setenv:
-            problems.append((number, f"SETENV lets the caller pass environment variables: {item}"))
-        if not nopasswd:
+    """Every refused line of a fragment as (line number, reason); empty when it passes."""
+    problems: list[tuple[int, str]] = []
+    aliases: dict[str, int] = {}
+    rules: list[tuple[int, str]] = []
+    # sudoers ends lines at "\n" only; str.splitlines() would also split at
+    # characters sudo reads as part of a line.
+    for number, line in enumerate(text.split("\n"), 1):
+        if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", line):
+            problems.append((number, f"contains a control character: {line!r}"))
             continue
-        for member in expand(frag, item):
-            cmd = parse_command(member)
-            if cmd.negated:
+        if "\\" in line:
+            problems.append((number, f"contains a backslash (an escape or a line continuation): {line}"))
+            continue
+        if COMMENT.fullmatch(line):
+            continue
+        if not line.isascii():
+            problems.append((number, f"contains a non-ASCII character outside a comment: {line}"))
+            continue
+        if line.strip(" \t") == "":
+            continue
+        alias = CMND_ALIAS.fullmatch(line.strip())
+        if alias:
+            name, body = alias.group("name"), alias.group("body")
+            if re.search(r"[!#:=]", body):
+                problems.append((number, f"Cmnd_Alias may not contain '!', '#', ':' or '=' after its name: {line}"))
                 continue
-            if ALIAS_NAME.match(cmd.path) and cmd.path != "ALL":
-                problems.append((number, f"names an undefined command alias: {cmd.path}"))
+            if name in aliases or name == "ALL":
+                problems.append((number, f"defines command alias {name} twice, or as ALL: {line}"))
                 continue
-            for reason in check_command(cmd, forbidden):
-                problems.append((number, f"NOPASSWD {reason}"))
+            aliases[name] = number
+            for member in (m.strip() for m in body.split(",")):
+                for reason in check_member(member, forbidden):
+                    problems.append((number, f"NOPASSWD command {reason}"))
+            continue
+        rule = RULE.fullmatch(line.strip())
+        if rule:
+            if rule.group("user") == "ALL":
+                problems.append((number, f"grants every user: {line}"))
+            rules.append((number, rule.group("alias")))
+            continue
+        problems.append(
+            (
+                number,
+                "is not a line the installers generate (a comment, `Cmnd_Alias NAME = ...` or "
+                f"`<user> ALL=(root) NOPASSWD: NAME`): {line}",
+            )
+        )
+    for number, name in rules:
+        if name not in aliases:
+            problems.append((number, f"names an undefined command alias: {name}"))
     return problems
 
 

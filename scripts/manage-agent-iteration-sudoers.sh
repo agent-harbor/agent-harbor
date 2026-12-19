@@ -29,11 +29,35 @@
 #
 # root:root, directories 0755, and the rule names that wrapper with exactly
 # one fixed argument each: `start`, `stop`, `restart`. The wrapper sets a fixed
-# root PATH, pins this worktree's socket, runtime and log paths, and runs the
-# copies with `--no-build`; sudo's env_reset drops the caller's environment
-# and the rule keeps none of it (no env_keep). Daemon settings
-# (AH_DAEMON_LOG_LEVEL, AGENTHARBORFS_FUSE_PASSTHROUGH, ...) are read from the
-# environment of `enable` and pinned in the wrapper.
+# root PATH, pins this worktree's socket, runtime and log paths and root's
+# state directory, and runs the copies with `--no-build`; sudo's env_reset
+# drops the caller's environment and the rule keeps none of it (no env_keep).
+# Daemon settings (AH_DAEMON_LOG_LEVEL, AGENTHARBORFS_FUSE_PASSTHROUGH, ...)
+# are read from the environment of `enable` and pinned in the wrapper.
+#
+# Root's state stays out of the developer's reach
+# -----------------------------------------------
+# The socket, runtime and log paths are in the developer's own directories,
+# so the copies, running as root, never read, write or signal anything by a
+# path there: the launch records root trusts live in
+#
+#   /run/agentharborfsd-iteration/<workspace-id>/   (root:root 0755)
+#
+# (AH_ITERATION_STATE_DIR, created and checked by the copies), every step on
+# a developer path runs as the developer, and stop signals a recorded PID only
+# while it is a root process running the installed daemon binary. See
+# scripts/lib/recorded-daemon-process.sh and the start/stop scripts.
+#
+# Not yet a security boundary
+# ---------------------------
+# The scripts no longer hand root to the developer, but the root daemon they
+# start still does, through its own socket API, which the developer can reach:
+# a FUSE mount request for any mount point makes it chown that directory
+# (/etc, say) to the requester, and a FUSE runtime directory swapped for a
+# symlink makes it chmod/chown the target. Until the daemon confines mount
+# points and runtime directories in dev mode too, this drop-in still gives
+# every process running as the developer passwordless root; `enable` says so.
+# issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org
 #
 # The cost: a rebuilt daemon reaches the root daemon only after `enable` runs
 # again, with a password (the approval of that build). This matches the
@@ -155,13 +179,60 @@ PINNED_SETTINGS=(
   AGENTHARBORFS_FUSE_BACKSTORE AGENTHARBORFS_HOSTFS_HANDLE_CACHE
 )
 
+# Succeed when DIR is absolute and neither it nor its physical path (as far
+# as it exists) is inside the checkout or $HOME.
+hostfs_root_ok() {
+  local dir="$1" existing physical forbidden path
+  case "$dir" in
+  /*) ;;
+  *) return 1 ;;
+  esac
+  existing="$dir"
+  while [ ! -d "$existing" ]; do
+    existing="${existing%/*}"
+    [ -n "$existing" ] || existing="/"
+  done
+  physical="$(cd -P -- "$existing" && pwd -P)${dir#"$existing"}"
+  for forbidden in "$REPO_ROOT" "${HOME:-}"; do
+    [ -n "$forbidden" ] || continue
+    for path in "$dir" "$physical"; do
+      case "$path/" in
+      "${forbidden%/}"/*) return 1 ;;
+      esac
+    done
+    forbidden="$(cd -P -- "$forbidden" 2>/dev/null && pwd -P)" || continue
+    case "$physical/" in
+    "${forbidden%/}"/*) return 1 ;;
+    esac
+  done
+  return 0
+}
+
 render_wrapper() {
   local root_bash="$1" root_path="$2"
   local fuse_runtime_dir log_dir mount_point hostfs_root name
+  local state_dir
   fuse_runtime_dir="$("$DAEMONCTL" print-fuse-runtime-dir)"
   log_dir="$("$DAEMONCTL" print-log-dir)"
   mount_point="$("$DAEMONCTL" print-mount-point)"
-  hostfs_root="${AGENTHARBORFS_FUSE_HOSTFS_ROOT:-$REPO_ROOT/tmp/agentharborfs-hostfs}"
+  state_dir="$(ah_root_state_dir_for_workspace "$WORKSPACE_ID")"
+  # The hostfs backstore's root is where the root FUSE host keeps the mount's
+  # files. Inside the checkout or $HOME (the default is the checkout's tmp/),
+  # every process running as the developer could change what root serves
+  # there, so `enable` refuses such a root; with any other backstore none is
+  # pinned.
+  hostfs_root=""
+  if [ "${AGENTHARBORFS_FUSE_BACKSTORE:-}" = "hostfs" ]; then
+    hostfs_root="${AGENTHARBORFS_FUSE_HOSTFS_ROOT:-$REPO_ROOT/tmp/agentharborfs-hostfs}"
+    if ! hostfs_root_ok "$hostfs_root"; then
+      echo "ERROR: AGENTHARBORFS_FUSE_HOSTFS_ROOT=$hostfs_root is not an absolute path outside the checkout ($REPO_ROOT) and \$HOME ($HOME)." >&2
+      echo "       Pre-create a directory outside both that you can write, e.g." >&2
+      echo "         sudo install -d -o $USER_NAME -m 0700 /var/lib/agent-harbor-hostfs-$WORKSPACE_ID" >&2
+      echo "       (the root start script creates the hostfs root as you, so it cannot create one there itself)," >&2
+      echo "       set AGENTHARBORFS_FUSE_HOSTFS_ROOT to it and rerun." >&2
+      return 1
+    fi
+  fi
 
   printf '#!%s\n' "$root_bash"
   cat <<'EOF'
@@ -190,10 +261,13 @@ export AGENTHARBORFS_FUSE_HOST_BIN="$INSTALL_DIR/target/release/agentharborfs-fu
 export AGENTHARBORFS_INTERPOSE_DAEMON_BIN="$INSTALL_DIR/target/release/agentharborfs-daemon"
 EOF
   printf 'export AH_ITERATION_SOCKET_PATH=%q\n' "$SOCKET_PATH"
+  printf 'export AH_ITERATION_STATE_DIR=%q\n' "$state_dir"
   printf 'export AGENTHARBORFS_FUSE_RUNTIME_DIR=%q\n' "$fuse_runtime_dir"
   printf 'export AH_FS_SNAPSHOTS_LOG_DIR=%q\n' "$log_dir"
   printf 'export AGENTHARBORFS_FUSE_MOUNT_POINT=%q\n' "$mount_point"
-  printf 'export AGENTHARBORFS_FUSE_HOSTFS_ROOT=%q\n' "$hostfs_root"
+  if [ -n "$hostfs_root" ]; then
+    printf 'export AGENTHARBORFS_FUSE_HOSTFS_ROOT=%q\n' "$hostfs_root"
+  fi
   printf 'export AGENTHARBORFS_REPO_ROOT=%q\n' "$REPO_ROOT"
   for name in "${PINNED_SETTINGS[@]}"; do
     if [ -n "${!name:-}" ]; then
@@ -274,6 +348,11 @@ enable() {
   echo "  sudo $WRAPPER start"
   echo "  sudo $WRAPPER stop"
   echo "  sudo $WRAPPER restart"
+  echo
+  echo "WARNING: this is not yet a security boundary. Until the root daemon confines"
+  echo "         the mount points and runtime directories its socket API accepts, any"
+  echo "         process running as $USER_NAME can still get root through the daemon this"
+  echo "         starts (issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org)."
   echo
   echo "They run the daemon build installed now. After rebuilding the daemon,"
   echo "run 'just enable-agent-iteration-on-daemon' again to install the new build."

@@ -1,0 +1,63 @@
+#+TITLE: The task page's title is still a dropdown trigger at 14 px / 600, where TOP-18 asks for plain 13 px text
+# cspell:ignore haspopup taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-details/SessionBreadcrumbs.tsx= (the title =<button>= and the SessionGraph dropdown)
+  :spec: =specs/Design-System/WebUI/top-bar.md= TOP-18 (§ 2.7 Title), TOP-43 (§ 4 Typography); =specs/WebUI-Task-Details-Page.md= TDP-AREQ18
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The active session's title is a =<button aria-haspopup="true" aria-expanded={isDropdownOpen()}>=
+  whose click calls =toggleNavigator()=
+  (=webui/shared/src/components/task-details/SessionBreadcrumbs.tsx:251-276@70a2eb2cae=). It opens
+  the SessionGraph dropdown panel (=:290= onwards). It has a hover fill
+  (=hover:bg-surface-hover … aria-expanded:bg-brand/15=, =:267=).
+
+  Its text is =text-sm font-semibold text-heading= (14 px / 600, =:264=). The comment above it
+  cites "PageTitleCrumbs: 14 px / 600 in the heading colour, TOP-63", but TOP-63 gives no size.
+
+  The chevron is gone (=:287=) and the hard-coded =text-cyan-300= is gone; those parts of TOP-18
+  pass.
+
+  Severity: medium. The title opens a second session navigator that the spec
+  retired, and its size breaks the bar's one text size.
+
+* Expected
+
+  =specs/Design-System/WebUI/top-bar.md:382-388@70a2eb2cae= (TOP-18): "The branch/session/conversation
+  title as *plain text* at the breadcrumb size (13 px, 500, =--text-primary= or =--text-heading=)
+  … It is *not a dropdown trigger* and has no chevron (TDP-AREQ18; the sessions are the progress
+  popup's Sessions view)."
+
+  =top-bar.md:567-568= (TOP-43): workspace name, title, menu items, search input and completion
+  titles are 13 px, "one value for all of them".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:400-403= (TOP-18: asks the PRD to state the check
+    and whether =SessionBreadcrumbs='s dropdown is retired; spec side only).
+  - =issues/2026-12-10-top-bar-md-still-describes-fixed-defects-as-current.org= (the stale
+    =text-cyan-300= note in TOP-18).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: on =pages-taskdetails--default=, expect the title element to have no
+    =aria-haspopup= and to be a non-interactive element (or a link), with a computed font-size
+    of 13 px and weight 500.

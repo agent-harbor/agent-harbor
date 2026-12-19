@@ -7,9 +7,9 @@
  * Cursor Cloud Adapter
  *
  * Implements cloud-based asynchronous task execution for Cursor's cloud coding agent
- * using browser automation via Playwright. Unlike Jules which has a CLI, Cursor cloud
- * tasks are managed through the web interface at cursor.com/agents, requiring browser
- * automation for programmatic access.
+ * using browser automation via Playwright. Cursor cloud tasks are managed through the
+ * web interface at cursor.com/agents, which has no CLI, so programmatic access
+ * requires browser automation.
  *
  * Browser Automation Strategy:
  * - Uses Playwright for web UI interaction

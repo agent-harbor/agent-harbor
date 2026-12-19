@@ -118,17 +118,15 @@ pub struct DecisionService {
 }
 
 impl DecisionService {
-    /// A service keeping its key files in `dir` (created `0700` if missing).
+    /// A service keeping its key files in `dir`, created owner-only if
+    /// missing. An existing `dir` that is looser than owner-only is refused
+    /// ([`crate::owner_only::is_looser`]), not tightened (APR-AREQ14, SEC-761).
     pub fn new(
         dir: &Path,
         tpm: Box<dyn DecisionTpm>,
         person: Box<dyn PersonCheck>,
     ) -> io::Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        if !dir.is_dir() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        crate::owner_only::create_dir(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             tpm,
@@ -203,12 +201,18 @@ impl DecisionService {
 
     fn load(&self, name: &str) -> Result<StoredDecisionKey, Refusal> {
         let path = self.key_path(name)?;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => Zeroizing::new(text),
+        let text = match read_owner_only(&path) {
+            Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(Refusal::new(
                     RefusalCode::NoDecisionKey,
                     format!("no decision key for front-end {name}"),
+                ));
+            }
+            Err(error) if crate::owner_only::is_looser(&error) => {
+                return Err(Refusal::new(
+                    RefusalCode::InspectionFailed,
+                    format!("the decision key of {name} was not read: {error}"),
                 ));
             }
             Err(error) => {
@@ -277,21 +281,27 @@ fn decode_key(text: &str) -> Option<StoredDecisionKey> {
     ))
 }
 
-/// Write `text` to `path` as a new `0600` file, refusing one that exists:
-/// written to a temporary file in `dir`, then hard-linked into place, which
-/// fails when `path` exists.
+/// Read `path`, refusing it unless it is owner-only
+/// ([`crate::owner_only::open`]).
+pub(crate) fn read_owner_only(path: &Path) -> io::Result<Zeroizing<String>> {
+    use std::io::Read as _;
+    let mut file = crate::owner_only::open(path)?;
+    let mut text = Zeroizing::new(String::new());
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Write `text` to `path` as a new owner-only file, refusing one that
+/// exists: written to a temporary file in `dir`, then hard-linked into
+/// place, which fails when `path` exists. A hard link shares the
+/// temporary file's permissions (Unix mode, Windows DACL).
 pub(crate) fn write_new(dir: &Path, path: &Path, text: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
     let temp = dir.join(format!(".new-{}", hex::encode(nonce)));
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut file = crate::owner_only::create_new(&temp)?;
         file.write_all(text)?;
         file.sync_all()?;
         std::fs::hard_link(&temp, path)

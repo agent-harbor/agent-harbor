@@ -56,6 +56,10 @@ body {
 }
 
 .wizard-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
   margin-bottom: 30px;
 }
 
@@ -103,8 +107,8 @@ body {
   margin-top: 24px;
 }
 
-/* The wizard's buttons: every button of a wizard screen but the theme cards. */
-.wizard-container button:not([data-theme-choice]) {
+/* The wizard's buttons: every button of a wizard screen but the theme cards and the subtle Advanced settings trigger. */
+.wizard-container button:not([data-theme-choice]):not([data-advanced-settings-trigger]) {
   padding: 12px 24px;
   border-radius: 6px;
   border: 1px solid var(--border-interactive);
@@ -116,7 +120,7 @@ body {
   transition: background-color var(--motion-duration-fast) var(--motion-ease-standard);
 }
 
-.wizard-container button:not([data-theme-choice]):disabled {
+.wizard-container button:not([data-theme-choice]):not([data-advanced-settings-trigger]):disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

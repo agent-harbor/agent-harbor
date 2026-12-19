@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import org_records  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-HOSTS = ["nixos-ci-bare-002", "nixos-ci-bare-003"]  # bare-001 ran out of memory on 2026-11-30: no campaign sessions there
+# bare-001 ran out of memory on 2026-11-30: no campaign sessions there. bare-002 is out since 2026-12-05: every `claude`
+# launch there answers "Your organization has disabled Claude subscription access" (93 edit sessions failed in a row).
+HOSTS = ["nixos-ci-bare-003"]
 
 
 COLUMNS = ["slug", "host", "project", "batch", "status"]
@@ -76,12 +78,14 @@ def report_ready(host: str, slug: str) -> bool:
 
 def launch_failed(host: str, slug: str) -> bool:
     """True when the session's window shows a failed launch: `fleet-campaign launch` returns once the tmux window
-    exists, so an agent that could not start (the hub refused it, the session name was held) leaves a dead shell
+    exists, so an agent that could not start (the hub refused it, the session name was held, `claude` was
+    missing from the host's PATH) leaves a dead shell
     that would otherwise count as running for ever."""
     out = subprocess.run(["ssh", "-o", "BatchMode=yes", host,
-                          f"tmux capture-pane -p -t 'ai:confirm-{slug}@spec-review' 2>/dev/null | tail -12"],
+                          f"tmux capture-pane -p -t 'confirm-{slug}@spec-review' 2>/dev/null | grep -v '^[[:space:]]*$' | tail -12"],
                          capture_output=True, text=True).stdout
-    return "launch failed" in out or "is held by live session" in out
+    return any(m in out for m in ("launch failed", "is held by live session", "Agent binary not found",
+                                  "has disabled Claude subscription access"))
 
 
 def run(a) -> None:

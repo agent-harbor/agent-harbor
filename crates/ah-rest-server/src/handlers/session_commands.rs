@@ -22,13 +22,17 @@
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::error::ServerError;
-use crate::handlers::sessions::require_tenant_session;
+use crate::handlers::sessions::{
+    TerminalWsQuery, attach_grants_for_role, gate_attach_permission, require_tenant_session,
+    resolve_auto_mode, terminal_hello,
+};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 
@@ -117,6 +121,76 @@ pub async fn stream_pty(
     platform::stream_pty(&session_id, command_id).await
 }
 
+/// `GET /api/v1/sessions/{id}/subprocesses`: list live backgrounded / taken-over
+/// subprocesses managed by the session's Anti-Halting Monitor.
+pub async fn list_subprocesses(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Some(response) = refuse_session(&state, &tenant_ctx, &session_id).await {
+        return response;
+    }
+    platform::list_subprocesses(&session_id).await
+}
+
+/// `GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal`: bidirectional
+/// WebSocket terminal attached to a backgrounded interactive subprocess PTY.
+///
+/// Reuses the exact JSON (`hello` / `pty` / `resize` / `exit` / `input`) and
+/// `?framing=binary` (`TaskManagerMessage` length-prefixed SSZ) protocols
+/// spoken by `/api/v1/sessions/{id}/terminal` and `<TerminalPanel>`.
+pub async fn stream_subprocess_terminal(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path((session_id, command_id)): Path<(String, String)>,
+    Query(mut query): Query<TerminalWsQuery>,
+    upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let held = crate::request_activity::hold_upgraded(upgrade_activity);
+    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(session) => session,
+        Err(ServerError::SessionNotFound(_)) => {
+            return refused(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                format!("no session {session_id}"),
+            );
+        }
+        Err(error) => return error.into_response(),
+    };
+
+    let mut read_only_reason = None;
+    if query.is_auto() {
+        let (mode, reason) = resolve_auto_mode(&attach_grants_for_role(principal.role.as_deref()));
+        query.settle_mode(mode);
+        read_only_reason = reason;
+    }
+
+    if let Err(error) =
+        gate_attach_permission(&state, &tenant_ctx, &principal, &session, &query).await
+    {
+        return error.into_response();
+    }
+
+    let can_inject = !query.is_observer();
+    let binary_framing = query.is_binary_framing();
+    let hello = (!binary_framing).then(|| terminal_hello(!can_inject, read_only_reason));
+
+    platform::stream_subprocess_terminal(
+        &session_id,
+        command_id,
+        can_inject,
+        binary_framing,
+        hello,
+        held,
+        ws,
+    )
+    .await
+}
+
 /// The keys of a `…/keys` body, `{"data": "<base64>"}` with 1 to
 /// [`ah_background_proc::MAX_PERSON_KEYS_BYTES`] bytes.
 ///
@@ -148,12 +222,16 @@ mod platform {
 
     use ah_background_proc::control::{self, ControlAnswer, ControlOp, WatchFrame, WatchOutcome};
     use ah_background_proc::{HandoverRefusal, PersonKeys};
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
     use axum::http::StatusCode;
     use axum::response::sse::{Event, KeepAlive, Sse};
     use axum::response::{IntoResponse, Response};
     use base64::Engine as _;
-    use futures::StreamExt as _;
+    use futures::{SinkExt as _, StreamExt as _};
     use serde_json::json;
+
+    use crate::handlers::sessions::{decode_framed, framed_bytes, greet};
 
     use super::refused;
 
@@ -389,13 +467,325 @@ mod platform {
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
             .into_response()
     }
+
+    pub(super) async fn list_subprocesses(session_id: &str) -> Response {
+        let answer = match ask(session_id, ControlOp::ListBackground {}).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                return axum::Json(json!({
+                    "sessionId": session_id,
+                    "recorderAvailable": false,
+                    "subprocesses": [],
+                }))
+                .into_response();
+            }
+        };
+        match answer {
+            ControlAnswer::Background {
+                session_id,
+                processes,
+            } => {
+                let items: Vec<serde_json::Value> = processes
+                    .into_iter()
+                    .map(|p| {
+                        let enc_sid = urlencoding::encode(&session_id);
+                        let enc_cmd = urlencoding::encode(&p.id);
+                        json!({
+                            "id": p.id,
+                            "command": p.command,
+                            "pid": p.pid,
+                            "takenOver": p.taken_over,
+                            "hasTerminal": p.has_terminal,
+                            "ageSecs": p.age_secs,
+                            "autoTerminateInSecs": p.auto_terminate_in_secs,
+                            "status": p.status,
+                            "withPersonSinceMs": p.with_person_since_ms,
+                            "terminalWsPath": format!("/api/v1/sessions/{enc_sid}/subprocesses/{enc_cmd}/terminal"),
+                            "ptySsePath": format!("/api/v1/sessions/{enc_sid}/commands/{enc_cmd}/pty"),
+                        })
+                    })
+                    .collect();
+                axum::Json(json!({
+                    "sessionId": session_id,
+                    "recorderAvailable": true,
+                    "subprocesses": items,
+                }))
+                .into_response()
+            }
+            other => refusal(session_id, other),
+        }
+    }
+
+    pub(super) async fn stream_subprocess_terminal(
+        session_id: &str,
+        command_id: String,
+        can_inject: bool,
+        binary_framing: bool,
+        hello: Option<WsMessage>,
+        held: Option<crate::request_activity::ActivityToken>,
+        ws: WebSocketUpgrade,
+    ) -> Response {
+        let Some(socket) = control::socket_path(session_id) else {
+            return unreachable(session_id, NO_SOCKET);
+        };
+        let watch_socket = socket.clone();
+        let watch_cmd = command_id.clone();
+        let opened =
+            tokio::task::spawn_blocking(move || control::watch(&watch_socket, &watch_cmd)).await;
+        let (resolved_id, cols, rows, screen, frames) = match opened {
+            Ok(Ok(WatchOutcome::Watching {
+                id,
+                cols,
+                rows,
+                screen,
+                frames,
+            })) => (id, cols, rows, screen, frames),
+            Ok(Ok(WatchOutcome::Refused(answer))) => return refusal(session_id, answer),
+            Ok(Err(error)) => return unreachable(session_id, error),
+            Err(error) => return unreachable(session_id, error),
+        };
+        let sid = session_id.to_string();
+        ws.on_upgrade(move |mut ws_socket| async move {
+            let _held = held;
+            if !greet(&mut ws_socket, &hello).await {
+                return;
+            }
+            relay_subprocess_ws(
+                ws_socket,
+                socket,
+                sid,
+                resolved_id,
+                cols,
+                rows,
+                screen,
+                frames,
+                can_inject,
+                binary_framing,
+            )
+            .await;
+        })
+        .into_response()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_subprocess_ws(
+        socket: WebSocket,
+        control_socket: std::path::PathBuf,
+        session_id: String,
+        command_id: String,
+        cols: u16,
+        rows: u16,
+        screen: Vec<u8>,
+        mut frames: control::WatchFrames,
+        can_inject: bool,
+        binary_framing: bool,
+    ) {
+        let (mut ws_tx, mut ws_rx) = socket.split();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WsMessage>(RELAY_QUEUE);
+
+        // Initial grid + current vt100 screen repaint so late/reconnecting
+        // operators immediately see the live prompt.
+        let initial_frames: Vec<WsMessage> = if binary_framing {
+            let mut list = vec![WsMessage::Binary(framed_bytes(
+                &TaskManagerMessage::PtyResize((cols, rows)),
+            ))];
+            if !screen.is_empty() {
+                list.push(WsMessage::Binary(framed_bytes(
+                    &TaskManagerMessage::PtyData(screen),
+                )));
+            }
+            list
+        } else {
+            let mut list = vec![WsMessage::Text(
+                json!({ "type": "resize", "cols": cols, "rows": rows }).to_string(),
+            )];
+            if !screen.is_empty() {
+                list.push(WsMessage::Text(
+                    json!({
+                        "type": "pty",
+                        "encoding": "base64",
+                        "data": base64::engine::general_purpose::STANDARD.encode(&screen),
+                        "snapshot": true,
+                    })
+                    .to_string(),
+                ));
+            }
+            list
+        };
+        for frame in initial_frames {
+            if ws_tx.send(frame).await.is_err() {
+                return;
+            }
+        }
+
+        // Pump blocking Unix-socket watch frames onto the async channel.
+        let pump_tx = out_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            while let Some(Ok(frame)) = frames.next_frame() {
+                let msg = match frame {
+                    WatchFrame::Output { data } => {
+                        if binary_framing {
+                            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&data)
+                            else {
+                                continue;
+                            };
+                            WsMessage::Binary(framed_bytes(&TaskManagerMessage::PtyData(raw)))
+                        } else {
+                            WsMessage::Text(
+                                json!({
+                                    "type": "pty",
+                                    "encoding": "base64",
+                                    "data": data,
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    WatchFrame::KeepAlive {} => {
+                        if pump_tx.is_closed() {
+                            return;
+                        }
+                        continue;
+                    }
+                    WatchFrame::Ended {} => {
+                        let end_msg = if binary_framing {
+                            WsMessage::Binary(framed_bytes(&TaskManagerMessage::PtyExit(0)))
+                        } else {
+                            WsMessage::Text(json!({ "type": "exit", "code": 0 }).to_string())
+                        };
+                        let _ = pump_tx.blocking_send(end_msg);
+                        return;
+                    }
+                };
+                if pump_tx.blocking_send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        drop(out_tx);
+
+        let outbound = async move {
+            while let Some(msg) = out_rx.recv().await {
+                if ws_tx.send(msg).await.is_err() {
+                    return;
+                }
+            }
+        };
+
+        let inbound_cmd = command_id.clone();
+        let inbound = async move {
+            while let Some(Ok(message)) = ws_rx.next().await {
+                match message {
+                    WsMessage::Close(_) => return,
+                    WsMessage::Binary(bytes) if binary_framing => {
+                        if !can_inject {
+                            continue;
+                        }
+                        let Some(msg) = decode_framed(&bytes) else {
+                            continue;
+                        };
+                        match msg {
+                            TaskManagerMessage::InjectInput(data)
+                            | TaskManagerMessage::PtyData(data) => {
+                                forward_subprocess_input(&control_socket, &inbound_cmd, data).await;
+                            }
+                            TaskManagerMessage::PtyResize((c, r)) => {
+                                forward_subprocess_resize(&control_socket, &inbound_cmd, c, r)
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    WsMessage::Binary(bytes) => {
+                        if can_inject && !bytes.is_empty() {
+                            forward_subprocess_input(&control_socket, &inbound_cmd, bytes).await;
+                        }
+                    }
+                    WsMessage::Text(text) if !binary_framing => {
+                        if !can_inject {
+                            continue;
+                        }
+                        handle_subprocess_ws_text(&control_socket, &inbound_cmd, &text).await;
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = outbound => {}
+            _ = inbound => {}
+        }
+        tracing::debug!(
+            component = "ah-rest-server",
+            operation = "subprocess_terminal_ws",
+            session_id = %session_id,
+            command_id = %command_id,
+            "subprocess terminal WebSocket closed"
+        );
+    }
+
+    async fn forward_subprocess_input(socket: &std::path::Path, command_id: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() || bytes.len() > ah_background_proc::MAX_PERSON_KEYS_BYTES {
+            return;
+        }
+        let keys = PersonKeys::new(bytes);
+        let sock = socket.to_path_buf();
+        let id = command_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            control::request(&sock, ControlOp::TerminalInput { id, keys })
+        })
+        .await;
+    }
+
+    async fn forward_subprocess_resize(
+        socket: &std::path::Path,
+        command_id: &str,
+        cols: u16,
+        rows: u16,
+    ) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let sock = socket.to_path_buf();
+        let id = command_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            control::request(&sock, ControlOp::ResizeTerminal { id, cols, rows })
+        })
+        .await;
+    }
+
+    async fn handle_subprocess_ws_text(socket: &std::path::Path, command_id: &str, text: &str) {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum InboundFrame {
+            Input { data: String },
+            Resize { cols: u16, rows: u16 },
+        }
+        let Ok(frame) = serde_json::from_str::<InboundFrame>(text) else {
+            return;
+        };
+        match frame {
+            InboundFrame::Input { data } => {
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.as_bytes())
+                else {
+                    return;
+                };
+                forward_subprocess_input(socket, command_id, bytes).await;
+            }
+            InboundFrame::Resize { cols, rows } => {
+                forward_subprocess_resize(socket, command_id, cols, rows).await;
+            }
+        }
+    }
 }
 
 #[cfg(not(unix))]
 mod platform {
     use ah_background_proc::PersonKeys;
+    use axum::extract::ws::{Message as WsMessage, WebSocketUpgrade};
     use axum::http::StatusCode;
-    use axum::response::Response;
+    use axum::response::{IntoResponse, Response};
 
     use super::refused;
 
@@ -423,6 +813,27 @@ mod platform {
     }
 
     pub(super) async fn stream_pty(session_id: &str, _: String) -> Response {
+        unsupported(session_id)
+    }
+
+    pub(super) async fn list_subprocesses(session_id: &str) -> Response {
+        axum::Json(serde_json::json!({
+            "sessionId": session_id,
+            "recorderAvailable": false,
+            "subprocesses": [],
+        }))
+        .into_response()
+    }
+
+    pub(super) async fn stream_subprocess_terminal(
+        session_id: &str,
+        _: String,
+        _: bool,
+        _: bool,
+        _: Option<WsMessage>,
+        _: Option<crate::request_activity::ActivityToken>,
+        _: WebSocketUpgrade,
+    ) -> Response {
         unsupported(session_id)
     }
 }

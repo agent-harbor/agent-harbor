@@ -113,6 +113,15 @@ impl RefreshTokenSemantics {
     /// - xAI (`grok login`), goose, Cline and every other provider: rotation
     ///   is documented or not ruled out (`specs/Credential-Automation-Discovery.md`
     ///   D1), so they stay rotating.
+    /// - Meta (Muse Code's Meta-account login): single-holder until measured
+    ///   (`specs/Credential-Automation.md` CRED-AREQ14 and the provider table).
+    ///   Muse 1.4.15 never presents the refresh token; each holder mints its
+    ///   own API key from the shared access token (`POST <mint>/muse-code/key`).
+    ///   Whether a mint on one host revokes the key another host minted is
+    ///   not measured. When that measurement shows it does not, Muse moves to
+    ///   the `Reusable` arm (one line here, plus the spec's table row), and
+    ///   [`crate::muse_login`] logins become shareable. A Meta API key has no
+    ///   refresh token and is a static key either way.
     pub fn of(agent: &AgentSoftware) -> Self {
         match agent {
             // Google OAuth: agy, the Antigravity GUI and the Gemini CLI all
@@ -130,8 +139,10 @@ impl RefreshTokenSemantics {
             | AgentSoftware::CursorCli
             | AgentSoftware::Cursor
             | AgentSoftware::Amp
-            // Muse (Meta login): refresh rotation is not yet ruled out
-            // (specs/3rd-Party-Agents/Muse.md Q4, settled in its campaign's M10).
+            // Muse (Meta-account login): single-holder until a mint on a
+            // second host is shown not to revoke the first host's minted key
+            // (specs/Credential-Automation.md CRED-AREQ14). Flip it to
+            // `Reusable` only with that measurement recorded in the spec.
             | AgentSoftware::Muse
             // ZCode (Z.ai login): whether a refresh rotates the refresh token
             // is unmeasured (specs/3rd-Party-Agents/Zai-ZCode.md § Credentials,
@@ -144,8 +155,7 @@ impl RefreshTokenSemantics {
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => RefreshTokenSemantics::Rotating,
+            | AgentSoftware::CloudCursor => RefreshTokenSemantics::Rotating,
         }
     }
 }
@@ -245,6 +255,26 @@ impl CredentialKind {
             Some(obj) => obj,
             None => return CredentialKind::StaticKey,
         };
+
+        // Muse Code's Meta credential: a Meta API key is a static key; a
+        // Meta-account login is classified by the provider table, whether or
+        // not it carries a refresh token (Muse recognises a login without
+        // one), because a login copied to a second holder mints a second key
+        // from the same access token (`crate::muse_login`).
+        if *agent == AgentSoftware::Muse {
+            match crate::muse_login::shape_of(data) {
+                Some(crate::muse_login::MuseCredentialShape::ApiKey) => {
+                    return CredentialKind::StaticKey;
+                }
+                Some(crate::muse_login::MuseCredentialShape::AccountLogin) => {
+                    return match RefreshTokenSemantics::of(agent) {
+                        RefreshTokenSemantics::Rotating => CredentialKind::RotatingToken,
+                        RefreshTokenSemantics::Reusable => CredentialKind::LongLivedIssuedToken,
+                    };
+                }
+                None => {}
+            }
+        }
 
         // A browser cookie session.
         if obj.contains_key("cookies") || obj.contains_key("session_cookies") {
@@ -719,6 +749,52 @@ mod tests {
         ));
         // The proxy guard stays agent-agnostic: a Google login is refused too.
         assert!(CredentialKind::rotates_on_use(None, &nested));
+    }
+
+    /// SAC-M15 (CRED-AREQ14): a Muse Meta API key is a static key, and a
+    /// Meta-account login is executor-scoped and single-holder whether or
+    /// not it carries a refresh token, until the provider table moves Meta
+    /// to `Reusable`.
+    #[test]
+    fn muse_credentials_follow_the_provider_table() {
+        let muse = AgentSoftware::Muse;
+        let key = serde_json::json!({"api_key": "k"});
+        assert_eq!(
+            CredentialKind::classify(&muse, &key),
+            CredentialKind::StaticKey
+        );
+        assert_eq!(
+            CredentialKind::classify_deep(&muse, &key),
+            CredentialKind::StaticKey
+        );
+        assert!(!crate::held::is_single_holder_login(muse, None, &key));
+        assert_eq!(
+            RefreshTokenSemantics::of(&muse),
+            RefreshTokenSemantics::Rotating
+        );
+        for login in [
+            serde_json::json!({"mechanism": "oauth", "obtained_via": "device_code", "access_token": "a",
+                   "refresh_token": "r", "expires_at": 1000}),
+            serde_json::json!({"mechanism": "oauth", "obtained_via": "device_code", "access_token": "a",
+                   "expires_at": 1000, "api_key": "minted"}),
+        ] {
+            assert_eq!(
+                CredentialKind::classify(&muse, &login),
+                CredentialKind::RotatingToken,
+                "{login}"
+            );
+            assert_eq!(
+                CredentialKind::classify_deep(&muse, &login),
+                CredentialKind::RotatingToken,
+                "{login}"
+            );
+            assert!(
+                crate::held::is_single_holder_login(muse, None, &login),
+                "{login}"
+            );
+            // The proxy cannot hold it: Muse has no held-login shape.
+            assert!(crate::held::HeldLoginShape::of(muse, &login).is_none());
+        }
     }
 
     #[test]

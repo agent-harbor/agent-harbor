@@ -32,10 +32,10 @@
 //!
 //! The operator's own Muse login is never read, copied or refreshed: the only
 //! credential this adapter passes is `META_API_KEY`, in the child environment.
-//! Projecting an account login (`auth.json`) is Agent Harbor's credentials
-//! subsystem's job (campaign M10), behind an explicit operator confirmation,
-//! because a refresh by Agent Harbor may rotate the refresh token the
-//! operator's own session holds.
+//! A stored account (a Meta API key, or a Meta-account login the operator
+//! imported) is projected by `ah agent start` into the launch home's
+//! `auth.json` before the launch (`specs/Credential-Automation.md`
+//! CRED-AREQ14; `ah_credentials::muse_login`), never by this adapter.
 //!
 //! ## Launch modes
 //!
@@ -969,14 +969,13 @@ impl AgentExecutor for MuseAgent {
         })
     }
 
-    /// Refused: copying the operator's `auth.json` into another home is the
-    /// credentials subsystem's decision (campaign M10), taken only after the
-    /// operator confirms, because a refresh there may rotate the token their
-    /// own session holds.
+    /// Refused: the operator's own `auth.json` is an import source only
+    /// (`ah credentials import muse`). A stored account reaches a launch home
+    /// through `ah agent start`'s projection, which does not call this.
     async fn copy_credentials(&self, _src_home: &Path, _dst_home: &Path) -> AgentResult<()> {
         Err(AgentError::CredentialCopyFailed(
-            "Muse credentials are not copied between homes; pass META_API_KEY or project an \
-             account with `ah credentials`"
+            "Muse credentials are not copied between homes; pass META_API_KEY, or store an \
+             account with `ah credentials add muse` / `import muse` for `ah muse` to project"
                 .to_string(),
         ))
     }

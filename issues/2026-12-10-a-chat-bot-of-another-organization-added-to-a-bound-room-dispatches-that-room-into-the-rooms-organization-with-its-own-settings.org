@@ -1,0 +1,137 @@
+#+TITLE: A chat bot of another organization, added to a bound room, dispatches that room into the room's organization with its own settings
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-rest-server/src/channel_inbound.rs (handle_group_inbound, private-chat binding lookup), crates/ah-rest-server/src/conversation_dispatch.rs (current_registration), crates/ah-rest-server/src/bot_supervisor.rs, crates/ah-rest-server/src/handlers/manager_channels.rs (create_channel)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-rest, threat-model audit, 2026-12-10
+  :actor: a user of another hosted organization whose own bot is in a chat group (Telegram) that is already bound to the victim organization; or a person bound to the victim organization who messages the other organization's bot privately
+  :END:
+
+* Observed
+
+  1. An organization's member creates a bot row with no role check:
+     =create_channel= (=crates/ah-rest-server/src/handlers/manager_channels.rs:319-357@f358c1fb7f=)
+     takes =agent=, =model=, =workspace=, =execution_profile=, =approval= and
+     =chat_id= from the body (=create_params_from_request=, =:160-189=); the
+     only limit is the branded-bot quota.
+  2. The bot supervisor runs every active row of every organization. A row
+     with no =chat_id= is wired with the shared platform hooks
+     (=src/bot_supervisor.rs:259-278=), whose =room_bindings= on a real-hosted
+     server are the cross-organization background store
+     (=src/server.rs:6368-6378@f358c1fb7f=:
+     =let worker_room_bindings = if real_hosted { state.background_chat_room_bindings.clone() }=).
+  3. A group message reaches =handle_group_inbound=. It looks the room up by
+     network and chat id alone and takes the tenant from the binding
+     (=src/channel_inbound.rs:1287-1296@f358c1fb7f=):
+
+     #+begin_src rust
+     let existing = room_store
+         .get_active(channel_type, platform_chat_id)
+     ...
+     let target_tenant =
+         TenantContext::new(TenantId::new(&binding.org_id)...
+     #+end_src
+
+     Nothing compares =binding.org_id= with the organization of the bot that
+     received the message. The handler context then carries the receiving
+     bot's registration with the room's tenant (=:1409-1413=:
+     =registration: registration.clone(), tenant: target_tenant.clone()=),
+     and the bot's delivery scope gains the room's organization.
+  4. At launch, =current_registration=
+     (=src/conversation_dispatch.rs:341-350@f358c1fb7f=) re-reads the bot's
+     row in the room's tenant, finds nothing (the row is the other
+     organization's), and falls back to the worker's copy:
+     =Ok(None) => registration.clone(),=. The task is created in the room's
+     organization with the other organization's agent, model, profile,
+     workspace path and approval mode.
+  5. The launch's binding is =conversation:<the other organization's bot
+     row>=, which has no budget in the room's organization, so
+     =binding_ledger::check_admits= (=src/binding_ledger.rs:160-171=) admits
+     it: =if budget.is_none() { return Ok(None); }=. The room organization's
+     own per-channel budget does not apply.
+
+  The private-chat path has the same confusion: the user binding is looked up
+  across organizations by network and user id (=channel_inbound.rs:1092-1114=),
+  so a person bound to organization A who messages organization B's bot is
+  dispatched into A with B's registration.
+
+  The room organization's chat RBAC mappings and attention classifier still
+  apply (they are keyed by the binding's organization). Whether the resulting
+  organization-level, principal-less conversation launch is placed on the
+  room organization's executors on hosted was not traced; it is the same path
+  the organization's own bot uses.
+
+  Severity: medium. It crosses organizations: tasks run in the room's
+  organization under an execution profile, agent, model, workspace path and
+  approval mode another organization chose, outside the room organization's
+  per-channel budget, and are answered through the other organization's bot.
+
+* Expected
+
+  =specs/External-Conversation-Routing.md= § Conversation dispatch,
+  "Channel identity" (:1382-1388@f358c1fb7f): "A dispatch belongs to the
+  channel that received the message ... Two bots of one organization may sit
+  in the same chat ...; each records, orders and answers only its own
+  dispatches, through itself, and an interrupted dispatch is relaunched under
+  its own channel's registration, read in its organization." and (:1376-1381)
+  "the tenant is the one the dispatcher resolved from the sender's binding",
+  for a bot whose organization the binding belongs to. "Admission"
+  (:1389-1392): each bot has its own budget ledger, which must admit the
+  launch. =specs/Hosted-Tenant-Isolation.md= § Design rules, rule 4
+  (:744-752): cross-organization reads go through a capability-keyed
+  resolver, never a lookup by a value the caller can name. A room binding is
+  a grant to the bound organization's own bots, not to any bot present in the
+  room.
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was run. This is finding TR-3
+  of the tm-ah-rest threat-model audit; a second, independent reader
+  confirmed it. The cited files are unchanged at the current origin/agents
+  (=channel_inbound.rs= room lookup by =get_active(channel_type,
+  platform_chat_id)=, =conversation_dispatch.rs:350= =Ok(None) =>
+  registration.clone()=).
+
+* Suggested direction
+
+  Bind the room lookup to the receiving bot: refuse (or ignore) a room binding
+  whose =org_id= is not the receiving bot's organization, and treat the
+  platform bot explicitly as the only cross-organization receiver. In
+  =current_registration=, a row that does not resolve in the dispatch's tenant
+  should refuse the launch rather than fall back to the worker's copy. Apply
+  the same check to the private-chat user-binding lookup. Optionally record
+  the bot (channel row) a room is bound for, so two organizations' bots in one
+  room cannot be confused. Add the missing role check to =create_channel=.
+
+* Related
+
+  - =issues/2026-12-05-chat-bindings-are-keyed-by-a-bare-platform-id-so-two-gitlab-or-zulip-servers-share-one-id-space.org=
+    (id-space collision between servers; a different defect).
+  - =create_channel= has no role check: any member can create a bot (noted
+    as a deferred item in the same audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  An integration test in =crates/ah-rest-server/tests= with two
+  organizations A and B on one real-hosted server: a Telegram group bound to
+  A, and a channel row of B with no =chat_id=, both run by the bot
+  supervisor. The test feeds a group message from the bound group to B's bot
+  and asserts the expected behaviour, so it fails today and passes once
+  fixed:
+
+  - no conversation dispatch is recorded in A for B's channel row, and no
+    task is created in A with B's registration;
+  - nothing is answered in the group through B's bot on A's behalf;
+  - likewise, a private message to B's bot from a person bound only to A
+    creates no dispatch in A.
+
+  Control: the same message delivered to A's own bot dispatches into A under
+  A's registration and is admitted by A's per-channel budget.

@@ -1,0 +1,39 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-l10n-tests"
+description = "Fixture consumer of ah-l10n: a crate with its own l10n/ tree, build.rs and both message forms, for the L10N.T5 tests (specs/Localization.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.ah-l10n]
+namespace = "fixture"
+
+[dependencies]
+# A path dependency (not `workspace = true`) so a feature set without
+# `static` can be built (L10N-AREQ3's `source` provider).
+ah-l10n = { path = "../ah-l10n", default-features = false }
+
+[build-dependencies]
+ah-l10n = { path = "../ah-l10n", default-features = false, features = [
+  "build",
+] }
+
+[dev-dependencies]
+ah-l10n = { path = "../ah-l10n", default-features = false, features = [
+  "build",
+] }
+ah-process-output = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+
+[features]
+default = ["static", "files", "overrides"]
+static = ["ah-l10n/static"]
+files = ["ah-l10n/files"]
+overrides = ["ah-l10n/overrides"]

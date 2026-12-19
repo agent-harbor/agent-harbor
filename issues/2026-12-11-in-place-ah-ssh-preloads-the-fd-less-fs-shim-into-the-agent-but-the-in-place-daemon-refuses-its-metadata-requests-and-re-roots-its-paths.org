@@ -1,0 +1,127 @@
+#+TITLE: In-place =ah ssh= preloads the FD-less FS shim into the agent, but the in-place daemon refuses its stat/rename requests and re-roots its local paths under =--workdir=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/task.rs (open_remote_session_and_env), crates/ah-cli/src/remote.rs (remote_agent_env), crates/ah-remote-session-daemon/src/inplace.rs (serve_inplace_fs_connection, resolve_under_workdir)
+  :spec: =specs/SSH-Remote-Sessions.md= "1.1 Server modes (the pluggable backend)", "4.4 Filesystem forwarding (FD-less proxy mode)"
+  :severity: high
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  Production launch, every remote mode including the in-place default:
+  - =crates/ah-cli/src/task.rs:2867-2871@56b0a9b1b7=
+    (=open_remote_session_and_env=) calls
+    =remote::remote_agent_env(session.local_fs_socket(), &command_redirect,
+    Some(shim_path.as_path()))=. The comment above it says the local agent
+    "still preloads it to forward its own syscalls over the FD-less protocol,
+    so it is required in every remote mode".
+  - =crates/ah-cli/src/remote.rs:713-749@56b0a9b1b7= (=remote_agent_env=)
+    returns =LD_PRELOAD= (or =DYLD_INSERT_LIBRARIES=) = the shim,
+    =AGENTHARBORFS_INTERPOSE_SOCKET= = the forwarded FS socket,
+    =AGENTHARBORFS_INTERPOSE_REMOTE=1= and =AGENTHARBORFS_INTERPOSE_ALLOWLIST=*=.
+  - =crates/ah-core/src/agent_executor.rs:1152-1166@56b0a9b1b7= hands each pair
+    to =ah agent start= as =--agent-flags KEY=VALUE=, which sets it in the
+    agent's environment. =ALLOWLIST=*= admits every process; the shim exempts
+    only =/proc=, =/sys=, =/nix/store= and a few =/etc=, =/run= and temp paths
+    (=is_system_passthrough_path=, =crates/agentharborfs-interpose-shim/src/unix/mod.rs:6983-6997@56b0a9b1b7=).
+
+  What the shim sends:
+  - Only the open/creat hooks have a remote branch (=FsRequest::Open/Create=,
+    then =Read/Write/Close=). =stat= (=mod.rs:8238-8297=), =lstat=,
+    =rename= (=mod.rs:10159-10204=), =readlink=, =access= and the other
+    metadata hooks send the classic requests (=Request::stat=,
+    =Request::rename=, ...).
+  - Paths go out as the agent's local absolute paths
+    (=absolutize_path_for_daemon=, =mod.rs:7334-7345=; the backstore
+    translation needs variables a remote session does not set).
+
+  What the in-place daemon does (=ServerMode::InPlace=, the default;
+  =crates/ah-remote-session-daemon/src/lib.rs:645-648@56b0a9b1b7= routes every
+  FS connection to =serve_inplace_fs_connection=):
+  - =crates/ah-remote-session-daemon/src/inplace.rs:586-600@56b0a9b1b7=: any
+    request that is not =Request::Fs= gets
+    =FsResponse::error("in-place backend only serves FsRequest verbs", EINVAL)=.
+  - The shim expects =Response::Stat= / =Response::Rename= and gets
+    =Response::Fs=, so =send_request= returns
+    =Err("unexpected response type")= (=mod.rs:2352=). =stat= maps that to
+    =ConnectionFailed= and fails with =EIO= (=mod.rs:7375=, 8285-8291);
+    =rename= fails with the mapped daemon error. Neither falls back.
+  - =resolve_under_workdir= (=inplace.rs:144-182=) re-roots an absolute path:
+    =Component::RootDir= clears the prefix, so =/home/alice/proj/src/a.rs=
+    becomes =<workdir>/home/alice/proj/src/a.rs= on the remote. The agent's
+    own configuration and credential files (=~/.claude=, =~/.codex=, ...) are
+    looked up there too.
+
+  The tests avoid this configuration. =crates/ah-cli/tests/remote_agent_matrix.rs:3904-3911@56b0a9b1b7=
+  says that loading the FS shim with =ALLOWLIST=*= "would re-root the agent's
+  OWN setup FS ops (config reads, =~/.local/share/agent-harbor= creation,
+  =/proc/self/cgroup=) into the remote FsCore and break the agent (the
+  documented gap #2 hazard)", and the in-place cells call =remote_agent_env=
+  with =None= for the shim (lines 3944, 5953, 6697). The M8 cell (lines
+  1101-1113) also keeps the FS entries off the recorder stack.
+  =crates/ah-remote-session/tests/m9_inplace_loopback.rs= sends
+  =FsRequest= verbs from a test client, with =/from_agent.txt= style paths, not
+  through the shim. No test runs the shim against an in-place daemon.
+
+* Expected
+  =specs/SSH-Remote-Sessions.md:329-331@56b0a9b1b7= (§ 1.1): "The client-side
+  interpose protocol (=agentharborfs-proto='s handle-based =FsRequest= verbs +
+  the command-exec service) is identical across modes; only the daemon's
+  **backend** differs". Line 335, in-place row: "forwarded =FsRequest= ops are
+  performed **directly on the remote real filesystem**".
+
+  =specs/SSH-Remote-Sessions.md:529-530@56b0a9b1b7= (§ 4.4): "Metadata ops
+  (=Stat=, =Lstat=, =Readlink=, directory enumeration, xattrs, etc.) already
+  round-trip without FDs and are reused unchanged."
+
+  § 2 Goals (line 372): "Run any supported coding agent locally while its
+  files and commands resolve on a remote host".
+
+  So in the default mode the agent's metadata ops should be served on the
+  remote, and its paths should map onto the remote workdir in a way the agent
+  can use. The spec does not say how local paths map to remote paths; it
+  should.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =milestones/SSH-Remote-Sessions.milestones.org= M9 (completed) and M12
+    (in progress): M12 "Fixes landed" gap #1 merged the FS shim into the
+    agent's =LD_PRELOAD=; no deliverable covers metadata requests on the
+    in-place backend or the path mapping. "gap #2" is named only in the test
+    comment.
+  - =issues/2026-11-18-a-loaded-matrix-cells-remote-session-daemon-idles-out-before-the-first-routed-command-reaches-it.org=
+    (same matrix, different defect).
+  - Searched =issues/= for "in-place backend", "FsRequest", "FD-less",
+    "AGENTHARBORFS_INTERPOSE_REMOTE", "re-root"; and the audit ledger. None
+    found.
+
+* Confirmation
+  Not yet confirmed. Repro idea: on Linux, run
+  =ah ssh user@localhost --workdir /tmp/ws --agent claude -- "list the files"=
+  from a local checkout (in-place is the default), with
+  =AGENTHARBORFS_INTERPOSE_LOG=1= in the environment. Then read the shim log
+  (=interposing stat(...)= lines) and the daemon log (=daemon.log= in the
+  remote scratch dir). Expected: the
+  agent stats and edits files in =/tmp/ws=. By the code: the daemon logs
+  "in-place backend received non-Fs request ...; replying EINVAL" for each
+  stat/rename, the agent's =stat()= fails with =EIO=, and its opens target
+  =/tmp/ws/<local absolute path>=. A focused test: start
+  =ah-remote-session-daemon --mode in-place= on a temp socket, run
+  =LD_PRELOAD=<shim> AGENTHARBORFS_INTERPOSE_SOCKET=<sock>
+  AGENTHARBORFS_INTERPOSE_REMOTE=1 AGENTHARBORFS_INTERPOSE_ALLOWLIST='*'
+  stat /tmp/ws/x= and =mv /tmp/ws/a /tmp/ws/b=; both should succeed.
+  Control: against the same daemon and socket, an =FsRequest= client like
+  the one in =crates/ah-remote-session/tests/m9_inplace_loopback.rs=, sending
+  workdir-relative paths, is served today, and a shim-driven =cat /tmp/ws/x=
+  arrives as =FsRequest::Open= (not refused with EINVAL) but resolves to
+  =/tmp/ws/tmp/ws/x=; so a failing =stat=/=mv= isolates the classic-request
+  refusal and the path re-rooting, not a broken socket or shim load.

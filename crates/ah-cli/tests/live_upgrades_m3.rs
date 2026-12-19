@@ -56,7 +56,7 @@ const SUITE: &str = "live-upgrades-m3";
 /// palette lists like the in-process one: its operation's description
 /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ4), taken from the operation
 /// so the tests follow its name.
-fn switch_name() -> &'static str {
+fn switch_name() -> String {
     ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi.english_description()
 }
 
@@ -419,7 +419,7 @@ fn palette_takes_the_keys_while_open_and_returns_them_on_close() {
 
     tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
     let opened = wait_for(Duration::from_secs(20), || {
-        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(&switch_name())
     });
     let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
     log.note(&format!("screen after Ctrl+^ ?:\n{screen}"));
@@ -432,7 +432,7 @@ fn palette_takes_the_keys_while_open_and_returns_them_on_close() {
     tmux_out(&keep, &["send-keys", "-t", &attach, "z", "z"]);
     tmux_out(&keep, &["send-keys", "-t", &attach, "Escape"]);
     let closed = wait_for(Duration::from_secs(20), || {
-        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
+        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(&switch_name())
     });
     assert!(
         closed,
@@ -726,7 +726,7 @@ fn attach_palette_lists_the_in_process_entries_and_filters() {
 
     tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
     let opened = wait_for(Duration::from_secs(20), || {
-        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(&switch_name())
     });
     let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
     log.note(&format!("palette:\n{screen}"));
@@ -735,7 +735,8 @@ fn attach_palette_lists_the_in_process_entries_and_filters() {
         "the palette must open (see {})",
         log.path().display()
     );
-    for name in ["Close session, return to dashboard", switch_name()] {
+    let switch = switch_name();
+    for name in ["Close session, return to dashboard", switch.as_str()] {
         assert!(
             screen.contains(name),
             "the palette must list {name:?} (see {})",
@@ -754,7 +755,7 @@ fn attach_palette_lists_the_in_process_entries_and_filters() {
     tmux_out(&keep, &["send-keys", "-t", &attach, "c", "l", "o", "s"]);
     let narrowed = wait_for(Duration::from_secs(20), || {
         let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
-        screen.contains("Close session, return to dashboard") && !screen.contains(switch_name())
+        screen.contains("Close session, return to dashboard") && !screen.contains(&switch_name())
     });
     let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
     log.note(&format!("palette after typing \"clos\":\n{screen}"));
@@ -987,7 +988,7 @@ fn agent_output_does_not_draw_over_the_open_palette() {
     tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
     assert!(
         wait_for(Duration::from_secs(20), || {
-            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
+            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(&switch_name())
         }),
         "the palette must open (see {})",
         log.path().display()

@@ -274,10 +274,12 @@ fn extract_yaml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// Returns `(id, title)` e.g. `("M0", "Greeting Module")`.
 ///
 /// A milestone ID (`ah-lib/specs/Milestones-Files.md` § "Milestone ID
-/// Format") is one or more uppercase letters, an optional `.`, digits and an
-/// optional letter suffix (`M0`, `M0b`, `F.13`, `EP17`, `WA2b`, `M17B`), with
-/// an optional uppercase workflow prefix ending in `-` (`IP-M1`). Prose
-/// headings such as `** Notes: …` or `** Step 1: …` are not IDs.
+/// Format") is zero or more uppercase prefixes ending in `-` (`IP-`, `CXP-EVM-`,
+/// `M-S0L-`), then either one or more uppercase letters, an optional `.`,
+/// digits and an optional letter suffix (`M0`, `M0b`, `F.13`, `EP17`, `WA2b`,
+/// `M17B`, `IP-M1`), or, after at least one prefix, digits and an optional
+/// letter suffix (`DEL-9`, `CXP-EVM-6`, `YH-3a`). Prose headings such as
+/// `** Notes: …` or `** Step 1: …` are not IDs.
 fn parse_milestone_heading(line: &str) -> Option<(String, String)> {
     // Must start with exactly `** ` (2-star Org heading)
     let rest = line.strip_prefix("** ")?;
@@ -294,20 +296,31 @@ fn parse_milestone_heading(line: &str) -> Option<(String, String)> {
 }
 
 fn is_milestone_id(id: &str) -> bool {
-    // An optional workflow prefix: uppercase letters and a `-`.
-    let id = match id.split_once('-') {
-        Some((prefix, rest))
-            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_uppercase()) =>
+    // `-` cannot occur in the core, so every `-`-separated segment but the
+    // last is a prefix: an uppercase letter, then uppercase letters and digits.
+    let mut segments = id.split('-');
+    let core = segments.next_back().unwrap_or_default();
+    let mut prefixes = 0usize;
+    for prefix in segments {
+        let mut bytes = prefix.bytes();
+        if !(bytes.next().is_some_and(|b| b.is_ascii_uppercase())
+            && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
         {
-            rest
+            return false;
         }
-        Some(_) => return false,
-        None => id,
+        prefixes += 1;
+    }
+    let letters = core.chars().take_while(|c| c.is_ascii_uppercase()).count();
+    let rest = if letters > 0 {
+        core[letters..].strip_prefix('.').unwrap_or(&core[letters..])
+    } else if prefixes > 0 {
+        // A numeric core (`DEL-9`) is valid only after a prefix.
+        core
+    } else {
+        return false;
     };
-    let letters = id.chars().take_while(|c| c.is_ascii_uppercase()).count();
-    let rest = id[letters..].strip_prefix('.').unwrap_or(&id[letters..]);
     let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    letters > 0 && digits > 0 && rest[digits..].chars().all(|c| c.is_ascii_alphabetic())
+    digits > 0 && rest[digits..].chars().all(|c| c.is_ascii_alphabetic())
 }
 
 /// The facts of one revision of a milestone file that the workspace feed's
@@ -627,7 +640,19 @@ mod tests {
         assert_eq!(parse_milestone_heading("*** M0: Sub-heading"), None);
         assert_eq!(parse_milestone_heading("* M0: Top level"), None);
         // Campaign and namespaced IDs (Milestones-Files.md).
-        for id in ["EP17", "WA2b", "IP-M1", "M17B", "F.13", "M0b"] {
+        for id in [
+            "EP17",
+            "WA2b",
+            "IP-M1",
+            "M17B",
+            "F.13",
+            "M0b",
+            "DEL-9",
+            "CXP-EVM-6",
+            "YH-3a",
+            "M-S0L-12",
+            "P0-M1",
+        ] {
             assert_eq!(
                 parse_milestone_heading(&format!("** {id}: Title")),
                 Some((id.to_string(), "Title".to_string()))
@@ -636,6 +661,22 @@ mod tests {
         // Prose headings with a colon are not milestones.
         assert_eq!(parse_milestone_heading("** Notes: on scope"), None);
         assert_eq!(parse_milestone_heading("** Step 1: first"), None);
+        // A bare number, a dangling prefix and a word suffix are not IDs.
+        for id in [
+            "9",
+            "DEL-",
+            "-9",
+            "DEL-.9",
+            "M4-perf",
+            "CS-Complete",
+            "Del-9",
+        ] {
+            assert_eq!(
+                parse_milestone_heading(&format!("** {id}: Title")),
+                None,
+                "{id}"
+            );
+        }
     }
 
     #[test]

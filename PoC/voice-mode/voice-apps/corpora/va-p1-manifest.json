@@ -9,7 +9,7 @@
  "neutral_sha256": "b88bee6085d1a6d69d0e21c569ef57a46be38176f4b475d7d3cdabc4ddb157b9",
  "neutral_licence": "CC0-1.0 (Common Voice, server/data/bg)",
  "count": 981,
- "corpus_sha256": "34c7134b35dec4c559fec8eac2eb4012496bb462ebb428c27dd34535df52a43a",
+ "corpus_sha256": "9b074e464f5af7bfcd11672a1bc29e3d8599639fa6854546eca60ae941612a7d",
  "items": [
   {
    "id": "P001",
@@ -4537,15 +4537,15 @@
    "id": "U0228",
    "set": "U",
    "voice": "Daria",
-   "text": "Захари го мразеше, загдето обикаляше Василена, и тръгна право към него.",
-   "spoken": "[[rate 220]] Захари го мразеше, загдето обикаляше Василена, и тръгна право към него.",
+   "text": "Стоян го мразеше, загдето обикаляше Василена, и тръгна право към него.",
+   "spoken": "[[rate 220]] Стоян го мразеше, загдето обикаляше Василена, и тръгна право към него.",
    "rate_wpm": 220,
    "word_present": false,
    "start_intent": false,
    "wav": "U0228-Daria.wav",
-   "sha256": "196b2873a74661517ec4a2b31de37da447b4c4f8da0d9c6321667835d36b9523",
-   "bytes": 130044,
-   "audio_secs": 3.936
+   "sha256": "e43eca2192773f7ab87cd0bdb3acd6eab31201a860e16ce2307c6604c1c65b1a",
+   "bytes": 129482,
+   "audio_secs": 3.918
   },
   {
    "id": "U0229",
@@ -11341,15 +11341,15 @@
    "id": "U0714",
    "set": "U",
    "voice": "Daria",
-   "text": "Сега Захария взе да вика при себе си Василя.",
-   "spoken": "[[rate 220]] Сега Захария взе да вика при себе си Василя.",
+   "text": "Сега Стоян взе да вика при себе си Василя.",
+   "spoken": "[[rate 220]] Сега Стоян взе да вика при себе си Василя.",
    "rate_wpm": 220,
    "word_present": false,
    "start_intent": false,
    "wav": "U0714-Daria.wav",
-   "sha256": "2ae3efc85eeaba693e2a947f9163fae6848eeab42a8598e0536dda25d36579e3",
-   "bytes": 74498,
-   "audio_secs": 2.2
+   "sha256": "6c9249f89afb2bfcb25bbfbca0d874cf81d82d96f5e45cfb2850a416aaa1f484",
+   "bytes": 73754,
+   "audio_secs": 2.177
   },
   {
    "id": "U0715",
@@ -12013,15 +12013,15 @@
    "id": "U0762",
    "set": "U",
    "voice": "Daria",
-   "text": "Сега и Захария се показа навън от господарската къща.",
-   "spoken": "[[rate 220]] Сега и Захария се показа навън от господарската къща.",
+   "text": "Сега и Стоян се показа навън от господарската къща.",
+   "spoken": "[[rate 220]] Сега и Стоян се показа навън от господарската къща.",
    "rate_wpm": 220,
    "word_present": false,
    "start_intent": false,
    "wav": "U0762-Daria.wav",
-   "sha256": "9023ca43e3a5269db8e8a3496332ff0da47d7b327f6280b765b020b9c5a23b0f",
-   "bytes": 92330,
-   "audio_secs": 2.757
+   "sha256": "9be6369b6b7dc15f6d3d0987d50cbfdc577799cfa0eeea79c7c5a5ab04b02200",
+   "bytes": 91216,
+   "audio_secs": 2.723
   },
   {
    "id": "U0763",
@@ -13231,15 +13231,15 @@
    "id": "U0849",
    "set": "U",
    "voice": "Daria",
-   "text": "Захари беше доволен, усмихнат, господарски важен.",
-   "spoken": "[[rate 220]] Захари беше доволен, усмихнат, господарски важен.",
+   "text": "Стоян беше доволен, усмихнат, господарски важен.",
+   "spoken": "[[rate 220]] Стоян беше доволен, усмихнат, господарски важен.",
    "rate_wpm": 220,
    "word_present": false,
    "start_intent": false,
    "wav": "U0849-Daria.wav",
-   "sha256": "165e568a85cfff4a715e1f1e876096c3b33629295fc0c543912b72c3b206814f",
-   "bytes": 97348,
-   "audio_secs": 2.914
+   "sha256": "4a80437cbc0da71c2172f436938eeb341fb38f3e56ecb9bbf083c435d8284e06",
+   "bytes": 96790,
+   "audio_secs": 2.897
   },
   {
    "id": "U0850",
@@ -13744,6 +13744,20 @@
    "sha256": "c7c532c4cc666ac445fb551ccc8ae929fc03291c276606b802b3f77260db9aff",
    "bytes": 117652,
    "audio_secs": 3.549
+  }
+ ],
+ "revisions": [
+  {
+   "date": "2026-12-12",
+   "macos": "26.5.1 (25F80)",
+   "why": "A first name in the neutral text that is also a real person's is replaced by Стоян (operator, 2026-12-12)",
+   "ids": [
+    "U0228",
+    "U0714",
+    "U0762",
+    "U0849"
+   ],
+   "replaces_corpus_sha256": "34c7134b35dec4c559fec8eac2eb4012496bb462ebb428c27dd34535df52a43a"
   }
  ]
 }

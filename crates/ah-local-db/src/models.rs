@@ -1077,6 +1077,34 @@ impl SessionRecord {
 /// account.
 pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", "resuming"];
 
+/// FHA-M9 (G2): a session that ends loses its executor route row in the same
+/// transaction as its status, so a route never outlives its session
+/// (`specs/Durable-Execution-State-and-HA.md` § 4, "Route rows name a
+/// session's executor").
+///
+/// Only a hub that keeps route rows in the session's own database does this
+/// (`keeps_hub_routes`, [`SessionStore::keeps_hub_routes`]): the daemon's
+/// SQLite file or a single-owner PostgreSQL hub. A hosted database has no
+/// route rows and the request login holds no privilege on them (SEC-890), so
+/// there it does nothing.
+async fn forget_route_when_ended(
+    conn: &mut sqlx::AnyConnection,
+    session_id: &str,
+    status: &str,
+    keeps_hub_routes: bool,
+) -> crate::Result<()> {
+    if !keeps_hub_routes {
+        return Ok(());
+    }
+    let ended = crate::task_operations::TERMINAL_SESSION_STATUSES
+        .split(',')
+        .any(|quoted| quoted.trim().trim_matches('\'') == status);
+    if ended {
+        crate::ExecutorSessionRouteStore::delete_on(conn, session_id).await?;
+    }
+    Ok(())
+}
+
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
      effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
@@ -2117,6 +2145,26 @@ impl SessionStore {
         }
     }
 
+    /// Whether this store's database keeps the hub's executor route rows
+    /// (`executor_session_routes`), so that a session's end deletes its row.
+    ///
+    /// Every store keeps them except one built [`Self::for_database`] on a
+    /// PostgreSQL database that is not a single-owner hub's
+    /// ([`crate::Database::is_single_owner_postgres`]): a hosted database,
+    /// where multi-replica mode never runs and the request login holds no
+    /// privilege on the route rows (SEC-890). A store built [`Self::new`] on a
+    /// bare pool keeps them: the single-owner hub's replicas build their
+    /// stores that way on its PostgreSQL pool.
+    pub fn keeps_hub_routes(&self) -> bool {
+        match self.database.as_ref() {
+            Some(database) => {
+                database.backend() != crate::DatabaseBackend::Postgres
+                    || database.is_single_owner_postgres()
+            }
+            None => true,
+        }
+    }
+
     /// Refine this store to an active team sub-scope (Org-Team OT4).
     pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
         self.team = team;
@@ -2956,6 +3004,22 @@ impl SessionStore {
             ));
         }
         let mut tx = self.begin_operation().await?;
+        // A transaction that will write must write first
+        // (`specs/State-Persistence.md`, "Concurrency and Locking"): the
+        // `started_at` read below would otherwise hold a read snapshot that a
+        // concurrent commit invalidates, and the `UPDATE` after it then fails
+        // at once with `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`, which no busy
+        // timeout waits out. The daemon start's reconciliation lost its
+        // `interrupted` row write that way while the recording aggregator
+        // wrote the same database, leaving the row `running` with its
+        // recording interrupted. This statement matches no row, yet SQLite
+        // takes the writer lock for it, so the publication waits its turn; on
+        // PostgreSQL it locks nothing and the `UPDATE` takes the row lock.
+        let lock_sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = status WHERE 1 = 0",
+        );
+        sqlx::query(&lock_sql).execute(tx.as_mut()).await?;
         // No execution ends before it starts: an end earlier than the row's
         // start (a caller's clock, or an end decided before the row existed)
         // is written as the start, so `ended_at < started_at` never reaches
@@ -3023,6 +3087,7 @@ impl SessionStore {
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
+        forget_route_when_ended(tx.as_mut(), session_id, status, self.keeps_hub_routes()).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3063,6 +3128,8 @@ impl SessionStore {
         // owner that runs it.
         if moved {
             self.record_live_owner_on(tx.as_mut(), session_id, status).await?;
+            forget_route_when_ended(tx.as_mut(), session_id, status, self.keeps_hub_routes())
+                .await?;
         }
         tx.commit().await?;
         Ok(moved)
@@ -6102,11 +6169,32 @@ impl<'a> FeedbackRequestStore<'a> {
     /// List feedback requests with optional filtering.
     ///
     /// Only returns feedback requests that belong to the current tenant.
+    /// Expired delivery leases are recovered first, so each record's delivery
+    /// state is current; see [`Self::list_as_read`] for a reader that needs
+    /// no delivery state.
     pub async fn list(
         &self,
         filter: &FeedbackRequestFilter,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
         self.recover_expired_delivery_leases().await?;
+        self.list_as_read(filter).await
+    }
+
+    /// [`Self::list`] without recovering expired delivery leases first: a
+    /// read that writes nothing.
+    ///
+    /// For a reader on a hot path that needs a request's status, session,
+    /// task, question and times, but not the delivery state of its answer:
+    /// the inbox, which lists the pending requests on every read
+    /// (`specs/Inbox-Prioritization.md` § How the server serves it).
+    /// Recovering a lease changes only the delivery operation behind an
+    /// answer, never whether the request is pending, so such a reader sees
+    /// what [`Self::list`] would show it, and no inbox read opens a write
+    /// transaction.
+    pub async fn list_as_read(
+        &self,
+        filter: &FeedbackRequestFilter,
+    ) -> crate::Result<Vec<FeedbackRequestRecord>> {
         let mut tx = self.begin_operation().await?;
         // Build the query dynamically based on filter options
         // Always include org_id filter for security
@@ -6735,6 +6823,30 @@ impl<'a> FeedbackRequestStore<'a> {
     ) -> crate::Result<Option<FeedbackRequestRecord>> {
         let exploration_json = serde_json::to_string(exploration)?;
         let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        // Take the write lock before the read. The update below is
+        // conditional on what this transaction reads, so it must not read
+        // first: on SQLite (WAL) a transaction that has read cannot wait for
+        // the write lock, because another writer's commit makes its snapshot
+        // stale, and SQLite answers SQLITE_BUSY_SNAPSHOT ("database is
+        // locked") at once, whatever the busy timeout. A write as the first
+        // statement is retried under the busy timeout with a fresh snapshot,
+        // as `BEGIN IMMEDIATE` would be
+        // (<https://www.sqlite.org/rescode.html#busy_snapshot>). On
+        // PostgreSQL it takes the row lock, so two explorers are ordered.
+        let lock = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET updated_at = updated_at \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        sqlx::query(&lock)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
         let current = self
             .get_on(tx.as_mut(), id)
             .await?
@@ -6743,8 +6855,6 @@ impl<'a> FeedbackRequestStore<'a> {
             let _ = tx.rollback().await;
             return Ok(None);
         }
-        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
-        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
         let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
         let timestamp_expression = if is_postgres {
             "CAST(? AS TIMESTAMPTZ)"
@@ -8863,6 +8973,77 @@ mod tests {
         );
     }
 
+    /// `publish_terminal_status` reads the row's `started_at` before it
+    /// writes, so it must take the SQLite writer first
+    /// (`specs/State-Persistence.md`, "A transaction that will write must
+    /// write first"). A concurrent writer that commits while the publication
+    /// waits must not fail it with `SQLITE_BUSY_SNAPSHOT`.
+    #[tokio::test]
+    async fn publish_terminal_status_waits_for_a_concurrent_sqlite_writer() {
+        let mut log = TestLog::new("publish-terminal-status-sqlite-writer-race");
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database");
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        store
+            .insert(&SessionRecord::new(
+                "session-terminal-writer-race",
+                "running",
+                "2026-12-12T06:00:00Z",
+            ))
+            .await
+            .expect("insert the running session");
+
+        let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("acquire SQLite writer lock");
+        sqlx::query("UPDATE sessions SET status = status WHERE id = ?")
+            .bind("session-terminal-writer-race")
+            .execute(&mut *blocker)
+            .await
+            .expect("stage a concurrent write");
+        log.record("held a WAL writer transaction while the publication started");
+
+        let publish = store.publish_terminal_status(
+            "session-terminal-writer-race",
+            "interrupted",
+            "2026-12-12T07:00:00Z",
+        );
+        let release_writer = async {
+            // A read-first publication takes its snapshot now and fails at
+            // once when it tries to write after this commit.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *blocker)
+                .await
+                .expect("commit the concurrent writer");
+        };
+        let (published, ()) = tokio::join!(publish, release_writer);
+        let published = published.expect("a write-first publication waits for the active writer");
+        log.record("publish_terminal_status completed after the concurrent writer committed");
+
+        assert!(published, "the running row is published interrupted");
+        let row = store
+            .get("session-terminal-writer-race")
+            .await
+            .expect("read the row")
+            .expect("the row exists");
+        assert_eq!(row.status, "interrupted");
+        assert_eq!(row.ended_at.as_deref(), Some("2026-12-12T07:00:00Z"));
+    }
+
     #[tokio::test]
     async fn task_store_update_does_not_promote_a_stale_sqlite_read_snapshot() {
         let mut log = TestLog::new("task-store-update-sqlite-writer-race");
@@ -9765,6 +9946,46 @@ mod tests {
             owners.adopt_unowned("b").await.unwrap().is_empty(),
             "a replica starting now adopts none of a's live sessions"
         );
+    }
+
+    /// FHA-M9 G2: a session that ends loses its executor route row, through
+    /// either status write; a session that stays live keeps it. Fails if a
+    /// route row could outlive its session.
+    #[tokio::test]
+    async fn an_ended_session_loses_its_executor_route() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        let routes = crate::ExecutorSessionRouteStore::new(db.pool());
+        for id in ["ended-by-update", "ended-by-cas", "still-running"] {
+            store
+                .insert(&SessionRecord::new(id, "running", "2026-12-06T00:00:00Z"))
+                .await
+                .expect("insert");
+            routes
+                .upsert(&crate::ExecutorSessionRoute {
+                    session_id: id.to_string(),
+                    org_id: None,
+                    executor_id: "exec".to_string(),
+                    executor_session_id: id.to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .update_status("ended-by-update", "completed", Some("2026-12-06T01:00:00Z"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .compare_and_set_status("ended-by-cas", &["running"], "failed")
+                .await
+                .unwrap()
+        );
+        store.update_status("still-running", "running", None).await.unwrap();
+        assert_eq!(routes.get("ended-by-update").await.unwrap(), None);
+        assert_eq!(routes.get("ended-by-cas").await.unwrap(), None);
+        assert!(routes.get("still-running").await.unwrap().is_some());
     }
 
     /// FHA-M8 G1: a hub replica fails only the active VM sessions it owns.

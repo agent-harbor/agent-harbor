@@ -36,6 +36,7 @@ import type {
   RecordingEventSource,
   TerminalSocket,
 } from '../../components/task-details/TerminalPanel';
+import type { SubprocessTerminalActions } from '../../components/task-details/SubprocessTerminalEmbed';
 import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import type { SessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 
@@ -169,6 +170,12 @@ export interface TaskDetailsServices {
      */
     keyframes?(sessionId: string): FetchKeyframes;
   };
+  /**
+   * Interactive backgrounded subprocess terminal & actions (Anti-Halting UI).
+   * Production: backed by `/api/v1/sessions/{id}/subprocesses/{cmd}/terminal`
+   * and `/commands/{cmd}/{keys,hand-back,kill}`; Storybook: a stand-in socket.
+   */
+  subprocesses?: SubprocessTerminalActions;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

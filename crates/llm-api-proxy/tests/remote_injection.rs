@@ -1021,8 +1021,9 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
 
     // Negative control: no credential or token is in any log.
     let tree = read_tree(&root);
-    // session.json, requests.jsonl and events.jsonl (the account events).
-    log.check(tree.len() == 6, "two sessions, three files each");
+    // session.json, requests.jsonl, events.jsonl (the account events) and
+    // last-inference.json (each session served an inference).
+    log.check(tree.len() == 8, "two sessions, four files each");
     for (path, text) in &tree {
         assert_absent(
             &mut log,
@@ -1654,5 +1655,103 @@ async fn remote_policy_refusals_are_final_4xx() {
         "proxy output",
         &proxy.output(),
         &[ROTATING_ACCESS, ROTATING_REFRESH, ALPHA_KEY],
+    );
+}
+
+/// NI-AREQ3 (`specs/Session-Activity-States.md` § An expired login,
+/// `specs/LLM-Traffic-Sources.md` § "Proxy capture records"): a provider
+/// `401` the remote proxy passes on to the agent is logged with
+/// `login_rejected`; the organization refusal's `401` form and an answer are
+/// not. The session is named to one account, so no detour or switch can take
+/// the `401` away from the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_capture_log_marks_a_provider_login_refusal() {
+    let mut log = TestLog::new("remote_capture_log_marks_a_login_refusal");
+    let work = tempfile::tempdir().expect("tempdir");
+    let refusal = format!(
+        r#"{{"type":"error","error":{{"type":"authentication_error","message":"{}"}}}}"#,
+        ah_credentials::account_health::ORGANIZATION_REFUSAL_PHRASE
+    );
+    let responder: Responder = std::sync::Arc::new(move |request: &ObservedRequest| {
+        let json = |status: u16, body: String| SimResponse {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.into_bytes(),
+        };
+        // The case is in the query, which the proxy forwards and never logs.
+        let line = request.request_line();
+        if line.contains("case=refusal") {
+            json(401, refusal.clone())
+        } else if line.contains("case=expired") {
+            json(
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}"#
+                    .to_string(),
+            )
+        } else {
+            SimResponse::ok()
+        }
+    });
+    let mut provider = ProviderSim::start_with(work.path(), responder).await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::Claude,
+            "alpha",
+            serde_json::json!({ "ANTHROPIC_API_KEY": ALPHA_KEY }),
+        )
+        .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let response = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({"ah_session_id": "ahr-session-login", "agent": "claude", "account": "alpha"}),
+    )
+    .await;
+    log.check(response.status == 201, "the session is issued");
+    let id = capture_session_id(&response);
+    let auth = basic(&id, VALID_TOKEN);
+    let agent_headers: &[(&str, &str)] = &[("x-api-key", AGENT_KEY)];
+    for (path, expected) in [
+        (format!("/p/{PROVIDER_HOST}/v1/messages?case=expired"), 401),
+        (format!("/p/{PROVIDER_HOST}/v1/messages?case=refusal"), 401),
+        (format!("/p/{PROVIDER_HOST}/v1/messages?case=ok"), 200),
+    ] {
+        let response = fetch(
+            proxy.addr(),
+            &ca_pem,
+            &post_with(&path, PUBLIC_NAME, Some(&auth), agent_headers),
+        )
+        .await;
+        log.check(
+            response.status == expected,
+            format!(
+                "{path} reached the agent as {} (expected {expected})",
+                response.status
+            ),
+        );
+    }
+    let _ = provider.drain();
+    let lines = wait_for_log_lines(
+        &mut log,
+        &setup.state_dir.join("capture-sessions").join(&id).join("requests.jsonl"),
+        3,
+    )
+    .await;
+    let marked: Vec<(u64, bool)> = lines
+        .iter()
+        .map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).expect("a log line");
+            (
+                entry["status"].as_u64().unwrap_or_default(),
+                entry["login_rejected"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    log.check(
+        marked == vec![(401, true), (401, false), (200, false)],
+        format!("the refusals marked: {marked:?}"),
     );
 }

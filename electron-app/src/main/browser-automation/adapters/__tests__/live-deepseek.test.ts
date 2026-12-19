@@ -27,7 +27,8 @@
  * - Reasoning mode for extended thinking (similar to Claude/Grok Think Mode)
  * - Real-time web search capability
  *
- * @see milestones/Cloud-Automation.status.md - Milestone M-Live-DeepSeek
+ * @see docs/archive/milestone-status/Cloud-Automation.md (historical) - Milestone M-Live-DeepSeek
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current verification.
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

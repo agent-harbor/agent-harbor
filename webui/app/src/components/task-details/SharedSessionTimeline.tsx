@@ -33,6 +33,8 @@
 import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { For, Show, createResource, createSignal } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { ActivityStrip } from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
 import { DiffViewer } from '@agent-harbor/webui-shared/components/task-details/DiffViewer';
 import { SnapshotBrowser } from '@agent-harbor/webui-shared/components/task-details/SnapshotBrowser';
@@ -201,7 +203,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
         <section
           class="border-t border-bdr bg-surface-muted px-4 py-3"
           data-testid="shared-session-timeline"
-          aria-label="Session recording timeline"
+          aria-label={format(t`Session recording timeline`)}
           aria-busy={seeking()}
         >
           {/* The task page's activity strip (TDP-AREQ7), over the recording's moments. */}
@@ -227,6 +229,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
               <div class="mt-3" data-testid="scrubbed-moment">
                 <pre
                   class="max-h-64 overflow-auto rounded border border-bdr bg-surface-page p-2 font-mono text-[11px] leading-tight text-secondary"
+                  dir="ltr"
                   data-testid="scrubbed-terminal-grid"
                   data-anchor-byte={st().anchorByte}
                 >
@@ -245,10 +248,19 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                       data-testid="browse-fs-moment"
                       data-snapshot-id={st().fsSnapshotId}
                     >
-                      {diffLoading() ? 'Loading filesystem…' : 'Browse filesystem at this moment'}
+                      {diffLoading()
+                        ? format(t`Loading filesystem…`)
+                        : format(t`Browse filesystem at this moment`)}
                     </button>
                     <span class="text-[10px] text-muted tabular-nums" aria-hidden="true">
-                      snapshot {st().fsSnapshotId}
+                      {(() => {
+                        const snapshotId = st().fsSnapshotId ?? '';
+                        return format(
+                          t({
+                            comment: 'snapshotId is the identifier of a filesystem snapshot.',
+                          })`snapshot ${snapshotId}`,
+                        );
+                      })()}
                     </span>
                   </div>
                 </Show>
@@ -257,6 +269,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                   {d => (
                     <div
                       class="mt-2 rounded border border-bdr"
+                      dir="ltr"
                       data-testid="fs-moment-diff"
                       data-snapshot-id={d().snapshotId}
                     >

@@ -2,15 +2,6 @@ launch arguments:
 environment:
   GEMINI_CLI_SYSTEM_SETTINGS_PATH=<root>/session/session-settings/gemini-system-settings.json
 files:
-  -- <root>/workspace/.gemini/settings.json (Workspace)
-     {
-       "context": {
-         "fileName": [
-           "GEMINI.md",
-           "AGENTS.md"
-         ]
-       }
-     }
   -- <root>/session/session-settings/gemini-system-settings.json (LaunchArgument)
      {
        "context": {
@@ -59,7 +50,7 @@ files:
      }
 managed-home settings merged key by key:
 report:
-  instructions.agents-md | partial | context.fileName in the workspace's .gemini/settings.json lists AGENTS.md in <root>/workspace/.gemini/settings.json (workspace, excluded from git for the session); Gemini CLI reads workspace settings only in a folder it trusts (a non-interactive launch trusts it, an interactive one asks)
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   checkpointing | delivered | `general.checkpointing.enabled` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
   compaction.threshold | delivered | `model.compressionThreshold` = 0.75 in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
   compaction.auto | unsupported | Gemini CLI has no automatic-compaction switch

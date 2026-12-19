@@ -33,6 +33,14 @@
 # AH_WEBUI_FIRST_LAUNCH_LOG_FILE also saves all of it to a file. See "First
 # launch" below.
 #
+# AH_WEBUI_EXPECT_VERSION, when set, is the version the server must report at
+# /api/v1/version (its top-level `version`, e.g. 0.6.29 for a release build,
+# 0.6.29-dev+<sha>.<branch> for a dev one). It proves the server that answered
+# is the build under test: in release dry run 49976735281 the macOS check's
+# `ah server start` re-execed into an older app bundle installed on the runner,
+# and a check that read only `/` could have passed on that bundle's WebUI. Set
+# but empty, it fails: the caller could not read the version.
+#
 # Exit status: 0 if the WebUI is served from embedded assets; non-zero otherwise.
 
 set -euo pipefail
@@ -67,6 +75,10 @@ die() {
   exit 1
 }
 
+if [ "${AH_WEBUI_EXPECT_VERSION+set}" = set ] && [ -z "${AH_WEBUI_EXPECT_VERSION}" ]; then
+  die "AH_WEBUI_EXPECT_VERSION is set but empty: the caller could not read the version this build must report"
+fi
+EXPECT_VERSION="${AH_WEBUI_EXPECT_VERSION:-}"
 for budget_var in MAX_WAIT_SECS FIRST_LAUNCH_MAX_SECS; do
   case "${!budget_var}" in
   '' | *[!0-9]* | 0) die "${budget_var} must be a positive whole number of seconds, got '${!budget_var}'" ;;
@@ -343,6 +355,20 @@ if [ "${up}" -ne 1 ]; then
   die "server did not become reachable at ${base_url} within ${MAX_WAIT_SECS}s of its spawn"
 fi
 log "Server answered after $((SECONDS - spawn_secs))s (budget ${MAX_WAIT_SECS}s)."
+
+# The server that answered must be the build under test (AH_WEBUI_EXPECT_VERSION
+# above). `"version"` with its opening quote does not match build_info's
+# `"pkg_version"`, which a dev build also sets to the plain version.
+if [ -n "${EXPECT_VERSION}" ]; then
+  version_body="$(curl --max-time 10 -s "${base_url}/api/v1/version" 2>/dev/null || echo '')"
+  served_version="$(printf '%s' "${version_body}" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 |
+    sed -E 's/.*"([^"]*)"$/\1/' || true)"
+  if [ "${served_version}" != "${EXPECT_VERSION}" ]; then
+    show_server_diagnostics
+    die "the server at ${base_url} reports version '${served_version:-none}', not ${EXPECT_VERSION}: it is not the build under test (GET /api/v1/version: $(printf '%s' "${version_body}" | head -c 300))"
+  fi
+  log "Server reports version ${served_version}, the build under test."
+fi
 
 # Fetch the SPA root. This is the load-bearing assertion.
 root_code="$(curl --max-time 10 -s -o /dev/null -w '%{http_code}' "${base_url}/" 2>/dev/null || echo 000)"

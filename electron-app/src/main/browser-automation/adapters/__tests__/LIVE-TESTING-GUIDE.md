@@ -256,7 +256,7 @@ await input.pressSequentially('test message', { delay: 30 });
 1. Use the Browser Automation Development Guide to explore the current UI
 2. Update the adapter selectors
 3. Update the live tests with new selectors
-4. Document the changes in the service's status.md file
+4. Record the changes and dated test results in [Cloud Sessions](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) under LEGACY-M10
 
 ## Read-Only vs Write Tests
 
@@ -375,9 +375,9 @@ When adding a new service:
 
 ## Related Documentation
 
-- [Browser Automation Development Guide](../../../../docs/Browser-Automation-Development-Guide.md) - Interactive UI exploration workflow
-- [ChatServiceAdapter.status.md](../docs/ChatServiceAdapter.status.md) - Adapter design specification
-- Service-specific status files in `../docs/` for each service
+- [Browser Automation Development Guide](../../../../../../docs/Browser-Automation-Development-Guide.md) - Interactive UI exploration workflow
+- [ChatServiceAdapter.design.md](../docs/ChatServiceAdapter.design.md) - Historical adapter design. See [Cloud Sessions](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10) for current work.
+- [Historical service designs and evidence](../../../../../../docs/archive/milestone-status/adapters.md)
 
 ## Support
 
@@ -385,6 +385,6 @@ If you encounter issues:
 
 1. Check the troubleshooting section above
 2. Review the Browser Automation Development Guide
-3. Check the service's status.md file for known issues
+3. Check LEGACY-M10 and the linked service evidence for known issues
 4. Explore the UI manually using Playwright MCP
 5. Update selectors if the service UI changed

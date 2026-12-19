@@ -135,6 +135,7 @@ struct ViewerSessionParts {
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
     shared_view_banner: Option<String>,
+    recorded_replay: Option<crate::session_viewer_deps::RecordedReplay>,
     /// The session whose workspace tools the viewer opens, and its
     /// workspace ([`AgentSessionDependencies::workspace_tools_session_id`]
     /// with the viewer's workspace root); `None` leaves every tool
@@ -224,6 +225,7 @@ fn build_viewer_session(
         keystroke_tx,
         acp_agent_name,
         shared_view_banner,
+        recorded_replay,
         workspace_tools,
     } = parts;
     let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
@@ -320,7 +322,47 @@ fn build_viewer_session(
     if let Some(banner) = shared_view_banner {
         session.activity_mut().set_acp_info_label(banner);
     }
+    if let Some(replay) = recorded_replay {
+        apply_recorded_replay(&mut session, replay);
+    }
     (session, native_terminal_state)
+}
+
+/// Fold a replayed recording's session events into the Activity model on a
+/// [`crate::clock::ManualClock`] that steps with the recording's own record
+/// times, so each card's start, end and duration are the recorded ones, and
+/// leave the clock at the recording's last record. With `frozen` the render
+/// clock and the viewer's clock are pinned there too
+/// (`specs/ah-agent-record.md` § `--viewer` with `--ui`, `--theme` and
+/// `--frozen`).
+pub fn apply_recorded_replay(
+    session: &mut crate::switchable::SwitchableSession,
+    replay: crate::session_viewer_deps::RecordedReplay,
+) {
+    let clock = Arc::new(crate::clock::ManualClock::new());
+    session.activity_mut().set_clock(clock.clone());
+    // The clock starts at the recording's first record, whose time of day
+    // the cards' times count from.
+    session.activity_mut().set_wall_anchor(
+        crate::clock::Clock::now(clock.as_ref()),
+        std::time::UNIX_EPOCH + Duration::from_nanos(replay.start_ts_ns),
+    );
+    let mut at = replay.start_ts_ns;
+    for (ts_ns, event) in &replay.events {
+        if *ts_ns > at {
+            clock.advance(Duration::from_nanos(ts_ns - at));
+            at = *ts_ns;
+        }
+        session.feed_session_event(event);
+    }
+    if replay.end_ts_ns > at {
+        clock.advance(Duration::from_nanos(replay.end_ts_ns - at));
+    }
+    if replay.frozen {
+        let now = crate::clock::Clock::now(clock.as_ref());
+        session.activity_mut().set_render_now(Some(now));
+        session.pin_instant(Some(now));
+    }
 }
 
 /// The switchable session [`run_session_viewer`] drives for `deps`, built the
@@ -348,6 +390,7 @@ pub fn build_session_viewer_switchable(
         // `run_session_viewer` never shows the passive ACP label.
         acp_agent_name: None,
         shared_view_banner: deps.shared_view_banner.clone(),
+        recorded_replay: deps.recorded_replay.clone(),
         workspace_tools: deps.workspace_tools_session_id.clone().zip(deps.workspace_root.clone()),
     })
     .0
@@ -398,6 +441,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.earliest_buffered_byte,
         deps.backlog_floor_rx,
         deps.follower_updates_rx,
+        deps.recorded_replay,
     )
     .await
 }
@@ -498,6 +542,7 @@ pub fn build_follower_session_view_deps(
         // The follower feeds the terminal; its events feed the Activity view
         // alongside it.
         has_native_view: true,
+        recorded_replay: None,
     }
 }
 
@@ -606,6 +651,7 @@ pub fn build_shared_view_session_deps(
         shared_view_banner: Some(banner),
         // A joined shared view is structured-only: no terminal, no switch.
         has_native_view: false,
+        recorded_replay: None,
     }
 }
 
@@ -841,6 +887,8 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         0,
         None,
         None,
+        // Not a replayed recording.
+        None,
     )
 }
 
@@ -939,6 +987,9 @@ fn run_agent_activity_loop_sync(
     // `earliest_buffered_byte` so moments older than it seek instead of clamp.
     backlog_floor_rx: Option<chan::Receiver<u64>>,
     follower_updates_rx: Option<chan::Receiver<crate::follower_updates::FollowerUpdate>>,
+    // `ah agent replay --viewer --ui`: the recording's session events, folded
+    // into the Activity model before the loop starts (`apply_recorded_replay`).
+    recorded_replay: Option<crate::session_viewer_deps::RecordedReplay>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -983,6 +1034,7 @@ fn run_agent_activity_loop_sync(
             keystroke_tx,
             acp_agent_name,
             shared_view_banner,
+            recorded_replay,
             workspace_tools: workspace_tools_session_id.zip(workspace_root.clone()),
         });
 
@@ -990,6 +1042,12 @@ fn run_agent_activity_loop_sync(
     // index (`install_rpc_moment_index`), installed with the seek floor in
     // force: the initial one, raised by the follower's `BacklogFloor`s, so an
     // index that arrives late (`FollowerUpdate::MomentIndex`) keeps the floor.
+    // A card's header shows its event's time of day (AAT-AREQ1); a replay
+    // anchored its recording's own times already.
+    if !session.activity().has_wall_anchor() {
+        let now = session.activity().clock_now();
+        session.activity_mut().set_wall_anchor(now, std::time::SystemTime::now());
+    }
     let mut current_buffered_floor = earliest_buffered_byte;
     if let Some(index) = recording_moment_index.as_ref() {
         install_rpc_moment_index(
@@ -1056,10 +1114,10 @@ fn run_agent_activity_loop_sync(
 
     // Live-PTY follower channel (Session-Sharing M12). When attached, the
     // in-process follower (owned by the caller) sends decoded `PtyData` chunks
-    // here; the select loop feeds them into the native viewer's vt100 grid. When
-    // absent, we still create a channel and keep its sender alive so the select
-    // arm simply never fires (a disconnected receiver would busy-spin the loop).
-    let mut rx_pty_bytes: chan::Receiver<Vec<u8>> = live_pty_rx.unwrap_or_else(chan::never);
+    // here; the select loop feeds them into the native viewer's vt100 grid, and
+    // its disconnecting (the follower ended) closes the viewer. When absent, the
+    // arm reads a never-firing channel.
+    let rx_pty_bytes: chan::Receiver<Vec<u8>> = live_pty_rx.unwrap_or_else(chan::never);
     // Session-Sharing M14: live follower backlog-floor updates. `never()` when
     // there is no follower stream (leader / mock), so the arm never fires.
     let mut rx_backlog_floor: chan::Receiver<u64> = backlog_floor_rx.unwrap_or_else(chan::never);
@@ -1496,11 +1554,20 @@ fn run_agent_activity_loop_sync(
                         needs_redraw = true;
                     }
                     Err(_) => {
-                        // The follower exited (remote session ended / socket EOF).
-                        // Park this arm on a never-firing receiver so the
-                        // now-disconnected channel stops waking the select loop in
-                        // a busy spin.
-                        rx_pty_bytes = chan::never();
+                        // The follower exited: the followed session ended (its
+                        // runner's exit frame, e.g. after `ah session stop`) or
+                        // its stream closed. Nothing more can reach this
+                        // terminal, so the viewer ends with it rather than
+                        // staying open until it is killed (`specs/CLI/session.md`
+                        // § "Leaving the viewer"). Only a live follower's
+                        // receiver disconnects; without one this arm reads a
+                        // never-firing channel.
+                        tracing::info!("the followed session's stream ended; closing the viewer");
+                        if let Some(ref tx) = shutdown_tx {
+                            let _ = tx.send(());
+                        }
+                        crate::terminal::cleanup_terminal();
+                        return Ok(());
                     }
                 }
             }
@@ -1524,7 +1591,7 @@ fn run_agent_activity_loop_sync(
                         // The shared stream ended (session finished / replay
                         // complete / socket EOF). Park the arm on a never-firing
                         // receiver so the disconnected channel stops waking the
-                        // select loop in a busy spin (mirrors `rx_pty_bytes`).
+                        // select loop in a busy spin.
                         rx_session_event = chan::never();
                     }
                 }
@@ -1815,6 +1882,7 @@ async fn run_agent_activity_loop(
     earliest_buffered_byte: u64,
     backlog_floor_rx: Option<chan::Receiver<u64>>,
     follower_updates_rx: Option<chan::Receiver<crate::follower_updates::FollowerUpdate>>,
+    recorded_replay: Option<crate::session_viewer_deps::RecordedReplay>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1873,6 +1941,7 @@ async fn run_agent_activity_loop(
             earliest_buffered_byte,
             backlog_floor_rx,
             follower_updates_rx,
+            recorded_replay,
         )
     })
     .await?

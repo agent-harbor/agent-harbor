@@ -74,7 +74,6 @@ use ah_tui::view::status_popup::{
     MORE_ABOVE_MARKER, MORE_BELOW_MARKER, PopupLayout, StatusPopup, StatusPopupKind,
 };
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
-use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ah_tui::view_model::version_popup::{LocalVersion, VersionSources};
 use ah_tui::{ReplayKeyOutcome, ReplayViewer};
@@ -90,6 +89,8 @@ use tokio::net::TcpListener;
 
 #[path = "support/version_daemon.rs"]
 mod version_daemon;
+#[path = "support/viewer_dependencies.rs"]
+mod viewer_dependencies;
 
 // ---------------------------------------------------------------------------
 // Logging (AGENTS.md "Test writing guidelines")
@@ -419,22 +420,7 @@ fn settings(side: Side) -> Settings {
 }
 
 fn make_native(settings: &Settings, mode: SessionViewerMode) -> SessionViewerViewModel {
-    use ah_core::WorkspaceFilesEnumerator;
-    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
-
-    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
-        Arc::new(ah_repo::VcsRepo::new(PathBuf::from(".")).unwrap());
-    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
-        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
-    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
-        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
-    );
-    let deps = Arc::new(AutocompleteDependencies {
-        workspace_files,
-        workspace_workflows,
-        workspace_terms,
-        settings: settings.clone(),
-    });
+    let deps = viewer_dependencies::viewer_dependencies(settings.clone());
     let task_entry = SessionViewerViewModel::build_task_entry_view_model(
         &deps,
         "status-row-popup",
@@ -577,7 +563,7 @@ impl Fixture {
                     Vec::new(),
                     20,
                     settings.clone(),
-                    None,
+                    Some(viewer_dependencies::viewer_dependencies(settings.clone())),
                     Theme::default(),
                 );
                 let mut session = SwitchableSession::for_live_recording(
@@ -1453,12 +1439,16 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
 // ---------------------------------------------------------------------------
 
 /// SVSB-AREQ11: every case of the shared popup's behaviour, for every popup
-/// in every view. Failures are collected and reported together, each named
-/// by view, popup and case; the suite also checks by name that it ran every
-/// one.
-#[tokio::test]
-async fn the_shared_popup_behaves_the_same_for_every_popup_in_every_view() {
-    let mut log = TestLog::new("the_shared_popup_behaves_the_same_for_every_popup_in_every_view");
+/// in `view`. Failures are collected and reported together, each named by
+/// view, popup and case; the run also checks by name that it ran every one.
+///
+/// One test per view (M16b): each case waits on the plugin host's first
+/// widget frame and the version popup's hubs, so all 156 cases in one test
+/// took 47 s of nextest's 60-second limit even once no viewer indexed the
+/// checkout. Each view's run starts its own routes and plugin host, as the
+/// single suite did.
+async fn run_suite(view: View, log: &mut TestLog) {
+    assert!(VIEWS.contains(&view));
     std::env::set_var("AH_EXPERIMENTAL_PLUGINS", "1");
     let addr = spawn_routes().await;
     let supervisor = PluginHostSupervisor::spawn_if_enabled(host_config())
@@ -1466,41 +1456,62 @@ async fn the_shared_popup_behaves_the_same_for_every_popup_in_every_view() {
 
     let mut ran = BTreeSet::new();
     let mut failures = Vec::new();
-    for view in VIEWS {
-        for popup in POPUPS {
-            for case in CASES {
-                let outcome = run_case(case, view, popup, addr).await;
-                log.line(format!("{view:?} {popup:?} {case:?}: {outcome:?}"));
-                if let Err(error) = outcome {
-                    failures.push(format!("{view:?} / {popup:?} / {case:?}: {error}"));
-                }
-                ran.insert((view, popup, case));
+    for popup in POPUPS {
+        for case in CASES {
+            let outcome = run_case(case, view, popup, addr).await;
+            log.line(format!("{view:?} {popup:?} {case:?}: {outcome:?}"));
+            if let Err(error) = outcome {
+                failures.push(format!("{view:?} / {popup:?} / {case:?}: {error}"));
             }
+            ran.insert((popup, case));
         }
     }
     supervisor.shutdown().await;
 
-    let expected: BTreeSet<_> = VIEWS
+    let expected: BTreeSet<_> = POPUPS
         .iter()
-        .flat_map(|&view| {
-            POPUPS
-                .iter()
-                .flat_map(move |&popup| CASES.iter().map(move |&case| (view, popup, case)))
-        })
+        .flat_map(|&popup| CASES.iter().map(move |&case| (popup, case)))
         .collect();
-    assert_eq!(ran, expected, "the suite ran every case for every popup");
-    // Four popups in each view, the replay viewer's version popup among
-    // them.
-    assert_eq!(ran.len(), (4 + 4 + 4) * CASES.len());
+    assert_eq!(
+        ran, expected,
+        "{view:?}: the suite ran every case for every popup"
+    );
+    // Four popups in each view, the version popup among them (the replay
+    // viewer's included).
+    assert_eq!(ran.len(), 4 * CASES.len());
     assert!(
-        CASES.iter().all(|&case| ran.contains(&(View::Replay, Popup::Version, case))),
-        "the replay viewer's version popup ran every case"
+        CASES.iter().all(|&case| ran.contains(&(Popup::Version, case))),
+        "{view:?}: the version popup ran every case"
     );
     assert!(
         failures.is_empty(),
-        "{} of {} cases failed:\n{}",
+        "{view:?}: {} of {} cases failed:\n{}",
         failures.len(),
         ran.len(),
         failures.join("\n")
     );
+}
+
+/// The suite in the live recorder's native view.
+#[tokio::test]
+async fn the_shared_popup_behaves_the_same_for_every_popup_in_the_live_native_view() {
+    let mut log =
+        TestLog::new("the_shared_popup_behaves_the_same_for_every_popup_in_the_live_native_view");
+    run_suite(View::LiveNative, &mut log).await;
+}
+
+/// The suite in the live recorder's Agent Activity view.
+#[tokio::test]
+async fn the_shared_popup_behaves_the_same_for_every_popup_in_the_live_activity_view() {
+    let mut log =
+        TestLog::new("the_shared_popup_behaves_the_same_for_every_popup_in_the_live_activity_view");
+    run_suite(View::LiveActivity, &mut log).await;
+}
+
+/// The suite in the `.ahr` replay viewer.
+#[tokio::test]
+async fn the_shared_popup_behaves_the_same_for_every_popup_in_the_replay_viewer() {
+    let mut log =
+        TestLog::new("the_shared_popup_behaves_the_same_for_every_popup_in_the_replay_viewer");
+    run_suite(View::Replay, &mut log).await;
 }

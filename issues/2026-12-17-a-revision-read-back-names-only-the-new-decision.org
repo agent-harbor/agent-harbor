@@ -1,0 +1,28 @@
+#+TITLE: A reopened item's revision is read back by its decision only, so changed conditions go unheard
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-17
+  :observed_in: call-demo-review-fixes (verdict_review.read_back_text); fleet-review-2's post-hoc review of VCP-M1j, low 5
+  :area: PoC/voice-mode/conductor/verdict_review.py (=read_back_text=, =revision=True=)
+  :spec: specs/Voice-Channel.md § Moving between items ("reviewed as a change to it ("Change the decision to …?")"); specs/Voice-Read-Back.md § What Is Read Back ("the decision, then each condition and open item in one sentence each")
+  :owner: the call engine (call-demo)
+  :END:
+
+* Observed
+
+  After "back", a new verdict for an item is read back as "Change the decision to <decision>?".
+  - A low confidence is now said first, and a revision with no decision is read in full
+    (fixed on call-demo-review-fixes).
+  - Its conditions and open items are still not read. A revision that changes only a
+    condition is read as "Change the decision to <the same decision>?". Confirming it accepts
+    conditions the user never heard.
+
+* Expected
+
+  The two specs pull in different directions. Voice-Read-Back.md reads every verdict with its
+  conditions and open items. Voice-Channel.md gives a reopened item's verdict the "Change the
+  decision to …?" form and says nothing about its conditions. One possible resolution: read
+  the conditions and open items that differ from the standing verdict, after the decision and
+  before the question. It needs the operator's decision, recorded in the spec.

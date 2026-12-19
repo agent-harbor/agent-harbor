@@ -96,7 +96,7 @@ ah task --agent claude --prompt "Create a new file 'hello.py' that prints 'Hello
 | GitHub Copilot (CLI)       | iTerm2                          |
 | Google Gemini (CLI)        | Kitty                           |
 | Cursor (CLI / IDE / Cloud) | WezTerm                         |
-| Jules Cloud (Cloud, async) | Tilix                           |
+|                            | Tilix                           |
 
 ## ah-lib (Standard Library)
 

@@ -90,7 +90,6 @@ fn launcher_agents() -> Vec<AgentSoftware> {
                     | AgentSoftware::CloudCodex
                     | AgentSoftware::CloudCopilot
                     | AgentSoftware::CloudCursor
-                    | AgentSoftware::CloudJules
             )
         })
         .collect()

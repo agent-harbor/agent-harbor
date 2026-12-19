@@ -1,0 +1,84 @@
+#+TITLE: Agent-Capability-Model puts the enterMode agent restriction in the event's _meta, where Scenario-Format.md and playback never read it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Capability-Model.md, specs/Scenario-Format.md, crates/ah-scenario-format/src/model.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Capability-Model.md vs ah-scenario-format
+  :END:
+
+* Observed
+
+  =specs/Agent-Capability-Model.md= § "Scenario Mode-Transition Events" →
+  "Agent-restriction metadata" (lines 651-653 @0abed1535a):
+
+  #+begin_quote
+  The restriction is expressed on the event (carried in the event's `_meta`, consistent
+  with the scenario format's `_meta` extensibility) in one of two forms:
+  #+end_quote
+
+  followed by =agents: [codex]= / =exceptAgents: [...]= and =requiresMode: plan=.
+
+  =specs/Scenario-Format.md= § timeline events, =enterMode= / =enterPlanMode=
+  (lines 771-797 @0abed1535a) puts the same fields "on the payload map" and
+  shows:
+
+  #+begin_example
+  - enterPlanMode:
+      agents: [codex]
+  #+end_example
+
+  The code follows Scenario-Format.md. =crates/ah-scenario-format/src/model.rs=,
+  =TimelineEvent::EnterPlanMode= / =TimelineEvent::EnterMode= (lines 1249-1263)
+  deserialize =agents=, =exceptAgents= and =requiresMode= into
+  =EnterModeData= (lines 2817-2835) from the payload; the sibling =_meta= is
+  kept as an opaque =serde_yaml::Value=. =EnterModeData::dispatch= (lines
+  2922 ff.) reads only =self.agents=, =self.except_agents= and
+  =self.requires_mode=. The consumers pass =_meta= along and drop it:
+  =crates/ah-rest-server/src/mock_dependencies.rs= (=PlaybackEventKind::EnterMode { meta: _ }=,
+  line 1809), =tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs=
+  (pattern =TimelineEvent::EnterMode { enter_mode, .. }=, line 6191) and
+  =crates/llm-api-proxy/src/scenario/mod.rs= (=scenario_drives_plan_mode=,
+  line 4048).
+
+  A scenario written from the capability-model spec, e.g.
+  =- enterMode: {modeId: goal}= with =_meta: {agents: [codex]}=, is parsed
+  without error and runs for every agent: the restriction is silently
+  ignored.
+
+* Expected
+
+  One place for the restriction, stated the same in both specs and read by
+  playback; or, if =_meta= is meant, playback reads it there.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a; nothing was run. Read the two spec
+  sections and the code locations named above. Unchanged at =origin/agents=
+  =e7c6710207= (only =ErrorData= and the =error= event changed in those
+  files).
+
+* Suggested direction
+
+  Fix the capability-model spec: say the fields are on the event's payload,
+  as Scenario-Format.md and the code do. Optionally make a restriction key
+  found under =_meta= a parse error, so a scenario written to the old text
+  fails loudly.
+
+* Related
+
+  =milestones/Agent-Capability-Model.milestones.org= CM0. No open issue found
+  (searched =issues/= for =enterPlanMode=, =enterMode=, =exceptAgents=,
+  =requiresMode=).
+
+* Confirmation
+
+  Not yet confirmed. Test idea: in =crates/ah-scenario-format/tests/enter_mode_cm0.rs=,
+  parse a scenario whose =enterMode: {modeId: plan}= event carries
+  =_meta: {agents: [claude]}=, and assert that =dispatch(false, QuestionAgent::Codex, None)=
+  is a =Skip= (the spec's reading). Today it is a =Drive= (Codex's plan entry
+  resolves) because =_meta= is not read. Exact comparison; platform-independent.

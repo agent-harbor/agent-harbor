@@ -11,6 +11,7 @@ managed-home settings merged key by key:
   -- <root>/home/.cursor/cli-config.json (Json, written by delivery)
      {"attribution":{"attributeCommitsToAgent":false,"attributePRsToAgent":false},"notifications":false,"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   effort | unsupported | unverified: Cursor's `effort=` model parameter takes values the server supplies per model; listing them needs a logged-in `--list-models`
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | delivered | in the workspace's `.cursorignore`, excluded from git for the session

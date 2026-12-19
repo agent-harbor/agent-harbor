@@ -129,6 +129,11 @@ pub struct Config {
     #[serde(rename = "secret-shielding")]
     pub secret_shielding: Option<SecretShieldingConfig>,
 
+    /// Active Proxy options (`[active-proxy]`); today the asynchronous
+    /// question rewrite. See specs/Active-Proxy.md.
+    #[serde(default, rename = "active-proxy")]
+    pub active_proxy: Option<ah_config_types::active_proxy::ActiveProxyConfig>,
+
     /// Named LLM provider presets (`[[llm-provider]]`), usable as `--llm-api`
     /// aliases (e.g. `--llm-api local`). See specs/Configuration.md.
     #[serde(default, rename = "llm-provider")]
@@ -1061,6 +1066,27 @@ fn reconcile_auto_answer_key(json: &mut serde_json::Value) {
     }
 }
 
+/// The keys under `section` (the section itself included) whose value a layer
+/// other than the host's own (built-in defaults, system, managed and user
+/// files) supplied, as the merged configuration's provenance records them.
+///
+/// A consumer of a setting that chooses what runs uses this to take the
+/// setting only from the host, in addition to the key scopes that already keep
+/// the other layers out (`specs/Configuration.md` § Key scopes).
+pub(crate) fn keys_set_outside_host_layers<'a>(
+    provenance: &'a config_core::provenance::Provenance,
+    section: &str,
+) -> Vec<&'a String> {
+    let nested = format!("{section}.");
+    provenance
+        .winner
+        .iter()
+        .filter(|(key, _)| key.as_str() == section || key.starts_with(&nested))
+        .filter(|(_, scope)| scope.layer_class() != ah_config_types::key_scopes::LayerClass::Host)
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// Extract subsystem configuration objects from the root config
 impl Config {
     /// Get startup configuration
@@ -1071,6 +1097,15 @@ impl Config {
     /// Get TUI configuration
     pub fn tui(&self) -> &TuiConfig {
         &self.tui
+    }
+
+    /// The interface language's configuration, as the TUI's localizer takes
+    /// it (specs/Localization.md § Locale negotiation and fallback): the
+    /// `locale` key and the `l10n.dir` directory of the `files` provider.
+    pub fn interface_locale(&self) -> (Option<String>, Option<PathBuf>) {
+        let tui = self.tui();
+        let dir = tui.l10n.as_ref().and_then(|l10n| l10n.dir.as_ref()).map(PathBuf::from);
+        (tui.locale.clone(), dir)
     }
 
     /// Get Manager Agent configuration (`[manager]` section), if present.
@@ -1165,6 +1200,13 @@ impl Config {
     /// `config-core`.
     pub fn secret_shielding(&self) -> Option<&SecretShieldingConfig> {
         self.secret_shielding.as_ref()
+    }
+
+    /// The layered `[active-proxy.rewrite-sync-questions]` table.
+    pub fn rewrite_sync_questions(
+        &self,
+    ) -> Option<&ah_config_types::active_proxy::RewriteSyncQuestionsConfig> {
+        self.active_proxy.as_ref()?.rewrite_sync_questions.as_ref()
     }
 
     /// Named `[[llm-provider]]` presets, usable as `--llm-api` aliases.
@@ -1322,6 +1364,24 @@ mod tests {
         assert_eq!(config.logging.level, Some(CliLogLevel::Info));
     }
 
+    /// The interface language's configuration reaches the TUI's localizer:
+    /// the `locale` key and `l10n.dir` (specs/Localization.md § TUI), unset
+    /// when the configuration has neither.
+    #[test]
+    fn interface_locale_reads_locale_and_l10n_dir() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "locale": "de",
+            "l10n": { "dir": "/srv/ah-l10n" }
+        }))
+        .unwrap();
+        assert_eq!(
+            config.interface_locale(),
+            (Some("de".to_string()), Some(PathBuf::from("/srv/ah-l10n")))
+        );
+        let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(config.interface_locale(), (None, None));
+    }
+
     /// Tests Config subsystem accessor methods return correct values.
     #[test]
     #[serial_test::serial(env)]
@@ -1378,6 +1438,7 @@ mod tests {
             },
             sandbox: None,
             secret_shielding: None,
+            active_proxy: None,
             llm_provider: Vec::new(),
             sudo: None,
             network_access: None,

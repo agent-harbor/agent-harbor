@@ -1,0 +1,56 @@
+#+TITLE: Agent Session Supervision SS-12 still calls the delivery time of a capture-forced instruction undecided after SS-10 decided it
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Session-Supervision.md, crates/ah-session-supervision/src/recovery_decision.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Session-Supervision.md vs ah-session-supervision recovery_decision
+  :END:
+
+* Observed
+  - =specs/Agent-Session-Supervision.md= § 5 SS-12, lines 1490-1492@0abed1535a: "When an instruction
+    is delivered relative to the resumed agent's turn is not decided here (Outstanding Tasks of
+    milestone M3: a capture-forced instruction under =ResumeAwaitingInput=); the store only grants
+    the one send."
+  - The same spec, § 5 SS-10, bullet "Delivery while awaiting input", lines 1284-1300@0abed1535a:
+    "When a non-empty restart capture selects the instruction for a capability whose =WakeBehavior=
+    is =ResumeAwaitingInput=, the instruction is delivered just before the next authorized input,
+    and never at once ... Rationale: operator decision, 2026-12-05."
+  - Code: =crates/ah-session-supervision/src/recovery_decision.rs=, =enum InstructionDeliveryPoint=
+    (line 432@0abed1535a) with =BeforeNextAuthorizedInput= and =WithResume=; =decide_recovery=
+    selects =BeforeNextAuthorizedInput= at line 1064@0abed1535a.
+  - =milestones/Agent-Session-Supervision.milestones.org= line 1587 records that "The two open
+    questions of M3 P2 were decided by the operator on 2026-12-05 ... a capture-forced instruction
+    under =ResumeAwaitingInput= is delivered just before the next authorized input"; line 1588
+    records the =decide_recovery= change and its tests.
+
+* Expected
+  SS-12 should say that the delivery point is decided by SS-10 ("Delivery while awaiting input")
+  and that the store grants the one send at that point, instead of pointing at an M3 open question
+  that is closed.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: =specs/Agent-Session-Supervision.md=
+  §5 SS-10 and SS-12, =crates/ah-session-supervision/src/recovery_decision.rs=, the M3 entries of
+  =milestones/Agent-Session-Supervision.milestones.org=.
+  Re-checked at f358c1fb7f: still present. The SS-12 sentence is at lines 1504-1506 of the tip
+  and SS-10's "Delivery while awaiting input" at line 1298.
+
+* Suggested direction
+  Fix the spec: replace the SS-12 sentence with "When an instruction is delivered relative to the
+  resumed agent's turn is SS-10's (Delivery while awaiting input); the store only grants the one
+  send." No code change.
+
+* Related
+  milestones/Agent-Session-Supervision.milestones.org M3 (deliverable on recovery templates), M5
+  (production delivery).
+
+* Confirmation
+  Not yet confirmed. This is a spec-text contradiction; confirmation is reading both paragraphs.
+  The behaviour is already pinned by
+  =test_session_supervision_capture_instruction_waits_for_next_input=
+  (=crates/ah-session-supervision/tests/=), which asserts =BeforeNextAuthorizedInput= for
+  =ResumeAwaitingInput= with a non-empty capture (exact comparison, all platforms).

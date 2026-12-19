@@ -14,6 +14,7 @@
  */
 
 import { createSignal, type Accessor } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /** A recorded clip. */
 export interface VoiceClip {
@@ -42,20 +43,43 @@ export interface ComposerAttachment {
   durationMs?: number;
 }
 
-/** A size as the chips show it. */
-export function formatAttachmentSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+/** A size's figure and unit: bytes under 1 KB, else KB or MB with one decimal. */
+function sizeParts(bytes: number): { size: string; unit: 'B' | 'KB' | 'MB' } {
+  if (bytes < 1024) return { size: String(bytes), unit: 'B' };
+  if (bytes < 1024 * 1024) return { size: (bytes / 1024).toFixed(1), unit: 'KB' };
+  return { size: (bytes / (1024 * 1024)).toFixed(1), unit: 'MB' };
 }
 
-/** The line a sent message carries for its attachments ('' when none). */
+/** A size as the chips show it, in the viewer's language. */
+export function formatAttachmentSize(bytes: number): string {
+  const { size, unit } = sizeParts(bytes);
+  switch (unit) {
+    case 'B':
+      return format(t({ comment: 'A file size in bytes, abbreviated' })`${size} B`);
+    case 'KB':
+      return format(t({ comment: 'A file size in kilobytes, abbreviated' })`${size} KB`);
+    case 'MB':
+      return format(t({ comment: 'A file size in megabytes, abbreviated' })`${size} MB`);
+  }
+}
+
+/** A size as the note sent to the agent words it: English, like the rest of the prompt. */
+function promptAttachmentSize(bytes: number): string {
+  const { size, unit } = sizeParts(bytes);
+  return `${size} ${unit}`;
+}
+
+/**
+ * The line a sent message carries for its attachments ('' when none). It is
+ * part of the prompt the agent reads, so it stays English (specs/Localization.md
+ * § Never-localized outputs).
+ */
 export function attachmentsNote(attachments: readonly ComposerAttachment[]): string {
   if (attachments.length === 0) return '';
   const names = attachments.map(a =>
     a.kind === 'voice' && a.durationMs !== undefined
       ? `${a.name} (voice, ${Math.round(a.durationMs / 1000)} s)`
-      : `${a.name} (${formatAttachmentSize(a.sizeBytes)})`,
+      : `${a.name} (${promptAttachmentSize(a.sizeBytes)})`,
   );
   return `Attached (names only, the files were not uploaded): ${names.join(', ')}`;
 }

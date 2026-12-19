@@ -1,0 +1,72 @@
+#+TITLE: Agent-Feedback documents content upload and delete answers the server does not give: {path, size, etag} and 200 where the server answers {file: {…sizeBytes…}} and 204
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Feedback.md, specs/REST-Service/API.md, crates/ah-rest-server/src/handlers/feedback.rs, crates/ah-rest-api-contract/src/types.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs crates/ah-rest-server/src/handlers/feedback.rs
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Feedback.md= § "2. Upload content files (optional,
+  remote agents)" (lines 1193-1201 and 1219-1223@0abed1535a):
+
+  #+begin_example
+  PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}
+  → 200 OK
+  { "path": "assets/sidebar.png", "size": 84231, "etag": "\"abc\"" }
+  ...
+  DELETE /api/v1/tasks/{tid}/feedback/{fid}/content/{path}        # 200
+  #+end_example
+
+  =specs/REST-Service/API.md= § Feedback content (lines 5798-5802 and
+  5820-5824@0abed1535a) gives the same PUT body but says DELETE answers
+  "Response `204 No Content`", and its listing example uses =size= too
+  (line 5813).
+
+  Code:
+  - =put_feedback_content= (=crates/ah-rest-server/src/handlers/feedback.rs=
+    line 1817@0abed1535a) returns =Json(FeedbackContentPutResponse { file })=;
+    =FeedbackContentPutResponse= (=crates/ah-rest-api-contract/src/types.rs=
+    line 15576) is ={ "file": FeedbackContentFile }=, and =FeedbackContentFile=
+    (line 15538) serializes =path=, =sizeBytes=, =contentType=, =etag=,
+    =lastModified=. The answer is therefore
+    ={"file":{"path":…,"sizeBytes":…,"contentType":…,"etag":…}}=; there is no
+    top-level =path= or =size=.
+  - =delete_feedback_content= (line 1887) returns =StatusCode::NO_CONTENT=
+    (line 1905), i.e. =204=, as API.md says and Agent-Feedback.md does not.
+  - The TypeScript client follows the code (=js-libs/rest-client/src/types.ts=,
+    =FeedbackContentPutResponse= at line 8221, =sizeBytes=).
+
+  A wrapper written from Agent-Feedback.md's "language-agnostic HTTP calls"
+  reads =size= from the PUT answer and gets nothing, and treats the =204=
+  of a DELETE as unexpected if it checks for =200=.
+
+* Expected
+  The two specs and the server agree on one PUT answer shape and one DELETE
+  status. The code and the generated client already agree with each other,
+  so the specs are the stale side.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec
+  passages above, the two handlers, the two contract types and the
+  TypeScript client type. Unchanged at the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Update Agent-Feedback.md § 2 (and API.md's PUT and listing examples) to the
+  wrapped =file= object with =sizeBytes=/=contentType=/=lastModified=, and the
+  DELETE line to =204=.
+
+* Related
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "2. Upload content files".
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] § Feedback content.
+
+* Confirmation
+  Not yet confirmed. A REST server test (=crates/ah-rest-server/tests/=):
+  =PUT .../content/a.png= and assert the JSON body's shape; =DELETE= it and
+  assert the status. This pins today's behaviour (=file.sizeBytes=, =204=);
+  the confirmation of the issue is that the spec examples fail to match it.
+  Exact comparison; platform independent.

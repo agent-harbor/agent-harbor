@@ -325,6 +325,7 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -360,6 +361,7 @@ impl MockServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -580,6 +582,7 @@ impl MockServerDependencies {
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -2379,6 +2382,19 @@ impl SessionStore for AcpBridgeSessionStore {
         self.create_and_spawn(request, team, Some(task_id)).await
     }
 
+    // The underlying store creates the sessions, so it holds their one-off
+    // credentials: it answers whether one can be held, and forgets it.
+    async fn check_one_off_key_can_be_held(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<(), crate::session_credentials::VaultLocked> {
+        self.inner.store.check_one_off_key_can_be_held(request).await
+    }
+
+    async fn forget_session_llm_credential(&self, session_id: &str) {
+        self.inner.store.forget_session_llm_credential(session_id).await
+    }
+
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
         self.inner.store.get_session(session_id).await
     }
@@ -2564,6 +2580,7 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2599,6 +2616,7 @@ impl RealAgentDependencies {
             ahr_event_writers: None,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -2800,6 +2818,7 @@ impl RealAgentDependencies {
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),

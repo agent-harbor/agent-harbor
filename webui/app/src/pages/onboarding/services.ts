@@ -9,6 +9,14 @@
 
 import type { OnboardingApi } from '@agent-harbor/platform-contract/onboarding';
 
+import type { SessionImportSelection } from '../../components/onboarding/session-import-settings';
+
 export interface OnboardingPageServices {
   api: OnboardingApi;
+  /**
+   * Persist onboarding completion and trigger third-party session import
+   * (`POST /api/onboard/complete`) with the selected agents (defaulting to
+   * `"Import all"` when Advanced settings is never opened).
+   */
+  completeOnboarding?: (sessionImport: SessionImportSelection) => Promise<void>;
 }

@@ -8,12 +8,20 @@
 # for the current worktree is stopped, not daemons from other worktrees.
 #
 # It signals only the daemon start-ah-fs-snapshots-daemon.sh recorded
-# ($SOCKET_PATH.launched: PID and start time), and only while that PID still
+# (<records>.launched: PID and start time), and only while that PID still
 # names the same process. A daemon answering on this worktree's socket that no record
 # accounts for is reported and left running, and the script exits 1: it may
 # belong to someone else, and nothing here kills by name, pattern or socket.
 # The daemon's descendants (FUSE host, interpose daemon) are recorded in
-# $SOCKET_PATH.children for kill-worktree-ah-fs-snapshots-daemons.sh.
+# <records>.children for kill-worktree-ah-fs-snapshots-daemons.sh.
+#
+# <records> is $SOCKET_PATH for an unprivileged run. Run as root (the
+# root-owned copy the agent-iteration sudoers drop-in names runs this without
+# a password, for any process running as the developer), it is
+# <root state dir>/daemon (ahfsd_record_base): root reads and writes no record
+# in the developer's runtime directory, and signals a recorded PID only while
+# it is a root process running this install's daemon binary
+# (ahfsd_process_runs_exe_as_root).
 
 set -euo pipefail
 
@@ -28,6 +36,9 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # Prefer NixOS's setuid sudo wrapper over the plain store copy.
 source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
+# The root state directory and the developer-side steps (sourced here, not
+# only through recorded-daemon-process.sh, so that the installer copies it).
+source "$SCRIPT_DIR/lib/root-owned-install.sh"
 source "$SCRIPT_DIR/lib/recorded-daemon-process.sh"
 
 CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
@@ -36,12 +47,16 @@ CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
 # When invoked via `sudo`, restore the original user's `XDG_RUNTIME_DIR`
 # so the socket path the daemonctl binary computes matches what the
 # user-mode daemon actually uses.
+# REAL_UID/REAL_GID are also read by ah_run_as_real_user.
+# shellcheck disable=SC2034
 if [ "$(id -u)" = "0" ] && [ -n "${SUDO_UID:-}" ]; then
   REAL_UID="$SUDO_UID"
+  REAL_GID="${SUDO_GID:-}"
   : "${XDG_RUNTIME_DIR:=/run/user/$SUDO_UID}"
   export XDG_RUNTIME_DIR
 else
   REAL_UID="$(id -u)"
+  REAL_GID="$(id -g)"
 fi
 
 # Compute the worktree-specific socket path.
@@ -118,7 +133,19 @@ socket_holder_pid() {
   echo ""
 }
 
-UNIT_RECORD="$SOCKET_PATH.unit"
+# Where this worktree's launch records are (see the header).
+if ! RECORD_BASE="$(ahfsd_record_base "$SOCKET_PATH" find)"; then
+  echo "ERROR: no root-owned directory for the daemon's launch records; nothing stopped." >&2
+  exit 1
+fi
+UNIT_RECORD="$RECORD_BASE.unit"
+
+# Succeed for a transient unit name of the form the start script generates for
+# this user. A unit record, whoever wrote it, steers `systemctl stop/kill` and
+# the MainPID that is signalled below, so nothing else is taken from it.
+unit_name_ok() {
+  [[ "$1" =~ ^ah-fs-snapshots-daemon-${REAL_UID}-[0-9]+-[0-9]+\.service$ ]]
+}
 
 # Units the previous launch may have left behind that systemd still knows
 # about. `systemctl show` needs no privileges, so this is a cheap way to tell
@@ -127,18 +154,12 @@ transient_unit_candidates() {
   command -v systemctl >/dev/null 2>&1 || return 0
 
   local units=()
-  if [ -r "$SOCKET_PATH.unit" ]; then
-    local recorded
-    recorded="$(cat "$SOCKET_PATH.unit" 2>/dev/null || true)"
-    # The record sits in the user's runtime directory, and this script may
-    # run as root (the root-owned copy the agent-iteration drop-in names): take
-    # only a name of the form the start script generates for this user, so the
-    # record cannot steer root's `systemctl stop/kill` at another unit.
-    if [[ "$recorded" =~ ^ah-fs-snapshots-daemon-${REAL_UID}-[0-9]+-[0-9]+\.service$ ]]; then
-      units+=("$recorded")
-    elif [ -n "$recorded" ]; then
-      echo "Ignoring unexpected unit name in $SOCKET_PATH.unit: $recorded" >&2
-    fi
+  local recorded
+  recorded="$(ahfsd_read_file "$UNIT_RECORD" | head -1)"
+  if unit_name_ok "$recorded"; then
+    units+=("$recorded")
+  elif [ -n "$recorded" ]; then
+    echo "Ignoring unexpected unit name in $UNIT_RECORD: $recorded" >&2
   fi
   # Always also try the legacy fixed-name unit for backward compatibility.
   units+=("ah-fs-snapshots-daemon-$REAL_UID.service")
@@ -165,9 +186,8 @@ cleanup_transient_unit() {
 
   if [ ${#units[@]} -eq 0 ]; then
     # Systemd has no trace of any unit, so the only possible leftover is the
-    # tracking file. It lives in the user's own runtime directory, so removing
-    # it needs no privileges and no prompt.
-    rm -f "$SOCKET_PATH.unit" 2>/dev/null || true
+    # tracking file.
+    ahfsd_remove_file "$UNIT_RECORD"
     return 0
   fi
 
@@ -200,11 +220,11 @@ cleanup_transient_unit() {
     "${sudo_prefix[@]}" rm -f "/run/systemd/transient/$unit" 2>/dev/null || true
   done
   "${sudo_prefix[@]}" systemctl daemon-reload 2>/dev/null || true
-  rm -f "$SOCKET_PATH.unit" 2>/dev/null || "${sudo_prefix[@]}" rm -f "$SOCKET_PATH.unit" 2>/dev/null || true
+  ahfsd_remove_file "$UNIT_RECORD"
 }
 
-DAEMON_RECORD="$SOCKET_PATH.launched"
-CHILDREN_RECORD="$SOCKET_PATH.children"
+DAEMON_RECORD="$RECORD_BASE.launched"
+CHILDREN_RECORD="$RECORD_BASE.children"
 
 RUNNING=0
 if daemon_is_running; then
@@ -224,7 +244,9 @@ if [ -z "$RECORDED" ] && [ -e "$UNIT_RECORD" ] && command -v systemctl >/dev/nul
   # unit's main process is the daemon it started, so the unit record names it
   # just as well.
   recorded_unit="$(ahfsd_read_file "$UNIT_RECORD" | head -1)"
-  if [ -n "$recorded_unit" ]; then
+  if [ -n "$recorded_unit" ] && ! unit_name_ok "$recorded_unit"; then
+    echo "Ignoring unexpected unit name in $UNIT_RECORD: $recorded_unit" >&2
+  elif [ -n "$recorded_unit" ]; then
     main_pid="$(systemctl show -p MainPID --value "$recorded_unit" 2>/dev/null || true)"
     case "$main_pid" in
     '' | 0 | *[!0-9]*) ;;
@@ -284,6 +306,26 @@ if [ "$DAEMON_PID" -lt 100 ] 2>/dev/null; then
   echo "ERROR: Refusing to signal PID $DAEMON_PID (system process)."
   echo "Use 'systemctl stop ah-fs-snapshots-daemon' to manage the system-wide daemon."
   exit 1
+fi
+
+# Root signals only the daemon it launched: a root process running this
+# install's daemon binary (release or debug build under $TARGET_ROOT; for the
+# root-owned copies, the installed one). A record that names anything else,
+# however it came to name it, is refused.
+if [ "$(id -u)" = "0" ]; then
+  expected_exes=()
+  for build_dir in "$TARGET_ROOT/release" "$TARGET_ROOT/debug"; do
+    if physical="$(cd -P -- "$build_dir" 2>/dev/null && pwd -P)"; then
+      expected_exes+=("$physical/ah-fs-snapshots-daemon")
+    fi
+  done
+  if ! ahfsd_process_runs_exe_as_root "$DAEMON_PID" ${expected_exes[@]+"${expected_exes[@]}"}; then
+    {
+      echo "ERROR: recorded PID $DAEMON_PID is not a root process running ${expected_exes[*]:-the daemon binary under $TARGET_ROOT};"
+      echo "       refusing to signal it."
+    } >&2
+    exit 1
+  fi
 fi
 
 # The FUSE host and interpose daemon are the daemon's children. Record them

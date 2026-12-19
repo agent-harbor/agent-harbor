@@ -10,6 +10,7 @@
 
 import { For, Show, type JSX } from 'solid-js';
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import { getCategoryLabel } from '@agent-harbor/webui-shared/viewmodel/arena-vm';
 import {
   CODING_LANGUAGES,
@@ -42,8 +43,9 @@ const TREND_CLASS: Record<string, string> = {
 };
 
 function languageLabel(lang: string): string {
-  if (lang === 'all') return 'All languages';
+  if (lang === 'all') return format(t`All languages`);
   if (lang === 'c-cpp') return 'C/C++';
+  // A programming language's name, shown as it is (not translated).
   return lang.charAt(0).toUpperCase() + lang.slice(1);
 }
 
@@ -51,7 +53,12 @@ function languageLabel(lang: string): string {
 function Rank(props: { rank: number }): JSX.Element {
   return (
     <span
-      aria-label={`Rank ${props.rank}`}
+      aria-label={(() => {
+        const rank = props.rank;
+        return format(
+          t({ comment: 'rank is the place in the leaderboard, 1 being the best.' })`Rank ${rank}`,
+        );
+      })()}
       class={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-xs tabular-nums ${
         props.rank <= 3 ? 'bg-brand/15 font-semibold text-heading' : 'font-medium text-secondary'
       }`}
@@ -67,9 +74,9 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
       {/* Header with category tabs */}
       <div class="border-b border-bdr px-gutter-page">
         <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
-          Leaderboard
+          {format(t`Leaderboard`)}
         </h2>
-        <nav class="flex gap-1" aria-label="Leaderboard category tabs" role="tablist">
+        <nav class="flex gap-1" aria-label={format(t`Leaderboard category tabs`)} role="tablist">
           <For each={LEADERBOARD_CATEGORIES}>
             {cat => (
               <button
@@ -90,7 +97,7 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
       <div class="flex items-center gap-4 px-gutter-page pt-3">
         <Show when={props.category === 'coding'}>
           <label class="flex items-center gap-2 text-xs font-medium text-secondary">
-            Language
+            {format(t({ comment: 'A programming language filter.' })`Language`)}
             <select
               value={props.language}
               onChange={e => props.onLanguageChange(e.currentTarget.value)}
@@ -102,14 +109,14 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
           </label>
         </Show>
         <label class="flex items-center gap-2 text-xs font-medium text-secondary">
-          Period
+          {format(t({ comment: 'The time range the rankings cover.' })`Period`)}
           <select
             value={props.timeRange}
             onChange={e => props.onTimeRangeChange(e.currentTarget.value as LeaderboardTimeRange)}
           >
-            <option value="all">All time</option>
-            <option value="30d">Last 30 days</option>
-            <option value="7d">Last 7 days</option>
+            <option value="all">{format(t`All time`)}</option>
+            <option value="30d">{format(t`Last 30 days`)}</option>
+            <option value="7d">{format(t`Last 7 days`)}</option>
           </select>
         </label>
       </div>
@@ -120,27 +127,31 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
           when={props.ratings.length > 0}
           fallback={
             <div class="flex flex-col items-center justify-center gap-1 py-16 text-center">
-              <p class="text-base font-semibold text-heading">No battles yet</p>
+              <p class="text-base font-semibold text-heading">{format(t`No battles yet`)}</p>
               <p class="text-sm text-secondary">
-                Rankings appear once arena battles have been voted on.
+                {format(t`Rankings appear once arena battles have been voted on.`)}
               </p>
               <a href="/arena" class="btn btn-primary mt-3">
-                Start a battle
+                {format(t`Start a battle`)}
               </a>
             </div>
           }
         >
           {/* Left-aligned at the page's 24 px edge, with the title, tabs and filters above. */}
-          <table class="w-full max-w-[1200px] text-left text-sm">
+          <table class="w-full max-w-[1200px] text-start text-sm">
             <thead class="sticky top-0 bg-surface-page">
               <tr class="border-b border-bdr text-xs font-medium uppercase tracking-wider text-secondary">
-                <th class="w-16 px-3 py-3 text-center">Rank</th>
-                <th class="px-3 py-3">Model</th>
-                <th class="px-3 py-3">Provider</th>
-                <th class="px-3 py-3 text-right">ELO</th>
-                <th class="px-3 py-3 text-right">Battles</th>
-                <th class="px-3 py-3 text-right">Win rate</th>
-                <th class="px-3 py-3 text-right">Trend</th>
+                <th class="w-16 px-3 py-3 text-center">{format(t`Rank`)}</th>
+                <th class="px-3 py-3">{format(t`Model`)}</th>
+                <th class="px-3 py-3">{format(t`Provider`)}</th>
+                <th class="px-3 py-3 text-end">
+                  {format(
+                    t({ comment: 'The Elo rating of a model, a chess-style skill score.' })`ELO`,
+                  )}
+                </th>
+                <th class="px-3 py-3 text-end">{format(t`Battles`)}</th>
+                <th class="px-3 py-3 text-end">{format(t`Win rate`)}</th>
+                <th class="px-3 py-3 text-end">{format(t`Trend`)}</th>
               </tr>
             </thead>
             <tbody>
@@ -150,19 +161,21 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
                     <td class="px-3 py-2.5 text-center">
                       <Rank rank={index() + 1} />
                     </td>
-                    <td class="px-3 py-2.5 font-medium text-primary">{rating.modelName}</td>
+                    <td class="px-3 py-2.5 font-medium text-primary">
+                      <span dir="ltr">{rating.modelName}</span>
+                    </td>
                     <td class="px-3 py-2.5 text-secondary">{rating.provider}</td>
-                    <td class="px-3 py-2.5 text-right font-mono font-semibold text-primary">
+                    <td class="px-3 py-2.5 text-end font-mono font-semibold text-primary">
                       {formatElo(rating.elo)}
                     </td>
-                    <td class="px-3 py-2.5 text-right tabular-nums text-secondary">
+                    <td class="px-3 py-2.5 text-end tabular-nums text-secondary">
                       {rating.battles}
                     </td>
-                    <td class="px-3 py-2.5 text-right tabular-nums text-secondary">
+                    <td class="px-3 py-2.5 text-end tabular-nums text-secondary">
                       {formatWinRate(rating.wins, rating.battles)}
                     </td>
                     <td
-                      class={`px-3 py-2.5 text-right text-xs font-semibold tabular-nums ${
+                      class={`px-3 py-2.5 text-end text-xs font-semibold tabular-nums ${
                         TREND_CLASS[getTrendColor(rating.trend)] ?? 'text-secondary'
                       }`}
                     >
@@ -180,9 +193,17 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
         {/* Inside the gutter and as wide as the table, so its rule ends where
             the table's rules end. */}
         <div class="mx-gutter-page flex max-w-[1200px] items-center justify-between border-t border-bdr py-3 text-xs text-secondary">
-          <span>{props.totalBattles} total battles</span>
+          <span>
+            {(() => {
+              const count = props.totalBattles;
+              return format(tn('{$count} total battle', '{$count} total battles', { count }));
+            })()}
+          </span>
           <Show when={props.lastUpdated}>
-            <span>Last updated: {props.lastUpdated}</span>
+            {(() => {
+              const updated = props.lastUpdated;
+              return <span>{format(t`Last updated: ${updated}`)}</span>;
+            })()}
           </Show>
         </div>
       </Show>

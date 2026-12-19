@@ -84,6 +84,7 @@ describe('the ring routes', () => {
       started: 'ring_started',
       updated: 'ring_updated',
       ended: 'ring_ended',
+      display: 'display',
     });
   });
 
@@ -196,6 +197,14 @@ describe('the ring stream frames', () => {
       ),
     ).toEqual({ event: 'ring_ended', ringId: 'urgent-1', outcome: 'answered', by: surface });
     expect(parseVoiceRingEvent('ring_ended', JSON.stringify({ ringId: 'urgent-1' }))).toBeNull();
+    // Show on… (WCALL-AREQ9): the call to show, and the surface to show it on.
+    expect(
+      parseVoiceRingEvent(
+        'display',
+        JSON.stringify({ callId: 'call-1', title: 'Build broke', surface: 'tv-1' }),
+      ),
+    ).toEqual({ event: 'display', callId: 'call-1', title: 'Build broke', surface: 'tv-1' });
+    expect(parseVoiceRingEvent('display', JSON.stringify({ callId: 'call-1' }))).toBeNull();
     expect(parseVoiceRingEvent('ring_started', '{not json')).toBeNull();
     expect(parseVoiceRingEvent('ring_started', JSON.stringify({ ring: { ringId: 1 } }))).toBeNull();
     expect(parseVoiceRingEvent('something_else', '{}')).toBeNull();
@@ -254,6 +263,59 @@ describe('the answered call routes', () => {
   });
 });
 
+describe('Show on…', () => {
+  it('lists the surfaces, each online or not, dropping malformed ones', async () => {
+    const { api, sent } = client({
+      status: 200,
+      body: {
+        surfaces: [
+          {
+            id: 'tv-1',
+            label: 'Living room TV',
+            screen: 'large',
+            inputs: ['dpad', 'nose'],
+            lastSeenAt: '2026-12-12T10:00:00Z',
+            online: true,
+          },
+          // A hub from before `online` is read as offline.
+          { id: 'old', label: 'Old phone', screen: 'huge', lastSeenAt: '2026-12-01T10:00:00Z' },
+          { label: 'no id', lastSeenAt: '2026-12-12T10:00:00Z', online: true },
+        ],
+      },
+    });
+    expect(await api.listVoiceSurfaces()).toEqual([
+      {
+        id: 'tv-1',
+        label: 'Living room TV',
+        screen: 'large',
+        inputs: ['dpad'],
+        lastSeenAt: '2026-12-12T10:00:00Z',
+        online: true,
+      },
+      { id: 'old', label: 'Old phone', lastSeenAt: '2026-12-01T10:00:00Z', online: false },
+    ]);
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/surfaces',
+      method: 'GET',
+      body: undefined,
+    });
+  });
+
+  it('sends the call to the surface chosen, and rejects a refusal', async () => {
+    const { api, sent } = client(
+      { status: 202, body: { callId: 'call 1', surface: 'tv-1' } },
+      { status: 422, body: { error: 'that surface has no screen' } },
+    );
+    await api.showVoiceCallOn('call 1', 'tv-1');
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/calls/call%201/display',
+      method: 'POST',
+      body: { surface: 'tv-1' },
+    });
+    await expect(api.showVoiceCallOn('call 1', 'speaker')).rejects.toBeInstanceOf(ApiClientError);
+  });
+});
+
 describe('readVoiceCallVerdict', () => {
   it("reads the engine's confidence, its level and the turns it cites (WCALL-AREQ5)", () => {
     expect(
@@ -288,5 +350,56 @@ describe('readVoiceCallVerdict', () => {
     ).toEqual({ n: null, state: 'to_confirm', text: 'T', confidence: 'low' });
     expect(readVoiceCallVerdict({ state: 'to_confirm' })).toBeNull();
     expect(readVoiceCallVerdict('nope')).toBeNull();
+  });
+});
+
+describe('the inbox voice mode (VCP-M1f; API.md § Voice Input, TTS, and Calls)', () => {
+  it('turns the mode on for this surface and returns its call', async () => {
+    const { api, sent } = client({ status: 201, body: { callId: 'call-7' } });
+    await expect(api.startInboxVoiceMode(surface)).resolves.toEqual({ on: true, callId: 'call-7' });
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/inbox-mode',
+      method: 'POST',
+      body: { surface },
+    });
+  });
+
+  it('reads a 409 with nothing waiting as a refusal, not an error', async () => {
+    const { api } = client({ status: 409, body: { error: 'nothing waits in the inbox' } });
+    await expect(api.startInboxVoiceMode(surface)).resolves.toEqual({
+      on: false,
+      reason: 'nothing_waits',
+    });
+  });
+
+  it('reads a 409 naming a call as the mode already on, with that call', async () => {
+    const { api } = client({
+      status: 409,
+      body: { error: 'the inbox voice mode is already on', callId: 'call-3' },
+    });
+    await expect(api.startInboxVoiceMode(surface)).resolves.toEqual({
+      on: false,
+      reason: 'already_on',
+      callId: 'call-3',
+    });
+  });
+
+  it('throws every other refusal', async () => {
+    const { api } = client({ status: 503, body: { error: 'no call engine is configured' } });
+    await expect(api.startInboxVoiceMode(surface)).rejects.toBeInstanceOf(ApiClientError);
+  });
+
+  it('turns the mode off, and reads a 404 as already off', async () => {
+    const { api, sent } = client(
+      { status: 202, body: { callId: 'call-7' } },
+      { status: 404, body: { error: 'the inbox voice mode is not on' } },
+    );
+    await expect(api.stopInboxVoiceMode()).resolves.toBe('call-7');
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/inbox-mode',
+      method: 'DELETE',
+      body: undefined,
+    });
+    await expect(api.stopInboxVoiceMode()).resolves.toBeUndefined();
   });
 });

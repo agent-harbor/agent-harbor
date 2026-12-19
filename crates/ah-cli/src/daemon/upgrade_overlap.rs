@@ -125,10 +125,7 @@ pub(crate) fn spawn_activation_successor(
         .arg(control_sock)
         .env("AH_ACTIVATION_STORE", successor.activation_store)
         .env("AH_RUNTIME_ROOT", successor.runtime_root)
-        .env("AH_RUNTIME_ROOT_CHANNEL", successor.runtime_channel)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .env("AH_RUNTIME_ROOT_CHANNEL", successor.runtime_channel);
     // The pin is the activation's: without one the successor has none, rather
     // than the GC root of whatever build ran the activation (its launcher
     // exports its own, `nix/lib/agent-harbor-wrapper.nix`).
@@ -197,6 +194,150 @@ pub(crate) fn spawn_activation_successor(
         cmd.arg("--no-rest");
     }
 
+    let (mut process, waiter) = start_successor(&mut cmd, successor.pid_file_path, &log_file)
+        .with_context(|| {
+            format!(
+                "spawning successor daemon from {} for old pid {}",
+                successor.daemon_bin.display(),
+                successor.existing.pid
+            )
+        })?;
+    info!(
+        old_pid = successor.existing.pid,
+        new_pid = process.id(),
+        unit = process.unit().unwrap_or("none (a detached child, in this process's cgroup)"),
+        runtime_root = %successor.runtime_root.display(),
+        "spawned successor daemon"
+    );
+    wait_for_activation_successor_ready(
+        &mut process,
+        waiter,
+        SuccessorWait {
+            pid_file_path: successor.pid_file_path,
+            old_pid: successor.existing.pid,
+            budgets: ActivationBudgets::from_env(),
+            installed_version_dir: successor.runtime_root,
+            log_file: &log_file,
+            publish_on_commit: successor.publish_on_commit,
+        },
+    )
+}
+
+/// The successor process the coordinator waits for.
+pub(crate) enum SuccessorProcess {
+    /// The main process of a transient user unit of its own, placed as a fresh
+    /// daemon is (`specs/Process-Memory-Bounds.md` § Placement): it does not
+    /// stay in the coordinator's cgroup, which may be the predecessor's unit,
+    /// stopped with everything in it once the predecessor exits.
+    Unit(ah_server::daemon_placement::StartedUnit),
+    /// A detached child of the coordinator, in the coordinator's cgroup: the
+    /// placement is `detached`, or `auto` found no user manager to start a
+    /// unit.
+    Child(std::process::Child),
+}
+
+impl SuccessorProcess {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Unit(unit) => unit.pid,
+            Self::Child(child) => child.id(),
+        }
+    }
+
+    fn unit(&self) -> Option<&str> {
+        match self {
+            Self::Unit(unit) => Some(&unit.unit),
+            Self::Child(_) => None,
+        }
+    }
+
+    /// How the successor ended, once it has: its exit status, or for a unit's
+    /// main process, which is not this process's child, how the user manager
+    /// reports the unit ended. The unit's process is watched through a pidfd
+    /// (`StartedUnit::alive`), the death watch a fresh unit-placed daemon's
+    /// spawner uses in place of the readiness pipe, which does not cross
+    /// `systemd-run`.
+    fn try_wait(&mut self) -> std::io::Result<Option<String>> {
+        match self {
+            Self::Child(child) => Ok(child.try_wait()?.map(|status| status.to_string())),
+            Self::Unit(unit) => Ok((!unit.alive()).then(|| {
+                let state = unit.end_state();
+                format!(
+                    "unit {}.service: {}",
+                    unit.unit,
+                    if state.is_empty() {
+                        "collected, its end not known"
+                    } else {
+                        state.as_str()
+                    }
+                )
+            })),
+        }
+    }
+
+    /// Stop the successor and wait for it to be gone: the unit is stopped
+    /// (`systemctl --user stop` returns once it has), the child killed and
+    /// reaped.
+    fn kill(&mut self) {
+        match self {
+            Self::Unit(unit) => ah_server::spawn::stop_user_unit(&unit.unit),
+            Self::Child(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// The environment `cmd` gives its child: this process's, with the values
+/// `cmd` sets or removes applied.
+fn command_environment(cmd: &StdCommand) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => environment.insert(key.to_os_string(), value.to_os_string()),
+            None => environment.remove(key),
+        };
+    }
+    environment.into_iter().collect()
+}
+
+/// Start the successor `cmd` describes, placed as a fresh daemon is
+/// (`specs/Process-Memory-Bounds.md` § Placement, "The successor"): in a
+/// transient user unit of its own with the daemon's memory limit, as
+/// `AH_DAEMON_PLACEMENT` in its environment chooses, or else as a detached
+/// child of the coordinator with a readiness channel.
+///
+/// The successor's standard output and error go to its log file either way,
+/// as a unit's would to the unit's output: a successor that dies before its
+/// logger is up says why there (the field case of 2026-12-19 died silently,
+/// both sent to `/dev/null`).
+fn start_successor(
+    cmd: &mut StdCommand,
+    pid_file: &Path,
+    log_file: &Path,
+) -> Result<(SuccessorProcess, Option<ReadinessWaiter>)> {
+    let args: Vec<std::ffi::OsString> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(std::ffi::OsStr::to_os_string)
+        .collect();
+    // No readiness pipe crosses `systemd-run`: a token the coordinator
+    // inherited names a descriptor that means nothing to the unit.
+    let environment: Vec<_> = command_environment(cmd)
+        .into_iter()
+        .filter(|(key, _)| key != ah_server::client::READY_TOKEN_ENV)
+        .collect();
+    if let Some(unit) =
+        ah_server::daemon_placement::start(&ah_server::daemon_placement::DaemonSpawn {
+            pid_file,
+            args: &args,
+            env: &environment,
+            exact_env: true,
+        })?
+    {
+        return Ok((SuccessorProcess::Unit(unit), None));
+    }
+
     // Establish an event-driven readiness channel so we wake the instant the
     // successor has drained the predecessor, rebound the sockets, and written its
     // PID file — rather than only discovering takeover on the next poll tick.
@@ -216,36 +357,20 @@ pub(crate) fn spawn_activation_successor(
             None
         }
     };
-
-    let mut child = cmd.spawn().with_context(|| {
-        format!(
-            "spawning successor daemon from {} for old pid {}",
-            successor.daemon_bin.display(),
-            successor.existing.pid
-        )
-    })?;
-    let new_pid = child.id();
-    info!(
-        old_pid = successor.existing.pid,
-        new_pid,
-        runtime_root = %successor.runtime_root.display(),
-        "spawned successor daemon"
-    );
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file)
+        .with_context(|| format!("opening the successor's log {}", log_file.display()))?;
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
     // The child inherited the (Unix) write FD at fork; drop our writer copy so the
     // read end can observe EOF if the successor dies without signalling.
     let waiter = readiness.map(|ch| ch.into_waiter());
-    wait_for_activation_successor_ready(
-        &mut child,
-        waiter,
-        SuccessorWait {
-            pid_file_path: successor.pid_file_path,
-            old_pid: successor.existing.pid,
-            budgets: ActivationBudgets::from_env(),
-            installed_version_dir: successor.runtime_root,
-            log_file: &log_file,
-            publish_on_commit: successor.publish_on_commit,
-        },
-    )
+    Ok((SuccessorProcess::Child(child), waiter))
 }
 
 /// The log file a hot-upgrade successor writes: the one auto-spawned daemons
@@ -345,7 +470,7 @@ const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// successor is never killed; reaching the takeover backstop is reported with
 /// the state the operator is actually in.
 pub(crate) fn wait_for_activation_successor_ready(
-    child: &mut std::process::Child,
+    child: &mut SuccessorProcess,
     mut readiness: Option<ReadinessWaiter>,
     wait: SuccessorWait<'_>,
 ) -> Result<DaemonPidFile> {
@@ -586,7 +711,7 @@ enum PastPrepare {
 /// waiting when it turns out to be committed or in doubt, and an error
 /// describing the clean rollback otherwise.
 fn abort_or_continue(
-    child: &mut std::process::Child,
+    child: &mut SuccessorProcess,
     pid_file_path: &Path,
     old_pid: u32,
     prepare: Duration,
@@ -603,10 +728,7 @@ fn abort_or_continue(
         );
         return Ok(PastPrepare::Committed);
     }
-    let outcome = abort_unless_committed(pid_file_path, successor_pid, old_pid, || {
-        let _ = child.kill();
-        let _ = child.wait();
-    })
+    let outcome = abort_unless_committed(pid_file_path, successor_pid, old_pid, || child.kill())
     .with_context(|| {
         format!(
             "could not abort successor daemon pid {successor_pid} at the prepare deadline; it was left running and may still take over {}",

@@ -10,6 +10,8 @@
 
 import { Match, Show, Switch, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
 import { CallHistory } from '../../components/calls/CallHistory';
 import type { CallsPageVM } from './calls-page-vm';
@@ -17,22 +19,22 @@ import type { CallsPageVM } from './calls-page-vm';
 export function CallsPageView(props: { vm: CallsPageVM }): JSX.Element {
   const vm = props.vm;
   const center = (
-    <section class="mx-auto w-full max-w-3xl px-4 py-6" aria-label="Calls">
+    <section class="mx-auto w-full max-w-3xl px-4 py-6" aria-label={format(t`Calls`)}>
       <Switch>
         <Match when={vm.state() === 'loading'}>
           <p class="text-sm text-secondary" role="status" data-testid="calls-loading">
-            Loading calls…
+            {format(t`Loading calls…`)}
           </p>
         </Match>
         <Match when={vm.state() === 'error'}>
           <div class="space-y-2" data-testid="calls-error">
-            <p class="text-sm text-primary">The calls could not be loaded.</p>
+            <p class="text-sm text-primary">{format(t`The calls could not be loaded.`)}</p>
             <button
               type="button"
               class="inline-flex min-h-9 items-center rounded-md border border-border-interactive px-3 text-sm font-medium text-primary focus-ring"
               onClick={() => vm.retry()}
             >
-              Try again
+              {format(t`Try again`)}
             </button>
           </div>
         </Match>
@@ -56,9 +58,9 @@ export function CallsPageView(props: { vm: CallsPageVM }): JSX.Element {
   return (
     <BrowsePageFrame
       shell={vm}
-      title="Calls"
+      title={format(t`Calls`)}
       testId="calls"
-      rightToggleLabel="Toggle the right sidebar"
+      rightToggleLabel={format(t`Toggle the right sidebar`)}
       center={center}
       contents={<></>}
     />

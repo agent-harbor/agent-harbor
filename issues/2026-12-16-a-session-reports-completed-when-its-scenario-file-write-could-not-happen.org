@@ -1,0 +1,128 @@
+#+TITLE: A session reports `completed` when its scenario's declared file write could not happen
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ b7b1682040523 (ah-rest-server built from this tree; ah CLI 0.6.26 from the runtime root)
+  :area: `crates/ah-rest-server/src/executor.rs` session completion; `ah acp client` tool-call result handling; `mock-agent` scenario replay
+  :END:
+
+* Observed
+
+  A task created through =POST /api/v1/tasks= with an
+  =acp_stdio_launch_command= of =mock-agent --scenario
+  tests/scenarios/basic/basic_file_write.yaml= reports =status: completed=
+  whether or not the scenario's declared side effect could be written.
+
+  The control arm's session log contains exactly one item — the scenario's own
+  scripted assistant line, =Completed basic file write scenario= — and no
+  permission error, no tool-call failure, and nothing at =error= or =warn= in
+  the server log. The failure is silent at every surface a caller can see:
+  the status, the logs, and the events.
+
+* Expected
+
+  A session whose agent could not perform a declared tool call should not
+  report =completed=. The scenario states its own expectation
+  (=expect.artifacts: [{type: taskFile, pattern: test.txt}]=), so the
+  information needed to distinguish the two outcomes is present in the
+  scenario and is not consulted at completion.
+
+  =status: completed= is what an API client keys on, so it should carry that
+  distinction, or the API should expose a result a client can check instead.
+
+* Evidence
+
+  Two arms, the same request, differing only in whether the workspace is
+  writable:
+
+  | arm | workspace | status | =test.txt= |
+  |-----+-----------+--------+------------|
+  | positive | writable | =completed= at t+10s | present, with the scenario's declared content |
+  | control | =chmod -R a-w= | =completed= at t+10s | ABSENT |
+
+  The positive arm is a genuine end-to-end session: the process tree showed
+  =ah agent record --agent-software acp ... -- ah acp client --working-copy
+  in-place --acp-agent-cmd <mock-agent> --scenario basic_file_write.yaml=, and
+  =test.txt= held the scenario's declared content.
+
+  The control arm's log, in full:
+
+  #+begin_example
+  {"items":[{"level":"info","message":"Completed basic file write scenario",
+             "ts":"2026-12-16T02:29:49.116Z"}]}
+  #+end_example
+
+  The recording for the control arm exists (=recording.ahr=, 2390 bytes).
+
+* Related
+
+  - =issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md=
+    reports a task reported completed between phases. Same symptom class — a
+    completion that is not one — by a different mechanism.
+
+* ANSWERED 2026-12-19: the write IS attempted and its error is swallowed
+
+  The question this issue left open is settled, and it is the first of the two
+  candidates: lost error propagation, not a replay that never touches the
+  filesystem.
+
+  =mock-agent= routes the tool through the ACP connection —
+  =crates/mock-agent/src/executor.rs:1892=: "Route writeFile tool uses to
+  file_writes so they are executed via =conn.write_text_file()= in
+  =replay_side_effects=" — so a real write is attempted against the client's
+  filesystem capability. Its result is then discarded,
+  =executor.rs:2989-2998=:
+
+  #+begin_src rust
+  if let Err(err) = conn
+      .write_text_file(...)
+      .await
+  {
+      tracing::warn!(path = %edit.path, ?err, "write_text_file failed");
+  }
+  #+end_src
+
+  The failure is caught, downgraded to a =warn!= in mock-agent's own tracing
+  output, and replay continues. Nothing marks the tool call failed, so the
+  session's status, logs and events — every surface an API client can read —
+  stay clean, which is exactly what the control arm observed.
+
+  So the positive arm's file was genuinely written by this path, and the
+  control arm's was genuinely attempted and refused. The fix is to fail the
+  tool call when the write fails, rather than only to log it.
+
+  *And that fix has a precedent in this very file, for the other half of the
+  same bug.* =executor.rs:2095= documents it:
+
+  #+begin_quote
+  A =writeFile= we could not dispatch is surfaced as a FAILED tool call, last,
+  so it is not overwritten by the scenario's scripted =status=/=result= above.
+  It must reach the session rather than only the log: the previous behaviour
+  (an empty-path write that =replay_side_effects= =warn!=-logged) left both the
+  event stream and the session status claiming success, which is precisely how
+  a mis-keyed fixture went unnoticed.
+  #+end_quote
+
+  So the UNDISPATCHABLE case — an unresolvable destination — was already found
+  to be exactly this defect and was fixed by pushing a failed tool-call update
+  last, after the scripted notifications. The DISPATCHED-THEN-FAILED case,
+  which is what an unwritable workspace produces, still only =warn!=s. Same
+  consequence, same remedy, half applied.
+
+  The one difference the implementer should expect: =write_dest_error= is
+  detected at dispatch time, before the notifications go out, whereas a write
+  that fails during =replay_side_effects= has already had its scripted status
+  emitted. So this half needs a follow-up =ToolCallUpdate= marking the call
+  failed, rather than the pre-emptive push the existing arm uses.
+
+* Not established
+
+  Whether any other =replay_side_effects= step discards its result the same
+  way. Only the =write_text_file= arm was read; a terminal command's exit
+  status and the other side effects were not, and the same pattern there would
+  have the same consequence.
+
+  Also not established: whether =expect.artifacts= is honoured by any runner.
+  If some harness checks it, the gap is only that the REST path does not.

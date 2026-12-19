@@ -795,6 +795,13 @@ impl AgentStatusArgs {
                     e.summary()
                 );
             }
+            SessionEvent::AntiHalting(e) => {
+                println!(
+                    "[{}] ANTI_HALTING {}",
+                    format_timestamp(e.timestamp),
+                    e.display_summary()
+                );
+            }
             // The account handoff a migration or a seed reads from the
             // recording, not a timeline entry this listing prints.
             SessionEvent::SessionAccountHandoff(_) => {}

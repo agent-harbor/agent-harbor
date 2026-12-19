@@ -684,14 +684,21 @@ test-nixos-hub-pg-failover:
 
 # The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
 # repository, the restore drill, and a point-in-time restore behind the
-# restore-barrier hook (t_hub_pg_backup_restore).
+# restore barrier, raised and obeyed by the locally built `ah` (build it
+# first; t_hub_pg_backup_restore, Durable-HA M20).
 test-nixos-hub-pg-backup-restore:
-    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+    {{root-dir}}/tests/nix-nixos-hub-pg-backup-restore/run-hub-pg-backup-restore-test.sh
 
 # The hub database modules without a VM: their evaluation and refusals, and
 # the alert rules' promtool unit tests (FHA-M6).
 test-hub-database-modules-nix:
     system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
+
+# The always-on listener's read-back (finding 138) on GNOME and Plasma 6
+# (Wayland) in NixOS VMs, against the packaged ah-background and its
+# read-back candidate build. Not built by any workflow.
+test-nixos-voice-read-back-desktop:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-voice-read-back-desktop-test"
 
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
@@ -1116,7 +1123,7 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 
 # Run Rust tests (this workspace + the commercial platform workspace)
 [positional-arguments]
-test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     status=0; \
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
     if [ "$#" -eq 0 ]; then \
@@ -1160,7 +1167,7 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # cargo-nextest and PostgreSQL (see `test-rust-package`).
 [doc('Run tests by name across the whole workspace (slow; prefer test-rust-package-focused <crate> <filter>)')]
 [positional-arguments]
-test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust-single *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     status=0; \
     selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'; \
     package_selected=0; \
@@ -1201,7 +1208,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 # caller's `*args` are `"${@:2}"`.
 [doc("Run one package's tests in either workspace (pre-builds the helper binaries)")]
 [positional-arguments]
-test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust-package pkg *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     if [ -f "{{commercial-manifest}}" ] && \
        cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
          | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then \
@@ -1388,6 +1395,22 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
+[doc("Count the user-facing literals left in a namespace (--namespace <ns>) or under paths by the literal-string rule, in every file whether or not it imports the l10n runtime and ignoring eslint-disable comments (specs/Localization.md § Source-code checks); --max N fails above N, --json prints the findings")]
+[positional-arguments]
+l10n-literal-count *args:
+    yarn tsx scripts/l10n-literal-count.ts "$@"
+
+[doc("Check the localization catalogs (specs/Localization.md § Catalog checker): the WebUI's PO trees by rules 1-6, and that every Rust crate's l10n/en literals file is what extraction writes")]
+l10n-check:
+    yarn tsx scripts/l10n-check.ts
+    just l10n-extract --check
+
+[doc("Extract the WebUI's t`…`/tn literals into webui/l10n/templates/<namespace>.pot, merge every locale's .po (fuzzy carry-forward) and write the msg typings, then the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
+[positional-arguments]
+l10n-extract *args:
+    yarn tsx scripts/l10n-extract-webui.ts "$@"
+    cargo run -q -p ah-l10n --features build --bin ah-l10n-extract -- "$@" $(for d in crates/*/l10n/en; do dirname "$(dirname "$d")"; done)
+
 [doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]
 [positional-arguments]
 eval-semantic-index *args:
@@ -1420,12 +1443,28 @@ test-url-handler-e2e *args: clean-ci-skipped-tests
 # run against the stand-in, with the observed reason) are reported by name
 # (the skip report below lists them); with AH_TEST_REQUIRE_REAL_AGENTS=1 a
 # missing agent fails. The capture wrapper and the stand-in are `llm-api-proxy`
-# beside `ah`, built first.
+# beside `ah`, built first, with the command-trace shim the wrapper preloads
+# into a native agent to redirect its connections: without it `ah` launches a
+# native agent uncaptured, straight to its real provider (gpu-server-002,
+# 2026-12-15, a fresh target directory: Claude Code, Codex and MiniMax Code
+# sent their dummy keys to their real providers).
 [doc("Run the SAC-M8 real-agent matrix: each installed agent launched through ah with the shared configuration and dummy credentials, routed through the capture to a local stand-in provider, and checked against the requests it sent")]
 [positional-arguments]
 test-agent-config-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+
+# SAC-M16's AGENTS.md measurement (crates/ah-cli/tests/agent_config_sac_m16.rs):
+# every installed launcher agent, on SAC-M8's matrix harness and stand-in
+# provider, with dummy credentials only. `AH_SAC_M16_AGENTS=claude,codex`
+# narrows the rows; `AH_SAC_MATRIX_RUN=<id>` judges recorded runs again.
+[doc("Run SAC-M16's real-agent AGENTS.md measurement (every installed launcher agent, stand-in provider)")]
+[positional-arguments]
+test-agents-md-e2e *args: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m16 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
@@ -2604,7 +2643,7 @@ test-tui-integration *args: build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --test dashboard_integration_tests -p ah-tui "$@"
 # Run Rust tests with verbose output
 [positional-arguments]
-test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust-verbose *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
@@ -2614,7 +2653,7 @@ test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-l
 # `build-loop-driver`: the full workspace includes the suites that drive the real
 # `ah review`, which runs the compiled ah-lib loop.
 [positional-arguments]
-test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
+test-rust-shard shard total *args: build-loop-driver build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
 
 # Run the library-unit baseline used by generic PR workers. The complete
@@ -2770,11 +2809,6 @@ test-windows-sandbox-integration:
 # Covers: integration + stress scenarios for race conditions and resource leaks
 test-windows-sandbox-stress:
     "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
-
-# Cloud automation mock pipeline (headless, provider streaming)
-test-cloud-automation-mock:
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-automation-core -- driver_mock_provider_streams_events --nocapture
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode --nocapture
 
 test-cloud-automation-playwright-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
@@ -2977,7 +3011,7 @@ browser-real-sites *args:
 # Tests the infrastructure for live integration testing against real third-party websites.
 # Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
 # Skips gracefully if profile doesn't exist or SKIP_LIVE_TESTS=true is set.
-# See milestones/Cloud-Automation.status.md for details.
+# See milestones/2026-11-19-Cloud-Sessions.milestones.org for details.
 test-live-framework:
     cd electron-app && yarn test --project=unit --grep "Live Test Framework"
 
@@ -3316,14 +3350,6 @@ build-sbx-helper-release:
 legacy-test:
     export RUBYLIB=legacy/ruby/lib && ruby -Ilegacy/ruby/test legacy/ruby/test/run_tests_shell.rb
 
-# Run codex-setup integration tests (Docker-based)
-legacy-test-codex-setup-integration:
-    ./setup-tests/test-runner.sh
-
-# Run the Claude Code cloud setup tests (claude-code-setup + SessionStart hook; no Docker)
-legacy-test-claude-code-setup:
-    ./setup-tests/claude-code-setup-test.sh
-
 # Run only snapshot-related tests (ZFS, Btrfs, and Git providers)
 legacy-test-snapshot:
     RUBYLIB=legacy/ruby/lib ruby scripts/run_snapshot_tests.rb
@@ -3399,6 +3425,11 @@ lychee-clean-cache:
 # Add URLs to the known-good list (for URLs that fail automated checks)
 allow-urls *urls:
     ./scripts/lychee-allow-urls.sh {{urls}}
+
+# lint-specs' checks (markdownlint, cspell, lychee) on the given spec paths
+# only, every one fatal; for a plan that verifies its own specs.
+lint-spec-paths +paths:
+    scripts/lint-spec-paths.sh {{paths}}
 
 # Spell-check Markdown with cspell (uses default dictionaries unless configured)
 md-spell:
@@ -3609,6 +3640,16 @@ test-remove-cache-dir:
 # and a sudo stand-in; the install cases need root and are skipped otherwise).
 test-root-owned-install:
     scripts/tests/test-root-owned-install.sh
+
+# Verify that the daemon start/stop scripts, run as root the way the
+# agent-iteration sudoers drop-in runs their root-owned copies, never read,
+# write or signal anything named by a path in the developer's directories:
+# records live in root's state directory, developer-side steps run as the
+# developer, and only the installed daemon binary's root process is signalled
+# (in a temporary directory, with stand-ins for systemd-run, systemctl, sudo
+# and the daemon; needs root and is skipped otherwise; Linux only).
+test-root-daemon-records:
+    scripts/tests/test-root-daemon-records.sh
 
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
@@ -3942,6 +3983,14 @@ user-fuse-setup:
 #
 # Use `just disable-agent-iteration-on-daemon` to remove the drop-in and
 # the copies.
+#
+# NOT YET A SECURITY BOUNDARY: the root daemon this starts still lets any
+# process running as you get root through its own socket API (a FUSE mount
+# request that chowns any directory to you; a symlinked FUSE runtime
+# directory). Until the daemon confines mount points and runtime
+# directories in dev mode too, this drop-in amounts to passwordless root for
+# every process running as you.
+# See issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org.
 enable-agent-iteration-on-daemon:
     @cargo build --quiet --release --package ah-fs-snapshots-daemon --bins
     @cargo build --quiet --release --package agentharborfs-fuse-host --features fuse
@@ -4884,10 +4933,34 @@ webui-test-failed:
 webui-test-storybook *args: webui-build-libs
     ./scripts/webui-test-storybook.sh "$@"
 
+# The UI kit (specs/Design-System/UI-Kit.md): write its two builds from
+# assets/ui-kit/ah-ui-kit.css and app.css (commit them), or check they are current.
+ui-kit-build:
+    cd webui/app && npx tsx scripts/build-ui-kit.ts
+
+ui-kit-build-check:
+    cd webui/app && npx tsx scripts/build-ui-kit.ts --check
+
+# The UI kit's guards that need no browser (bridge, drift, tokens, contrast,
+# chart; the Extension Page Kit's layer and the plugin host's tui-kit and
+# runtime charts).
+test-ui-kit:
+    cd webui/app && npx vitest run --config vitest.ui-kit.config.ts
+    cd js-libs/plugin-host && ../../node_modules/.bin/vitest run tests/tui-kit.test.ts tests/client-runtime-charts.test.ts tests/client-runtime.test.ts
+
+# The UI kit's browser checks against a Storybook it starts (no leak; the
+# catalog in every theme; live theme switches). Captures and the log go to
+# target/ui-kit-visual/<timestamp>/. Arguments go to the check, e.g.
+# `just test-ui-kit-visual --checks extension` (the Extension Page Kit's only).
+[positional-arguments]
+test-ui-kit-visual *args:
+    ./scripts/test-ui-kit-visual.sh "$@"
+
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
 specs/WebUI-PRD.md
-milestones/WebUI.status.md
+milestones/WebUI-E2E-Testing.plan.org
+docs/archive/milestone-status/WebUI.md
 specs/REST-Service.md
 specs/REST-Service.status.md
 specs/Configuration.md
@@ -4925,7 +4998,8 @@ repomix-agent-questions *args:
 # Create repomix bundle of Multi-OS fleet specs and related status/plans
 REPOMIX_MULTI_OS_FLEET_PATTERNS := replace("""
 specs/Multi-OS-Testing.md
-milestones/Multi-OS-Testing.status.md
+milestones/Fleet-Connect.milestones.org
+docs/archive/milestone-status/Multi-OS-Testing.md
 specs/FS-Snapshots/FS-Snapshots-Overview.md
 specs/Agent-Time-Travel.md
 specs/Lima-VM-Images.md
@@ -5212,6 +5286,30 @@ test-release-repo-package-names:
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the YUM repository signs every .rpm with the release key and
+# refuses one that is unsigned or signed with another key (specs/Packaging.md,
+# "RPM package signatures"), and that the APT and YUM repositories sign only
+# with a key in the trusted keys directory, serve its keyring and verify
+# against it ("The release key and its keyring package"). Throwaway keys; real
+# nFPM, rpmsign, createrepo_c, reprepro and gpgv.
+test-yum-repo-rpm-signing:
+    @"{{root-dir}}/tests/yum-repo-rpm-signing-test"
+
+# Validate scripts/archive_keyring.py: packaging/keys holds the sealed release
+# key alone, named by its fingerprint, and the keyrings and the pinned list
+# built from it agree with gpg and gpgv (specs/Packaging.md § "The release key
+# and its keyring package"). Throwaway keys.
+test-archive-keyring:
+    @python3 -I "{{root-dir}}/tests/archive_keyring_test.py"
+
+# The install script on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9
+# and fedora:41 installs from APT and YUM test repositories signed with a
+# throwaway key it pins, and verifies them through the keyring package's file;
+# it refuses a served keyring with a key outside its pinned list. Opt-in:
+# needs docker and network (stand-in payloads, real packages and scripts).
+test-install-script-signed-repos:
+    @"{{root-dir}}/tests/install-script-signed-repos-test"
+
 # Validate that the release bundles only agent-harbor-fs with the Nix bundler
 # and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).
 test-nix-bundler-release-outputs:
@@ -5481,6 +5579,19 @@ check-nfpm-packages dist="dist" *options:
 check-tarball-ah-channel channel +tarballs:
     python3 -I "{{root-dir}}/scripts/check_tarball_ah_channel.py" --channel "$1" "${@:2}"
 
+# Refuse each artifact (a built `ah`, or a directory such as the WebUI bundle)
+# that names a machine of the internal fleet; the names are listed once, in
+# scripts/release-fleet-names.txt. release.yml runs it on every `ah` a Linux
+# tarball ships, before upload.
+[positional-arguments]
+check-release-fleet-names +paths:
+    python3 -I "{{root-dir}}/scripts/check-release-fleet-names.py" "$@"
+
+# The check above, and the release.yml steps that run it. No build needed;
+# AH_FLEET_NAMES_BINARY=/path/to/ah also scans a built binary.
+test-release-fleet-names:
+    @python3 "{{root-dir}}/tests/release_fleet_names_test.py"
+
 # The release check above, on real nfpm packages of the real configs, with
 # each defect it exists for put into the directory (IS-M9).
 test-check-nfpm-packages:
@@ -5667,6 +5778,11 @@ test-darwin-devshell-eval:
 test-webui-csr-assets-contract:
     @bash "{{root-dir}}/tests/webui-csr-assets-contract"
 
+# The service worker's notes bundle (webui/app/sw-notes.config.ts) compiles its
+# `t` tags: built through Vite with and without the l10n plugin.
+test-webui-sw-notes-bundle:
+    @node "{{root-dir}}/tests/webui-sw-notes-bundle.test.mjs"
+
 # notify must not resolve with macos_kqueue for macOS: ah-agents names
 # notify::FsEventWatcher, which kqueue removes (checked from Linux).
 test-notify-macos-backend-contract:
@@ -5747,6 +5863,12 @@ check-public-channels *args:
 test-windows-ggml-portable:
     @python3 "{{root-dir}}/tests/windows_ggml_portable_contract.py"
 
+# AHE-M1: validate that the Electron build workflow builds exactly the tag
+# electron/build.toml names, applies every patch or fails, never runs inside
+# release.yml, and records each archive's hash (electron_build_contract).
+test-electron-build-contract:
+    @bash "{{root-dir}}/tests/electron-build-contract-test"
+
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
@@ -5808,9 +5930,12 @@ test-git-hook-install:
 # attribution, timeouts and restarts with a recording gate; then the real
 # clippy gate in the gate tests' seven-crate fixture (docs-only skip, crate
 # change linted, a crate broken through a dependency it never touched, a lost
-# race that reuses the passed tree).
+# race that reuses the passed tree); then its trust boundary, item by item
+# (scripts/test_land_queue_security.py: reviewed shas, the pushed batch, the
+# managed hook, the record store, the lease, notices, protected branches,
+# the mode, submodule URLs).
 test-land-queue:
-    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue scripts.test_land_queue_security
 
 # RunQuota is the only CPU and memory authority of a test run
 # (tests/runquota_bridge_test.py): the real scripts/run-test-suite.sh,
@@ -6641,7 +6766,8 @@ test-fskit-basic-mount:
 REPOMIX_TUI_PATTERNS := replace("""
 specs/AGENTS.md
 specs/TUI-PRD.md
-milestones/TUI.status.md
+milestones/2026-12-09-TUI-Round4-Design.milestones.org
+docs/archive/milestone-status/TUI.md
 specs/TUI-Testing-Architecture.md
 specs/REST-Service.md
 specs/REST-Service.status.md
@@ -6718,7 +6844,8 @@ crates/agentharborfs-e2e-tests/**
 REPOMIX_CLOUD_AUTOMATION_PATTERNS := replace("""
 specs/Agent-Browsers/Agent-Browser-Profiles.md
 specs/Browser-Automation/**
-milestones/Cloud-Automation.status.md
+milestones/2026-11-19-Cloud-Sessions.milestones.org
+docs/archive/milestone-status/Cloud-Automation.md
 """, "\n", ",")
 
 # AgentHarborFS specs-only include patterns as a multiline string
@@ -6781,7 +6908,8 @@ REPOMIX_COMPUTER_USE_PATTERNS := replace("""
 specs/Computer-Use/**
 specs/Browser-Automation/**
 specs/Agent-Browsers/Agent-Browser-Profiles.md
-milestones/Cloud-Automation.status.md
+milestones/2026-11-19-Cloud-Sessions.milestones.org
+docs/archive/milestone-status/Cloud-Automation.md
 specs/Milestone-Files.md
 specs/Executor-Enrollment.md
 specs/Multi-OS-Testing.md
@@ -6868,6 +6996,10 @@ replay-mock-agent-sessions:
 [doc('Record WebUI scenario recordings (the ah-recording plugin runs it on a cache miss): just record-webui-fixtures [name...]')]
 record-webui-fixtures *names:
     scripts/record-webui-fixtures.sh {{names}}
+
+[doc('Capture the TUI Agent Activity view from a recording for Storybook (WTA-AREQ15): just capture-tui-stories --ahr <session.ahr> --theme <name> --script <script.json> --out <capture.json>')]
+capture-tui-stories *args:
+    scripts/capture-tui-stories.sh {{args}}
 
 # Replay the most recent mock-agent session recording
 replay-last-mock-agent-session:
@@ -7216,7 +7348,8 @@ launch-browser-profile profile *args:
 
 # Command Tracing include patterns as a multiline string
 REPOMIX_COMMAND_TRACING_PATTERNS := replace("""
-milestones/R9.status.md
+milestones/Command-Output-Capture.milestones.org
+docs/archive/milestone-status/R9.md
 specs/R9.md
 crates/ah-command-trace-shim/**
 crates/ah-command-trace-client/**
@@ -7264,7 +7397,6 @@ specs/Agent-Browsers/Agent-Browser-Profiles.md
 specs/Glossary.md
 specs/Long-Horizon-Loop-Driver.milestones.org
 specs/ACP.md
-specs/Cloud-Setup-Mixins.md
 specs/Local-Mode.md
 """, "\n", ",")
 
@@ -7388,8 +7520,12 @@ VENV_COMMIT0 := EVALS_VENV_DIR / "commit0"
 VENV_HARBOR := EVALS_VENV_DIR / "harbor"
 
 # LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
-# This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
-EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else if os() == "macos" { "" } else { `c++ --print-file-name=libstdc++.so.6 | xargs dirname` }
+# This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded.
+# `just` evaluates every top-level assignment before it runs ANY recipe, so this
+# backtick must not fail where there is no C++ compiler: it is empty there. A CI
+# runner without c++ (gpu-server-001) otherwise failed every recipe, the release
+# fleet-name scan included (dry run 49976735281; tests/runner_tool_fallbacks_contract.py).
+EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else if os() == "macos" { "" } else { `if command -v c++ >/dev/null 2>&1; then dirname "$(c++ --print-file-name=libstdc++.so.6)"; fi` }
 
 # Helper to run Python with proper LD_LIBRARY_PATH for native extensions
 [private]
@@ -8250,6 +8386,18 @@ stage-ah-lib-runtime: build-loop-driver
 test-stage-ah-lib-runtime: build-loop-driver
     @python3 "{{root-dir}}/tests/stage_ah_lib_runtime_test.py"
 
+# Compiles the TypeScript that `ah review`, `ah exec` and the ah-lib tests run.
+# ah-lib/ is compiled in build mode (`tsc -b`, with its build state in
+# node_modules/.cache/ah-lib/, outside the embedded tree; ah-lib/tsconfig.json):
+# crates/ah-lib-loader embeds all of ah-lib/ and reruns on its mtimes, so a
+# plain `tsc`, which rewrites every file of ah-lib/dist/ on each run, made
+# ah-lib-loader and every crate above it stale on every test run. Build mode
+# rewrites nothing when no source changed and re-emits deleted outputs (plain
+# `--incremental` does not). The test recipes list this recipe BEFORE
+# `build-rust-test-binaries`, so that pre-build already sees the final ah-lib/
+# and the nextest setup scripts that rebuild with its selection find it current
+# (issues/2026-11-24-the-llm-api-proxy-setup-script-recompiles-ah-lib-loader-and-its-dependents-on-every-package-run.org).
+# Checked by `just test-build-loop-driver-keeps-ah-lib`.
 build-loop-driver:
     if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ] || [ ! -e node_modules/@agent-harbor/embed-protocol ]; then yarn install --immutable; fi
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
@@ -8258,8 +8406,13 @@ build-loop-driver:
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
     cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc
     cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
-    cd ah-lib && node ../node_modules/typescript/bin/tsc
+    cd ah-lib && node ../node_modules/typescript/bin/tsc -b
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
+
+# `build-loop-driver` leaves ah-lib/ untouched when nothing changed and restores
+# deleted outputs (scripts/tests/test-build-loop-driver-keeps-ah-lib.sh).
+test-build-loop-driver-keeps-ah-lib:
+    bash scripts/tests/test-build-loop-driver-keeps-ah-lib.sh
 
 # Run loop driver tests.
 #
@@ -8620,6 +8773,15 @@ bundle-rpm:
 # Build lightweight agent-harbor-fs .rpm package
 bundle-rpm-fs:
     ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
+
+# Build agent-harbor-archive-keyring, the .deb and .rpm of the keys in
+# packaging/keys/ that sign the APT and YUM repositories (specs/Packaging.md
+# § "The release key and its keyring package"). No Nix build.
+bundle-archive-keyring-deb:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-archive-keyring
+
+bundle-archive-keyring-rpm:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-archive-keyring
 
 # Build all lightweight .rpm packages
 bundle-rpm-all:
@@ -9550,9 +9712,10 @@ build-cli-darwin-x64:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# claude-code-acp is a launcher that runs the adapter's JS with the app's
-# Electron as Node.js; the JS and the pinned Claude Code it runs are staged in
-# claude-code-acp-runtime/ beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+# claude-code-acp is a launcher that runs the adapter's JS on the node on PATH
+# (until ah-node, AHE-M3); the JS and the pinned Claude Code it runs are staged
+# in claude-code-acp-runtime/ beside it (specs/Packaging.md PKG-AREQ11 and
+# "Bundled AI agents").
 #
 # Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp,claude-code-acp-runtime/}
 build-ai-agents-darwin:
@@ -10082,6 +10245,10 @@ computer-use-wpf-fixture-build:
 # Smoke test: verify the Appium Mac2 driver is Nix-pinned and loads without network access
 computer-use-macos-appium-mac2:
     tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh
+
+# Smoke test (SEC-828, runs on Linux): the WebDriverAgentMac Origin/Host patch applies to the pinned Mac2 driver sources
+computer-use-mac2-wda-sec828-patch:
+    tests/computer-use/smoke_mac2_wda_sec828_patch_applies_to_pinned_sources.sh
 
 # Smoke test: verify Xcode tooling works in the dev shell while cargo keeps the Nix-pinned SDK
 computer-use-macos-xcode-toolchain:
