@@ -1176,9 +1176,16 @@ impl ReportedAgent {
 /// run offline against the llm-api-proxy scenario server, were observed to
 /// report a `run_in_background` command and one auto-backgrounded at its
 /// timeout this way, each command's descriptor 1 being the reported file and
-/// its `AI_AGENT` tag `claude-code_<version>_agent`. A command reporting
-/// another version is not matched against such a report.
-const CLAUDE_CODE_BACKGROUND_REPORTS: (&str, &str) = ("2.1.140", "2.1.312");
+/// its `AI_AGENT` tag `claude-code_<version>_agent`. Extended to 2.1.322, the
+/// dev shell's pin since cffd334524 and the fleet's version: the installed
+/// 2.1.312, 2.1.314, 2.1.316 and 2.1.322 builds carry the same templates for
+/// every way above, and a real 2.1.322 reported a `run_in_background` command
+/// and one it backgrounded at its 120 s timeout this way, with its `AI_AGENT`
+/// tag `claude-code_2-1-322_agent` and, under the takeover transport, the file
+/// as its relay's standard output ([`standard_output_reaches`]); the builds
+/// between those four are taken to carry it too. A command reporting another
+/// version is not matched against such a report.
+const CLAUDE_CODE_BACKGROUND_REPORTS: (&str, &str) = ("2.1.140", "2.1.322");
 
 /// One of the Anti-Halting Monitor's currently open stall incidents, as
 /// anyone outside the monitor task sees it ([`OpenStallIncidents`]).
@@ -3129,12 +3136,13 @@ pub enum BackgroundLaunch {
     /// (the pid of the shell it spawned, the monitored command).
     Pid(u32),
     /// The file the command's standard output is written to — Claude Code
-    /// (2.1.140–2.1.312): "… Output is being written to: <path>" on every way
+    /// (2.1.140–2.1.322): "… Output is being written to: <path>" on every way
     /// a Bash command reaches the background (`run_in_background`, its timeout
     /// auto-backgrounding, Ctrl+B, an interrupted turn, and from 2.1.311 a
     /// background sub-agent's foreground-command cap). Claude Code points the
     /// shell's standard output at that file itself, so the monitored command
-    /// is the one whose descriptor 1 is it.
+    /// is the one whose descriptor 1 is it, or whose relay's is when the
+    /// takeover transport interposed on it ([`standard_output_reaches`]).
     OutputFile(PathBuf),
     /// The command string of the tool call — Codex unified exec: a result
     /// saying "Process running with session ID <n>" returned after its yield
@@ -3156,7 +3164,7 @@ impl BackgroundLaunch {
                     .reported_agent
                     .as_ref()
                     .is_some_and(ReportedAgent::background_reports_verified)
-                    && standard_output_is(inspector, command.pid, path)
+                    && standard_output_reaches(inspector, command.pid, path)
             }
             Self::CommandString(text) => command.args.iter().skip(1).any(|arg| arg == text),
         }
@@ -3178,6 +3186,68 @@ impl BackgroundLaunch {
     }
 }
 
+/// How many processes of the takeover transport's relay can stand between a
+/// command and the descriptors the agent gave it: the relay, which keeps
+/// them, and the keeper it forks, which starts the command
+/// (`ah-command-relay` `relay.rs`, `interpose`).
+const RELAY_DEPTH: usize = 2;
+
+/// Whether the file `path` is what the agent gave the command `pid` as its
+/// standard output: descriptor 1 of the command itself, or — when the takeover
+/// transport interposed on it — descriptor 1 of the relay standing in for it.
+///
+/// The relay keeps the agent's descriptors where the agent put them and the
+/// command gets a pipe in place of a regular file (`ah-command-relay`
+/// `stdio.rs`: "a regular file becomes a pipe"), so the task output file
+/// Claude Code names is the relay's standard output, not the shell's. Between
+/// them the keeper holds copies at descriptors 10 and up, with `/dev/null` on
+/// its 0–2 (`keeper.rs`, `plan`); those copies are not read: only a standard
+/// output identifies the command, so a descriptor some process merely holds
+/// (a leaked one) names nothing. Only parents that are the relay are looked
+/// through, at most [`RELAY_DEPTH`] of them, and the walk stops at the first
+/// that is not: a relay above a plain parent does not stand in for this
+/// command. A relay is recognised by its executable or `argv[0]` file name
+/// ([`ah_command_trace_proto::command_relay::is_command_relay`]); a process
+/// posing as one would also need the reported file as its standard output.
+fn standard_output_reaches(inspector: &dyn ProcessInspector, pid: u32, path: &Path) -> bool {
+    if standard_output_is(inspector, pid, path) {
+        return true;
+    }
+    let mut current = pid;
+    for _ in 0..RELAY_DEPTH {
+        let Ok(info) = inspector.get_process_info(current) else {
+            return false;
+        };
+        let parent = info.ppid;
+        if parent == 0 || parent == current {
+            return false;
+        }
+        let Ok(relay) = inspector.get_process_info(parent) else {
+            return false;
+        };
+        if !ah_command_trace_proto::command_relay::is_command_relay(
+            &relay.exe.to_string_lossy(),
+            &relay.cmdline,
+        ) {
+            return false;
+        }
+        if standard_output_is(inspector, parent, path) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Whether two paths name the same file, after resolving links (macOS's
+/// `/tmp` is a link to `/private/tmp`); a path that cannot be resolved is
+/// compared as written.
+fn same_file(left: &Path, right: &Path) -> bool {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
 /// Whether descriptor 1 of `pid` is the file `path`.
 fn standard_output_is(inspector: &dyn ProcessInspector, pid: u32, path: &Path) -> bool {
     let Ok(descriptors) = inspector.enumerate_fds(pid) else {
@@ -3190,9 +3260,7 @@ fn standard_output_is(inspector: &dyn ProcessInspector, pid: u32, path: &Path) -
     else {
         return false;
     };
-    let canonical =
-        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical(Path::new(stdout)) == canonical(path)
+    same_file(Path::new(stdout), path)
 }
 
 /// The most shell tool calls remembered while they await their result.
@@ -6310,8 +6378,9 @@ mod tests {
                 && reports_at("2.1.272")
                 && reports_at("2.1.300")
                 && reports_at("2.1.312")
+                && reports_at("2.1.322")
         );
-        assert!(!reports_at("2.1.139") && !reports_at("2.1.313") && !reports_at("2.x"));
+        assert!(!reports_at("2.1.139") && !reports_at("2.1.323") && !reports_at("2.x"));
         let verified = ReportedAgent {
             agent: "claude_code",
             version: "2.1.272".into(),
@@ -6323,6 +6392,246 @@ mod tests {
             "{}",
             verified.basis
         );
+    }
+
+    /// A Claude Code command the agent left in the background is never taken
+    /// over: its stall goes to the queue. Two shapes the fleet runs
+    /// (`issues/2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org`,
+    /// amendment 2026-12-18):
+    ///
+    /// * **Relayed.** Under the takeover transport the shim starts
+    ///   `ah-command-relay` in the command's place. The relay keeps the
+    ///   descriptors Claude Code gave the command, its standard output being
+    ///   the task's output file, and forks a keeper. The keeper copies them to
+    ///   descriptors 10 and up, puts `/dev/null` on its own 0–2
+    ///   (`ah-command-relay` `keeper.rs`, `plan`), and starts the shell on a
+    ///   pipe of its own (`stdio.rs`: "a regular file becomes a pipe").
+    ///   Observed with Claude Code 2.1.322 under `ah` 0.6.26 on Linux: relay
+    ///   fd 1 → `…/tasks/b7y51v3l6.output`, keeper fd 1 → `/dev/null`, shell
+    ///   fd 1 → `pipe:[…]`; another listing of the same shape showed the
+    ///   keeper's copies on descriptors 11 and 12. The report names the shell
+    ///   through the relay's standard output.
+    /// * **Claude Code 2.1.322**, the dev shell's pin since cffd334524 and
+    ///   the fleet's version, whose Bash tool reports a backgrounded command
+    ///   in the same words as 2.1.312; reported through a symbolic link to
+    ///   the directory the command's descriptor names (macOS's `/tmp` is a
+    ///   link to `/private/tmp`).
+    ///
+    /// Negative controls, each still foreground: a version the wording was
+    /// not verified for; a shell whose plain parent sits under a relay that
+    /// has the reported file as its standard output (only the relay standing
+    /// in for the command counts, not one further up); and a relayed shell
+    /// whose keeper holds the reported file only among its other descriptors
+    /// while its relay's standard output is another file (a leaked
+    /// descriptor names nothing).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_claude_code_background_report_names_a_relayed_command_and_2_1_322() {
+        use ah_command_trace_server::anti_halting::{ProcessTimeoutMode, ProcessTimeoutSettings};
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_proc_inspect::{FdInfo, FdType};
+
+        const SESSION: &str = "ses_bg_reports";
+        // A relayed command at a verified version: relay → keeper → shell.
+        const RELAY: u32 = 7_001;
+        const KEEPER: u32 = 7_002;
+        const RELAYED: u32 = 7_003;
+        // An unrelayed command at 2.1.322.
+        const CURRENT: u32 = 7_004;
+        // A version the wording was not verified for.
+        const UNVERIFIED: u32 = 7_005;
+        // A shell under a plain parent under a relay.
+        const UNDER_A_PLAIN_PARENT: u32 = 7_006;
+        const PLAIN_PARENT: u32 = 7_007;
+        const OUTER_RELAY: u32 = 7_008;
+        // A relayed shell whose keeper holds the reported file as a leaked
+        // descriptor while its relay's standard output is its own file.
+        const LEAKED_RELAY: u32 = 7_009;
+        const LEAKED_KEEPER: u32 = 7_010;
+        const LEAKED: u32 = 7_011;
+        const RELAYED_OUTPUT: &str = "/private/tmp/claude-501/-work/ebf2/tasks/b7y51v3l6.output";
+        const UNVERIFIED_OUTPUT: &str = "/private/tmp/claude-501/-work/ebf2/tasks/bq9.output";
+        const OUTER_OUTPUT: &str = "/private/tmp/claude-501/-work/ebf2/tasks/bq8.output";
+        const LEAKED_OWN_OUTPUT: &str = "/private/tmp/claude-501/-work/ebf2/tasks/bq7.output";
+        const LEAKED_OUTPUT: &str = "/private/tmp/claude-501/-work/ebf2/tasks/b9hn4u8ge.output";
+        let commands = [RELAYED, CURRENT, UNVERIFIED, UNDER_A_PLAIN_PARENT, LEAKED];
+        let agent = std::process::id();
+
+        // CURRENT's output file is real, and reported through a link to its
+        // directory.
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let tasks = scratch.path().join("tasks");
+        std::fs::create_dir(&tasks).expect("tasks dir");
+        let current_output = tasks.join("b2msyt4xi.output");
+        std::fs::write(&current_output, b"").expect("output file");
+        let linked = scratch.path().join("linked");
+        std::os::unix::fs::symlink(&tasks, &linked).expect("link to the tasks dir");
+        let current_reported = linked.join("b2msyt4xi.output");
+
+        let relay_argv = [
+            "/nix/store/x-agent-harbor-cli/bin/ah-command-relay",
+            "--exec",
+            "/bin/zsh",
+            "--",
+            "/bin/zsh",
+            "-c",
+            "cargo test",
+        ];
+        let fd = |number: u32, fd_type: FdType, path: &str| FdInfo {
+            fd: number,
+            fd_type,
+            path: Some(path.into()),
+            socket_info: None,
+        };
+        // A keeper: /dev/null on 0–2, the agent's descriptors copied high.
+        let keeper_fds = |held: &str| {
+            vec![
+                fd(0, FdType::File, "/dev/null"),
+                fd(1, FdType::File, "/dev/null"),
+                fd(2, FdType::File, "/dev/null"),
+                fd(11, FdType::File, held),
+                fd(12, FdType::File, held),
+            ]
+        };
+        let backend = commands.iter().fold(
+            ah_hang_diag::engine::mock::MockBackend::new()
+                .with_process_command(RELAY, agent, relay_argv[0], &relay_argv)
+                .with_process_command(KEEPER, RELAY, relay_argv[0], &relay_argv)
+                .with_process_command(OUTER_RELAY, agent, relay_argv[0], &relay_argv)
+                .with_process_command(PLAIN_PARENT, OUTER_RELAY, "/bin/bash", &["bash", "-c", "x"])
+                .with_process_command(LEAKED_RELAY, agent, relay_argv[0], &relay_argv)
+                .with_process_command(LEAKED_KEEPER, LEAKED_RELAY, relay_argv[0], &relay_argv),
+            |backend, pid| {
+                let parent = match *pid {
+                    RELAYED => KEEPER,
+                    UNDER_A_PLAIN_PARENT => PLAIN_PARENT,
+                    LEAKED => LEAKED_KEEPER,
+                    _ => agent,
+                };
+                backend.with_process(*pid, parent, "zsh").with_level(
+                    *pid,
+                    DiagnosticLevel::L1,
+                    LevelFindings::classified(Classification::new(
+                        BlockedCategory::WaitingForEvent,
+                        0.8,
+                    )),
+                    Duration::ZERO,
+                )
+            },
+        );
+        let backend = backend
+            .with_fds(RELAY, vec![fd(1, FdType::File, RELAYED_OUTPUT)])
+            .with_fds(KEEPER, keeper_fds(RELAYED_OUTPUT))
+            .with_fds(RELAYED, vec![fd(1, FdType::Pipe, "pipe:[79289072]")])
+            .with_fds(
+                CURRENT,
+                vec![fd(1, FdType::File, &current_output.to_string_lossy())],
+            )
+            .with_fds(UNVERIFIED, vec![fd(1, FdType::File, UNVERIFIED_OUTPUT)])
+            .with_fds(OUTER_RELAY, vec![fd(1, FdType::File, OUTER_OUTPUT)])
+            .with_fds(PLAIN_PARENT, vec![fd(1, FdType::Pipe, "pipe:[2]")])
+            .with_fds(UNDER_A_PLAIN_PARENT, vec![fd(1, FdType::Pipe, "pipe:[1]")])
+            .with_fds(LEAKED_RELAY, vec![fd(1, FdType::File, LEAKED_OWN_OUTPUT)])
+            .with_fds(LEAKED_KEEPER, keeper_fds(LEAKED_OUTPUT))
+            .with_fds(LEAKED, vec![fd(1, FdType::Pipe, "pipe:[75530210]")]);
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence.path())
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::Auto,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            );
+        let setup = LiveAntiHaltingSetup::new(config, SESSION).with_engine(engine);
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+
+        let bytes = |words: &[&str]| -> Vec<Vec<u8>> {
+            words.iter().map(|word| word.as_bytes().to_vec()).collect()
+        };
+        let start = |live: &mut LiveCommands, pid: u32, ppid: u32, version: &str| {
+            let argv = ["/bin/zsh", "-c", "cargo test"];
+            let env = [format!("AI_AGENT=claude-code_{version}_agent")];
+            let env: Vec<&str> = env.iter().map(String::as_str).collect();
+            let marks = StartMarks::read(&bytes(&argv), &bytes(&env), ppid);
+            live.started(u64::from(pid), pid, ppid, argv[0], &args(&argv), marks);
+        };
+        start(&mut live, RELAYED, KEEPER, "2-1-312");
+        start(&mut live, CURRENT, agent, "2-1-322");
+        start(&mut live, UNVERIFIED, agent, "2-1-139");
+        start(&mut live, UNDER_A_PLAIN_PARENT, PLAIN_PARENT, "2-1-312");
+        start(&mut live, LEAKED, LEAKED_KEEPER, "2-1-312");
+        assert_eq!(monitored(&live), commands.to_vec());
+        for output in [
+            PathBuf::from(RELAYED_OUTPUT),
+            current_reported,
+            PathBuf::from(UNVERIFIED_OUTPUT),
+            PathBuf::from(OUTER_OUTPUT),
+            PathBuf::from(LEAKED_OUTPUT),
+        ] {
+            live.background_launched(BackgroundLaunch::OutputFile(output));
+        }
+
+        std::thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while live.commands.values().any(|command| command.monitor.concluded().is_none()) {
+            assert!(Instant::now() < deadline, "every command is concluded");
+            live.check();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut wrong = Vec::new();
+        for pid in commands {
+            let command = &live.commands[&u64::from(pid)];
+            let resolved = command.delivery.as_ref().expect("resolved");
+            let (expected, why) = match pid {
+                RELAYED => (
+                    StallDelivery::Monitor,
+                    "the relay standing in for it has the reported file as its standard output",
+                ),
+                CURRENT => (
+                    StallDelivery::Monitor,
+                    "Claude Code 2.1.322's report is read, through a link",
+                ),
+                UNVERIFIED => (
+                    StallDelivery::InBand,
+                    "an unverified version's report is not read",
+                ),
+                UNDER_A_PLAIN_PARENT => (
+                    StallDelivery::InBand,
+                    "a relay above a plain parent does not stand in for the command",
+                ),
+                _ => (
+                    StallDelivery::InBand,
+                    "a keeper's leaked copy of another command's file names nothing",
+                ),
+            };
+            let concluded = command.monitor.concluded().expect("concluded").delivery;
+            if resolved.delivery != expected || concluded != expected {
+                wrong.push(format!(
+                    "pid {pid}: {why}: expected {expected:?}, resolved {:?} ({}), concluded \
+                     {concluded:?}",
+                    resolved.delivery, resolved.reason
+                ));
+            } else if expected == StallDelivery::Monitor
+                && !resolved.reason.contains("background (")
+            {
+                wrong.push(format!(
+                    "pid {pid}: the reason names no report: {}",
+                    resolved.reason
+                ));
+            }
+        }
+        live.finish().await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// M11 at the live layer: each command's stall is delivered as
