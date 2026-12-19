@@ -1279,9 +1279,14 @@ pub fn write_launch_capture_record(
     capture_dir: &Path,
     account_id: &str,
 ) -> std::io::Result<()> {
+    // The directory as it resolves now, on the host, before the session
+    // starts: the import walks it without following any symbolic link, so a
+    // legitimate one in the path (macOS's `/var`) must be resolved here.
+    let capture_dir_resolved =
+        std::fs::canonicalize(capture_dir).unwrap_or_else(|_| capture_dir.to_path_buf());
     let record = LaunchCaptureRecord {
         format: LAUNCH_CAPTURE_RECORD_FORMAT.to_string(),
-        capture_dir: capture_dir.to_path_buf(),
+        capture_dir: capture_dir_resolved,
         account_id: account_id.to_string(),
     };
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
@@ -1348,10 +1353,54 @@ fn read_small_regular_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     read_bounded_regular(file, max)
 }
 
+/// Open the directory `path` (absolute) without following a symbolic link in
+/// ANY component: from `/`, each component is opened through the one before
+/// it with `O_DIRECTORY | O_NOFOLLOW`, so a sandbox-writable parent swapped
+/// for a link is refused rather than followed (`O_NOFOLLOW` alone covers only
+/// the last component). A `..` or `.` component is refused too.
+#[cfg(unix)]
+fn open_dir_no_symlinks(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !path.is_absolute() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open("/")?;
+    for component in path.components() {
+        let name = match component {
+            std::path::Component::RootDir => continue,
+            std::path::Component::Normal(name) => name,
+            _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        };
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: `dir` is an open directory and `name` a NUL-terminated
+        // component; the descriptor, when valid, is owned by the `File` below.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by `openat` and is owned nowhere else.
+        dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(dir)
+}
+
 /// Take the refusal marker out of `capture_dir`, a directory a sandboxed
 /// agent can write: `None` when there is none, else its bytes (at most
 /// `max`) or why it was refused. The directory is opened without following
-/// a symbolic link; the marker is opened through it with `O_NOFOLLOW` (a
+/// a symbolic link in any component of its path ([`open_dir_no_symlinks`]);
+/// the marker is opened through it with `O_NOFOLLOW` (a
 /// planted symbolic link is refused, never followed) and `O_NONBLOCK` (a
 /// FIFO in its place never blocks the open), checked and read through the
 /// opened file ([`read_bounded_regular`]), and removed through the
@@ -1359,15 +1408,17 @@ fn read_small_regular_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 #[cfg(unix)]
 fn take_marker(capture_dir: &Path, max: u64) -> Option<Result<Vec<u8>, String>> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(capture_dir);
-    let dir = match dir {
+    let dir = match open_dir_no_symlinks(capture_dir) {
         Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => return Some(Err(format!("its directory: {}", open_failure(&error)))),
+        // A component that is a symbolic link fails with ELOOP, or with
+        // ENOTDIR where O_DIRECTORY is checked first (Linux).
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Some(Err(
+                "its directory has a symbolic link or a non-directory in its path".to_string(),
+            ));
+        }
+        Err(error) => return Some(Err(format!("its directory: {error}"))),
     };
     let name = std::ffi::CString::new(ORGANIZATION_REFUSAL_MARKER_FILE).expect("a file name");
     // SAFETY: `dir` is an open directory and `name` a NUL-terminated name;
