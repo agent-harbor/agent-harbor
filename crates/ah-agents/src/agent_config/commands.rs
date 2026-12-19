@@ -643,9 +643,20 @@ pub fn command_sites(agent: AgentSoftware) -> NativeSites {
             home: Some(".grok/commands"),
             workspace: None,
         },
-        AgentSoftware::AntiGravity | AgentSoftware::Antigravity => NativeSites {
+        AgentSoftware::AntiGravity => NativeSites {
             launch: None,
             home: Some(".gemini/antigravity-cli/skills"),
+            workspace: Some(".agents/skills"),
+        },
+        // The Antigravity GUI (delivery rule 3 only): the application runs
+        // with the user's own home whichever home the launch names, so a
+        // managed home's skills would never be read, and its user-level
+        // `~/.gemini/config/skills` is shared with every session. Antigravity
+        // 2.39.0 lists a workspace skill `.agents/skills/<name>/SKILL.md` as
+        // its `/<name>` command (SAC-M9, measured on m3 2026-12-16).
+        AgentSoftware::Antigravity => NativeSites {
+            launch: None,
+            home: None,
             workspace: Some(".agents/skills"),
         },
         // ZCode's and Muse's commands live in a session plugin's `commands/`,

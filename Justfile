@@ -1466,6 +1466,15 @@ test-agents-md-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m16 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
+# SAC-M9: the real Antigravity application (macOS, /Applications/Antigravity.app)
+# on a profile of its own, over a workspace Agent Harbor delivered a command and
+# rules into by rule 3. It opens a window on this host's display, so it runs
+# only here, behind AH_SAC_M9_GUI=1; without it the test prints SKIP-LOUD.
+[doc("Run the SAC-M9 Antigravity GUI test (macOS; opens the application on a session-private profile)")]
+[positional-arguments]
+test-sac-m9-gui *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'AH_SAC_M9_GUI=1 {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-agents --profile single --test agent_config_sac_m9 sac_m9_gui_launchers_rule3_delivery --no-capture'"$({{quote-args}})"
+
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
@@ -1746,10 +1755,12 @@ test-platform-runner:
 
 # The clippy hook's dep-info workaround (scripts/hooks/clippy-lint-args.sh) and
 # its detector (scripts/hooks/check-clippy-depinfo-workaround.sh): the value
-# matches what the pinned toolchain records, the hook takes its arguments from
-# the helper, and the detector stays quiet with the workaround and warns for a
-# wrong value and for a dep-info that records CLIPPY_ARGS. Runs the real
-# toolchain on a two-crate probe workspace.
+# matches what the pinned toolchain records, the names to set are read from the
+# target directory's dep-info (refusing names that could change the build), the
+# hook takes its arguments and those names from the helper, and the detector
+# stays quiet with the workaround and warns for a wrong value and for a
+# dep-info that records CLIPPY_ARGS. Runs the real toolchain on a three-crate
+# probe workspace whose two non-primary crates record different names.
 test-clippy-depinfo-workaround:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_clippy_depinfo_workaround
 

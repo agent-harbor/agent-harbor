@@ -31,8 +31,10 @@
 //! - ZCode is never run (running it may open its desktop application), so
 //!   none of these keys was measured and every ZCode record is `unverified`,
 //!   naming the documented form where the spec gives one.
-//! - The Cursor and Antigravity GUI launchers are measured on macOS
-//!   (SAC-M9): `unverified`.
+//! - The Cursor GUI is not installed on any fleet Mac, so SAC-M9 could not
+//!   measure it: `unverified`. The Antigravity GUI has no session-private
+//!   settings (SAC-M9: its launcher starts the one shared application with
+//!   no setting of the session's): `unsupported`.
 //!
 //! Kimi Code and Crush appear in the measurements, but Agent Harbor has no
 //! launcher for either (no `AgentSoftware` variant), so the facet has no
@@ -549,8 +551,8 @@ const ZCODE_DOCUMENTED: Basis = Basis::Documented {
     date: "2026-12-04",
 };
 const GUI_DOCUMENTED: Basis = Basis::Documented {
-    source: "the GUI launchers are measured on macOS (SAC-M9)",
-    date: "2026-12-07",
+    source: "the Cursor GUI is not installed on any fleet Mac, so SAC-M9 could not measure it",
+    date: "2026-12-16",
 };
 
 const CLAUDE_V: VersionScope = VersionScope::From("2.1.322");
@@ -614,6 +616,7 @@ const fn basis(agent: AgentSoftware) -> Basis {
         Goose => GOOSE_SOURCE,
         Qwen => QWEN_DOCUMENTED,
         Zcode => ZCODE_DOCUMENTED,
+        Antigravity => super::ANTIGRAVITY_GUI_LAUNCHER,
         _ => GUI_DOCUMENTED,
     }
 }
@@ -809,8 +812,8 @@ macro_rules! choice {
 macro_rules! unmeasured_launchers {
     ($($key:expr => $zcode:literal),+ $(,)?) => {
         [$(
-            unv(Cursor, $key, "the Cursor GUI launcher is measured on macOS (SAC-M9)"),
-            unv(Antigravity, $key, "the Antigravity GUI launcher is measured on macOS (SAC-M9)"),
+            unv(Cursor, $key, GUI_CURSOR),
+            no(Antigravity, $key, GUI_ANTIGRAVITY),
             unv(Zcode, $key, concat!(
                 "ZCode is never run on the measuring host (running it may open its desktop \
                  application), so this key was not measured; documentation: ",
@@ -856,8 +859,8 @@ pub const UNMEASURED_FACETS: &[ConfigFacetEntry] = &unmeasured_launchers!(
     UI_TIPS => "no form documented",
 );
 
-const GUI_CURSOR: &str = "the Cursor GUI launcher is measured on macOS (SAC-M9)";
-const GUI_ANTIGRAVITY: &str = "the Antigravity GUI launcher is measured on macOS (SAC-M9)";
+const GUI_CURSOR: &str = super::CURSOR_GUI_NOT_INSTALLED;
+const GUI_ANTIGRAVITY: &str = super::ANTIGRAVITY_GUI_NO_SESSION_SETTINGS;
 const ZCODE_NOT_RUN: &str = "ZCode is never run on the measuring host (running it may open its \
                              desktop application), so this key was not measured";
 
@@ -3325,7 +3328,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
         "Goose has no fallback models",
     ),
     unv(Cursor, "agents.cursor.fallback-models", GUI_CURSOR),
-    unv(
+    no(
         Antigravity,
         "agents.antigravity.fallback-models",
         GUI_ANTIGRAVITY,
@@ -3403,7 +3406,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
         "Goose has no secondary model",
     ),
     unv(Cursor, "agents.cursor.secondary-model", GUI_CURSOR),
-    unv(
+    no(
         Antigravity,
         "agents.antigravity.secondary-model",
         GUI_ANTIGRAVITY,
@@ -3472,7 +3475,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
         "Goose has no key bindings setting",
     ),
     unv(Cursor, "agents.cursor.keymap", GUI_CURSOR),
-    unv(Antigravity, "agents.antigravity.keymap", GUI_ANTIGRAVITY),
+    no(Antigravity, "agents.antigravity.keymap", GUI_ANTIGRAVITY),
     unv(Zcode, "agents.zcode.keymap", ZCODE_NOT_RUN),
 ];
 

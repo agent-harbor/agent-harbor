@@ -32,7 +32,7 @@ strict: unsupported fails the launch
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: the Cursor CLI's agent stream is protobuf and no capture server for it was available on the measuring host (its `--force` is documented as allowing commands "unless explicitly denied") | required=false
 strict: unsupported fails the launch
 == cursor-gui 3.11.19
-line deny shell(git push*) | unsupported | weakening: unverified: the Cursor GUI launcher is measured on macOS (SAC-M9) | required=false
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: the Cursor GUI (Cursor.app) is not installed on any fleet Mac, so SAC-M9 could not measure it | required=false
 strict: unsupported fails the launch
 == opencode 1.19.5
 line deny shell(git push*) | delivered | bash: git push* | required=false
@@ -62,6 +62,6 @@ strict: unsupported fails the launch
 == agy 1.5.5
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: a run needs an HTTPS model endpoint, and every launch passes `--dangerously-skip-permissions`, under which the rules' effect is unknown | required=false
 strict: unsupported fails the launch
-== antigravity 2.2.1
-line deny shell(git push*) | unsupported | weakening: unverified: the Antigravity GUI launcher is measured on macOS (SAC-M9) | required=false
+== antigravity 2.39.0
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: SAC-M9 measured the Antigravity GUI's commands and rules only (2.39.0, 2.41.1) | required=false
 strict: unsupported fails the launch

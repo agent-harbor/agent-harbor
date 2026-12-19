@@ -617,6 +617,52 @@ const fn measured_sac_m8(version: &'static str) -> Basis {
     }
 }
 
+/// Where the SAC-M9 measurements of the Antigravity GUI (Antigravity.app
+/// 2.39.0 and 2.41.1, macOS 26.5.1 on m3) are recorded.
+pub const SAC_M9_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M9 Implementation \
+     Details: Antigravity GUI measurements (m3, 2026-12-16)";
+
+/// The first Antigravity GUI release SAC-M9 measured
+/// (`CFBundleShortVersionString` of `/Applications/Antigravity.app`, which
+/// the launcher reports); 2.41.1 was measured too.
+pub const ANTIGRAVITY_GUI_MEASURED_VERSION: &str = "2.39.0";
+
+/// A record measured on Antigravity GUI `version` in SAC-M9.
+pub(super) const fn measured_sac_m9(version: &'static str) -> Basis {
+    Basis::Measured {
+        version,
+        record: SAC_M9_MEASUREMENTS,
+    }
+}
+
+/// Why a Cursor GUI record is `unverified`: SAC-M9 had no Cursor.app to
+/// measure (the operator's decision is pending; nothing is installed for it).
+pub(super) const CURSOR_GUI_NOT_INSTALLED: &str = "not measured: the Cursor GUI (Cursor.app) is \
+     not installed on any fleet Mac, so SAC-M9 could not measure it";
+
+/// Why an Antigravity GUI record other than `commands` and `rules` is
+/// `unverified`: SAC-M9 measured those two keys only.
+pub(super) const ANTIGRAVITY_GUI_NOT_MEASURED: &str = "not measured: SAC-M9 measured \
+     the Antigravity GUI's commands and rules only (2.39.0, 2.41.1)";
+
+/// Why a session setting is `unsupported` in the Antigravity GUI. The
+/// launcher (`ah_agents::antigravity_gui`) starts the one shared application
+/// with `open -a` and no flag or variable of the session's, and the
+/// application reads its settings from `~/.gemini/config/` (`config.json`,
+/// `projects/`; Antigravity 2.39.0's `dist/paths.js`), which every session of
+/// the application shares and Agent Harbor never writes for a session.
+pub(super) const ANTIGRAVITY_GUI_NO_SESSION_SETTINGS: &str = "no-session-private-location: the \
+     Antigravity GUI is one running application whose settings (~/.gemini/config) every session \
+     shares, and its launcher passes it no setting of the session's own";
+
+/// The basis of an Antigravity GUI record that follows from how the launcher
+/// starts the application rather than from one release.
+pub(super) const ANTIGRAVITY_GUI_LAUNCHER: Basis = Basis::Documented {
+    source: "the Antigravity GUI launcher (crates/ah-agents/src/antigravity_gui.rs: `open -a`, \
+             no session flags) and Antigravity 2.39.0's bundled sources (app.asar dist/paths.js)",
+    date: "2026-12-16",
+};
+
 /// The `commands` feature that says whether a headless launch expands a
 /// command. A record that lists it `unsupported` delivers commands to an
 /// interactive launch only: a headless launch reports them `unsupported`
@@ -875,7 +921,7 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
         agent: AgentSoftware::Cursor,
         versions: VersionScope::Any,
         key: COMMANDS,
-        support: ConfigSupport::Unverified("the Cursor GUI launcher is measured on macOS (SAC-M9)"),
+        support: ConfigSupport::Unverified(CURSOR_GUI_NOT_INSTALLED),
         native_form: command(CommandFile::CursorMarkdown, TemplateDialect::Cursor),
         features: &[("model", NO_COMMAND_MODEL)],
         known_paths: NO_PATHS,
@@ -1051,12 +1097,58 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
         known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
+    // SAC-M9 measurement (Antigravity.app 2.39.0 and 2.41.1, m3, macOS
+    // 26.5.1, 2026-12-16): a skill `.agents/skills/<name>/SKILL.md` (frontmatter
+    // `name` equal to the folder and a `description`) in an untracked,
+    // excluded path of a git workspace is listed by the application's own
+    // language server (`GetAllSkills` for the workspace, discovery category
+    // workspace), beside its built-in skills; the bundled guide calls every
+    // skill a `/<name>` command typed in the chat box. Workflows
+    // (`.agents/workflows/*.md`) are deprecated in 2.39.0. The chat box and
+    // its slash-command list (`GetSlashCommands`) need a model, which needs a
+    // Google sign-in, so expanding a command was not observed: the template
+    // features stay unverified.
+    ConfigFacetEntry {
+        agent: AgentSoftware::Antigravity,
+        versions: VersionScope::From(ANTIGRAVITY_GUI_MEASURED_VERSION),
+        key: COMMANDS,
+        support: ConfigSupport::Supported,
+        native_form: command(
+            CommandFile::Skill { manual_only: false },
+            TemplateDialect::Verbatim,
+        ),
+        features: &[
+            (
+                "arguments",
+                ConfigSupport::Unsupported("the agent's form takes no `$ARGUMENTS` placeholder"),
+            ),
+            (
+                "positional",
+                ConfigSupport::Unsupported("the agent's form takes no positional placeholder"),
+            ),
+            (
+                "shell",
+                ConfigSupport::Unverified(
+                    "not measured: running a command needs a Google sign-in in Antigravity 2.39.0",
+                ),
+            ),
+            (
+                "file",
+                ConfigSupport::Unverified(
+                    "not measured: running a command needs a Google sign-in in Antigravity 2.39.0",
+                ),
+            ),
+            ("model", NO_COMMAND_MODEL),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_sac_m9(ANTIGRAVITY_GUI_MEASURED_VERSION),
+    },
     ConfigFacetEntry {
         agent: AgentSoftware::Antigravity,
         versions: VersionScope::Any,
         key: COMMANDS,
         support: ConfigSupport::Unverified(
-            "the Antigravity GUI launcher is measured on macOS (SAC-M9)",
+            "not measured: Antigravity GUI releases before 2.39.0 were not measured",
         ),
         native_form: command(
             CommandFile::Skill { manual_only: false },
@@ -1350,7 +1442,7 @@ pub const SUBAGENT_RECORDS: &[ConfigFacetEntry] = &[
         agent: AgentSoftware::Cursor,
         versions: VersionScope::Any,
         key: SUBAGENTS,
-        support: ConfigSupport::Unverified("the Cursor GUI launcher is measured on macOS (SAC-M9)"),
+        support: ConfigSupport::Unverified(CURSOR_GUI_NOT_INSTALLED),
         native_form: subagent(
             SubagentFile::CursorAgentMarkdown,
             ToolRestriction::ReadOnlySwitch,
@@ -1440,9 +1532,7 @@ pub const SUBAGENT_RECORDS: &[ConfigFacetEntry] = &[
         agent: AgentSoftware::Antigravity,
         versions: VersionScope::Any,
         key: SUBAGENTS,
-        support: ConfigSupport::Unverified(
-            "the Antigravity GUI launcher is measured on macOS (SAC-M9)",
-        ),
+        support: ConfigSupport::Unverified(ANTIGRAVITY_GUI_NOT_MEASURED),
         native_form: subagent(
             SubagentFile::AntigravityAgentMarkdown,
             ToolRestriction::AllowList,
@@ -1717,9 +1807,7 @@ const NOT_INSTALLED: &str = "not measured: the agent is not installed on the mea
 const CURSOR_CLI_NOT_MEASURED: &str = "not measured: the Cursor CLI's agent stream is protobuf and no \
      capture server for it was available on the measuring host (its `--force` is documented as \
      allowing commands \"unless explicitly denied\")";
-const CURSOR_GUI_NOT_MEASURED: &str = "the Cursor GUI launcher is measured on macOS (SAC-M9)";
-const ANTIGRAVITY_GUI_NOT_MEASURED: &str =
-    "the Antigravity GUI launcher is measured on macOS (SAC-M9)";
+const CURSOR_GUI_NOT_MEASURED: &str = CURSOR_GUI_NOT_INSTALLED;
 const AMP_NOT_MEASURED: &str = "not measured: a run needs a logged-in Amp";
 const MUSE_NOT_MEASURED: &str = "not measured: Muse documents named permission profiles, not rules";
 const ZCODE_NOT_PROBED: &str = "not probed: running ZCode may open its desktop application";
@@ -3043,9 +3131,11 @@ mod tests {
             supported.push(entry.agent.cli_arg());
         }
         supported.sort_unstable();
+        // `antigravity` is the GUI launcher, measured in SAC-M9.
         assert_eq!(
             supported,
             [
+                "antigravity",
                 "claude",
                 "copilot",
                 "cursor-cli",

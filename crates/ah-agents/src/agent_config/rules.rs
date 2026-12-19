@@ -201,6 +201,23 @@ pub fn rule_sites(agent: AgentSoftware) -> NativeSites {
             home: Some(".gemini/config/rules"),
             workspace: Some(".agents/rules"),
         },
+        // The GUI applications (delivery rule 3 only): each runs with the
+        // user's own home whatever home the launch names, so only the
+        // workspace's rule directory is the session's. Antigravity 2.39.0
+        // loads `.agents/rules/<name>.md` with its `trigger:` (SAC-M9,
+        // measured on m3 2026-12-16); the Cursor GUI's `.cursor/rules/` is
+        // the editor's documented project location, unverified (Cursor.app is
+        // not installed on any fleet Mac), so its facet delivers nothing yet.
+        AgentSoftware::Antigravity => NativeSites {
+            launch: None,
+            home: None,
+            workspace: Some(".agents/rules"),
+        },
+        AgentSoftware::Cursor => NativeSites {
+            launch: None,
+            home: None,
+            workspace: Some(".cursor/rules"),
+        },
         // Beside the user-level `AGENTS.md` that `@`-mentions it
         // (`super::instructions`): only the managed home has both.
         AgentSoftware::Amp => NativeSites {

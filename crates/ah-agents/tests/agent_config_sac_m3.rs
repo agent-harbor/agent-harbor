@@ -348,7 +348,16 @@ const MAPPING: &[(AgentSoftware, [Expect; 4])] = &[
     (AgentSoftware::Muse, [No, No, No, No]),
     (AgentSoftware::MinimaxCode, [No, No, No, No]),
     (AgentSoftware::Cursor, [No, No, No, No]),
-    (AgentSoftware::Antigravity, [No, No, No, No]),
+    // SAC-M9: the workspace's `.agents/rules/` (delivery rule 3 only).
+    (
+        AgentSoftware::Antigravity,
+        [
+            File(".agents/rules", "md"),
+            File(".agents/rules", "md"),
+            File(".agents/rules", "md"),
+            File(".agents/rules", "md"),
+        ],
+    ),
 ];
 
 const RULES: [(&str, &str, &str); 4] = [
@@ -424,7 +433,7 @@ fn sac_m3_rules_apply_mapping_per_agent() {
                 }
                 File(dir, extension) => {
                     assert!(matches!(line.result, ReportResult::Delivered), "{context}");
-                    let base = if *dir == ".cursor/rules" {
+                    let base = if *dir == ".cursor/rules" || *dir == ".agents/rules" {
                         launch.workspace.join(dir)
                     } else {
                         launch.home.join(dir)

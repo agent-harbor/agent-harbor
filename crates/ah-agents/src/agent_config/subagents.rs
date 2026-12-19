@@ -179,7 +179,11 @@ pub fn subagent_sites(agent: AgentSoftware) -> NativeSites {
             workspace: Some(".cursor/agents"),
         },
         AgentSoftware::Opencode => home(".config/opencode/agents"),
-        AgentSoftware::AntiGravity | AgentSoftware::Antigravity => home(".gemini/config/agents"),
+        AgentSoftware::AntiGravity => home(".gemini/config/agents"),
+        // The Antigravity GUI runs with the user's own home whatever home the
+        // launch names, so no home location is the session's, and no
+        // workspace location for subagents was measured (SAC-M9): none.
+        AgentSoftware::Antigravity => NativeSites::default(),
         _ => NativeSites::default(),
     }
 }

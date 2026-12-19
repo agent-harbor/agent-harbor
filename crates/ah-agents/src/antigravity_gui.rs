@@ -143,6 +143,16 @@ impl DiscoveryModule {
                         app_version = Some(cmd[i + 1].to_string_lossy().into_owned());
                     }
                 }
+                // Antigravity 2.39.0 keeps the token out of argv and hands it
+                // to the language server in its environment instead
+                // (`LS_CSRF_TOKEN_ENV`); read it there, and the version from
+                // argv, when the table above did not load them.
+                if csrf.is_none() && name.contains("language_server") {
+                    if let Some(handshake) = language_server_handshake(pid.as_u32()) {
+                        csrf = handshake.csrf_token;
+                        app_version = app_version.or(handshake.app_version);
+                    }
+                }
 
                 if let Some(token) = csrf {
                     // Try to scan log files to find the HTTP port for this pid
@@ -426,6 +436,452 @@ impl DiscoveryModule {
 
         Ok(())
     }
+}
+
+/// The variable through which Antigravity's Electron main hands the language
+/// server its admin CSRF token (2.39.0: `dist/languageServer.js`,
+/// `env['ANTIGRAVITY_SERVER_CSRF_TOKEN'] = csrf`, "so they are never exposed
+/// in `ps`"); 2.2.1 passed it as `--csrf_token` instead.
+pub const LS_CSRF_TOKEN_ENV: &str = "ANTIGRAVITY_SERVER_CSRF_TOKEN";
+
+/// What one language-server process tells about itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LanguageServerHandshake {
+    /// Its CSRF token, from `--csrf_token` or [`LS_CSRF_TOKEN_ENV`].
+    pub csrf_token: Option<String>,
+    /// The application version it was started for (`--override_ide_version`).
+    pub app_version: Option<String>,
+}
+
+/// Read the handshake of the language server `pid` from its argv and its
+/// environment. Only a process of the caller's own user exposes its
+/// environment (`KERN_PROCARGS2` on macOS), which is the case for the
+/// application the user runs. `None` when the process is gone.
+pub fn language_server_handshake(pid: u32) -> Option<LanguageServerHandshake> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let mut sys = System::new();
+    let target = Pid::from_u32(pid);
+    // One process's argv and environment, which `ah_proc_contain::identity`
+    // does not read. The application runs on macOS, where sysinfo reads that
+    // one pid (`KERN_PROCARGS2`), not the whole table.
+    #[allow(clippy::disallowed_methods)]
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::new()
+            .with_cmd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    let process = sys.process(target)?;
+    let argv: Vec<String> =
+        process.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let flag = |name: &str| {
+        argv.iter().position(|arg| arg == name).and_then(|at| argv.get(at + 1)).cloned()
+    };
+    let from_env = process.environ().iter().find_map(|entry| {
+        entry
+            .to_string_lossy()
+            .strip_prefix(LS_CSRF_TOKEN_ENV)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(str::to_string)
+    });
+    Some(LanguageServerHandshake {
+        csrf_token: flag("--csrf_token").or(from_env).filter(|t| !t.is_empty()),
+        app_version: flag("--override_ide_version"),
+    })
+}
+
+/// An Antigravity application started on a profile of its own: a fresh
+/// `HOME` (which also holds `~/.gemini`, where the application and its
+/// language server keep their state), `CFFIXED_USER_HOME` (so `~/Library`
+/// paths such as its logs resolve there), and a Chromium `--user-data-dir`.
+///
+/// This is how a test, or a later headless executor, runs the real
+/// application without the user's profile or login: measured on Antigravity
+/// 2.39.0 (SAC-M9), nothing is written under the user's `~/.gemini` or
+/// `~/Library/Application Support`. One write escapes it: macOS's preferences
+/// daemon ignores `HOME`, so Chromium's three `NSUserDefaults` keys
+/// (`AppleTextDirection`, `NSForceRightToLeftWritingDirection`,
+/// `NSTreatUnknownArgumentsAsOpen`) land in the user's
+/// `~/Library/Preferences/com.google.antigravity.plist`
+/// ([`PREFERENCES_DOMAIN`]); a caller that must leave no trace removes that
+/// domain when it created it.
+///
+/// The instance never updates itself (see [`Self::start`]): its own
+/// `autoCheckForUpdates` setting is off, and it has no network beyond
+/// loopback, so its updater can neither check for, download nor install a
+/// release. The keychain is not used (`--use-mock-keychain`). The instance is not
+/// signed in, so its chat (and with it the slash-command menu) is not
+/// available; its language server still answers the customization queries
+/// ([`LanguageServerClient`]).
+pub struct IsolatedInstance {
+    child: std::process::Child,
+    home: PathBuf,
+}
+
+/// A proxy no request gets through: the discard port on loopback, where
+/// nothing listens, so every connection through it is refused.
+const NO_NETWORK_PROXY: &str = "http://127.0.0.1:9";
+
+/// The preferences domain Antigravity's Chromium writes through `cfprefsd`.
+pub const PREFERENCES_DOMAIN: &str = "com.google.antigravity";
+
+/// The application's settings store in its Chromium profile
+/// (`app.getPath('userData')/app_storage.json`, a JSON object of string
+/// values; Antigravity 2.41.1's `paths.getAppStoragePath`).
+pub const APP_STORAGE_FILE: &str = "app_storage.json";
+
+/// The application's own switch for its update checks (2.41.1's
+/// `SettingKey.AUTO_CHECK_FOR_UPDATES`, default `true`). Ten seconds after
+/// the first window opens it reads the setting, and with `"false"` it logs
+/// [`UPDATE_CHECKS_OFF_LOG_LINE`] and never asks for a release.
+pub const AUTO_CHECK_FOR_UPDATES_SETTING: &str = "autoCheckForUpdates";
+
+/// What the application logs in `main.log` once it has read
+/// [`AUTO_CHECK_FOR_UPDATES_SETTING`] as off (2.41.1's
+/// `stopAutoUpdateChecks`).
+pub const UPDATE_CHECKS_OFF_LOG_LINE: &str = "[AutoUpdater] Stopping auto update checks";
+
+impl IsolatedInstance {
+    /// Start the application executable `executable` (for example
+    /// `/Applications/Antigravity.app/Contents/MacOS/Antigravity`) with
+    /// `home` as its home and `user_data_dir` as its Chromium profile. Both
+    /// directories must exist, and `user_data_dir` must not hold a settings
+    /// store yet ([`APP_STORAGE_FILE`]): the instance's settings are written
+    /// here, so its update checks are off before the application starts.
+    pub fn start(executable: &Path, home: &Path, user_data_dir: &Path) -> std::io::Result<Self> {
+        // The application's own switch, off (first layer). Its updater
+        // (electron-updater, `autoDownload` and `autoInstallOnAppQuit` on)
+        // otherwise downloads a newer release into this home and installs it
+        // over `/Applications` when the application quits: measured on
+        // 2.39.0 (SAC-M9, 2026-12-16), whose first isolated run left 2.41.1
+        // installed. `create_new`: a store that is already there is not ours
+        // to rewrite, and starting without the switch is refused.
+        use std::io::Write as _;
+        let mut store = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(user_data_dir.join(APP_STORAGE_FILE))?;
+        store.write_all(
+            serde_json::json!({ AUTO_CHECK_FOR_UPDATES_SETTING: "false" })
+                .to_string()
+                .as_bytes(),
+        )?;
+        drop(store);
+        let child = std::process::Command::new(executable)
+            .arg(format!("--user-data-dir={}", user_data_dir.display()))
+            .arg("--use-mock-keychain")
+            .arg("--password-store=basic")
+            // No network beyond loopback (second layer, should the
+            // setting above stop being read): Chromium's requests, the
+            // updater's among them, go to a proxy that refuses every
+            // connection (loopback bypasses it, so the window still loads
+            // from the language server); the language server's own clients
+            // honour the proxy variables.
+            .arg(format!("--proxy-server={NO_NETWORK_PROXY}"))
+            .env("HTTPS_PROXY", NO_NETWORK_PROXY)
+            .env("HTTP_PROXY", NO_NETWORK_PROXY)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("HOME", home)
+            .env("CFFIXED_USER_HOME", home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(Self {
+            child,
+            home: home.to_path_buf(),
+        })
+    }
+
+    /// The application's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The home the instance runs with.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The language-server processes the application started (its direct
+    /// children named `language_server`).
+    pub fn language_servers(&self) -> Vec<u32> {
+        let mut sys = System::new();
+        // The children of one process: sysinfo has no query by parent, so
+        // this scan reads the whole table and keeps the application's
+        // `language_server` children.
+        #[allow(clippy::disallowed_methods)]
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let parent = sysinfo::Pid::from_u32(self.pid());
+        sys.processes()
+            .iter()
+            .filter(|(_, process)| {
+                process.parent() == Some(parent)
+                    && process.name().to_string_lossy().contains("language_server")
+            })
+            .map(|(pid, _)| pid.as_u32())
+            .collect()
+    }
+
+    /// Wait up to `timeout` for the language server to report its HTTP port
+    /// in the instance's own log, and return the discovery handshake.
+    pub async fn discover(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<DiscoveryResult, AgentError> {
+        let discovery = DiscoveryModule::new(&self.home);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            for pid in self.language_servers() {
+                let port = discovery.find_port_for_pid(pid);
+                let handshake = language_server_handshake(pid);
+                if let (
+                    Some(port),
+                    Some(LanguageServerHandshake {
+                        csrf_token: Some(csrf_token),
+                        app_version,
+                    }),
+                ) = (port, handshake)
+                {
+                    return Ok(DiscoveryResult {
+                        ls_http_addr: format!("127.0.0.1:{port}"),
+                        csrf_token,
+                        app_version: app_version.unwrap_or_default(),
+                        pid,
+                    });
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(AgentError::VersionDetectionFailed(format!(
+                    "the Antigravity instance {} reported no language server port and token \
+                     within {timeout:?}",
+                    self.pid()
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Stop the application and the language servers it started (they
+    /// outlive a `SIGTERM` of the application: measured on 2.39.0), and wait
+    /// for the application to exit. Only these processes are signalled.
+    pub fn stop(mut self) -> std::io::Result<()> {
+        let servers = self.language_servers();
+        terminate(self.pid());
+        for _ in 0..40 {
+            if self.child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if self.child.try_wait()?.is_none() {
+            self.child.kill()?;
+            self.child.wait()?;
+        }
+        for pid in servers {
+            // A server is the application's own child: signalled only when it
+            // is still a language server of this instance's home.
+            if language_server_home(pid).as_deref() == Some(self.home.as_path()) {
+                terminate(pid);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `SIGTERM` to one process, never to a group, PID 0 or 1, or this process.
+fn terminate(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// The `HOME` the process `pid` runs with, when it is readable.
+fn language_server_home(pid: u32) -> Option<PathBuf> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let mut sys = System::new();
+    let target = Pid::from_u32(pid);
+    // One process's environment, as in `language_server_handshake`.
+    #[allow(clippy::disallowed_methods)]
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::new().with_environ(UpdateKind::Always),
+    );
+    sys.process(target)?
+        .environ()
+        .iter()
+        .find_map(|entry| entry.to_string_lossy().strip_prefix("HOME=").map(PathBuf::from))
+}
+
+/// A customization the language server loaded for a workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedCustomization {
+    /// The skill's name, or the rule's file name.
+    pub name: String,
+    /// The file it was loaded from.
+    pub path: PathBuf,
+    /// A rule's trigger as the server parsed it (`CORTEX_MEMORY_TRIGGER_*`);
+    /// `None` for a skill.
+    pub trigger: Option<String>,
+    /// A rule's globs (empty for any other trigger).
+    pub globs: Vec<String>,
+}
+
+/// A client of one Antigravity language server's Connect API
+/// (`exa.language_server_pb.LanguageServerService`, JSON over HTTP on the
+/// port the server logs, the CSRF token in `x-codeium-csrf-token`). These
+/// are the queries the application's own UI makes; measured on 2.39.0,
+/// `GetAllSkills` and `GetAllRules` answer without a sign-in, while
+/// `GetSlashCommands` needs a model, which needs one.
+pub struct LanguageServerClient {
+    base: String,
+    csrf_token: String,
+    http: reqwest::Client,
+}
+
+impl LanguageServerClient {
+    /// A client of the server `discovery` found.
+    pub fn new(discovery: &DiscoveryResult) -> Self {
+        Self {
+            base: format!("http://{}", discovery.ls_http_addr),
+            csrf_token: discovery.csrf_token.clone(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
+        let url = format!(
+            "{}/exa.language_server_pb.LanguageServerService/{method}",
+            self.base
+        );
+        let response = self
+            .http
+            .post(&url)
+            .header("x-codeium-csrf-token", &self.csrf_token)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| AgentError::ConfigurationError(format!("{method}: {e}")))?;
+        let status = response.status();
+        let value: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AgentError::ConfigurationError(format!("{method}: {e}")))?;
+        if !status.is_success() || value.get("code").is_some() {
+            return Err(AgentError::ConfigurationError(format!(
+                "{method} answered {status}: {value}"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// The skills (the `/<name>` commands) the server loads for `workspace`.
+    pub async fn skills(&self, workspace: &Path) -> Result<Vec<LoadedCustomization>, AgentError> {
+        let value = self.call("GetAllSkills", workspace_request(workspace)).await?;
+        Ok(value
+            .get("skills")
+            .and_then(|skills| skills.as_array())
+            .into_iter()
+            .flatten()
+            .map(|skill| LoadedCustomization {
+                name: json_str(skill, "name"),
+                path: PathBuf::from(json_str(skill, "path")),
+                trigger: None,
+                globs: Vec::new(),
+            })
+            .collect())
+    }
+
+    /// The rules the server loads for `workspace`.
+    pub async fn rules(&self, workspace: &Path) -> Result<Vec<LoadedCustomization>, AgentError> {
+        let value = self.call("GetAllRules", workspace_request(workspace)).await?;
+        Ok(value
+            .get("memories")
+            .and_then(|memories| memories.as_array())
+            .into_iter()
+            .flatten()
+            .map(|memory| {
+                let scope = memory.pointer("/scope/projectScope");
+                LoadedCustomization {
+                    name: json_str(memory, "title"),
+                    path: PathBuf::from(json_str(memory, "absolutePath")),
+                    trigger: scope
+                        .and_then(|scope| scope.get("trigger"))
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string),
+                    globs: scope
+                        .and_then(|scope| scope.get("globs"))
+                        .and_then(|g| g.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|g| g.as_str())
+                        .filter(|g| !g.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                }
+            })
+            .collect())
+    }
+}
+
+fn workspace_request(workspace: &Path) -> serde_json::Value {
+    serde_json::json!({ "workspaceUris": [format!("file://{}", workspace.display())] })
+}
+
+fn json_str(value: &serde_json::Value, key: &str) -> String {
+    value.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
+}
+
+/// The command a launch runs once the conversation exists: it prints the
+/// conversation's metadata once, then stays until the application's
+/// language server `ls_pid` exits (the user quit Antigravity) or the launch
+/// is stopped (its signals reach this command). The session lasts that
+/// long, so what Agent Harbor delivered for it (the workspace's skills and
+/// rules, Shared Agent Configuration delivery rule 3) is torn down when the
+/// command exits, not as soon as the conversation is created: the GUI keeps
+/// reading the workspace's customizations while the user works in it.
+pub fn session_command(
+    agentapi: &Path,
+    conversation_id: &str,
+    ls_pid: u32,
+) -> tokio::process::Command {
+    // `$2` is `agentapi` for a wrapper named `agy`, empty for a binary that
+    // is agentapi itself (tests substitute one).
+    const SCRIPT: &str = r#""$1" ${2:+"$2"} get-conversation-metadata "$3"
+status=$?
+while kill -0 "$4" 2>/dev/null; do sleep 2; done
+exit $status"#;
+    let subcommand = if agentapi
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("agy"))
+    {
+        "agentapi"
+    } else {
+        ""
+    };
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(SCRIPT)
+        .arg("ah-antigravity-session")
+        .arg(agentapi)
+        .arg(subcommand)
+        .arg(conversation_id)
+        .arg(ls_pid.to_string());
+    cmd
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -717,9 +1173,10 @@ impl AgentExecutor for AntigravityGuiAgent {
 
         // The conversation is created through `agentapi`, not by spawning a
         // long-lived child: the agent itself lives inside the already-running
-        // GUI. `prepare_launch` therefore returns the command that *polls* the
-        // conversation to completion, and `start_conversation` below is what
-        // actually hands the prompt over.
+        // GUI. `prepare_launch` therefore returns the command that reports the
+        // conversation and then waits for the application to end
+        // (`session_command`); `new_conversation` above is what actually hands
+        // the prompt over.
         let prompt = config.prompt.clone().unwrap_or_default();
         let conversation_id = self
             .new_conversation(&disc, &project_id, &prompt, config.model.as_deref())
@@ -732,15 +1189,9 @@ impl AgentExecutor for AntigravityGuiAgent {
             .or_else(|| which::which("agy").ok())
             .unwrap_or_else(|| PathBuf::from("agy"));
 
-        let mut cmd = tokio::process::Command::new(&binary);
-        if binary
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("agy"))
-        {
-            cmd.arg("agentapi");
-        }
-        cmd.arg("get-conversation-metadata").arg(&conversation_id);
+        // The session lasts while the application does (`session_command`),
+        // so its teardown follows the user's work in the GUI.
+        let mut cmd = session_command(&binary, &conversation_id, disc.pid);
         cmd.env("ANTIGRAVITY_LS_ADDRESS", &disc.ls_http_addr);
         cmd.env("ANTIGRAVITY_CSRF_TOKEN", &disc.csrf_token);
         cmd.env("ANTIGRAVITY_PROJECT_ID", &project_id);
@@ -796,6 +1247,58 @@ impl AgentExecutor for AntigravityGuiAgent {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// The launch's command lasts while the application's language server
+    /// does (so Shared Agent Configuration teardown follows the GUI session,
+    /// not the conversation's creation), reports the conversation first,
+    /// and exits with agentapi's status.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_session_command_waits_for_the_language_server() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempdir().unwrap();
+        // A binary that IS agentapi (no `agy` prefix): it records its argv
+        // and exits 3.
+        let agentapi = tmp.path().join("fake-agentapi");
+        let argv_log = tmp.path().join("argv");
+        std::fs::write(
+            &agentapi,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\nexit 3\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agentapi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The stand-in language server: alive for about three seconds, and
+        // reaped as soon as it exits (an unreaped child stays a zombie that
+        // `kill -0` still finds, as the application reaps its own server).
+        let mut server = std::process::Command::new("sleep").arg("3").spawn().unwrap();
+        let server_pid = server.id();
+        let reaper = std::thread::spawn(move || server.wait());
+
+        let started = std::time::Instant::now();
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            session_command(&agentapi, "conv-1", server_pid).status(),
+        )
+        .await
+        .expect("the command ends once the server has exited")
+        .unwrap();
+        let waited = started.elapsed();
+        let _ = reaper.join();
+
+        assert_eq!(status.code(), Some(3), "agentapi's status");
+        assert_eq!(
+            std::fs::read_to_string(&argv_log).unwrap().trim(),
+            "get-conversation-metadata conv-1"
+        );
+        assert!(
+            waited >= std::time::Duration::from_millis(2500),
+            "the command lasted only {waited:?}, not while the server ran"
+        );
+    }
 
     #[tokio::test]
     #[serial_test::parallel(env)]
