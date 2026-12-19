@@ -1227,7 +1227,9 @@ _Approved 2026-12-06 by ZK (CKS open question 1, option C: organization-scoped v
 The `org-scoped` keys (approval: pending): `repository-fetcher.enabled`,
 `repository-fetcher.exclude`, `credentials.account-limits.probe.enabled` and
 `credentials.account-limits.probe.exclude-accounts`, the daemon-wide keys
-whose work is done for one organization's repositories or accounts. Every
+whose work is done for one organization's repositories or accounts; and
+`supervision.retain-one-off-keys`, whose permit is applied to one
+organization's launch (operator decision 2026-12-18). Every
 other `host` key sets the daemon's own behaviour for the whole host (its
 pacing, its enrollment, its startup, its inbox ordering) and is not
 `org-scoped`.
@@ -2865,9 +2867,15 @@ launch that carries a one-off key. An administrator switches retention off
 for the host by pinning the key `false` in the system or managed file
 (`enforced = ["supervision.retain-one-off-keys"]`,
 [Non-overridable pins](#non-overridable-pins-generalized)); a user value
-cannot then turn it back on. _Operator decision 2026-12-10 (boolean, default
-on, admin-pinnable); the `host` scope, no flag and no environment variable
-follow this section's rule for `host` keys (pending the operator's review)._
+cannot then turn it back on. The key is `org-scoped`
+([Organization-scoped values](#organization-scoped-values)): a launch uses
+the value of its task's organization (and team), so an organization can
+switch retention off for its own launches on a shared daemon or a hosted
+server, and its scoped value never relaxes the host's pin. _Operator decision
+2026-12-10 (boolean, default on, admin-pinnable); the `host` scope, no flag
+and no environment variable follow this section's rule for `host` keys
+(pending the operator's review). Operator decision 2026-12-18:
+`org-scoped`._
 
 `supervision.launch` is `task`-scoped: a workspace may turn it on for its
 own launches. It changes how a launch is started, not what it may do: the
