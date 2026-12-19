@@ -1008,4 +1008,58 @@ mod tests {
             other => panic!("expected Block, got {other:?}"),
         }
     }
+
+    #[test]
+    fn compile_error_message_names_the_rejected_pattern() {
+        // The error is what an operator sees when an agent's filter
+        // configuration is refused, so it must name the offending
+        // pattern and carry the regex compiler's diagnostic.
+        let agent = agent_with_filters(vec![OutputFilter::Regex {
+            pattern: "(unclosed".into(),
+            action: FilterAction::Block,
+        }]);
+        let err = OutputFilterChain::compile(&agent).expect_err("must error");
+        let CompileError::InvalidRegex { error, .. } = &err;
+        assert!(!error.is_empty(), "the compiler diagnostic must be kept");
+        assert_eq!(
+            err.to_string(),
+            format!("invalid regex \"(unclosed\": {error}")
+        );
+    }
+
+    #[test]
+    fn chain_is_empty_only_when_nothing_was_configured_or_injected() {
+        let bare = OutputFilterChain::compile(&agent_with_filters(vec![])).expect("compile");
+        assert!(bare.is_empty());
+        assert_eq!(bare.len(), 0);
+
+        let configured =
+            OutputFilterChain::compile(&agent_with_filters(vec![OutputFilter::ApiKeyShape]))
+                .expect("compile");
+        assert!(!configured.is_empty());
+
+        // The auto-injected cannot_impersonate filter counts too.
+        let injected = OutputFilterChain::compile(&agent_with_impersonation(vec!["@ceo".into()]))
+            .expect("compile");
+        assert!(!injected.is_empty());
+    }
+
+    #[test]
+    fn api_key_block_reason_keeps_only_a_short_prefix_of_the_token() {
+        // The audit message keeps the first 8 characters of the matched
+        // token, for forensics, and nothing after them.
+        let agent = agent_with_filters(vec![OutputFilter::ApiKeyShape]);
+        let chain = OutputFilterChain::compile(&agent).expect("compile");
+        let body = "use this: sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 to login";
+        match chain.evaluate(body) {
+            FilterDecision::Block { reason, .. } => {
+                assert!(
+                    reason.contains("(excerpt: \"sk-ABCDE...\")"),
+                    "reason = {reason:?}"
+                );
+                assert!(!reason.contains("sk-ABCDEF"), "reason = {reason:?}");
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
 }

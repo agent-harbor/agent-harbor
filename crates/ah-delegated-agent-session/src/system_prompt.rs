@@ -422,4 +422,20 @@ mod tests {
         assert!(out.contains("&amp;"));
         assert!(out.contains("&apos;"));
     }
+
+    #[tokio::test]
+    async fn assemble_fails_when_agents_md_exists_but_cannot_be_read() {
+        // Only an absent AGENTS.md falls back to the placeholder. A policy
+        // file that is there but unreadable (here: a directory) must stop
+        // the assembly instead of running the agent without its policy.
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("AGENTS.md")).unwrap();
+        let asm = SystemPromptAssembler::new(dir.path().to_path_buf());
+        match asm.assemble().await {
+            Err(AssembleError::Io(err)) => {
+                assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+            }
+            Ok(prompt) => panic!("an unreadable AGENTS.md must not assemble: {prompt:?}"),
+        }
+    }
 }
