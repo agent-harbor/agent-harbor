@@ -1436,7 +1436,8 @@ A Manager sets three expectations on a session it manages:
   [edit-drought detector](Agent-Anti-Halting.md#edit-drought-detector) is off for this
   session.
 - `expect_input_by <time>`: wake the Manager if the session has neither asked anything
-  nor finished by that time. It is a Manager wake, never an inbox item.
+  nor finished by that time. For a session with a Manager it is a Manager wake, never an
+  inbox item.
 
 Each is set through the REST API and `ah session expect ...`, shown on the session card,
 and cleared when the session ends. An edit drought and a
@@ -1451,7 +1452,9 @@ passed `expect_input_by` are "stalled task" wakes (§ Triggers).
   ([Needs-Input-Classifier milestones](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org)).
 - _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._ A session that has no Manager raises its edit drought in the
   operator's inbox
-  ([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)).
+  ([Session-Activity-States.md § NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups)),
+  and its passed `expect_input_by` too, which only the operator's credentials set on such a
+  session. _Manager decision 2026-12-19, open to the operator's veto._
 - ☐ _Pending, not yet put to the operator:_ that each expectation is recorded in the
   Manager's journal; that a monitoring session, which makes no edits by design, is
   launched with `edit_drought off`; and whether the expectations survive a relaunch of the

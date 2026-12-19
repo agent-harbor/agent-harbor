@@ -1809,14 +1809,21 @@ turns and answers `waiting_on_operator`, `stuck` or `working`. A `working`
 signal is dropped; the others wake the fork, the pre-filter's answer
 attached. The pre-filter decides only whether the fork is woken, never what
 is done: raising the session to the inbox is the fork's decision. It is
-turned on and off with `[manager.attention_pre_filter] enabled`; with it off,
+turned on and off with `[manager.attention_pre_filter] enabled`, which is
+`true` by default ("We can try this"; _Manager decision 2026-12-19, open to the operator's veto._); with it off,
 every attention signal wakes the fork. The operator (2026-12-19): "We can
 try this. Doesn't the spec already say that a manager fork would look into
 such sessions? I guess this may be an optional cheap pre-filter".
 
-☐ **A session without a Manager.** _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._ Its edit drought and
-its attention signals go to the operator's inbox, as an item of the session;
-with the pre-filter on, a `working` signal is dropped there too.
+☐ **A session without a Manager.** _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._
+A signal meant for a session's Manager goes to the operator's inbox, as an
+item of the session, when the session has no Manager. That covers its edit
+drought and its attention signals, a passed `expect_input_by` (_Manager
+decision 2026-12-19, open to the operator's veto_; only the operator's
+credentials set it on such a session,
+[Manager-Agent.md § FM-AREQ56](Manager-Agent.md#fm-areq56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it)),
+and every such signal added later (_Manager decision 2026-12-19, open to the operator's veto_). With the pre-filter on, a
+`working` signal is dropped there too (_Manager decision 2026-12-19, open to the operator's veto_).
 
 ### NI-OD3: A bound on unobservable background work
 
