@@ -2881,12 +2881,12 @@ carried, a supervised launch that sets it is refused, never run unmanaged
 ([Agent-Session-Supervision.md § 3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
 "Supervised by default"). Off Linux, a launch the key turns on stays refused
 until M4m and M4w.
-_Operator decisions 2026-12-19 (a manager decision of 2026-12-10, now
+_Operator decision 2026-12-19 (a manager decision of 2026-12-10, now
 operator-approved):_ `--unsupervised` turns the key off for one launch, as
 `--supervised` turns it on; `--no-record` and the passthrough modes are never
-supervised, whatever the key says. A launch that gives `--supervised` with
-`--unsupervised`, or with an explicit unmanaged mode, is refused before
-anything starts, naming both flags.
+supervised, whatever the key says. _Operator decision 2026-12-19:_ a launch
+that gives `--supervised` with `--unsupervised`, or with an explicit unmanaged
+mode, is refused before anything starts, naming both flags.
 
 The section is not in the configuration schema's root (like `[daemon]` and
 `[network]`), so its readers validate it: `ah_session_supervision::runner_settings`

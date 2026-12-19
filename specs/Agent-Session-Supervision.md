@@ -915,8 +915,7 @@ _Operator decisions 2026-12-19:_
   `POST /api/v1/sessions` does. There is no second request shape.
 - **Which modes "the passthrough modes" are.** Each is named by its flag
   in [CLI/direct-launchers.md](CLI/direct-launchers.md) before the default
-  flips; until then only `--no-record` and `--unsupervised` are explicit
-  unmanaged modes.
+  flips.
 - **Conflicting requests.** `--supervised` together with `--unsupervised`,
   or with an explicit unmanaged mode, refuses the launch before anything
   starts, naming both flags; neither wins.
