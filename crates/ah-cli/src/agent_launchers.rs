@@ -1496,6 +1496,33 @@ pub(crate) fn question_rewrite_env_exports(
         .unwrap_or_default())
 }
 
+/// The layered `[active-proxy.rewrite-sync-questions]` table, taken only when
+/// the host's own layers (built-in defaults, system, managed and user files)
+/// set every key of `[active-proxy]` that has a value.
+///
+/// The configuration's key scopes already keep repository, workspace and
+/// database layers out of `[active-proxy]` (`specs/Configuration.md` § Key
+/// scopes). This checks the merged result again where it is used, so the
+/// rewrite's target can only ever come from the host, whatever a later change
+/// to the scopes does. A table any other layer won is dropped whole, and the
+/// launch says so.
+pub(crate) fn host_layer_question_rewrite(
+    config: &crate::config::Config,
+    provenance: &config_core::provenance::Provenance,
+) -> Option<ah_config_types::active_proxy::RewriteSyncQuestionsConfig> {
+    let rewrite = config.rewrite_sync_questions()?;
+    let outside_host = crate::config::keys_set_outside_host_layers(provenance, "active-proxy");
+    if !outside_host.is_empty() {
+        tracing::warn!(
+            keys = ?outside_host,
+            "[active-proxy] is read only from the host's own configuration files; \
+             the question rewrite is off for this launch"
+        );
+        return None;
+    }
+    Some(rewrite.clone())
+}
+
 /// [`question_rewrite_env_exports`] for a launch in `repo_path`, reading the
 /// layered config like [`resolve_effective_secret_shielding`] does. An
 /// unreadable config leaves only the environment.
@@ -1503,7 +1530,7 @@ pub(crate) fn question_rewrite_env_exports_for_launch(
     repo_path: Option<&str>,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let layered = match crate::config::load_config(repo_path, None, None) {
-        Ok(result) => result.config.rewrite_sync_questions().cloned(),
+        Ok(result) => host_layer_question_rewrite(&result.config, &result.provenance),
         Err(error) => {
             tracing::warn!(%error, "config unreadable; the question rewrite reads only the environment");
             None
@@ -10889,5 +10916,69 @@ mod question_rewrite_launch_tests {
             "on".into(),
         ));
         assert!(question_rewrite_launch_args(lookup(bad_on)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod host_layer_question_rewrite_tests {
+    use super::host_layer_question_rewrite;
+    use config_core::Scope;
+    use config_core::provenance::Provenance;
+
+    /// A configuration with the rewrite on and a target, built the way the
+    /// loader builds one: from the merged JSON.
+    fn config() -> crate::config::Config {
+        serde_json::from_value(serde_json::json!({
+            "active-proxy": {
+                "rewrite-sync-questions": { "enabled": true, "target-cmd": "some-command" }
+            }
+        }))
+        .expect("a configuration")
+    }
+
+    fn won_by(scope: Scope) -> Provenance {
+        let mut provenance = Provenance::default();
+        provenance.winner.insert(
+            "active-proxy.rewrite-sync-questions.enabled".into(),
+            Scope::User,
+        );
+        provenance.winner.insert(
+            "active-proxy.rewrite-sync-questions.target-cmd".into(),
+            scope,
+        );
+        provenance
+    }
+
+    /// A target any layer but the host's own won is not used, whichever it is.
+    #[test]
+    fn a_target_from_a_repository_workspace_or_database_layer_is_not_used() {
+        for scope in [
+            Scope::Repo,
+            Scope::RepoUser,
+            Scope::WorkspaceFile,
+            Scope::DbOrg,
+            Scope::DbTeam,
+            Scope::DbWorkspace,
+            Scope::DbRepo,
+        ] {
+            assert_eq!(
+                host_layer_question_rewrite(&config(), &won_by(scope)),
+                None,
+                "{scope:?}"
+            );
+        }
+    }
+
+    /// Control: the same table from the host's own files is used as it is.
+    #[test]
+    fn a_target_from_the_host_layers_is_used() {
+        for scope in [Scope::System, Scope::Managed, Scope::User] {
+            let taken = host_layer_question_rewrite(&config(), &won_by(scope));
+            assert_eq!(
+                taken.and_then(|rewrite| rewrite.target_cmd),
+                Some("some-command".to_string()),
+                "{scope:?}"
+            );
+        }
     }
 }
