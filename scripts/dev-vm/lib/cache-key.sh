@@ -68,10 +68,14 @@ cache_key_stage2() {
   local justfile_relevant
   justfile_relevant=$(grep -nE '^(build-fskit|deploy-fskit|start-ah-fs|create-test-filesystems|build-rust-test-binaries)' "$REPO_ROOT/Justfile" 2>/dev/null |
     shasum -a 256 | awk '{print $1}')
+  # SwiftPM `.build/` trees are skipped: they hold build output, including
+  # Swift files SwiftPM generates (a test build writes a `runner.swift`), so
+  # hashing them would make the key depend on what was last built locally.
   local swift_hash
   swift_hash=$(find "$REPO_ROOT/adapters/macos/xcode/AgentHarborFSKitExtension" \
     "$REPO_ROOT/apps/macos/AgentHarbor" \
-    -type f \( -name '*.swift' -o -name '*.entitlements' -o -name '*.plist' \) 2>/dev/null |
+    -name .build -prune -o \
+    -type f \( -name '*.swift' -o -name '*.entitlements' -o -name '*.plist' \) -print 2>/dev/null |
     sort | xargs cat 2>/dev/null |
     shasum -a 256 | awk '{print $1}')
   local lock_hash

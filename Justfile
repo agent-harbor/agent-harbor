@@ -6180,6 +6180,15 @@ build-agentharborfs-extension-release:
 build-agentharborfs-extension-universal:
     cd adapters/macos/xcode/AgentHarborFSKitExtension && ARCH=universal CONFIGURATION=release ./build.sh
 
+# Test the FSKit extension's open-record table (specs/AgentHarborFS/
+# AgentHarborFS-FsKit-Adapter.md § Open Records). The table is its own pure
+# Swift package, so this neither builds nor links the Rust core. macOS only:
+# it runs `swift test` on the system Xcode toolchain, as the extension build
+# does (scripts/system-swift-build.sh says why). Build output stays in the
+# package's own `.build/`, which git ignores.
+test-fskit-open-records:
+    ./scripts/system-swift-build.sh --test adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSOpenRecords
+
 # Build the AgentHarbor Xcode project (includes embedded AgentHarborFSKitExtension)
 build-agent-harbor-xcode:
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with proper code signing..."
