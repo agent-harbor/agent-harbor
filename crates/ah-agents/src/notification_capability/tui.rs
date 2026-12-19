@@ -414,6 +414,108 @@ mod tests {
         );
     }
 
+    /// The busy/idle recipe Grok Build 1.0.77's embedded hook guide
+    /// (`docs/user-guide/10-hooks.md`, "A complete busy and idle indicator
+    /// takes five registrations") gives, verbatim but for its scripts' names.
+    /// `UserPromptSubmit` marks busy; `Stop`, `StopFailure` and
+    /// `StopCancelled` settle it, one of the three per turn ("A turn reports
+    /// at most one of the three"); the `idle_prompt` `Notification` is its
+    /// backstop for turns that report none, about a minute after the session
+    /// settles.
+    const GROK_1_0_77_BUSY_IDLE_RECIPE: &str = r#"{
+      "hooks": {
+        "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bin/turn-started.sh" }] }],
+        "Stop": [{ "hooks": [{ "type": "command", "command": "bin/turn-ended.sh", "timeout": 10 }] }],
+        "StopFailure": [{ "hooks": [{ "type": "command", "command": "bin/turn-ended.sh" }] }],
+        "StopCancelled": [{ "hooks": [{ "type": "command", "command": "bin/turn-ended.sh" }] }],
+        "Notification": [
+          { "matcher": "idle_prompt", "hooks": [{ "type": "command", "command": "bin/turn-ended.sh" }] }
+        ]
+      }
+    }"#;
+
+    /// The handler fields Grok Build 1.0.77 reads ("Grok reads only `type`,
+    /// `command`, `args`, `url`, `timeout`, `failClosed`, `onFailure`, and
+    /// `env` from a handler"); any other field is a hook load error.
+    const GROK_1_0_77_HANDLER_FIELDS: &[&str] = &[
+        "type",
+        "command",
+        "args",
+        "url",
+        "timeout",
+        "failClosed",
+        "onFailure",
+        "env",
+    ];
+
+    /// Agent Harbor's Grok turn-boundary hooks are the turn-edge part of
+    /// Grok Build 1.0.77's own busy/idle recipe (SAC-M8, the row's extension
+    /// to 1.0.77): the turn start where the recipe marks busy, the turn end on
+    /// each of the three events that settle a turn, at the location 1.0.77
+    /// reads global hooks from, with only handler fields 1.0.77 reads and a
+    /// timeout in seconds under the 5 s it gives observe hooks by default. The
+    /// recipe's `idle_prompt` backstop is left out: it fires a minute after
+    /// the session settles, so a launch prompt typed on it would land a
+    /// minute late, and the gate fails closed without it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn grok_turn_hooks_follow_grok_1_0_77s_busy_idle_recipe() {
+        let home = tempfile::tempdir().expect("home");
+        let grok = launch(TurnHookFormat::Grok);
+        install_turn_hooks(&grok, home.path()).await.expect("install");
+        let installed: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".grok/hooks/agent-harbor-turns.json"))
+                .expect("Grok reads global hooks from ~/.grok/hooks/*.json"),
+        )
+        .unwrap();
+        let recipe: Value = serde_json::from_str(GROK_1_0_77_BUSY_IDLE_RECIPE).unwrap();
+        let script = |event: &str, hooks: &Value| {
+            hooks["hooks"][event][0]["hooks"][0]["command"].as_str().map(str::to_string)
+        };
+        let started = grok.command(TurnEdge::Started);
+        let ended = grok.command(TurnEdge::Ended);
+        let installed_events: Vec<&String> =
+            installed["hooks"].as_object().expect("hooks").keys().collect();
+        for (event, handlers) in recipe["hooks"].as_object().expect("recipe hooks") {
+            let edge = match script(event, &recipe).as_deref() {
+                Some("bin/turn-started.sh") => &started,
+                Some("bin/turn-ended.sh") if event != "Notification" => &ended,
+                _ => {
+                    assert!(
+                        installed["hooks"].get(event).is_none(),
+                        "{event}: the idle backstop is not installed"
+                    );
+                    continue;
+                }
+            };
+            assert_eq!(script(event, &installed).as_ref(), Some(edge), "{event}");
+            assert!(
+                handlers[0].get("matcher").is_none(),
+                "{event}: no matcher in the recipe"
+            );
+        }
+        assert_eq!(installed_events.len(), 4, "{installed_events:?}");
+        for (event, groups) in installed["hooks"].as_object().unwrap() {
+            for group in groups.as_array().unwrap() {
+                assert!(
+                    group.get("matcher").is_none(),
+                    "{event}: Grok ignores a Stop matcher"
+                );
+                for handler in group["hooks"].as_array().unwrap() {
+                    for field in handler.as_object().unwrap().keys() {
+                        assert!(
+                            GROK_1_0_77_HANDLER_FIELDS.contains(&field.as_str()),
+                            "{event}: Grok 1.0.77 does not read {field:?}"
+                        );
+                    }
+                    assert_eq!(handler["type"], "command", "{event}");
+                    let timeout = handler["timeout"].as_u64().expect("a timeout in seconds");
+                    assert!((1..=5).contains(&timeout), "{event}: {timeout}");
+                }
+            }
+        }
+    }
+
     /// Each format lands where its agent reads hooks, keeps what the file
     /// already held, and is not duplicated by a second launch.
     #[tokio::test]

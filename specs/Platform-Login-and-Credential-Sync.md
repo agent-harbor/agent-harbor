@@ -714,12 +714,15 @@ refuses to start when it drifts.
 signed for its scope (`begin_vault_tx`). For an organization token the
 membership guard runs first, inside that transaction: the caller needs an
 **active** membership in an **active** organization, so a removed member's
-unexpired token is refused (`403`). Each audit row is written after the
-request's transaction commits, in a transaction of its own signed for the
-row's organization (the platform's system tenant for a personal-vault event,
-an enforcement gap recorded in
-[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#enforcement-gaps)),
-so a failed audit write is logged without losing the committed vault write. A
+unexpired token is refused (`403`). Each audit row commits with the request's
+transaction
+([Audit in the request transaction](Hosted-Tenant-Isolation.md#audit-in-the-request-transaction)):
+an organization-vault event's `audit_events` row is inserted inside it, and a
+personal-vault event, whose row belongs to the platform's system tenant (an
+enforcement gap recorded in
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#enforcement-gaps)), is
+inserted there as an audit intent and delivered after the commit. A vault
+write whose audit row or intent cannot be inserted rolls back. A
 replacement of an object is a compare-and-set on the version the request read,
 so a concurrent writer is a `409`, never a silent overwrite. The crate cannot
 depend on `ah-platform-api`, which mounts its router, so it receives the
@@ -967,22 +970,22 @@ credential in `app-brokered` mode.
 | `GET /api/v1/auth/app-challenge`, `POST /api/v1/auth/app-session` | The app-brokered exchange.                                                                                      | New. Reveal nothing without a valid proof; rate limited; Host and Origin checked like every request.                                                                                                   |
 | `GET /api/v1/auth/ui-login`                                       | The link exchange.                                                                                              | Present only in `link` mode; `404` otherwise.                                                                                                                                                          |
 
-**Gate matrix.** "Today" is local mode, no credential.
+**Gate matrix.** What each surface is required to do for a request without a valid credential.
 
-| Surface                                                    | Today (local, unauthenticated)                                    | Required without a valid credential                                                                                                                                      |
-| ---------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Document navigation to any non-public path                 | `200` app shell (C1); the page renders (C3, C4)                   | `303` to `/auth/sign-in?return_to=<safe path>`; no shell, no body                                                                                                        |
-| Unknown path that is a navigation                          | `200` app shell (SPA fallback)                                    | Same `303`; authentication runs before the `404`                                                                                                                         |
-| Non-sign-in JS/CSS chunks, source maps, images             | `200` to anyone                                                   | `401` with an empty body; never `200`                                                                                                                                    |
-| Data and action endpoints (`/api/v1/*`)                    | data endpoints `401` (C7); all other routes served as tenant zero | `401` problem document (`data-auth-required`); never data, never a redirect                                                                                              |
-| SSE streams (account limits, tasks, sessions)              | data streams `401`; others open                                   | `401` before the stream opens; an open stream is closed at revocation or expiry                                                                                          |
-| WebSocket upgrades (terminal, remote desktop, noVNC proxy) | `server.rs:3060` uses tenant middleware only                      | Refused with `401` before the upgrade completes; `Origin` must match the Host allow-list (no cross-site WebSocket hijacking); a connected socket is closed at revocation |
-| Embedded login surfaces of an interactive login request    | Served under the same ungated routes                              | Same credential as every other route; no bypass for "embedded" content                                                                                                   |
-| Error pages (`404`, `405`, `500`, panics, rejected bodies) | `404` names the missing path; SPA fallback hides unknown routes   | Authentication runs first, so an unauthenticated caller sees only the `303` or the uniform `401`; an error body never echoes a path, route name or internal detail       |
-| `OPTIONS` preflight, `HEAD`, other methods                 | CORS layer answers preflight for the `localhost:3000` origins     | Same gate; a preflight from a foreign origin gets no `Access-Control-Allow-Origin`; `HEAD` is gated like `GET`                                                           |
-| Second loopback port (session listener)                    | Token-only, serves no WebUI (`data_auth.rs:29-32`)                | Unchanged; the test enumerates it and asserts it serves no page, asset or WebUI route                                                                                    |
-| `/openapi.json`, `/readyz`, `/version`                     | Open (`server.rs:896-899`)                                        | Gated: they disclose routes and versions                                                                                                                                 |
-| Authenticated but wrong role                               | Hosted: explanatory panel                                         | Unchanged (`HostedAuthGate` `requireAdmin`); this spec adds no role model                                                                                                |
+| Surface                                                    | Required without a valid credential                                                                                                                                      |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Document navigation to any non-public path                 | `303` to `/auth/sign-in?return_to=<safe path>`; no shell, no body                                                                                                        |
+| Unknown path that is a navigation                          | Same `303`; authentication runs before the `404`                                                                                                                         |
+| Non-sign-in JS/CSS chunks, source maps, images             | `401` with an empty body; never `200`                                                                                                                                    |
+| Data and action endpoints (`/api/v1/*`)                    | `401` problem document (`data-auth-required`); never data, never a redirect                                                                                              |
+| SSE streams (account limits, tasks, sessions)              | `401` before the stream opens; an open stream is closed at revocation or expiry                                                                                          |
+| WebSocket upgrades (terminal, remote desktop, noVNC proxy) | Refused with `401` before the upgrade completes; `Origin` must match the Host allow-list (no cross-site WebSocket hijacking); a connected socket is closed at revocation |
+| Embedded login surfaces of an interactive login request    | Same credential as every other route; no bypass for "embedded" content                                                                                                   |
+| Error pages (`404`, `405`, `500`, panics, rejected bodies) | Authentication runs first, so an unauthenticated caller sees only the `303` or the uniform `401`; an error body never echoes a path, route name or internal detail       |
+| `OPTIONS` preflight, `HEAD`, other methods                 | Same gate; a preflight from a foreign origin gets no `Access-Control-Allow-Origin`; `HEAD` is gated like `GET`                                                           |
+| Second loopback port (session listener)                    | Token-only and serves no WebUI (`data_auth.rs:29-32`); the test enumerates it and asserts it serves no page, asset or WebUI route                                        |
+| `/openapi.json`, `/readyz`, `/version`                     | Gated: they disclose routes and versions                                                                                                                                 |
+| Authenticated but wrong role                               | The hosted explanatory panel (`HostedAuthGate` `requireAdmin`); this spec adds no role model                                                                             |
 
 **Redirect and return-to.** The sign-in redirect carries `return_to` as a path
 only: it must start with a single `/`, contain no `//` prefix, backslash,

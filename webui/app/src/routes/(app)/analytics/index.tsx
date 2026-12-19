@@ -12,6 +12,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { AnalyticsPageView } from '../../../pages/analytics/AnalyticsPageView';
 import { createAnalyticsPageVM } from '../../../pages/analytics/analytics-page-vm';
@@ -21,7 +22,7 @@ export default function AnalyticsGlobalPage() {
   const vm = createAnalyticsPageVM(useAnalyticsServices());
   return (
     <>
-      <Title>Analytics</Title>
+      <Title>{format(t`Analytics`)}</Title>
       <AnalyticsPageView vm={vm} />
     </>
   );

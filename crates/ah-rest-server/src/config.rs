@@ -551,9 +551,19 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
-    /// SDS5: the address of the daemon's token-only session listener, when
-    /// the embedding daemon binds one (`BoundServer::with_session_listener`).
-    /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
+    /// The user configuration layer this server reads for its own user
+    /// (`crate::captcha_ledger::resolve_provider`: the user's own captcha
+    /// cap); `None` discovers it as every command does. An embedder that
+    /// serves another user's daemon names that user's file.
+    pub user_config_path: Option<std::path::PathBuf>,
+
+    /// SDS5: the address of the token-only session listener, when the
+    /// embedder binds and serves it itself (`ah daemon` through
+    /// `BoundServer::with_session_listener`, `ah acp` through
+    /// `Server::spawn_session_listener`). Launched sessions are told it as
+    /// `AH_DAEMON_SESSION_URL`. `None` makes a server whose executor launches
+    /// sessions bind its own on loopback and serve it from `Server::bind`
+    /// (`crate::data_auth::SessionListenerSlot`).
     pub session_listener_addr: Option<SocketAddr>,
 
     /// Where to serve `GET /metrics` (Prometheus text format), on a listener
@@ -576,6 +586,15 @@ pub struct ServerConfig {
     /// [`Self::with_single_owner_postgres`]; never inferred from a URL, so a
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
+
+    /// This server as one replica of a hub that several replicas serve from
+    /// one database (`specs/Durable-Execution-State-and-HA.md` § 10, FHA-M8);
+    /// `None` on a single-node server. Every session this server inserts is
+    /// recorded as owned by the replica's node
+    /// (`ah_local_db::SessionOwnerStore`), and per-account history syncs hold
+    /// a database lease, so a peer neither interrupts the one nor runs the
+    /// other at the same time.
+    pub replica: Option<ah_local_db::ReplicaIdentity>,
 
     /// Enable CORS headers for development
     pub enable_cors: bool,
@@ -742,6 +761,12 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The history vault the hub opens the chat bundles it is sent with
+    /// (HSS6, HSS-AREQ10: the hub is a device of the vault;
+    /// [`crate::handlers::chat_history_import`]). `None` uses the vault of
+    /// the daemon's credential registry (`credential_registry`), when it has
+    /// one; without either, the chat-history import answers `503 no-vault`.
+    pub chat_history_vault: Option<crate::handlers::chat_history_import::SharedChatHistoryVault>,
     /// Where the secret-free facts of the sealed service credentials are read
     /// for `GET /api/v1/extensions/{name}/credential-status`
     /// ([`crate::service_credential_status`], operator decision R). `None`
@@ -926,6 +951,13 @@ pub struct ServerConfig {
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
 
+    /// Whether Claude Code may run the Manager's sessions on another model
+    /// when theirs is refused (`manager.model-fallback`,
+    /// `specs/Configuration.md` → `[manager]` Section). `true` by default;
+    /// `false` sets `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session
+    /// this server starts.
+    pub manager_model_fallback: bool,
+
     /// The executor an unpinned Manager session runs on (`manager.executor`,
     /// `specs/Configuration.md` → `[manager]` Section; a name or id, as
     /// `ah task create --executor` names one;
@@ -951,6 +983,15 @@ pub struct ServerConfig {
     /// `conversation-stickiness-secs` (`specs/Manager-Agent.md` FM-AREQ25,
     /// FM-AREQ27). The default is one fresh fork per event.
     pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
+
+    /// The evaluation scheduler's `manager.acting-lifetime` and
+    /// `manager.acting-bias` (`specs/Configuration.md` → `[manager]`
+    /// Section), applied to the installed Manager's setup when the scheduler
+    /// starts. `None` by default, and when the host sets neither: the
+    /// setup's own defaults (1 h, 0.5) apply. Boxed: every byte this struct
+    /// gains is copied into each unoptimized `Router::layer` frame of the
+    /// server's middleware stack (FM25 S3's stack note).
+    pub manager_schedule: Option<Box<crate::evaluation_scheduler::ManagerScheduleSettings>>,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1296,6 +1337,16 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the budget-pause worker passes over the sessions paused by
+    /// budget (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause, Smart
+    /// Inbox Escalation, and Resumption Flow"): each pass releases every
+    /// session no cap blocks any more (§ "Release when no cap blocks";
+    /// `crate::budget_release`) and then retires the idle agent processes
+    /// whose grace period has run out (`crate::budget_pause`). The first
+    /// pass runs when the server starts. A window that rolls over or a
+    /// policy change is acted on by the next pass.
+    pub budget_pause_poll_interval: std::time::Duration,
+
     /// The non-global hosts and networks a multi-tenant server's repository
     /// state fetcher, which the workspace feed consumes, may fetch from
     /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
@@ -1373,6 +1424,19 @@ pub struct ServerConfig {
     /// the token.
     pub llm_proxy_allow_plain_http: bool,
 
+    /// `[llm-proxy] persist-usage`: commit each usage record the remote proxy
+    /// posts (`POST /api/v1/llm-proxy/usage`) as a database row before
+    /// answering the post, so a hub restart, or a session no recorder reads,
+    /// loses none (`specs/LLM-Request-Capture.md` LRC-AREQ7). `false` by
+    /// default: the records are kept in memory only (LRC-AREQ1).
+    pub llm_proxy_persist_usage: bool,
+
+    /// `[llm-proxy] usage-retention-days`: with
+    /// [`Self::llm_proxy_persist_usage`] on, how many days a stored usage
+    /// record is kept after it was written (LRC-AREQ7, "A retention bound").
+    /// [`DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS`] by default.
+    pub llm_proxy_usage_retention_days: std::num::NonZeroU32,
+
     /// How often the usage-summary stream
     /// (`GET /api/v1/sessions/{id}/usage-summary/stream`) sends a
     /// `: keep-alive` comment while it has nothing else to send, so a quiet
@@ -1426,6 +1490,15 @@ pub struct ServerConfig {
     /// the database: the operation is retried if repeating it is safe, and
     /// blocked as an ambiguous effect otherwise.
     pub operation_execution_lease: std::time::Duration,
+
+    /// How recently a remote proxy of an organization must have polled for
+    /// context asks for the hub to count it as polling
+    /// ([`crate::context_asks::ContextAskBroker::proxy_polling`]): past it a
+    /// viewer's context breakdown is `503 holder_unreachable` at once instead
+    /// of waiting out an ask no one will take. Defaults to
+    /// [`crate::context_asks::POLLER_FRESH`]; tests that stop a proxy set it
+    /// short so the refusal comes within seconds.
+    pub context_poller_fresh: std::time::Duration,
 
     /// The workflow commands and integration actions operations may invoke,
     /// and the wait-event buffer's limits (`[operations]`; see
@@ -1705,10 +1778,12 @@ impl Default for ServerConfig {
             DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
+            user_config_path: None,
             session_listener_addr: None,
             metrics_listen: None,
             database_path,
             single_owner_postgres: false,
+            replica: None,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,
@@ -1734,6 +1809,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            chat_history_vault: None,
             service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,
@@ -1765,10 +1841,12 @@ impl Default for ServerConfig {
             ),
             manager_spawn: None,
             manager_account: None,
+            manager_model_fallback: true,
             manager_executor: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
             manager_event_forks: Default::default(),
+            manager_schedule: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1837,6 +1915,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            budget_pause_poll_interval: crate::budget_pause::BUDGET_PAUSE_POLL_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -1844,11 +1923,14 @@ impl Default for ServerConfig {
             vcs_activity_telemetry: None,
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
+            llm_proxy_persist_usage: false,
+            llm_proxy_usage_retention_days: DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             voice_call: VoiceCallServerConfig::default(),
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
+            context_poller_fresh: crate::context_asks::POLLER_FRESH,
             operations: crate::operation_registry::OperationsConfig::default(),
             recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
@@ -2307,8 +2389,17 @@ pub async fn resolve_org_context_in_workspace(
     };
     let paths = config_core::paths::discover_paths(workspace_root);
     let resolved = resolve_session_config(db, &selectors, &paths, None).await?;
+    org_context_from_configuration(&resolved.json)
+}
 
-    match resolved.json.get("org") {
+/// The org context of a merged configuration document (CFG4): its `org`
+/// subtree deserialized and lowered, `None` when it has no `[org]` sections,
+/// and an error when they are malformed (see
+/// [`resolve_session_org_context`] for what callers do with each).
+pub fn org_context_from_configuration(
+    configuration: &serde_json::Value,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    match configuration.get("org") {
         Some(value) if !value.is_null() => {
             let cfg: ah_config_types::org::OrgConfig = serde_json::from_value(value.clone())
                 .map_err(|e| anyhow::anyhow!("malformed [org] configuration sections: {e}"))?;
@@ -2614,6 +2705,15 @@ pub struct RateLimitConfig {
 
     /// Burst size
     pub burst_size: u64,
+
+    /// Messages one session may send as itself per minute
+    /// (`specs/REST-Service/API.md` § Send Prompt, "A session as the
+    /// sender"); TOML `rate_limit.session_messages_per_minute`.
+    pub session_messages_per_minute: u32,
+
+    /// Messages from sessions one target session takes per minute; TOML
+    /// `rate_limit.session_messages_per_target_per_minute`.
+    pub session_messages_per_target_per_minute: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -2621,6 +2721,9 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 60,
             burst_size: 10,
+            session_messages_per_minute: crate::session_sender::DEFAULT_MESSAGES_PER_MINUTE,
+            session_messages_per_target_per_minute:
+                crate::session_sender::DEFAULT_MESSAGES_PER_TARGET_PER_MINUTE,
         }
     }
 }
@@ -2802,6 +2905,11 @@ pub fn responsibility_bindings_from_toml(
     Ok(out)
 }
 
+/// `[llm-proxy] usage-retention-days` when unset: a stored usage record is
+/// kept 30 days (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
+pub const DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(30).expect("30 is not zero");
+
 /// `[llm-proxy]` section of the server's TOML config
 /// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2810,6 +2918,13 @@ pub struct TomlLlmProxyConfig {
     /// `allow-plain-http` ([`ServerConfig::llm_proxy_allow_plain_http`]).
     #[serde(rename = "allow-plain-http")]
     pub allow_plain_http: Option<bool>,
+    /// `persist-usage` ([`ServerConfig::llm_proxy_persist_usage`]).
+    #[serde(rename = "persist-usage")]
+    pub persist_usage: Option<bool>,
+    /// `usage-retention-days` ([`ServerConfig::llm_proxy_usage_retention_days`]);
+    /// at least 1, so `0` fails the load.
+    #[serde(rename = "usage-retention-days")]
+    pub usage_retention_days: Option<std::num::NonZeroU32>,
 }
 
 impl TomlLlmProxyConfig {
@@ -2823,6 +2938,8 @@ impl TomlLlmProxyConfig {
     pub fn from_ah_config(section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>) -> Self {
         Self {
             allow_plain_http: section.map(|section| section.allow_plain_http),
+            persist_usage: section.map(|section| section.persist_usage),
+            usage_retention_days: section.and_then(|section| section.usage_retention_days),
         }
     }
 }
@@ -2987,7 +3104,9 @@ impl ApiKeySources {
 /// or by root that neither its group nor others can access, but for the group
 /// read of a systemd credential ([`key_file_access_problem`]). Checked on the opened descriptor, so what is checked is
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
-/// server's start. A key anyone else can read is not a credential.
+/// server's start. A key anyone else can read is not a credential. Each file
+/// of the named-key directory is read the same way
+/// ([`crate::auth::NamedApiKeys::load_dir`]).
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     read_private_secret_file(path, "API key file")
 }
@@ -3063,16 +3182,14 @@ pub(crate) fn read_private_secret_file(
 ///   `fd_add_uid_acl_permission(uid, ACL_READ)`). The same rule as
 ///   `ah_proxy_ca_custody::systemd_credential::file_protection`.
 #[cfg(unix)]
-fn key_file_access_problem(
+pub(crate) fn key_file_access_problem(
     mode: u32,
     owner: u32,
     euid: u32,
     in_credentials_dir: bool,
 ) -> Option<String> {
-    if owner != euid && owner != 0 {
-        return Some(format!(
-            "is owned by uid {owner}, neither root nor this server's uid {euid}"
-        ));
+    if let Some(problem) = key_owner_problem(owner, euid) {
+        return Some(problem);
     }
     let mode = mode & 0o777;
     if owner == 0 && in_credentials_dir {
@@ -3095,6 +3212,37 @@ fn key_file_access_problem(
              alone{credential_hint}"
         )
     })
+}
+
+/// Why a directory of key files (`AH_API_KEYS_DIR`) with this `st_mode` and
+/// owner must not be used by `euid`.
+///
+/// The directory decides who can add, remove or replace a key and who can
+/// learn the clients' names, so it is held to the key-file rule
+/// ([`key_file_access_problem`]) without the systemd-credential exception:
+/// owned by `euid` or by root, and neither its group nor others may read,
+/// write or enter it (`mode & 0o077 == 0`).
+#[cfg(unix)]
+pub(crate) fn key_directory_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
+    key_owner_problem(owner, euid).or_else(|| {
+        let mode = mode & 0o777;
+        (mode & 0o077 != 0).then(|| {
+            format!(
+                "is accessible to its group or others (mode {mode:03o}); it must be its owner's \
+                 alone"
+            )
+        })
+    })
+}
+
+/// Why a key file or key directory owned by `owner` must not be used by
+/// `euid`: it must be `euid`'s or root's. Another user could rewrite it, so a
+/// root server would accept a key that user chose; root can rewrite any file
+/// anyway, so a root-owned key is no one else's choice.
+#[cfg(unix)]
+fn key_owner_problem(owner: u32, euid: u32) -> Option<String> {
+    (owner != euid && owner != 0)
+        .then(|| format!("is owned by uid {owner}, neither root nor this server's uid {euid}"))
 }
 
 /// The canonical path of the file `path` names, with the metadata of
@@ -3195,6 +3343,12 @@ pub struct TomlRateLimitConfig {
 
     /// Burst size
     pub burst_size: Option<u64>,
+
+    /// [`RateLimitConfig::session_messages_per_minute`].
+    pub session_messages_per_minute: Option<u32>,
+
+    /// [`RateLimitConfig::session_messages_per_target_per_minute`].
+    pub session_messages_per_target_per_minute: Option<u32>,
 }
 
 /// Platform section of TOML config
@@ -3285,6 +3439,12 @@ impl ServerConfig {
     pub fn apply_llm_proxy_section(&mut self, section: &TomlLlmProxyConfig) {
         if let Some(allow) = section.allow_plain_http {
             self.llm_proxy_allow_plain_http = allow;
+        }
+        if let Some(persist) = section.persist_usage {
+            self.llm_proxy_persist_usage = persist;
+        }
+        if let Some(days) = section.usage_retention_days {
+            self.llm_proxy_usage_retention_days = days;
         }
     }
 
@@ -3676,6 +3836,14 @@ impl ServerConfig {
 
         if let Some(burst) = toml.rate_limit.burst_size {
             config.rate_limit.burst_size = burst;
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_minute {
+            config.rate_limit.session_messages_per_minute = bound.max(1);
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_target_per_minute {
+            config.rate_limit.session_messages_per_target_per_minute = bound.max(1);
         }
 
         // Merge platform config
@@ -4203,6 +4371,51 @@ mod toml_tests {
         );
     }
 
+    /// LRC-AREQ7: `[llm-proxy] persist-usage` is off and
+    /// `usage-retention-days` is 30 by default; both are read from the
+    /// server's TOML file under exactly these names, and a retention of `0`
+    /// fails the load.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_load_toml_llm_proxy_usage_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let path_str = path.to_str().unwrap();
+        let defaults = ServerConfig::default();
+        assert!(!defaults.llm_proxy_persist_usage);
+        assert_eq!(defaults.llm_proxy_usage_retention_days.get(), 30);
+
+        std::fs::write(
+            &path,
+            "[llm-proxy]\npersist-usage = true\nusage-retention-days = 7\n",
+        )
+        .unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(loaded.llm_proxy_usage_retention_days.get(), 7);
+
+        std::fs::write(&path, "[llm-proxy]\npersist-usage = true\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(
+            loaded.llm_proxy_usage_retention_days.get(),
+            30,
+            "unset retention keeps the default"
+        );
+
+        for refused in [
+            "[llm-proxy]\nusage-retention-days = 0\n",
+            "[llm-proxy]\npersist_usage = true\n",
+            "[llm-proxy]\npersist-usage = 1\n",
+        ] {
+            std::fs::write(&path, refused).unwrap();
+            assert!(
+                ServerConfig::default().load_toml_file(path_str).is_err(),
+                "refused: {refused}"
+            );
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_load_toml_server_config() {
@@ -4390,6 +4603,16 @@ mod toml_tests {
         let keys_dir = dir.path().join("keys");
         std::fs::create_dir(&keys_dir).unwrap();
         std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                keys_dir.join("laptop"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
 
         let config = ServerConfig::default()
             .with_api_key_sources(&ApiKeySources {

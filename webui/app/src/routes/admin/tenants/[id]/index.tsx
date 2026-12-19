@@ -12,6 +12,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useParams } from '@solidjs/router';
 
 import { TenantDetailPageView } from '~/pages/admin/TenantDetailPageView';
@@ -20,7 +21,7 @@ export default function TenantDetailPage() {
   const params = useParams<{ id: string }>();
   return (
     <>
-      <Title>Tenant Details - Agent Harbor Admin</Title>
+      <Title>{format(t`Tenant Details - Agent Harbor Admin`)}</Title>
       <TenantDetailPageView tenantId={params.id} />
     </>
   );

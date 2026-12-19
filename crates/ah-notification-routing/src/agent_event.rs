@@ -12,7 +12,7 @@
 //!     with a response state machine, deliveries and escalation;
 //!   * a [`NotificationEvent`] is one line an agent reads, keyed by a
 //!     **monotonic per-session id** so a reader that restarts can resume
-//!     from a known point (`ah agent monitor --since`, M2) instead of
+//!     from a known point (`ah agent notifications --since`, M2) instead of
 //!     guessing.
 //!
 //! The field list is the spec's § "Event shape" verbatim (`id`, `ts`,
@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn event_kind_refuses_framing_hazards() {
         // A newline in a kind would split one event across two lines of
-        // the `ah agent monitor` stream (M2).
+        // the `ah agent notifications` stream (M2).
         assert!(matches!(
             EventKind::new("session.\nfinished"),
             Err(EventKindError::IllegalCharacter { .. })

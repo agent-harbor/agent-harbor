@@ -148,10 +148,12 @@ pub struct ResolveSudoApprovalRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ResolveSudoApprovalResponse {
-    /// The request id that was resolved.
+    /// The request id the decision was for.
     pub id: u64,
-    /// Whether a pending request with this id was found and resolved. `false`
-    /// when the id was unknown or already resolved.
+    /// `true` once the decision is accepted: resolved by a broker in the
+    /// server's process, or handed on toward the session's launcher's broker,
+    /// which acts on the first decision it gets. A request that is not
+    /// pending answers `404` instead.
     pub resolved: bool,
 }
 

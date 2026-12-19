@@ -25,6 +25,7 @@ pub mod fusion_schedule;
 pub mod golden;
 pub mod injection_wake;
 pub mod inline_prompt;
+pub mod l10n;
 pub mod lineage;
 pub mod live_keys;
 pub mod live_mouse;
@@ -86,8 +87,8 @@ pub use golden::*;
 pub use msg::*;
 pub use session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
 pub use settings::{
-    FontStyle, KeyMatcher, KeyboardLocalization, KeyboardOperation, KeyboardShortcut, MetaKey,
-    Platform, SelectionDialogStyle, Settings,
+    FontStyle, KeyMatcher, KeyboardOperation, KeyboardShortcut, MetaKey, Platform,
+    SelectionDialogStyle, Settings,
 };
 pub use task::{AgentSelection, ButtonFocus, ModalState, Task, TaskState};
 

@@ -14,7 +14,9 @@ import type { ApiClient } from '@agent-harbor/rest-client';
 import { startBrowserVoiceCapture } from '../audio-capture';
 import { CALL_OUT_RATE, StreamingPcmPlayer } from '../pcm-stream';
 import { CALL_EVENT_NAMES, parseCallEvent, type CallServices } from './call';
+import { createApiShowOnServices, type ShowOnServices } from './show-on';
 import {
+  CALL_AUDIO,
   mediaSocketUrl,
   startCallMedia,
   type CallMedia,
@@ -25,37 +27,38 @@ import type { Surface } from './rings';
 
 export interface AnsweredCallServices {
   call: CallServices;
-  /** Starts the call's media on this surface; absent: no audio (stories, tests). */
+  /**
+   * Starts the call's media on this surface, capturing from `microphone`, the
+   * stream the answer opened, when given; absent: no audio (stories, tests).
+   */
   startMedia?: (
     callId: string,
     onClosed: (why: 'closed' | 'microphone_failed') => void,
+    microphone?: MediaStream,
   ) => CallMedia;
+  /** Show on… (WCALL-AREQ9) from this surface; absent: none (stories without it). */
+  showOn?: ShowOnServices;
 }
 
 /** The REST client's methods an answered call uses. */
 export type AnsweredCallApi = Pick<
   ApiClient,
-  'voiceCallEventsUrl' | 'voiceCallMediaUrl' | 'hangUpVoiceCall'
->;
-
-/**
- * A call asks for echo cancellation explicitly, since the talker's voice plays
- * while the microphone is open
- * (https://developer.mozilla.org/docs/Web/API/MediaTrackConstraints/echoCancellation).
- */
-const CALL_AUDIO: MediaTrackConstraints = {
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-  channelCount: 1,
-};
+  'voiceCallEventsUrl' | 'voiceCallMediaUrl' | 'hangUpVoiceCall' | 'answerVoiceCallVerdict'
+> &
+  // Show on…'s two methods; without them a call offers no Show on….
+  Partial<Pick<ApiClient, 'listVoiceSurfaces' | 'showVoiceCallOn'>>;
 
 /** The browser's socket, microphone and audio output for a call's media. */
 export function browserCallMediaDeps(): CallMediaDeps {
   return {
     openSocket: url => new WebSocket(url) as unknown as CallMediaSocket,
-    startCapture: onSamples =>
-      startBrowserVoiceCapture({ audio: CALL_AUDIO, bufferSize: 1024, onSamples }),
+    startCapture: (onSamples, microphone) =>
+      startBrowserVoiceCapture({
+        audio: CALL_AUDIO,
+        bufferSize: 1024,
+        onSamples,
+        ...(microphone ? { stream: microphone } : {}),
+      }),
     createPlayer: () => {
       const context = new AudioContext({ sampleRate: CALL_OUT_RATE });
       const streaming = new StreamingPcmPlayer(context);
@@ -107,6 +110,7 @@ export function createApiAnsweredCallServices(
       };
     },
     hangUp: callId => api.hangUpVoiceCall(callId),
+    answerVerdict: (callId, n, action, text) => api.answerVoiceCallVerdict(callId, n, action, text),
     now: () => Date.now(),
     every(ms, tick) {
       const timer = setInterval(tick, ms);
@@ -115,14 +119,21 @@ export function createApiAnsweredCallServices(
   };
   const media = options.media;
   const location = options.location;
+  // A client with Show on…'s two methods offers it (`in`: they are the class's methods).
+  const showOnApi =
+    'listVoiceSurfaces' in api && 'showVoiceCallOn' in api
+      ? (api as Pick<ApiClient, 'listVoiceSurfaces' | 'showVoiceCallOn'>)
+      : undefined;
   return {
     call,
+    ...(showOnApi ? { showOn: createApiShowOnServices(showOnApi, surface.id) } : {}),
     ...(media && location
       ? {
-          startMedia: (callId, onClosed) =>
+          startMedia: (callId, onClosed, microphone) =>
             startCallMedia(media, {
               url: mediaSocketUrl(api.voiceCallMediaUrl(callId, surface.id), location),
               onClosed,
+              ...(microphone ? { microphone } : {}),
             }),
         }
       : {}),

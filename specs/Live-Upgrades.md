@@ -527,12 +527,26 @@ longer active. A unit of that name that already exists is never adopted or
 stopped: the launch fails (approved by the operator on 2026-12-03: until a daemon adopts
 a runner that outlived it, deliverable 7 of the M4 plan, a relaunch of a
 session whose runner still runs is refused rather than replacing it). Without a user manager, or for a session id that
-cannot be part of a unit's name, the runner stays the daemon's child in the
+cannot be part of a unit's name, or where the user manager does not see the
+daemon's files, the runner stays the daemon's child in the
 daemon's unit (the shape
 [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
 "Implementation" describes for a daemon-forked runner, not yet the double fork
 of rule 3), and the daemon logs why. _Amendment (Agent Session Supervision M4,
-2026-12-03)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
+2026-12-03)._ The user manager starts a unit in its own mount namespace. A
+daemon hosted in a sandboxed system service (`PrivateTmp=`,
+`ProtectHome=tmpfs`, as a CI runner's service is) sees another filesystem, so
+a unit started from it would not find the runners directory its output goes
+to, or the `ah` it executes, and would fail before it runs
+(`status=209/STDOUT`). Before it chooses a unit the daemon therefore asks the
+user manager to start a probe service whose working directory is the socket
+directory the runners directory is in and which tests that the daemon's own
+executable exists; when the probe fails, the runner is the daemon's child.
+The probe is bounded: its unit carries `RuntimeMaxSec=`, the daemon kills
+`systemd-run` and stops the probe unit when its own wait runs out, and the
+launch waits no longer than a fixed bound above that. A probe that does not
+answer in time counts as a failed one.
+_Amendment (proposed, pending review)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts
@@ -1020,12 +1034,17 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   may be the agent's wrapping of a long line and not a newline the person
   typed, so joining the rows could restore a changed draft) is read from
   that store or counts as not readable; the declaration says which, per
-  version. A draft of any height never blocks the checkpoint: the idle
-  prompt is recognized by the composer's own edges (the rules around Claude
+  version. A draft of any height never blocks the checkpoint of an agent
+  whose composer has edges: the idle prompt is recognized by the composer's own edges (the rules around Claude
   Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
-  multi-line draft are not mistaken for a dialog. codex draws its composer
-  with no edge and keeps its draft only in memory (measured on 0.165.0: no
-  file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
+  multi-line draft are not mistaken for a dialog. Cursor CLI draws its
+  composer as a block of background colour with no edge glyph, so its input
+  row is told from a menu's pointer row only by the block's blank padding
+  rows directly above and below it: a Cursor CLI draft of more than one row
+  is not readable and leaves the screen unread, which blocks the checkpoint
+  (the safe side; ☐ pending approval, SAC-M8, 2026-12-10). codex draws its
+  composer with no edge and keeps its draft only in memory (measured on
+  0.165.0: no file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
   so the screen cannot show where the draft ends: the declaration's `draft`
   is `EmptyOnly`, an empty composer (or its placeholder) is an empty draft,
   and every other codex draft is not readable and is reported, never restored
@@ -1343,6 +1362,12 @@ Re-start or re-arm what you still need; do not repeat work already done.
     manager sends, so an upgrade at an idle prompt never starts a turn by
     itself. If the input line holds a restored draft (§ Safe checkpoint),
     it is sent when the person submits that line, before it.
+  - When the summary of a checkpoint upgrade still names a schedule or a
+    watcher after the items the agent re-arms by itself are omitted, it is
+    sent as soon as the first rule allows, as a recovery's is: the agent may
+    have work due before anyone prompts it. This is the one case in which an
+    upgrade at an idle prompt starts a turn. ☐ Not implemented: LU-M6 of
+    [the Live Upgrades plan](../milestones/Live-Upgrades.milestones.org).
   - For an upgrade with `--now`, which stops the agent mid-turn, it is
     delivered as a recovery's is.
   - A field the declaration has not measured for this version is read
@@ -1393,6 +1418,7 @@ authoritative:
 | Grok        | `Stop` / `StopFailure` / `StopCancelled` hooks                                  | `grok --resume <id>`               | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | OpenCode    | root `session.status` idle (AH plugin)                                          | `opencode --session <id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | AntiGravity | `Stop` hook                                                                     | `agy --conversation=<id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ☐ restored by prompt replay today; LU-M6 adds the argv                                |
+| Cursor CLI  | `stop` hook in `~/.cursor/hooks.json`; only the composer's screen is measured   | `cursor-agent --resume <chatId>`   | unknown                                                                                                                                                                                                                                                                         | ☐ no fork or archived resume (`session_forker.rs` refuses Cursor); no `quit` measured |
 | Amp         | none (no hooks; `agent.end` not seen in the TUI)                                | `amp threads continue <thread-id>` | unknown                                                                                                                                                                                                                                                                         | ☐ no integration; Amp sessions use `new-sessions` until it has a turn-finished signal |
 
 Two current behaviors this relies on and must change (LU-M5):
@@ -2408,7 +2434,10 @@ capsule but did not say which binary a restart runs.
 
 - **Recorded agent executable**: the canonical agent executable and version
   in the current epoch's launch capsule (Agent-Session-Supervision.md §3),
-  the one the session's agent last ran.
+  the one the session's agent last ran. Capsules are kept one per profile
+  generation and epoch, immutable, and the obligation names the current one
+  (§3 "Launch capsules", manager decision 2026-12-10, pending the operator's
+  review); a target launch consumes it as its `ContinuationLaunchSpec`.
 - **Current agent executable**: what a new launch of the same agent with
   the same launch environment resolves now (§ Detecting a pending upgrade).
 - **Recorded runner payload** and **current runner payload**: the same pair
@@ -3182,6 +3211,26 @@ the payload stamp is dropped, and `AH_BIN`, when set, names the program
 exec'd. A fallback or restart image keeps the old environment as it was
 ([Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](Daemon-Hot-Upgrades.md#in-place-hand-over-macos)).
 
+A process that runs an app bundle's daemon binary
+(`<App>.app/Contents/Resources/cli/ah`) is the exception: its identity
+executable is that binary, whatever `AH_BIN` says, on the daemon's side and
+on a client's alike. The bundle's `ah` is the binary itself, not a launcher
+of its package, so an `AH_BIN` that names another file there was inherited
+from another install's environment (a session's, or a wrapper on the
+person's `PATH`) and does not lead to the running image. A daemon that
+published it would not be recognised as the bundle's daemon by the rule
+"never displace the bundle" (§ Daemon replacement), and a client would
+replace it. _Approved 2026-12-12 by ZK (daemon identity on macOS)._
+
+Such a process also computes its identity itself when a spawner passed
+`AH_DAEMON_PAYLOAD_VERSION`: the stamp is the identity of the program the
+spawner started as the spawner identified it, and a wrapper that execs the
+bundle's binary stamps the wrapper. A launchd start passes no stamp either
+way, because the registration never carries one and launchd starts the job
+with the registration's environment. A process reaches the bundle's binary
+through a symbolic link too (an `ah` on `PATH` linking into the bundle); its
+identity executable is then the binary's canonical path.
+
 The identity also fingerprints the host tools on `PATH` (QEMU, Docker,
 Podman, SSH, …). A successor started by an activation hook with a different
 `PATH` from the person's shells (the Home Manager activation environment, a
@@ -3428,6 +3477,14 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     LaunchAgent, registering it first if needed, and a daemon still running
     as a CLI's child (an older build) is handed over to a launchd-started
     one before it serves a desktop request (D6).
+  - **Host tools alone never replace a macOS daemon.** A strict client on
+    macOS keeps a live daemon whose payload identity differs from its own
+    only in the host tools (the `runtime-tools` part), and logs the
+    difference. launchd starts the replacement with the LaunchAgent's
+    environment, not the client's, so the replacement would resolve the
+    same tools as the daemon it replaced, and every launch from a shell with
+    other tools on its `PATH` would restart the daemon again. _Approved
+    2026-12-12 by ZK (daemon identity on macOS)._
   - **An upgrade execs in place.** An activation
     (`ah server activate-installed-version`, `ah upgrade apply` step (1))
     has the running daemon drain its in-flight requests and exec the new
@@ -3452,7 +3509,9 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
       a daemon running the bundle's binary, naming the operator action;
     - a client never replaces a bundle daemon with a non-bundle build;
     - the LaunchAgent registration is never pointed at another program
-      while the bundle is installed;
+      while the bundle is installed, neither by its program nor by the
+      `AH_BIN` its environment carries, which names the bundle's daemon
+      binary when it is set;
     - a daemon that is not the bundle's binary, on a Mac where the bundle is
       installed, execs the bundle's binary in place as the first step of a
       fresh start (for example one started by nix-darwin's
@@ -3622,6 +3681,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `capture_lists_background_watchers_schedules_menus_queue_<agent>`                                  | per agent and tested version: each item class the declaration says is observable is in `session.restart.capture`; the others are `"unobservable"`                                                                                                                                                                                                                                                                               | LU-M5     |
 | `capture_is_redacted`                                                                              | a background command with a token-shaped argument and a queued prompt with a secret are `[redacted]` in the capture and the summary                                                                                                                                                                                                                                                                                             | LU-M5     |
 | `resume_summary_in_first_prompt`                                                                   | after an upgrade and after a crash recovery, the mock LLM receives the summary in the first request after the resume, under the 2 KiB / 20-item cap, with the overflow line when past it, delivered by the rules of § The resume summary (OD-17)                                                                                                                                                                                | LU-M6     |
+| `checkpoint_upgrade_sends_summary_at_once_for_a_schedule_the_agent_does_not_rearm`                 | after an `eager` upgrade at an idle prompt, a captured scheduled wakeup the declaration does not mark `rearm` makes the summary go out at once (one turn, no prompt from a person); with every captured item marked `rearm`, nothing is sent until the next prompt (OD-17)                                                                                                                                                      | LU-M6     |
 | `unplanned_restart_uses_the_last_activity_record`                                                  | after `kill -9` of the runner, the recovery's summary is built from the manifest's last activity record, marked stale                                                                                                                                                                                                                                                                                                           | LU-M6     |
 | `discrepancy_is_logged`                                                                            | a background task the agent reports ended while its keeper still runs produces `session.activity.discrepancy` and is treated as running                                                                                                                                                                                                                                                                                         | LU-M5     |
 | `declaration_version_probe_<agent>`                                                                | the shipped probe passes for every version in `tested_versions`, and fails, naming the check, for a build of the agent that breaks a declared signal (its turn-end hook disabled); a passing untested version is recorded `probed` (OD-20)                                                                                                                                                                                      | LU-M5     |
@@ -3642,6 +3702,8 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `viewer_and_agent_upgrade_at_once`                                                                 | a viewer upgrade requested during `RunnerReplacing` waits for `RunnerReplaced` and succeeds                                                                                                                                                                                                                                                                                                                                     | LU-M6     |
 | `successor_inherits_the_predecessors_path`                                                         | a hand-over started with a different `PATH` publishes the predecessor's fingerprint (OD-18)                                                                                                                                                                                                                                                                                                                                     | LU-M2     |
 | `an_older_client_never_replaces_the_current_daemon` (unit, `ah-server` `current_build`)            | the replacement decision keeps the current daemon for an older client and for host-tool drift (OD-18)                                                                                                                                                                                                                                                                                                                           | LU-M2     |
+| `a_bundle_process_identifies_by_the_bundle_binary_whatever_ah_bin_says` (unit, `ah-cli` `daemon`)  | a process running an app bundle's daemon binary (directly or through a symlink) identifies by that binary whatever `AH_BIN` or a payload stamp names, on the daemon's side and a client's alike                                                                                                                                                                                                                                 | LU-M1     |
+| `host_tools_alone_never_replace_a_macos_daemon` (unit, `ah-server` `client`)                       | a strict macOS client keeps a live daemon whose identity differs from its own only in the host tools and logs the differing tools; off macOS the decision is unchanged                                                                                                                                                                                                                                                          | LU-M2     |
 | `crashed_viewer_is_respawned_in_place_<backend>`                                                   | a killed viewer is respawned in the same pane on every backend with a respawn primitive, and reopened in a new window on the others (OD-3)                                                                                                                                                                                                                                                                                      | LU-M4     |
 | `resume_behavior_<agent>`                                                                          | per agent and version, measured: after a checkpoint stop and after a mid-turn stop, whether the resumed agent starts a turn by itself and which watcher classes it re-arms; the result must match the declaration's `resume_behavior` and `rearm` (OD-17)                                                                                                                                                                       | LU-M5     |
 | `draft_survives_the_restart_<agent>`                                                               | a half-typed prompt at the checkpoint is typed back after the resume, not submitted; one that cannot be read whole is reported with the command that prints it (OD-4)                                                                                                                                                                                                                                                           | LU-M6     |
@@ -3903,7 +3965,7 @@ closes when its process exits), no `setsid`, and ConPTY instead of a PTY.
   one model turn per restart).
 - (c) (a), but sent at once when the capture names watchers or schedules.
 
-**Decided (2026-11-03):** neither option as written. What an agent does by itself after a resume must be measured per agent and version and taken into the algorithm: a release may re-arm its own watchers, and an agent stopped before the end of a turn may continue it without a prompt. § The resume summary gives the delivery rules, built on the declaration fields `resume_behavior` and `rearm` and the `resume_behavior_<agent>` measurements.
+**Decided (2026-11-03):** neither option as written. What an agent does by itself after a resume must be measured per agent and version and taken into the algorithm: a release may re-arm its own watchers, and an agent stopped before the end of a turn may continue it without a prompt. § The resume summary gives the delivery rules, built on the declaration fields `resume_behavior` and `rearm` and the `resume_behavior_<agent>` measurements. Under those rules an upgrade at an idle prompt never starts a turn by itself, except that a checkpoint upgrade whose resume summary still names a schedule or a watcher the agent does not re-arm itself sends it at once (decided 2026-12-02).
 
 ### OD-18: The PATH part of the daemon identity
 

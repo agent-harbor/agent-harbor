@@ -624,6 +624,13 @@ user verification (Touch ID, Face ID, Windows Hello or the authenticator's PIN),
 bound to the request (operator, 2026-11-17). Until a deployment meets this
 requirement, the payment capability (APR-AREQ5) cannot be granted there.
 
+_Superseded in part 2026-12-13 by APR-AREQ17 (operator decision):_ on a local
+server, a decision an approved local front-end app (APR-AREQ16) sends with its
+app credential takes effect without an operating-system confirmation per
+decision. The rest stands: opening a request's surface and its remote view,
+and deciding from any caller that is not an approved app, still need the
+person credential confirmed by the operating system.
+
 ### APR-AREQ7: Every capability has an effect, set by the workspace admin `[status:approved]`
 
 Decided by the operator on 2026-11-24, after the operator's directive of
@@ -1007,89 +1014,599 @@ revision it was based on; a write based on an older revision is refused with
   during it. Department-SaaS-Connectors.md adds the connector-specific columns
   and badges.
 
-### APR-AREQ12: An operator-trusted front-end decides approval requests itself `[status:proposed]`
+### Retired APR-AREQ12 to APR-AREQ15
 
-<!-- cspell:ignore pkttyagent (polkit's text authentication agent) -->
+A retired requirement keeps its heading, the title it had and the reason it
+was retired, so its ID stays greppable; the ID is never reused.
 
-> OPERATOR DIRECTION (2026-12-01, relayed by the manager in Note 769): an
-> operator-trusted front-end decides approval requests itself. It holds a
-> person credential and shows the operating system's confirmation itself.
-> The operator's verbatim words are recorded in
-> `issues/2026-12-02-an-operator-trusted-front-end-cannot-decide-approval-requests.org`.
+> OPERATOR DIRECTION (2026-12-15, relayed by the manager in Note 1455, the
+> answer to question 3 of the local app connections plan): "REMOVE the
+> decision-key code now (enrol/revoke/decide, the challenge routes, the Linux
+> broker's decision service and its NixOS option, the macOS Secure Enclave
+> store, their owner-only key files), with APR-AREQ12–15 turned into 'Was …'
+> stubs."
 
-_Proposed 2026-12-02 by the FES-M2 driver, awaiting the operator's
-approval._ Until now only Agent Harbor's own desktop app and WebUI hold the
-person credential APR-AREQ6 requires, so a person working in another
-front-end has to switch to one of them to decide a request. This requirement
-lets a front-end the operator trusts decide requests itself, and keeps every
-guarantee of APR-AREQ6: an agent can still neither decide a request nor
-present a confirmation it did not get from the person.
+Approval decisions from a local front-end app go through APR-AREQ16 and
+APR-AREQ17: the person approves the app's connection once, and its decisions
+then take effect directly. Approval decisions use no decision key, decision
+challenge or decision helper. APR-AREQ6's per-decision confirmation stays for
+every caller that is not an approved app (APR-AREQ17). The decision-key code
+is to be removed, with the key files it keeps: the `ah approvals front-ends`
+and `ah approvals decide` commands, the server's decision-challenge routes
+and front-end records, the key-custody broker's decision service with its
+NixOS option and polkit action, and the macOS Secure Enclave decision key
+store.
+A hosted or browser front-end is governed by
+[Third-Party Web Integration](../platform/specs/Third-Party-Web-Integration.md).
 
-**Enrolment.** The operator enrols a front-end once, in a front-end that
-already holds the person credential: `ah approvals front-ends enrol <name>`,
-or the WebUI's settings. Enrolling needs the APR-AREQ6 confirmation itself.
-The front-end creates a **decision key** that its platform releases only
-after confirming the person, and the server stores its public half under the
-front-end's name:
+#### APR-AREQ12: Retired 2026-12-15 `[status:deprecated]`
 
-- macOS: a Secure Enclave key whose access control requires user presence
-  (Touch ID or the login password). A terminal front-end gets the same
-  prompt.
-- Windows: a Windows Hello key (`KeyCredentialManager`), which prompts for
-  Windows Hello, from a desktop or a console front-end alike.
-- Linux, for a desktop or terminal front-end: a TPM-resident key. Agent
-  Harbor's decision helper signs with it only after polkit has
-  authenticated the person for the action
-  `dev.agentharbor.approvals.decide`. The action is `auth_self`, and no
-  authorization is retained, so every decision prompts again. This matches
-  APR-AREQ6's polkit confirmation. A desktop session shows its polkit agent's
-  dialog; a terminal front-end gets polkit's text agent (`pkttyagent`) on
-  its own terminal. The key never leaves the TPM, and the helper refuses to
-  sign for a process that polkit did not authenticate.
-- A host with no TPM, or with no polkit authentication agent the front-end
-  can reach, cannot hold a decision key. Its enrolment is refused with a
-  reason that names what is missing (`no TPM`, `no polkit agent`). A person
-  on such a host decides requests in Agent Harbor's own front-ends.
-- A browser front-end, and any front-end of a hosted server: a WebAuthn
-  platform passkey with user verification, as APR-AREQ6 already allows a
-  hosted deployment.
+Was "An operator-trusted front-end decides approval requests itself", with a
+decision key in its platform's key store that signed a server challenge only
+after the operating system confirmed the person. Superseded 2026-12-13 by
+APR-AREQ16 and APR-AREQ17 and retired 2026-12-15, when the operator had the
+decision-key code removed (Note 1455).
 
-The private half never leaves the platform's key store, which an agent's
-sandbox cannot reach. The operator can list and revoke enrolled front-ends.
-A revoked front-end's decisions are refused from then on.
+#### APR-AREQ13: Retired 2026-12-15 `[status:deprecated]`
 
-**Deciding.** To decide a request, the front-end does three things:
+Was "The person's user reaches the TPM through the `tss` group, with no
+privileged helper", for APR-AREQ12's Linux decision key. Retired with
+APR-AREQ12: with no decision key, a host needs no TPM access for approvals.
 
-1. It reads the request with a fresh **decision challenge**: a single-use
-   value the server binds to the request id and the decision's fields,
-   valid for five minutes.
-2. It shows the request and asks the platform to sign the challenge with
-   the decision key. The platform shows its own confirmation (Touch ID,
-   Windows Hello, the passkey's prompt), and refuses to sign without it.
-3. It posts the decision with the signature and its front-end name to the
-   request's decision route.
+#### APR-AREQ14: Retired 2026-12-15 `[status:deprecated]`
 
-The server verifies the signature against the enrolled public key, the
-challenge's binding to this request and decision, and that the challenge was
-not used before. It then decides the request, as if the person had decided
-it in Agent Harbor's own app. The decision is recorded with the front-end's
-name beside the person's identity.
+Was "The Linux decision helper lives inside `ah-key-custody`'s broker",
+including its owner-only key files (audit SEC-761). Retired with APR-AREQ12:
+the broker holds no decision keys.
 
-**What stays refused.**
+#### APR-AREQ15: Retired 2026-12-15 `[status:deprecated]`
 
-- A decision without a valid signature: a front-end that is not enrolled, a
-  revoked key, a reused or expired challenge, or a challenge for another
-  request or another decision.
-- A request's surface (its remote view, APR-AREQ6) is still opened only from
-  Agent Harbor's own front-ends. This requirement covers deciding, not
-  driving the surface.
-- The policy (APR-AREQ10) is still changed only through Agent Harbor's own
-  front-ends.
+Was "Agent Harbor's NixOS module installs the polkit action and the helper,
+enabled per host". Retired with APR-AREQ12: the module has no decision-helper
+option and installs no polkit action for approvals.
 
-**Observed:** an enrolled front-end decides a request after a Touch ID (or
-Windows Hello, or passkey) prompt of its own, and the request's record names
-that front-end. The same decision sent without the prompt's signature, or
-with a challenge from another request, is refused with `403`.
+### APR-AREQ16: A local front-end app connects only once the person approves it `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-13, relayed by the manager in Note 1450): "In
+> the local mode, agent harbor should have a configurable knob controlling
+> whether local connections require auth. If this option is on, clients try
+> to connect to agent harbor and a request to connect is registered. It names
+> the app and can be answered through a surface in the Agent Harbor app. By
+> default it also shows up immediately as a notification and the user can
+> approve the request right there in the notification. The default setting
+> of Agent Harbor is to require app connections to be approved this way."
+>
+> OPERATOR DIRECTION (2026-12-15, relayed by the manager in Note 1455, the
+> answer to question 1 of the local app connections plan): "Agent Harbor's
+> own clients are exempt; only third-party local apps with no credential
+> request approval."
+>
+> OPERATOR DIRECTION (2026-12-16 evening, Note 1511): the operator approved
+> APR-AREQ16 to APR-AREQ21 as revised ("Approve"), the paragraphs labelled
+> Provisional (SEC-864) included. Asked whether app approval should stay off
+> by default on each platform until the safeguards are built and tested
+> there, the operator chose "On by default now".
+
+_A paragraph labelled **Provisional (SEC-864)** was drafted on 2026-12-16
+from fleet-review-2's review and audit SEC-864 (Notes 1496, 1498, 1502 and 1509) and approved by the operator with the rest; the label records where it
+came from. A paragraph labelled **Approved (SEC-864, operator,
+2026-12-17)** was proposed after that review (Note 1523 and later) and
+approved by the operator on 2026-12-17 ("Approve all", Note 1527)._
+
+**Outcome.** A local Agent Harbor server has a setting that decides whether a
+local front-end app must be approved before it connects. It is on by
+default. With it on:
+
+- An app that connects without an approval registers a **connection
+  request** that names the app. The server gives the app nothing else until
+  the person decides.
+- The person approves or rejects the request on a surface in the Agent
+  Harbor app. By default the request also appears at once as a notification,
+  and the person can approve or reject it right there.
+- An approved app receives a credential of its own and presents it on every
+  later connection, with no new request. The person sees the approved apps in
+  the Agent Harbor app and can revoke one. A revoked app's next connection
+  registers a new request.
+
+With the setting off, a local connection needs no approval.
+
+Agent Harbor's own clients never register a connection request: the `ah`
+CLI, the TUI, the Agent Harbor desktop app and the WebUI connect with the
+credentials they already hold. Only a third-party local app that presents no
+credential is asked to connect this way.
+
+**Provisional (SEC-864): the guards ship with the feature.** APR-AREQ16 and
+APR-AREQ17 hold only together with APR-AREQ20 (no agent connects as an
+approved app) and APR-AREQ21 (no self-approval). The setting stays on by
+default, as the operator decided on 2026-12-16. Where APR-AREQ20's check is
+unavailable, approving apps is unavailable on that platform (APR-AREQ20).
+
+**Approved (SEC-864, operator, 2026-12-17): the same release.** Both guards are implemented and
+tested in the same release that turns app approval on, and no build offers
+app approval without them (audit-mgr's standing condition, Note 1516).
+macOS has no APR-AREQ20 check yet, so there the setting cannot be turned on
+until that check exists (APR-AREQ20).
+
+**Approving a connection needs the person's confirmation.** Approving an
+app's connection always asks for the person's per-decision operating-system
+confirmation (APR-AREQ6), from the Agent Harbor app, the WebUI or the
+notification.
+
+**Approved (SEC-864, operator, 2026-12-17): the UI credential and rejections.** Holding Agent
+Harbor's UI credential is not enough to approve a connection. Rejecting a
+request needs no confirmation, because a rejection fails safe: at worst a
+malicious local process rejects a legitimate app's request, and the app
+simply asks to connect again; no app gains anything by it (audit-mgr, Note
+1525). The request's record keeps who rejected it (the caller's verified
+identity and the credential it presented), and the app may ask again at
+once.
+
+> OPERATOR DIRECTION (2026-12-17, Note 1523), asked: "The reviewer found
+> one more gap in the app-approval design (SEC-864, D12, rated high).
+> Approving an app's connection request currently needs no system
+> confirmation. Any program holding Agent Harbor's UI credential can do it,
+> and on Linux and Windows that includes any of your unsandboxed processes,
+> manager agents using `ah` among them. So an agent could approve a program
+> it controls as an 'app', and that app could then approve login requests
+> without asking you, which your confirmed scope rules out. The fix:
+> approving a connection request also needs your per-decision system
+> confirmation (password or Touch ID), including when approved from the
+> notification. Approve that?" The operator chose "Yes, confirm app
+> approvals": "Approving an app's connection always asks for your system
+> confirmation, from the Agent Harbor app, WebUI or notification."
+
+**Provisional (SEC-864): what names the app.** The request names the app by
+the identity the server verified (APR-AREQ18). The name the app declares is
+shown only marked as the app's own claim.
+
+**Approved (SEC-864, operator, 2026-12-17): own clients by credential.** An Agent Harbor client is
+exempt because it presents a credential Agent Harbor issued to it: the UI
+credential the daemon gives its own desktop app and WebUI, access to the
+daemon's control socket for the `ah` CLI and the TUI, or the credentials
+Agent Harbor gives an agent session for `ah` inside it (APR-AREQ20). It is
+never exempt because of a name it declares. A caller that presents no such credential is
+a third-party app, whatever it calls itself.
+
+**Provisional (SEC-864): listing and revoking.** The approved apps are listed
+in both the Agent Harbor app and the WebUI. Each entry shows the app's
+verified identity, when it was approved and by whom, and when it last
+connected, and has a Revoke action. A revocation takes effect on the app's
+next call.
+
+**Provisional (SEC-864): with the setting off.** No local app is approved,
+and APR-AREQ6 applies in full to every decision: the person credential and
+the per-decision operating-system confirmation. A local app that holds
+neither cannot decide a request.
+
+**Rationale.** An app on the person's machine acts with the person's
+authority, so the person decides, once and visibly, which apps get it.
+
+**Observed:** with the setting at its default, a local front-end app's first
+connection appears as a request naming the app, both in the Agent Harbor app and as a
+notification. Until the person approves it, the app can read and decide
+nothing. Approved from the notification, the app then connects without a new
+request. With the setting off, the same app connects with no request.
+_Provisional (SEC-864):_ the request shows the app's verified identity; the
+approved app appears in the approved apps of both the Agent Harbor app and
+the WebUI, and once revoked there its next call is refused; a process that
+declares an Agent Harbor client's name but presents no Agent Harbor
+credential registers a request like any other app.
+_Approved (SEC-864, operator, 2026-12-17):_ approving a connection request from the Agent Harbor app, the WebUI or the
+notification raises the operating-system confirmation and takes effect only
+once the person confirms; a caller holding the UI credential that approves
+without the confirmation, an `ah` client in an agent session among them, is
+refused, and the app stays unapproved. A mutant that approves a connection
+without the confirmation fails this check. A rejection takes effect without
+the confirmation, its record names who rejected it, and the app's next
+connection registers a new request.
+
+### APR-AREQ17: An approved local front-end app's approval decisions take effect directly `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-13, relayed by the manager in Note 1450), asked
+> "Once [a local front-end app] is an approved app, how should individual
+> approval requests be decided from it?", chose "Trust approved apps": "Once
+> you approve [a local front-end app]'s connection, its Approve and Reject
+> take effect directly, with no per-decision OS prompt." (The bracketed words
+> replace the app's name in the operator's words.)
+
+**Outcome.** On a local server, an approval-request decision that an approved
+app (APR-AREQ16) sends with its app credential takes effect directly. No
+operating-system confirmation and no decision key is asked for. The
+request's record names the app beside the person who approved it. A decision
+from an app that is not approved, or whose approval was revoked, is refused.
+An app's credential, like APR-AREQ6's person credential, is kept where an
+agent's sandbox cannot read it. This supersedes APR-AREQ12 for local
+front-end apps and APR-AREQ6's per-decision confirmation for them.
+
+**Provisional (SEC-864): only for an approved app.** This holds only while
+APR-AREQ16's setting is on, and only for a decision sent with an approved
+app's credential. Every other decision needs APR-AREQ6 in full, the person
+credential and the per-decision operating-system confirmation: any decision
+on a server whose setting is off, and any decision from a caller that is
+not an approved app. Even an approved app never decides a request that it,
+or a session it started or acts in, raised (APR-AREQ21). An unverified app
+(APR-AREQ19) decides with the same power as a verified one, and each of its
+decisions shows the unverified warning.
+
+**Approved (SEC-864, operator, 2026-12-17): which decisions need the confirmation.** The
+per-decision operating-system confirmation of APR-AREQ6 applies to
+**approval requests**: this spec's login and credential approvals, the
+outward steps of APR-AREQ1, purchases (APR-AREQ5), the setup-plan approvals
+of [Extensions](Extensions.md#the-setup-plan-and-its-operations), and AREQ,
+budget and security approvals, which
+[FM-AREQ54](Manager-Agent.md#fm-areq54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)
+already reserves to the operator. An approval request decided through `ah`,
+by anyone, an agent included, needs that confirmation; only an approved app
+(this requirement) skips it. A manager agent's answers to questions and
+permission gates (`ah inbox answer` and `ah inbox approve`, within its
+`--auto-answer` setting and the consent boundary, FM-AREQ54) are not
+approval requests and are unchanged.
+
+<!-- cspell:ignore descisions behald (the operator's words, quoted verbatim) -->
+
+> OPERATOR DIRECTION (2026-12-16 evening, Note 1511), asked about the
+> per-decision confirmation for decisions made through `ah`: "What kind of
+> requests? I think the specs already describe how the manager agent make
+> descisions on the behald of the operator". Shown the scope above, the
+> operator answered "Confirm".
+
+**Rationale.** The person already confirmed the app when approving its
+connection; asking again for every decision adds a prompt and no protection.
+
+**Observed:** from an approved local front-end app, Approve and Reject decide
+an approval request at once, with no operating-system prompt, and the
+request's record names the app. The same decision from an app that is not
+approved, or after its approval was revoked, is refused with `403`.
+_Provisional (SEC-864):_ with APR-AREQ16's setting off, a local app's
+decision is refused unless it carries the person credential and the person
+confirms it in the operating system's prompt. _Approved (SEC-864, operator, 2026-12-17):_ an `ah`
+client deciding an approval request from inside an agent session, sandboxed or not, still
+needs the confirmation, while a manager agent's `ah inbox answer` and
+`ah inbox approve` on questions and permission gates work as before. A
+mutant that skips the confirmation for an `ah` client fails this check.
+
+### APR-AREQ18: A connection request shows what was verified about the app, and its credential is tied to the app's signer `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-15, relayed by the manager in Note 1455, the
+> answer to question 2 of the local app connections plan): "Record the
+> verified evidence, show it, and TIE the app credential to the signer: macOS
+> team id, Windows Authenticode; unsigned Linux builds fall back to the Nix
+> store path."
+
+**Outcome.** The name in a connection request (APR-AREQ16) is only what the
+app claims. Beside it, the server records what it verified itself about the
+process that connected, and the person sees that evidence wherever the
+request is shown, the notification included:
+
+- on macOS, the code signature's team id;
+- on Windows, the Authenticode signer;
+- on Linux, which has no standard code signing, the build's Nix store path.
+
+The app credential issued on approval is tied to that signer, or on Linux to
+that store path. An app with neither is covered by APR-AREQ19. A later
+connection presenting the credential is accepted only from a process with
+the same signer (or store path), so an update the same signer signed keeps
+its approval. A different executable presenting the credential is refused,
+and no request is registered for it.
+
+**Approved (SEC-864, operator, 2026-12-17): how the server knows the process.** The identity comes
+from the connection itself, never from anything the app sends, and only
+from a transport whose peer the kernel records when the connection is made:
+
+- an app connects over a local socket, never over TCP: a Unix socket on
+  Linux and macOS, and a Unix socket or a named pipe on Windows. Looking up
+  the owner of a loopback TCP connection races with the process exiting and
+  its id being reused, so a connection request or app credential arriving
+  over TCP is refused;
+- the process at the other end and its user come from the kernel's peer
+  credentials, taken at connect time and held for the connection:
+  `SO_PEERCRED` with a pidfd on Linux, the peer's audit token
+  (`LOCAL_PEERTOKEN`) on macOS, and on Windows the client process of the
+  pipe or socket, with a handle to it opened while the connection is
+  open. A process of another user is refused;
+- the resolved path of the process's executable, read through that held
+  identity;
+- its signer or store path, as above. A hash (APR-AREQ19) is of the image
+  the process is running, read through the process itself (on Linux,
+  `/proc/<pid>/exe` of the held pidfd's process); where the platform cannot
+  read the running image, the server hashes the file at the resolved path
+  and refuses the connection when that file is not the one the process has
+  mapped (a different file identity or modification since the process
+  started).
+
+**Provisional (SEC-864): the tie names the executable.** A signer alone is
+not the tie, since a signer signs many programs:
+
+- on macOS, the team id with the app's bundle identifier, or its path for
+  an executable outside a bundle;
+- on Windows, the Authenticode signer with the executable's path;
+- on Linux, the store path, which already names one build.
+
+An update keeps its approval only while all of these match. When the peer
+process is an interpreter or runtime running the app's code (a shell,
+Python, Node.js, a JVM), what the server can verify is the interpreter, not
+the app: such an app is tied to the interpreter and the hash of the script
+it runs (APR-AREQ19, the operator's decision of 2026-12-16).
+_Approved (SEC-864, operator, 2026-12-17):_ the server takes the script from the process's real
+argument vector as the operating system records it (on Linux,
+`/proc/<pid>/cmdline` of the held process), never from anything the app
+sends, and refuses when it cannot tell which file the interpreter runs. A
+hash-tied app run by an interpreter falls under APR-AREQ19's path rule as
+well: the interpreter's and the script's paths.
+
+**Provisional (SEC-864): what the prompt shows.** The approval prompt, the
+notification and the approved apps show the resolved executable path and
+the signer's name with its team id or Authenticode subject (or the store
+path). The declared name appears only marked as the app's own claim.
+
+**Provisional (SEC-864): checked on every use.** The tie is mandatory. The
+server checks it again on every call that presents the credential, not only
+when a connection opens; any mismatch refuses the call.
+
+**Rationale.** Once an app is approved its decisions take effect directly
+(APR-AREQ17), so the connection approval is the person's only check. Any
+process of the same user can claim any app's name; the verified signer is
+what the person actually approves, and the credential must not work for
+anything else.
+
+**Observed:** a connection request shows the app's claimed name and, beside
+it, the verified signer (a team id on macOS, the Authenticode signer on
+Windows, the Nix store path of an unsigned Linux build). After approval, a
+different executable presenting the approved app's credential is refused.
+_Provisional (SEC-864):_ the prompt shows the resolved path and the signer's
+name; a process of another user, or a different program from the same
+signer, presenting the credential is refused; _Approved (SEC-864, operator, 2026-12-17):_ a
+connection request or app credential arriving over loopback TCP is
+refused, and a process whose executable on disk was replaced after it
+started is refused; an app run by an interpreter is tied to the
+interpreter and its script's hash, and a changed script needs a new
+approval.
+
+### APR-AREQ19: An app with nothing verified is tied to its executable's hash, or approved as unverified with a standing warning `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-16, relayed by the manager in Note 1493), asked
+> "What happens to a local app that has no signature (macOS or Windows), or a
+> Linux build outside the Nix store, so nothing verified can be tied to it?
+> And on Linux, which code signing counts as a 'signer', since Linux has no
+> standard?": "Fallback to hash and allow the user to opt-into unverified app
+> which always shows a visual warning"
+>
+> OPERATOR DIRECTION (2026-12-16, asked by the manager how an unverified
+> app's credential is tied, given audit SEC-864), chose "Weakly tied, always
+> warned": "An unverified app is still bound to its process owner and exact
+> program path, re-checked every use, with the permanent warning. Moving or
+> replacing the program needs re-approval."
+>
+> OPERATOR DIRECTION (2026-12-16 afternoon, on the APR-AREQ16 to 21 final
+> text, Note 1506), on interpreted apps, chose "Hash the script too": the server also hashes the script the interpreter runs, and
+> the binding is the interpreter plus the script. On merging the hash-tied
+> and unverified cases: "The opt-in unverified doesn't name a hash, so the
+> executable/script can be modified freely once approved"; asked to keep the
+> opt-in hash-free (owner and path, re-checked each use, always warned) with
+> the opt-in refused for a program whose path is sandbox-writable or inside a
+> workspace, and the hash-tied case separate, chose "Yes, hash-free with the
+> path rule".
+
+**Outcome.** When the server can verify neither a signer nor a Nix store
+path for the connecting process (APR-AREQ18), as for an unsigned macOS or
+Windows app or a Linux build outside the Nix store:
+
+- The connection request shows the hash of the app's executable as its
+  evidence, and the credential issued on approval is tied to that hash. A
+  later connection presenting the credential is accepted only from an
+  executable with the same hash, so any update of the app needs a new
+  approval. For an app run by an interpreter, the server also hashes the
+  script the interpreter runs, and the credential is tied to both the
+  interpreter and the script.
+- The person may instead approve the app as **unverified**. The approval is
+  a separate, explicit choice, never the default. Its credential is bound to
+  the process owner and the exact program path (for an app run by an
+  interpreter, the interpreter's and the script's), checked again on every
+  use. It names no hash, so the program can be modified in place once
+  approved; moving it to another path needs a new approval. (The operator's
+  later answer governs here: replacing the program at the same path no
+  longer needs a new approval.) The opt-in is refused for a program whose
+  path, or any directory on it, an agent sandbox can write, or that lies
+  inside a workspace.
+- Wherever an unverified app is shown, a visual warning says that it is
+  unverified: its connection request and notification, the list of approved
+  apps, and the record of every decision it makes. The warning cannot be
+  dismissed while the app stays approved.
+
+The unverified opt-in names no hash by the operator's decision (2026-12-16
+afternoon, Note 1506), so audit-mgr's condition that it bind the
+executable's content hash is not part of this requirement. The operator
+confirmed on 2026-12-16 evening (Note 1511) that the later answer governs:
+a change in place keeps the approval, and a different path needs a new
+one.
+
+**Provisional (SEC-864): audit-mgr's other conditions on the unverified
+opt-in (Notes 1502 and 1509).**
+
+- A different owner or path makes the credential unusable until the person
+  approves the app again.
+- The path rule is wider than the operator's: the opt-in is refused when
+  the executable, or any directory on its path, can be written by anyone
+  other than its owner or by an agent sandbox, or lies inside a workspace.
+  The rule is checked again on every use, so a path that later becomes
+  writable that way stops working until the person approves the app again.
+- For an app run by an interpreter, the path rule applies to the script's
+  path as well as the interpreter's.
+- Only the person makes the opt-in, in the Agent Harbor app or the WebUI,
+  confirmed with APR-AREQ6's person credential and operating-system
+  confirmation. An app never makes it, and the notification's actions do not
+  offer it: they open that surface instead.
+- The warning, at the approval prompt and on every decision the app makes,
+  says plainly that the app is UNVERIFIED and that the program at that path
+  can be changed after approval and keep this permission.
+- An unverified app decides with the same power as a verified one
+  (APR-AREQ17).
+
+**Rationale.** Without a signer or a store path, the executable's hash is
+the one thing the server can verify, at the cost of approving every update
+again. A person who accepts the risk can approve the app anyway, but it is
+never shown as if it had been verified.
+
+**Observed:** an unsigned app's connection request shows its executable's
+hash. Approved that way, the same app keeps connecting until its executable
+changes, and is then asked to connect again. Approved as unverified instead,
+its request, its entry in the approved apps, its notifications and its
+decision records all show the unverified warning, and the same executable
+moved to another path, or run by another user, is refused.
+An unverified app modified in place keeps its approval, with the warning.
+The opt-in is refused for a program inside a workspace or in a directory an
+agent sandbox can write. A hash-tied app run by an interpreter is asked to
+connect again once its script changes.
+_Provisional (SEC-864):_ the notification offers no unverified opt-in. The
+opt-in is refused for a program, or a script, in a directory another user
+can write; an approved unverified app whose directory becomes writable by
+an agent sandbox is refused on its next call; and the warning at approval
+and on each decision says the app is UNVERIFIED and can be changed while
+keeping its permission. A mutant that skips the per-use re-check fails
+these tests.
+
+### APR-AREQ20: No agent connects as an approved app `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-16 afternoon, on the APR-AREQ16 to 21 final
+> text, Note 1506): "Can you clarify the intention that connections from
+> agents are not accepted? I definitely want the manager
+> agents to use the agent harbor API - this is already described in the
+> specs". Asked to rename this requirement "No agent connects as an approved
+> app", to say that agents' ordinary API use through Agent Harbor's own
+> clients is unaffected, and to keep the refusal for agents posing as
+> approved apps, the operator chose "Yes, narrow it like that".
+
+_Drafted 2026-12-16 from audit SEC-864 (Notes 1496, 1498, 1502, 1506 and 1509) and approved by the operator with APR-AREQ16 to APR-AREQ19 on
+2026-12-16 evening (Note 1511); they hold only together with it._
+
+**Outcome.** Agents keep using Agent Harbor's API as they do today, through
+Agent Harbor's own clients and the credentials those hold: `ah` and the
+session's credentials, exempt under APR-AREQ16, as
+[Manager-Agent](Manager-Agent.md) describes for manager agents. This
+requirement does not touch that. What it refuses is an agent's process
+registering as, or presenting the credential of, an approved app: a
+connection request, or any call presenting an app credential, is refused,
+and no request is registered for it, when the peer process (APR-AREQ18):
+
+- descends from a process Agent Harbor started for an agent;
+- or arrives from inside a virtual machine or a container that Agent Harbor
+  runs for an agent.
+
+_Approved (SEC-864, operator, 2026-12-17):_ these two bullets reword the approved text's
+bullets (which named the supervisor's records, the cgroup, a Job Object, the
+sandbox SID and host-side forwarders inside them); how the server tells is
+the next paragraph.
+
+**Approved (SEC-864, operator, 2026-12-17): how the server tells.** It judges only from the
+following, never from anything the caller sends:
+
+- the agent supervisor's records of the processes it started, and their
+  descendants;
+- on Linux, the agent's cgroup or any cgroup below it;
+- on Windows, the sandbox SID in the process's token
+  (`ah_sandbox_windows::state_hiding::hidden_sid`) or an Agent Harbor
+  AppContainer. Agent Harbor does not place agent processes in a Job Object
+  today; one that does is to be built, and it does not cover a process an
+  agent has started outside it through a system broker (the Task Scheduler,
+  WMI, a COM server or a service), which none of these marks;
+- on any platform, Agent Harbor's own networking into a guest or container:
+  today a guest session forwards only the guest's SSH port in and nothing
+  out to the host, so no app connection can arrive that way; a forward out
+  that is added later carries this refusal with it.
+
+**Approved (SEC-864, operator, 2026-12-17): what this does not cover.** A process an agent starts
+through a broker, or any unsandboxed agent's process outside these marks,
+is not attributed. For a **new** approval, the confirmation that approving
+a connection needs (APR-AREQ16, decided 2026-12-17) still stops such a
+process from getting a program it controls approved. It does not protect an
+app that is **already approved**: on Linux and Windows, such a process can
+read an approved app's credential, or run its own code inside that app's
+executable (for example through an injected library), and decide approval
+requests with that app's power, with no confirmation. The operator
+decided on 2026-12-17 how this risk is handled (APR-AREQ22).
+
+_Provisional (SEC-864, Note 1509):_ an approved app's credential is stored
+outside every agent sandbox's readable roots, and Agent Harbor's own
+clients are exempt under APR-AREQ16 by the credential they present, never
+by a client name.
+
+Where the server cannot establish a peer's ancestry reliably, approving
+local apps is unavailable on that platform: the setting cannot be turned
+on, no app can be approved, and APR-AREQ6 applies in full (APR-AREQ16). On
+macOS this holds until it has such a check.
+
+**Rationale.** An approved app's decisions take effect directly
+(APR-AREQ17), so an agent that could register as an app, or present an
+app's credential, could approve its own requests.
+
+**Observed:** a manager agent's `ah` calls to Agent Harbor's API work as
+before. An agent's process, or a process it started, that sends a connection
+request or presents a copied app credential is refused, and no request
+appears to the person. The same
+executable run by the person outside any agent registers as usual. On
+macOS, the setting cannot be turned on. _Provisional (SEC-864):_ a
+sandboxed agent cannot read a stored app credential.
+
+### APR-AREQ21: An app never approves for itself `[status:approved]`
+
+_Drafted 2026-12-16 from audit SEC-864 (Notes 1496, 1498 and 1502) and
+approved by the operator with APR-AREQ16 to APR-AREQ19 on 2026-12-16
+evening (Note 1511); they hold only together with it._
+
+**Outcome.**
+
+- Each approval request records what raised it: its session and, when that
+  session was started by an app or is driven through an app's credential,
+  that app. A decision on that request sent with that app's credential is
+  refused, even when the app is approved. The person decides it from Agent
+  Harbor's own app or WebUI, or from another approved app.
+- An app credential never decides a connection request, the app's own or
+  another app's, and never makes the unverified opt-in (APR-AREQ19). Those
+  are the person's, from Agent Harbor's own surfaces.
+
+**Rationale.** An approval is the person's check on a step; an app that
+could approve what it asked for, or approve itself or another app, would
+make the check its own.
+
+**Observed:** an approved app that starts a session whose agent raises an
+approval request cannot decide that request: Approve and Reject from it are
+refused with `403`, and the request stays open. Another approved app, or
+the Agent Harbor app, can decide it. An approved app that calls the
+connection-request decision route, for itself or another app, is refused
+with `403`.
+
+### APR-AREQ22: App approval ships on Linux and Windows, with its open risk documented `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-17, Note 1527), asked how to handle the risk
+> that, on Linux and Windows, an agent process Agent Harbor cannot trace
+> could use an already approved app's credential or program and decide
+> login requests with no confirmation (APR-AREQ20, "what this does not
+> cover"): "Ship on windows and Linux, but document the risk and work
+> towards ways to enhance the security"
+
+**Outcome.**
+
+- App approval (APR-AREQ16 to APR-AREQ21) ships on Linux and Windows, with
+  the guards of APR-AREQ20 and APR-AREQ21. macOS stays as APR-AREQ20 says:
+  the setting cannot be turned on there until its check exists.
+- The open risk is documented plainly, in this spec and in the user
+  documentation of app approval: on Linux and Windows, an agent process
+  Agent Harbor cannot attribute to an agent (one started through a system
+  broker, or belonging to an unsandboxed agent) can use an already approved
+  app's credential, or run its own code inside that app's executable, and
+  decide approval requests with that app's power, with no
+  operating-system prompt.
+- Hardening is future work, tracked in
+  [the SEC-864 hardening issue](../issues/2026-12-17-an-agent-process-can-use-an-approved-apps-credential-or-executable.org): an approved app's
+  credential is to be held where only the verified, unmodified process can
+  use it. It has its own milestone in the plan for these requirements.
+
+**Rationale.** The operator chose to ship "Trust approved apps" on Linux and
+Windows now rather than hold it back, with the person told plainly what it
+does not protect against, and with the gap closed over time.
+
+**Observed:** the user documentation of app approval states the risk in the
+words above, and the hardening issue and its milestone exist and are open.
 
 ## Cross-References
 

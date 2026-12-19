@@ -68,6 +68,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
         { type: 'user', label: 'Message' },
         { type: 'completed', label: 'Completed' },
         { type: 'agent-question', label: 'Question' },
+        { type: 'anti-halting', label: 'Anti-Halt' },
         { type: 'sub-agent', label: 'Sub-agent' },
       ];
 
@@ -346,6 +347,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
         completed: 'text-status-success-text',
         feedback: 'text-[var(--lane-9)]',
         'agent-question': 'text-question-fg',
+        'anti-halting': 'text-status-warning-text',
         'sub-agent': 'text-[var(--lane-10)]',
         delegation: 'text-[var(--lane-9)]',
         orchestration: 'text-[var(--lane-3)]',

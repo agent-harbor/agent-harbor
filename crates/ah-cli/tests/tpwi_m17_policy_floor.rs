@@ -242,6 +242,16 @@ const LAUNCH: &[&str] = &["agent", "start", "--agent", "gemini", "--non-interact
 /// first.
 const PAST_THE_GATE: &str = "--non-interactive with no prompt";
 
+/// The missing-registration-token refusal (Department SaaS Connectors M8
+/// slice E2b-1; platform TPWI connector hosts rule 5, decision 21): the NEXT
+/// gate after the policy floor on a local launch under a grant. `run` reaches
+/// it after the floor and before `validate_args`, so under a grant [`LAUNCH`]
+/// meets it in place of [`PAST_THE_GATE`]; a launch against a server returns
+/// to the decision-18 hand-off refusal before it. Its presence proves the
+/// floor was passed; its absence on a refused launch proves the floor ran
+/// first.
+const TOKEN_MISSING: &str = "session_registration_token_missing";
+
 /// The invocation used by every **artefact**-counting assertion.
 ///
 /// The two controls need different invocations, and finding that out cost a
@@ -269,8 +279,10 @@ const LAUNCH_WITH_PROMPT: &[&str] = &[
 /// With `AH_API_BASE_URL` pointing at it, `AgentStartArgs::run`'s **first**
 /// statement after the policy floor dispatches the task to it. So "zero
 /// connections on a refused launch" is a count of a real side effect rather than
-/// an absence nobody could have produced — and the accepted case counting **one**
-/// is what makes the zero meaningful.
+/// an absence nobody could have produced. Under a third-party grant the accepted
+/// case is the decision-18 hand-off refusal instead (see
+/// [`assert_the_floor_passed_to_the_decision_18_refusal`]); with no grant it
+/// counts **one**, which is what makes the zero meaningful.
 struct DispatchCounter {
     url: String,
     count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -318,6 +330,50 @@ impl DispatchCounter {
         }
         self.dispatches()
     }
+}
+
+/// The decision-18 hand-off refusal: the check `dispatch_direct_remote` makes
+/// first, so it is the NEXT gate after the policy floor on a launch against a
+/// server. Text of `ah_extensions::handoff::HandoffRefusal::ThirdPartyGrant`.
+const DECISION_18_REFUSAL: &str = "a session under a third-party grant is not handed off to a \
+                                   remote REST target";
+
+/// The positive control of a floor refusal under a third-party grant.
+///
+/// A launch under a grant against a server never connects to it: the
+/// platform's Third-Party-Web-Integration.md rule 11 (decision 18) refuses
+/// `ah agent start` with or without `--executor`, before anything is sent
+/// (Department SaaS Connectors M8 slice B1). So a launch that passed the floor
+/// shows it by the NEXT gate speaking: it fails with that refusal, naming the
+/// grant and the rule, and the counter stays at zero. A floor refusal never
+/// prints it, which tells the two gates apart.
+fn assert_the_floor_passed_to_the_decision_18_refusal(
+    out: &std::process::Output,
+    dispatch: &DispatchCounter,
+    context: &str,
+) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "{context}: a launch under a grant against a server must be refused; stderr={stderr}"
+    );
+    for needle in [
+        DECISION_18_REFUSAL,
+        "AH_THIRD_PARTY_GRANT",
+        "rule 11",
+        "decision 18",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "{context}: with the floor passed, the decision-18 hand-off refusal must speak \
+             (missing {needle:?}): {stderr}"
+        );
+    }
+    assert_eq!(
+        dispatch.dispatches(),
+        0,
+        "{context}: the decision-18 refusal must land before anything reaches the server"
+    );
 }
 
 /// Everything under a directory that is **not** a log file, for the "nothing was
@@ -417,6 +473,12 @@ fn floor_over_workspace(
 /// - **or refuses launch** — under a grant, the same config is refused, and the
 ///   refusal is asserted at the process boundary where it becomes a launch
 ///   outcome.
+///
+/// The positive control under the grant proves the floor was passed by the next
+/// gate speaking: the decision-18 hand-off refusal, with nothing sent to the
+/// server. It used to count a connection to the server; since M8 slice B1 the
+/// platform's rule 11 (decision 18) refuses `ah agent start` under a grant
+/// against a server, with or without `--executor`, before anything is sent.
 #[test]
 #[serial_test::serial(env)]
 fn t_third_party_floor_ignores_hostile_repo_config() {
@@ -567,6 +629,10 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         stderr.contains("--explain-security"),
         "the refusal must point at the surface that explains it, got: {stderr}"
     );
+    assert!(
+        !stderr.contains(DECISION_18_REFUSAL),
+        "the floor, not the decision-18 hand-off refusal after it, must refuse: {stderr}"
+    );
 
     // BEFORE ANY SIDE EFFECT, in two independent forms.
     //
@@ -579,8 +645,9 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         "a refused launch dispatched the task to the remote server anyway"
     );
     // (b) the PRECEDENCE control, which needs a DIFFERENT invocation: without a
-    //     prompt the launch also fails the empty-start rule, and that message must
-    //     NOT appear — so the floor ran before `validate_args`.
+    //     server the launch, under a grant and with no registration token, also
+    //     fails M8 E2b-1's token refusal and, without a prompt, the empty-start
+    //     rule. Neither message may appear — so the floor ran before both.
     let precedence = workspace.ah(LAUNCH, Some("1"));
     let precedence_stderr = String::from_utf8_lossy(&precedence.stderr);
     assert!(
@@ -591,6 +658,11 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
     assert!(
         !precedence_stderr.contains(PAST_THE_GATE),
         "the floor must refuse before `validate_args` speaks: {precedence_stderr}"
+    );
+    assert!(
+        !precedence_stderr.contains(TOKEN_MISSING),
+        "the floor must refuse before the registration-token refusal speaks: \
+         {precedence_stderr}"
     );
     assert_eq!(
         non_log_entries(&workspace.ah_home),
@@ -605,9 +677,15 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
     // config's VALUES differ. Two of them, because "it refused" and "it created
     // nothing" are satisfied by different vacuous binaries:
     //
-    //   1. the NEXT check speaks, which rules out "refuses everything";
-    //   2. the dispatch happens exactly once, which rules out "never dispatches",
-    //      and is what makes the zero above evidence rather than an absence.
+    //   1. the NEXT check speaks, which rules out "refuses everything". Under a
+    //      grant and without a server that is M8 E2b-1's registration-token
+    //      refusal (this launch holds no token), which `run` makes after the
+    //      floor and before `validate_args`'s empty-start rule;
+    //   2. with a prompt and a server, the next gate after the floor speaks too:
+    //      the decision-18 hand-off refusal, which rules out "never gets past the
+    //      floor". Until M8 slice B1 this control counted a connection; rule 11
+    //      (decision 18) now refuses a launch under a grant against a server
+    //      before anything is sent, so the control is that refusal instead.
     let benign = Workspace::with_repo_config(&benign_repo_config());
     let accepted_dispatch = DispatchCounter::start();
     let out = benign.ah_with_dispatch(LAUNCH, Some("1"), None);
@@ -622,20 +700,20 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         "a conforming third-party config must pass the floor, got: {stderr}"
     );
     assert!(
-        stderr.contains(PAST_THE_GATE),
-        "with the floor passed, the NEXT check must be the one that speaks: {stderr}"
+        stderr.contains(TOKEN_MISSING) && stderr.contains("AH_THIRD_PARTY_GRANT"),
+        "with the floor passed, the NEXT check (the registration-token refusal) must be \
+         the one that speaks: {stderr}"
     );
 
     // The artefact control proper: the same conforming config, the same grant, the
     // same dispatch URL and the same prompt as the refused case — only the repo
-    // config's values differ. The listener accepts and immediately closes, so the
-    // client's request fails and the process exits non-zero; the claim is about
-    // what reached the socket, not about the session succeeding.
-    let _ = benign.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&accepted_dispatch.url));
-    assert!(
-        accepted_dispatch.wait_for_a_dispatch() >= 1,
-        "a launch that passes the floor must reach the remote dispatch, otherwise the \
-         zero-dispatch assertion above is vacuous"
+    // config's values differ. It passes the floor and is refused by the next gate,
+    // the decision-18 hand-off refusal, which the refused case above never reached.
+    let out = benign.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&accepted_dispatch.url));
+    assert_the_floor_passed_to_the_decision_18_refusal(
+        &out,
+        &accepted_dispatch,
+        "a conforming config under a grant",
     );
 }
 
@@ -812,6 +890,12 @@ fn parse_sections(report: &str) -> Vec<(String, String)> {
 /// Three inputs, because the R3 invariant is a **conjunction**
 /// (`monitoring_profile == "third_party_no_store" && secret_shielding != "off"`)
 /// and a test that exercised only one conjunct would leave the other vacuous.
+///
+/// The positive control under the grant proves the floor was passed by the next
+/// gate speaking: the decision-18 hand-off refusal, with nothing sent to the
+/// server. It used to count a connection to the server; since M8 slice B1 the
+/// platform's rule 11 (decision 18) refuses `ah agent start` under a grant
+/// against a server, with or without `--executor`, before anything is sent.
 #[test]
 #[serial_test::serial(env)]
 fn t_no_monitoring_rejected_for_third_party() {
@@ -856,6 +940,10 @@ fn t_no_monitoring_rejected_for_third_party() {
         !stderr.contains("by repo scope"),
         "a flag must not be attributed to repo scope, got: {stderr}"
     );
+    assert!(
+        !stderr.contains(DECISION_18_REFUSAL),
+        "the floor, not the decision-18 hand-off refusal after it, must refuse: {stderr}"
+    );
     // Before any side effect, in both forms: the remote dispatch never happens,
     // and (on the prompt-less invocation) the later empty-start check never speaks.
     assert_eq!(
@@ -870,13 +958,17 @@ fn t_no_monitoring_rejected_for_third_party() {
         !precedence_stderr.contains(PAST_THE_GATE),
         "the floor must refuse before `validate_args` speaks: {precedence_stderr}"
     );
-    // The artefact control: the SAME invocation without the flag reaches the
-    // dispatch, so the zero above is evidence rather than an absence.
+    // The artefact control: the SAME invocation without the flag passes the floor
+    // and reaches the next gate, so the refusal above is the floor's. Until M8
+    // slice B1 that gate was the dispatch and the control counted a connection;
+    // rule 11 (decision 18) now refuses a launch under a grant against a server
+    // before anything is sent, so the control is that refusal.
     let accepted = DispatchCounter::start();
-    let _ = clean.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&accepted.url));
-    assert!(
-        accepted.wait_for_a_dispatch() >= 1,
-        "without --no-monitoring the same launch must reach the remote dispatch"
+    let out = clean.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&accepted.url));
+    assert_the_floor_passed_to_the_decision_18_refusal(
+        &out,
+        &accepted,
+        "the same launch without --no-monitoring",
     );
     assert_eq!(
         non_log_entries(&clean.ah_home),
@@ -1247,6 +1339,12 @@ fn t_trust_class_floor_survives_a_hostile_config_scope() {
 /// "unreachable through the current supervisor" is not a defence for a public API.
 /// Deleting it would silently make `main`'s early `?` load-bearing for a security
 /// property.
+///
+/// The positive control under the grant proves the floor was passed by the next
+/// gate speaking: the decision-18 hand-off refusal, with nothing sent to the
+/// server. It used to count a connection to the server; since M8 slice B1 the
+/// platform's rule 11 (decision 18) refuses `ah agent start` under a grant
+/// against a server, with or without `--executor`, before anything is sent.
 #[test]
 #[serial_test::parallel(env)]
 fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
@@ -1283,6 +1381,11 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
                 && stderr.contains("command-execution-shell"),
             "grant={grant:?}: the failure must name the configuration problem: {stderr}"
         );
+        assert!(
+            !stderr.contains(DECISION_18_REFUSAL),
+            "grant={grant:?}: the configuration failure, not the decision-18 hand-off \
+             refusal after it, must speak: {stderr}"
+        );
         // The exposure is bounded: nothing is dispatched either, so an
         // unresolvable configuration cannot reach the remote server even though
         // the floor never got to speak.
@@ -1294,14 +1397,18 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
     }
 
     // The one-variable-changed positive control: WITHOUT the bad variable, the same
-    // command in the same workspace reaches the dispatch. So the failures above are
-    // about the configuration rather than about this invocation never getting
-    // anywhere — which is what makes the zero-dispatch assertions evidence.
+    // command in the same workspace gets past the configuration and the floor to
+    // the next gate. So the failures above are about the configuration rather than
+    // about this invocation never getting anywhere. Until M8 slice B1 that gate was
+    // the dispatch and the control counted a connection; rule 11 (decision 18) now
+    // refuses a launch under a grant against a server before anything is sent, so
+    // the control is that refusal.
     let dispatch = DispatchCounter::start();
-    let _ = workspace.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&dispatch.url));
-    assert!(
-        dispatch.wait_for_a_dispatch() >= 1,
-        "with a resolvable configuration the same launch must reach the dispatch"
+    let out = workspace.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&dispatch.url));
+    assert_the_floor_passed_to_the_decision_18_refusal(
+        &out,
+        &dispatch,
+        "a resolvable configuration under a grant",
     );
 }
 

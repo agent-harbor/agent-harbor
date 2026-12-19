@@ -15,8 +15,10 @@
 //!    [`TrackingRecord`] for each genuinely new one.
 //! 2. **Automated tests** — for each tracking record the CI runner captures the
 //!    request fixtures, runs the real-agent question matrices + native-TUI
-//!    recognizers + mode-entry smoke checks, and summarizes them into an
-//!    [`UpkeepTestReport`] (with a human-readable capability-facet diff).
+//!    recognizers + mode-entry smoke checks, the screen-facts check and the
+//!    configuration-facet check ([`super::config_facet::config_facet_diff`]),
+//!    and summarizes them into an [`UpkeepTestReport`] (with a human-readable
+//!    capability-facet diff).
 //! 3. **Agent-driven proposal** — [`propose_model_update`] turns a detected change
 //!    into a [`Proposal`] the CI runner hands to an Agent Harbor coding-agent task,
 //!    which drafts the capability-model edit as a reviewed PR with cited evidence.
@@ -31,6 +33,7 @@
 //! real feeds and test invocations into these functions.
 
 use super::capabilities::QuestionAgent;
+use super::config_facet::ConfigFacetDiff;
 use super::modes::modes_for;
 
 /// A newly-observed `(agent, version)` the capability model does not yet
@@ -78,6 +81,10 @@ pub struct UpkeepTestReport {
     /// Human-readable capability-facet changes detected vs the current model
     /// (empty = no facet change; a pure new-version-scope addition).
     pub facet_diff: Vec<String>,
+    /// The configuration-facet check's differences
+    /// ([`super::config_facet::config_facet_diff`], SAC-AREQ5): each is a
+    /// facet-diff line and an edit the proposal makes to the facet.
+    pub config_facet_diff: Vec<ConfigFacetDiff>,
 }
 
 impl UpkeepTestReport {
@@ -97,6 +104,10 @@ pub struct Proposal {
     /// The cited evidence the drafting agent must reference (fixture paths,
     /// recognizer verdicts, facet-diff lines).
     pub evidence: Vec<String>,
+    /// The configuration-facet records the proposal edits, one per
+    /// configuration-facet difference
+    /// ([`ConfigFacetDiff::proposed_edit`]).
+    pub facet_edits: Vec<String>,
 }
 
 /// Turn a detected change into a [`Proposal`] the coding-agent task will draft.
@@ -111,15 +122,19 @@ pub fn propose_model_update(record: &TrackingRecord, report: &UpkeepTestReport) 
         record.agent.label(),
         record.version
     )];
-    if report.facet_diff.is_empty() {
+    if report.facet_diff.is_empty() && report.config_facet_diff.is_empty() {
         evidence.push("no capability-facet change detected; widen the version scope".to_string());
     } else {
         evidence.push("capability-facet diff:".to_string());
         evidence.extend(report.facet_diff.iter().cloned());
+        evidence.extend(report.config_facet_diff.iter().map(ToString::to_string));
     }
+    // Step (c) edits the configuration facet: one record per difference.
+    let facet_edits = report.config_facet_diff.iter().map(ConfigFacetDiff::proposed_edit).collect();
     Proposal {
         record: record.clone(),
         evidence,
+        facet_edits,
     }
 }
 
@@ -213,6 +228,7 @@ mod tests {
             recognizer_pass: true,
             matrices_pass: true,
             facet_diff: Vec::new(),
+            config_facet_diff: Vec::new(),
         }
     }
 

@@ -5,6 +5,7 @@
 //! resize on layout change, and scope/time-range broadcast to open panels.
 
 use ah_plugin_protocol::container::{PanelContainer, Scope, TAB_STRIP_HEIGHT};
+use ah_plugin_protocol::palette::{ColorDepth, Glyphs, PluginTheme, ThemeBase};
 use ratatui::layout::Rect;
 
 #[test]
@@ -90,12 +91,22 @@ fn test_scope_and_timerange_events_delivered() {
     }
     assert_eq!(c.time_range(), "7d");
 
-    // Theme changes are broadcast the same way.
-    let theme_events = c.set_theme("light");
+    // Theme changes are broadcast the same way, as `{ base, depth, glyphs }`.
+    let light = PluginTheme {
+        base: ThemeBase::Light,
+        depth: ColorDepth::Ansi256,
+        glyphs: Glyphs::Ascii,
+    };
+    let theme_events = c.set_theme(light);
     assert_eq!(theme_events.len(), 2);
     for ev in &theme_events {
         assert_eq!(ev.event.event_type, "theme");
-        assert_eq!(ev.event.value, Some(serde_json::json!("light")));
+        assert_eq!(
+            ev.event.value,
+            Some(serde_json::json!({ "base": "light", "depth": "256", "glyphs": "ascii" }))
+        );
     }
-    assert_eq!(c.theme(), "light");
+    assert_eq!(c.theme(), light);
+    // `contribution/open` keeps naming the base as a string.
+    assert_eq!(c.open("later:panel").theme.as_deref(), Some("light"));
 }

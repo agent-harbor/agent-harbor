@@ -783,3 +783,51 @@ mod tests {
         );
     }
 }
+
+/// What [`store_carried_report`] did with a runner report a daemon received
+/// in its carrier on an attested recorder control connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarriedReport {
+    /// It reached the obligation store, which decided as it says.
+    Recorded(ah_local_db::RunnerReportRecording),
+    /// It is not a runner report.
+    Malformed(String),
+    /// It names another session than the connection's.
+    OtherSession(String),
+    /// The session has no row, so no tenant to store it under.
+    NoSessionRow,
+}
+
+/// Store a runner report carried on the attested recorder control
+/// connection of `session_id` (Agent Session Supervision §3.3) as its
+/// obligation's latest, under the session's tenant. The one storing path of
+/// every socket a daemon takes a runner's control link on: its recording
+/// aggregator's stable socket and its task executor's own; the caller checks
+/// that the connection is the attested recorder's and, for a runner it did
+/// not launch, that it adopted it (§4).
+///
+/// # Errors
+///
+/// A database error reading the session's tenant or storing the report.
+pub async fn store_carried_report(
+    pool: &ah_local_db::AnyPool,
+    session_id: &str,
+    report_json: &[u8],
+) -> ah_local_db::Result<CarriedReport> {
+    let report = match RunnerReport::from_json(report_json) {
+        Ok(report) => report,
+        Err(error) => return Ok(CarriedReport::Malformed(error.to_string())),
+    };
+    if report.session_id != session_id {
+        return Ok(CarriedReport::OtherSession(report.session_id));
+    }
+    let Some(org_id) = ah_local_db::SessionStore::tenant_id_for_session(pool, session_id).await?
+    else {
+        return Ok(CarriedReport::NoSessionRow);
+    };
+    let tenant = ah_local_db::TenantContext::new(ah_local_db::TenantId::new(org_id)?);
+    let store = ah_local_db::SessionObligationStore::new(pool, &tenant);
+    Ok(CarriedReport::Recorded(
+        store.record_runner_report(&report).await?,
+    ))
+}

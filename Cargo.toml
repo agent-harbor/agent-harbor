@@ -3,7 +3,6 @@
 
 [workspace]
 members = [
-  "bins/cloud-worker",
   "crates/agent-browser-profiles",
   "crates/agent-browser-profiles-utils",
   # AgentHarborFS crates
@@ -85,6 +84,9 @@ members = [
   # The cache algebra backend contract, reference backends, artifact records
   # and conformance suite (Named Starting Points, NSP2)
   "crates/ah-cache-algebra",
+  # Infinite-Canvas Multi-Session Replay indexer, binary AHCF/AHCR codec,
+  # deterministic curation/redaction, and synthetic fleet bundle generator (ICSR M0)
+  "crates/ah-canvas-replay",
   # Claude Code for web cloud-session API client and state mapping (CLD-M2)
   "crates/ah-claude-cloud",
   "crates/ah-cli",
@@ -94,10 +96,14 @@ members = [
   "crates/ah-cloud-adapter-proto",
   # Per-platform first-boot bootstrap-payload renderer (BI1 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-cloud-bootstrap",
+  # Service-neutral cloud environments and sessions (CENV-M3, CENV-M4)
+  "crates/ah-cloud-sessions",
   # Cloud VM adapters implementing VmOrchestrator for public + local clouds (SC13)
   "crates/ah-cloud-vm",
   # Shared per-command allowlist (proxy-driven command routing, M20)
   "crates/ah-cmdtrace-allowlist",
+  # Codex Cloud environment-configuration client (CODEX-M1)
+  "crates/ah-codex-cloud",
   "crates/ah-command-relay",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
@@ -184,6 +190,7 @@ members = [
   # History adapters for communication tools (Sensitive Data Sources SDS9)
   "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
+  "crates/ah-http-guard",
   # Load harness for the hub's hot paths (REST-Service/API.md HPA-AREQ3)
   "crates/ah-hub-loadgen",
   "crates/ah-hub-metrics",
@@ -206,12 +213,18 @@ members = [
   # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
   # broker and the Secret Service negative control.
   "crates/ah-key-custody",
+  # Localization runtime, message macros and their fixture tests (specs/Localization.md, L10N.T5).
+  "crates/ah-l10n",
+  "crates/ah-l10n-macros",
+  "crates/ah-l10n-tests",
   "crates/ah-lib-loader",
   "crates/ah-link-surface",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
   # versioned price table. Leaf library shared by the proxy, recorder and server.
   "crates/ah-llm-cost",
+  # One-shot LLM calls through the user's own agent CLI (specs/One-Shot-LLM-Calls.md).
+  "crates/ah-llm-oneshot",
   "crates/ah-llm-traffic",
   "crates/ah-llm-usage",
   "crates/ah-local-db",
@@ -306,6 +319,8 @@ members = [
   # prompt, `[[prompt_fragments]]`) the CLI launchers and the REST server's
   # spawn paths share.
   "crates/ah-prompt-assembly",
+  # Provider cloud and web sessions as ACP agents (CLD-M13, CLD-M14)
+  "crates/ah-provider-acp",
   # Custody of the LLM proxy CA private keys (RLP-AREQ3)
   "crates/ah-proxy-ca-custody",
   # Recording and replay
@@ -417,6 +432,7 @@ members = [
   # ELF/Mach-O image inspection shared by `ah branch exec` and the
   # AgentHarborFS interpose shim (which images a bound process may start)
   "crates/ah-unix-image",
+  "crates/ah-url-handler",
   "crates/ah-user-presence",
   # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault",
@@ -434,6 +450,10 @@ members = [
   "crates/ah-vm-provision",
   "crates/ah-vm-recipe",
   "crates/ah-voice",
+  # Voice-Apps.md § "Pairing and signed requests": the voice endpoint protocol
+  # (pairing code, request signatures, the endpoint key) shared by the hub and
+  # the endpoint.
+  "crates/ah-voice-endpoint",
   # Windows per-process DOS device-map primitives shared by the sandbox
   # launcher and the AgentHarborFS interpose shim
   "crates/ah-win-device-map",
@@ -447,13 +467,14 @@ members = [
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
   "crates/ah-workspace-template",
+  # SAC-M14 / AHLIB-AREQ1: the world-data loader (schema-versioned data files
+  # in ah-lib read through its overlay chain) and the provider model catalog.
+  "crates/ah-world-data",
   "crates/amp-poc-backend",
   "crates/browser-credentials-migration",
   # Testing tools
   "crates/cargo-test-catalog",
   "crates/ci-skip-tracker",
-  "crates/cloud-automation-core",
-  "crates/cloud-providers",
   "crates/config-core",
   "crates/exec-image-compat",
   # LLM API proxy
@@ -531,11 +552,16 @@ members = [
   "tests/vm-enforcement",
 ]
 default-members = ["crates/ah-cli"]
-exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
+exclude = [
+  "PoC",
+  "crates/ah-l10n-tests/compile-fail",
+  "tests/agentharborfs-daemon-backstore-integration",
+  "vendor",
+]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.18"
+version = "0.6.29"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -600,14 +626,17 @@ ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cache-algebra = { path = "./crates/ah-cache-algebra" }
+ah-canvas-replay = { path = "./crates/ah-canvas-replay" }
 ah-claude-cloud = { path = "./crates/ah-claude-cloud" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
 ah-cloud-adapter-proto = { path = "./crates/ah-cloud-adapter-proto" }
 ah-cloud-bootstrap = { path = "./crates/ah-cloud-bootstrap" }
+ah-cloud-sessions = { path = "./crates/ah-cloud-sessions" }
 ah-cloud-vm = { path = "./crates/ah-cloud-vm" }
 ah-cmdtrace-allowlist = { path = "./crates/ah-cmdtrace-allowlist" }
+ah-codex-cloud = { path = "./crates/ah-codex-cloud" }
 ah-command-relay = { path = "./crates/ah-command-relay" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
 ah-command-trace-e2e-tests = { path = "./crates/ah-command-trace-e2e-tests" }
@@ -660,6 +689,7 @@ ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
+ah-http-guard = { path = "./crates/ah-http-guard" }
 ah-hub-metrics = { path = "./crates/ah-hub-metrics" }
 ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
@@ -670,9 +700,12 @@ ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
+ah-l10n = { path = "./crates/ah-l10n" }
+ah-l10n-macros = { path = "./crates/ah-l10n-macros" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-link-surface = { path = "./crates/ah-link-surface" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
+ah-llm-oneshot = { path = "./crates/ah-llm-oneshot" }
 ah-llm-traffic = { path = "./crates/ah-llm-traffic" }
 ah-llm-usage = { path = "./crates/ah-llm-usage" }
 ah-local-db = { path = "./crates/ah-local-db" }
@@ -705,6 +738,7 @@ ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-process-output = { path = "./crates/ah-process-output" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
 ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
+ah-provider-acp = { path = "./crates/ah-provider-acp" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-recovery-capability = { path = "./crates/ah-recovery-capability" }
@@ -764,6 +798,7 @@ ah-transparency-log = { path = "./crates/ah-transparency-log" }
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-unix-image = { path = "./crates/ah-unix-image" }
+ah-url-handler = { path = "./crates/ah-url-handler" }
 ah-user-presence = { path = "./crates/ah-user-presence" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
@@ -775,12 +810,14 @@ ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
+ah-voice-endpoint = { path = "./crates/ah-voice-endpoint" }
 ah-win-device-map = { path = "./crates/ah-win-device-map" }
 ah-win-image = { path = "./crates/ah-win-image" }
 ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
 ah-workspace-template = { path = "./crates/ah-workspace-template" }
+ah-world-data = { path = "./crates/ah-world-data" }
 ahash = "0.8.12"
 amp-poc-backend = { path = "./crates/amp-poc-backend" }
 # The shared harness for the live-recorder anti-halting tests (the real
@@ -827,8 +864,6 @@ ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
 cipher = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4"
-cloud-automation-core = { path = "./crates/cloud-automation-core" }
-cloud-providers = { path = "./crates/cloud-providers" }
 config-core = { path = "./crates/config-core" }
 container-enforcement = { path = "./tests/container-enforcement" }
 

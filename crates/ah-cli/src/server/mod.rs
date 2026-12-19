@@ -29,6 +29,7 @@ pub mod hub_status;
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
+pub mod key_custody;
 #[cfg(windows)]
 pub mod run_as_user;
 // M13 — the policy half: which user an agent session runs as, resolved
@@ -103,6 +104,7 @@ pub mod export_key;
 pub mod first_start;
 pub mod healthcheck;
 pub mod import_census;
+pub mod restore_barrier;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -154,6 +156,13 @@ pub enum ServerCommands {
     /// hot-reload plumbing.
     #[command(name = "enrollment-agent")]
     EnrollmentAgent(enrollment_agent::EnrollmentAgentArgs),
+    /// Run the key-custody broker (Linux): the `ExecStart` of the NixOS
+    /// module's `ah-key-custody.service`. With `--decision-keys` it holds
+    /// approval front-ends' decision keys in the TPM and signs only after
+    /// polkit has authenticated the person
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ13 to APR-AREQ15).
+    #[command(name = "key-custody", hide = true)]
+    KeyCustody(key_custody::KeyCustodyArgs),
     /// BI2 — Phase-1 oneshot. The `ExecStart` of
     /// `ah-bootstrap.service` (Linux) and the equivalent macOS
     /// `LaunchDaemon`. NOT user-facing; invoked by systemd / launchd at
@@ -295,6 +304,11 @@ pub enum ServerCommands {
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
     #[command(name = "tls-internal")]
     TlsInternal(tls_internal::TlsInternalArgs),
+    /// The durable database-restore barrier of a hub on PostgreSQL: `raise`
+    /// (the restore hook's command), `status`, and the operator's `approve`
+    /// (Durable-Execution-State-and-HA.md § 3).
+    #[command(name = "restore-barrier")]
+    RestoreBarrier(restore_barrier::RestoreBarrierArgs),
     /// Decision A of the cloud launchers: at boot, read the launcher's
     /// `/etc/ah/hub-launcher.env`, select the TLS mode and the database of the
     /// OSS Hub appliance, record the choice on the data volume and publish it
@@ -324,6 +338,17 @@ impl ServerArgs {
         };
         (args.no_access_point_loop && args.fleet_listen.is_none())
             .then(|| crate::daemon::resolve_pid_file_path(args.pid_file.as_deref()))
+    }
+
+    /// Whether this command logs to stderr rather than to the server's log
+    /// file: `restore-barrier`. The database manager runs `raise` as its
+    /// restore hook, under its own service user, whose home need not be
+    /// writable; the hook's messages belong in the caller's log (the database
+    /// manager's journal), and an unwritable log directory must not fail a
+    /// restore. An explicit `--log-file`, `--log-dir` or `AH_LOG_FILE` still
+    /// selects a file.
+    pub fn logs_to_stderr(&self) -> bool {
+        matches!(self.command, Some(ServerCommands::RestoreBarrier(_)))
     }
 
     /// Whether this is the per-user startup service: `ah server start
@@ -359,6 +384,7 @@ impl ServerArgs {
             Some(ServerCommands::Start(args)) => run_server_start(args, config).await,
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
+            Some(ServerCommands::KeyCustody(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
@@ -388,6 +414,7 @@ impl ServerArgs {
             Some(ServerCommands::ExportKey(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
+            Some(ServerCommands::RestoreBarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,
             Some(ServerCommands::Healthcheck(args)) => args.run().await,
@@ -465,6 +492,29 @@ async fn run_server_start(
             let _ = writeln!(std::io::stderr(), "{note}");
         }
         return Ok(());
+    }
+    // The startup service beside a hand-over in progress: the hand-over
+    // decides which daemon serves, so the service exits successfully at once
+    // rather than queue behind the instance lock and take it from a failing
+    // successor (Auto-Daemonization.md § Toggling afterwards, "A hand-over in
+    // progress"). Exit 0, as beside a serving daemon (`startup_service_outcome`).
+    if args.at_startup
+        && args.upgrade_from.is_none()
+        && launchd_request.is_none()
+        && !crate::daemon::exec_in_place::started_by_exec()
+    {
+        let pid_file = crate::daemon::resolve_pid_file_path(args.pid_file.as_deref());
+        if let Some(successor) = crate::daemon::handover::handover_in_progress(&pid_file) {
+            use std::io::Write as _;
+            let message = format!(
+                "a hand-over to daemon pid {successor} is in progress for {}; the startup \
+                 service exits rather than start a second daemon beside it",
+                pid_file.display()
+            );
+            tracing::info!(%message, "startup service exiting");
+            let _ = writeln!(std::io::stderr(), "{message}");
+            return Ok(());
+        }
     }
     // Under a unit with `Delegate=yes` (the packaged per-user service), the
     // daemon moves into the unit's `daemon` leaf, so the unit holds no

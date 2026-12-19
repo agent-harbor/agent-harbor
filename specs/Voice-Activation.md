@@ -39,6 +39,11 @@ by ZK. The sections moved here verbatim keep their anchors and their approvals._
   [Voice Dictation Intents](Voice-Dictation-Intents.md).
 - Calls: see [Voice Channel](Voice-Channel.md). This spec defines only the open-microphone mode a
   call uses.
+- Voice input in the TUI session viewer, and voice over ssh or tmux, for now: a TUI or `ah task`
+  reached on another host over ssh and tmux has no path to the microphone of the user's device.
+  Voice input runs on the device where the microphone is
+  ([the issue](../issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org)).
+  _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ## Activation Modes
 
@@ -86,7 +91,12 @@ heard it ([Voice Apps → The desktop's always-on Manager wake](Voice-Apps.md#th
 _Amended for voice apps (D4, D6, D10), approved 2026-11-27 and 2026-11-29 by ZK
 (voice-apps questions 2, 3 and 5; relayed by voice-mgr)._
 
-Either way it is read back before it is sent ([Voice Read-Back](Voice-Read-Back.md)). During a
+Either way it is read back before it is sent ([Voice Read-Back](Voice-Read-Back.md)). On the
+desktop, an always-on request runs only when a person confirms its read-back on the device, with
+input the platform attributes to a person and never while Agent Harbor's own desktop automation
+drives that desktop
+([Voice Read-Back → Ambient input](Voice-Read-Back.md#ambient-input);
+_Proposed, 2026-12-10, security fix_). During a
 call, follow-up utterances need no wake phrase. Every origin uses the same ASR/TTS backends and
 artifact-retention policy, so a Telegram call, a WebRTC call and an always-on utterance on the
 desktop produce comparable transcripts, audio artifacts and Manager Agent messages.
@@ -109,6 +119,13 @@ Both surfaces must reuse the `ah task --voice-input` /
 normalization, ASR, domain correction, intent parsing, and Manager Agent routing.
 Tier-1 may capture audio and show state, but it must not carry a divergent ASR
 implementation or a separate intent parser.
+
+Microphone capture is one interface, defined once in the `ah-voice` crate
+([Voice Backend System → Crate Architecture](Voice-Backend-System.md#crate-architecture)),
+and every surface that captures the microphone implements it: the desktop
+hold-to-talk, the Electron app and the WebUI. A surface supplies its platform's
+audio source; the capture path behind it is built once, not per surface.
+_Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 Linux implementation details and measurements are tracked in
 [Linux-Desktop-Audio-Entry.md](../docs/research/Linux-Desktop-Audio-Entry.md). In
@@ -272,7 +289,9 @@ recordings).
    name from the transcript the pipeline produces for the utterance anyway
    (after [domain error correction](Voice-Transcription.md#stage-2-domain-error-correction)), and drop
    the turn when its first word is clearly another word. This is today's
-   transcript match (`ah task create --voice-required-leader`), now run only on
+   transcript match (`ah_voice::strip_leader_phrase` in the listener, on a
+   transcript `ah task create --print-voice-prompt` printed; a parser that
+   never commits; _Proposed, 2026-12-10, security fix_), now run only on
    the utterances stages 1 and 2 accepted. A small dedicated recogniser MUST
    NOT be a hard gate: whisper tiny.en misheard the name in every one of the
    developer's utterances and dropped 38% of the synthetic positives.

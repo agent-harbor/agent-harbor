@@ -16,8 +16,14 @@
 
 import { Match, Show, Switch, createEffect, createMemo, onCleanup, type JSX } from 'solid-js';
 import { PriorityChip, WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
-import { inboxSessionTitle, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import {
+  hasSession,
+  inboxItemExplanation,
+  inboxItemKey,
+  inboxItemTitle,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
 import {
@@ -31,6 +37,13 @@ import { indexingText } from '../../components/common/InboxNavigation';
 import { InboxCardBody, InboxPeek } from './InboxCardBody';
 import type { InboxCard, InboxPageVM } from './inbox-page-vm';
 
+/** "on <server>": the server an item is on, in a merged inbox. */
+function onServer(server: string): string {
+  return format(
+    t({ comment: 'server is the name of a connected Agent Harbor server' })`on ${server}`,
+  );
+}
+
 /** The chips above a card's summary: priority, the cache's warmth, a card that no longer waits. */
 function CardChips(props: { card: InboxCard; serverNowMs: number; compact?: boolean }) {
   return (
@@ -43,7 +56,7 @@ function CardChips(props: { card: InboxCard; serverNowMs: number; compact?: bool
       />
       <Show when={!props.card.waiting}>
         <span class="chip chip-neutral" data-testid="inbox-page-card-left">
-          No longer waiting
+          {format(t`No longer waiting`)}
         </span>
       </Show>
     </div>
@@ -54,7 +67,11 @@ function CardChips(props: { card: InboxCard; serverNowMs: number; compact?: bool
 function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
   const vm = props.vm;
   const item = () => props.card.item;
-  const key = () => item().session.id;
+  const key = () => inboxItemKey(item());
+  const sessionItem = () => {
+    const current = item();
+    return hasSession(current) ? current : undefined;
+  };
   return (
     <div class={`flex min-w-0 flex-col gap-2 text-sm ${props.card.waiting ? '' : 'text-muted'}`}>
       <div class="flex min-w-0 items-center gap-2">
@@ -65,6 +82,7 @@ function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
         <a
           href={vm.itemHref(item())}
           class="min-w-0 truncate rounded font-medium text-heading transition-colors hover:text-brand focus-ring"
+          dir="auto"
           data-testid="inbox-page-card-link"
           onClick={event => {
             if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
@@ -73,24 +91,29 @@ function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
             vm.open(key());
           }}
         >
-          {inboxSessionTitle(item().session)}
+          {inboxItemTitle(item())}
         </a>
         <Show when={item().server}>
-          {server => <span class="flex-none font-mono text-xs text-muted">on {server()}</span>}
+          {server => (
+            <span class="flex-none font-mono text-xs text-muted">{onServer(server())}</span>
+          )}
         </Show>
-        <span class="ml-auto flex flex-none items-center gap-1">
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm focus-ring"
-            aria-expanded={vm.peek() === key()}
-            data-testid="inbox-card-peek-toggle"
-            onClick={event => {
-              event.stopPropagation();
-              vm.togglePeek(key());
-            }}
-          >
-            Peek
-          </button>
+        <span class="ms-auto flex flex-none items-center gap-1">
+          {/* Peek shows a session's latest activity; an item no session raised has none. */}
+          <Show when={sessionItem()}>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm focus-ring"
+              aria-expanded={vm.peek() === key()}
+              data-testid="inbox-card-peek-toggle"
+              onClick={event => {
+                event.stopPropagation();
+                vm.togglePeek(key());
+              }}
+            >
+              {format(t({ ctx: 'verb' })`Peek`)}
+            </button>
+          </Show>
           <Show when={!vm.isAnswered(key())}>
             <button
               type="button"
@@ -102,50 +125,66 @@ function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
                 vm.setExpanded(key(), !vm.isExpanded(key()));
               }}
             >
-              {vm.isExpanded(key()) ? 'Collapse' : 'Expand'}
+              {vm.isExpanded(key())
+                ? format(t({ ctx: 'verb' })`Collapse`)
+                : format(t({ ctx: 'verb' })`Expand`)}
             </button>
           </Show>
         </span>
       </div>
       <InboxCardBody vm={vm} card={props.card} />
-      <Show when={vm.peek() === key()}>
-        <InboxPeek vm={vm} item={item()} />
+      <Show when={vm.peek() === key() && sessionItem()}>
+        {session => <InboxPeek vm={vm} item={session()} />}
       </Show>
     </div>
   );
 }
 
-/** The right sidebar: the focused item, then its session's changes. */
+/** The right sidebar: the focused item, then its session's changes (when a session raised it). */
 function Contents(props: { vm: InboxPageVM }): JSX.Element {
   const vm = props.vm;
+  const focusedKey = () => {
+    const focused = vm.focused();
+    return focused ? inboxItemKey(focused.item) : undefined;
+  };
   return (
     <Show
-      // Keyed on the session, so a refresh updates the item in place and
-      // the changes sidebar is built once per focused session.
-      when={vm.focused()?.item.session.id}
+      // Keyed on the item, so a refresh updates the item in place and the
+      // changes sidebar is built once per focused session.
+      when={focusedKey()}
       fallback={
-        <section class="px-4 py-3" aria-label="Contents" data-testid="inbox-page-detail">
+        <section class="px-4 py-3" aria-label={format(t`Contents`)} data-testid="inbox-page-detail">
           <Show when={vm.loaded()}>
-            <p class="py-2 text-xs text-secondary">Select an item, or move with j and k.</p>
+            <p class="py-2 text-xs text-secondary">
+              {format(
+                t({
+                  comment: 'j and k are keyboard keys and stay as they are',
+                })`Select an item, or move with j and k.`,
+              )}
+            </p>
           </Show>
         </section>
       }
       keyed
     >
-      {sessionId => (
+      {key => (
         <section
           class="flex h-full min-h-0 flex-col"
-          aria-label="Contents"
+          aria-label={format(t`Contents`)}
           data-testid="inbox-page-detail"
         >
-          <Show when={vm.cardFor(sessionId)}>{card => <FocusedItem vm={vm} card={card()} />}</Show>
+          <Show when={vm.cardFor(key)}>{card => <FocusedItem vm={vm} card={card()} />}</Show>
           {/* The session's changes, as the task page's right sidebar shows them. */}
-          <ChangesSidebar
-            class="min-h-0 flex-1"
-            api={vm.changes}
-            scope={{ kind: 'branch', sessionId }}
-            onOpenSession={id => vm.openSessionId(id)}
-          />
+          <Show when={vm.cardFor(key)?.item.session?.id}>
+            {sessionId => (
+              <ChangesSidebar
+                class="min-h-0 flex-1"
+                api={vm.changes}
+                scope={{ kind: 'branch', sessionId: sessionId() }}
+                onOpenSession={id => vm.openSessionId(id)}
+              />
+            )}
+          </Show>
         </section>
       )}
     </Show>
@@ -160,14 +199,15 @@ function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
     <article
       class="flex max-h-[50%] flex-none flex-col gap-2 overflow-y-auto border-b border-bdr-subtle px-4 py-3"
       data-testid="inbox-page-item"
-      data-session-id={item().session.id}
+      data-session-id={item().session?.id}
+      data-item-key={inboxItemKey(item())}
     >
       <CardChips card={props.card} serverNowMs={vm.serverNow()} />
       <h2 class="text-base font-semibold leading-snug text-heading">
-        {inboxSessionTitle(item().session)}
+        <span dir="auto">{inboxItemTitle(item())}</span>
         <Show when={item().server}>
           {server => (
-            <span class="ml-2 font-mono text-xs font-normal text-muted">on {server()}</span>
+            <span class="ms-2 font-mono text-xs font-normal text-muted">{onServer(server())}</span>
           )}
         </Show>
       </h2>
@@ -182,7 +222,7 @@ function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
           onClick={() => vm.openSession(item())}
           data-testid="inbox-page-open-session"
         >
-          Open session
+          {item().kind === 'unreviewed_note' ? format(t`Review the note`) : format(t`Open session`)}
         </button>
       </div>
     </article>
@@ -190,20 +230,28 @@ function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
 }
 
 function InboxExplanation(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
-  return (
-    <p class="text-xs text-secondary">
-      {props.card.waiting
-        ? `${props.card.item.position}. in the inbox · ${liveExplanation(props.card.item, props.vm.serverNow())}`
-        : 'No longer waiting: answered, or the session ended.'}
-    </p>
-  );
+  const text = () => {
+    if (props.card.waiting) {
+      const position = props.card.item.position;
+      const explanation = inboxItemExplanation(props.card.item, props.vm.serverNow());
+      return format(
+        t({
+          comment: "position is the item's place in the inbox order; explanation says why it waits",
+        })`${position}. in the inbox · ${explanation}`,
+      );
+    }
+    return props.card.item.kind === 'unreviewed_note'
+      ? format(t`No longer waiting: the note was reviewed or deleted.`)
+      : format(t`No longer waiting: answered, or the session ended.`);
+  };
+  return <p class="text-xs text-secondary">{text()}</p>;
 }
 
 export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
   const vm = props.vm;
   const total = () => vm.cards().filter(card => card.waiting).length;
   const indexing = createMemo(() => (vm.loaded() ? indexingText(vm.completeness()) : null));
-  const cardByKey = createMemo(() => new Map(vm.cards().map(c => [c.item.session.id, c])));
+  const cardByKey = createMemo(() => new Map(vm.cards().map(c => [inboxItemKey(c.item), c])));
 
   // After an answer the keyboard moves to the next card's first control
   // (INBP-10), once that card is drawn.
@@ -220,7 +268,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
   const listing = (
     <section
       class="flex min-h-0 min-w-0 flex-1 flex-col"
-      aria-label="Inbox"
+      aria-label={format(t`Inbox`)}
       data-testid="inbox-page-center"
     >
       {/*
@@ -233,7 +281,12 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           class="flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
           data-testid="inbox-page-count"
         >
-          <Show when={vm.loaded()}>{total()} waiting</Show>
+          <Show when={vm.loaded()}>
+            {(() => {
+              const count = total();
+              return format(tn('{$count} waiting', '{$count} waiting', { count }));
+            })()}
+          </Show>
         </span>
         <span
           class="min-w-0 flex-1 truncate text-xs text-muted"
@@ -244,15 +297,30 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
             <Match when={vm.loaded() && vm.error()}>
               {error => (
                 <span class="text-status-waiting-text" title={error()}>
-                  Not refreshed: {error()}
+                  {(() => {
+                    const reason = error();
+                    return format(
+                      t({
+                        comment: 'reason is why the last inbox read failed',
+                      })`Not refreshed: ${reason}`,
+                    );
+                  })()}
                 </span>
               )}
             </Match>
             <Match when={vm.degraded().length > 0}>
-              {`${vm
-                .degraded()
-                .map(d => d.server)
-                .join(', ')} could not be read: their items are not shown.`}
+              {(() => {
+                const unread = vm.degraded();
+                const count = unread.length;
+                const servers = unread.map(d => d.server).join(', ');
+                return format(
+                  tn(
+                    '{$servers} could not be read: their items are not shown.',
+                    '{$servers} could not be read: their items are not shown.',
+                    { count, servers },
+                  ),
+                );
+              })()}
             </Match>
             <Match when={indexing()}>{text => text()}</Match>
           </Switch>
@@ -264,7 +332,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
             onClick={() => void vm.refresh()}
             data-testid="inbox-page-retry"
           >
-            Retry
+            {format(t`Retry`)}
           </button>
         </Show>
         <button
@@ -274,7 +342,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           onClick={() => vm.setExpandAll(!vm.expandAll())}
           data-testid="inbox-page-expand-all"
         >
-          {vm.expandAll() ? 'Collapse all' : 'Expand all'}
+          {vm.expandAll() ? format(t`Collapse all`) : format(t`Expand all`)}
         </button>
         <Show when={vm.pendingLabel()}>
           {label => (
@@ -282,7 +350,15 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
               type="button"
               class="btn btn-secondary btn-sm flex-none focus-ring"
               onClick={() => vm.applyPending()}
-              aria-label={`Show the current order: ${label()}`}
+              aria-label={(() => {
+                const changes = label();
+                return format(
+                  t({
+                    comment:
+                      'changes lists what a held read changed, such as "2 new · order changed"',
+                  })`Show the current order: ${changes}`,
+                );
+              })()}
               data-testid="inbox-page-apply"
             >
               {label()}
@@ -300,15 +376,26 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
                 role="status"
                 data-testid="inbox-page-error"
               >
-                <h2 class="text-sm font-semibold text-heading">The inbox could not be read</h2>
-                <p class="text-xs leading-relaxed text-secondary">The request failed: {error()}</p>
+                <h2 class="text-sm font-semibold text-heading">
+                  {format(t`The inbox could not be read`)}
+                </h2>
+                <p class="text-xs leading-relaxed text-secondary">
+                  {(() => {
+                    const reason = error();
+                    return format(
+                      t({
+                        comment: 'reason is why the inbox read failed',
+                      })`The request failed: ${reason}`,
+                    );
+                  })()}
+                </p>
                 <button
                   type="button"
                   class="btn btn-secondary mt-2 focus-ring"
                   onClick={() => void vm.refresh()}
                   data-testid="inbox-page-retry"
                 >
-                  Retry
+                  {format(t`Retry`)}
                 </button>
               </div>
             )}
@@ -322,9 +409,9 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
               role="status"
               data-testid="inbox-page-empty"
             >
-              <h2 class="text-sm font-semibold text-heading">Nothing waits for you</h2>
+              <h2 class="text-sm font-semibold text-heading">{format(t`Nothing waits for you`)}</h2>
               <p class="text-xs text-secondary">
-                New items show here; the list is read again every minute.
+                {format(t`New items show here; the list is read again every minute.`)}
               </p>
             </div>
           </Match>
@@ -333,7 +420,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           keys={vm.keys()}
           selected={vm.selected()}
           idPrefix="inbox"
-          label="Waiting for you"
+          label={format(t`Waiting for you`)}
           testId="inbox-page-list"
           cardTestId="inbox-page-card"
           hidden={vm.cards().length === 0}
@@ -344,7 +431,10 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           card={key => (
             <Show when={cardByKey().get(key)}>{card => <ItemCard card={card()} vm={vm} />}</Show>
           )}
-          cardAttributes={key => ({ 'data-session-id': key })}
+          cardAttributes={key => {
+            const session = cardByKey().get(key)?.item.session?.id;
+            return { 'data-item-key': key, ...(session ? { 'data-session-id': session } : {}) };
+          }}
         />
       </div>
     </section>
@@ -353,9 +443,9 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
   return (
     <BrowsePageFrame
       shell={vm}
-      title="Inbox"
+      title={format(t`Inbox`)}
       testId="inbox"
-      rightToggleLabel="Toggle the item's contents sidebar"
+      rightToggleLabel={format(t`Toggle the item's contents sidebar`)}
       center={listing}
       contents={<Contents vm={vm} />}
     />

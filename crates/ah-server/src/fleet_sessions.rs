@@ -212,7 +212,13 @@ impl UpstreamBroker {
         let stream = client
             .open_event_stream_with_headers(&path, headers)
             .await
-            .map_err(|error| upstream_error(server, error))?;
+            .map_err(|error| upstream_error(server, error))?
+            // Counted on the server's connection until the relay drops it.
+            .holding(
+                self.pool()
+                    .open_streams()
+                    .open(server, crate::open_streams::UpstreamStreamKind::FleetEvents),
+            );
         let frames = futures_util::stream::unfold(stream, |mut stream| async move {
             loop {
                 match stream.next().await? {
@@ -263,6 +269,21 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// Stop the Manager's activity on `item_id` on `server`, for the user
+    /// (its `POST /api/v1/inbox/items/{itemId}/stop-manager`), over the
+    /// pooled connection; the server's refusal is relayed.
+    pub async fn fleet_stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .stop_inbox_item_manager(item_id)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// Send `server` a Manager's decision about its session `session_id` (its
     /// `POST /api/v1/sessions/{id}/manager-decision`) over the pooled
     /// connection, with the catalog entry's credential: the owner checks the
@@ -295,6 +316,24 @@ impl UpstreamBroker {
         let client = self.fleet_client(server)?;
         client
             .prompt_session(session_id, request)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Answer the question `server`'s session `session_id` holds under
+    /// `request_id` (its `POST /api/v1/sessions/{id}/feedback/{request}/respond`)
+    /// over the pooled connection: an answer the daemon was sent for a fleet
+    /// session's inbox item.
+    pub async fn fleet_respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .respond_to_session_question(session_id, request_id, request)
             .await
             .map_err(|error| upstream_error(server, error))
     }

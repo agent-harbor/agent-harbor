@@ -18,6 +18,7 @@ pub mod command_dispatch_worker;
 // Unix-only because the broker is (`llm_api_proxy::connector_broker`).
 #[cfg(unix)]
 pub mod connector_broker_launch;
+pub mod connector_session;
 pub mod crash_recovery;
 pub mod credential_selection;
 pub mod data_source_grant;
@@ -33,6 +34,7 @@ pub mod fs;
 pub mod fuzzy_select;
 pub mod issue;
 pub mod launch_credentials;
+pub(crate) mod launch_prompt_recorder;
 /// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
 /// signal forwarding, exit status and the adopted row's settlement.
 pub(crate) mod launch_wait;
@@ -46,9 +48,12 @@ pub mod models;
 #[cfg(any(target_os = "macos", test))]
 pub mod model_egress;
 pub mod monitor;
+pub mod necessary_services;
 pub mod notification_hook;
 pub mod status_line;
 pub mod turn_boundary;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows_state_hiding;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,
 // `SO_PEERCRED`/`getpeereid`, and inherited FD control channels — the Windows

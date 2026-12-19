@@ -28,7 +28,7 @@ whose class is `unrecognized` or `unreadable`:
 
 ```text
 ah: error: the daemon database ~/.local/share/agent-harbor/daemon.sqlite has a migration history this build does not recognize; it is not used and nothing was written to it:
-ah:   missing from this build: 20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3-dev+1a2b3c4d5.agents (release, 2026-10-28, channel release))
+ah:   missing from this build: 20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3 (release, 2026-10-28, channel release))
 ah:   modified: 20261027000300 (applied: session_prompt_snapshots; this build: imported_sessions_recording_generation)
 ah:   back-dated: 20261027000200
 ah: sessions, account selection and everything else that needs this database fail until it is repaired:

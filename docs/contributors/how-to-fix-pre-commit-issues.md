@@ -119,9 +119,43 @@ is kept.
 Both hooks run the same entry, so they share every safeguard: the skip inside
 a Nix package build, the command-trace shim stopgap (below), the macOS
 exclusions and features when macFUSE is missing, `CARGO_INCREMENTAL=0`, the toolchain check
-(`scripts/check-cargo-subcommand-toolchain.sh`), and
+(`scripts/check-cargo-subcommand-toolchain.sh`), the dep-info workaround
+(below), and
 `cargo clippy --locked ... --tests --all-targets --all-features --no-deps -- -D warnings`
 with `agent-client-protocol` excluded.
+
+The clippy arguments (`--no-deps` and `-D warnings`) are defined once, in
+`scripts/hooks/clippy-lint-args.sh`, which the entry sources. The same file
+derives a workaround from them for toolchain 1.94.1 (e408947bf): under
+`--no-deps` it records the clippy arguments in the dep-info of a workspace
+path dependency that is not the primary package under a variable name other
+than `CLIPPY_ARGS`, so cargo re-checked that crate and every crate above it on
+every run, even on a warm target directory. The name is whatever string that
+crate's compilation interned at the index of clippy's `CLIPPY_ARGS` symbol, so
+it differs by platform and crate: `linux` or `macos` for most crates, `64`,
+`32`, `128`, `gnu`, `little` or a feature name (`neovim`, `copilot-cli`) for
+others
+(`issues/2026-12-15-clippy-records-clippy-args-under-names-other-than-linux-so-the-depinfo-workaround-misses-some-crates.org`).
+Before its `cargo clippy`, the entry reads those names from the dep-info files
+in the target directory (`clippy_depinfo_workaround_env`) and sets each one to
+the recorded value for that one command only, as an `env` prefix; none is
+exported. A crate checked for the first time is checked anyway, and from the
+next run on its name is set. Names that could change what the build does (an
+upper-case or proxy variable, one the environment already sets, or one a
+crate's dep-info or a build script's `rerun-if-env-changed` shows it reads)
+are not set; the entry prints them, and their crates are re-checked every
+run. A
+`cargo clippy --no-deps` you start by hand still has the bug unless you set the
+names the same way.
+
+The `clippy-depinfo-workaround-check` hook runs when the toolchain pin or the
+workaround changes. It runs clippy twice, with the hook's arguments and the
+workaround, on a three-crate probe workspace in a temporary directory, whose
+two non-primary crates record different names, and never fails; it prints a
+`WARNING` when the toolchain records `CLIPPY_ARGS` for the non-primary crates
+(remove the workaround) or when the second run still re-checks crates (the
+workaround no longer matches). `just test-clippy-depinfo-workaround`
+(`verify-clippy-depinfo-workaround`) tests it.
 
 The entry runs cargo without Agent Harbor's command-trace shim preloaded, a
 stopgap until the fleet pin carries the shim fixes 6b0c64351b and 27b83fd013.
@@ -314,8 +348,9 @@ read as rule 2 below reads an incoming change.
 - **The hook itself: the whole workspace.** `.pre-commit-config.yaml` (the
   entry, its arguments, features and excluded crates) and the scripts the
   entry runs (`scripts/hooks/clippy-push-gate.py`,
-  `scripts/hooks/clippy-scope.py`, `scripts/check-cargo-subcommand-toolchain.sh`
-  and `dev-bin/cargo`, which the dev shell puts first on `PATH`) decide what
+  `scripts/hooks/clippy-scope.py`, `scripts/hooks/clippy-lint-args.sh`,
+  `scripts/check-cargo-subcommand-toolchain.sh` and `dev-bin/cargo`, which
+  the dev shell puts first on `PATH`) decide what
   clippy checks, but no crate compiles them. A push that changes any of them
   says
   `<path>: the clippy hook's configuration or a script it runs -> whole workspace`

@@ -1,0 +1,40 @@
+#+TITLE: The supervision single-source check expects launcher words that the Cursor CLI and MiniMax Code executor launches do not use
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor =e2ada56d40= (=sup-recover-m5a=, a merge of =origin/agents=), Linux (host =arch=), clean and with the M5a step 2 change alike
+  :area: =ah-cli= =tests/session_supervision_registry_single_source.rs=, Cursor CLI and MiniMax Code registry entries and executor launchers
+  :END:
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §6 makes the recovery capability
+  registry the single source of each native entry's launch. The check
+  =test_session_supervision_registry_is_single_source= compares the word the
+  REST executor launches each native entry with to the program the entry's
+  recipe names, and is expected to pass on a clean tree.
+
+* Observed
+
+  =just test-rust-package-focused ah-cli -E 'binary_id(=ah-cli::session_supervision_registry_single_source)'=
+  fails it with 3 failures, the same on the base commit and with the M5a
+  step 2 change applied (2026-12-11):
+
+  #+begin_example
+  FAIL cursor-cli/native_cli@undeclared: executor launcher word Ok("cursor-cli"), expected Some("cursor-agent")
+  FAIL cursor-cli/native_cli@2026.9.28..=2026.9.28: executor launcher word Ok("cursor-cli"), expected Some("cursor-agent")
+  FAIL minimax-code/native_cli@undeclared: executor launcher word Ok("minimax-code"), expected Some("mcode")
+  #+end_example
+
+  The other two failures of that binary (ZCode resume literals, the MiniMax
+  Code / ZCode writer maps) are
+  =issues/2026-11-27-the-session-supervision-single-source-checks-fail-on-zcode-and-minimax-code.org=.
+  This one is not listed there.
+
+* To decide
+
+  Either the check should compare the launcher word with the executor's
+  direct-launcher subcommand (=ah cursor-cli=, =ah minimax-code=) rather than
+  the vendor program, or the registry entries name the wrong program.

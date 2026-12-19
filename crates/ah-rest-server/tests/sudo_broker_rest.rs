@@ -154,6 +154,7 @@ fn task_request(prompt: &str, sudo: Option<SudoConfig>) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

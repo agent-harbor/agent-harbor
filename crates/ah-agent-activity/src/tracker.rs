@@ -23,6 +23,11 @@ pub enum ParkKind {
     TurnEnded,
     /// The agent is blocked on a question or permission prompt.
     QuestionPending,
+    /// The turn ended because the provider no longer accepts the agent's
+    /// login (`specs/Session-Activity-States.md` § An expired login). The
+    /// turn has ended, and the session waits on the operator whatever else
+    /// runs, until a new turn starts.
+    LoginExpired,
     /// No kind was recorded. Never read as a turn end.
     Unknown,
 }
@@ -132,6 +137,14 @@ pub enum Signal {
     },
     /// The agent process exited: none of its tasks survives it (T6).
     AgentExited,
+    /// The provider refused the agent's login at `at_ms`: a provider `401`
+    /// the LLM proxy passed on to the agent
+    /// (`specs/Session-Activity-States.md` § An expired login). A turn that
+    /// ends after it, with no output of the agent's own in between (which
+    /// would show its next request succeeded), ends on an expired login.
+    LoginRejected {
+        at_ms: u64,
+    },
     /// The runner now observes these classes: each one that was unobservable
     /// becomes known and empty, and one already known keeps its items. A
     /// class named as not observed is left as it is. The recorder sends it
@@ -140,6 +153,17 @@ pub enum Signal {
     /// then they are unobservable, never empty (OD-19 (c);
     /// Session-Activity-States.md T0).
     ClassesObserved(Observability),
+    /// The runner no longer observes these classes: each one named returns
+    /// to unobservable, its items and their deadlines dropped, and no later
+    /// signal makes it known again, `ClassesObserved` included, until the
+    /// agent exits: none of its tasks survives it (T6), so `AgentExited`
+    /// makes it known and empty, and a withdrawal after it changes nothing.
+    /// The recorder
+    /// sends it for the task ledger's classes when its session watcher stops
+    /// following the agent's main transcript after following it (it failed
+    /// closed): the ledger's last counts would otherwise be reported as if
+    /// still read (Session-Activity-States.md T0).
+    ClassesWithdrawn(Observability),
 }
 
 /// How long an item may stay queued after a turn end before it counts as
@@ -147,10 +171,6 @@ pub enum Signal {
 /// turn at once, so an item still queued after this was taken without a
 /// record naming it.
 pub const QUEUED_INPUT_TAKEN_AFTER_STOP_MS: u64 = 60_000;
-
-/// How long a background task whose end no signal observes counts as
-/// running (Session-Activity-States.md NI-OD3, `inbox.background-presumed-ended-after`).
-pub const BACKGROUND_PRESUMED_ENDED_AFTER_MS: u64 = 2 * 60 * 60 * 1_000;
 
 /// Which classes the session's agent lets the runner observe (its live-upgrade
 /// declaration). A class that is not observed can never be read as empty.
@@ -206,7 +226,10 @@ pub struct ActivityTracker {
     /// When each item that ends by itself ends, by id: watcher deadlines,
     /// schedules and presumed background ends.
     deadlines: HashMap<String, u64>,
-    /// The bound of NI-OD3; `None` keeps a background task until it is seen to end.
+    /// A presumed end for background work no signal sees end. `None`, the
+    /// default, keeps it until it is seen to end or the agent exits (T8;
+    /// Session-Activity-States.md NI-OD3, decided 2026-12-11: no bound).
+    /// Only the replay sets one, to measure the proposal the operator rejected.
     background_bound_ms: Option<u64>,
     /// Whether the agent has started any turn since the tracker was created.
     had_turn: bool,
@@ -220,6 +243,14 @@ pub struct ActivityTracker {
     ui_before_question: Option<Ui>,
     /// The agent process exited.
     exited: bool,
+    /// The last turn ended on an expired login, and no turn started since.
+    login_expired: bool,
+    /// When the provider last refused the agent's login in the running
+    /// turn, if the agent has written nothing of its own since.
+    login_rejected_at_ms: Option<u64>,
+    /// The classes [`Signal::ClassesWithdrawn`] has withdrawn: unobservable
+    /// for good, whatever signal reads them later.
+    withdrawn: Observability,
 }
 
 impl ActivityTracker {
@@ -242,17 +273,21 @@ impl ActivityTracker {
             record,
             discrepancies: Vec::new(),
             deadlines: HashMap::new(),
-            background_bound_ms: Some(BACKGROUND_PRESUMED_ENDED_AFTER_MS),
+            background_bound_ms: None,
             had_turn: false,
             queued_count: 0,
             now_ms: 0,
             turn_ended_at_ms: None,
             ui_before_question: None,
             exited: false,
+            login_expired: false,
+            login_rejected_at_ms: None,
+            withdrawn: Observability::none(),
         }
     }
 
-    /// Sets the NI-OD3 bound (`None`: no bound).
+    /// Sets a presumed end for unobserved background work (`None`: none, the
+    /// default). The shipped detector never sets one (NI-OD3).
     pub fn with_background_bound(mut self, bound_ms: Option<u64>) -> Self {
         self.background_bound_ms = bound_ms;
         self
@@ -266,6 +301,12 @@ impl ActivityTracker {
     /// Whether the agent process has exited.
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    /// Whether the last turn ended on an expired login and no turn has
+    /// started since (`specs/Session-Activity-States.md` § An expired login).
+    pub fn login_expired(&self) -> bool {
+        self.login_expired
     }
 
     /// While a question parked the turn (`ParkKind::QuestionPending`), what
@@ -303,10 +344,15 @@ impl ActivityTracker {
 
     /// Applies one observation.
     pub fn apply(&mut self, signal: Signal) {
+        if self.reads_withdrawn(&signal) {
+            return;
+        }
         match signal {
             Signal::TurnStarted => {
                 self.record.turn = Turn::Running;
                 self.had_turn = true;
+                self.login_expired = false;
+                self.login_rejected_at_ms = None;
             }
             Signal::Parked(park) => self.park(park, self.now_ms),
             Signal::ParkedAt { kind, at_ms } => self.park(kind, at_ms),
@@ -420,7 +466,17 @@ impl ActivityTracker {
                 if self.record.turn != Turn::Running && newer {
                     self.record.turn = Turn::Running;
                     self.had_turn = true;
+                    self.login_expired = false;
                 }
+                // The agent wrote after the provider refused its login: its
+                // next request was accepted, so the refusal did not end the turn.
+                if self.login_rejected_at_ms.is_some_and(|rejected| at_ms > rejected) {
+                    self.login_rejected_at_ms = None;
+                }
+            }
+            Signal::LoginRejected { at_ms } => {
+                self.login_rejected_at_ms =
+                    Some(self.login_rejected_at_ms.map_or(at_ms, |seen| seen.max(at_ms)));
             }
             Signal::Tick { now_ms } => {
                 self.now_ms = self.now_ms.max(now_ms);
@@ -435,22 +491,64 @@ impl ActivityTracker {
                 }
             }
             Signal::ClassesObserved(observed) => {
-                for (class, now_observed) in [
-                    (&mut self.record.tool_executions, observed.tool_executions),
-                    (&mut self.record.sub_agents, observed.sub_agents),
-                    (&mut self.record.watchers, observed.watchers),
-                    (&mut self.record.background, observed.background),
-                    (&mut self.record.schedules, observed.schedules),
-                    (&mut self.record.queued_input, observed.queued_input),
+                let withdrawn = self.withdrawn;
+                for (class, now_observed, gone) in [
+                    (
+                        &mut self.record.tool_executions,
+                        observed.tool_executions,
+                        withdrawn.tool_executions,
+                    ),
+                    (
+                        &mut self.record.sub_agents,
+                        observed.sub_agents,
+                        withdrawn.sub_agents,
+                    ),
+                    (
+                        &mut self.record.watchers,
+                        observed.watchers,
+                        withdrawn.watchers,
+                    ),
+                    (
+                        &mut self.record.background,
+                        observed.background,
+                        withdrawn.background,
+                    ),
+                    (
+                        &mut self.record.schedules,
+                        observed.schedules,
+                        withdrawn.schedules,
+                    ),
+                    (
+                        &mut self.record.queued_input,
+                        observed.queued_input,
+                        withdrawn.queued_input,
+                    ),
                 ] {
-                    if now_observed {
+                    if now_observed && !gone {
                         class.items_mut();
                     }
                 }
             }
+            Signal::ClassesWithdrawn(named) => self.withdraw(named),
             Signal::AgentExited => {
                 self.exited = true;
                 self.deadlines.clear();
+                // None of the exited agent's tasks survives it (T6), so a
+                // class withdrawn because the transcript is no longer read
+                // is known again, and empty: nothing is left to miss.
+                let withdrawn = std::mem::replace(&mut self.withdrawn, Observability::none());
+                for (class, gone) in [
+                    (&mut self.record.tool_executions, withdrawn.tool_executions),
+                    (&mut self.record.sub_agents, withdrawn.sub_agents),
+                    (&mut self.record.watchers, withdrawn.watchers),
+                    (&mut self.record.background, withdrawn.background),
+                    (&mut self.record.schedules, withdrawn.schedules),
+                    (&mut self.record.queued_input, withdrawn.queued_input),
+                ] {
+                    if gone {
+                        *class = Observed::Known(Vec::new());
+                    }
+                }
                 for class in [
                     &mut self.record.tool_executions,
                     &mut self.record.sub_agents,
@@ -464,6 +562,85 @@ impl ActivityTracker {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether `signal` reads only a class [`Signal::ClassesWithdrawn`] has
+    /// withdrawn: it is dropped, since applying it would make the class
+    /// known again (a class becomes known with the first signal that reads
+    /// it). The signals that end a task in any class (`TaskEnded`, the
+    /// clock) never make a class known and are applied.
+    fn reads_withdrawn(&self, signal: &Signal) -> bool {
+        let gone = self.withdrawn;
+        match signal {
+            Signal::ToolStarted { .. } | Signal::ToolFinished { .. } => gone.tool_executions,
+            Signal::SubAgentStarted { .. } | Signal::SubAgentFinished { .. } => gone.sub_agents,
+            Signal::BackgroundStarted { .. }
+            | Signal::BackgroundEnded { .. }
+            | Signal::BackgroundReportedEnded { .. }
+            | Signal::BackgroundTaskStarted { .. } => gone.background,
+            Signal::WatcherStarted { .. }
+            | Signal::WatcherEnded { .. }
+            | Signal::WatcherDeadline { .. } => gone.watchers,
+            Signal::ScheduleAdded { .. } => gone.schedules,
+            Signal::QueuedInput { .. }
+            | Signal::QueuedInputTaken { .. }
+            | Signal::QueuedInputTakenNewest => gone.queued_input,
+            _ => false,
+        }
+    }
+
+    /// Returns each class `named` to unobservable for good
+    /// ([`Signal::ClassesWithdrawn`]): its items are dropped with the
+    /// deadlines that would have ended them.
+    fn withdraw(&mut self, named: Observability) {
+        // After the agent exited its tasks are all ended (T6): what the
+        // transcript would still have said cannot change that.
+        if self.exited {
+            return;
+        }
+        let withdrawn = &mut self.withdrawn;
+        let mut dropped = Vec::new();
+        for (class, now_withdrawn, gone) in [
+            (
+                &mut self.record.tool_executions,
+                named.tool_executions,
+                &mut withdrawn.tool_executions,
+            ),
+            (
+                &mut self.record.sub_agents,
+                named.sub_agents,
+                &mut withdrawn.sub_agents,
+            ),
+            (
+                &mut self.record.watchers,
+                named.watchers,
+                &mut withdrawn.watchers,
+            ),
+            (
+                &mut self.record.background,
+                named.background,
+                &mut withdrawn.background,
+            ),
+            (
+                &mut self.record.schedules,
+                named.schedules,
+                &mut withdrawn.schedules,
+            ),
+            (
+                &mut self.record.queued_input,
+                named.queued_input,
+                &mut withdrawn.queued_input,
+            ),
+        ] {
+            if now_withdrawn {
+                dropped.extend(class.items().iter().filter_map(|item| item.id.clone()));
+                *class = Observed::Unobservable;
+                *gone = true;
+            }
+        }
+        for id in dropped {
+            self.deadlines.remove(&id);
         }
     }
 
@@ -486,7 +663,15 @@ impl ActivityTracker {
 
     fn park(&mut self, park: ParkKind, at_ms: u64) {
         match park {
-            ParkKind::TurnEnded => {
+            ParkKind::TurnEnded | ParkKind::LoginExpired => {
+                // A turn ends on an expired login when the agent says so, or
+                // when the provider refused its login in this turn and the
+                // agent wrote nothing of its own after that.
+                let rejected =
+                    self.login_rejected_at_ms.take().is_some_and(|rejected| rejected <= at_ms);
+                if park == ParkKind::LoginExpired || rejected {
+                    self.login_expired = true;
+                }
                 self.record.turn = Turn::Ended;
                 self.turn_ended_at_ms = Some(at_ms);
                 // Input still queued at a turn end is taken by the next turn

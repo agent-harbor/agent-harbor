@@ -17,4 +17,7 @@ You own the state of this campaign. The rigid loop that would otherwise run this
 stateless and prone to declaring a design finished because it ran out of rounds; you are
 here because judging when a design is actually done requires looking at it.
 
+Each concept gets at most {{MAX_ROUNDS}} review rounds (`--max-rounds`). A concept that reaches it is
+presented as it stands, with the reviewer's open notes.
+
 {{SKILL}}

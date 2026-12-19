@@ -13,6 +13,7 @@
 //! and from § A.12 (lock and idle from ah-background):
 //!
 //!   3. background_lock_applies_only_to_same_session_clients
+//!   4. a_background_report_with_unknown_idle_gives_no_input
 //!
 //! **The one substituted component.** In test 2 the route the filter picks
 //! delivers to a webhook whose receiver is a loopback `wiremock` server, used
@@ -395,4 +396,46 @@ async fn background_lock_applies_only_to_same_session_clients() {
     // A background report that cannot tell the lock (`null`) locks nobody.
     put(&http, &boot.addr, "bg", &background(None, 5)).await;
     assert_eq!(present(&boot, 120), vec!["tab".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// 4. a_background_report_with_unknown_idle_gives_no_input
+// ---------------------------------------------------------------------------
+/// Where the OS cannot tell the idle time (a Wayland session), ah-background
+/// sends `last_input_at: null` (UI-Introspection-and-Steering-Broker.md
+/// § Client Attention Reports; Notification-Routing.md § Whereabouts). The
+/// report is accepted, its lock still applies, and it gives the linked
+/// clients no input: a tab idle for 10 minutes stays idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_report_with_unknown_idle_gives_no_input() {
+    let boot = boot().await;
+    let http = reqwest::Client::new();
+    const SESSION: &str = "login-session-9";
+    let mut tab = report("laptop-browser", true, 600, None);
+    tab["os_session_id"] = json!(SESSION);
+    let background = |locked: Option<bool>| {
+        let mut r = report("laptop-background", true, 0, locked);
+        r["surface"] = json!("background");
+        r["front_end_id"] = json!("ah-gui");
+        r["os_session_id"] = json!(SESSION);
+        r["last_input_at"] = Value::Null;
+        r
+    };
+    assert_eq!(put(&http, &boot.addr, "tab", &tab).await.status(), 200);
+    let resp = put(&http, &boot.addr, "bg", &background(Some(false))).await;
+    assert_eq!(resp.status(), 200, "a null last_input_at is accepted");
+    assert!(
+        present(&boot, 120).is_empty(),
+        "unknown idle gives the idle tab no input"
+    );
+    // The tab's own recent input still counts; the background lock still applies.
+    let mut fresh = tab.clone();
+    fresh["last_input_at"] = json!(Utc::now().to_rfc3339());
+    put(&http, &boot.addr, "tab", &fresh).await;
+    assert_eq!(present(&boot, 120), vec!["tab".to_string()]);
+    put(&http, &boot.addr, "bg", &background(Some(true))).await;
+    assert!(
+        present(&boot, 120).is_empty(),
+        "the lock applies even with unknown idle"
+    );
 }

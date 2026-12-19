@@ -157,6 +157,7 @@ fn in_place_task(workspace: &Path) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

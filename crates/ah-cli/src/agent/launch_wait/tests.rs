@@ -1188,6 +1188,7 @@ async fn register_launch_row(
             prompt: "a re-run launch".to_string(),
             workspace_path: workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: None,
             workers: &[],
             priority: ah_domain_types::SessionPriority::High,

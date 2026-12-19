@@ -178,7 +178,13 @@ pub struct AwsEnvironment {
 impl AwsEnvironment {
     /// Capture the resolution inputs from the process environment.
     pub fn from_process() -> Self {
-        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        // Through the server's snapshot of its secrets
+        // (`ah_proc_contain::server_secrets::var`): in a server, the ones the
+        // list names (the container credentials' token) are taken out of the
+        // environment at start-up, and a plain read would find nothing.
+        let var = |name: &str| {
+            ah_proc_contain::server_secrets::var(name).ok().filter(|v| !v.trim().is_empty())
+        };
         Self {
             home: std::env::var_os("HOME").map(PathBuf::from),
             profile: var("AWS_PROFILE"),

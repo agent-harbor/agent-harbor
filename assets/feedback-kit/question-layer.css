@@ -1,0 +1,202 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The Question Kit's layer (specs/Design-System/UI-Kit.md § The Question
+ * Kit): what is particular to a feedback request, over the shared
+ * foundation (assets/ui-kit/ah-ui-kit.css).
+ *
+ * This is a SOURCE. Pages never link it: webui/app/scripts/build-ui-kit.ts
+ * writes assets/feedback-kit/feedback-kit.css, the foundation's document
+ * build followed by this layer, served at GET /api/v1/feedback-kit.css. Run
+ * `just ui-kit-build` after editing.
+ *
+ * The foundation's rules hold here too (checked by
+ * webui/app/src/__tests__/question-kit.test.ts): kit tokens (--ah-*) only, no
+ * colour literal, no nested rules, no @import, no left-edge accent bars.
+ */
+
+/* ------------------------------------------------------------- title ----- */
+
+/* The question restated as the page's heading (<h2 data-ah-title>): the
+   WebUI shows the question as the form's title, so inside it (once it has
+   sent ah.feedback.init) the page does not repeat it. */
+:root[data-ah-hosted] [data-ah-title] {
+  display: none;
+}
+
+/* ------------------------------------------------------------ submit ----- */
+
+/* The submit button is the main action unless it says it is not. */
+button[data-ah-submit]:not([data-ah-secondary]) {
+  border-color: var(--ah-action);
+  background: var(--ah-action);
+  color: var(--ah-action-text);
+  font-weight: 600;
+}
+button[data-ah-submit]:not([data-ah-secondary]):not(:disabled):hover {
+  border-color: var(--ah-action-hover);
+  background: var(--ah-action-hover);
+}
+
+/* A required field the user has not filled (data-ah-required). */
+.ah-missing-note {
+  color: var(--ah-tone-error-text);
+  font-size: var(--ah-text-xs);
+}
+
+/* The submit row: the actions at the end, the primary last. It stays at the
+   frame's bottom edge while the page scrolls (a frame the WebUI caps to the
+   space it has), so the actions are never below the fold. */
+.ah-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--ah-gutter);
+  margin-top: var(--ah-gap);
+  padding: var(--ah-gap) 0;
+  border-top: 1px solid var(--ah-border-subtle);
+  background: var(--ah-page);
+}
+.ah-actions > .ah-start {
+  margin-right: auto;
+}
+/* While the page scrolls under the row, a fade above it says more is below,
+   and a focused field scrolls clear of it (never sits under the row). */
+html:has(.ah-actions) {
+  scroll-padding-bottom: 72px;
+}
+.ah-actions::before {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 1px);
+  left: 0;
+  height: 24px;
+  background: linear-gradient(to bottom, transparent, var(--ah-page));
+  opacity: 0;
+  pointer-events: none;
+}
+@supports (animation-timeline: scroll()) {
+  .ah-actions::before {
+    animation: ah-more-below linear both;
+    animation-timeline: scroll(root);
+  }
+}
+@keyframes ah-more-below {
+  0%,
+  98% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* -------------------------------------------------------------- diff ----- */
+
+/* <pre class="ah-diff"> with a <span class="add|del|hunk|file"> per line:
+   added and removed lines on their tone's tint, in its text colour. */
+.ah-diff span {
+  display: block;
+  margin: 0 -12px;
+  padding: 0 12px;
+  white-space: pre;
+}
+.ah-diff .add {
+  background: color-mix(in oklab, var(--ah-tone-success) var(--ah-tint), transparent);
+  color: var(--ah-tone-success-text);
+}
+.ah-diff .del {
+  background: color-mix(in oklab, var(--ah-tone-error) var(--ah-tint), transparent);
+  color: var(--ah-tone-error-text);
+}
+.ah-diff .hunk {
+  color: var(--ah-brand);
+}
+.ah-diff .file {
+  color: var(--ah-text-muted);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------- annotations ----- */
+
+/* An attachment the user may mark (specs/Agent-Feedback.md § Annotations):
+   [data-ah-annotatable] on an image or a frame's box; the marks a page draws
+   over it sit in .ah-annotation-layer, a pin is .ah-annotation-pin. */
+[data-ah-annotatable] {
+  position: relative;
+  cursor: crosshair;
+}
+.ah-annotation-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.ah-annotation-pin {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  margin: -10px 0 0 -10px;
+  border-radius: 50%;
+  background: var(--ah-brand);
+  color: var(--ah-inverse);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--ah-page);
+}
+/* A remark anchored to a mark, listed under the attachment. */
+.ah-annotation-note {
+  color: var(--ah-text-secondary);
+  font-size: var(--ah-text-xs);
+}
+
+/* ---------------------------------------------------- referenced files -- */
+
+/* A mention of a packaged file (specs/Agent-Feedback.md § Referenced files):
+   <a class="ah-file-ref" href="files/<slug>#L12-L20">path:12-20</a>. A host
+   opens it in its sidebar; on its own the page follows the link. */
+a.ah-file-ref {
+  padding: 0 4px;
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-inset);
+  color: var(--ah-brand);
+  font-family: var(--ah-font-mono);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+a.ah-file-ref:hover {
+  color: var(--ah-brand-hover);
+  text-decoration: underline;
+}
+/* The referenced-files sidebar a page shows when no host does:
+   <aside class="ah-file-sidebar"><h4>Files</h4><ul><li><a class="ah-file-ref">…
+   It sits beside the form in an ah-split and stacks under it when narrow. */
+.ah-file-sidebar {
+  padding: var(--ah-inset-card) var(--ah-gap);
+  border: 1px solid var(--ah-border-subtle);
+  border-radius: var(--ah-radius);
+  background: var(--ah-card);
+}
+.ah-file-sidebar ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ah-file-sidebar li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--ah-border-quiet);
+}
+.ah-file-sidebar li:last-child {
+  border-bottom: 0;
+}
+.ah-file-sidebar a.ah-file-ref {
+  padding: 0;
+  background: none;
+}

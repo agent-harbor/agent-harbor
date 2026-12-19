@@ -5,11 +5,10 @@
  * Tests for the explicit execution-mode plumbing: how `--working-copy-mode`
  * and `--no-sandbox` flow into the task-creation request body.
  *
- * The REST `CreateTaskRequest` contract has no way to *explicitly* express a
- * disabled sandbox (no `sandbox.profile` field, no `disabled` sandbox mode), so
- * "no sandbox" is represented by omitting the `sandbox` field entirely. Per the
- * executor (`crates/ah-core/src/agent_executor.rs`), launcher/ACP agents run
- * with `--no-sandbox` by default when no explicit sandbox config is present.
+ * A REST task request with no `sandbox` runs its agents under the launcher's
+ * default profile, `local` (decided 2026-12-01), so "no sandbox" is said
+ * explicitly as `sandbox: { profile: 'disabled' }`, which the executor turns
+ * into the launcher's `--no-sandbox` (`specs/REST-Service/API.md`, `sandbox`).
  */
 
 import { describe, it, expect } from 'vitest';
@@ -31,10 +30,10 @@ describe('buildExecutionModeFields', () => {
     );
   });
 
-  it('omits the sandbox field when no-sandbox is requested (contract has no disabled profile)', () => {
+  it('names the disabled profile when no-sandbox is requested', () => {
     const fields = buildExecutionModeFields({ workingCopyMode: 'in_place', noSandbox: true });
-    // "no sandbox" == absent sandbox field, which yields --no-sandbox for launcher agents.
-    expect('sandbox' in fields).toBe(false);
+    // An absent sandbox field now means the default (local) profile.
+    expect(fields.sandbox).toEqual({ profile: 'disabled' });
     expect(fields.working_copy_mode).toBe('in_place');
   });
 

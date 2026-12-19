@@ -4274,7 +4274,7 @@ impl ViewModel {
             .items()
             .iter()
             .filter(|item| item.server.is_none())
-            .filter_map(|item| self.card_index_for_session(&item.session.id))
+            .filter_map(|item| self.card_index_for_session(&item.session.as_ref()?.id))
             .filter(|idx| self.task_search_filtered_indices.contains(idx))
             .find(|idx| focused.as_ref().is_none_or(|(focused, _)| focused != idx));
         match target {
@@ -4389,7 +4389,12 @@ impl ViewModel {
         let card = self.task_cards.get(idx)?.lock().ok()?;
         let sessions = self.card_session_ids(&card);
         let borrowed: Vec<&str> = sessions.iter().map(String::as_str).collect();
-        self.inbox.as_ref()?.item_for(&borrowed).map(|item| item.session.id.clone())
+        self.inbox
+            .as_ref()?
+            .item_for(&borrowed)?
+            .session
+            .as_ref()
+            .map(|session| session.id.clone())
     }
 
     /// The session a priority key changes on the focused card.
@@ -4401,7 +4406,8 @@ impl ViewModel {
         self.inbox
             .as_ref()
             .and_then(|inbox| inbox.item_for(&borrowed))
-            .map(|item| item.session.id.clone())
+            .and_then(|item| item.session.as_ref())
+            .map(|session| session.id.clone())
             .or_else(|| sessions.into_iter().next())
     }
 }
@@ -4740,7 +4746,12 @@ pub struct AdvancedLaunchOptions {
 impl Default for AdvancedLaunchOptions {
     fn default() -> Self {
         Self {
-            sandbox_profile: "disabled".to_string(),
+            // No selection: the launched command's resolver applies the
+            // configured `sandbox.profile` and its default, `local`
+            // (TUI-PRD.md, Sandbox & Environment). `--no-sandbox` comes only from the user
+            // choosing `disabled` (audit #486: this was `disabled`, so every
+            // dashboard launch ran unsandboxed over the configuration).
+            sandbox_profile: String::new(),
             working_copy_mode: "in-place".to_string(), // In-place mode modifies current workspace directly
             fs_snapshots: "disable".to_string(),
             starting_point: "auto".to_string(),
@@ -14830,6 +14841,44 @@ mod tests {
         assert!(
             textarea.word_wrap(),
             "Draft card textarea should enable word wrap"
+        );
+    }
+
+    /// Audit #486: a dashboard launch with the default launch options makes
+    /// no sandbox selection, so the launched agent command's resolver applies
+    /// the configured `sandbox.profile` (default `local`); `--no-sandbox` comes
+    /// only from the user choosing `disabled`. The flags are the executor's own
+    /// (`sandbox_profile_selection_args`, which `get_agent_command_with_options`
+    /// appends), fed the value the launch path passes to
+    /// `TaskLaunchParams::sandbox_profile`.
+    ///
+    /// Red at the base: the default was `disabled`, so every launch carried
+    /// `--no-sandbox` over the configuration. Falsifying mutation: set the
+    /// default `sandbox_profile` back to `"disabled"` (the first assertion
+    /// fails); control: the explicit `disabled` choice still yields exactly
+    /// one `--no-sandbox`.
+    #[test]
+    fn a_default_dashboard_launch_selects_no_sandbox_and_disabled_is_explicit() {
+        use ah_core::agent_executor::sandbox_profile_selection_args;
+        let options = AdvancedLaunchOptions::default();
+        assert_eq!(
+            sandbox_profile_selection_args(&options.sandbox_profile),
+            Vec::<String>::new(),
+            "a default TUI launch must not select a sandbox (it defers to the configured \
+             profile); sandbox_profile = {:?}",
+            options.sandbox_profile
+        );
+        let mut chosen = options.clone();
+        chosen.sandbox_profile = "disabled".to_string();
+        assert_eq!(
+            sandbox_profile_selection_args(&chosen.sandbox_profile),
+            vec!["--no-sandbox".to_string()],
+            "choosing `disabled` is the explicit host request"
+        );
+        chosen.sandbox_profile = "devcontainer".to_string();
+        assert_eq!(
+            sandbox_profile_selection_args(&chosen.sandbox_profile),
+            vec!["--sandbox-profile".to_string(), "devcontainer".to_string()]
         );
     }
 

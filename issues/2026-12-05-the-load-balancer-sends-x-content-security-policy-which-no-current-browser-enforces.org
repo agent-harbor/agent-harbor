@@ -1,0 +1,91 @@
+#+TITLE: The load balancer sends X-Content-Security-Policy, which no current browser enforces
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 41a48179e
+  :area: nix/nixos-modules/ah-load-balancer.nix, nix/nixos-modules/README.md, docs/M10-SEC-Security-Review-Report.md
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-s1, batch k012), checked by an independent reader 2026-12-05
+  :END:
+
+* Observed
+
+  With =securityHeaders.enable= (the default), =nix/nixos-modules/ah-load-balancer.nix=
+  adds to every response of its server block (line 130, through
+  =${securityHeadersConfig}= at line 1069):
+
+  #+begin_example
+  add_header X-Content-Security-Policy "default-src 'self'" always;
+  #+end_example
+
+  =X-Content-Security-Policy= is the prefixed name of the pre-standard CSP;
+  current browsers enforce only
+  =Content-Security-Policy=, so the header does nothing. The value is
+  hard-coded, with no option, and the module's VM test
+  (=nix/nixos-modules/tests/ah-load-balancer-test.nix=) checks only
+  =X-Frame-Options=. The =xXssProtection= option's description (line 825)
+  relies on a CSP the module does not send: "Note that Content-Security-Policy
+  is more effective, but this provides defense-in-depth".
+
+  The dated review =docs/M10-SEC-Security-Review-Report.md= (2026-02-09),
+  §2 "Security Headers ✅ EXCELLENT", quotes the line and credits it as
+  "*Content-Security-Policy (line 77):* ... Restricts resource loading to same
+  origin", and calls CSP the primary protection.
+
+  The fix is not the standard name with the same value. The fleet hub serves
+  its REST API and WebUI through this load balancer
+  (=nix/nixos-modules/ah-fleet-hub.nix=, line 1009: "HTTPS for the hub's
+  REST/WebUI endpoint ... through the Agent Harbor load balancer"), and the
+  hub sets each route's own policy: the WebUI's allows its inline hydration
+  script (=crates/ah-rest-server/src/webui_assets.rs=, line 59 on), the
+  handoff view's a per-response nonce (=handoff_view_proxy.rs=, =page_policy=),
+  and the badge and feedback handlers theirs. A browser enforces every policy
+  a response carries, so an enforcing =default-src 'self'= at the proxy would
+  block the WebUI's inline script and the handoff view's nonce script.
+
+* Expected
+
+  =nix/nixos-modules/README.md= § "Security Header Options" (the commit that
+  adds this record): the load balancer sets no =Content-Security-Policy= on a
+  proxied response and no =X-Content-Security-Policy=; the hub sets each
+  route's policy.
+
+* Evidence
+
+  Demonstrated by a search of the code at =41a48179e= (=agents=); nothing was
+  built or run. The review read the documents at =f75b7d7ab=; the module line
+  is unchanged between the two. An independent checker, given only the
+  finding, upheld it.
+
+  #+begin_example
+  $ git grep -n -e 'Content-Security-Policy' 41a48179e -- nix/nixos-modules/ah-load-balancer.nix nix/nixos-modules/ah-webui.nix nix/nixos-modules/tests/ah-load-balancer-test.nix
+  41a48179e:nix/nixos-modules/ah-load-balancer.nix:130:    add_header X-Content-Security-Policy "default-src 'self'" always;
+  41a48179e:nix/nixos-modules/ah-load-balancer.nix:825:          Enables browser XSS filtering. Note that Content-Security-Policy
+  41a48179e:nix/nixos-modules/ah-webui.nix:200:            Adds headers like Content-Security-Policy, X-Frame-Options,
+  41a48179e:nix/nixos-modules/ah-webui.nix:209:            Content-Security-Policy header value.
+  41a48179e:nix/nixos-modules/ah-webui.nix:405:          add_header Content-Security-Policy "${cfg.nginx.securityHeaders.contentSecurityPolicy}" always;
+  #+end_example
+
+  The load balancer's only CSP line is the prefixed one; the separate WebUI
+  module (=ah-webui.nix=) uses the standard name. Searched =issues/= and the
+  full history of =issues/= (=git log -i -G= for =Content-Security-Policy=):
+  no record.
+
+* Related
+
+  - =issues/2026-11-30-the-load-balancers-rate-limit-test-asserts-no-rejection.org=
+    (same module and review, its rate-limit coverage).
+
+* Confirmation
+
+  The search above demonstrates the header name. The test the fix owes
+  extends =nix/nixos-modules/tests/ah-load-balancer-test.nix=: a request
+  through the load balancer to a backend that answers with its own
+  =Content-Security-Policy= gets exactly that one policy back, and no
+  =X-Content-Security-Policy=; a backend answering without one gets none
+  from the proxy (the control). Today the response carries
+  =X-Content-Security-Policy: default-src 'self'=. No test was committed: it
+  is a NixOS VM test, and the framework has no expected-failure marker.

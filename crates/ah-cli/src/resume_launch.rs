@@ -113,9 +113,7 @@ fn launch_sandbox_with(command: &clap::Command, args: &[String]) -> Result<Optio
         .flatten()
         .map(|values| values.cloned().collect())
         .unwrap_or_default();
-    Ok(common
-        .launches_sandboxed(agent, &extra_args)
-        .then(|| common.sandbox_type.clone()))
+    Ok(common.requested_sandbox_profile(agent, &extra_args))
 }
 
 /// [`resume_args`] against `command`, the `ah` command definition.

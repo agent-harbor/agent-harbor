@@ -1308,7 +1308,7 @@
    :END:
 
    Create Windows installers (NSIS .exe and MSI) that include CLI tools.
-   This milestone is tracked in detail in [[file:Windows.Release.status.md][Windows.Release.status.md]].
+   Current release validation is tracked in the [[file:2026-11-23-Version-0.7.0-Release.milestones.org][0.7.0 release plan]]. The [[file:../docs/archive/milestone-status/Windows.Release.md][Windows release archive]] preserves the original checklist.
 
    *Addresses:* REQ-IM8
 
@@ -1328,7 +1328,7 @@
       status: pending
 
 *** Implementation Details
-    See [[file:Windows.Release.status.md][Windows.Release.status.md]] for detailed implementation plan covering:
+    The [[file:../docs/archive/milestone-status/Windows.Release.md][Windows release archive]] records the original implementation plan covering:
     - Development environment setup (PowerShell + winget/choco)
     - Cross-compilation from Linux/macOS vs native Windows builds
     - WinFsp integration for AgentHarborFS
@@ -1340,7 +1340,7 @@
     - Code signing: Requires EV certificate or cloud HSM for SmartScreen reputation
 
 *** Key Source Files
-    - milestones/Windows.Release.status.md - Detailed Windows release plan
+    - docs/archive/milestone-status/Windows.Release.md - Detailed Windows release plan
 
 ** M13: Linux Package Split
    :PROPERTIES:
@@ -3002,6 +3002,9 @@
      - [ ] Create ~scripts/verify-package-deps.sh~ that extracts a .deb/.rpm and checks all binaries
      - [ ] Verify no ~/nix/store~ in ~ldd~ output for every ELF binary in the package
      - [ ] Integrate into CI as a gate before publishing packages
+     - [ ] Build =agentharborfs-daemon= and =libagentharborfs_interpose_shim.so= against a glibc sysroot no newer than the floor of metacraft-dev-guidelines =policies/linux-binary-compatibility.md= (glibc 2.31; [[file:../specs/Packaging.md][Packaging.md]] § 3, § Supported Linux systems). Today they link the Nix glibc and need 2.39 (M16's analysis).
+     - [ ] The release reads the =GLIBC_*= symbol versions every dynamically linked ELF in the portable tarball requires (=objdump -T=) and fails when one is newer than the floor.
+     - [ ] The release runs =ah=, =agentharborfs-daemon= and a command under the interpose shim on Ubuntu 20.04, not only =--version= on a current Ubuntu.
 
 **** CI Integration
      - [ ] Run macOS bundle dependency check after bundle assembly, before DMG creation
@@ -3072,6 +3075,15 @@
     - test_name: verify_tarball_all_binaries_no_nix_deps
       file: scripts/verify-package-deps.sh
       description: Extract portable tarball, ldd every ELF binary, assert no /nix/store
+      status: pending
+
+    - test_name: verify_portable_tarball_glibc_symbols_within_floor
+      file: scripts/verify-package-deps.sh
+      description: Extract the portable tarball; every dynamically linked ELF requires no =GLIBC_*= version newer than 2.31. Control: a fixture ELF requiring =GLIBC_2.34= is refused.
+      status: pending
+
+    - test_name: verify_portable_tarball_runs_on_the_floor_distribution
+      description: On Ubuntu 20.04, =ah --version= runs, =agentharborfs-daemon= starts, and a command runs under the interpose shim.
       status: pending
 
     - test_name: verify_musl_binaries_static

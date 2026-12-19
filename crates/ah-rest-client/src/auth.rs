@@ -8,6 +8,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 /// The `Authorization` scheme of [`AuthMethod::RecordingUpload`].
 pub const RECORDING_UPLOAD_SCHEME: &str = "AhRecordingToken";
 
+/// The `Authorization` scheme of [`AuthMethod::SessionToken`].
+pub const SESSION_TOKEN_SCHEME: &str = "AhSessionToken";
+
 /// Renews a client's credential after the server refused it.
 ///
 /// A [`crate::RestClient`] configured with one
@@ -44,6 +47,11 @@ pub enum AuthMethod {
     /// session it names accept it. It has a scheme of its own so it can never
     /// be mistaken for, or replayed as, a user's bearer session.
     RecordingUpload(String),
+    /// A launched session's own capability token
+    /// (`Authorization: AhSessionToken <token>`, `AH_SESSION_TOKEN`): the
+    /// session sending a message as itself to the daemon that launched it
+    /// (ANC-AREQ7).
+    SessionToken(String),
     /// No authentication
     #[default]
     None,
@@ -63,6 +71,9 @@ impl std::fmt::Debug for AuthMethod {
             AuthMethod::RecordingUpload(_) => {
                 f.debug_tuple("RecordingUpload").field(&"[REDACTED]").finish()
             }
+            AuthMethod::SessionToken(_) => {
+                f.debug_tuple("SessionToken").field(&"[REDACTED]").finish()
+            }
             AuthMethod::None => f.write_str("None"),
         }
     }
@@ -78,6 +89,7 @@ impl AuthMethod {
             AuthMethod::ApiKey(token) => format!("ApiKey {token}"),
             AuthMethod::Bearer(token) => format!("Bearer {token}"),
             AuthMethod::RecordingUpload(token) => format!("{RECORDING_UPLOAD_SCHEME} {token}"),
+            AuthMethod::SessionToken(token) => format!("{SESSION_TOKEN_SCHEME} {token}"),
             AuthMethod::None => return Ok(()),
         };
         headers.insert(

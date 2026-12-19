@@ -128,14 +128,15 @@ use futures::future::BoxFuture;
 
 use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
 use super::selection::{
-    AccountLoad, BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
-    SelectionSettings, candidate_order_admitted, candidate_order_explained, replay_bound,
+    AccountLoad, BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, ObservationTime, OrderInputs,
+    ResponseObservationContext, SelectionReason, SelectionSettings, candidate_order_admitted,
+    candidate_order_explained, replay_bound,
 };
 use super::switch_coordinator::{PassOnCause, SwitchReason};
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
 use crate::mitm::{
     LocalAnswer, MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders,
-    UpstreamRefusal, UpstreamRequestHooks,
+    UpstreamRefusal, UpstreamRequestHooks, UpstreamResponseContext,
 };
 use crate::rate_limit_wait::RateLimitWaitPolicy;
 use crate::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE;
@@ -367,6 +368,9 @@ pub struct UpstreamCredential {
     /// gateway serves the OpenAI-compatible, Anthropic and Gemini protocols
     /// on one host, each with its own header.
     mirror_request_header: bool,
+    /// For a Google login, the scopes Google granted it as its last refresh
+    /// answer named them ([`ah_credentials::google_login::GoogleAccess::granted_scopes`]).
+    google_scopes: Option<String>,
 }
 
 /// The credential headers OpenCode's gateway takes, in the protocols that
@@ -449,6 +453,7 @@ impl GoogleBinding {
         })?;
         let agent = self.login.agent();
         let mut credential = google_credential(&self.account, agent, &access.access_token)?;
+        credential.google_scopes = access.granted_scopes.clone();
         credential.refreshed = Some(Refreshed::Google(self.clone()));
         credential.placeholder = PlaceholderDescriptor::google_login(agent);
         Ok((credential, access.generation))
@@ -509,7 +514,8 @@ fn is_cursor_exchange(origin_host: &str, method: &str, path: &str) -> bool {
 pub const DEVICE_API_KEY_REFUSED: &str = "remote_proxy_device_api_key_refused";
 
 /// The hosts an agy Google access token is presented to: agy's own Cloud
-/// Code frontends (its backend-serviced production hosts), and agy's
+/// Code frontends and its cloud Remote Agents host `aicode.googleapis.com`
+/// (its backend-serviced production hosts; RLP-AREQ9), and agy's
 /// identity host ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) for the
 /// identity requests [`is_identity_request`] admits, never another Google
 /// API.
@@ -621,6 +627,7 @@ fn google_credential(
         refreshed: None,
         placeholder: None,
         mirror_request_header: false,
+        google_scopes: None,
     })
 }
 
@@ -674,6 +681,7 @@ impl UpstreamCredential {
             refreshed: None,
             placeholder: None,
             mirror_request_header: audience == CredentialAudience::OpenCodeGateway,
+            google_scopes: None,
         })
     }
 
@@ -756,6 +764,30 @@ impl UpstreamCredential {
             }
             None => {}
         }
+    }
+
+    /// The refusal of a request to `host` that this Google login's granted
+    /// scopes cannot serve: agy's Remote Agents host needs
+    /// [`ah_credentials::google_login::AGY_AICODE_SCOPE`] (RLP-AREQ9). `None`
+    /// when the scopes are unknown (no refresh has named them yet) or
+    /// suffice; Google then decides.
+    pub fn missing_google_scope(&self, host: &str) -> Option<InjectionError> {
+        use ah_credentials::google_login::AGY_AICODE_SCOPE;
+        let granted = self.google_scopes.as_deref()?;
+        let host = crate::mitm::normalize_host(host);
+        if host != ah_domain_types::REMOTE_PROXY_AGY_AICODE_HOST
+            || granted.split_whitespace().any(|scope| scope == AGY_AICODE_SCOPE)
+        {
+            return None;
+        }
+        Some(InjectionError::GoogleScopeMissing {
+            account: self.account_name.clone(),
+            message: ah_credentials::google_login::scope_missing_message(
+                self.agent,
+                &self.account_name,
+                AGY_AICODE_SCOPE,
+            ),
+        })
     }
 
     /// The registry account the credential belongs to.
@@ -1020,6 +1052,16 @@ pub enum InjectionError {
         /// Names the account, the reason and the fix.
         message: String,
     },
+    /// A Google login's granted scopes lack one the requested host needs
+    /// (agy's Remote Agents need `auth/aicode`; RLP-AREQ9). The login keeps
+    /// serving its other hosts.
+    #[error("{message}")]
+    GoogleScopeMissing {
+        /// The account name.
+        account: String,
+        /// Names the account, the scope and the fix.
+        message: String,
+    },
     /// A Google login cannot be refreshed now; retry later.
     #[error("{message}")]
     GoogleRefreshUnavailable {
@@ -1220,6 +1262,10 @@ impl InjectionError {
             | Self::CursorKeyRejected { .. }
             | Self::CursorLoginExpired { .. }
             | Self::CredentialStoreUnavailable => 502,
+            // The provider granted the login less than the host needs: the
+            // fix is a new login, as for a rejected refresh, but the request
+            // itself is refused (`403`), not failed upstream.
+            Self::GoogleScopeMissing { .. } => 403,
             // Every final kind is matched above; the arm keeps the mapping
             // exhaustive if a variant is added without a classification.
             _ => 502,
@@ -1322,6 +1368,7 @@ impl InjectionError {
             Self::HeldTrustedDeviceRequired { .. } => ah_credentials::held::TRUSTED_DEVICE_REQUIRED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
             Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
+            Self::GoogleScopeMissing { .. } => ah_credentials::google_login::SCOPE_MISSING,
             Self::GoogleRefreshUnavailable { .. } => {
                 ah_credentials::google_login::REFRESH_UNAVAILABLE
             }
@@ -1375,6 +1422,10 @@ pub struct SelectionRequest {
     /// The proxy's record of the agent conversation the session continues
     /// (`continues_native_session`, decision Q119).
     pub native_session_affinity: Option<String>,
+    /// The affinity record of the parent a fork child names in
+    /// `forked_from` (ABG-M1): a new session on that account, never a
+    /// continuing one.
+    pub forked_from_affinity: Option<String>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<String>,
     /// The session's portable repository LLM policy.
@@ -1412,6 +1463,7 @@ impl SelectionRequest {
             session_affinity: None,
             session_affinity_live: false,
             native_session_affinity: None,
+            forked_from_affinity: None,
             associated_account: None,
             policy: None,
             live: super::selection::LiveBindings::new(),
@@ -2010,10 +2062,10 @@ impl RegistryCredentialSource {
         let settings = self.selection_settings();
         let rotation = ah_credentials::load_rotation_state(&config).await.unwrap_or_default();
         let now = chrono::Utc::now();
-        let snapshots = book.snapshots();
         // What every other device knows (decision Q86): the custodian's sync
         // leaves the merged windows and load reports in the store.
         let view = read_view(&config, now);
+        let snapshots = book.snapshots_with_view(view.as_ref());
         // Limits and load are per account, whichever agent's session met them
         // or runs on it (decision Q39: the provider meters the account), and
         // whichever device's credential of it met them (Q86).
@@ -2095,6 +2147,7 @@ impl RegistryCredentialSource {
             session_affinity: request.session_affinity.as_deref(),
             session_affinity_live: request.session_affinity_live,
             native_session_affinity: request.native_session_affinity.as_deref(),
+            forked_from_affinity: request.forked_from_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
             exclude: &exclude,
             alternates_only: request.alternates_only,
@@ -2653,6 +2706,7 @@ fn endpoint_key_credential(
         refreshed: None,
         placeholder: Some(placeholder),
         mirror_request_header: false,
+        google_scopes: None,
     }))
 }
 
@@ -2869,11 +2923,19 @@ pub(crate) fn remote_limit_action(
 }
 
 /// Until when (Unix ms) `name` of `agent` is held back at `now`: by this
-/// proxy's own book, or by a window the limit view shows limited with a
-/// reset still to come (another device's credential of the account met the
-/// limit; Q86). A reset time is a fact about the provider, so such a window
-/// holds however old the view is, except where the book has a later reading
-/// of the same window that does not hold (the later observation wins).
+/// proxy's own book, or by an account-wide plan window the limit view shows
+/// limited with a reset still to come (another device's credential of the
+/// account met the limit; Q86).
+///
+/// Precedence is symmetric per `(window_kind, "")`: for each account-wide plan
+/// window, whichever source (`LimitBook` or `LimitView`) has the strictly later
+/// observation timestamp wins — so a newer `LimitView` `ok`/`warning` reading
+/// clears a stale local per-window hold just as a newer local `allowed` reading
+/// overrides a stale `LimitView` limit, and a newer reading with an earlier
+/// reset supersedes the older reset timestamp. Non-plan (`overage`) and
+/// model-scoped (`!scope.is_empty()`) windows are ignored. Windowless local
+/// holds (`HoldKey::Windowless`) have no window key in `LimitView` and stand
+/// until they expire or a newer local inference `2xx` clears them.
 pub(crate) fn account_limited_until(
     view: Option<&ah_credentials::account_limits::view::LimitView>,
     book: &LimitBook,
@@ -2883,23 +2945,92 @@ pub(crate) fn account_limited_until(
 ) -> Option<i64> {
     let now_ms = now.timestamp_millis();
     let account_id = ah_account_limits::account_id(agent, name);
-    let from_view = view.and_then(|view| {
-        view.limiting_windows(&account_id, now_ms)
-            .filter(|window| {
-                match book.window_reading(&account_id, &window.window_kind, &window.scope, now_ms) {
-                    Some((observed_at_ms, holds)) => {
-                        holds || observed_at_ms <= window.observed_at_ms
+
+    let mut view_by_kind: std::collections::HashMap<
+        ah_account_limits::WindowKind,
+        &ah_credentials::account_limits::view::ViewWindow,
+    > = std::collections::HashMap::new();
+    if let Some(view) = view {
+        for window in view.windows.iter().filter(|w| w.account_id == account_id) {
+            if !window.scope.is_empty() {
+                continue;
+            }
+            let Ok(kind) = ah_account_limits::WindowKind::parse(&window.window_kind) else {
+                continue;
+            };
+            if kind == ah_account_limits::WindowKind::Overage {
+                continue;
+            }
+            view_by_kind
+                .entry(kind)
+                .and_modify(|existing| {
+                    if window.observed_at_ms > existing.observed_at_ms {
+                        *existing = window;
                     }
-                    None => true,
-                }
-            })
-            .filter_map(|window| window.reset_at_ms)
-            .max()
-    });
-    match (book.limited_until(agent, name, now_ms), from_view) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
+                })
+                .or_insert(window);
+        }
     }
+
+    // Reconcile every account-wide plan window in a single unified pass so one
+    // consistent observation timestamp decides between `LimitBook` and
+    // `LimitView` (preventing both sides from mutually suppressing each other).
+    let local_state = book.account_plan_window_states(agent, name, now_ms);
+    let mut max_until = local_state.windowless_until_ms;
+    let mut consider = |until: i64| {
+        if until > now_ms {
+            max_until = Some(max_until.map_or(until, |current| current.max(until)));
+        }
+    };
+
+    let mut kinds: std::collections::HashSet<ah_account_limits::WindowKind> =
+        local_state.plan_windows.keys().copied().collect();
+    kinds.extend(view_by_kind.keys().copied());
+
+    for kind in kinds {
+        match (local_state.plan_windows.get(&kind), view_by_kind.get(&kind)) {
+            (Some(state), None) => {
+                if let Some(until) = state.hold_until_ms {
+                    consider(until);
+                }
+            }
+            (None, Some(vw)) => {
+                if vw.limits_at(now_ms) {
+                    if let Some(reset_ms) = vw.reset_at_ms {
+                        consider(reset_ms);
+                    }
+                }
+            }
+            (Some(state), Some(vw)) => {
+                if vw.observed_at_ms > state.observed_at_ms {
+                    // LimitView is strictly newer: view decides this window.
+                    if vw.limits_at(now_ms) {
+                        if let Some(reset_ms) = vw.reset_at_ms {
+                            consider(reset_ms);
+                        }
+                    }
+                } else if state.observed_at_ms > vw.observed_at_ms {
+                    // LimitBook is strictly newer: book decides this window.
+                    if let Some(until) = state.hold_until_ms {
+                        consider(until);
+                    }
+                } else {
+                    // Exact timestamp tie: keep whichever side holds.
+                    if let Some(until) = state.hold_until_ms {
+                        consider(until);
+                    }
+                    if vw.limits_at(now_ms) {
+                        if let Some(reset_ms) = vw.reset_at_ms {
+                            consider(reset_ms);
+                        }
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    max_until
 }
 
 /// Add to `live` (the proxy's own live load of `candidates`, by name) the
@@ -3181,9 +3312,10 @@ pub(crate) struct RemoteAccounts {
 
 impl RemoteAccounts {
     /// Choose the account of a new capture session for `request` (decision
-    /// Q34's order, amended by Q119: named, the proxy's affinity record for
-    /// the AH session, its record of the agent conversation the launch
-    /// continues, the device's hint, selection).
+    /// Q34's order, amended by Q119 and ABG-M1: named, the proxy's affinity
+    /// record for the AH session, its record of the agent conversation the
+    /// launch continues, the affinity record of the parent a fork child
+    /// names in `forked_from`, the device's hint, selection).
     pub(crate) async fn select_for(
         &self,
         request: &CaptureSessionRequest,
@@ -3206,6 +3338,10 @@ impl RemoteAccounts {
                 .continues_native_session
                 .as_deref()
                 .and_then(|conversation| self.sessions.native_affinity(agent, conversation)),
+            forked_from_affinity: request
+                .forked_from
+                .as_deref()
+                .and_then(|parent| self.sessions.affinity(agent, parent)),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
             live: self.sessions.live_bindings(now),
@@ -3304,8 +3440,8 @@ impl RemoteAccounts {
     /// it as that account's latest binding in the proxy's store
     /// (`ah_credentials::account_bindings`), where `ah credentials status` on
     /// this host reads whether the weekly reset ordering decided it, and from
-    /// which the limit reporter uploads it to the hub (milestone EWS10,
-    /// `crate::account_limits::IngestBufferSink::with_binding_store`). A store
+    /// which the limit outbox uploads it to the hub (milestone EWS10,
+    /// `crate::remote::limit_outbox::LimitObservationOutbox`). A store
     /// that cannot be written is logged and never affects the session.
     pub(crate) async fn record_binding(
         &self,
@@ -3410,8 +3546,7 @@ impl RemoteAccounts {
             )
             .await?;
         let account = selected.credential.account_name().to_string();
-        session.rebind(&account, selected.reason);
-        self.sessions.record_affinity(agent, session.ah_session_id(), &account);
+        self.sessions.rebind_session(session, &account, selected.reason);
         Ok(selected.credential)
     }
 
@@ -3510,8 +3645,8 @@ impl RemoteAccounts {
     /// Q37), counted by the switch coordinator (`specs/Remote-LLM-Proxy.md`
     /// § Switching counters).
     fn rebind(&self, session: &CaptureSession, to: &str, from: &str, reason: SwitchReason) {
-        session.rebind(to, SelectionReason::Switched);
-        self.sessions.record_affinity(session.agent(), session.ah_session_id(), to);
+        // The affinity record first, `session.json` after (ABG-M1).
+        self.sessions.rebind_session(session, to, SelectionReason::Switched);
         self.coordinator.record_switch(session.agent(), reason);
         session.record_event(&AccountEventLine {
             at: chrono::Utc::now(),
@@ -4024,6 +4159,12 @@ impl ConnectionInjection {
                 host: origin_host.to_string(),
             }));
         }
+        // RLP-AREQ9: a Google login known to lack the host's scope is refused
+        // here with the fix, rather than forwarded to a refusal agy answers
+        // by signing its placeholder login out.
+        if let Some(error) = credential.missing_google_scope(origin_host) {
+            return Err(self.refusal(&error));
+        }
         // ACS-M2, read at every request so that an edit of the proxy host's
         // configuration applies to open tunnels too. Under `substitution =
         // "recorded"` every request the proxy presents a credential in is a
@@ -4406,7 +4547,7 @@ impl ConnectionInjection {
     /// ([`remote_limit_action`]); every `429` passed on is counted by cause.
     async fn decide_replay(
         &self,
-        status: u16,
+        ctx: UpstreamResponseContext<'_>,
         headers: &[(String, String)],
         body: &[u8],
         history: &mut ReplayHistory,
@@ -4414,6 +4555,7 @@ impl ConnectionInjection {
         use crate::proxy::{RateLimitDecision, WaitOutCause, decide_rate_limit_action};
         use ah_credentials::UpstreamFault;
         use ah_credentials::account_health::HealthTransition;
+        let status = ctx.status;
         // The account this attempt was sent on: a detour's, else the
         // connection's.
         let credential = self.attempt_credential(history.detour.as_deref());
@@ -4422,7 +4564,11 @@ impl ConnectionInjection {
         let account_agent = credential.agent();
         let account = credential.account_name().to_string();
         history.note(&account);
-        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let started_at =
+            ObservationTime::from_parts(ctx.started_at_ms, Some(ctx.started_at_instant));
+        let recorded_at =
+            ObservationTime::from_parts(ctx.observed_at_ms, Some(ctx.observed_at_instant));
+        let now_ms = u64::try_from(recorded_at.timestamp_ms).unwrap_or(0);
         // Decision Q95: every provider 401 to the account's credential is
         // evidence about the account's health, recorded before anything else
         // decides (the Q21 pass-on below included). A 401 the proxy answers
@@ -4483,9 +4629,14 @@ impl ConnectionInjection {
             now_ms as i64 + i64::try_from(BACKOFF_WITHOUT_RESET.as_millis()).unwrap_or(i64::MAX);
         match &fault {
             UpstreamFault::TimeBoundedLimit(reset) => {
-                self.accounts
-                    .book
-                    .mark_limited(account_agent, &account, reset.reset_at_ms as i64);
+                self.accounts.book.mark_time_bounded_limit(
+                    account_agent,
+                    &account,
+                    reset,
+                    headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+                    started_at,
+                    recorded_at,
+                );
                 // OBS-AREQ17 item 4: a limit entered with this answer (the
                 // repeats while it holds enter nothing).
                 let window = reset.limiting_window().map(super::selection::limit_event_window_of);
@@ -4511,7 +4662,13 @@ impl ConnectionInjection {
             // An account-level 403 (suspended, out of credit) names its cause
             // in the body: held back as before.
             UpstreamFault::LimitWithoutReset => {
-                self.accounts.book.mark_limited(account_agent, &account, backoff_until);
+                self.accounts.book.mark_windowless_limited_for_request(
+                    account_agent,
+                    &account,
+                    backoff_until,
+                    started_at,
+                    recorded_at,
+                );
                 // OBS-AREQ17 item 4: a limit that names no window.
                 if let Some(label) = self.accounts.book.limit_entry_of_answer(
                     account_agent,
@@ -4527,7 +4684,13 @@ impl ConnectionInjection {
             }
             // An account fault, not a limit: held back, not a limit event.
             UpstreamFault::AuthFailure { .. } => {
-                self.accounts.book.mark_limited(account_agent, &account, backoff_until);
+                self.accounts.book.mark_windowless_limited_for_request(
+                    account_agent,
+                    &account,
+                    backoff_until,
+                    started_at,
+                    recorded_at,
+                );
             }
             UpstreamFault::Overload { .. } | UpstreamFault::Other => {
                 // Passed on untouched; a 429 among them is still counted
@@ -4749,6 +4912,20 @@ impl UpstreamRequestHooks for ConnectionInjection {
         }
     }
 
+    /// RLP-AREQ9: a gRPC request is streamed unless its path is one the
+    /// allowlist decides by the body ([`super::path_policy::rpc_reads_body`]).
+    /// Nothing else this connection does before forwarding reads the body:
+    /// the cursor exchange and the identity rule ([`Self::answer_locally`])
+    /// decide by method, path and headers; switch adoption
+    /// ([`Self::observe_agent_request`]) ignores a request whose body it
+    /// cannot fingerprint, and the in-flight context hold keeps only JSON
+    /// bodies. A streamed request is not replayed on a `401`, `403` or `429`
+    /// ([`Self::replays_on`]): its answer is passed on, and its status still
+    /// observed.
+    fn streams_request_body(&self, origin_host: &str, _method: &str, path: &str) -> bool {
+        !super::path_policy::rpc_reads_body(origin_host, path)
+    }
+
     /// Decision Q42: a request outside its host's allowlist
     /// ([`super::path_policy`]) is refused before any credential is looked
     /// up. The identity host keeps its own, stricter rule
@@ -4904,14 +5081,12 @@ impl UpstreamRequestHooks for ConnectionInjection {
 
     fn observe_upstream_response(
         &self,
-        _origin_host: &str,
-        status: u16,
+        ctx: UpstreamResponseContext<'_>,
         headers: &[(String, String)],
-        detour: Option<&str>,
     ) {
         // Recorded under the account's own agent: its limits are the
         // account's, whichever agent's session met them (decision Q39).
-        let credential = self.attempt_credential(detour);
+        let credential = self.attempt_credential(ctx.detour);
         let account = credential.account_name().to_string();
         // RUM-AREQ4: the API-key rate-limit headroom the response reports.
         self.accounts.usage_metrics.observe_rate_limits(
@@ -4920,12 +5095,20 @@ impl UpstreamRequestHooks for ConnectionInjection {
             headers,
             chrono::Utc::now(),
         );
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let observations = self.accounts.book.observe_headers(
+        let observed_at =
+            ObservationTime::from_parts(ctx.observed_at_ms, Some(ctx.observed_at_instant));
+        let started_at =
+            ObservationTime::from_parts(ctx.started_at_ms, Some(ctx.started_at_instant));
+        let observations = self.accounts.book.observe_response(
             credential.agent(),
             &account,
+            ResponseObservationContext {
+                status: ctx.status,
+                is_inference: ctx.is_inference,
+                started_at,
+                observed_at,
+            },
             headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-            now_ms,
         );
         // OBS-AREQ17 item 4: the windows this response shows entering a limit.
         // The hook is synchronous, so the sessions live at this instant are
@@ -4934,10 +5117,14 @@ impl UpstreamRequestHooks for ConnectionInjection {
             credential.agent(),
             &account,
             &observations,
-            now_ms,
+            observed_at.timestamp_ms,
         ) {
-            let entry =
-                self.accounts.limit_entry(credential.agent(), &account, label, detour.is_some());
+            let entry = self.accounts.limit_entry(
+                credential.agent(),
+                &account,
+                label,
+                ctx.detour.is_some(),
+            );
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => {
                     runtime.spawn(entry.count());
@@ -4952,10 +5139,10 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // Sink (c), milestone AL17: every proxied response's windows reach
         // the server, except those of a response that refused the
         // credential (AL-INVALID-FIX), as on every other sink.
-        if !crate::account_limits::response_refuses_credential(status) {
+        if !crate::account_limits::response_refuses_credential(ctx.status) {
             self.accounts.book.report(observations);
         }
-        if status < 400 {
+        if ctx.status < 400 {
             let held = self.holding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
             if let Some(held) = held {
                 self.session.record_event(&self.event(
@@ -4974,12 +5161,12 @@ impl UpstreamRequestHooks for ConnectionInjection {
     fn replay_decision<'a>(
         &'a self,
         _origin_host: &'a str,
-        status: u16,
+        ctx: UpstreamResponseContext<'a>,
         headers: &'a [(String, String)],
         body: &'a [u8],
         history: &'a mut ReplayHistory,
     ) -> BoxFuture<'a, ReplayDecision> {
-        Box::pin(self.decide_replay(status, headers, body, history))
+        Box::pin(self.decide_replay(ctx, headers, body, history))
     }
 
     /// A replayed or detoured fault answer is an upstream response of the
@@ -5005,10 +5192,13 @@ impl UpstreamRequestHooks for ConnectionInjection {
 
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
-    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>, login_rejected: bool) {
         self.accounts.traffic.record_exchange(capture);
-        self.session
-            .record_exchange(capture, self.attempt_credential(detour).account_name());
+        self.session.record_exchange(
+            capture,
+            self.attempt_credential(detour).account_name(),
+            login_rejected,
+        );
     }
 
     /// LRC-AREQ1: the request's usage record, with no body, for the hub to
@@ -5024,7 +5214,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
         self.record_cold_cache(capture, request_body, response_body, detour);
         // A proxy-made answer (a switch's local answer) is not an upstream
         // response: the fault it replaced was counted by the replay loop.
+        // MAS-AREQ10: an inference request the provider answered (not a
+        // proxy-made answer) moves the session's live-load clock; nothing
+        // else does (a bind, an auth answer, a local refusal).
         if !capture.local_answer {
+            self.session.note_inference_at(chrono::Utc::now());
             self.record_usage_metrics(
                 capture.origin_host.as_str(),
                 &capture.path,
@@ -5506,6 +5700,392 @@ mod tests {
         );
     }
 
+    /// Symmetric Q86 reconciliation between `LimitView` and `LimitBook`:
+    /// - A strictly newer `LimitView` `ok` reading clears a stale local
+    ///   per-window hold (and updates `snapshots_with_view` so selection
+    ///   agrees).
+    /// - Equal or older `LimitView` timestamps do NOT clear a local hold.
+    /// - A strictly newer `LimitView` `limited` reading supersedes an older
+    ///   local hold's reset (including shortening it); conversely, a strictly
+    ///   newer local `limited` reading supersedes a stale `LimitView` reset.
+    /// - Partial multi-window recovery across `LimitBook` and `LimitView`
+    ///   keeps the still-limited window and shortens to it.
+    /// - Non-plan (`overage`) and model-scoped (`!scope.is_empty()`) `LimitView`
+    ///   windows never hold the account.
+    /// - Windowless local holds are unaffected by `LimitView` window rows.
+    /// - Q95 `AccountHealthMonitor::is_unhealthy` and agent namespaces remain
+    ///   isolated.
+    #[test]
+    fn account_limited_until_reconciles_limit_view_and_limit_book_symmetrically() {
+        use ah_account_limits::WindowKind;
+        use ah_credentials::account_limits::view::{LimitView, ViewWindow};
+
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let now_ms = now.timestamp_millis();
+        let five_h_ms = now_ms + 5 * 3600 * 1000;
+        let one_day_ms = now_ms + 86_400 * 1000;
+        let three_day_ms = now_ms + 3 * 86_400 * 1000;
+
+        let vw = |agent: &str,
+                  account: &str,
+                  kind: &str,
+                  scope: &str,
+                  status: &str,
+                  reset_at_ms: Option<i64>,
+                  observed_at_ms: i64| ViewWindow {
+            account_id: format!("{agent}:{account}"),
+            window_kind: kind.into(),
+            scope: scope.into(),
+            status: status.into(),
+            used_percent: Some(if status == "limited" { 100.0 } else { 15.0 }),
+            reset_at_ms,
+            observed_at_ms,
+            device_id: "peer-host".into(),
+        };
+
+        let book = LimitBook::default();
+        let t_old = now_ms - 60_000;
+        let t_new = now_ms - 10_000;
+
+        // 1. Local 5h hold cleared by strictly newer LimitView `ok`.
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "cleared-by-view",
+            WindowKind::Rolling5h,
+            five_h_ms,
+            ObservationTime::from_ms(t_old),
+        );
+        // Also populate book.windows with the stale limited reading so we
+        // verify snapshots_with_view reconciles it too.
+        let five_h_s = (five_h_ms / 1000).to_string();
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "cleared-by-view",
+            [
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                ("anthropic-ratelimit-unified-5h-reset", five_h_s.as_str()),
+            ],
+            t_old,
+        );
+
+        // 2. Exact boundary: LimitView `ok` at same timestamp does NOT clear.
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "boundary",
+            WindowKind::Rolling5h,
+            five_h_ms,
+            ObservationTime::from_ms(t_old),
+        );
+
+        // 3. Partial recovery via LimitView: book holds 5h + 7d; view clears 7d.
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "partial",
+            WindowKind::Rolling5h,
+            five_h_ms,
+            ObservationTime::from_ms(t_old),
+        );
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "partial",
+            WindowKind::Weekly,
+            three_day_ms,
+            ObservationTime::from_ms(t_old),
+        );
+
+        // 4. Newer LimitView `limited` with earlier reset shortens local 7d hold.
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "shortened-by-view",
+            WindowKind::Weekly,
+            three_day_ms,
+            ObservationTime::from_ms(t_old),
+        );
+
+        // 5. Newer local `limited` with earlier reset supersedes stale LimitView 7d.
+        let one_day_s = (one_day_ms / 1000).to_string();
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "shortened-by-book",
+            [
+                ("anthropic-ratelimit-unified-7d-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d-reset", one_day_s.as_str()),
+            ],
+            t_new,
+        );
+
+        // 6. Windowless local hold stays held even when LimitView says 5h ok.
+        book.mark_windowless_limited(
+            AgentSoftware::Claude,
+            "windowless",
+            now_ms + 300_000,
+            ObservationTime::from_ms(t_old),
+        );
+
+        // 7. Unhealthy account whose quota hold is cleared by LimitView stays unhealthy.
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "unhealthy",
+            WindowKind::Rolling5h,
+            five_h_ms,
+            ObservationTime::from_ms(t_old),
+        );
+        book.health().record_organization_refusal(
+            AgentSoftware::Claude,
+            "unhealthy",
+            &ah_credentials::account_health::HealthSettings::default(),
+        );
+
+        // 8. Namespace isolation: codex:cleared-by-view stays held.
+        book.mark_window_limited(
+            AgentSoftware::Codex,
+            "cleared-by-view",
+            WindowKind::Rolling5h,
+            five_h_ms,
+            ObservationTime::from_ms(t_old),
+        );
+
+        let mut view = LimitView::new(now);
+        view.windows = vec![
+            vw(
+                "claude",
+                "cleared-by-view",
+                "rolling_5h",
+                "",
+                "ok",
+                Some(five_h_ms),
+                t_new,
+            ),
+            vw(
+                "claude",
+                "boundary",
+                "rolling_5h",
+                "",
+                "ok",
+                Some(five_h_ms),
+                t_old,
+            ),
+            vw(
+                "claude",
+                "partial",
+                "weekly",
+                "",
+                "ok",
+                Some(three_day_ms),
+                t_new,
+            ),
+            vw(
+                "claude",
+                "shortened-by-view",
+                "weekly",
+                "",
+                "limited",
+                Some(one_day_ms),
+                t_new,
+            ),
+            vw(
+                "claude",
+                "shortened-by-book",
+                "weekly",
+                "",
+                "limited",
+                Some(three_day_ms),
+                t_old,
+            ),
+            vw(
+                "claude",
+                "windowless",
+                "rolling_5h",
+                "",
+                "ok",
+                Some(five_h_ms),
+                t_new,
+            ),
+            vw(
+                "claude",
+                "unhealthy",
+                "rolling_5h",
+                "",
+                "ok",
+                Some(five_h_ms),
+                t_new,
+            ),
+            // Non-plan overage + model-scoped windows in LimitView must be ignored.
+            vw(
+                "claude",
+                "non-plan-only",
+                "overage",
+                "",
+                "limited",
+                Some(three_day_ms),
+                t_new,
+            ),
+            vw(
+                "claude",
+                "non-plan-only",
+                "weekly",
+                "opus",
+                "limited",
+                Some(three_day_ms),
+                t_new,
+            ),
+        ];
+
+        let until = |agent: AgentSoftware, name: &str| {
+            account_limited_until(Some(&view), &book, agent, name, now)
+        };
+        assert_eq!(
+            until(AgentSoftware::Claude, "cleared-by-view"),
+            None,
+            "strictly newer LimitView ok clears stale local window hold"
+        );
+        // Verify snapshots_with_view also reflects the LimitView clearing.
+        let cleared_acct =
+            ah_credentials::Account::new("cleared-by-view".into(), AgentSoftware::Claude);
+        let merged_limits = ah_credentials::LimitSnapshotSource::account_limits(
+            &book.snapshots_with_view(Some(&view)),
+            &cleared_acct,
+        );
+        assert_eq!(
+            merged_limits.limited_until(now),
+            None,
+            "snapshots_with_view must agree with account_limited_until"
+        );
+
+        assert_eq!(
+            until(AgentSoftware::Claude, "boundary"),
+            Some(five_h_ms),
+            "equal-timestamp LimitView ok must not clear local hold"
+        );
+        assert_eq!(
+            until(AgentSoftware::Claude, "partial"),
+            Some(five_h_ms),
+            "LimitView clearing weekly shortens hold to local 5h window"
+        );
+        assert_eq!(
+            until(AgentSoftware::Claude, "shortened-by-view"),
+            Some(one_day_ms),
+            "newer LimitView limited with earlier reset supersedes older local hold"
+        );
+        assert_eq!(
+            until(AgentSoftware::Claude, "shortened-by-book"),
+            Some(one_day_ms),
+            "newer local limited with earlier reset supersedes older LimitView hold"
+        );
+        assert_eq!(
+            until(AgentSoftware::Claude, "windowless"),
+            Some(now_ms + 300_000),
+            "LimitView window rows do not clear windowless holds"
+        );
+        assert_eq!(
+            until(AgentSoftware::Claude, "non-plan-only"),
+            None,
+            "overage and model-scoped LimitView rows must not hold account"
+        );
+        assert_eq!(
+            until(AgentSoftware::Claude, "unhealthy"),
+            None,
+            "quota hold cleared by LimitView"
+        );
+        assert!(
+            book.is_unhealthy(AgentSoftware::Claude, "unhealthy"),
+            "Q95 unhealthy state stays independent of quota clearing"
+        );
+        assert_eq!(
+            until(AgentSoftware::Codex, "cleared-by-view"),
+            Some(five_h_ms),
+            "agent namespaces remain isolated"
+        );
+    }
+
+    /// Unified single-pass reconciliation + `snapshots_with_view` edge cases:
+    /// 1. When `book` holds `weekly` (`+3d` at `t1`), later sees `weekly`
+    ///    `limited` without a reset at `t2 > t_mid > t1`, and `LimitView` has
+    ///    `weekly` `limited` (`+1d` at `t_mid`), `account_limited_until` MUST
+    ///    keep the account held rather than letting both sides suppress each
+    ///    other.
+    /// 2. When `LimitView` has a `limited` window for an account absent from
+    ///    `book.windows` (e.g. after proxy restart), `snapshots_with_view`
+    ///    synthesizes it so selection's `LimitSnapshotSource` agrees with
+    ///    `account_limited_until`.
+    #[test]
+    fn account_limited_until_and_snapshots_cover_view_only_and_resetless_limited_edge_cases() {
+        use ah_credentials::account_limits::view::{LimitView, ViewWindow};
+
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let now_ms = now.timestamp_millis();
+        let one_day_ms = now_ms + 86_400 * 1000;
+        let three_day_ms = now_ms + 3 * 86_400 * 1000;
+        let three_day_s = (three_day_ms / 1000).to_string();
+
+        let t1 = now_ms - 60_000;
+        let t_mid = now_ms - 30_000;
+        let t2 = now_ms - 10_000;
+
+        let book = LimitBook::default();
+
+        // Case 1: t1 (7d limited, reset=+3d) -> t2 (7d limited, reset=None)
+        // vs LimitView at t_mid (7d limited, reset=+1d).
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "resetless",
+            [
+                ("anthropic-ratelimit-unified-7d-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d-reset", three_day_s.as_str()),
+            ],
+            t1,
+        );
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "resetless",
+            [("anthropic-ratelimit-unified-7d-status", "rejected")],
+            t2,
+        );
+
+        let mut view = LimitView::new(now);
+        view.windows = vec![
+            ViewWindow {
+                account_id: "claude:resetless".into(),
+                window_kind: "weekly".into(),
+                scope: String::new(),
+                status: "limited".into(),
+                used_percent: Some(100.0),
+                reset_at_ms: Some(one_day_ms),
+                observed_at_ms: t_mid,
+                device_id: "peer-host".into(),
+            },
+            // Case 2: view-only limited window (absent from book.windows).
+            ViewWindow {
+                account_id: "claude:view-only".into(),
+                window_kind: "weekly".into(),
+                scope: String::new(),
+                status: "limited".into(),
+                used_percent: Some(100.0),
+                reset_at_ms: Some(three_day_ms),
+                observed_at_ms: t2,
+                device_id: "peer-host".into(),
+            },
+        ];
+
+        assert_eq!(
+            account_limited_until(Some(&view), &book, AgentSoftware::Claude, "resetless", now),
+            Some(three_day_ms),
+            "book at t2 > t_mid keeps its active hold; neither side drops the limit to None"
+        );
+
+        // Case 2: snapshots_with_view synthesizes view-only account-wide plan windows.
+        let view_only_acct =
+            ah_credentials::Account::new("view-only".into(), AgentSoftware::Claude);
+        let merged = book.snapshots_with_view(Some(&view));
+        let view_only_limits =
+            ah_credentials::LimitSnapshotSource::account_limits(&merged, &view_only_acct);
+        assert_eq!(
+            view_only_limits.limited_until(now),
+            Some(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(three_day_ms).unwrap()),
+            "snapshots_with_view must include LimitView-only limited windows"
+        );
+    }
+
     #[test]
     fn apply_drops_every_agent_credential_and_adds_the_account_headers() {
         let credential = UpstreamCredential::new(
@@ -5703,15 +6283,22 @@ mod tests {
                 "cloudcode-pa.googleapis.com",
                 "daily-cloudcode-pa.googleapis.com",
                 "businessaicode.googleapis.com",
+                "aicode.googleapis.com",
                 "www.googleapis.com",
             ],
-            "an agy Google access token goes to agy's Cloud Code hosts and its identity host"
+            "an agy Google access token goes to agy's Cloud Code hosts, its Remote Agents \
+             host (RLP-AREQ9) and its identity host"
         );
         // Decision Q48: Gemini CLI's Google login goes to its Code Assist host
         // and the identity host, never to the Gemini API its keys use.
         assert_eq!(
             google_login_hosts(AgentSoftware::Gemini),
             vec!["cloudcode-pa.googleapis.com", "www.googleapis.com"]
+        );
+        assert!(has_injection_rule("aicode.googleapis.com"));
+        assert!(
+            !google_login_hosts(AgentSoftware::Gemini).contains(&"aicode.googleapis.com"),
+            "agy's Remote Agents host is agy's own"
         );
         assert!(google_login_hosts(AgentSoftware::Codex).is_empty());
         assert_eq!(
@@ -6501,6 +7088,64 @@ mod tests {
             let again = accounts.credential_for(&session).await.expect("served again");
             assert_eq!(again.account_name(), "account-b");
             assert_eq!(accounts.coordinator.counts().switches[0].2, 1, "moved once");
+        }
+    }
+
+    /// ABG-M1 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Affinity):
+    /// the AH session's affinity record is the binding's authority. A switch
+    /// from `account-a` to `account-b` (here: `account-a` was removed) is
+    /// interrupted after its first durable write; the restarted proxy
+    /// reloads the capture session, and a reopened capture session of the
+    /// same AH session is answered from the affinity record (step 2): both
+    /// are on one account. Control: the uninterrupted switch reloads
+    /// `account-b` both ways.
+    #[tokio::test]
+    async fn a_crash_between_the_binding_writes_reloads_the_affinity_records_account() {
+        use super::super::capture::simulated_crash;
+        use crate::remote::auth::{AuthenticatedDevice, DeviceIdentity};
+        for interrupted in [true, false] {
+            let state = tempfile::tempdir().expect("state");
+            let source = table(None, Ok(vec!["account-a".into(), "account-b".into()]));
+            let (session, accounts) =
+                session_bound_to_a(state.path(), SelectionReason::Policy, source);
+            if interrupted {
+                simulated_crash::after_binding_writes(1);
+            }
+            let served =
+                accounts.credential_for(&session).await.map(|c| c.account_name().to_string());
+            simulated_crash::restart();
+            assert_eq!(
+                served.as_deref().ok(),
+                Some("account-b"),
+                "the switch served"
+            );
+            let id = session.id().to_string();
+            drop(session);
+            drop(accounts);
+
+            let restarted = CaptureSessions::open(
+                state.path(),
+                super::super::capture::CaptureSessionLimits::default(),
+            )
+            .expect("sessions");
+            let device = AuthenticatedDevice {
+                identity: DeviceIdentity {
+                    device_id: "device-a".to_string(),
+                },
+                token_sha256: "aa".to_string(),
+                capture_session_id: None,
+            };
+            let reloaded = restarted.bind(&id, &device).expect("reloaded").binding().account;
+            // What step 2 answers a new capture session of the AH session.
+            let reopened = restarted.affinity(AgentSoftware::Claude, "01J-q118");
+            assert_eq!(
+                reloaded, reopened,
+                "interrupted={interrupted}: the reloaded capture session and a reopened one \
+                 are on one account"
+            );
+            if !interrupted {
+                assert_eq!(reloaded.as_deref(), Some("account-b"));
+            }
         }
     }
 

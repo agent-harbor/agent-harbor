@@ -36,6 +36,13 @@ pub struct BalanceInputs {
     /// Running, ready and waiting work per requirement class. A class listed
     /// twice is summed.
     pub work: Vec<ClassWork>,
+    /// Whether the server has a source of ready work (it hosts a checkout of
+    /// a workspace, so the daemon's index of its milestones and issues is
+    /// there). When `false` the `ready` counts in `work` are not read: the
+    /// backlog supply is unknown (`null`, `unknown.backlog` 1, state
+    /// `unknown`), never zero ready work (Balance-Model.md, Backlog supply
+    /// `B`, decided 2026-11-27).
+    pub ready_work_known: bool,
     /// The operator signals and their verdict.
     pub operator: OperatorInput,
 }
@@ -179,6 +186,18 @@ pub struct ClassWork {
 /// The operator signals (Operator-Capacity.md) the operator supply reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperatorInput {
+    /// Whether a source of the operator signals exists: something measures
+    /// the operator's presence and responses, so its verdict can be other
+    /// than `unknown`. `false` while no such source is built (the server's
+    /// `UnmeasuredOperator`).
+    ///
+    /// It decides whether an `unknown` verdict makes a pool's state
+    /// `unknown` (Balance-Model.md, Binding resource and state, design
+    /// choice of agent-upgrades 2026-12-07): without a source the verdict is
+    /// always `unknown`, which would hold every pool `unknown` for good, so
+    /// it is reported only under `unknown.operator`; with a source the rule
+    /// of the spec's table applies.
+    pub source_present: bool,
     /// The operator verdict.
     pub verdict: OperatorVerdict,
     /// Present hours observed over `fleet.balance.footprint-window`; below

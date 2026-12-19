@@ -25,8 +25,10 @@
 //!   `UID SEARCH SINCE <date> FROM "<domain>"` per sender domain of the
 //!   pending login, fetches at most [`MAX_FETCHED_PER_READ`] of the newest
 //!   matches with `BODY.PEEK[]`, and accepts a message only after whole-body
-//!   DKIM and DMARC alignment (`ah-bot-manager`'s authenticator) and the
-//!   login mailboxes' acceptance rules
+//!   DKIM and DMARC alignment (`ah-bot-manager`'s authenticator), a signed
+//!   `To:` naming the account's own address when the inbox is scoped to one
+//!   ([`ImapLoginLinkInbox::with_recipient`], which the CLI always sets), and
+//!   the login mailboxes' acceptance rules
 //!   ([`ah_credentials::email_link::accept_for_request`]). It never stores,
 //!   moves, deletes or flags, never lists folders, never runs an unscoped
 //!   search. Fetched buffers are wiped.
@@ -568,6 +570,9 @@ pub struct ImapLoginLinkInbox {
     profiles: LoginSenderProfiles,
     audit: Arc<dyn ImapReadAudit>,
     verified: bool,
+    /// The account's own address: a login takes only mail whose signed
+    /// `To:` names it ([`Self::with_recipient`]).
+    recipient: Option<String>,
     state: tokio::sync::Mutex<InboxState>,
 }
 
@@ -607,8 +612,19 @@ impl ImapLoginLinkInbox {
             profiles: LoginSenderProfiles::built_in(),
             audit,
             verified,
+            recipient: None,
             state: tokio::sync::Mutex::new(InboxState::default()),
         }
+    }
+
+    /// Scope every login to mail addressed (by a `To:` its DKIM signature
+    /// covers) to `address`, the account's own: a mailbox that receives
+    /// several accounts' sign-in mail then never hands one account's link
+    /// to another (`specs/Email-Login-Link-Forwarding.md` § 6).
+    #[must_use]
+    pub fn with_recipient(mut self, address: &str) -> Self {
+        self.recipient = Some(address.trim().to_ascii_lowercase());
+        self
     }
 
     /// Open a pending login (`purpose`) with `profile` for `ttl` (at most
@@ -643,6 +659,7 @@ impl ImapLoginLinkInbox {
             account: self.account.clone(),
             allowed_sender_domains: sender.sender_domains.clone(),
             subject_contains: sender.subject_contains.clone(),
+            recipient: self.recipient.clone(),
             issued_at: now,
             expires_at: now
                 + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::minutes(15)),

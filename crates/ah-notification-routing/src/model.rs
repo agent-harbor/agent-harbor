@@ -778,8 +778,7 @@ pub struct FailoverChain {
 ///
 /// `CommunicationChannel(channel_id)` wraps an existing
 /// `CommunicationChannel` by its channel_id; `Custom(name)` is a
-/// third-party registered sink (see `Plugin-Framework.md`; the former
-/// `Extras-Framework.md` installer doc was renamed to `Cloud-Setup-Mixins.md`).
+/// third-party registered sink (see `Plugin-Framework.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum SinkKind {
@@ -796,7 +795,7 @@ pub enum SinkKind {
     /// Email-Channel adapter.  See [`crate::sinks::EmailSink`].
     Email,
     /// Agent-Notification-Channel M1: appends one typed event to a coding
-    /// agent session's queue, which `ah agent monitor` and the per-agent
+    /// agent session's queue, which `ah agent notifications` and the per-agent
     /// hook drainers read.  Default-deny: see
     /// [`crate::sinks::AgentSessionSink`].
     AgentSession,

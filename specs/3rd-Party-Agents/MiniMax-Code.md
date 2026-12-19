@@ -236,6 +236,39 @@ Feature flags in `config.yaml` (e.g. the `ask_user` switch,
 Permission modes gate calls, they do not remove tools. A general allow/deny
 list is not documented _(measure in M1)_.
 
+## Skills, instructions, subagents and permissions
+
+Sources: <https://agent.minimax.io/docs/cli/configuration.md> and
+<https://agent.minimax.io/docs/cli/security.md> (index
+<https://code.minimax.io/docs/llms.txt>), plus strings in the installed
+`mcode` 0.7.6 bundle, checked 2026-12-04.
+
+- **Skills:** `.minimax/skills`, `.agents/skills`, `.claude/skills`, plus the
+  skill hub (bundle strings; frontmatter beyond the standard is not
+  documented).
+- **Commands:** skills and plugin commands; `.mcode/commands` and
+  `.claude/commands` appear in the bundle's protected-path list, so a command
+  directory is likely but its format is unmeasured.
+- **Instructions:** `AGENTS.md` (`mcode init`); `CLAUDE.md` is also
+  recognised. `--system-prompt[-file]` and `--append-system-prompt[-file]`
+  replace or extend the system prompt.
+- **Subagents:** Agent Team, Advisor and custom agents in the desktop app;
+  the bundle names `agents/.builtin/`, `.mcode/agents` and `.claude/agents`.
+  `--mode standard|lightweight` sets the context mode; `/plan` plans.
+- **Permissions:** `permissionMode: default|auto|bypassPermissions|off` in
+  `config.yaml`; `--permission smart|full|off`; in the TUI `/permission
+ask|auto|full`. No general allow/deny list is documented.
+- **Ignore files:** none documented.
+
+**Agent Harbor's Extensions facets** for MiniMax Code: skills, MCP servers
+and plugins are all **unverified**. MCP stays unverified even though the
+launcher writes `<data-dir>/mcp.json`
+([How to run the agent with a set of MCP servers](#how-to-run-the-agent-with-a-set-of-mcp-servers);
+`crates/ah-agents/src/minimax_code.rs`): it can do so only in an
+isolated home, and a host-home launch with MCP servers fails. The facet enum
+has no "partial" value to express that until Shared Agent Configuration
+SAC-M2 adds one.
+
 ## How to skip the initial onboarding screens on first launch of the agent?
 
 - Point the data dir at the synthetic home: `MINIMAX_DATA_DIR=<home>/.minimax`
@@ -628,7 +661,21 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
   `mcode login` and `mcode acp login`, and `MAVIS_REGION` (`en` for `global`,
   `cn` for `cn`) in the environment of every `mcode` run, TUI, `exec` and
   ACP alike, including custom-provider launches. `MCODE_REGION` does not
-  select it.
+  select it. The account's region reaches the adapter
+  (`crates/ah-agents/src/minimax_code.rs`, `MinimaxRegion`) as
+  `AH_MINIMAX_REGION` in the launch's own variables, never from the
+  launcher's environment (a daemon serves several accounts). With it, the
+  adapter sets `MAVIS_REGION` after the launch's own variables, so neither
+  they nor the operator's environment choose another region, and refuses a
+  launch whose region is neither `global` nor `cn`. Until every launch path
+  names its account's region, a launch that names none keeps a launch-level
+  `MAVIS_REGION`, then an inherited one (refusing the launch for a value
+  other than `en` or `cn`, which `mcode` does not know), and with neither it
+  fails closed: no `MAVIS_REGION` and no `--region`, so `mcode` keeps its
+  China default rather than sending a China account's key to the
+  international services. `MinimaxCodeAgent::prepare_login` builds the two
+  login commands with `--region`; the region-explicit login (M18) does not
+  call it yet.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
 - A run's outcome comes from its lifecycle events, not its exit status,

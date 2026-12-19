@@ -76,7 +76,8 @@ Not automated here (each is reported by name at the end):
     Electron fuses turn off the Node inspector that Playwright's _electron
     needs, so the installed app cannot be driven;
   - the UAC prompt of a per-machine update: the test runs elevated, so there
-    is none (BPP-M2u row (k) is the manual check).
+    is none. tests/windows-uac-update/run.ps1 checks it, on a disposable VM
+    (BPP-M2u row (k)).
 
 Needs: Windows x64, an elevated session (the test trusts its certificate in
 LocalMachine\Root and installs per machine), no Agent Harbor installed, and
@@ -121,15 +122,15 @@ Set-Content -LiteralPath $script:E2eLogFile -Value '' -Encoding utf8
 # Constants
 # ----------------------------------------------------------------------
 
-# The test identity the helper is built to trust (e2e-test-identity).
-$Organization = 'Agent Harbor E2E Test'
-$IdentityEku = '1.3.6.1.4.1.311.97.990002.7'
-$CodeSigningEku = '1.3.6.1.5.5.7.3.3'
-$UpgradeCode = '{F7FF286C-2CBD-5D84-AACF-3E689EF2C108}'
+# The test identity (common.ps1).
+$Organization = $E2eOrganization
+$IdentityEku = $E2eIdentityEku
+$CodeSigningEku = $E2eCodeSigningEku
+$UpgradeCode = $E2eUpgradeCode
+$PfxPassword = $E2ePfxPassword
 $Feed = "http://127.0.0.1:$Port/windows"
 $HelperName = 'ah-update-helper.exe'
 $LiveName = 'ah-mcp-connector.exe'
-$PfxPassword = 'm2u-e2e-throwaway'
 $UserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $UpdatesRoot = Join-Path $env:LOCALAPPDATA 'Agent Harbor\updates'
 $UpdateLogsRoot = Join-Path $env:LOCALAPPDATA 'Agent Harbor\update-logs'
@@ -150,84 +151,21 @@ Add-Type -Path (Join-Path $PSScriptRoot 'Native.cs')
 # Results
 # ----------------------------------------------------------------------
 
-$script:Results = [System.Collections.Generic.List[object]]::new()
 $script:NotAutomated = @(
     [pscustomobject]@{ Case = 'the GUI notifies and installs on request'; Why = "the packaged app's Electron fuses turn the Node inspector off, so Playwright's _electron cannot drive the installed app; windows-updater.test.ts covers its logic" }
     [pscustomobject]@{ Case = 'a live session is a mock-LLM ah session'; Why = "this build has no ah.exe (build.ps1 builds only what the updater needs); ah-mcp-connector.exe from resources\cli stands in" }
-    [pscustomobject]@{ Case = "per machine: Windows Installer's UAC prompt"; Why = 'the test runs elevated, so there is none; BPP-M2u row (k) is the manual check' }
+    [pscustomobject]@{ Case = "per machine: Windows Installer's UAC prompt"; Why = 'the test runs elevated, so there is none; tests/windows-uac-update/run.ps1 checks it on a disposable VM (BPP-M2u row (k))' }
 )
 
-function Assert-That {
-    param([bool] $Condition, [string] $Message)
-    if (-not $Condition) { throw "assertion failed: $Message" }
-}
-
-# One property of each item, comma-separated; empty for no items (strict
-# mode refuses a property of an empty array).
-function Join-Property {
-    param([object[]] $Items, [string] $Name)
-    (@($Items) | Where-Object { $null -ne $_ } | ForEach-Object { $_.$Name }) -join ', '
-}
-
-function Invoke-Case {
-    param([string] $Name, [scriptblock] $Body)
-    Write-E2eLog "=== $Name"
-    $started = Get-Date
-    try {
-        try { & $Body }
-        finally {
-            # apply relaunches the app once a package is verified; no case
-            # leaves it running into the next one.
-            Stop-ProcessesUnderInstallations
-        }
-        $script:Results.Add([pscustomobject]@{ Case = $Name; Result = 'pass'; Detail = ''; Seconds = [int]((Get-Date) - $started).TotalSeconds })
-        Write-E2eLog "PASS $Name"
-    } catch {
-        $detail = "$($_.Exception.Message) ($($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber))"
-        $script:Results.Add([pscustomobject]@{ Case = $Name; Result = 'FAIL'; Detail = $detail; Seconds = [int]((Get-Date) - $started).TotalSeconds })
-        Write-E2eLog "FAIL $Name -- $detail"
-    }
-}
+# Every case ends by stopping what runs from the test's installations:
+# apply relaunches the app once a package is verified, and no case leaves it
+# running into the next one (Invoke-Case, common.ps1).
+$script:AfterEachCase = { Stop-ProcessesUnderInstallations }
 
 # ----------------------------------------------------------------------
 # Processes: only those this test started, and those running from the
 # test's own installation directories (the GUI the helper relaunches).
 # ----------------------------------------------------------------------
-
-$script:Started = [System.Collections.Generic.List[object]]::new()
-
-function Start-Tracked {
-    param([string] $File, [string] $Arguments, [string] $Cwd = '', [hashtable] $Environment = $null, [switch] $RedirectInput)
-    $envDict = $null
-    if ($Environment) {
-        $envDict = [System.Collections.Generic.Dictionary[string, string]]::new()
-        foreach ($k in $Environment.Keys) { $envDict[$k] = $Environment[$k] }
-    }
-    $p = [M2uE2e.LineProcess]::new($File, $Arguments, $Cwd, $envDict, [bool] $RedirectInput)
-    $script:Started.Add($p)
-    $p
-}
-
-function Stop-Tracked {
-    param($LineProcess)
-    if ($null -eq $LineProcess) { return }
-    try {
-        if (-not $LineProcess.Process.HasExited) {
-            $LineProcess.Process.Kill()
-            [void] $LineProcess.Process.WaitForExit(10000)
-        }
-    } catch [System.InvalidOperationException] { }
-}
-
-# Every process whose image lies under one of the directories.
-function Get-ProcessesUnder {
-    param([string[]] $Dirs)
-    $keys = $Dirs | ForEach-Object { ([System.IO.Path]::GetFullPath($_)).TrimEnd('\') + '\' }
-    @(Get-CimInstance Win32_Process | Where-Object {
-            $exe = $_.ExecutablePath
-            $exe -and ($keys | Where-Object { $exe.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) })
-        })
-}
 
 # Stops what runs from the test's installation directories, except the
 # given process ids. These are the test's own installations, never anything
@@ -280,49 +218,6 @@ function Start-StandInGui {
 # Windows Installer
 # ----------------------------------------------------------------------
 
-function Get-InstalledProducts {
-    foreach ($code in [M2uE2e.Msi]::RelatedProducts($UpgradeCode)) {
-        [pscustomobject]@{
-            ProductCode     = $code
-            Version         = [M2uE2e.Msi]::ProductInfo($code, 'VersionString')
-            InstallLocation = [M2uE2e.Msi]::ProductInfo($code, 'InstallLocation')
-            # 0 per user, 1 per machine.
-            AssignmentType  = [M2uE2e.Msi]::ProductInfo($code, 'AssignmentType')
-        }
-    }
-}
-
-function Get-SingleProduct {
-    $all = @(Get-InstalledProducts)
-    Assert-That ($all.Count -eq 1) "exactly one Agent Harbor product is installed (found $($all.Count))"
-    $all[0]
-}
-
-function Test-SameDir([string] $A, [string] $B) {
-    if (-not $A -or -not $B) { return $false }
-    [System.IO.Path]::GetFullPath($A).TrimEnd('\') -ieq [System.IO.Path]::GetFullPath($B).TrimEnd('\')
-}
-
-function Invoke-Msiexec {
-    param([string] $Arguments, [int] $TimeoutSeconds = 900)
-    Write-E2eLog "msiexec $Arguments"
-    $psi = [System.Diagnostics.ProcessStartInfo]::new("$env:SystemRoot\System32\msiexec.exe", $Arguments)
-    $psi.UseShellExecute = $false
-    $p = [System.Diagnostics.Process]::Start($psi)
-    if (-not $p.WaitForExit($TimeoutSeconds * 1000)) { throw "msiexec did not finish in $TimeoutSeconds s" }
-    Write-E2eLog "msiexec exited $($p.ExitCode)"
-    $p.ExitCode
-}
-
-# msiexec writes its log in UTF-16 or in the ANSI code page.
-function Read-MsiLog {
-    param([string] $Path)
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    if ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[1] -eq 0 -and $bytes[0] -ne 0))) {
-        [System.Text.Encoding]::Unicode.GetString($bytes)
-    } else { [System.Text.Encoding]::UTF8.GetString($bytes) }
-}
-
 # The sources of the renames and deletions Windows performs at the next
 # restart.
 # https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw
@@ -343,32 +238,6 @@ function Install-Msi {
 # ----------------------------------------------------------------------
 # The feed and the server
 # ----------------------------------------------------------------------
-
-function Get-Sha256([string] $Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
-
-# Publishes one release: windows/v<version>/AgentHarbor-<version>-x64.msi
-# (a copy of $Msi, when given) and windows/latest/SHA256SUMS naming it with
-# $Hash (default: the copy's own SHA-256).
-function Set-Feed {
-    param([string] $Version, [string] $Msi = '', [string] $Hash = '')
-    $name = "AgentHarbor-$Version-x64.msi"
-    $winDir = Join-Path $FeedRoot 'windows'
-    if (Test-Path -LiteralPath $winDir) { Remove-Item -LiteralPath $winDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path (Join-Path $winDir 'latest'), (Join-Path $winDir "v$Version") | Out-Null
-    if ($Msi) {
-        Copy-Item -LiteralPath $Msi -Destination (Join-Path $winDir "v$Version\$name")
-        if (-not $Hash) { $Hash = Get-Sha256 (Join-Path $winDir "v$Version\$name") }
-    }
-    [System.IO.File]::WriteAllText((Join-Path $winDir 'latest\SHA256SUMS'), "$Hash  $name`n", [System.Text.UTF8Encoding]::new($false))
-    Write-E2eLog "feed: latest is $name ($Hash)"
-}
-
-function Get-ServerRequests {
-    if (-not (Test-Path -LiteralPath $ServerLog)) { return @() }
-    @(Get-Content -LiteralPath $ServerLog | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
-}
-
-function Get-RequestsSince([int] $Count) { @(Get-ServerRequests | Select-Object -Skip $Count) }
 
 # ----------------------------------------------------------------------
 # The helper
@@ -442,7 +311,6 @@ function Assert-NoDownloadLeft {
 # State to restore
 # ----------------------------------------------------------------------
 
-$script:TrustedRoots = @()
 $script:Server = $null
 $script:SavedDisable = @{}
 $script:PreexistingUpdateEntries = @()
@@ -483,12 +351,7 @@ function Invoke-Cleanup {
         if ($code -notin 0, 1605, 3010) { Write-E2eLog "cleanup: uninstalling $($product.ProductCode) exited $code" }
     }
     Restore-DisableValues
-    if ($script:TrustedRoots.Count) {
-        $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
-        $store.Open('ReadWrite')
-        foreach ($c in $script:TrustedRoots) { $store.Remove($c); Write-E2eLog "cleanup: removed $($c.Thumbprint) from LocalMachine\Root" }
-        $store.Close()
-    }
+    Remove-E2eTrustedRoots
     foreach ($e in Get-UpdateEntries) {
         if ($script:PreexistingUpdateEntries -notcontains $e) { Remove-Item -LiteralPath $e -Recurse -Force -ErrorAction SilentlyContinue }
     }
@@ -544,28 +407,15 @@ try {
     }
     $signer = Import-E2eSigningCertificate -Path $signerPfx -Password $PfxPassword
     $untrusted = Import-E2eSigningCertificate -Path $untrustedPfx -Password $PfxPassword
-    $root = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($signer.RawData)
-    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
-    $store.Open('ReadWrite'); $store.Add($root); $store.Close()
-    $script:TrustedRoots = @($root)
-    Write-E2eLog "trusted the test signer $($root.Subject) ($($root.Thumbprint)) in LocalMachine\Root"
+    Add-E2eTrustedRoot $signer
 
     # ------------------------------------------------------------------
     # Build
     # ------------------------------------------------------------------
-    $msiN = Join-Path $BuildDir "AgentHarbor-$VersionN-x64.msi"
-    $msiN1 = Join-Path $BuildDir "AgentHarbor-$VersionN1-x64.msi"
-    if (-not $SkipBuild) {
-        $env:AH_E2E_SIGNING_PFX_PASSWORD = $PfxPassword
-        & (Join-Path $PSScriptRoot 'build.ps1') -RepoRoot $RepoRoot -OutDir $BuildDir -Feed $Feed `
-            -Organization $Organization -IdentityEku $IdentityEku -SigningPfx $signerPfx `
-            -VersionN $VersionN -VersionN1 $VersionN1 -SourceRevision $SourceRevision
-    }
-    foreach ($m in $msiN, $msiN1) {
-        if (-not (Test-Path -LiteralPath $m)) { throw "$m is missing (build it, or run without -SkipBuild)" }
-        $sig = Get-AuthenticodeSignature -LiteralPath $m
-        if ($sig.Status -ne 'Valid' -or $null -eq $sig.TimeStamperCertificate) { throw "$m is not validly signed and timestamped ($($sig.Status))" }
-    }
+    $msis = Invoke-E2eBuild -RepoRoot $RepoRoot -BuildDir $BuildDir -Feed $Feed -SigningPfx $signerPfx `
+        -VersionN $VersionN -VersionN1 $VersionN1 -SourceRevision $SourceRevision -SkipBuild:$SkipBuild
+    $msiN = $msis.N
+    $msiN1 = $msis.N1
 
     # The refused variants of N+1.
     $variants = Join-Path $BuildDir 'variants'
@@ -587,13 +437,7 @@ try {
     # ------------------------------------------------------------------
     # The server
     # ------------------------------------------------------------------
-    New-Item -ItemType Directory -Force -Path $FeedRoot | Out-Null
-    $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
-    $script:Server = Start-Tracked -File $node -Arguments "`"$(Join-Path $PSScriptRoot 'server.mjs')`" --root `"$FeedRoot`" --port $Port --log `"$ServerLog`""
-    if (-not $script:Server.WaitForLine("listening $Port", 15000, 0)) {
-        throw "the local server did not start: $($script:Server.Errors -join ' ')"
-    }
-    Write-E2eLog "server: $Feed (PID $($script:Server.Process.Id)), requests in $ServerLog"
+    $script:Server = Start-E2eServer -FeedRoot $FeedRoot -Port $Port -Log $ServerLog
 
     # ==================================================================
     # Per user
@@ -892,15 +736,13 @@ try {
         Assert-That ($code -eq 0) "the final uninstall with nothing running exits 0 (got $code)"
     }
 
-    $failed = @($script:Results | Where-Object Result -ne 'pass')
-    $exitCode = if ($failed.Count) { 1 } else { 0 }
+    $exitCode = if (Test-E2eAllPassed) { 0 } else { 1 }
 } catch {
     Write-E2eLog "ERROR $($_.Exception.Message) ($($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber))"
     $exitCode = 1
 } finally {
     try { Invoke-Cleanup } catch { Write-E2eLog "cleanup failed: $($_.Exception.Message)"; $exitCode = 1 }
-    Write-E2eLog '=== results'
-    foreach ($r in $script:Results) { Write-E2eLog ("{0,-4} {1} ({2} s){3}" -f $r.Result, $r.Case, $r.Seconds, $(if ($r.Detail) { " -- $($r.Detail)" } else { '' })) }
+    Write-E2eResults
     foreach ($n in $script:NotAutomated) { Write-E2eLog "N/A  $($n.Case) -- $($n.Why)" }
     Write-E2eLog "logs: $LogDir"
 }

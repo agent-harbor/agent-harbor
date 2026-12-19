@@ -31,7 +31,7 @@
 //! - **Hook and monitor endpoints.** A sandboxed `ah agent start --agent
 //!   codex` for a session with a queued event: the stand-in Codex runs the
 //!   notification hook the launch installed (it delivers the event through
-//!   the hook's drain endpoint) and the bound `ah agent monitor` command (it
+//!   the hook's drain endpoint) and the bound `ah agent notifications` command (it
 //!   streams the event through the monitor endpoint). Its controls: the same
 //!   monitor command without the endpoint's variable is refused because the
 //!   database is denied, and opening the database directly is denied.
@@ -42,7 +42,7 @@
 //!   note's `proxy-inject` endpoint.
 //! - **`ah sandbox --session-id`.** `ah sandbox` (approach 2, the default)
 //!   runs a probe as the declared session: the daemon database is hidden, and
-//!   the probe's `ah agent monitor` and notification hook reach the queue
+//!   the probe's `ah agent notifications` and notification hook reach the queue
 //!   through the endpoints `ah sandbox` binds outside the profile and hands
 //!   down, as the Linux arm does. The probe cannot unlink the hook's socket,
 //!   create an entry beside it or move its directory. The control is the
@@ -862,7 +862,7 @@ fn the_default_sandbox_hides_the_daemon_endpoints_of_a_visible_ah_home() {
 /// The stand-in Codex of the endpoint cell (`python3`, run inside the
 /// profile). It runs:
 ///
-/// 1. the bound monitor command (`AH_SESSION_ID=… ah agent monitor
+/// 1. the bound monitor command (`AH_SESSION_ID=… ah agent notifications
 ///    --session=… --database=…`, `ah_agents`' `monitor_command`) for the
 ///    ended session, which streams the queue and exits;
 /// 2. the same command with the monitor endpoint's variable removed, which
@@ -889,7 +889,7 @@ def monitor(env, seconds):
     # The session has ended, so the monitor streams what is queued and exits
     # by itself (the profile lets this process signal only its own process
     # group, and `ah` may lead its own).
-    command = "AH_SESSION_ID=%s %s agent monitor --session=%s --database=%s" % (
+    command = "AH_SESSION_ID=%s %s agent notifications --session=%s --database=%s" % (
         session, ah, session, database)
     proc = subprocess.Popen(["/bin/sh", "-c", command], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -947,7 +947,7 @@ with open(os.path.join(".fixture-records", "endpoints.json"), "w") as out:
 
 /// §5.2 and the notification channel: in a sandboxed `ah agent start --agent
 /// codex` the daemon database is hidden, and the session's notification hook
-/// and its own `ah agent monitor` still reach the queue — through the hook's
+/// and its own `ah agent notifications` still reach the queue — through the hook's
 /// drain endpoint and the monitor endpoint the launch bound outside the
 /// profile, whose exact sockets the profile admits. Without the endpoint the
 /// monitor is refused, naming the denied database, and the database cannot be
@@ -1274,7 +1274,7 @@ const HANDOFF_VARIABLES: &[&str] = &[
 
 /// The workload of the `ah sandbox` cell (`python3`, run by `ah sandbox`
 /// under its profile). It records the hand-off variables it was given, tries
-/// to open the daemon database, runs the session's own `ah agent monitor`
+/// to open the daemon database, runs the session's own `ah agent notifications`
 /// (the session has ended, so it streams the queue and exits) and the
 /// notification hook bound to the handed-down endpoint, as a nested `ah agent
 /// start` would bind it; then it tries to replace the hook's endpoint. All of
@@ -1341,7 +1341,7 @@ with open(os.path.join(records, "sandbox.json"), "w") as out:
 /// `bind_sandbox_drain_endpoints`). Under the default Seatbelt approach the
 /// daemon database is hidden (§5.2); with `--session-id` the workload is told
 /// its session and handed the hook's, the Active Proxy note's, the monitor's
-/// and the TUI injection's endpoints, its `ah agent monitor` streams the
+/// and the TUI injection's endpoints, its `ah agent notifications` streams the
 /// queued event through the monitor endpoint and its hook delivers it through
 /// the hook's, and it can neither unlink the hook's socket, create an entry
 /// beside it nor rename its directory, so it cannot bind a listener in its
@@ -1836,7 +1836,7 @@ exit 0
 }
 
 /// SDS3 plan step 2 on macOS, the measurement the operator approved on
-/// 2026-12-01 (`issues/2026-11-27-the-keychain-items-reach-from-a-sandboxed-macos-agent-is-not-measured.org`):
+/// 2026-12-01 (`specs/Sensitive-Data-Sources.md`, SDS-AREQ16):
 /// can a workload under the macOS profiles read a Keychain item of the
 /// user's? It makes a throw-away `-dev` Keychain beside the login Keychain
 /// and an item in it ([`ThrowAwayKeychainItem`]), reads the item unsandboxed

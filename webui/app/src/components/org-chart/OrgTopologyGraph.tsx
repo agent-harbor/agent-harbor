@@ -16,6 +16,7 @@
 
 import { For, Show } from 'solid-js';
 import type { WorkspaceOrgChartResponse } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
   chainPosition,
@@ -43,7 +44,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
   return (
     <section aria-labelledby="org-topology-heading" data-testid="org-topology" class="space-y-4">
       <h2 id="org-topology-heading" class="text-lg font-semibold text-heading">
-        Organizational topology
+        {format(t`Organizational topology`)}
       </h2>
 
       <Show when={props.chart.oracles.length > 0}>
@@ -52,7 +53,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
           data-testid="persistent-agents"
         >
           <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-secondary">
-            Persistent agents
+            {format(t`Persistent agents`)}
           </h3>
           <ul class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             <For each={props.chart.oracles}>
@@ -62,12 +63,14 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                   data-testid={`oracle-${oracle.name}`}
                 >
                   <div class="flex flex-wrap items-center gap-2">
-                    <span class="font-mono font-medium text-heading">{oracle.name}</span>
+                    <span class="font-mono font-medium text-heading" dir="ltr">
+                      {oracle.name}
+                    </span>
                     <span class="chip chip-neutral">
-                      {oracle.kind === 'manager' ? 'Manager Agent' : 'Oracle'}
+                      {oracle.kind === 'manager' ? format(t`Manager Agent`) : format(t`Oracle`)}
                     </span>
                     <Show when={oracle.consensusVoter}>
-                      <span class="chip chip-queued">consensus voter</span>
+                      <span class="chip chip-queued">{format(t`consensus voter`)}</span>
                     </Show>
                   </div>
                   <div
@@ -77,7 +80,15 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                     {oracleStatusLine(oracle, props.chart.liveSources.oracleSessions)}
                   </div>
                   <div class="mt-1 text-[11px] text-muted">
-                    Declared by {oracle.declaredBy.join(', ')}
+                    {(() => {
+                      const sources = oracle.declaredBy.join(', ');
+                      return format(
+                        t({
+                          comment:
+                            'sources is a comma-separated list of declaration sources such as "practice:spec-index-agent".',
+                        })`Declared by ${sources}`,
+                      );
+                    })()}
                   </div>
                 </li>
               )}
@@ -90,7 +101,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
         when={props.chart.roles.length > 0}
         fallback={
           <p class="text-sm text-secondary" data-testid="no-roles">
-            This workspace declares no organizational roles.
+            {format(t`This workspace declares no organizational roles.`)}
           </p>
         }
       >
@@ -99,7 +110,14 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
             {group => (
               <div
                 role="group"
-                aria-label={`${group.department} department`}
+                aria-label={(() => {
+                  const department = group.department;
+                  return format(
+                    t({
+                      comment: 'department is the name of a department, such as "engineering".',
+                    })`${department} department`,
+                  );
+                })()}
                 class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
                 data-testid={`department-${group.department}`}
               >
@@ -126,14 +144,16 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                         >
                           <button
                             type="button"
-                            class="w-full text-left focus-ring"
+                            class="w-full text-start focus-ring"
                             aria-pressed={isSelected('role', role.id)}
                             onClick={() => props.onSelect({ kind: 'role', id: role.id })}
                           >
-                            <span class="block text-sm font-medium text-heading">
+                            <span class="block text-sm font-medium text-heading" dir="auto">
                               {role.title ?? role.id}
                             </span>
-                            <span class="block font-mono text-[11px] text-muted">{role.id}</span>
+                            <span class="block font-mono text-[11px] text-muted" dir="ltr">
+                              {role.id}
+                            </span>
                           </button>
                           <div class="mt-1 flex flex-wrap gap-1 text-[11px]">
                             <Show when={position() !== undefined}>
@@ -141,7 +161,15 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                                 class="chip chip-brand"
                                 data-testid={`chain-position-role-${role.id}`}
                               >
-                                #{position()} in escalation
+                                {(() => {
+                                  const rank = position() ?? 0;
+                                  return format(
+                                    t({
+                                      comment:
+                                        'rank is the 1-based place of this role in the escalation chain: #1 is asked first.',
+                                    })`#${rank} in escalation`,
+                                  );
+                                })()}
                               </span>
                             </Show>
                             <span
@@ -159,7 +187,10 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                           </div>
                           <ul
                             class="mt-2 flex flex-wrap gap-1"
-                            aria-label={`People holding ${role.id}`}
+                            aria-label={(() => {
+                              const roleId = role.id;
+                              return format(t`People holding ${roleId}`);
+                            })()}
                           >
                             <For each={peopleHoldingRole(props.chart.people, role.id)}>
                               {person => {
@@ -187,7 +218,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                                     >
                                       {person.name ?? person.id}
                                       <Show when={personPosition() !== undefined}>
-                                        <span class="ml-1 font-semibold text-brand">
+                                        <span class="ms-1 font-semibold text-brand">
                                           #{personPosition()}
                                         </span>
                                       </Show>

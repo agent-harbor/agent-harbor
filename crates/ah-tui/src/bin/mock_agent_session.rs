@@ -156,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
         show_task_entry: true,
         terminal_link_spans: Vec::new(),
         workspace_root: None,
+        workspace_tools_session_id: None,
         session_share_api: None,
         session_id: None,
         agent_display_name: None,
@@ -170,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
         live_session_event_rx: None,
         shared_view_banner: None,
         has_native_view: true,
+        recorded_replay: None,
     };
 
     run_session_viewer(deps).await

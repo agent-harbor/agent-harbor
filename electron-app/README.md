@@ -146,7 +146,7 @@ console.log(addon.getPlatform());   // Should output: "darwin", "linux", or "win
 
 **M0.2 Electron Project Scaffolding & Build Infrastructure**: ✅ In Progress
 
-See [milestones/Agent-Harbor-GUI.status.md](../milestones/Agent-Harbor-GUI.status.md) for detailed milestone tracking.
+See [Agent Harbor GUI plan](../milestones/Agent-Harbor-GUI.plan.org) for detailed milestone tracking.
 
 ## Next Steps
 
@@ -158,7 +158,7 @@ See [milestones/Agent-Harbor-GUI.status.md](../milestones/Agent-Harbor-GUI.statu
 
 ## Documentation
 
-- [Architecture Overview](../milestones/Agent-Harbor-GUI.status.md)
+- [Agent Harbor GUI plan](../milestones/Agent-Harbor-GUI.plan.org)
 - [Repository Layout](../specs/Repository-Layout.md)
 - [Browser Automation](../specs/Browser-Automation/README.md)
 - [Electron Packaging Research](../docs/research/Electron-Packaging/)

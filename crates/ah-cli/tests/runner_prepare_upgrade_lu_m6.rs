@@ -1339,3 +1339,82 @@ async fn test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint_na
     without_the_ledger_a_subagent_still_blocks_the_checkpoint(false, "ni-m4-no-ledger-native")
         .await;
 }
+
+/// `specs/Session-Activity-States.md` T0 (issue 2026-11-11, ledger-sourced
+/// sessions report no background work their screens show): a recording whose
+/// watcher follows its agent's transcript counts a running sub-agent; when a
+/// second top-level session then appears in the same project that no
+/// registration names, the watcher fails closed, and the recording publishes
+/// the ledger's classes as unobservable while the agent still runs, instead
+/// of the ledger's last count. The passthrough recorder sees it only after
+/// the watcher's channel closes (review finding).
+async fn a_watcher_that_fails_closed_withdraws_the_ledger(passthrough: bool, name: &str) {
+    use ah_scenario_format::session_state::TranscriptEntry;
+    let mut fixture = Fixture::new(name);
+    let subject_session = uuid::Uuid::new_v4().to_string();
+    std::fs::write(fixture.agent_dir.join("session-id"), &subject_session).unwrap();
+    let running = start_recorder(&fixture, true, passthrough, name);
+    let client = ipc_client(&fixture);
+
+    let mut ours = TranscriptWriter::for_session(&fixture.agent_dir, subject_session.clone());
+    client.notify_activity(false).await;
+    ours.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    ours.append(TranscriptEntry::AsyncAgentLaunched {
+        agent_id: "o1".into(),
+        description: "Review the change".into(),
+    });
+    ours.append(TranscriptEntry::AssistantText {
+        text: "The review runs in the background.".into(),
+    });
+    // Long enough for the watcher to find and read the transcript.
+    std::thread::sleep(Duration::from_secs(8));
+
+    // A second session no registration names: the watcher waits out the
+    // successor proof's grace (5 s) and fails closed.
+    let mut stray =
+        TranscriptWriter::for_session(&fixture.agent_dir, uuid::Uuid::new_v4().to_string());
+    stray.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    std::thread::sleep(Duration::from_secs(10));
+    running.stop();
+
+    let states = recorded_observations(
+        &fixture.world.path().join("rec.ahr"),
+        ah_agent_activity::STATE_EVENT,
+    );
+    let unobservable = |state: &serde_json::Value| {
+        state["unobservable"]
+            .as_array()
+            .is_some_and(|classes| classes.iter().any(|class| class == "sub_agents"))
+    };
+    let counted = states
+        .iter()
+        .position(|state| state["counts"]["sub_agents"].as_u64() == Some(1));
+    let withdrawn = counted.and_then(|counted| {
+        states[counted..].iter().position(unobservable).map(|offset| counted + offset)
+    });
+    fixture.log.note(&format!(
+        "counted at {counted:?}, withdrawn at {withdrawn:?}; states {states:?}"
+    ));
+    assert!(
+        counted.is_some(),
+        "the followed transcript's sub-agent is counted"
+    );
+    assert!(
+        withdrawn.is_some(),
+        "after the watcher failed closed the sub-agents are unobservable, not the last count"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_t0_a_watcher_that_fails_closed_withdraws_the_ledger() {
+    a_watcher_that_fails_closed_withdraws_the_ledger(true, "ni-t0-withdraw-headless").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_t0_a_watcher_that_fails_closed_withdraws_the_ledger_native() {
+    a_watcher_that_fails_closed_withdraws_the_ledger(false, "ni-t0-withdraw-native").await;
+}

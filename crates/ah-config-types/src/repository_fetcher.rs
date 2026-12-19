@@ -18,15 +18,14 @@
 //! values:
 //!
 //! * the **daemon** (and `ah server start`) reads it from the user's `ah`
-//!   configuration through [`resolve_repository_fetcher`], which takes it
-//!   only from the system, managed and user files ([`DAEMON_SCOPE_TAGS`]).
-//!   Every key is also a [`crate::policy_floor`] `TrustedScopesOnly` key, so
-//!   `ah config --explain-security` reports a repository's value as ignored;
-//!   the daemon goes further than the floor because it is not a
-//!   per-workspace process: the configuration it loads at start reflects the
-//!   directory it happened to be started from, and an enrolled workspace's
-//!   file or a database layer is no more the user's say over a machine-wide
-//!   background job than a repository's file is.
+//!   configuration through [`resolve_repository_fetcher`]. Every key is
+//!   `host` scope ([`crate::key_scopes`]; `specs/Configuration.md` § "Key
+//!   scopes"), process input not admitted, so the loader takes it only from
+//!   the system, managed and user files and reports a value any other layer
+//!   set: the daemon is not a per-workspace process, and an enrolled
+//!   workspace's file or a database layer is no more the user's say over a
+//!   machine-wide background job than a repository's file is. Every key is
+//!   also a [`crate::policy_floor`] `TrustedScopesOnly` key.
 //! * the **REST server** reads it from its own TOML file
 //!   (`ah_rest_server::config::TomlConfig`), with unknown keys refused.
 //!
@@ -42,16 +41,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::duration::parse_config_duration;
 use crate::host_section::{
-    HostSection, HostSectionLayer, IgnoredHostKey, ResolvedHostSection, SectionKeyError,
-    resolve_host_section,
+    HostSection, HostSectionLayer, ResolvedHostSection, SectionKeyError, resolve_host_section,
 };
 
 /// The section's top-level key.
 pub const SECTION: &str = "repository-fetcher";
-
-/// The configuration scopes the daemon reads the section from: the shared
-/// rule of every machine-wide section ([`crate::host_section`]).
-pub use crate::host_section::DAEMON_SCOPE_TAGS;
 
 /// `repository-fetcher.filter`: the partial-clone filter of daemon-owned
 /// mirrors.
@@ -374,18 +368,14 @@ impl HostSection for RepositoryFetcherConfig {
 /// came from, lowest precedence first in a slice.
 pub type RepositoryFetcherLayer = HostSectionLayer<RepositoryFetcherConfig>;
 
-/// A value a layer set that the daemon did not take, because the layer is
-/// not one of [`DAEMON_SCOPE_TAGS`].
-pub type IgnoredRepositoryFetcherKey = IgnoredHostKey;
-
 /// The section as the daemon reads it ([`resolve_repository_fetcher`]).
 pub type ResolvedRepositoryFetcher = ResolvedHostSection<RepositoryFetcherSettings>;
 
 /// Resolve the daemon's `[repository-fetcher]` from its configuration's
 /// layers (lowest precedence first, as `config_core::Resolved::layers` lists
-/// them): the shared machine-wide rule ([`resolve_host_section`]). Only the
-/// layers [`DAEMON_SCOPE_TAGS`] names are read; every other layer's value is
-/// listed as ignored; a refused value is the error, so a reader never runs
+/// them): the shared machine-wide rule ([`resolve_host_section`]). The
+/// loader has already removed every value a layer the section's `host` scope
+/// does not admit set; a refused value is the error, so a reader never runs
 /// on a value the user did not write (an `exclude` silently dropped would
 /// fetch what the user excluded).
 pub fn resolve_repository_fetcher(
@@ -530,56 +520,41 @@ mod tests {
         }
     }
 
+    /// Every key of the section is `host` scope with no process input, so
+    /// the loader takes it only from the system, managed and user files
+    /// (`specs/Configuration.md` § "The declaration"); the loader's refusal
+    /// is `config-core`'s `tests/key_scopes.rs` and this crate's
+    /// `tests/repository_fetcher.rs`.
     #[test]
-    fn the_daemon_reads_only_system_managed_and_user_layers() {
-        let layers = vec![
-            layer(
-                "system",
-                ConfigScopeTier::Configured,
-                "interval = \"10m\"\nmax-per-host = 1",
-            ),
-            layer("user", ConfigScopeTier::Configured, "interval = \"2m\""),
-            layer(
-                "workspace-file",
-                ConfigScopeTier::Configured,
-                "enabled = false",
-            ),
-            layer(
-                "db-workspace",
-                ConfigScopeTier::Configured,
-                "exclude = [\"**\"]",
-            ),
-            layer(
-                "repo",
-                ConfigScopeTier::Untrusted,
-                "mirror-location = \"reprobuild-clones\"",
-            ),
-            layer(
-                "environment",
-                ConfigScopeTier::InvokingUser,
-                "filter = \"none\"",
-            ),
-        ];
-        let resolved = resolve_repository_fetcher(&layers).expect("valid");
-        assert_eq!(resolved.settings.interval, Some(Duration::from_secs(120)));
-        assert_eq!(resolved.settings.max_per_host, Some(1));
-        assert_eq!(resolved.settings.enabled, None);
-        assert_eq!(resolved.settings.exclude, None);
-        assert_eq!(resolved.settings.mirror_location, None);
-        assert_eq!(resolved.settings.filter, None);
-        let ignored: Vec<(&str, &str)> = resolved
-            .ignored
-            .iter()
-            .map(|ignored| (ignored.key, ignored.scope.as_str()))
-            .collect();
+    fn every_key_is_declared_host_without_process_input() {
+        use crate::key_scopes::{KeyScope, LayerClass, entry_for};
+        let section = RepositoryFetcherConfig {
+            enabled: Some(true),
+            interval: Some("5m".into()),
+            dormant_interval: Some("1h".into()),
+            active_window: Some("7d".into()),
+            max_concurrent: Some(1),
+            max_per_host: Some(1),
+            probe_timeout: Some("1m".into()),
+            fetch_timeout: Some("1m".into()),
+            max_backoff: Some("1h".into()),
+            filter: Some(FetcherFilter::None),
+            exclude: Some(Vec::new()),
+            mirror_retention: Some("30d".into()),
+            mirror_location: Some(FetcherMirrorLocation::Daemon),
+            reprobuild_clones_root: Some("/clones".into()),
+        };
+        assert_eq!(section.set_keys().len(), 14);
+        for key in section.set_keys() {
+            let entry = entry_for(key);
+            assert!(entry.scope.is_daemon_wide(), "{key}");
+            assert!(entry.admits(LayerClass::Host), "{key}");
+            assert!(!entry.admits(LayerClass::ProcessInput), "{key}");
+            assert!(!entry.admits(LayerClass::WorkspaceOrDatabase), "{key}");
+        }
         assert_eq!(
-            ignored,
-            vec![
-                ("repository-fetcher.enabled", "workspace-file"),
-                ("repository-fetcher.exclude", "db-workspace"),
-                ("repository-fetcher.mirror-location", "repo"),
-                ("repository-fetcher.filter", "environment"),
-            ]
+            entry_for("repository-fetcher.exclude").scope,
+            KeyScope::HostNarrowable
         );
     }
 
@@ -602,7 +577,6 @@ mod tests {
         assert_eq!(resolved.settings.enabled, Some(false));
         assert_eq!(resolved.settings.interval, Some(Duration::from_secs(180)));
         assert_eq!(resolved.settings.max_per_host, Some(1));
-        assert!(resolved.ignored.is_empty());
     }
 
     #[test]
@@ -614,15 +588,9 @@ mod tests {
         )];
         let error = resolve_repository_fetcher(&layers).expect_err("refused");
         assert_eq!(error.key, "repository-fetcher.fetch-timeout");
-        // A malformed value in a layer the daemon does not read is ignored with
-        // the layer, not refused: a repository cannot stop the user's fetcher.
-        let layers = vec![layer(
-            "repo",
-            ConfigScopeTier::Untrusted,
-            "fetch-timeout = \"0\"",
-        )];
-        let resolved = resolve_repository_fetcher(&layers).expect("ignored");
-        assert_eq!(resolved.settings.fetch_timeout, None);
-        assert_eq!(resolved.ignored.len(), 1);
+        // A malformed value in a layer the daemon does not read never reaches
+        // this function: the loader removes it with the layer's other values
+        // of the section (`tests/repository_fetcher.rs`,
+        // `a_repositorys_malformed_value_does_not_stop_the_daemons_fetcher`).
     }
 }

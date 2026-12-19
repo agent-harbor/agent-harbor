@@ -59,8 +59,9 @@ own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is
   under (the item's `requestId`). An item that names none cannot be answered or approved by the
   command and is refused, as is an unknown item id.
 - `answer` takes a `blocked_question` or an `async_feedback` item. `approve` takes a
-  `permission_gate` item only. An approval request (`approval_request`, an AREQ) and a
-  `budget_approval_required` item are decided by the operator: `ah inbox approve` refuses them with a
+  `permission_gate` item only. An approval request (`approval_request`, an AREQ), a
+  `budget_approval_required`, an `areq_approval` and a `security_approval` item (decided through its
+  sudo- or domain-approval route) are decided by a person: `ah inbox approve` refuses them with a
   message saying so and sends nothing, and the server refuses the routes that decide them
   (`/approval-requests/{id}/decision`, `/areqs/{key}/approve|reject`, `/proposals/{id}/approve`,
   `/conversation-dispatches/{id}/approve|reject`) to a Manager's token.
@@ -87,12 +88,17 @@ ah inbox list [OPTIONS]
 DESCRIPTION
   The inbox in selector order: one row per item with its position, kind, session
   (title, else id, with its host), its id and its one-line explanation; a
-  blocked question's text follows on its own line.
+  blocked question's text follows on its own line, then, for an item that
+  carries its session's consent to the Manager (`manager`), a `manager:` line
+  in the words of `ah session show` (`manager: may answer questions`). A
+  hub's fleet items do not carry it (HHP-M3); `ah session show` has it.
 
 OPTIONS
   --status <STATUS>          Only items of sessions in that lifecycle status
   --kind <KIND>              Only items of this kind (repeatable; `browser_handoff`
                              for the browser handoffs below)
+  --live-blocking            Only the questions a running agent is blocked on
+                             now (`blockingLive`); no browser handoffs
   --json                     A JSON array of the item objects (shape below)
   --hub <NAME>                Target hub
 
@@ -102,6 +108,20 @@ OPTIONS
   inbox item names its session's host but not its executor or its launcher, so
   neither can be filtered on yet; FM9 adds them with `ah inbox watch`.
 ```
+
+**Live blocking questions** (approved 2026-12-18 by the operator, Ledger R94;
+[Inbox-Prioritization.md → IP-AREQ-R94](../Inbox-Prioritization.md#live-blocking-questions)).
+Every item object carries `blockingLive` (`true` only for a `blocked_question`
+whose session is `running`) and, for a blocked question, `questionPayload`
+(`{ "kind", "prompt", "options": [{ "id", "label", "description"? }],
+"multiSelect", "native" }`) when the server recorded the agent's question.
+Live blocking items lead the order, and their explanation starts "Running agent
+blocked on it". A row whose payload has options shows them on an `options:` line
+with the ids `ah inbox answer` may name. `--live-blocking` filters on the client,
+so it works against a server that predates the field (which lists none); the
+server filter is `GET /api/v1/inbox?live_blocking=true`. `ah inbox answer`
+reaches a fleet item's own server through a daemon, and a daemon's session
+through a hub.
 
 A filtered list keeps each item's `position` in the whole inbox. With nothing
 waiting the list is empty and stderr says so. A read still running after 3 s
@@ -150,7 +170,7 @@ OPTIONS
 ```
 
 `--executor`, `--status` and `--launched-by` mean the same here as on `ah session list`
-and `ah agent monitor` ([Fleet-Monitoring.md](../Fleet-Monitoring.md), draft, awaiting
+and `ah agent notifications` ([Fleet-Monitoring.md](../Fleet-Monitoring.md), draft, awaiting
 operator approval). `--executor` is repeatable and takes globs on names, which extends
 `ah session attach --executor <ID>`.
 

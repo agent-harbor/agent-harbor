@@ -15,7 +15,10 @@ Adaptations vs the legacy plan:
 - AgentHarborFS provides copy-on-write branches and path-preserving views
   on Linux (FUSE), macOS (FSKit) and Windows (WinFsp). On Linux, ZFS and
   Btrfs are also native CoW providers, and path preservation uses mount
-  namespaces and binds. ZFS on macOS is experimental (§ "Providers by
+  namespaces and binds for all three: an AgentHarborFS branch made through
+  the kernel transport is bound over the source path as a ZFS or Btrfs clone
+  is, so a direct launch's agent and the session's workspace tools see it at
+  the repository's own path. ZFS on macOS is experimental (§ "Providers by
   platform").
 
 ## Abstractions
@@ -117,7 +120,7 @@ Decided by Zahary Karadjov on 2026-11-20.
 | ------------------------------------ | ------------------ | -------------------------------------- | ------------------ |
 | ZFS (through the snapshots daemon)   | supported          | experimental, hidden (explicit opt-in) | not available      |
 | Btrfs (through the snapshots daemon) | supported          | not available                          | not available      |
-| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit; FUSE-T fallback)     | supported (WinFsp) |
+| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit); FUSE experimental   | supported (WinFsp) |
 | AgentHarborFS, interpose mode        | experimental       | experimental                           | experimental       |
 | Git                                  | supported (no CoW) | supported (no CoW)                     | supported (no CoW) |
 
@@ -128,7 +131,11 @@ covers agent workspaces, starting points, and session subsets
 An experimental cell is never picked by `auto` unless this section says so.
 Interpose is used only when named
 (`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
-when FSKit is unavailable.
+when FSKit is unavailable. On macOS, FUSE (FUSE-T or macFUSE) is an
+experimental transport for differential diagnosis and performance
+comparisons only: it is used only when named
+(`--fs-snapshots agentharborfs-fuse`), it is not part of the product for end
+users, and its test coverage may be more limited (operator, 2026-12-07).
 
 Two execution environments change what `auto` selects. Both were approved by
 Zahary Karadjov on 2026-11-21 (G6 v5, D7″ and D10).
@@ -295,6 +302,31 @@ REST executor tells an agent it launches `--continuous-snapshots off` when it
 names a provider only to prepare an overlay (`--continuous-snapshots on|off`
 is a hidden orchestrator override on `ah agent start`).
 
+The decision is recorded on the session's workspace record as
+`continuousSnapshots` (`on` or `off`;
+[CLI/README.md § Session Workspace Recording](../CLI/README.md#session-workspace-recording)).
+A launcher records its own launch's decision, the one it exports as
+`AH_CONTINUOUS_SNAPSHOTS`, only when the record holds none yet; the REST server
+records it for a session it creates from a request, `on` when the request
+names a provider in `snapshot_provider`, and the agent its executor then
+launches (`--continuous-snapshots off`, which only keeps the agent's own hook
+quiet) does not overwrite it. A record with no `continuousSnapshots` key is
+off.
+
+For the REST server's automatic per-event snapshots, `on` is necessary, not
+sufficient: the server takes them only for a session it created itself from a
+request whose record says `on`. A session whose launch recorded its own
+workspace — a direct launch on ZFS, Btrfs or AgentHarborFS, a `--branch`
+launch, an ACP launch in place or in a clone — takes its continuous snapshots
+through its own hook when it opted in, and the server takes none for it.
+Whether the server created a session is a fact of the session, persisted with
+it; a session persisted without it counts as not created by the server. The
+server never infers the decision from the recorded `snapshotProvider`, which
+names the provider that made the workspace
+(`zfs|btrfs|agentharborfs|git|disable`), so a session whose provider was
+selected only to prepare its workspace (an `auto` that picked one) is not
+snapshotted.
+
 What an opted-out launch does, and does not do:
 
 - It installs **no per-tool-call snapshot hook**. The turn-boundary hooks
@@ -355,8 +387,8 @@ Auto detection evaluates all available providers and picks the highest‑scoring
    enabled.
 2. Btrfs subvolume: cow-overlay through subvolume snapshot + bind. Linux
    only.
-3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit, FUSE-T
-   fallback) and Windows (WinFsp). It scores as preferred when its host can
+3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit) and Windows
+   (WinFsp). It scores as preferred when its host can
    be brought up for the path, and below Git otherwise. Interpose mode is
    experimental on all three, and on a host and in a VM guest it is
    considered only when named. In a devcontainer it is the provider of the
@@ -393,9 +425,10 @@ The trait intentionally omits loosely‑typed `opts` maps. Common behavior is ca
 Before launching a local agent session, AH writes session workspace information to the local state DB (see State Persistence):
 
 - Selected `provider` (zfs|btrfs|agentharborfs|git|disable) and `workingCopy` mode
-- `workspace_path` (when applicable)
+- `workspace_path` (when applicable): where the agent's processes run — the source path for a working copy bound over it, with the working copy's own path recorded beside it
+- `continuousSnapshots` (`on|off`), the launch's opt-in decision (§"Continuous snapshots are opt-in")
 - `cleanup_token` (for robust teardown)
-- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory
+- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory; for AgentHarborFS, the branch id and the `transport` the branch was made through
 
 This record is created before the agent process starts and updated as snapshots/branches are created (rows in `fs_snapshots`).
 
@@ -571,6 +604,11 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
     The socket is `root:agent-harbor` mode `0660` in a `root`-owned `0750` directory:
     connecting grants root-level snapshot, clone and mount operations on the daemon's
     allowlisted datasets, so only members of the dedicated `agent-harbor` group may.
+  - Every member may use every allowlisted dataset. Scoping each allowlisted dataset
+    to the users and groups that may use it, identified by the socket's peer
+    credentials, is planned in
+    [Privileged-Daemon.md § Per-principal ZFS dataset scoping](../Sandboxing/Privileged-Daemon.md#per-principal-zfs-dataset-scoping)
+    `[status:approved]`; the group stays the gate for connecting.
   - Deliberately not `/run/agent-harbor`, which the enrollment daemon owns.
 - Daemon socket (user-started daemon): `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
   - Or: `$XDG_RUNTIME_DIR/agentharborfsd/ah-fs-snapshots-daemon`
@@ -578,8 +616,30 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
   a stale or inaccessible one included, which then fails socket validation loudly
   rather than being bypassed — and the user-started socket otherwise. A daemon running
   as root with no `--socket-path` binds the system socket.
-- FUSE mount: `/run/user/{uid}/agentharborfs`
-  - Or: `$XDG_RUNTIME_DIR/agentharborfs`
+- Per-user root: `/run/agentharborfsd-users/{uid}/` for the system service,
+  a sibling of the socket directory (a user-started daemon:
+  `$XDG_RUNTIME_DIR/agentharborfsd-users/{uid}/`;
+  `AGENTHARBORFSD_USER_ROOT` overrides the base). The daemon serves a FUSE
+  mount point, an interpose runtime directory or an interpose socket only
+  strictly beneath the caller's per-user root, and refuses every other path
+  ([Privileged-Daemon.md § Request paths are contained](../Sandboxing/Privileged-Daemon.md#request-paths-are-contained)).
+  The root and every directory above a caller's are the daemon's; clients
+  create nothing there and learn the root with `ResolveUserRoot`.
+- On-demand FUSE mount (one per workspace):
+  `<per-user root>/agentharborfs-{workspace-hash}` (dev mode:
+  `agentharborfs-{workspace-id}-{workspace-hash}`), made by the daemon and
+  given to the caller. `AGENTHARBORFS_FUSE_MOUNT_POINT` names one mount point
+  verbatim; the daemon refuses it unless it lies beneath the per-user root.
+- Interpose session (a client that names its paths):
+  `<per-user root>/interpose-sessions/{session}/agentharborfs.sock`, the runtime
+  directory `{session}` made by the daemon for the caller and removed with the
+  session. A request that names no paths gets `<per-user root>/interpose/`.
+  `AGENTHARBORFS_INTERPOSE_SOCKET_HINT` / `AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT`
+  are sent verbatim, under the same rule.
+- A daemon that predates `ResolveUserRoot` (and per-user roots) is served the
+  former paths: the FUSE mount beside `$XDG_RUNTIME_DIR/agentharborfs`, and the
+  interpose runtime directory under
+  `$XDG_RUNTIME_DIR/agentharborfs-interpose-sessions/`.
 
 ##### How the daemon resolves its helper binaries
 
@@ -643,7 +703,8 @@ the helper.
 **macOS:**
 
 - Daemon socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
-- Interpose socket: `$XDG_RUNTIME_DIR/agentharborfs-interpose/agentharborfs.sock` (or temp dir)
+- Interpose socket: beneath the caller's per-user root, as on Linux
+  (`<per-user root>/interpose-sessions/{session}/agentharborfs.sock`)
 - FUSE mount: `/tmp/agentharborfs-fuse`
 
 **Windows:**
@@ -666,6 +727,25 @@ During development, different git worktrees may contain incompatible modificatio
 
 This ensures tests only interact with their worktree's daemon. Dev mode never
 resolves to the Linux system socket.
+
+**Passwordless start and stop for agents** (`just
+enable-agent-iteration-on-daemon`, `scripts/manage-agent-iteration-sudoers.sh`).
+The sudoers drop-in names only a root-owned wrapper,
+`/usr/local/libexec/agent-harbor/iteration-{workspace-id}/ah-iteration-daemon`,
+with exactly `start`, `stop` or `restart`; the wrapper runs root-owned copies
+of the lifecycle scripts and binaries with a fixed PATH and pinned paths.
+Run as root, those scripts keep their launch records in
+`/run/agentharborfsd-iteration/{workspace-id}/` (root:root 0755; deliberately
+not `/run/agent-harbor`, the enrollment daemon's), never read or write a
+record in the developer's runtime directory, do every step on a developer
+path as the developer, and signal only a root process running the installed
+daemon binary. This does **not** yet make the drop-in a security boundary:
+the root daemon it starts can still be driven, through its socket, to chown
+a directory the developer names (a FUSE mount point, or a FUSE runtime
+directory swapped for a symlink) to the developer. Until the daemon confines
+mount points and runtime directories in dev mode as well
+([issue](../../issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org)),
+the drop-in gives every process running as the developer passwordless root.
 
 **The worktree's daemon is a test daemon, selected only by tests** (operator
 requirement of 2026-11-17,
@@ -699,18 +779,76 @@ running a test selects it itself:
 hook) fails when a dev environment sets it or a test entry point does not.
 
 **A missing production daemon is reported, never replaced by the test daemon**
-(operator decision, 2026-11-23,
-[issue](../../issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org)).
-When a workspace needs the privileged snapshots daemon and its ping fails, `ah`
-does not look for or run `scripts/start-ah-fs-snapshots-daemon.sh` (the
-checkout's test-daemon script), outside the test harness and whatever
-`AH_FS_SNAPSHOTS_DAEMON_AUTOSTART` says. It fails the launch with a message that
-names the missing production daemon, the socket it tried and how to enable the
-`ah-fs-snapshots-daemon` system service. The test harness keeps starting its own
-test daemon through the test entry points above. A host whose daemon is down (for
+(operator decision, 2026-11-23).
+When a workspace needs the privileged snapshots daemon and its ping fails
+outside dev mode, `ah` starts nothing. It fails the launch with a message that
+names the missing production daemon, the socket it tried and the command that
+enables the installed service:
+`sudo systemctl enable --now ah-fs-snapshots-daemon.socket` (the native
+packages), `sudo ah-fs-snapshots-daemon install` (macOS), or the
+`services.agent-harbor` module (NixOS). A host whose daemon is down (for
 example after a reboot) therefore refuses snapshot-backed launches until the
 daemon is started, instead of silently working on a daemon that allows only the
 test dataset.
+
+**`ah` never runs a daemon start script from a repository checkout.**
+Not the workspace's `scripts/start-ah-fs-snapshots-daemon.sh`, not the one
+beside the `ah` binary's build directory, and not any other file of any
+checkout. The repository `ah` works in is not trusted, and a daemon start runs
+outside the sandbox, as the operator and, through sudo, as root: a repository
+shaped like Agent Harbor would otherwise have its own script run whenever `ah`
+needed the daemon in it. Earlier versions of `ah` did exactly that, on by default
+(`AH_FS_SNAPSHOTS_DAEMON_AUTOSTART`, now retired and ignored).
+
+The one start `ah` performs is of the per-worktree **test** daemon, in dev mode
+only, and only on an explicit opt-in:
+
+- **Opt-in.** `AH_FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART=1` (or `true`). Unset, a
+  failed ping of the test daemon's socket fails the launch with both remedies:
+  `just start-ah-fs-snapshots-daemon` in the Agent Harbor checkout, or the
+  opt-in with the installed starter below. The opt-in is ignored, and the
+  message says so, outside dev mode: it never starts anything in place of the
+  production daemon.
+- **The only starter.** The root-owned wrapper
+  `/usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon`,
+  where `<workspace-id>` is the identifier in the test daemon's socket path
+  (`/run/user/<uid>/agentharborfsd/<workspace-id>/ah-fs-snapshots-daemon`).
+  `just enable-agent-iteration-on-daemon` installs it, with root-owned copies of the
+  lifecycle scripts and daemon binaries and a sudoers drop-in naming exactly
+  `<wrapper> start`. `ah` runs `sudo -n -- <wrapper> start`, with a root-owned
+  `sudo` from fixed system locations (never `PATH`), from `/`. The layout is one
+  constant in `crates/ah-cli/src/agent/workspace.rs`
+  (`INSTALLED_TEST_DAEMON_STARTER`, read only by `installed_test_daemon_starter`),
+  so a change of the installer's layout changes that constant and this paragraph.
+- **What `ah` checks before running it.** `ah` resolves the wrapper's path one
+  component at a time from `/`, reading each entry before following it, and
+  every entry it passes must be owned by uid 0: each directory (`/` included,
+  and every directory a symlink leads through), each symlink, and the file.
+  Each directory and the file must be writable by neither group nor others, so
+  a symlink in a directory someone else may write is refused, wherever it
+  points (as `scripts/lib/root-owned-install.sh` refuses it for the sudoers
+  installs). The path must end at a regular executable file outside the
+  workspace's repository and outside every checkout (no directory above it
+  holds `.git`). `ah` runs the resolved path. The `sudo` it uses passes the
+  same ownership walk (it comes from a fixed system location, which is never
+  inside a checkout). A
+  missing or refused wrapper fails the launch with the reason and the install
+  command, `just enable-agent-iteration-on-daemon`, run in the Agent Harbor
+  checkout whose daemon is under test.
+
+The test harness does not depend on this start. Its entry points only select
+the test daemon; it is started beforehand, with
+`just start-ah-fs-snapshots-daemon` (or the workspace prerequisite
+`just clean-restart-ah-fs-snapshots-daemon` in `.agents/config.toml`). The tests
+that drive real ZFS pin its socket (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`), and for a
+pinned socket a failed ping is always reported, never followed by a start.
+
+> **Lands together with, or after, the sudoers rework.** The starter is the one
+> the reworked `just enable-agent-iteration-on-daemon` installs
+> ([issue](../../issues/2026-11-30-the-daemon-development-sudoers-rule-grants-passwordless-root-through-a-binary-path-the-developers-own-build-writes.org)).
+> The recipe before that rework installs no such wrapper, so without it the
+> opt-in finds no starter and refuses. Should the rework settle on another
+> install layout, `INSTALLED_TEST_DAEMON_STARTER` and this section follow it.
 
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):

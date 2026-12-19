@@ -14,7 +14,7 @@ use ah_analytics::{AnalyticsView, HeatmapSection};
 use ratatui::{prelude::*, widgets::*};
 
 use crate::theme::Theme;
-use crate::view_model::analytics_model::AnalyticsViewModel;
+use crate::view_model::analytics_model::{AnalyticsViewModel, prevented_halt_rows};
 
 /// The heatmap shading ramp (low → high occupancy).
 const HEATMAP_RAMP: [char; 5] = [' ', '░', '▒', '▓', '█'];
@@ -91,18 +91,24 @@ pub fn render_analytics_screen(
         let plugin_area = chunks[3];
         let status_area = chunks[4];
         let bg = theme.bg;
+        // Palette parity (specs/Design-System/UI-Kit.md § ah-tui-kit): the
+        // frame's 16 ANSI colours are drawn in this theme's roles at its
+        // rung, and the plugin is told the theme (`{ base, depth, glyphs }`).
+        let plugin_theme = crate::view::plugin_panel::plugin_theme(theme);
+        let palette = crate::view::plugin_panel::plugin_frame_palette(theme, plugin_theme.depth);
         let surface = view_model.plugin_surface_mut().expect("surface present when has_plugins");
         // Reposition the container to its host-allocated Rect so the composited
         // box always lands inside the reserved band.
         surface.panels.place(plugin_area);
-        surface.panels.render(true, frame.buffer_mut(), bg);
+        surface.panels.set_theme(plugin_theme);
+        surface.panels.render(true, frame.buffer_mut(), bg, &palette);
         if let Some(slot) = surface.status_slot.as_ref() {
             crate::view::plugin_panel::render_slot_into(
                 slot,
                 true,
                 status_area,
                 frame.buffer_mut(),
-                bg,
+                palette.background(bg),
             );
         }
     }
@@ -140,10 +146,10 @@ fn render_sections(frame: &mut Frame<'_>, view: &AnalyticsView, area: Rect, them
         &view.prevented_halts.total.to_string(),
         theme,
     ));
-    for kind in &view.prevented_halts.by_kind {
+    for row in prevented_halt_rows(&view.prevented_halts) {
         lines.push(metric_line(
-            &format!("  {}", kind.label),
-            &kind.value.to_string(),
+            &format!("  {}", row.label),
+            &row.value.to_string(),
             theme,
         ));
     }
@@ -313,8 +319,16 @@ fn section_header(lines: &mut Vec<Line>, title: &str, theme: &Theme) {
 }
 
 fn metric_line<'a>(label: &str, value: &str, theme: &Theme) -> Line<'a> {
+    // Labels share a 20-column field; a longer one (a prevented-halt leaf name
+    // from `ah_analytics::prevented_halts::leaf`) keeps one space before its
+    // value.
+    let label = if label.chars().count() < 20 {
+        format!("{label:<20}")
+    } else {
+        format!("{label} ")
+    };
     Line::from(vec![
-        Span::styled(format!("{label:<20}"), Style::default().fg(theme.muted)),
+        Span::styled(label, Style::default().fg(theme.muted)),
         Span::styled(value.to_string(), Style::default().fg(theme.text)),
     ])
 }

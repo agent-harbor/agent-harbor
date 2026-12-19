@@ -59,10 +59,13 @@ use crate::dependencies::AgentProcessOwnership;
 use crate::inbox::{BudgetTrip, WaitFold};
 use crate::state::AppState;
 
-/// How often the server looks for the agent processes of sessions paused by
-/// budget whose grace period has run out ([`retire_paused_processes`]).
-pub const PAUSED_PROCESS_RETIRE_POLL_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(30);
+/// How often, by default, the budget-pause worker passes over the sessions
+/// paused by budget ([`crate::config::ServerConfig::budget_pause_poll_interval`]):
+/// it releases those no cap blocks any more
+/// ([`crate::budget_release::release_unblocked_pauses`]) and retires the
+/// agent processes whose grace period has run out
+/// ([`retire_paused_processes`]).
+pub const BUDGET_PAUSE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The notification kind of a budget-approval page. The routing contract's
 /// kind for an exhausted quota or budget; the payload's `extras.type` says
@@ -253,20 +256,39 @@ pub fn start_budget_pause_coordinator(state: &AppState) -> tokio::task::JoinHand
     })
 }
 
-/// Start the paused-process retirement worker
-/// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`",
-/// the paused-process retirement): every
-/// [`PAUSED_PROCESS_RETIRE_POLL_INTERVAL`] it runs
-/// [`retire_paused_processes`] at the wall clock. It runs for the server's
-/// lifetime.
+/// Start the budget-pause worker, the server's `paused-process retirer`
+/// dependency task (`specs/Spend-Circuit-Breakers.md` §
+/// "`SessionStatus::PausedByBudget`", the paused-process retirement, and
+/// § "Release when no cap blocks"): when the server starts and then every
+/// [`crate::config::ServerConfig::budget_pause_poll_interval`], at the wall
+/// clock, it releases the paused sessions no cap blocks any more
+/// ([`crate::budget_release::release_unblocked_pauses`]), then retires the
+/// idle agent processes of the sessions still paused whose grace period has
+/// run out ([`retire_paused_processes`]). It runs for the server's lifetime.
+///
+/// Releasing first means a released session's process is resumed, not
+/// retired. The pass at start completes an approval whose commit the server
+/// outlived without resuming its sessions: their ceiling no longer blocks
+/// them.
 pub fn start_paused_process_retirer(state: &AppState) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(PAUSED_PROCESS_RETIRE_POLL_INTERVAL);
+        // The first tick completes at once: the pass at start.
+        let mut interval = tokio::time::interval(state.config.budget_pause_poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Err(error) = Box::pin(crate::budget_release::release_unblocked_pauses(
+                &state, now_ms,
+            ))
+            .await
+            {
+                tracing::warn!(
+                    "the release of budget pauses no cap blocks could not list the paused \
+                     sessions: {error}"
+                );
+            }
             if let Err(error) = Box::pin(retire_paused_processes(&state, now_ms)).await {
                 tracing::warn!(
                     "the paused-process retirement could not list the paused sessions: {error}"
@@ -379,6 +401,7 @@ async fn retire_if_due(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &session.id,
+        "budget_pause_retire",
     )
     .await;
     let Some(pause) = WaitFold::of(&history)
@@ -439,6 +462,7 @@ pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &trip.session_id,
+        "budget_pause_trip",
     )
     .await;
     let Some(pause) = WaitFold::of(&history)

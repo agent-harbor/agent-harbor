@@ -529,7 +529,8 @@ The `phone` group (also owned by this brief) is the installed app on a phone
 `pages-taskdetails--default-i-phone`, `pages-notes--new-note-i-phone` and
 `pages-settings--notifications-i-phone` at `mobile` (390 × 844), and
 `pages-home--new-conversation-pixel`, `pages-taskdetails--default-pixel`,
-`pages-notes--new-note-pixel` and `pages-settings--general-pixel` at `pixel`
+`pages-notes--new-note-pixel`, `pages-notes--list-pixel` and
+`pages-settings--general-pixel` at `pixel`
 (412 × 915), and `pages-taskdetails--phone-keyboard-live-call` (a live call
 with a simulated on-screen keyboard) at `phone360` (360 × 640), dark and
 light. Each story sets the shell's
@@ -602,6 +603,69 @@ lets a token change sweep the app.
 components; overriding `.popup-surface`'s border or radius at a call site
 (`rounded-xl`, `border-bdr-subtle`, `border-purple-400/30`); per-component
 focus rings. Replace them with their semantic equivalents or a shared class.
+
+## Small-screen & phone viewports
+
+Operator direction (2026-12-18): _"The hub is complicated system and it
+frequently has issues. I'd love to have it accessible while I'm away and the
+UIs definitely need to improve their support for working well on small
+screens."_
+
+### MOBILE-AREQ1: Responsive single-column shell at phone widths (`<= 768px`) `[status:proposed]`
+
+- **Outcome:** At viewport widths `<= 768px` (covering 390×844 and 375×812
+  phones in portrait), the WebUI shell collapses to a single-column layout
+  with zero horizontal page overflow (`scrollWidth <= innerWidth`). Left and
+  right sidebars are closed by default on phone entry and open as full-screen
+  or sheet overlays with a clearly visible close control; selecting a
+  navigation target closes the drawer automatically.
+- **Rationale:** Desktop 3-column shells squeeze the active session and inbox
+  into unusable strips on a phone screen while travelling.
+- **Observation:** Playwright assertions at 390×844 and 375×812 confirm
+  `document.documentElement.scrollWidth <= window.innerWidth`, closed
+  sidebars on initial load, overlay open/close, and auto-close on navigation.
+
+### MOBILE-AREQ2: Touch-safe controls and non-zooming inputs on phones `[status:proposed]`
+
+- **Outcome:** At phone viewports (`<= 768px`), every primary interactive
+  control (navigation toggles, tab switches, inbox actions, submit/send
+  buttons, drawer close buttons) meets a `>= 44×44px` tap target, and text
+  inputs/composers use `font-size >= 16px` so mobile Safari and Chrome do
+  not auto-zoom on focus. The viewport uses `viewport-fit=cover`, `100dvh`,
+  and `env(safe-area-inset-*)` padding so bottom composers stay clear of
+  mobile browser chrome and home indicators.
+- **Rationale:** Sub-44px hit targets and iOS focus-zoom break one-handed
+  triage and prompting on phones.
+- **Observation:** Playwright bounding-box and computed-style checks at
+  390×844 verify `>= 44px` interactive hit targets and `>= 16px` composer
+  font sizes without altering `>= 1280px` desktop layout.
+
+### MOBILE-AREQ3: Top bar, inbox, session feed, and feedback frames stay usable on small screens `[status:proposed]`
+
+- **Outcome:** On phone viewports (`<= 768px`), the top bar wraps or moves
+  secondary metadata into an overflow/drawer control without clipping the
+  title or primary actions; the inbox list, session activity feed, manager
+  chat, and embedded `FeedbackFormFrame` render full-width with readable
+  wrapping, sticky/reachable composer or submit controls, and no sideways
+  scroll.
+- **Rationale:** Monitoring sessions, answering inbox questions, and talking
+  to the Manager are the primary mobile workflows when away from a desk.
+- **Observation:** Phone-viewport Storybook and Playwright interaction tests
+  exercise inbox selection, feedback submission, and manager/session prompt
+  submission at 390×844 and 375×812, plus a `1280×800` negative control
+  confirming desktop layout is unchanged.
+
+### MOBILE-AREQ4: Mobile layout regression coverage `[status:proposed]`
+
+- **Outcome:** Phone-viewport regressions at 390×844 and 375×812 (both Neon
+  Cyan and Figma Clean themes) run in the WebUI test suite, failing if any
+  page introduces horizontal overflow, sub-44px primary controls, or
+  auto-opened sidebars covering the main view.
+- **Rationale:** Desktop-only visual checks silently regress mobile usability
+  as new panels and toolbars are added.
+- **Observation:** Automated WebUI mobile regression test suite passes in
+  headless Chromium with falsifying CSS mutations verified red before
+  restoration.
 
 ## See also
 

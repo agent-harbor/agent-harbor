@@ -79,6 +79,11 @@ impl LaunchAccountAffinity {
         let Some(path) = db_path.filter(|path| path.is_file()) else {
             return Self::detached();
         };
+        if crate::daemon::direct_db_open::skip_direct_daemon_db_open(
+            "reading account affinity and live account counts",
+        ) {
+            return Self::detached();
+        }
         // Bounded like the launch's other optional opens: a database held by
         // another process's migration must not stop the agent from starting
         // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
@@ -462,6 +467,40 @@ impl LaunchAccountAffinity {
         Ok(())
     }
 
+    /// Record the workspace facts of this launch (`facts`: the repositories
+    /// the workspace includes and whether the session's view is a subset of
+    /// it, [`crate::agent::repo_llm_policy::launch_workspace_facts`]) on the
+    /// session's exposure record, beside the exposure set
+    /// (`specs/Credentials-Management.md`, "History exposure, in general" and
+    /// "What the record holds, and how it grows"). Every launch of a known
+    /// session records them, whatever account it runs on (ambient
+    /// credentials, the remote proxy's) and whether or not a policy restricts
+    /// the workspace; a continuation's launch records its own. They decide
+    /// nothing about which account the launch may use, so a failure to record
+    /// them is logged, never a launch failure.
+    pub async fn record_workspace_facts(
+        &self,
+        record: &SessionRecord,
+        facts: &ah_domain_types::WorkspaceFacts,
+    ) {
+        let Some(store) = self.store() else {
+            return;
+        };
+        match store.record_workspace_facts(&record.id, facts).await {
+            Ok(true) => {
+                debug!(session_id = %record.id, ?facts, "Recorded the launch's workspace facts")
+            }
+            Ok(false) => warn!(
+                session_id = %record.id,
+                "The session has no row to record the launch's workspace facts on"
+            ),
+            Err(error) => warn!(
+                session_id = %record.id,
+                "Could not record the launch's workspace facts: {error}"
+            ),
+        }
+    }
+
     /// Record the launch's account notice (FC10, rule 5: which accounts it
     /// considered and which it picked) on the session's durable event log, as
     /// a log event (`warn` when it starts on an account at its limit, `info`
@@ -667,6 +706,24 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock, a launch reads no account affinity from the daemon's
+    /// database: it launches detached (no live counts, no persisted binding),
+    /// as it does when the registry cannot be read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_a_running_daemons_registry_is_not_opened_for_affinity() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        let affinity =
+            LaunchAccountAffinity::open(Some(daemon.database()), Some("a-session")).await;
+        daemon.assert_untouched("LaunchAccountAffinity::open");
+        assert!(
+            affinity.db.is_none(),
+            "the launch is detached from the registry"
+        );
+    }
 
     /// SDS7 on the remote LLM proxy launch path: the proxy host's account is
     /// recorded through `record_remote_launch`, and the directories granted
@@ -1000,6 +1057,59 @@ mod tests {
         );
         assert!(persisted_permits(None, &other));
         assert!(!persisted_restricts(Some(&again)));
+    }
+
+    /// FM2 Spec Changes record 20 ("What the pin is, and when it may
+    /// break"): when a rotation breaks the pin of a seeded session, its
+    /// exposure set decides which accounts may take it over. The seed
+    /// inherits the parent's handoff ([`crate::session_seed::seed_affinity`]):
+    /// repositories whose policy permits `corp-a` and `corp-b`, and a data
+    /// source that permits `corp-a` only. The launch's rotation alternates
+    /// (`persisted_permits`, which `proxy_alternate_credentials` applies) and
+    /// the proxy's switch decision (`SessionAccountBinding::permits`, given
+    /// the persisted allow-list and governing set) both refuse `corp-b`
+    /// (outside the data source) and `personal` (outside the repositories),
+    /// and admit `corp-a`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_seeded_sessions_exposure_decides_who_may_take_it_over() {
+        let mut parent = SessionAccountAffinity {
+            effective_allowed_accounts: Some(vec!["corp-a".to_string(), "corp-b".to_string()]),
+            history_exposed_repositories: vec!["api".to_string()],
+            governing_data_sources: vec![ah_domain_types::DataSourceGovernance {
+                source: "directory:finance".to_string(),
+                allowed_providers: None,
+                allowed_accounts: Some(vec!["corp-a".to_string()]),
+            }],
+            ..SessionAccountAffinity::default()
+        };
+        parent.bind(
+            "corp-a",
+            Some("anthropic".to_string()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        let seeded = crate::session_seed::seed_affinity(&parent, 2);
+        let account = |name: &str| Account::new(name.to_string(), AgentSoftware::Claude);
+        assert!(persisted_permits(Some(&seeded), &account("corp-a")));
+        assert!(
+            !persisted_permits(Some(&seeded), &account("corp-b")),
+            "the data source in the exposure set excludes it"
+        );
+        assert!(
+            !persisted_permits(Some(&seeded), &account("personal")),
+            "the exposed repositories exclude it"
+        );
+        let binding = llm_api_proxy::rate_limit_wait::SessionAccountBinding {
+            associated_account: seeded.associated_account.clone(),
+            provider: seeded.associated_provider.clone(),
+            permitted_accounts: seeded.effective_allowed_accounts.clone(),
+            governing_data_sources: seeded.governing_data_sources.clone(),
+            ..Default::default()
+        };
+        assert!(binding.permits("corp-a"));
+        assert!(!binding.permits("corp-b"));
+        assert!(!binding.permits("personal"));
     }
 
     /// SDS7: a directory granted at launch narrows which accounts the launch

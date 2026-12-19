@@ -5,7 +5,19 @@
 
 use std::collections::HashMap;
 
+use zeroize::Zeroizing;
+
+use super::postmark::PostmarkCredentials;
 use crate::adapters::email::client::RawEmail;
+
+/// `install_metadata` field naming an install's relay provider.
+pub const RELAY_PROVIDER_FIELD: &str = "relay_provider";
+/// `install_metadata` field holding the SendGrid or Mailgun webhook HMAC key.
+pub const RELAY_SIGNING_SECRET_FIELD: &str = "relay_signing_secret";
+/// `install_metadata` field holding the Postmark webhook's Basic user.
+pub const POSTMARK_BASIC_USER_FIELD: &str = "postmark_basic_user";
+/// `install_metadata` field holding the Postmark webhook's Basic password.
+pub const POSTMARK_BASIC_PASSWORD_FIELD: &str = "postmark_basic_password";
 
 /// Identifier for which relay provider an install uses.  Mirrors the
 /// `install_metadata.relay_provider` field.
@@ -27,6 +39,15 @@ impl RelayProvider {
             "mailgun" => Some(RelayProvider::Mailgun),
             "postmark" => Some(RelayProvider::Postmark),
             _ => None,
+        }
+    }
+
+    /// The provider's name, as messages show it.
+    pub fn name(self) -> &'static str {
+        match self {
+            RelayProvider::Sendgrid => "SendGrid",
+            RelayProvider::Mailgun => "Mailgun",
+            RelayProvider::Postmark => "Postmark",
         }
     }
 }
@@ -51,6 +72,171 @@ pub enum RelayParseError {
     /// The payload names no envelope recipient (the routing key).
     #[error("the payload carries no envelope recipient: {0}")]
     EnvelopeMissing(String),
+    /// The request reuses a single-use webhook token (Mailgun's `token`)
+    /// already verified by the same signing key; refused as a replay.
+    #[error("possible replay: {0}")]
+    Replay(&'static str),
+    /// The token store cannot record the request's token because the key
+    /// holder's share is full; refused (fail closed) until tokens age out.
+    /// Not evidence of a replay: a transient refusal the provider retries.
+    #[error("token store full: {0}")]
+    ReplayStoreFull(&'static str),
+}
+
+/// Why a relay webhook's configuration is refused, before it serves a
+/// request. The message names the provider and the `install_metadata` field,
+/// never a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RelayConfigError {
+    /// `relay_provider` is absent or names no supported provider.
+    #[error(
+        "refusing to start the email relay: `relay_provider` must be one of sendgrid, mailgun, postmark"
+    )]
+    UnknownProvider,
+    /// A credential is absent, empty or blank.
+    #[error(
+        "refusing to start the {provider} relay: `{field}` is missing or empty; with an empty credential anyone can forge {provider} webhook requests"
+    )]
+    EmptySecret {
+        /// The provider ([`RelayProvider::name`]).
+        provider: &'static str,
+        /// The `install_metadata` field.
+        field: &'static str,
+    },
+    /// A credential is present but unusable.
+    #[error("refusing to start the {provider} relay: `{field}` {reason}")]
+    InvalidSecret {
+        /// The provider ([`RelayProvider::name`]).
+        provider: &'static str,
+        /// The `install_metadata` field.
+        field: &'static str,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+}
+
+/// A SendGrid or Mailgun webhook HMAC key known not to be empty
+/// ([`Self::new`]): an HMAC keyed with nothing is computable by anyone, so a
+/// relay with an empty key must not start. `Debug` redacts it.
+#[derive(Clone)]
+pub struct RelaySigningSecret(Zeroizing<String>);
+
+impl std::fmt::Debug for RelaySigningSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelaySigningSecret(<redacted>)")
+    }
+}
+
+/// The shortest relay secret accepted: the rule the deployment's own relay
+/// applies to its `AH_INBOUND_EMAIL_*` secrets
+/// (`ah_rest_server::inbound_email::relay::RelaySecrets::from_env_values`),
+/// so an install's secret is no weaker than the deployment's.
+///
+/// It is enforced on every request, not only at start-up: the per-install
+/// relay webhook validates the install's credentials
+/// ([`RelayCredentials::from_install_metadata`]) before it uses
+/// anything in the request, and refuses a request whose install's secret is
+/// shorter (`503`, so the provider retries while the operator rotates it).
+/// The deployment relay refuses to start with a shorter secret, and the
+/// server logs every relay install whose secret breaks the rule at
+/// start-up. The verifiers themselves refuse an empty key
+/// ([`super::MailgunVerifier::verify`], [`super::SendgridVerifier::verify`],
+/// [`super::PostmarkAuth::verify`]).
+pub const RELAY_SECRET_MIN_LEN: usize = 16;
+
+/// Why `value` cannot be a relay secret, if it cannot: it is shorter than
+/// [`RELAY_SECRET_MIN_LEN`] bytes, or holds a byte that is not printable
+/// ASCII (a space or a control character included).
+pub(crate) fn relay_secret_rule_violation(value: &str) -> Option<&'static str> {
+    (value.len() < RELAY_SECRET_MIN_LEN || !value.bytes().all(|b| b.is_ascii_graphic()))
+        .then_some("must be at least 16 printable ASCII characters without spaces")
+}
+
+impl RelaySigningSecret {
+    /// Accept `value`, read from `field`, as `provider`'s signing key. An
+    /// absent, empty or blank value is refused with
+    /// [`RelayConfigError::EmptySecret`], and one that breaks the
+    /// [`RELAY_SECRET_MIN_LEN`] rule with [`RelayConfigError::InvalidSecret`].
+    /// A usable value is kept as given.
+    pub fn new(
+        provider: RelayProvider,
+        field: &'static str,
+        value: Option<&str>,
+    ) -> Result<Self, RelayConfigError> {
+        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+            return Err(RelayConfigError::EmptySecret {
+                provider: provider.name(),
+                field,
+            });
+        };
+        if let Some(reason) = relay_secret_rule_violation(value) {
+            return Err(RelayConfigError::InvalidSecret {
+                provider: provider.name(),
+                field,
+                reason,
+            });
+        }
+        Ok(Self(Zeroizing::new(value.to_owned())))
+    }
+
+    /// The key, for the provider's verifier.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+/// The credentials an Email Channel install's relay webhook verifies
+/// requests with, read from its `install_metadata`
+/// ([`Self::from_install_metadata`]).
+#[derive(Clone, Debug)]
+pub enum RelayCredentials {
+    /// The SendGrid or Mailgun HMAC key (`relay_signing_secret`).
+    SigningSecret {
+        /// SendGrid or Mailgun.
+        provider: RelayProvider,
+        /// The key.
+        secret: RelaySigningSecret,
+    },
+    /// Postmark's Basic credentials (`postmark_basic_user`,
+    /// `postmark_basic_password`).
+    Postmark(PostmarkCredentials),
+}
+
+impl RelayCredentials {
+    /// Read the relay configuration from an install's `install_metadata`: the
+    /// provider (`relay_provider`) and its credentials. A configuration the
+    /// relay must not start with is refused, naming the field: an unknown
+    /// provider, or an absent, empty, blank or non-string credential (the
+    /// webhook would otherwise verify against `""`, which anyone can sign
+    /// with, or accept `Basic Og==`).
+    pub fn from_install_metadata(metadata: &serde_json::Value) -> Result<Self, RelayConfigError> {
+        let text = |field: &str| metadata.get(field).and_then(serde_json::Value::as_str);
+        let provider = text(RELAY_PROVIDER_FIELD)
+            .and_then(RelayProvider::parse)
+            .ok_or(RelayConfigError::UnknownProvider)?;
+        match provider {
+            RelayProvider::Sendgrid | RelayProvider::Mailgun => Ok(Self::SigningSecret {
+                provider,
+                secret: RelaySigningSecret::new(
+                    provider,
+                    RELAY_SIGNING_SECRET_FIELD,
+                    text(RELAY_SIGNING_SECRET_FIELD),
+                )?,
+            }),
+            RelayProvider::Postmark => Ok(Self::Postmark(PostmarkCredentials::new(
+                text(POSTMARK_BASIC_USER_FIELD).unwrap_or_default(),
+                text(POSTMARK_BASIC_PASSWORD_FIELD).unwrap_or_default(),
+            )?)),
+        }
+    }
+
+    /// The provider these credentials are for.
+    pub fn provider(&self) -> RelayProvider {
+        match self {
+            Self::SigningSecret { provider, .. } => *provider,
+            Self::Postmark(_) => RelayProvider::Postmark,
+        }
+    }
 }
 
 /// What an agent-mailbox relay webhook delivers to the inbound path
@@ -327,6 +513,143 @@ mod tests {
         assert_eq!(fields["empty"], b"");
         assert!(parse_urlencoded_form(b"a=%G1").is_err());
         assert!(parse_urlencoded_form(b"a=%4").is_err());
+    }
+
+    /// Start-up refuses an install whose relay would verify against an
+    /// empty secret, with an error naming the field and the provider.
+    #[test]
+    fn relay_credentials_refuse_an_empty_signing_secret_at_startup() {
+        for provider in ["mailgun", "sendgrid"] {
+            for metadata in [
+                serde_json::json!({ "relay_provider": provider, "relay_signing_secret": "" }),
+                serde_json::json!({ "relay_provider": provider, "relay_signing_secret": "  " }),
+                serde_json::json!({ "relay_provider": provider }),
+                serde_json::json!({ "relay_provider": provider, "relay_signing_secret": 7 }),
+            ] {
+                let err = RelayCredentials::from_install_metadata(&metadata)
+                    .expect_err("an empty secret must not start the relay");
+                assert!(
+                    matches!(err, RelayConfigError::EmptySecret { .. }),
+                    "{err:?}"
+                );
+                let text = err.to_string();
+                let name = RelayProvider::parse(provider).expect("provider").name();
+                assert!(
+                    text.contains("relay_signing_secret")
+                        && text.contains("empty")
+                        && text.contains(name),
+                    "the error names the field, the problem and the provider: {text}"
+                );
+            }
+        }
+        let err = RelayCredentials::from_install_metadata(&serde_json::json!({
+            "relay_provider": "postmark",
+            "postmark_basic_user": "",
+            "postmark_basic_password": "",
+        }))
+        .expect_err("empty Postmark credentials must not start the relay");
+        assert!(err.to_string().contains("postmark_basic_user"), "{err}");
+        assert_eq!(
+            RelayCredentials::from_install_metadata(
+                &serde_json::json!({ "relay_provider": "smtp" })
+            )
+            .expect_err("unknown provider"),
+            RelayConfigError::UnknownProvider
+        );
+        assert_eq!(
+            RelaySigningSecret::new(RelayProvider::Mailgun, "relay_signing_secret", Some(""))
+                .expect_err("empty"),
+            RelayConfigError::EmptySecret {
+                provider: "Mailgun",
+                field: "relay_signing_secret"
+            }
+        );
+    }
+
+    #[test]
+    fn relay_credentials_accept_configured_secrets_and_redact_them() {
+        let creds = RelayCredentials::from_install_metadata(&serde_json::json!({
+            "relay_provider": "Mailgun",
+            "relay_signing_secret": "key-0123456789abcdef",
+        }))
+        .expect("configured");
+        assert_eq!(creds.provider(), RelayProvider::Mailgun);
+        assert!(!format!("{creds:?}").contains("0123456789abcdef"));
+        match &creds {
+            RelayCredentials::SigningSecret { secret, .. } => {
+                assert_eq!(secret.as_bytes(), b"key-0123456789abcdef");
+            }
+            other => panic!("expected a signing secret: {other:?}"),
+        }
+        let postmark = RelayCredentials::from_install_metadata(&serde_json::json!({
+            "relay_provider": "postmark",
+            "postmark_basic_user": "ah-user",
+            "postmark_basic_password": "ah-pass-0123456789",
+        }))
+        .expect("configured");
+        assert_eq!(postmark.provider(), RelayProvider::Postmark);
+        assert!(!format!("{postmark:?}").contains("ah-pass"));
+    }
+
+    /// Start-up holds an install's secrets to the deployment relay's rule:
+    /// at least 16 printable ASCII characters without spaces.
+    #[test]
+    fn relay_credentials_refuse_short_or_non_printable_secrets_at_startup() {
+        for secret in [
+            "x",
+            "short-secret",
+            "0123456789abcde",
+            "0123456789 abcdef",
+            "0123456789abcdé",
+        ] {
+            let err = RelaySigningSecret::new(
+                RelayProvider::Mailgun,
+                RELAY_SIGNING_SECRET_FIELD,
+                Some(secret),
+            )
+            .expect_err("a weak secret must not start the relay");
+            assert!(
+                matches!(
+                    err,
+                    RelayConfigError::InvalidSecret {
+                        field: "relay_signing_secret",
+                        ..
+                    }
+                ),
+                "{secret:?}: {err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("16") && text.contains("Mailgun"), "{text}");
+            assert!(
+                !text.contains(secret),
+                "the error never quotes the value: {text}"
+            );
+        }
+        assert!(
+            RelaySigningSecret::new(
+                RelayProvider::Sendgrid,
+                RELAY_SIGNING_SECRET_FIELD,
+                Some("0123456789abcdef")
+            )
+            .is_ok(),
+            "16 printable characters are enough"
+        );
+        let err = RelayCredentials::from_install_metadata(&serde_json::json!({
+            "relay_provider": "postmark",
+            "postmark_basic_user": "ah-user",
+            "postmark_basic_password": "ah-pass",
+        }))
+        .expect_err("a short Postmark password must not start the relay");
+        assert!(
+            matches!(
+                err,
+                RelayConfigError::InvalidSecret {
+                    field: "postmark_basic_password",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

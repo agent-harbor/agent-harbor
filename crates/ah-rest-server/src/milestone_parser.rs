@@ -132,11 +132,11 @@ pub fn parse_milestone_file(path: &str, content: &str) -> MilestoneFileProgress 
         if in_verification_section {
             if let Some(ref mut ms) = current_ms {
                 if let Some(status_val) = extract_yaml_value(trimmed, "status") {
-                    match status_val {
-                        "passing" => ms.verif_passing += 1,
-                        "failing" => ms.verif_failing += 1,
-                        "pending" => ms.verif_pending += 1,
-                        _ => {}
+                    match verification_outcome(status_val) {
+                        Some(VerificationOutcome::Passing) => ms.verif_passing += 1,
+                        Some(VerificationOutcome::Failing) => ms.verif_failing += 1,
+                        Some(VerificationOutcome::Pending) => ms.verif_pending += 1,
+                        None => {}
                     }
                 }
             }
@@ -210,6 +210,38 @@ impl MilestoneBuilder {
     }
 }
 
+/// What a Verification entry's `status:` says of its test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    Passing,
+    Failing,
+    Pending,
+}
+
+/// The leading verb of a Verification `status:`, with what follows it (a
+/// date, a host, a commit, "N passed, M failed" counts) and a trailing `,`,
+/// `;` or `:` dropped.
+pub fn verification_status_token(raw: &str) -> &str {
+    raw.split_whitespace().next().unwrap_or("").trim_end_matches([',', ';', ':'])
+}
+
+/// How a Verification `status:` counts, by its leading token
+/// ([`verification_status_token`]): `passing`, `passed` and the aliases
+/// `completed` and `done` are passing; `failing` and `failed` are failing;
+/// `pending` is pending; anything else counts in none of them
+/// (`ah-lib/specs/Milestones-Files.md`). The one rule a served plan's counts
+/// and the CLI's milestone status gate share
+/// (`ah_cli::lint::status_gate::verification_is_passing`), so the two never
+/// differ.
+pub fn verification_outcome(raw: &str) -> Option<VerificationOutcome> {
+    match verification_status_token(raw) {
+        "passing" | "passed" | "completed" | "done" => Some(VerificationOutcome::Passing),
+        "failing" | "failed" => Some(VerificationOutcome::Failing),
+        "pending" => Some(VerificationOutcome::Pending),
+        _ => None,
+    }
+}
+
 /// Extract a value from an Org property line like `:key: value`.
 fn extract_property<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let pattern = format!(":{}:", key);
@@ -242,10 +274,12 @@ fn extract_yaml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// Returns `(id, title)` e.g. `("M0", "Greeting Module")`.
 ///
 /// A milestone ID (`ah-lib/specs/Milestones-Files.md` § "Milestone ID
-/// Format") is one or more uppercase letters, an optional `.`, digits and an
-/// optional letter suffix (`M0`, `M0b`, `F.13`, `EP17`, `WA2b`, `M17B`), with
-/// an optional uppercase workflow prefix ending in `-` (`IP-M1`). Prose
-/// headings such as `** Notes: …` or `** Step 1: …` are not IDs.
+/// Format") is zero or more uppercase prefixes ending in `-` (`IP-`, `CXP-EVM-`,
+/// `M-S0L-`), then either one or more uppercase letters, an optional `.`,
+/// digits and an optional letter suffix (`M0`, `M0b`, `F.13`, `EP17`, `WA2b`,
+/// `M17B`, `IP-M1`), or, after at least one prefix, digits and an optional
+/// letter suffix (`DEL-9`, `CXP-EVM-6`, `YH-3a`). Prose headings such as
+/// `** Notes: …` or `** Step 1: …` are not IDs.
 fn parse_milestone_heading(line: &str) -> Option<(String, String)> {
     // Must start with exactly `** ` (2-star Org heading)
     let rest = line.strip_prefix("** ")?;
@@ -262,20 +296,31 @@ fn parse_milestone_heading(line: &str) -> Option<(String, String)> {
 }
 
 fn is_milestone_id(id: &str) -> bool {
-    // An optional workflow prefix: uppercase letters and a `-`.
-    let id = match id.split_once('-') {
-        Some((prefix, rest))
-            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_uppercase()) =>
+    // `-` cannot occur in the core, so every `-`-separated segment but the
+    // last is a prefix: an uppercase letter, then uppercase letters and digits.
+    let mut segments = id.split('-');
+    let core = segments.next_back().unwrap_or_default();
+    let mut prefixes = 0usize;
+    for prefix in segments {
+        let mut bytes = prefix.bytes();
+        if !(bytes.next().is_some_and(|b| b.is_ascii_uppercase())
+            && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
         {
-            rest
+            return false;
         }
-        Some(_) => return false,
-        None => id,
+        prefixes += 1;
+    }
+    let letters = core.chars().take_while(|c| c.is_ascii_uppercase()).count();
+    let rest = if letters > 0 {
+        core[letters..].strip_prefix('.').unwrap_or(&core[letters..])
+    } else if prefixes > 0 {
+        // A numeric core (`DEL-9`) is valid only after a prefix.
+        core
+    } else {
+        return false;
     };
-    let letters = id.chars().take_while(|c| c.is_ascii_uppercase()).count();
-    let rest = id[letters..].strip_prefix('.').unwrap_or(&id[letters..]);
     let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    letters > 0 && digits > 0 && rest[digits..].chars().all(|c| c.is_ascii_alphabetic())
+    digits > 0 && rest[digits..].chars().all(|c| c.is_ascii_alphabetic())
 }
 
 /// The facts of one revision of a milestone file that the workspace feed's
@@ -508,6 +553,68 @@ mod tests {
         assert_eq!(m0.deliverables.total, 5);
     }
 
+    /// Issue `issues/2026-11-28-the-servers-plan-parser-drops-annotated-verification-statuses-so-served-plans-undercount-passing-tests.org`:
+    /// a Verification entry's status counts by its leading token, as the
+    /// CLI's milestone status gate reads it, so an annotation (a date, a
+    /// host, a commit, counts) and the aliases `passed`, `completed`,
+    /// `done` and `failed` count. Control: an unknown verb counts in none of
+    /// the three, and a plain `pending` still counts as pending.
+    ///
+    /// @tag ah-rest-server milestones
+    /// @spec ah-lib/specs/Milestones-Files.md
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_annotated_and_aliased_verification_statuses_count() {
+        let content = r#"#+TITLE: Status Test
+
+* Milestones
+
+** M0: Annotated
+   :PROPERTIES:
+   :status: active
+   :END:
+
+*** Verification
+    - test: a
+      status: passing 2026-11-28 (high-mem-server, targeted nextest)
+    - test: b
+      status: passing 2026-11-04 at 9b81d02
+    - test: c
+      status: passed
+    - test: d
+      status: completed
+    - test: e
+      status: done, 3 passed
+    - test: f
+      status: failing 2026-11-28 (1 failed)
+    - test: g
+      status: failed
+    - test: h
+      status: pending
+    - test: i
+      status: pending until FES-M3
+    - test: j
+      status: unknown-verb
+"#;
+        let result = parse_milestone_file("test.milestones.org", content);
+        let counts = &result.milestones[0].verifications;
+        assert_eq!(
+            (counts.passing, counts.failing, counts.pending),
+            (5, 2, 2),
+            "passing, failing, pending"
+        );
+        for (raw, expected) in [
+            ("passing 2026-11-28 (x)", Some(VerificationOutcome::Passing)),
+            ("done, 3 passed", Some(VerificationOutcome::Passing)),
+            ("failed;", Some(VerificationOutcome::Failing)),
+            ("pending", Some(VerificationOutcome::Pending)),
+            ("delivered", None),
+            ("", None),
+        ] {
+            assert_eq!(verification_outcome(raw), expected, "{raw:?}");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_empty_file() {
@@ -533,7 +640,19 @@ mod tests {
         assert_eq!(parse_milestone_heading("*** M0: Sub-heading"), None);
         assert_eq!(parse_milestone_heading("* M0: Top level"), None);
         // Campaign and namespaced IDs (Milestones-Files.md).
-        for id in ["EP17", "WA2b", "IP-M1", "M17B", "F.13", "M0b"] {
+        for id in [
+            "EP17",
+            "WA2b",
+            "IP-M1",
+            "M17B",
+            "F.13",
+            "M0b",
+            "DEL-9",
+            "CXP-EVM-6",
+            "YH-3a",
+            "M-S0L-12",
+            "P0-M1",
+        ] {
             assert_eq!(
                 parse_milestone_heading(&format!("** {id}: Title")),
                 Some((id.to_string(), "Title".to_string()))
@@ -542,6 +661,22 @@ mod tests {
         // Prose headings with a colon are not milestones.
         assert_eq!(parse_milestone_heading("** Notes: on scope"), None);
         assert_eq!(parse_milestone_heading("** Step 1: first"), None);
+        // A bare number, a dangling prefix and a word suffix are not IDs.
+        for id in [
+            "9",
+            "DEL-",
+            "-9",
+            "DEL-.9",
+            "M4-perf",
+            "CS-Complete",
+            "Del-9",
+        ] {
+            assert_eq!(
+                parse_milestone_heading(&format!("** {id}: Title")),
+                None,
+                "{id}"
+            );
+        }
     }
 
     #[test]

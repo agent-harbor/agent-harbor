@@ -12,11 +12,12 @@
 //! need. The token itself is never part of it: the API client reads it from
 //! the dir when it is built ([`crate::token::TokenSource`]).
 //!
-//! [`ConfigDirLogins`] is the implementation until milestone CLD-M1 lands the
-//! vault-held full login: it reads a directory the operator (or CLD-M1's
-//! materialisation) has filled. CLD-M1 replaces it with one that first
-//! writes the vault's login into the same dir under the held-login lock.
-//! [`StaticLogins`] is the in-memory implementation tests use.
+//! [`ConfigDirLogins`] reads a directory the operator, or the materialization
+//! of a held full login, has filled. `ah cloud` materializes the held login
+//! of an account into that same dir, under the held-login lock, before it
+//! reads it (`ah_credentials::claude_full_login::materialize_cloud_login`;
+//! this crate does not depend on the credential store, so the CLI joins
+//! them). [`StaticLogins`] is the in-memory implementation tests use.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -79,6 +80,14 @@ pub enum LoginError {
         /// The account label.
         account: String,
     },
+    /// The account's held login could not be materialized into its dir.
+    #[error("the held login of account {account} cannot be used: {detail}")]
+    Unavailable {
+        /// The account label.
+        account: String,
+        /// Why, with the credential store's code; never a token value.
+        detail: String,
+    },
 }
 
 /// The source of every account's login material.
@@ -113,17 +122,24 @@ impl ConfigDirLogins {
     pub fn config_dir(&self, account: &str) -> PathBuf {
         self.configured.get(account).cloned().unwrap_or_else(|| self.root.join(account))
     }
-}
 
-impl AccountLogins for ConfigDirLogins {
-    fn login(&self, account: &str) -> Result<AccountLogin, LoginError> {
+    /// The config dir of `account`, refused when it is the default
+    /// `~/.claude` (CLD-AREQ6). A caller that writes a login into the dir
+    /// asks this first.
+    pub fn usable_dir(&self, account: &str) -> Result<PathBuf, LoginError> {
         let dir = self.config_dir(account);
         if self.default_dir.as_ref().is_some_and(|default| same_dir(default, &dir)) {
             return Err(LoginError::DefaultConfigDir {
                 account: account.to_owned(),
             });
         }
-        read_login(account, &dir)
+        Ok(dir)
+    }
+}
+
+impl AccountLogins for ConfigDirLogins {
+    fn login(&self, account: &str) -> Result<AccountLogin, LoginError> {
+        read_login(account, &self.usable_dir(account)?)
     }
 }
 

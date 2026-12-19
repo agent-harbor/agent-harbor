@@ -118,6 +118,24 @@ impl AgentProcessHandle {
         }
     }
 
+    /// Own an agent execution this process did not start: a runner a
+    /// restarted supervisor adopted (Agent Session Supervision §4 step 3).
+    ///
+    /// `owner` follows the execution and, when the token is cancelled,
+    /// retires it. It carries the same contract as every owner of this
+    /// handle: it MUST NOT return until the execution it owns is physically
+    /// gone (or, on a natural end, has ended), because callers that join the
+    /// handle (a stop, a cancel) release the session's workspace next. The
+    /// outcome it returns is what the completion sweep settles the session
+    /// from.
+    pub fn adopt<F, Fut>(owner: F) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: Future<Output = AgentProcessOutcome> + Send + 'static,
+    {
+        Self::spawn(owner)
+    }
+
     /// Construct a controlled lifecycle fixture for cross-crate tests.
     ///
     /// Fixture outcomes are NOT process-absence receipts. Production callers

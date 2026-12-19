@@ -18,7 +18,7 @@
 - **Sandbox spec**: `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
 - **Test filesystem setup**: `specs/Test-Filesystem.md`
 - **E2E test design**: `tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md`
-- **Windows release status**: `milestones/Windows.Release.status.md`
+- **Windows release status**: `docs/archive/milestone-status/Windows.Release.md`
 
 ---
 
@@ -156,7 +156,7 @@ signing is partially wired. No Electron E2E tests run on Windows yet.
 ### Files
 
 - `electron-app/electron-builder.yml`
-- `milestones/Windows.Release.status.md` (W3, W4)
+- `docs/archive/milestone-status/Windows.Release.md` (W3, W4)
 
 ---
 

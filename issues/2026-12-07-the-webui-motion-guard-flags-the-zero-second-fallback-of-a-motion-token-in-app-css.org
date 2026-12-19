@@ -1,0 +1,27 @@
+#+TITLE: The WebUI motion guard flags the zero-second fallback of a motion token in app.css
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor spend-otel at b36b60f9f48 on gpu-server-002, =just webui-test-unit=, 2026-12-07 (round K of Spend Circuit-Breakers); the files involved are unchanged on agents da56c6be38b and 08521dae63b
+  :area: =webui/app/src/__tests__/motion-guard.test.ts=, =webui/app/src/app.css=
+  :owner: [[file:../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org][Agent-Harbor-Phone.milestones.org]] (b06d757e130, "fix(phone): a live call's compact bar stays above the keyboard", added the declaration)
+  :spec: [[file:../specs/Design-System/Design-System.md][Design-System.md]] § Motion
+  :END:
+
+* Observed
+
+  =motion goes through the one switch (Design-System.md "Motion") > no
+  stylesheet names a raw duration outside the motion tokens= fails with one
+  finding:
+  =app/src/app.css:120: transition: transform var(--motion-duration-fast, 0s) ease-out=.
+  The duration is the motion token; the guard reads its =0s= fallback as a raw
+  duration. The run's log is =~/ah/fixes/spend-otel-g2/scratch/k1/webui-unit-base.log= on gpu-server-002 (the clean base); the same failure is in =webui-unit.log= (the round K tree, whose change touches none of these files).
+
+* Expected
+
+  [[file:../specs/Design-System/Design-System.md][Design-System.md § Motion]]:
+  durations go through the motion tokens. Either the guard accepts a token's
+  fallback inside =var(...)=, or =app.css= drops the fallback; the test passes
+  on the mainline.

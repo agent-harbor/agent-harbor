@@ -5,6 +5,7 @@
 
 import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtensionsRequest } from '../../../api.js';
 import { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from '../../../api.js';
+import { format, t } from '../../../l10n';
 import { accountChoiceSettings } from '../../../viewmodel/account-picker-vm.js';
 import type { LaunchAccountChoice } from './LaunchOptionsModal.js';
 
@@ -23,13 +24,25 @@ export type DraftRepository = {
   keywords?: string[];
 };
 
+/** "No repository": the repository choice of a task that runs in none. */
+export const noRepositoryLabel = (): string => format(t`No repository`);
+
+/** "Repository": the repository picker's label (the draft card, the launch dialog). */
+export const repositoryLabel = (): string => format(t`Repository`);
+
+/** "Branch": the Git branch picker's label (the draft card, the launch dialog). */
+export const branchLabel = (): string => format(t({ ctx: 'git branch' })`Branch`);
+
 /**
  * Repository-free tasks are the portable baseline for an enrolled executor.
  * They let a hosted user run an agent without first registering a Git checkout.
  */
 export const NO_REPOSITORY: DraftRepository = {
   id: '__no_repository__',
-  name: 'No repository',
+  // Formatted when read, so it follows the current locale.
+  get name() {
+    return noRepositoryLabel();
+  },
   mode: 'none',
   keywords: ['none', 'scratch', 'standalone'],
 };
@@ -119,10 +132,10 @@ export const buildDraftTaskRequest = (input: {
 }): CreateTaskRequest => {
   const primaryAgent = input.agents[0];
   if (!primaryAgent) {
-    throw new Error('No agent selected');
+    throw new Error(format(t`No agent selected`));
   }
   if (input.repository.mode !== 'none' && !input.repository.url) {
-    throw new Error('Selected Git repository has no URL');
+    throw new Error(format(t`Selected Git repository has no URL`));
   }
 
   const request: CreateTaskRequest = {

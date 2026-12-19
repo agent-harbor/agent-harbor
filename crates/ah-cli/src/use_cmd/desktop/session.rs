@@ -454,13 +454,34 @@ pub(crate) fn with_display_liveness(
 
 /// Persist a session's metadata. Creates the metadata dir on demand.
 pub fn save_metadata(session: &DesktopSession) -> Result<()> {
-    let dir = metadata_dir();
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("create desktop session metadata dir {}", dir.display()))?;
-    let path = metadata_path(&session.session_id);
+    save_metadata_in(&metadata_dir(), session)
+}
+
+/// [`save_metadata`] into `dir`.
+///
+/// The metadata of a login-session desktop carries the Appium server's secret
+/// endpoint (SEC-498), and `dir` defaults to one under the temporary directory,
+/// which need not be per-user. So `dir` must be this user's alone: it is
+/// created `0700`, an existing one this user owns is closed to others, and one
+/// another user owns or could write into is refused
+/// ([`ah_domain_types::private_dir::ensure_private_dir_tightened`]). The file
+/// is written `0600` and replaces whatever was at its path, a planted link
+/// included, without following it.
+pub(crate) fn save_metadata_in(dir: &Path, session: &DesktopSession) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "create the parent of the desktop session metadata dir {}",
+                dir.display()
+            )
+        })?;
+    }
+    ah_domain_types::private_dir::ensure_private_dir_tightened(dir)
+        .with_context(|| format!("desktop session metadata dir {}", dir.display()))?;
+    let path = dir.join(format!("{}.json", session.session_id));
     let bytes =
         serde_json::to_vec_pretty(session).context("serialize desktop session metadata to JSON")?;
-    std::fs::write(&path, bytes)
+    ah_domain_types::private_dir::replace_private_file(&path, &bytes)
         .with_context(|| format!("write desktop session metadata to {}", path.display()))?;
     Ok(())
 }
@@ -1230,8 +1251,17 @@ impl RestartAppiumArgs {
 
             let previous = super::macos_appium::load_record(&session_id);
             let log_path = macos_appium_log_path(&session_id);
-            let record =
-                super::macos_appium::restart_server(&session_id, &endpoint, &log_path).await?;
+            // The replacement is bounded by the session's lifecycle host, like
+            // the server it replaces (SEC-498).
+            let record = super::macos_appium::restart_server(
+                &session_id,
+                &endpoint,
+                &log_path,
+                target.entity.pid,
+            )
+            .await?;
+            let endpoint = record.endpoint.clone();
+            let shown = super::appium_server::redacted_endpoint(&endpoint);
 
             // The session identity is what recovery must preserve; assert it
             // here rather than trusting the call above, so a regression that
@@ -1250,7 +1280,7 @@ impl RestartAppiumArgs {
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "sessionId": session_id,
-                        "endpoint": endpoint,
+                        "endpoint": shown,
                         "previousPid": previous.as_ref().map(|r| r.pid),
                         "pid": record.pid,
                         "restartCount": record.restart_count,
@@ -1259,7 +1289,7 @@ impl RestartAppiumArgs {
                 );
             } else {
                 println!(
-                    "Restarted Appium for desktop session {session_id} at {endpoint} \
+                    "Restarted Appium for desktop session {session_id} at {shown} \
                      (pid {} -> {}, restart #{})",
                     previous
                         .as_ref()
@@ -1276,8 +1306,11 @@ impl RestartAppiumArgs {
 
 /// Where a macOS session's Appium server writes its log.
 #[cfg(target_os = "macos")]
+///
+/// It is in a directory of its own that only the operator can enter, beside
+/// the server's config file: both carry the server's secret base path (SEC-498).
 pub(crate) fn macos_appium_log_path(session_id: &str) -> PathBuf {
-    desktop_session_artifacts_dir(session_id).join("appium.log")
+    desktop_session_artifacts_dir(session_id).join("appium").join("appium.log")
 }
 
 impl SessionShowArgs {
@@ -1285,7 +1318,9 @@ impl SessionShowArgs {
         match load_metadata(&self.session)? {
             Some(session) => {
                 if self.json {
-                    let output = serde_json::to_string_pretty(&session)?;
+                    let mut value = serde_json::to_value(&session)?;
+                    redact_appium_secret(&mut value, &session.appium_endpoint);
+                    let output = serde_json::to_string_pretty(&value)?;
                     println!("{output}");
                 } else {
                     println!("Session: {}", session.session_id);
@@ -1372,6 +1407,11 @@ impl InternalSessionHostArgs {
             );
             substrate = Some(super::linux_substrate::LinuxSubstrate::attach_local()?);
         }
+        // The endpoint this session is registered with. On macOS it gains the
+        // Appium server's secret base path once the server is up (SEC-498).
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut session_endpoint = self.endpoint.clone();
+
         #[cfg(not(target_os = "linux"))]
         if backend == DesktopSessionBackend::Real {
             bail!(
@@ -1396,17 +1436,20 @@ impl InternalSessionHostArgs {
                  automation will move the real cursor and type into the focused window",
                 self.id
             );
-            let artifacts_dir = desktop_session_artifacts_dir(&self.id);
-            std::fs::create_dir_all(&artifacts_dir).with_context(|| {
-                format!("create desktop artifacts dir {}", artifacts_dir.display())
-            })?;
-            super::macos_appium::start_server(
+            // The Appium config and log carry the secret base path: the
+            // artifacts dir and its parent must be this user's alone (SEC-498).
+            let artifacts_dir = private_session_artifacts_dir(&std::env::temp_dir(), &self.id)?;
+            // Bounded by this host: if it dies without its teardown, the
+            // server stops too (SEC-498).
+            let record = super::macos_appium::start_server(
                 &self.id,
                 &self.endpoint,
                 0,
                 &macos_appium_log_path(&self.id),
+                std::process::id(),
             )
             .await?;
+            session_endpoint = record.endpoint;
 
             let metadata = DesktopSession {
                 session_id: self.id.clone(),
@@ -1417,7 +1460,7 @@ impl InternalSessionHostArgs {
                 owner_account: std::env::var("USER").unwrap_or_else(|_| "agent".to_string()),
                 display_handle: MACOS_DISPLAY.to_string(),
                 accessibility_handle: "macos-axuielement".to_string(),
-                appium_endpoint: self.endpoint.clone(),
+                appium_endpoint: session_endpoint.clone(),
                 remote_view: RemoteView {
                     provider: "rustdesk".to_string(),
                     state: RemoteViewState::Stopped,
@@ -1501,7 +1544,7 @@ impl InternalSessionHostArgs {
             pid_start_time: self_ref.start_time,
             owner_pid: self.owner_pid,
             owner_pid_start_time: self.owner_pid_start_time,
-            rpc_endpoint: Some(rpc_endpoint_for_backend(backend, &self.endpoint)),
+            rpc_endpoint: Some(rpc_endpoint_for_backend(backend, &session_endpoint)),
             idle_timeout: Duration::from_secs(self.idle_timeout),
         }) {
             Ok(entity) => entity,
@@ -1590,6 +1633,12 @@ fn resolve_session_endpoint(requested: &str) -> Result<String> {
     if !needs_private_port {
         return Ok(requested.to_string());
     }
+    // A macOS server drives the operator's login session: it takes a port from
+    // the range the sandbox denies to agents (SEC-498).
+    #[cfg(target_os = "macos")]
+    if backend.is_local() {
+        return super::appium_server::allocate_reserved_endpoint();
+    }
     allocate_loopback_endpoint()
 }
 
@@ -1638,7 +1687,28 @@ fn wait_for_webdriver_endpoint(endpoint: &str, timeout: Duration) -> Result<()> 
 }
 
 pub(crate) fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
-    std::env::temp_dir().join("ah-desktop-artifacts").join(session_id)
+    artifacts_dir_under(&std::env::temp_dir(), session_id)
+}
+
+fn artifacts_dir_under(base: &Path, session_id: &str) -> PathBuf {
+    base.join("ah-desktop-artifacts").join(session_id)
+}
+
+/// The session's artifacts dir under `base` (the temporary directory), with
+/// both it and the shared `ah-desktop-artifacts` above it created `0700` and
+/// owned by this user. An existing one this user owns is closed to others; one
+/// another user owns or could write into is refused, so a `base` shared by
+/// several users (a `TMPDIR` of `/tmp`) cannot be used to plant or swap the
+/// Appium config (SEC-498).
+// Only the macOS login-session path calls it; its tests run on every Unix.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn private_session_artifacts_dir(base: &Path, session_id: &str) -> Result<PathBuf> {
+    let dir = artifacts_dir_under(base, session_id);
+    for level in [dir.parent().unwrap_or(base), dir.as_path()] {
+        ah_domain_types::private_dir::ensure_private_dir_tightened(level)
+            .with_context(|| format!("desktop artifacts dir {}", level.display()))?;
+    }
+    Ok(dir)
 }
 
 #[cfg(target_os = "linux")]
@@ -1758,12 +1828,21 @@ pub(crate) async fn create_desktop_session(options: CreateDesktopSessionOptions)
     register_through_lifecycle_host(&id, &options).await
 }
 
-/// A fresh Agent Harbor desktop `sessionId` (`d-` and 12 hex digits of a v7
-/// UUID). Under the GuiAssert substrate it is also the GuiAssert session's
-/// `--name`, so the two ids coincide.
+/// A fresh Agent Harbor desktop `sessionId`: `d-` and 12 hex digits (48
+/// bits) from the OS random source. Under the GuiAssert substrate it is also
+/// the GuiAssert session's `--name`, so the two ids coincide.
+///
+/// The digits used to be the first 12 of a v7 UUID, which are its creation
+/// millisecond and nothing else (SEC-522): an id could be guessed from the time
+/// a session was created, and two sessions created in the same millisecond
+/// got the same one. The length is unchanged, so every place that names a
+/// file or socket after the id keeps its length.
 pub(crate) fn new_session_id() -> String {
-    let uuid = uuid::Uuid::now_v7().simple().to_string();
-    format!("d-{}", &uuid[..12])
+    use rand::RngCore;
+    let mut bytes = [0u8; 6];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("d-{hex}")
 }
 
 /// Spawn the lifecycle host for session `id` and wait until it has
@@ -1809,8 +1888,7 @@ pub(crate) fn register_current_process_session(
 ) -> Result<Entity> {
     ensure_unique_name(name.as_deref())?;
     let registry = Registry::open(EntityKind::Desktop)?;
-    let uuid = uuid::Uuid::now_v7().simple().to_string();
-    let id = format!("d-{}", &uuid[..12]);
+    let id = new_session_id();
     let self_ref = self_process_ref()?;
     let owner = owner_process_ref().unwrap_or(self_ref);
     registry
@@ -1888,6 +1966,7 @@ pub(crate) async fn resolve_or_create_target_session(
         match resolve_target_session(&registry, explicit)? {
             Some(entity) => (entity, false),
             None => {
+                refuse_implicit_real_session(DesktopSessionBackend::from_env())?;
                 let entity = create_desktop_session(CreateDesktopSessionOptions {
                     name: None,
                     idle_timeout: Duration::from_secs(default_idle_timeout_secs()?),
@@ -1910,6 +1989,31 @@ pub(crate) async fn resolve_or_create_target_session(
     })
 }
 
+/// Refuse to create a desktop session implicitly — as a side effect of a
+/// verb that found none — when it would drive the operator's own login session
+/// (SEC-498).
+///
+/// Such a session starts an automation server that types into and reads the
+/// operator's real desktop, Terminal included, for as long as the session
+/// lives. Starting one is the operator's decision, so it takes an explicit
+/// request: `ah desktop session new`, or `--new` on the verb. An isolated
+/// (`real` on Linux) or `mock` session is still created on demand.
+pub(crate) fn refuse_implicit_real_session(backend: DesktopSessionBackend) -> Result<()> {
+    if backend.is_local() {
+        bail!(
+            "no desktop session is running, and one would drive your own login session \
+             (backend `local`{}), so it is not started implicitly. Start it explicitly with \
+             `ah desktop session new` (or pass `--new`), then run the command again",
+            if cfg!(target_os = "macos") {
+                ", the only backend on macOS"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_existing_target_session(
     explicit: Option<&str>,
     endpoint: &str,
@@ -1918,8 +2022,9 @@ pub(crate) fn resolve_existing_target_session(
     let entity = match resolve_target_session(&registry, explicit)? {
         Some(entity) => entity,
         None => {
-            eprintln!("No desktop session resolved");
-            std::process::exit(EXIT_UNAVAILABLE);
+            return Err(
+                DesktopSessionUnavailable("No desktop session resolved".to_string()).into(),
+            );
         }
     };
     let entity = registry.touch(&entity.id)?;
@@ -2027,10 +2132,10 @@ fn resolve_target_session(registry: &Registry, explicit: Option<&str>) -> Result
     if let Some(id_or_name) = explicit {
         return match registry.get(id_or_name)? {
             Some(entity) => Ok(Some(entity)),
-            None => {
-                eprintln!("Desktop session not found: {id_or_name}");
-                std::process::exit(EXIT_UNAVAILABLE);
-            }
+            None => Err(DesktopSessionUnavailable(format!(
+                "Desktop session not found: {id_or_name}"
+            ))
+            .into()),
         };
     }
 
@@ -2038,14 +2143,12 @@ fn resolve_target_session(registry: &Registry, explicit: Option<&str>) -> Result
         if !value.trim().is_empty() {
             return match registry.get(value.trim())? {
                 Some(entity) => Ok(Some(entity)),
-                None => {
-                    eprintln!(
-                        "{} points to a missing desktop session: {}",
-                        EntityKind::Desktop.env_var(),
-                        value.trim()
-                    );
-                    std::process::exit(EXIT_UNAVAILABLE);
-                }
+                None => Err(DesktopSessionUnavailable(format!(
+                    "{} points to a missing desktop session: {}",
+                    EntityKind::Desktop.env_var(),
+                    value.trim()
+                ))
+                .into()),
             };
         }
     }
@@ -2215,7 +2318,41 @@ pub(crate) fn entity_json(entity: &Entity) -> Value {
             },
         );
     }
+    redact_appium_secret(
+        &mut value,
+        &endpoint_from_entity(entity, DEFAULT_APPIUM_ENDPOINT),
+    );
     value
+}
+
+/// Hide the secret base path of the Appium endpoint `endpoint` wherever it
+/// appears in `value`'s strings (the `endpoint` and the registry's
+/// `rpcEndpoint` both carry it): anyone who reads the output, or a log it
+/// lands in, must not learn the path that unlocks the server (SEC-498).
+pub(crate) fn redact_appium_secret(value: &mut Value, endpoint: &str) {
+    #[cfg(unix)]
+    {
+        let Some(secret) = super::appium_server::parse_endpoint(endpoint)
+            .ok()
+            .and_then(|address| address.base_path)
+            .filter(|path| path.len() > 1)
+        else {
+            return;
+        };
+        fn walk(value: &mut Value, secret: &str) {
+            match value {
+                Value::String(text) if text.contains(secret) => {
+                    *text = text.replace(secret, "/<secret>");
+                }
+                Value::Array(items) => items.iter_mut().for_each(|item| walk(item, secret)),
+                Value::Object(map) => map.values_mut().for_each(|item| walk(item, secret)),
+                _ => {}
+            }
+        }
+        walk(value, &secret);
+    }
+    #[cfg(not(unix))]
+    let _ = (value, endpoint);
 }
 
 pub(crate) fn should_reap(entity: &Entity) -> bool {
@@ -2395,6 +2532,48 @@ pub(crate) fn teardown_session_remote_view(session_id: &str) {
         eprintln!(
             "Warning: failed to tear down the remote view for desktop session {session_id}: {error}"
         );
+    }
+}
+
+/// The kill switch's local half (`ah desktop stop-all`, SEC-498): end every
+/// desktop session that drives the operator's own login session, returning
+/// their ids.
+///
+/// Such a session runs an automation server in the operator's real desktop;
+/// revoking desktop input at the daemon leaves that server up, so the switch
+/// ends the session itself — its lifecycle host's teardown stops the server,
+/// and the server's host-death guard stops it if the host is killed outright
+/// (`appium_server::spawn_guarded`). Isolated and mock sessions drive no
+/// operator desktop and are left running. Every session is tried even if one
+/// fails; the first failure is returned after all were tried.
+pub(crate) fn stop_real_session_desktops() -> Result<Vec<String>> {
+    // No runtime dir means no session could ever have registered here.
+    if matches!(
+        ah_automation_sessions::runtime_dir(),
+        Err(ah_automation_sessions::Error::NoRuntimeDir)
+    ) {
+        return Ok(Vec::new());
+    }
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let mut stopped = Vec::new();
+    let mut first_error = None;
+    for entity in registry.list()? {
+        if !backend_from_entity_kind(&entity).is_local() {
+            continue;
+        }
+        match kill_one(&registry, &entity.id) {
+            Ok(()) => stopped.push(entity.id),
+            Err(error) => {
+                first_error.get_or_insert(error.context(format!(
+                    "stop desktop session {} (it drives your login session)",
+                    entity.id
+                )));
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(stopped),
     }
 }
 
@@ -2658,6 +2837,32 @@ fn terminate_lifecycle_host_process_group(pid: u32) {
 #[cfg(not(unix))]
 fn terminate_lifecycle_host_process_group(_pid: u32) {}
 
+/// A desktop session a command named (or the environment named) does not
+/// exist (SEC-520).
+///
+/// Session resolution used to `std::process::exit` here. That is right for the
+/// `ah` process a user typed, but the same resolution runs inside the daemon
+/// (a macOS desktop verb is performed there), where it ended the daemon for
+/// every client: `ah desktop tree --session nope` from any caller stopped it.
+/// It is now an error; `main` reports it and exits with
+/// [`Self::EXIT_STATUS`] (`EX_UNAVAILABLE`), as before, and the daemon answers
+/// the one request with it.
+#[derive(Debug)]
+pub struct DesktopSessionUnavailable(pub String);
+
+impl DesktopSessionUnavailable {
+    /// The exit status of an `ah` command that ends with this error.
+    pub const EXIT_STATUS: i32 = EXIT_UNAVAILABLE;
+}
+
+impl std::fmt::Display for DesktopSessionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DesktopSessionUnavailable {}
+
 pub(crate) fn exit_session_not_found(target: &str) -> ! {
     eprintln!("Desktop session not found: {target}");
     std::process::exit(EXIT_UNAVAILABLE);
@@ -2668,6 +2873,121 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use ah_process_output::ReliableOutput;
+
+    fn metadata_fixture(id: &str) -> DesktopSession {
+        DesktopSession {
+            session_id: id.to_string(),
+            host_id: "local".to_string(),
+            execution_mode: ExecutionMode::CurrentUser,
+            owner_account: "tester".to_string(),
+            display_handle: NO_DISPLAY.to_string(),
+            accessibility_handle: "unknown-dbus".to_string(),
+            appium_endpoint: "http://127.0.0.1:4723/ah-secret".to_string(),
+            remote_view: RemoteView {
+                provider: "rustdesk".to_string(),
+                state: RemoteViewState::Stopped,
+            },
+            artifacts_dir: String::new(),
+            state: DesktopSessionState::Ready,
+            platform_account: None,
+            platform_bindings: Vec::new(),
+            fingerprint: None,
+        }
+    }
+
+    /// SEC-498: the metadata holds the Appium server's secret endpoint, so it is
+    /// written `0600` into a `0700` directory, an old `0755` one is closed, and
+    /// a link planted at the file's name is replaced rather than followed.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_metadata_is_private_and_never_follows_a_planted_link() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("metadata");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let victim = base.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("d-meta.json")).unwrap();
+
+        save_metadata_in(&dir, &metadata_fixture("d-meta")).expect("save");
+
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        let file = dir.join("d-meta.json");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(
+            meta.is_file(),
+            "the planted link must be replaced by a file"
+        );
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("ah-secret"));
+    }
+
+    /// SEC-498: the JSON a session's verbs print hides the Appium secret.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn printed_session_json_hides_the_appium_secret() {
+        let mut value = serde_json::json!({
+            "endpoint": "http://127.0.0.1:4723/ah-0123abcd",
+            "rpcEndpoint": "local:http://127.0.0.1:4723/ah-0123abcd",
+            "nested": ["x /ah-0123abcd y"],
+        });
+        redact_appium_secret(&mut value, "http://127.0.0.1:4723/ah-0123abcd");
+        let text = value.to_string();
+        assert!(!text.contains("0123abcd"), "{text}");
+        assert_eq!(value["endpoint"], "http://127.0.0.1:4723/<secret>");
+        assert_eq!(value["rpcEndpoint"], "local:http://127.0.0.1:4723/<secret>");
+
+        // An endpoint without a base path has nothing to hide.
+        let mut plain = serde_json::json!({ "endpoint": "http://127.0.0.1:4723" });
+        redact_appium_secret(&mut plain, "http://127.0.0.1:4723");
+        assert_eq!(plain["endpoint"], "http://127.0.0.1:4723");
+    }
+
+    /// SEC-498: a metadata dir others can write into is refused, not used.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_metadata_dir_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("metadata");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        save_metadata_in(&dir, &metadata_fixture("d-open")).expect_err("an open dir is refused");
+        assert!(!dir.join("d-open.json").exists());
+    }
+
+    /// SEC-498: the Appium artifacts dir and the shared dir above it are this
+    /// user's alone; a shared parent others can write into is refused.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_appium_artifacts_dir_and_its_parent_are_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = private_session_artifacts_dir(base.path(), "d-art").expect("create");
+        assert_eq!(dir, base.path().join("ah-desktop-artifacts").join("d-art"));
+        for level in [dir.parent().unwrap(), dir.as_path()] {
+            assert_eq!(
+                std::fs::metadata(level).unwrap().mode() & 0o777,
+                0o700,
+                "{}",
+                level.display()
+            );
+        }
+
+        let shared = tempfile::tempdir().expect("tempdir");
+        let parent = shared.path().join("ah-desktop-artifacts");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        private_session_artifacts_dir(shared.path(), "d-art")
+            .expect_err("a parent others can write into is refused");
+        assert!(!parent.join("d-art").exists());
+    }
 
     /// A session handle names a display only when it *is* one, and names the
     /// right kind of one.
@@ -3541,6 +3861,74 @@ mod tests {
             endpoint_from_entity(&entity, DEFAULT_APPIUM_ENDPOINT),
             DEFAULT_APPIUM_ENDPOINT
         );
+    }
+
+    /// SEC-522: ids carry randomness, not the creation time. At the base two ids
+    /// minted in the same millisecond were equal, and consecutive ids shared
+    /// their leading digits (the timestamp's high bits).
+    #[test]
+    fn session_ids_are_random_not_timestamps() {
+        let ids: Vec<String> = (0..2000).map(|_| new_session_id()).collect();
+        let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "two session ids collided");
+        for id in &ids {
+            assert!(id.starts_with("d-") && id.len() == 14, "{id}");
+            assert!(id[2..].bytes().all(|c| c.is_ascii_hexdigit()), "{id}");
+        }
+        // A v7 prefix minted in one burst shares its first 6 hex digits
+        // (~4.6 hours of milliseconds); random ids almost never do.
+        let shared_prefix = ids.windows(2).filter(|w| w[0][2..8] == w[1][2..8]).count();
+        assert!(
+            shared_prefix < 5,
+            "{shared_prefix} consecutive ids share a time prefix"
+        );
+    }
+
+    /// SEC-520: a session that does not exist is an error the caller handles, not
+    /// a process exit. The same resolution runs inside the macOS daemon, where
+    /// the exit ended the daemon for every client. (At the base this test's
+    /// own process exited with status 69 at the first call.)
+    #[tokio::test]
+    #[serial_test::serial(env, desktop_session_env)]
+    async fn a_missing_session_is_an_error_not_a_process_exit() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().expect("tempdir");
+        // SAFETY: serialised with every environment-touching test.
+        unsafe {
+            std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", dir.path());
+            std::env::remove_var(EntityKind::Desktop.env_var());
+            std::env::set_var("AH_DESKTOP_SESSION_BACKEND", "mock");
+        }
+        let missing = |result: Result<DesktopTargetSession>| -> String {
+            let error = result.expect_err("a missing session must be an error");
+            let unavailable = error
+                .downcast_ref::<DesktopSessionUnavailable>()
+                .expect("the error is the typed one `main` maps to EX_UNAVAILABLE");
+            unavailable.to_string()
+        };
+
+        let named = missing(resolve_existing_target_session(
+            Some("d-nope"),
+            DEFAULT_APPIUM_ENDPOINT,
+        ));
+        assert!(named.contains("d-nope"), "{named}");
+        let named = missing(
+            resolve_or_create_target_session(Some("d-nope2"), false, DEFAULT_APPIUM_ENDPOINT).await,
+        );
+        assert!(named.contains("d-nope2"), "{named}");
+        unsafe { std::env::set_var(EntityKind::Desktop.env_var(), "d-gone") };
+        let from_env = missing(resolve_existing_target_session(
+            None,
+            DEFAULT_APPIUM_ENDPOINT,
+        ));
+        assert!(from_env.contains("d-gone"), "{from_env}");
+        unsafe { std::env::remove_var(EntityKind::Desktop.env_var()) };
+        let none = missing(resolve_existing_target_session(
+            None,
+            DEFAULT_APPIUM_ENDPOINT,
+        ));
+        assert!(none.contains("No desktop session"), "{none}");
+        assert_eq!(DesktopSessionUnavailable::EXIT_STATUS, 69);
     }
 
     fn sample_entity() -> Entity {

@@ -1,0 +1,17 @@
+== interactive
+program <bin>/gemini
+arg --approval-mode
+arg yolo
+arg --output-format
+arg text
+== prompt
+program sh
+arg -c
+arg prompt_file=$1; shift; agent_pid=; forward() { if [ -n "$agent_pid" ]; then kill -"$1" "$agent_pid" 2>/dev/null; fi; }; trap 'rm -f -- "$prompt_file"' EXIT; trap 'forward HUP' HUP; trap 'forward INT' INT; trap 'forward TERM' TERM; AH_AGENT_LAUNCHED_BY=$$ "$@" < "$prompt_file" & agent_pid=$!; while :; do wait "$agent_pid"; status=$?; if [ "$status" -gt 128 ] && kill -0 "$agent_pid" 2>/dev/null; then continue; fi; break; done; exit "$status"
+arg ah-gemini-stdin-prompt
+arg <home>/.gemini/agent-harbor-prompts/<uuid>.prompt
+arg <bin>/gemini
+arg --approval-mode
+arg yolo
+arg --output-format
+arg text

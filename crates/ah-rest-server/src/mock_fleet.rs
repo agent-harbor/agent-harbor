@@ -153,6 +153,9 @@ pub fn fleet_session(session: &FleetSession, agent: AgentChoice) -> Session {
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "git".to_string(),
             snapshot_preference: Default::default(),
             mount_path: if session.direct {

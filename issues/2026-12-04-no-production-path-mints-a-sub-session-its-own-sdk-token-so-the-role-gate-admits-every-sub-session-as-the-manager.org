@@ -1,0 +1,103 @@
+#+TITLE: No production path mints a sub-session its own SDK token, so the role gate admits every sub-session as the Manager
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ ddb1c012c
+  :area: crates/ah-rest-server/src/sdk_auth.rs (mint_token, mint_token_for_role), specs/Task-Orchestration-SDK.md § Authentication and scope
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign 2026-12 (deep-think review of the long-horizon-and-task-orchestration cluster, batch x001), checked 2026-12-04
+  :END:
+
+* Observed
+
+  The server mints SDK tokens of one role only. In production code the
+  sole caller of =SdkTokenIssuer::mint_token_for_role= is =mint_token=,
+  which passes the literal ="manager"=; every other call site is a test
+  that mints a role of its choosing. So a role-gated capability
+  (=spawnSession=, =putGraph=, =channels.notify=, =writeLoopState=, the
+  privileged =appendMilestoneEntry= types) checks a role that, for every
+  token a real session can hold, is =manager=: a prompt-injected
+  implementer or reviewer session that reaches the SDK passes the gate.
+
+  Until this batch the specification said so itself.
+  =specs/Task-Orchestration-SDK.md= § Authentication and scope at
+  =ddb1c012c=:
+
+  #+begin_quote
+  **What the gate is today: defense in depth, not a live boundary.** The
+  rule above is implemented and asserted at both layers, and it is
+  currently unreachable in production, because **no production path mints
+  a non-`manager` SDK token**.
+  #+end_quote
+
+  and
+
+  #+begin_quote
+  until then a prompt-injected sub-session that
+  inherits `AH_SDK_SOCK` inherits a `manager` token and the role check
+  passes it.
+  #+end_quote
+
+  =milestones/ah-workflow-commands.milestones.org= (M16 =putGraph= item and
+  the M24 sweep) recorded the same caveat and closed the item by stating it
+  in the spec rather than by minting per-role tokens.
+
+* Expected
+
+  =specs/Task-Orchestration-SDK.md= § Authentication and scope, as amended
+  in this batch: "when it admits a sub-session into the task it mints that
+  sub-session a token of its own, carrying the role the sub-session was
+  admitted under. The supervisor presents each session's own token for that
+  session's calls, so a sub-session never acts with the Manager's token."
+  and "The check is role-based, and the role is the caller's own".
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =ddb1c012c=
+  (=origin/agents=, 2026-12-04); no program was run.
+
+  #+begin_example
+  $ grep -rn 'mint_token_for_role' crates/ah-rest-server/src crates/ah-rest-server/tests
+  crates/ah-rest-server/src/sdk_auth.rs:265:        self.mint_token_for_role(task_id, "manager", org_id, active_team_id)
+  crates/ah-rest-server/src/sdk_auth.rs:279:    pub fn mint_token_for_role(
+  crates/ah-rest-server/tests/gw_script_action_wait.rs:441:            .mint_token_for_role(task_id, role, None, None)
+  crates/ah-rest-server/tests/sdk_task_graph.rs:62:            .mint_token_for_role(task_id, role, None, None)
+  crates/ah-rest-server/tests/gw_operations.rs:189:            .mint_token_for_role(task_id, role, None, None)
+  crates/ah-rest-server/tests/gw_structured_execution.rs:261:            .mint_token_for_role(task_id, role, None, None)
+  #+end_example
+
+  (Operation executions get a narrower token of their own,
+  =operation_execution::execution_sdk_environment=; it is not a session
+  role token and is outside this record.)
+
+  An independent reader (a fresh sub-agent given only the finding and the
+  repository) upheld the finding, kind =gap=, severity =high=, and found
+  the milestone decision quoted above.
+
+  Searched =issues/= (live, and history with =git log -S=) for
+  =mint_token_for_role=, "non-manager", "SDK token", "manager role":
+  related, not this defect:
+  =2026-11-16-no-product-path-gives-a-rest-launched-agent-session-sdk-access.org=
+  (how a REST session reaches the SDK at all) and
+  =2026-11-16-an-sdk-token-cannot-reach-the-team-owned-sub-sessions-of-its-own-task.org=.
+
+* Related
+
+  - [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] § Authentication and scope.
+  - [[file:2026-11-16-no-product-path-gives-a-rest-launched-agent-session-sdk-access.org][2026-11-16-no-product-path-gives-a-rest-launched-agent-session-sdk-access.org]].
+  - [[file:2026-12-04-branchsession-is-not-role-gated-so-any-sdk-caller-can-start-a-new-execution-with-a-role-of-its-choosing.org][2026-12-04-branchsession-is-not-role-gated-...org]] (the gate's list misses =branchSession=).
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence. The regression test the
+  fix owes, in =crates/ah-rest-server/tests/= beside =sdk_task_graph.rs=:
+  launch a task whose Manager spawns an =implementation= sub-session
+  through =spawnSession=, read the SDK credential the server hands that
+  sub-session's launch, and assert its role claim is =implementation=; then
+  call =spawnSession= and =writeLoopState= with it and assert
+  =403 role_forbidden=. Control: the Manager's own credential from the same
+  launch succeeds for both. Today the sub-session's launch carries no token
+  of its own role, so the first assertion fails.

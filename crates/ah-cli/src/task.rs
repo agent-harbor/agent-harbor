@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::repo::resolve_repository_path;
-use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
+use crate::sandbox::parse_bool_flag;
 use ah_agents::mcp_config::load_mcp_config_file;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_core::WorkingCopyMode;
@@ -449,6 +449,9 @@ pub enum PromptEditor {
 
 /// Arguments for creating a new task
 #[derive(Args)]
+// `ah task --sandbox <TYPE>` always took its value as a separate word; it
+// still may (`--sandbox local`), beside the shared `--sandbox=<NAME>` form.
+#[command(mut_arg("sandbox", |arg| arg.require_equals(false)))]
 pub struct TaskCreateArgs {
     /// Branch name for new tasks (positional argument)
     #[arg(value_name = "BRANCH")]
@@ -479,8 +482,12 @@ pub struct TaskCreateArgs {
     #[arg(long = "voice-prompt-file", value_name = "FILE")]
     pub voice_prompt_file: Option<PathBuf>,
 
-    /// Require a transcribed voice prompt to start with this leader phrase,
-    /// strip it, and use the remainder as the task prompt.
+    /// Require a transcribed voice prompt to start with this leader phrase
+    /// and strip it. A leader phrase marks ambient speech (what an always-on
+    /// microphone heard), so this only transcribes: it needs
+    /// `--print-voice-prompt`. A task is created from ambient speech only by
+    /// the desktop listener, after a person confirms its read-back on the
+    /// device (specs/Slint-Tier1-Launcher-PRD.md, "Always-On Leader Keyword").
     #[arg(long = "voice-required-leader", value_name = "TEXT")]
     pub voice_required_leader: Option<String>,
 
@@ -542,6 +549,14 @@ pub struct TaskCreateArgs {
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
 
+    /// The task's completion criteria (`specs/Task-Completion-Criteria.md`):
+    /// a file holding the REST `completionCriteria` object, read as TOML when
+    /// its name ends in `.toml` and as JSON otherwise. Sent with the task to
+    /// the server, which evaluates it at every turn end and exit. Refused with
+    /// the local route, whose task manager does not evaluate criteria.
+    #[arg(long = "completion-criteria", value_name = "FILE")]
+    pub completion_criteria: Option<PathBuf>,
+
     /// When the Manager evaluates a waiting item: `elapsed` (the
     /// elapsed-time schedule), `cache-deadline` (shortly before the
     /// session's prompt cache expires, when that deadline is known) or
@@ -552,9 +567,30 @@ pub struct TaskCreateArgs {
     #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
     pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
 
-    /// Run task in a local sandbox
-    #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
-    pub sandbox: String,
+    /// The sandbox selection flags every launching command shares
+    /// (`crate::sandbox_selection`): with no selection the task's agent runs
+    /// under the built-in `local` profile; `--no-sandbox` (deprecated:
+    /// `--sandbox none`) runs it unsandboxed.
+    #[command(flatten)]
+    pub sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs,
+
+    /// The sandbox override flags every launching command shares.
+    #[command(flatten)]
+    pub sandbox_overrides: crate::sandbox_selection::SandboxOverrideArgs,
+
+    /// The spec `run` resolved before anything else; the launch hands it to
+    /// the agent process (`--resolved-sandbox-spec`) instead of flags.
+    #[arg(skip)]
+    pub resolved_sandbox: Option<crate::sandbox_selection::ResolvedSandbox>,
+
+    /// The profile the task's agents run under when nothing selects one (no
+    /// selection flag, no `AH_SANDBOX_PROFILE`, no configured
+    /// `sandbox.profile`): `local`, except for an `ah ssh` / `ah winrm`
+    /// session, which runs unsandboxed by default
+    /// ([`crate::sandbox_selection::REMOTE_SESSION_DEFAULT_PROFILE`],
+    /// `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags).
+    #[arg(skip = crate::sandbox_selection::DEFAULT_PROFILE)]
+    pub default_sandbox_profile: &'static str,
 
     /// Working-copy mode for the launched task.
     ///
@@ -564,18 +600,6 @@ pub struct TaskCreateArgs {
     #[arg(long = "working-copy", value_enum, default_value = "auto")]
     pub working_copy: TaskWorkingCopyMode,
 
-    /// Allow internet access in sandbox
-    #[arg(long = "allow-network", value_name = "BOOL", default_value = "no")]
-    pub allow_network: String,
-
-    /// Enable container device access (/dev/fuse, storage dirs)
-    #[arg(long = "allow-containers", value_name = "BOOL", default_value = "no")]
-    pub allow_containers: String,
-
-    /// Enable KVM device access for VMs (/dev/kvm)
-    #[arg(long = "allow-kvm", value_name = "BOOL", default_value = "no")]
-    pub allow_kvm: String,
-
     /// Enable dynamic filesystem access control
     #[arg(long = "seccomp", value_name = "BOOL", default_value = "no")]
     pub seccomp: String,
@@ -583,14 +607,6 @@ pub struct TaskCreateArgs {
     /// Enable debugging operations in sandbox
     #[arg(long = "seccomp-debug", value_name = "BOOL", default_value = "no")]
     pub seccomp_debug: String,
-
-    /// Additional writable paths to bind mount
-    #[arg(long = "mount-rw", value_name = "PATH")]
-    pub mount_rw: Vec<PathBuf>,
-
-    /// Paths to promote to copy-on-write overlays
-    #[arg(long = "overlay", value_name = "PATH")]
-    pub overlay: Vec<PathBuf>,
 
     /// Agent type and optional version (can be specified multiple times)
     #[arg(long = "agent", value_name = "TYPE[@VERSION]")]
@@ -837,6 +853,7 @@ impl Default for TaskCreateArgs {
     fn default() -> Self {
         Self {
             branch: None,
+            completion_criteria: None,
             prompt: None,
             prompt_file: None,
             prompt_editor: PromptEditor::default(),
@@ -850,15 +867,13 @@ impl Default for TaskCreateArgs {
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
-            sandbox: "none".to_string(),
+            sandbox_selection: Default::default(),
+            sandbox_overrides: Default::default(),
+            resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
-            allow_network: "no".to_string(),
-            allow_containers: "no".to_string(),
-            allow_kvm: "no".to_string(),
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),
-            mount_rw: Vec::new(),
-            overlay: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
             instances: Vec::new(),
@@ -1163,6 +1178,14 @@ impl TaskCreateArgs {
                 Some(base_url) => TaskExecutionRoute::Server {
                     base_url: Some(base_url),
                 },
+                // A task with completion criteria runs on this machine's
+                // daemon, whose executor holds the agent's process and can
+                // evaluate them; the local route's agent belongs to a
+                // terminal pane no Agent Harbor process holds
+                // (Task-Completion-Criteria.md TCC-AREQ1).
+                None if self.completion_criteria.is_some() => {
+                    TaskExecutionRoute::Server { base_url: None }
+                }
                 None => TaskExecutionRoute::Local,
             },
         })
@@ -1211,16 +1234,10 @@ impl TaskCreateArgs {
         let with = self
             .with_extras
             .iter()
-            .map(|entry| match ah_extensions::parse_with_selector(entry) {
-                Ok(selector) => {
-                    let mut parsed =
-                        ah_rest_api_contract::ExtensionsWithEntry::from(selector.reference);
-                    if !selector.options.is_empty() {
-                        parsed.options = Some(selector.options);
-                    }
-                    parsed
-                }
-                Err(_) => ah_rest_api_contract::ExtensionsWithEntry::from(entry.as_str()),
+            .map(|entry| {
+                rest_extensions_with_entry(entry).unwrap_or_else(|_| {
+                    ah_rest_api_contract::ExtensionsWithEntry::from(entry.as_str())
+                })
             })
             .collect();
         Some(ah_rest_api_contract::ExtensionsRequest {
@@ -1263,6 +1280,29 @@ impl TaskCreateArgs {
             }
         }
         Ok(())
+    }
+
+    /// The completion criteria `--completion-criteria` names, read and
+    /// validated (`specs/Task-Completion-Criteria.md` TCC-AREQ1, TCC-AREQ2).
+    /// `None` without the flag. The local route is refused rather than
+    /// ignored: its task manager does not evaluate criteria, so a task that
+    /// declared them would run as if it had not.
+    fn completion_criteria_for(
+        &self,
+        route: &TaskExecutionRoute,
+    ) -> Result<Option<ah_rest_api_contract::CompletionCriteria>> {
+        let Some(path) = self.completion_criteria.as_deref() else {
+            return Ok(None);
+        };
+        if matches!(route, TaskExecutionRoute::Local) {
+            anyhow::bail!(
+                "--completion-criteria cannot run with --execution local: the local route's agent \
+                 runs in a terminal pane that no Agent Harbor process holds, so nothing could stop \
+                 it and complete the task when the criteria are met. Without --execution local \
+                 the task runs on this machine's daemon, which evaluates them"
+            );
+        }
+        read_completion_criteria_file(path).map(Some)
     }
 
     /// The fleet requirement this invocation expresses, if any.
@@ -1358,6 +1398,7 @@ impl TaskCreateArgs {
             priority: Some(priority),
             origin_front_end: Some(crate::origin_front_end::from_environment()),
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -1390,6 +1431,11 @@ impl TaskCreateArgs {
             priority,
             auto_answer_timing,
         );
+        // A server request: the server evaluates the criteria (TCC-AREQ1).
+        request.completion_criteria = match self.completion_criteria.as_deref() {
+            Some(path) => Some(read_completion_criteria_file(path)?),
+            None => None,
+        };
         // `question_automation.mode` (written by `ah workspace init
         // --template zero-human-*`): under `oracle-consensus` no
         // clarifying question may wait in the human Inbox, so the mode
@@ -1538,7 +1584,7 @@ impl TaskCreateArgs {
 
     /// Execute the task creation
     pub async fn run(
-        self,
+        mut self,
         global_config: Option<&str>,
         repo_override: Option<String>,
         fs_snapshots: crate::tui::FsSnapshotsType,
@@ -1549,6 +1595,8 @@ impl TaskCreateArgs {
         if self.print_voice_prompt {
             return self.print_voice_prompt().await;
         }
+        // Refused before anything is resolved, detached or started.
+        self.refuse_ambient_voice_request()?;
 
         // The session a detached launch registers records its priority before
         // the child runs, so the level is resolved here too (`--priority` >
@@ -1563,6 +1611,43 @@ impl TaskCreateArgs {
             self.priority,
             &priority_config,
         )?;
+
+        // The sandbox spec, reduced once before anything is created (the
+        // shared flags, `AH_SANDBOX_*`, the configuration;
+        // `crate::sandbox_selection`). `--print-sandbox-spec` answers here.
+        // A command's own default applies only to a launch that selects
+        // nothing: a bare `--sandbox` asks for a sandbox, so it takes the
+        // shared default (`local`) even in an `ah ssh` session.
+        let default_profile = if self.sandbox_selection.has_selection() {
+            crate::sandbox_selection::DEFAULT_PROFILE
+        } else {
+            self.default_sandbox_profile
+        };
+        let resolved = crate::sandbox_selection::resolve_invocation(
+            crate::sandbox_selection::SandboxInvocation {
+                selection: &self.sandbox_selection,
+                overrides: &self.sandbox_overrides,
+                extra: &[],
+                extra_overrides: &[],
+                default_profile,
+            },
+            &priority_config.effective,
+            &crate::sandbox_selection::process_env,
+        )?;
+        if self.sandbox_selection.print_sandbox_spec {
+            return crate::sandbox_selection::print_spec(&resolved.spec);
+        }
+        // The local task manager runs its agents in this host's sandbox or on
+        // the host; a container or VM task goes through a server.
+        crate::sandbox_selection::refuse_other_kinds(
+            &resolved.spec,
+            &[
+                ah_domain_types::sandbox::SandboxKind::Local,
+                ah_domain_types::sandbox::SandboxKind::Disabled,
+            ],
+            "ah task launches its agents in the local sandbox or unsandboxed",
+        )?;
+        self.resolved_sandbox = Some(resolved);
 
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE the task is created: a detached
@@ -1588,6 +1673,7 @@ impl TaskCreateArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             priority: Some(detach_priority),
             description: None,
@@ -1719,6 +1805,9 @@ impl TaskCreateArgs {
             &resolved_config.provenance,
             &execution_route,
         )?;
+        // `--completion-criteria`: read and validated before any side effect,
+        // and refused where nothing would evaluate it.
+        self.completion_criteria_for(&execution_route)?;
 
         // Dry-run: print the resolved execution plan and exit before any mutations.
         if self.dry_run {
@@ -1757,11 +1846,6 @@ impl TaskCreateArgs {
                 self.ensure_clean_working_tree(&repo)?;
             }
 
-            if !self.sandbox.eq_ignore_ascii_case("none")
-                && !self.sandbox.eq_ignore_ascii_case("local")
-            {
-                anyhow::bail!("Error: Only 'local' sandbox type is currently supported");
-            }
 
             // Get task content
             let prompt_content = self.get_prompt_content().await?;
@@ -1901,8 +1985,13 @@ impl TaskCreateArgs {
             if let Some(devcontainer) = &self.devcontainer {
                 launch_params = launch_params.devcontainer_path(devcontainer.clone());
             }
-            if !self.sandbox.eq_ignore_ascii_case("none") {
-                launch_params = launch_params.sandbox_profile(self.sandbox.clone());
+            // The spec `run` resolved, handed to the agent process as a file
+            // (`--resolved-sandbox-spec`); the child does not resolve again
+            // (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process
+            // boundaries). A `disabled` spec is handed over too: it is the
+            // explicit `--no-sandbox` the agent runs under.
+            if let Some(resolved) = &self.resolved_sandbox {
+                launch_params = launch_params.sandbox_spec(resolved.spec.clone());
             }
             launch_params = launch_params.fs_snapshots(provider_name.clone());
 
@@ -2169,6 +2258,7 @@ impl TaskCreateArgs {
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             };
 
@@ -2976,9 +3066,29 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// `--voice-required-leader` marks the request as ambient: speech an
+    /// always-on microphone heard, which anyone in the room or a recording
+    /// can produce. The CLI never creates a task from it. The desktop
+    /// listener transcribes with `--print-voice-prompt`, reads the command
+    /// back, and only after a person confirms it on the device runs `ah task
+    /// create --prompt=<read-back text>`, a typed request with the same
+    /// authority as any other.
+    fn refuse_ambient_voice_request(&self) -> Result<()> {
+        if self.voice_required_leader.is_some() && !self.print_voice_prompt {
+            anyhow::bail!(
+                "Error: --voice-required-leader marks an ambient voice request, which \
+                 creates no task: use it with --print-voice-prompt, and create the task \
+                 from the transcript once a person confirms its read-back"
+            );
+        }
+        Ok(())
+    }
+
     /// Get prompt content from --prompt, --prompt-file, --voice-input, or
     /// --voice-prompt-file options
     async fn get_prompt_content(&self) -> Result<Option<String>> {
+        // Every path that turns a voice prompt into a task reads it here.
+        self.refuse_ambient_voice_request()?;
         if let Some(prompt) = &self.prompt {
             Ok(Some(prompt.clone()))
         } else if let Some(file_path) = &self.prompt_file {
@@ -3737,20 +3847,38 @@ impl TaskCreateArgs {
 
         // --- Sandbox Configuration ---
         println!("\n## Sandbox Configuration\n");
-        if self.sandbox.eq_ignore_ascii_case("none") {
-            println!("- **Sandbox:** none (host execution)");
-        } else {
-            println!("- **Sandbox:** {}", self.sandbox);
-            println!("- **Network access:** {}", self.allow_network);
-            println!("- **Container access:** {}", self.allow_containers);
-            println!("- **KVM access:** {}", self.allow_kvm);
-            println!("- **Seccomp:** {}", self.seccomp);
-            if !self.mount_rw.is_empty() {
-                println!("- **Writable mounts:** {:?}", self.mount_rw);
+        match &self.resolved_sandbox {
+            Some(resolved) if resolved.sandboxed() => {
+                let spec = &resolved.spec;
+                println!(
+                    "- **Sandbox profile:** {} ({} kind)",
+                    spec.origin.profile.as_str(),
+                    resolved.kind()
+                );
+                println!("- **Spec digest:** {}", spec.digest().as_str());
+                println!("- **Network:** {}", spec.network.mode());
+                println!(
+                    "- **Container / VM / KVM access:** {} / {} / {}",
+                    spec.nesting.containers, spec.nesting.vms, spec.nesting.kvm
+                );
+                if !spec.filesystem.rw_paths.is_empty() {
+                    println!(
+                        "- **Writable mounts:** {:?}",
+                        spec.filesystem.rw_paths.iter().map(|p| p.as_str()).collect::<Vec<_>>()
+                    );
+                }
+                if !spec.filesystem.overlay_paths.is_empty() {
+                    println!(
+                        "- **Overlays:** {:?}",
+                        spec.filesystem
+                            .overlay_paths
+                            .iter()
+                            .map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
             }
-            if !self.overlay.is_empty() {
-                println!("- **Overlays:** {:?}", self.overlay);
-            }
+            _ => println!("- **Sandbox:** none (host execution)"),
         }
 
         // --- Filesystem / Workspace ---
@@ -3983,6 +4111,103 @@ impl TaskResumeArgs {
         } else {
             write_stdout_line(format!("resumed {}", response.id))
         }
+    }
+}
+
+/// Read a completion-criteria file (`--completion-criteria`,
+/// `specs/Task-Completion-Criteria.md` TCC-AREQ1): TOML when its name ends in
+/// `.toml`, JSON otherwise, with the REST field names, validated as the server
+/// validates it so a malformed criterion fails before anything is created.
+pub(crate) fn read_completion_criteria_file(
+    path: &Path,
+) -> Result<ah_rest_api_contract::CompletionCriteria> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read the completion criteria {}", path.display()))?;
+    let is_toml = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"));
+    let criteria: ah_rest_api_contract::CompletionCriteria = if is_toml {
+        toml::from_str(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not a completion criteria TOML file: {error}",
+                path.display()
+            )
+        })?
+    } else {
+        serde_json::from_str(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not a completion criteria JSON file: {error}",
+                path.display()
+            )
+        })?
+    };
+    criteria
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+    Ok(criteria)
+}
+
+#[cfg(test)]
+mod completion_criteria_flag_tests {
+    use super::*;
+
+    /// TCC-AREQ1: the flag's file is read as JSON or, by its extension, as
+    /// TOML with the REST field names; a malformed one is refused before
+    /// anything is created, and the local route refuses the flag.
+    #[test]
+    fn test_tcc_the_criteria_file_is_read_validated_and_needs_the_server_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let json = dir.path().join("criteria.json");
+        std::fs::write(
+            &json,
+            r#"{"requiredPaths":["report.md"],"validator":{"argv":["true"]},"maxAttempts":2}"#,
+        )
+        .expect("write json");
+        let toml_file = dir.path().join("criteria.toml");
+        std::fs::write(
+            &toml_file,
+            "requiredPaths = [\"report.md\"]\nmaxAttempts = 2\n\n[validator]\nargv = [\"true\"]\n",
+        )
+        .expect("write toml");
+        let from_json = read_completion_criteria_file(&json).expect("valid JSON criteria");
+        let from_toml = read_completion_criteria_file(&toml_file).expect("valid TOML criteria");
+        assert_eq!(from_json, from_toml);
+        assert_eq!(from_json.effective_max_attempts(), 2);
+
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, r#"{"requiredPaths":["../outside"]}"#).expect("write bad");
+        let error = read_completion_criteria_file(&bad)
+            .expect_err("a path that leaves the workspace")
+            .to_string();
+        assert!(
+            error.contains("completionCriteria.requiredPaths[0]"),
+            "{error}"
+        );
+
+        let args = TaskCreateArgs {
+            completion_criteria: Some(json),
+            ..TaskCreateArgs::default()
+        };
+        let refused = args
+            .completion_criteria_for(&TaskExecutionRoute::Local)
+            .expect_err("the local route does not evaluate criteria");
+        assert!(
+            refused.to_string().contains("--execution local"),
+            "{refused}"
+        );
+        // With no route asked for and no server named, criteria pick this
+        // machine's daemon rather than the local route.
+        let route = args.resolve_execution_route(&serde_json::json!({})).expect("route");
+        assert!(
+            matches!(route, TaskExecutionRoute::Server { base_url: None }),
+            "{route:?}"
+        );
+        assert!(
+            args.completion_criteria_for(&TaskExecutionRoute::Server { base_url: None })
+                .expect("server route")
+                .is_some()
+        );
     }
 }
 
@@ -4864,15 +5089,13 @@ fi
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
-            sandbox: "none".to_string(),
+            sandbox_selection: Default::default(),
+            sandbox_overrides: Default::default(),
+            resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
-            allow_network: "no".to_string(),
-            allow_containers: "no".to_string(),
-            allow_kvm: "no".to_string(),
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),
-            mount_rw: vec![],
-            overlay: vec![],
             agents: vec![],
             models: vec![],
             instances: vec![],
@@ -4912,6 +5135,7 @@ fi
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         }
     }
 
@@ -4993,6 +5217,8 @@ fi
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
         args.voice_required_leader = Some("Harbor, please".to_string());
+        // The leader phrase is the always-on handoff, which only transcribes.
+        args.print_voice_prompt = true;
 
         let content = args
             .get_prompt_content()
@@ -5042,15 +5268,15 @@ fi
         fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
             .expect("write task test log");
 
+        // An explicit voice file (no leader phrase): the user's own request.
         let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
             std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
-                "Harbor, please launch the transcribed task",
+                "launch the transcribed task",
             )),
         );
         let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
-        args.voice_required_leader = Some("Harbor, please".to_string());
         args.branch = Some("voice-prompt-launch-test".to_string());
         args.non_interactive = true;
         args.push_to_remote = Some("false".to_string());
@@ -5123,7 +5349,6 @@ fi
         let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
-        args.voice_required_leader = Some("Harbor, please".to_string());
         args.branch = Some("voice-prompt-transcription-failure-test".to_string());
         args.non_interactive = true;
         args.push_to_remote = Some("false".to_string());
@@ -5155,6 +5380,107 @@ fi
                 .len(),
             0,
             "routing must not create a session after transcription failure; log={}",
+            log_path.display()
+        );
+        drop(ah_home_dir);
+    }
+
+    /// The CLI entry refuses an ambient voice request,
+    /// `ah task create --voice-prompt-file <wav> --voice-required-leader
+    /// <phrase>` (the always-on listener's old handoff), without creating a
+    /// session, although the transcript opens with the leader phrase and the
+    /// manager would launch it. Red at e7c6710207, where this invocation
+    /// created the task: it was the always-on listener's handoff. A local
+    /// process gains nothing by invoking the CLI with the ambient flag: the
+    /// only task a voice request yields is the one the listener creates
+    /// after a person confirms its read-back, as a typed `--prompt`.
+    /// Falsifying mutation: drop the `refuse_ambient_voice_request`
+    /// calls from `run` and `get_prompt_content` (the task is then launched
+    /// with the prompt "launch the ambient task").
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn ambient_voice_request_creates_no_task() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let ah_home_dir = reset_ah_home().expect("reset AH_HOME for ambient voice test");
+        let (_temp_home, repo_dir, _remote_dir) =
+            setup_git_repo_integration().expect("setup ambient voice git repo");
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("ambient-voice-request.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
+            .expect("encode ambient voice test WAV");
+        fs::write(&audio_path, wav_data).expect("write ambient voice test WAV");
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "ambient_voice_request_creates_no_task-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
+            .expect("write task test log");
+
+        let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
+            std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
+                "Harbor, please launch the ambient task",
+            )),
+        );
+        let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
+        let audio_arg = audio_path.to_string_lossy().into_owned();
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from([
+                "ah",
+                "task",
+                "create",
+                "voice-ambient-refusal-test",
+                "--voice-prompt-file",
+                audio_arg.as_str(),
+                "--voice-required-leader",
+                "Harbor, please",
+                "--non-interactive",
+                "--push-to-remote",
+                "false",
+                "--yes",
+            ])
+        })
+        .expect("the ambient handoff parses");
+        let args = match cli.command {
+            Some(crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            }) => *args,
+            _ => panic!("expected `ah task create`; log={}", log_path.display()),
+        };
+
+        let err = args
+            .run(
+                None,
+                Some(repo_dir.path().to_string_lossy().to_string()),
+                crate::tui::FsSnapshotsType::Disable,
+                false,
+            )
+            .await
+            .expect_err("an ambient voice request must not create a task");
+        let message = format!("{err:#}");
+        let record = format!("audio_path={}\nerror={message}\n", audio_path.display());
+        fs::write(&log_path, record).expect("write task test log");
+        assert!(
+            message.contains("--voice-required-leader marks an ambient voice request"),
+            "unexpected refusal: {message}; log={}",
+            log_path.display()
+        );
+        let db = open_task_tracking_database_for_test().await;
+        let tenant = ah_local_db::TenantContext::default();
+        assert_eq!(
+            ah_local_db::SessionStore::new(db.pool(), &tenant)
+                .list()
+                .await
+                .expect("list sessions after the ambient refusal")
+                .len(),
+            0,
+            "an ambient voice request created a session; log={}",
             log_path.display()
         );
         drop(ah_home_dir);
@@ -5212,6 +5538,8 @@ kind = "fixture"
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
         args.voice_required_leader = Some("Harbor, please".to_string());
+        // The leader phrase is the always-on handoff, which only transcribes.
+        args.print_voice_prompt = true;
 
         let prompt_content = args
             .get_prompt_content()
@@ -6753,15 +7081,13 @@ Ensure MFA is enforced
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
-            sandbox: "none".to_string(),
+            sandbox_selection: Default::default(),
+            sandbox_overrides: Default::default(),
+            resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
-            allow_network: "no".to_string(),
-            allow_containers: "no".to_string(),
-            allow_kvm: "no".to_string(),
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),
-            mount_rw: vec![],
-            overlay: vec![],
             agents: vec!["mock".to_string()],
             models: vec![],
             instances: vec![],
@@ -6804,6 +7130,7 @@ Ensure MFA is enforced
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         };
 
         // This should not panic - the tilde expansion should work
@@ -6913,15 +7240,13 @@ Ensure MFA is enforced
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
-            sandbox: "none".to_string(),
+            sandbox_selection: Default::default(),
+            sandbox_overrides: Default::default(),
+            resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
-            allow_network: "no".to_string(),
-            allow_containers: "no".to_string(),
-            allow_kvm: "no".to_string(),
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),
-            mount_rw: vec![],
-            overlay: vec![],
             agents: vec!["mock".to_string()],
             models: vec![],
             instances: vec![],
@@ -6964,6 +7289,7 @@ Ensure MFA is enforced
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         };
 
         // Verify the absolute path doesn't need expansion
@@ -9506,6 +9832,8 @@ expect:
         let context = CodexCliTestContext::new("integration_test_codex_in_place")?;
         let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
         let mut command = context.command(&server.host_url());
+        // Not a sandbox test: the old unsandboxed default, said explicitly.
+        command.arg("--no-sandbox");
         command
             .arg("--working-copy")
             .arg("in-place")
@@ -9585,6 +9913,8 @@ expect:
         )?;
         let server = MockCodexServer::start(&scenario_path, &context.log_dir)?;
         let mut command = context.command(&server.host_url());
+        // Not a sandbox test: the old unsandboxed default, said explicitly.
+        command.arg("--no-sandbox");
         command.arg("--working-copy").arg("isolated").arg("--fs-snapshots").arg("git");
         context.run(command)?;
 
@@ -9746,8 +10076,7 @@ expect:
             .arg("in-place")
             .arg("--fs-snapshots")
             .arg("disable")
-            .arg("--sandbox")
-            .arg("--sandbox-type")
+            .arg("--sandbox-profile")
             .arg("local")
             .arg("--allow-network")
             .arg("true");
@@ -9814,6 +10143,7 @@ expect:
                 .arg(&ah_binary)
                 .arg("agent")
                 .arg("start")
+                .arg("--no-sandbox")
                 .arg("--agent")
                 .arg("mock")
                 .arg("--non-interactive")
@@ -9937,6 +10267,7 @@ expect:
                 .arg(&ah_binary)
                 .arg("agent")
                 .arg("start")
+                .arg("--no-sandbox")
                 .arg("--agent")
                 .arg("codex")
                 .arg("--non-interactive")
@@ -10338,39 +10669,6 @@ fn run_ah_agent_branch_points_integration(
     Ok((output.status, stdout, stderr))
 }
 
-/// Validate sandbox parameters and prepare workspace if sandbox is enabled
-#[allow(dead_code)]
-async fn validate_and_prepare_sandbox(args: &TaskCreateArgs) -> Result<PreparedWorkspace> {
-    // Validate sandbox type
-    if args.sandbox != "local" {
-        anyhow::bail!("Error: Only 'local' sandbox type is currently supported");
-    }
-
-    // Parse boolean flags
-    let _allow_network =
-        parse_bool_flag(&args.allow_network).context("Invalid --allow-network value")?;
-    let _allow_containers =
-        parse_bool_flag(&args.allow_containers).context("Invalid --allow-containers value")?;
-    let _allow_kvm = parse_bool_flag(&args.allow_kvm).context("Invalid --allow-kvm value")?;
-    let _seccomp = parse_bool_flag(&args.seccomp).context("Invalid --seccomp value")?;
-    let _seccomp_debug =
-        parse_bool_flag(&args.seccomp_debug).context("Invalid --seccomp-debug value")?;
-
-    // Get current working directory as the workspace to snapshot
-    let workspace_path =
-        std::env::current_dir().context("Failed to get current working directory")?;
-
-    // Prepare writable workspace using FS snapshots
-    prepare_workspace_with_fallback(
-        &workspace_path,
-        crate::tui::FsSnapshotsType::Auto,
-        None,
-        None,
-    )
-    .await
-    .context("Failed to prepare sandbox workspace")
-}
-
 /// Load golden snapshot for comparison
 #[cfg(test)]
 fn load_golden_snapshot(scenario_name: &str) -> Result<serde_json::Value> {
@@ -10750,4 +11048,20 @@ fn compare_with_golden_snapshot(
     }
 
     Ok(())
+}
+
+/// One `--with` selector (`name[@version][:key=value,…]`) as the structured
+/// `with` entry of a REST `extensions` request: the reference, its pinned
+/// version, and its per-task options. Shared by `ah task create --with` and
+/// `ah agent start --with` against a server, so both send a selector in the
+/// same form. An entry that does not parse is the parser's error.
+pub(crate) fn rest_extensions_with_entry(
+    selector: &str,
+) -> std::result::Result<ah_rest_api_contract::ExtensionsWithEntry, String> {
+    let selector = ah_extensions::parse_with_selector(selector)?;
+    let mut parsed = ah_rest_api_contract::ExtensionsWithEntry::from(selector.reference);
+    if !selector.options.is_empty() {
+        parsed.options = Some(selector.options);
+    }
+    Ok(parsed)
 }

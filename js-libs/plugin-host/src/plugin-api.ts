@@ -398,6 +398,59 @@ export interface IntentsApi {
 }
 
 /** The context handed to a plugin's `activate` function. */
+/** One time-series point as a plugin appends it (PF-AREQ6). */
+export interface TimeseriesPointInput {
+  /** Milliseconds since the epoch, or an RFC 3339 time. */
+  ts: number | string;
+  value: number;
+  unit?: string;
+  labels?: Record<string, string>;
+}
+
+/** One stored point as a query returns it. */
+export interface TimeseriesPointOutput {
+  ts: number;
+  value: number;
+  unit?: string;
+  labels: Record<string, string>;
+}
+
+/** A time-series query (specs/Plugin-Framework.md § Time series). */
+export interface TimeseriesQueryOptions {
+  from?: number | string;
+  to?: number | string;
+  labels?: Record<string, string>;
+  latestBy?: string[];
+  perGroup?: number;
+  limit?: number;
+}
+
+/**
+ * Why a `timeseries` or `storage` call was refused. A plugin treats a code it
+ * does not know as `failed`.
+ */
+export type StoreErrorCode = 'not-granted' | 'shared-tier' | 'invalid' | 'unavailable' | 'failed';
+
+/**
+ * The `timeseries` capability (PF-AREQ6): the plugin's own series, for the
+ * worker's tenant, kept by the host.
+ */
+export interface TimeseriesApi {
+  /** Store points; resolves once they are on disk. */
+  append(series: string, points: TimeseriesPointInput[]): Promise<{ appended: number }>;
+  /** Read points back, oldest first. */
+  query(
+    series: string,
+    options?: TimeseriesQueryOptions,
+  ): Promise<{ points: TimeseriesPointOutput[]; truncated: boolean }>;
+}
+
+/** The `storage` capability (PF-AREQ7): the plugin's private directory. */
+export interface StorageApi {
+  /** The absolute path of the directory, created on first use. */
+  dir(): Promise<string>;
+}
+
 export interface PluginContext {
   readonly pluginId: string;
   readonly clock: FixedClock;
@@ -517,6 +570,17 @@ export interface PluginContext {
    * this plugin's Extension as the origin. The core checks the grant.
    */
   readonly intents: IntentsApi;
+  /**
+   * The plugin's own time series (PF-AREQ6, the `timeseries` capability),
+   * answered by the host. Refused unless the manifest declares
+   * `"timeseries": true`.
+   */
+  readonly timeseries: TimeseriesApi;
+  /**
+   * The plugin's private directory (PF-AREQ7, the `storage` capability).
+   * Refused unless the manifest declares `"storage": ["dir"]`.
+   */
+  readonly storage: StorageApi;
   /** (Consumer) Upsert an actionable inbox item (attributed to this plugin). */
   upsertInbox(contributionId: string, item: unknown): void;
   /** (Consumer) Retract a previously-upserted inbox item by id. */
@@ -629,7 +693,12 @@ export type WorkerToHost =
       branchPrefix?: string;
     }
   // Protocol 1.5 — run an intent with the plugin's Extension as the origin:
-  | { type: 'intentRun'; reqId: string; url: string; viewer?: string };
+  | { type: 'intentRun'; reqId: string; url: string; viewer?: string }
+  // PF-AREQ6 — the plugin's own time series, answered by the host:
+  | { type: 'timeseriesAppend'; reqId: string; series: unknown; points: unknown }
+  | { type: 'timeseriesQuery'; reqId: string; series: unknown; query: unknown }
+  // PF-AREQ7 — the plugin's private directory:
+  | { type: 'storageDir'; reqId: string };
 
 /** Messages the host sends down to a worker. */
 export type HostToWorker =
@@ -701,4 +770,14 @@ export type HostToWorker =
       code?: RepositoriesErrorCode;
     }
   // Protocol 1.5 — the answer to an `intentRun`:
-  | { type: 'intentResult'; reqId: string; ok: boolean; error?: string; code?: IntentsErrorCode };
+  | { type: 'intentResult'; reqId: string; ok: boolean; error?: string; code?: IntentsErrorCode }
+  // PF-AREQ6 / PF-AREQ7 — the answer to a `timeseriesAppend`, `timeseriesQuery`
+  // or `storageDir`: `value` is `{ appended }`, `{ points, truncated }` or the path.
+  | {
+      type: 'storeResult';
+      reqId: string;
+      ok: boolean;
+      value?: unknown;
+      error?: string;
+      code?: StoreErrorCode;
+    };

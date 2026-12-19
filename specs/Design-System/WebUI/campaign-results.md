@@ -286,7 +286,7 @@ The 17 coordinator items checked beside them (K1–K17) are all CUR.
   hub and the `400` validation (API.md ☐).
 - **server/crates (executor holder):** UI actions on session files: the
   route to the session's holder, the structural edit with optimistic
-  concurrency, the `ah agent monitor` notification (UIA § Rust work items;
+  concurrency, the `ah agent notifications` notification (UIA § Rust work items;
   #39).
 - **server/crates:** `PipelineStage.input_bytes` / `.signal` in the contract
   and TS types, and the recorder's producer (CET-AREQ3; #47).

@@ -1627,3 +1627,688 @@ async fn raw_tls_mitm_local_connect_passthrough_unchanged() {
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     mitm_task.abort();
 }
+
+/// Complete a TLS handshake with the listener at `addr` for `server_name`,
+/// trusting only `ca_pem`, and return the DER of the leaf it presented.
+async fn handshake_leaf(
+    addr: SocketAddr,
+    server_name: &str,
+    ca_pem: &str,
+) -> std::io::Result<Vec<u8>> {
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut ca_pem.as_bytes()) {
+        roots.add(cert.expect("CA PEM")).expect("trust the CA");
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("client tls protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await?;
+    let name = ServerName::try_from(server_name.to_string()).expect("server name");
+    let tls = timeout(
+        Duration::from_secs(10),
+        TlsConnector::from(Arc::new(config)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("TLS handshake timed out"))??;
+    let leaf = tls.get_ref().1.peer_certificates().expect("a peer certificate")[0].to_vec();
+    Ok(leaf)
+}
+
+/// The local capture listener with one route, `api.githubcopilot.test`, as
+/// the shared-address tests below use it (`collection_mode` set for the
+/// collection-mode variant).
+async fn bind_shared_address_mitm(
+    ca_cert_path: std::path::PathBuf,
+    ca_key_path: std::path::PathBuf,
+    collection_mode: Option<Arc<llm_api_proxy::collection_mode::CollectionGuard>>,
+) -> TlsMitmProxy {
+    TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path,
+        ca_key_path,
+        routes: HashMap::from([(
+            "api.githubcopilot.test".to_string(),
+            MitmRoute {
+                upstream_base_url: "https://localhost:9".to_string(),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: None,
+        enable_http2: true,
+        capture_tx: None,
+        event_tx: None,
+        request_shield_runtime: None,
+        response_rehydrator: None,
+        telemetry: None,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        allowlist: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
+        request_record_tee: None,
+        capture_attribution: Default::default(),
+        account_cache: Default::default(),
+        monitor_bootstrap: None,
+        spend_gate: None,
+        notification_injector: None,
+        task_tracker: None,
+        collection_mode,
+    })
+    .await
+    .expect("bind mitm")
+}
+
+/// Two host names served at one address, as Copilot CLI's
+/// `api.githubcopilot.com` and `api.individual.githubcopilot.com` are: the
+/// command-trace shim redirects by address, so a connection for the host
+/// with no route reaches the listener too. Each must get a certificate for
+/// its own name: the routed host the listener's leaf, verified against the
+/// capture CA; the unrouted one its own server's certificate, verified
+/// against that server's CA, because the listener routes the connection by
+/// its SNI and relays it unopened
+/// (`issues/2026-12-08-copilot-cli-fails-tls-under-transparent-capture-on-the-individual-plan-host.org`).
+/// Before the fix the second handshake failed: the listener answered every
+/// SNI with the routed host's certificate ("hostname mismatch").
+#[tokio::test]
+async fn raw_tls_mitm_gives_each_sni_on_a_shared_address_its_own_certificate() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    // The unrouted host's own TLS server, under a CA of its own.
+    let other_ca = generate_ca("other-host-test-ca").expect("generate other ca");
+    let other_leaf = issue_server_certificate(
+        &other_ca.cert_pem,
+        &other_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue the other host's leaf");
+    let other_leaf_der = other_leaf.cert_der.clone();
+    let other_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("other tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from(other_leaf.cert_der),
+                CertificateDer::from(other_ca.cert_der.clone()),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(other_leaf.key_der)),
+        )
+        .expect("other tls config");
+    let other_acceptor = TlsAcceptor::from(Arc::new(other_config));
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let other_task = tokio::spawn(async move {
+        let (stream, _) = other.accept().await.expect("accept the relayed connection");
+        let _tls = other_acceptor.accept(stream).await.expect("the other host's handshake");
+    });
+
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, None)
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    // The routed name: the listener's own leaf, valid for that name.
+    let routed = handshake_leaf(mitm_addr, "api.githubcopilot.test", &mitm_ca.cert_pem)
+        .await
+        .expect("the routed host's handshake verifies against the capture CA");
+    assert_ne!(routed, other_leaf_der);
+
+    // The other name at the same address: its own server's leaf.
+    let unrouted = handshake_leaf(mitm_addr, "localhost", &other_ca.cert_pem)
+        .await
+        .expect("the unrouted host's handshake verifies against its own CA");
+    assert_eq!(
+        unrouted, other_leaf_der,
+        "the unrouted host presented its own certificate"
+    );
+    timeout(Duration::from_secs(10), other_task)
+        .await
+        .expect("the other host timed out")
+        .expect("the other host panicked");
+
+    // Negative control: the unrouted name never gets the capture CA's leaf.
+    let refused = handshake_leaf(mitm_addr, "localhost", &mitm_ca.cert_pem).await;
+    assert!(
+        refused.is_err(),
+        "the unrouted host is not intercepted: {refused:?}"
+    );
+    mitm_task.abort();
+}
+
+/// Collection mode forwards nothing it cannot inspect, so a redirected
+/// connection whose SNI names an unrouted host is refused, never relayed:
+/// the handshake fails, the refusal is counted as a `CONNECT` to that host,
+/// and the host's own server is never dialled
+/// (`specs/LLM-Request-Capture.md` § Transparent interpose/MITM path, step 4).
+#[tokio::test]
+async fn raw_tls_mitm_collection_mode_refuses_an_unrouted_sni() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let guard = Arc::new(
+        llm_api_proxy::collection_mode::CollectionGuard::new("codex", None)
+            .expect("collection guard"),
+    );
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, Some(guard.clone()))
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let refused = handshake_leaf(mitm_addr, "localhost", &mitm_ca.cert_pem).await;
+    assert!(refused.is_err(), "the unrouted SNI is refused: {refused:?}");
+    let refusals = guard.refused();
+    assert!(
+        refusals.iter().any(|entry| entry.host == "localhost"),
+        "the refusal is counted for the SNI's host: {refusals:?}"
+    );
+    assert!(
+        timeout(Duration::from_millis(500), other.accept()).await.is_err(),
+        "collection mode never dials the unrouted host"
+    );
+    // The routed name is still intercepted.
+    handshake_leaf(mitm_addr, "api.githubcopilot.test", &mitm_ca.cert_pem)
+        .await
+        .expect("the routed host's handshake verifies against the capture CA");
+    mitm_task.abort();
+}
+
+/// A client that starts a ClientHello and never finishes it does not hold a
+/// listener task forever: the SNI read is bounded (10 s) and the connection
+/// is then closed without being relayed or intercepted.
+#[tokio::test]
+async fn raw_tls_mitm_closes_a_stalled_client_hello() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, None)
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let mut client = TcpStream::connect(mitm_addr).await.expect("connect");
+    // A handshake record announcing 512 bytes, of which only 9 are sent.
+    client
+        .write_all(&[22, 3, 1, 2, 0, 1, 0, 1, 252])
+        .await
+        .expect("write a partial ClientHello");
+    let mut buffer = [0_u8; 64];
+    let read = timeout(Duration::from_secs(20), client.read(&mut buffer))
+        .await
+        .expect("the listener closes a stalled ClientHello within its bound");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "the connection is closed, not answered: {read:?}"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), other.accept()).await.is_err(),
+        "a stalled connection is not relayed"
+    );
+    mitm_task.abort();
+}
+
+/// A client that connects and sends nothing, or stops inside the `CONNECT `
+/// prefix, does not hold a listener task forever either: the deadline that
+/// bounds the ClientHello covers the first bytes (10 s from accept), and the
+/// connection is then closed without being relayed or intercepted.
+#[tokio::test]
+async fn raw_tls_mitm_closes_a_connection_that_sends_no_prefix() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, None)
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    // One client sends nothing at all (the first `peek` blocks); the other
+    // sends the start of a `CONNECT` request and stops (every `peek` returns
+    // the same short read at once). Both run against the same bound.
+    let mut silent = TcpStream::connect(mitm_addr).await.expect("connect silent");
+    let mut partial = TcpStream::connect(mitm_addr).await.expect("connect partial");
+    partial.write_all(b"CONN").await.expect("write a partial prefix");
+    for (name, client) in [("silent", &mut silent), ("partial prefix", &mut partial)] {
+        let mut buffer = [0_u8; 64];
+        let read = timeout(Duration::from_secs(20), client.read(&mut buffer))
+            .await
+            .unwrap_or_else(|_| panic!("the listener closes the {name} client within its bound"));
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the {name} connection is closed, not answered: {read:?}"
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(200), other.accept()).await.is_err(),
+        "a connection without a prefix is not relayed"
+    );
+    mitm_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Plaintext artifacts redact the credentials the capture's rules recognise
+// (`specs/LLM-Request-Capture.md` § "Captured Data Model", the paragraph on the
+// per-request `plaintext/` files).
+// ---------------------------------------------------------------------------
+
+/// Dummy credential values. None of them matches a credential signature or
+/// clears the entropy heuristic of `ah_credentials::secret_patterns`, so the
+/// test proves the header-name and credential-exchange rules, not a pattern
+/// detector that happens to fire.
+const DUMMY_BEARER: &str = "dummy-plaintext-bearer-token";
+const DUMMY_GOOG_KEY: &str = "dummy-plaintext-goog-api-key";
+const DUMMY_PROXY_AUTH: &str = "dummy-plaintext-proxy-auth";
+const DUMMY_REQUEST_COOKIE: &str = "dummy-plaintext-request-cookie";
+const DUMMY_SET_COOKIE: &str = "dummy-plaintext-set-cookie";
+const DUMMY_REFRESH_TOKEN: &str = "dummy-plaintext-refresh-token";
+const DUMMY_CLIENT_SECRET: &str = "dummy-plaintext-client-secret";
+const DUMMY_FRESH_ACCESS: &str = "dummy-plaintext-fresh-access";
+const DUMMY_ROTATED_REFRESH: &str = "dummy-plaintext-rotated-refresh";
+const DUMMY_ID_TOKEN: &str = "dummy-plaintext-id-token";
+const DUMMY_AUTH_CODE: &str = "dummy-plaintext-auth-code";
+const DUMMY_CODE_VERIFIER: &str = "dummy-plaintext-code-verifier";
+
+const ALL_DUMMY_SECRETS: &[&str] = &[
+    DUMMY_BEARER,
+    DUMMY_GOOG_KEY,
+    DUMMY_PROXY_AUTH,
+    DUMMY_REQUEST_COOKIE,
+    DUMMY_SET_COOKIE,
+    DUMMY_REFRESH_TOKEN,
+    DUMMY_CLIENT_SECRET,
+    DUMMY_FRESH_ACCESS,
+    DUMMY_ROTATED_REFRESH,
+    DUMMY_ID_TOKEN,
+    DUMMY_AUTH_CODE,
+    DUMMY_CODE_VERIFIER,
+];
+
+/// The ordinary model response the stand-in provider returns.
+const MODEL_RESPONSE: &str = r#"{"id":"msg_plaintext01","type":"message","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":3,"output_tokens":1}}"#;
+
+/// A stand-in for both the model provider and an OAuth token endpoint, behind
+/// the MITM's upstream route (justified mock: the real providers cannot be
+/// reached from a test, and what is under test is the MITM's own artifact
+/// writer, which sees the same bytes either way). It answers every connection
+/// (the MITM opens one per exchange: every answer says `connection: close`):
+/// a request whose path ends in `/token`, or whose body carries a
+/// `grant_type`, gets a token response; anything else the model response. Both
+/// set a cookie.
+async fn start_token_and_model_upstream(
+    ca: GeneratedCa,
+    leaf: GeneratedServerCertificate,
+) -> SocketAddr {
+    let tls_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("upstream tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from(leaf.cert_der),
+                CertificateDer::from(ca.cert_der),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+        )
+        .expect("upstream tls config");
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let (request_head, body) = read_http_request(&mut stream).await;
+                let path = request_head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let token_exchange = path.split('?').next().unwrap_or("").ends_with("/token")
+                    || String::from_utf8_lossy(&body).contains("grant_type");
+                let (body, cookie) = if token_exchange {
+                    (
+                        format!(
+                            r#"{{"access_token":"{DUMMY_FRESH_ACCESS}","expires_in":3599,"refresh_token":"{DUMMY_ROTATED_REFRESH}","id_token":"{DUMMY_ID_TOKEN}","scope":"openid email","token_type":"Bearer"}}"#
+                        ),
+                        format!("NID={DUMMY_SET_COOKIE}; Path=/; HttpOnly"),
+                    )
+                } else {
+                    (
+                        MODEL_RESPONSE.to_string(),
+                        format!("__cf_bm={DUMMY_SET_COOKIE}; path=/"),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-upstream-marker: kept-response-header\r\nset-cookie: {cookie}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// Every file under `dir`, recursively, with its bytes.
+fn read_capture_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("read capture dir") {
+            let path = entry.expect("capture dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read capture file");
+                files.push((path, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The text of the `plaintext/` file of the exchange whose request head
+/// contains `request_line`, with extension `ext` (`request.body`, …).
+fn exchange_file(files: &[(std::path::PathBuf, Vec<u8>)], request_line: &str, ext: &str) -> String {
+    let (head_path, _) = files
+        .iter()
+        .find(|(path, bytes)| {
+            path.to_string_lossy().ends_with(".request.txt")
+                && String::from_utf8_lossy(bytes).starts_with(request_line)
+        })
+        .unwrap_or_else(|| panic!("no request head starts with {request_line:?}"));
+    let name = head_path.file_name().expect("file name").to_string_lossy();
+    let seq = name.split('.').next().expect("seq");
+    let wanted = head_path.with_file_name(format!("{seq}.{ext}"));
+    let (_, bytes) = files
+        .iter()
+        .find(|(path, _)| *path == wanted)
+        .unwrap_or_else(|| panic!("no {}", wanted.display()));
+    String::from_utf8(bytes.clone()).expect("utf8 artifact")
+}
+
+/// The capture's per-request `plaintext/` files (`--plaintext-artifacts`) never
+/// hold a credential: credential-bearing request and response header values
+/// (`Authorization`, `Proxy-Authorization`, `x-goog-api-key`, `Cookie`,
+/// `Set-Cookie`) are replaced by a marker over HTTP/1.1 and HTTP/2, and the
+/// bodies of an OAuth token exchange (by host, by a `/token` path, or by a
+/// `grant_type` in the body) keep their structure with every credential field
+/// redacted. An ordinary model exchange's bodies and its non-credential headers
+/// are written exactly as before.
+///
+/// @spec specs/LLM-Request-Capture.md
+#[tokio::test]
+async fn raw_tls_mitm_plaintext_artifacts_hold_no_credentials() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-plaintext-redaction-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let upstream_ca =
+        generate_ca("agent-harbor-plaintext-redaction-upstream").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("plaintext-redaction-upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+    let upstream_addr = start_token_and_model_upstream(upstream_ca, upstream_leaf).await;
+
+    // The capture directory: everything the writer puts on disk is under it.
+    let capture_dir = temp.path().join("capture");
+    let plaintext_dir = capture_dir.join("plaintext");
+    let trust_class = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+    let plaintext_artifacts = Some(PlaintextArtifactDir::for_trusted_local(
+        trust_class.trusted_local().expect("a trusted-local class yields the witness"),
+        plaintext_dir.clone(),
+    ));
+    let route = MitmRoute {
+        upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+        custom_backend_base_url: None,
+    };
+    let (capture_tx, _capture_rx) = broadcast::channel(16);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([
+            ("api.test.local".to_string(), route.clone()),
+            ("oauth2.googleapis.com".to_string(), route),
+        ]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        enable_http2: true,
+        capture_tx: Some(capture_tx),
+        event_tx: None,
+        request_shield_runtime: None,
+        response_rehydrator: None,
+        telemetry: None,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        allowlist: None,
+        plaintext_artifacts,
+        credential_broker: None,
+        request_record_tee: None,
+        capture_attribution: Default::default(),
+        account_cache: Default::default(),
+        monitor_bootstrap: None,
+        spend_gate: None,
+        notification_injector: None,
+        task_tracker: None,
+        collection_mode: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .no_proxy()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("mitm root cert"),
+        )
+        .resolve("api.test.local", mitm_addr)
+        .resolve("oauth2.googleapis.com", mitm_addr)
+        .build()
+        .expect("build client");
+
+    // 1. An ordinary model request over HTTP/1.1, carrying the agent's
+    //    credentials in headers.
+    let model_body_h1 =
+        r#"{"model":"claude-test","messages":[{"role":"user","content":"hello over h1"}]}"#;
+    let response = client
+        .post("https://api.test.local/v1/messages")
+        .header("authorization", format!("Bearer {DUMMY_BEARER}"))
+        .header("x-goog-api-key", DUMMY_GOOG_KEY)
+        .header("proxy-authorization", format!("Basic {DUMMY_PROXY_AUTH}"))
+        .header("cookie", format!("session={DUMMY_REQUEST_COOKIE}"))
+        .header("x-test-header", "kept-request-header")
+        .header("content-type", "application/json")
+        .body(model_body_h1)
+        .send()
+        .await
+        .expect("h1 model request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.text().await.expect("h1 model text"),
+        MODEL_RESPONSE
+    );
+
+    // 2. Google's token refresh (agy), form-encoded, on its token host.
+    let refresh_form = format!(
+        "grant_type=refresh_token&refresh_token={DUMMY_REFRESH_TOKEN}&client_id=client-123.apps.googleusercontent.com&client_secret={DUMMY_CLIENT_SECRET}"
+    );
+    let response = client
+        .post("https://oauth2.googleapis.com/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(refresh_form)
+        .send()
+        .await
+        .expect("token refresh");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    // The agent itself still receives the real token: only the artifact is
+    // redacted.
+    assert!(response.text().await.expect("token text").contains(DUMMY_FRESH_ACCESS));
+
+    // 3. A JSON authorization-code grant on a host and path that do not name
+    //    a token endpoint: recognised by its `grant_type`.
+    let code_grant = format!(
+        r#"{{"grant_type":"authorization_code","code":"{DUMMY_AUTH_CODE}","code_verifier":"{DUMMY_CODE_VERIFIER}","client_id":"cli-client"}}"#
+    );
+    let response = client
+        .post("https://api.test.local/v1/auth/exchange")
+        .header("content-type", "application/json")
+        .body(code_grant)
+        .send()
+        .await
+        .expect("code grant");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let _ = response.text().await.expect("code grant text");
+
+    // 4. An ordinary model request over HTTP/2.
+    let model_body_h2 =
+        r#"{"model":"claude-test","messages":[{"role":"user","content":"hello over h2"}]}"#;
+    let (response, body) = send_h2_request(
+        mitm_addr,
+        &mitm_ca,
+        http::Request::builder()
+            .method("POST")
+            .uri("https://api.test.local/v1/messages")
+            .header("authorization", format!("Bearer {DUMMY_BEARER}"))
+            .header("x-goog-api-key", DUMMY_GOOG_KEY)
+            .header("cookie", format!("session={DUMMY_REQUEST_COOKIE}"))
+            .header("x-test-header", "kept-request-header")
+            .header("content-type", "application/json")
+            .body(Some(Bytes::from_static(model_body_h2.as_bytes())))
+            .expect("build h2 request"),
+    )
+    .await
+    .expect("h2 model request");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(String::from_utf8(body).expect("h2 text"), MODEL_RESPONSE);
+    mitm_task.abort();
+
+    let files = read_capture_files(&capture_dir);
+    // Vacuity guard: four exchanges, four files each, all written.
+    let heads = files
+        .iter()
+        .filter(|(path, _)| path.to_string_lossy().ends_with(".request.txt"))
+        .count();
+    assert_eq!(heads, 4, "one request head per exchange: {files:?}");
+    assert!(files.len() >= 16, "four files per exchange: {files:?}");
+
+    // No dummy credential is anywhere the capture wrote.
+    for (path, bytes) in &files {
+        let text = String::from_utf8_lossy(bytes);
+        for secret in ALL_DUMMY_SECRETS {
+            assert!(
+                !text.contains(secret),
+                "{} holds the credential {secret}:\n{text}",
+                path.display()
+            );
+        }
+    }
+
+    for (protocol, request_line, sent_body) in [
+        ("HTTP/1.1", "POST /v1/messages HTTP/1.1", model_body_h1),
+        ("HTTP/2", "POST /v1/messages HTTP/2", model_body_h2),
+    ] {
+        let head = exchange_file(&files, request_line, "request.txt");
+        // Credential headers keep their name and carry the marker.
+        for name in ["authorization", "x-goog-api-key", "cookie"] {
+            assert!(
+                head.contains(&format!("{name}: [REDACTED:credential-header]\r\n")),
+                "{protocol}: {name} is not redacted with its marker:\n{head}"
+            );
+        }
+        // Everything else is as the agent sent it.
+        assert!(
+            head.contains("x-test-header: kept-request-header\r\n"),
+            "{protocol}: a non-credential header changed:\n{head}"
+        );
+        assert!(
+            head.contains("content-type: application/json\r\n"),
+            "{protocol}: {head}"
+        );
+        // The ordinary bodies are byte for byte what was exchanged.
+        assert_eq!(
+            exchange_file(&files, request_line, "request.body"),
+            sent_body,
+            "{protocol}: the ordinary request body changed"
+        );
+        assert_eq!(
+            exchange_file(&files, request_line, "response.body"),
+            MODEL_RESPONSE,
+            "{protocol}: the ordinary response body changed"
+        );
+        let response_head = exchange_file(&files, request_line, "response.txt");
+        assert!(
+            response_head.contains("set-cookie: [REDACTED:credential-header]\r\n"),
+            "{protocol}: Set-Cookie is not redacted:\n{response_head}"
+        );
+        assert!(
+            response_head.contains("x-upstream-marker: kept-response-header\r\n"),
+            "{protocol}: a non-credential response header changed:\n{response_head}"
+        );
+    }
+    let h1_head = exchange_file(&files, "POST /v1/messages HTTP/1.1", "request.txt");
+    assert!(
+        h1_head.contains("proxy-authorization: [REDACTED:credential-header]\r\n"),
+        "{h1_head}"
+    );
+
+    // The token refresh keeps its structure, without the credentials.
+    let refresh_request = exchange_file(&files, "POST /token HTTP/1.1", "request.body");
+    assert_eq!(
+        refresh_request,
+        "grant_type=refresh_token&refresh_token=[REDACTED:credential-field]&client_id=client-123.apps.googleusercontent.com&client_secret=[REDACTED:credential-field]",
+    );
+    for request_line in ["POST /token HTTP/1.1", "POST /v1/auth/exchange HTTP/1.1"] {
+        let token_response: serde_json::Value =
+            serde_json::from_str(&exchange_file(&files, request_line, "response.body"))
+                .expect("the redacted token response is still JSON");
+        for field in ["access_token", "refresh_token", "id_token"] {
+            assert_eq!(
+                token_response[field], "[REDACTED:credential-field]",
+                "{request_line}: {field} in {token_response}"
+            );
+        }
+        assert_eq!(token_response["expires_in"], 3599, "{token_response}");
+        assert_eq!(token_response["token_type"], "Bearer", "{token_response}");
+        assert_eq!(token_response["scope"], "openid email", "{token_response}");
+    }
+    let code_request: serde_json::Value = serde_json::from_str(&exchange_file(
+        &files,
+        "POST /v1/auth/exchange HTTP/1.1",
+        "request.body",
+    ))
+    .expect("the redacted code grant is still JSON");
+    assert_eq!(code_request["grant_type"], "authorization_code");
+    assert_eq!(code_request["client_id"], "cli-client");
+    assert_eq!(code_request["code"], "[REDACTED:credential-field]");
+    assert_eq!(code_request["code_verifier"], "[REDACTED:credential-field]");
+}

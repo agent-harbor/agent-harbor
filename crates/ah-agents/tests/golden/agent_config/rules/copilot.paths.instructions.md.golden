@@ -1,0 +1,4 @@
+---
+applyTo: '**/*.rs'
+---
+RULE-PATHS: Rust files use anyhow for errors.

@@ -86,6 +86,8 @@ fn sha256_hex(value: &str) -> String {
 /// A running server and the credentials it accepts.
 struct Fixture {
     harness: RestHarness,
+    /// The task controller the server delivers prompts through.
+    controller: Arc<TestTaskController>,
     client: reqwest::Client,
     owner_key: String,
     alice_key: String,
@@ -118,10 +120,11 @@ impl Fixture {
             },
             ..ServerConfig::default()
         };
-        let harness =
-            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+        let controller = Arc::new(TestTaskController::new());
+        let harness = RestHarness::start_with_config(Arc::clone(&controller) as _, config).await;
         let mut fixture = Self {
             harness,
+            controller,
             client: reqwest::Client::new(),
             owner_key,
             alice_key,
@@ -768,4 +771,384 @@ async fn account_switch_serializes_a_session_and_needs_a_serving_proxy() {
     let (status, _, body) = s.fx.switch(&local, Some("{}"), owner).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], "holder_unreachable");
+}
+
+// ---------------------------------------------------------------------------
+// A granted Extension's switch (M9i deliverable 3)
+// ---------------------------------------------------------------------------
+
+/// The result a granted intent is answered with when it ran.
+fn granted_result() -> ah_plugin_protocol::messages::IntentResultParams {
+    ah_plugin_protocol::messages::IntentResultParams {
+        request_id: "p:t1:switch".to_string(),
+        plugin: "ci-status".to_string(),
+        ok: true,
+        error: None,
+        extra: serde_json::Map::new(),
+    }
+}
+
+/// M9i: an Extension's granted account switch switches the session at once,
+/// with no confirmation (`specs/Intents.md` § Switch a session's account,
+/// "From `extension` with the grant"): the core hands it to the session's
+/// proxy as the operator's switch is, records it, and answers the Extension
+/// `ok`; with no proxy serving the session it is `unavailable`, naming why,
+/// and nothing moves. The agent-qualified `to` reaches the proxy as the bare
+/// account name; with no `to` the proxy picks (the default strategy).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m9i_a_granted_extension_switch_switches_at_once() {
+    use ah_rest_server::plugin_intents::{answer_switch, switch_target};
+    let mut log = TestLog::new("m9i_granted_extension_switch");
+    let s = served(Script::Switched {
+        picked: "acct-picked",
+    })
+    .await;
+    let tenant = ah_rest_server::plugin_sessions::tenant_of_org(ah_local_db::DEFAULT_TENANT_ID);
+
+    let answer = answer_switch(
+        tenant,
+        &s.session,
+        Some(switch_target("claude:acct-b").to_string()),
+        granted_result(),
+    )
+    .await;
+    log.line(format!("named: {answer:?}"));
+    assert!(answer.ok, "{answer:?}");
+    let asked = s.proxy.seen().pop().expect("the proxy was asked");
+    assert_eq!(asked["target_account"], "acct-b", "{asked}");
+    assert_eq!(asked["ah_session_id"], s.session.as_str());
+
+    let answer = answer_switch(tenant, &s.session, None, granted_result()).await;
+    log.line(format!("picked: {answer:?}"));
+    assert!(answer.ok, "{answer:?}");
+    let asked = s.proxy.seen().pop().expect("the proxy was asked");
+    assert_eq!(asked["strategy"], "balanced", "{asked}");
+
+    let events = s.fx.harness.session_store.get_session_events(&s.session).await.expect("events");
+    let moved: Vec<String> = events
+        .iter()
+        .filter_map(|event| event.account_event())
+        .filter_map(|event| match event {
+            ah_domain_types::SessionAccountEvent::SessionAccountSwitched { to_account, .. } => {
+                Some(to_account.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    log.line(format!("recorded: {moved:?}"));
+    assert_eq!(
+        moved,
+        ["acct-b", "acct-picked"],
+        "both switches are recorded"
+    );
+
+    // A session no proxy serves: unavailable, with the reason, and nothing
+    // is asked.
+    let before = s.proxy.seen().len();
+    let answer = answer_switch(
+        tenant,
+        "01JM9INOPROXY",
+        Some("acct-b".to_string()),
+        granted_result(),
+    )
+    .await;
+    log.line(format!("unserved: {answer:?}"));
+    assert!(!answer.ok);
+    let error = answer.error.expect("a reason");
+    assert_eq!(
+        error.code,
+        ah_plugin_protocol::messages::INTENT_ERROR_UNAVAILABLE
+    );
+    assert!(
+        error.message.contains("holder_unreachable"),
+        "{}",
+        error.message
+    );
+    assert_eq!(s.proxy.seen().len(), before, "nothing is asked");
+}
+
+// ---------------------------------------------------------------------------
+// Credential rotation after an expired login (NI-AREQ3)
+// ---------------------------------------------------------------------------
+
+/// The events a recorder writes when the agent's turn ends on an expired
+/// login (`specs/Session-Activity-States.md` § An expired login): its
+/// published state with the reason, and the park with its `login_expired`
+/// refinement.
+fn expired_login_events(at_ms: u64) -> Vec<ah_rest_api_contract::SessionEvent> {
+    let mut events = vec![
+        ah_rest_api_contract::SessionEvent::session_activity_observation(
+            "session.activity.state",
+            format!(
+                r#"{{"state":"waiting_on_operator","source":"claude-task-ledger","since":{at_ms},"reason":"login_expired"}}"#
+            ),
+            at_ms,
+        ),
+    ];
+    events.extend(ah_rest_api_contract::SessionEvent::awaiting_input_pair(
+        "claude-stop-hook",
+        ah_rest_api_contract::AwaitingInputKind::LoginExpired,
+        at_ms,
+    ));
+    events
+}
+
+impl Fixture {
+    async fn park_on_expired_login(&self, session: &str) {
+        // A session whose agent ended its turn on an expired login is running:
+        // its agent sits at its prompt, and a prompt is delivered to it.
+        self.harness
+            .set_session_status(session, ah_rest_api_contract::SessionStatus::Running)
+            .await;
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("now");
+        for event in expired_login_events(now) {
+            self.harness
+                .session_store
+                .add_session_event(session, event)
+                .await
+                .expect("store the event");
+        }
+    }
+
+    /// The session's inbox item, if it waits.
+    async fn item(&self, session: &str) -> Option<Value> {
+        let inbox: Value = self
+            .client
+            .get(format!("{}/api/v1/inbox", self.base()))
+            .header("authorization", format!("ApiKey {}", self.owner_key))
+            .send()
+            .await
+            .expect("GET /api/v1/inbox")
+            .json()
+            .await
+            .expect("JSON");
+        inbox["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["session"]["id"] == session)
+            .cloned()
+    }
+
+    /// The session's item once its rotation has an outcome, waiting up to
+    /// `within`; `None` when the session no longer waits.
+    async fn rotated_item(
+        &self,
+        session: &str,
+        within: Duration,
+        log: &mut TestLog,
+    ) -> Option<Value> {
+        let until = tokio::time::Instant::now() + within;
+        loop {
+            let item = self.item(session).await;
+            let settled = match &item {
+                None => true,
+                Some(item) => item["rotation"]["outcome"].as_str().is_some_and(|o| o != "rotating"),
+            };
+            if settled || tokio::time::Instant::now() >= until {
+                log.line(format!("item: {item:?}"));
+                return item;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn delivered(&self, session: &str) -> Vec<String> {
+        self.controller
+            .injected_frames(session)
+            .await
+            .into_iter()
+            .filter_map(|frame| match frame {
+                ah_rest_server::test_harness::test_controller::InjectedFrame::Bytes(bytes) => {
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn events(&self, session: &str) -> Vec<ah_rest_api_contract::SessionEvent> {
+        self.harness.session_store.get_session_events(session).await.expect("events")
+    }
+}
+
+/// NI-AREQ3, the switch path: a session a remote proxy serves parks on an
+/// expired login, and credential rotation moves it to a permitted account
+/// with the balanced strategy (recorded as `auth_failure`), resumes it with
+/// the continuation prompt and releases its wait, with nobody acting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_login_is_rotated_to_another_account_and_the_session_resumes() {
+    let mut log = TestLog::new("login_rotation_switched");
+    let served = served(Script::Switched { picked: "acct-b" }).await;
+    let fx = &served.fx;
+    fx.park_on_expired_login(&served.session).await;
+
+    let item = fx.rotated_item(&served.session, Duration::from_secs(20), &mut log).await;
+    assert!(item.is_none(), "the wait was released: {item:?}");
+    let asked = served.proxy.seen();
+    log.line(format!("asked: {asked:?}"));
+    assert_eq!(asked.len(), 1, "one switch, asked once: {asked:?}");
+    assert_eq!(asked[0]["strategy"], "balanced");
+    assert!(asked[0]["target_account"].is_null());
+
+    let switched: Vec<_> = fx
+        .events(&served.session)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            ah_rest_api_contract::SessionEvent::SessionAccountSwitched(switched) => Some(switched),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switched.len(), 1, "{switched:?}");
+    assert_eq!(String::from_utf8_lossy(&switched[0].reason), "auth_failure");
+    assert_eq!(String::from_utf8_lossy(&switched[0].to_account), "acct-b");
+
+    let delivered = fx.delivered(&served.session).await;
+    log.line(format!("delivered: {delivered:?}"));
+    assert_eq!(delivered.len(), 1, "one continuation prompt: {delivered:?}");
+    assert!(delivered[0].contains("acct-b"), "{delivered:?}");
+
+    // Rotation runs once per wait: nothing more is asked or sent.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(served.proxy.seen().len(), 1);
+    assert_eq!(fx.delivered(&served.session).await.len(), 1);
+}
+
+impl Fixture {
+    /// Complete login request `id` as its login surface does once the
+    /// person signed in (`POST /api/v1/login-requests/{id}/transition`).
+    async fn complete_login(&self, id: &str) {
+        let response = self
+            .client
+            .post(format!(
+                "{}/api/v1/login-requests/{id}/transition",
+                self.base()
+            ))
+            .header("authorization", format!("ApiKey {}", self.owner_key))
+            .json(&json!({"status": "completed"}))
+            .send()
+            .await
+            .expect("transition");
+        assert!(response.status().is_success(), "{}", response.status());
+    }
+
+    /// The login request `id`.
+    async fn login_request(&self, id: &str) -> Value {
+        self.client
+            .get(format!("{}/api/v1/login-requests/{id}", self.base()))
+            .header("authorization", format!("ApiKey {}", self.owner_key))
+            .send()
+            .await
+            .expect("GET login request")
+            .json()
+            .await
+            .expect("JSON")
+    }
+
+    /// Until the session no longer waits, up to `within`; whether it stopped.
+    async fn released(&self, session: &str, within: Duration) -> bool {
+        let until = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < until {
+            if self.item(session).await.is_none() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// The renewal path the tests below share: rotation raised a login
+    /// request bound to `session`; completing it resumes the session with the
+    /// continuation prompt and releases the wait.
+    async fn renew_through_the_login_request(
+        &self,
+        item: &Value,
+        session: &str,
+        log: &mut TestLog,
+    ) {
+        assert_eq!(item["rotation"]["outcome"], "login_requested", "{item}");
+        assert_eq!(item["rotation"]["actions"], json!(["send_login"]), "{item}");
+        let request_id =
+            item["rotation"]["loginRequestId"].as_str().expect("the request").to_string();
+        let request = self.login_request(&request_id).await;
+        log.line(format!("login request: {request}"));
+        assert_eq!(request["status"], "pending", "{request}");
+        assert_eq!(
+            request["session_id"].as_str().or(request["sessionId"].as_str()),
+            Some(session),
+            "{request}"
+        );
+        assert!(
+            self.delivered(session).await.is_empty(),
+            "nothing is sent before the login"
+        );
+
+        self.complete_login(&request_id).await;
+        assert!(
+            self.released(session, Duration::from_secs(10)).await,
+            "the wait was released"
+        );
+        let delivered = self.delivered(session).await;
+        log.line(format!("delivered: {delivered:?}"));
+        assert_eq!(delivered.len(), 1, "one continuation prompt: {delivered:?}");
+        assert!(
+            delivered[0].contains("Continue where you left off"),
+            "{delivered:?}"
+        );
+        assert!(
+            self.events(session).await.iter().any(|event| matches!(event,
+                ah_rest_api_contract::SessionEvent::SessionResumed(resumed)
+                    if resumed.deliverer == ah_rest_api_contract::SessionDeliverer::System)),
+            "rotation recorded the resume"
+        );
+    }
+}
+
+/// NI-AREQ3, no permitted alternate: the proxy refuses the switch, so
+/// rotation renews the login itself by raising a login request bound to the
+/// session (operator decision, 2026-12-10); `send_login` stays an extra
+/// action, and the request's completion resumes the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_login_with_no_alternate_raises_a_login_request_whose_completion_resumes() {
+    let mut log = TestLog::new("login_rotation_no_alternate");
+    let served = served(Script::Error("no_alternate", vec![])).await;
+    let fx = &served.fx;
+    fx.park_on_expired_login(&served.session).await;
+
+    let item = fx
+        .rotated_item(&served.session, Duration::from_secs(20), &mut log)
+        .await
+        .expect("the session still waits");
+    assert_eq!(item["kind"], "login_expired");
+    assert_eq!(item["rotation"]["reason"], "no_alternate", "{item}");
+    assert_eq!(served.proxy.seen().len(), 1);
+    fx.renew_through_the_login_request(&item, &served.session, &mut log).await;
+}
+
+/// NI-AREQ3, a login Agent Harbor does not hold: no remote proxy serves the
+/// session (the agent's own login, behind this host's local proxy), so there
+/// is nothing to switch, and rotation raises the login request at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_login_no_proxy_holds_raises_a_login_request() {
+    let mut log = TestLog::new("login_rotation_no_holder");
+    let fx = Fixture::start().await;
+    let session = fx
+        .harness
+        .session_store
+        .create_session_for_team(&RestHarness::sample_task_request(), None)
+        .await
+        .expect("create the session")
+        .into_iter()
+        .next()
+        .expect("a session");
+    fx.park_on_expired_login(&session).await;
+
+    let item = fx
+        .rotated_item(&session, Duration::from_secs(20), &mut log)
+        .await
+        .expect("the session still waits");
+    assert_eq!(item["kind"], "login_expired");
+    assert_eq!(item["rotation"]["reason"], "holder_unreachable", "{item}");
+    fx.renew_through_the_login_request(&item, &session, &mut log).await;
 }

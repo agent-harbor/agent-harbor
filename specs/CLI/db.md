@@ -73,7 +73,7 @@ followed by the per-table import table:
 ```text
 daemon database  ~/.local/share/agent-harbor/daemon.sqlite
   class        unrecognized
-  missing      20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3-dev+1a2b3c4d5.agents (release, 2026-10-28, channel release))
+  missing      20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3 (release, 2026-10-28, channel release))
   quarantine   ~/.local/share/agent-harbor/quarantine/20261029T081500Z-daemon.sqlite/
   table                       read  inserted  kept  failed
   sessions                    1243      1243     0       0

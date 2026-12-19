@@ -40,10 +40,17 @@ class FakeEventSource {
   }
 }
 
-const api = (): AnsweredCallApi & { hangUpVoiceCall: ReturnType<typeof vi.fn> } => ({
+const api = (): AnsweredCallApi & {
+  hangUpVoiceCall: ReturnType<typeof vi.fn>;
+  answerVoiceCallVerdict: ReturnType<typeof vi.fn>;
+} => ({
   voiceCallEventsUrl: id => `/api/v1/voice/calls/${id}/events`,
   voiceCallMediaUrl: (id, surface) => `/api/v1/voice/calls/${id}/media?surface=${surface}`,
   hangUpVoiceCall: vi.fn(async () => undefined),
+  answerVoiceCallVerdict: vi.fn(async (_callId: string, n: number, action: string) => ({
+    n,
+    state: action === 'confirm' ? 'confirmed' : 'discarded',
+  })),
 });
 
 const surface = { id: 'web-1', label: 'Firefox on Linux' };
@@ -74,6 +81,45 @@ describe('the answered call services', () => {
     const services = createApiAnsweredCallServices(client, surface);
     await services.call.hangUp('call-1');
     expect(client.hangUpVoiceCall).toHaveBeenCalledWith('call-1');
+  });
+
+  it("answer a verdict through the REST client, and give back the hub's verdict", async () => {
+    const client = api();
+    const services = createApiAnsweredCallServices(client, surface);
+    await expect(services.call.answerVerdict('call-1', 1, 'confirm', 'Edited.')).resolves.toEqual({
+      n: 1,
+      state: 'confirmed',
+    });
+    expect(client.answerVoiceCallVerdict).toHaveBeenCalledWith('call-1', 1, 'confirm', 'Edited.');
+  });
+
+  it('wcall_areq9_offer_show_on_without_this_surface_which_carries_the_audio', async () => {
+    const seen = '2026-12-12T10:00:00Z';
+    const client = {
+      ...api(),
+      listVoiceSurfaces: vi.fn(async () => [
+        {
+          id: 'web-1',
+          label: 'Firefox on Linux',
+          screen: 'desktop' as const,
+          lastSeenAt: seen,
+          online: true,
+        },
+        {
+          id: 'tv-1',
+          label: 'Living room TV',
+          screen: 'large' as const,
+          lastSeenAt: seen,
+          online: true,
+        },
+      ]),
+      showVoiceCallOn: vi.fn(async () => undefined),
+    };
+    const showOn = createApiAnsweredCallServices(client, surface).showOn;
+    expect(await showOn?.targets()).toEqual([{ id: 'tv-1', label: 'Living room TV' }]);
+    await showOn?.show('call-1', 'tv-1');
+    expect(client.showVoiceCallOn).toHaveBeenCalledWith('call-1', 'tv-1');
+    expect(createApiAnsweredCallServices(api(), surface).showOn).toBeUndefined();
   });
 
   it('have no media without the browser objects (server rendering, stories)', () => {
@@ -108,5 +154,40 @@ describe('the answered call services', () => {
       dispose();
     });
     expect(opened).toEqual(['wss://hub.test/api/v1/voice/calls/call-1/media?surface=web-1']);
+  });
+
+  it('capture the call from the microphone the answer opened', async () => {
+    const microphone = { getTracks: () => [] } as unknown as MediaStream;
+    let socket: CallMediaSocket | undefined;
+    const startCapture = vi.fn(async () => ({ stop: () => {} }));
+    const media: CallMediaDeps = {
+      openSocket: () =>
+        (socket = {
+          binaryType: 'blob',
+          readyState: 0,
+          send: () => {},
+          close: () => {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        } satisfies CallMediaSocket),
+      startCapture,
+      createPlayer: () => ({ enqueue: () => {}, stop: () => {}, close: () => {} }),
+    };
+    const services = createApiAnsweredCallServices(api(), surface, {
+      media,
+      location: { href: 'https://hub.test/tasks/7' },
+    });
+    await createRoot(async dispose => {
+      services.startMedia?.('call-1', () => {}, microphone);
+      if (socket) {
+        (socket as { readyState: number }).readyState = 1;
+        socket.onopen?.(new Event('open'));
+      }
+      await new Promise(resolve => setTimeout(resolve, 0));
+      dispose();
+    });
+    expect(startCapture).toHaveBeenCalledWith(expect.any(Function), microphone);
   });
 });

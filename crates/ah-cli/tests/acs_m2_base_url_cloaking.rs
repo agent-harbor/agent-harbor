@@ -255,6 +255,7 @@ async fn launch(name: &str, credential: &str, user_config: &str, repo_config: &s
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "claude",
             "--no-record",

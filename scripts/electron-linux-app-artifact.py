@@ -25,7 +25,12 @@ hand-over:
 * `unpack` refuses an archive that does not match its manifest, a manifest of
   another commit or version, or derivations that differ from the consumer's
   own evaluation; then it unpacks the app and requires the unpacked tree to
-  have the manifest's digest.
+  have the manifest's digest. With `--cli-dir` it also copies the app's
+  `resources/cli/` files there, each checked against the manifest's SHA-256,
+  for the Linux packages job to package as its own CLI payloads instead of
+  building them again: those builds are not byte-reproducible, so a second
+  build gave the unified packages other bytes than the app's (v0.6.18,
+  issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org).
 * `verify-package` / `verify-unified` read a built .deb, .rpm, .apk or Arch
   package and refuse one whose
   `usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/` tree does
@@ -362,6 +367,40 @@ def unpack(artifact_dir: Path, destination: Path, *, commit: str, version: str,
     return manifest
 
 
+def extract_cli(app: Path, manifest: dict, cli_dir: Path) -> dict[str, str]:
+    """Copy the app's `resources/cli/` files to `cli_dir`; return name -> SHA-256.
+
+    The files must be exactly the ones the manifest's `cli_sha256` names, as
+    regular files, and each copy must have the recorded digest. `cli_dir`
+    must not exist yet; it is filled beside its final path and renamed into
+    place, so a refusal leaves nothing there.
+    """
+    expected = manifest.get("cli_sha256")
+    if not isinstance(expected, dict) or not expected:
+        raise ArtifactError("the manifest records no CLI files (cli_sha256)")
+    cli = app / "resources/cli"
+    if not cli.is_dir() or cli.is_symlink():
+        raise ArtifactError(f"the app has no resources/cli/: {app}")
+    present = sorted(path.name for path in cli.iterdir() if path.is_file() and not path.is_symlink())
+    if present != sorted(expected):
+        raise ArtifactError(f"the app's resources/cli/ holds {present}, the manifest names {sorted(expected)}")
+    if cli_dir.exists() or cli_dir.is_symlink():
+        raise ArtifactError(f"the CLI directory exists: {cli_dir}")
+    cli_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{cli_dir.name}-", dir=cli_dir.parent))
+    try:
+        for name in present:
+            copy = staging / name
+            shutil.copy2(cli / name, copy)
+            digest = file_sha256(copy)
+            if digest != expected[name]:
+                raise ArtifactError(f"resources/cli/{name} has SHA-256 {digest}, the manifest says {expected[name]}")
+        staging.rename(cli_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return {name: expected[name] for name in present}
+
+
 # --- packages ------------------------------------------------------------
 
 
@@ -510,6 +549,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     unpack_command.add_argument("--artifact-dir", type=Path, required=True)
     unpack_command.add_argument("--destination", type=Path,
                                 help="default: electron-app/release/<version>/linux-unpacked")
+    unpack_command.add_argument("--cli-dir", type=Path,
+                                help="also copy the app's checked resources/cli/ files here (must not exist)")
 
     verify_command = commands.add_parser("verify-package", help="check packages' Electron tree")
     verify_command.add_argument("--manifest", type=Path, required=True)
@@ -538,6 +579,10 @@ def main(argv: Iterable[str] | None = None) -> int:
             print(f"{ARTIFACT}: commit {manifest['commit']}, version {manifest['version']}, "
                   f"{len(manifest['derivations'])} derivations match; unpacked at {destination} "
                   f"(tree {manifest['tree_sha256']})")
+            if arguments.cli_dir:
+                extracted = extract_cli(destination, manifest, arguments.cli_dir)
+                for name, digest in extracted.items():
+                    print(f"{arguments.cli_dir / name}: {digest}")
         else:
             manifest = read_manifest(arguments.manifest)
             packages = arguments.packages if arguments.command == "verify-package" else unified_packages(arguments.dist)

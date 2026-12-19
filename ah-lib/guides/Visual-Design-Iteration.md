@@ -38,8 +38,7 @@ Use the dedicated product and visual review docs as the source of truth:
 - `specs/Design-System/Design-System.md`
 - `specs/Design-System/WebUI-Design-Brief.md`
 
-M12 in `milestones/Auto-Daemonization.status.md` remains the implementation
-tracker. It must not be treated as the complete UX/product spec.
+Track implementation in the [Slint Tray and Launcher plan](../../milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org). The [archived Auto-Daemonization record](../../docs/archive/milestone-status/Auto-Daemonization.md) retains the M12 evidence.
 
 ## Automated Screenshot Capture
 
@@ -170,3 +169,7 @@ Stop visual iteration when:
 Also stop when a round resolves none of the previous round's concrete notes, or
 when only notes remain that the reviewer raised and then reversed: present the
 best version with its remaining notes and let the developer decide.
+
+The agentic design campaign also caps review rounds per concept (`--max-rounds`,
+[`workflows/design/campaign.md`](../workflows/design/campaign.md)), for a reviewer that
+never converges.

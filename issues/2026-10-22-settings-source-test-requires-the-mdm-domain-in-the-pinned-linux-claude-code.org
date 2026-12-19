@@ -80,3 +80,16 @@
 
   Reproduction:
   =env -u LD_PRELOAD nix develop .#default --command just test-rust-package-focused ah-recorder -E 'test(=every_enumerated_settings_source_is_still_in_the_pinned_claude_code)'=
+
+* Additional evidence, 2026-12-17 (fd7f40eeac / 79d12d6a, pin 2.1.322)
+
+  Still failing with the pin at Claude Code 2.1.322, on Linux: on
+  nixos-ci-bare-002 at agents =fd7f40eeac= (the single binary
+  =ah-recorder::claude_code_settings_sources=: 1 of 2 tests failed) and on
+  arch in an =ah-recorder= package run on a SEC-666 candidate based on
+  agents (598 of 599 passed; this was the one failure). The
+  message is the same: the pinned Claude Code "no longer carries the marker
+  of 1 settings source(s) ...: the macOS MDM preference domain". This is
+  consistent with the platform cause above (the Linux build never carries
+  =com.anthropic.claudecode=; the test pushes that marker on every
+  platform), not with a change in the pin.

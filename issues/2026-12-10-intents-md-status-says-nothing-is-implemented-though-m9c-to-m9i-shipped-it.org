@@ -1,0 +1,41 @@
+#+TITLE: Intents.md's status says "Nothing here is implemented yet" though M9c to M9i shipped the layer
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Intents.md= (status block)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The intents layer ships: =crates/ah-intents= (=parse_intent=, =decide=,
+  =OsConfirmationGate=), =ah open= and =ah-url-handler=, the drive-join confirmation,
+  =crates/ah-rest-server/src/plugin_intents.rs= (=ctx.intents.run=),
+  =crates/ah-extensions/src/intent_requests.rs= and the Electron
+  =intent-resolver.ts=. In milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org,
+  M9c, M9d, M9e, M9f, M9h and M9i are =completed= (M9j is blocked, M9k planned).
+
+* Expected
+
+  specs/Intents.md:13-14@0abed1535a (status block): "Nothing here is implemented yet; the
+  plan's M9c implements it." Proposed: state what is implemented (M9c–M9i) and what is
+  open (M9j Windows live link, M9k).
+
+* Evidence
+
+  Spec and milestone reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M9c to M9k)
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show Intents.md:13-14 saying
+  "Nothing here is implemented yet" while M9c, M9d, M9e, M9f, M9h and M9i are =completed=;
+  expected: the status block names what is implemented and what is still open (M9j, M9k).
+  No program check is needed for this stale text.

@@ -251,6 +251,20 @@
     test, no assertion loosening, every previously-failing
     `sandbox_path_classes` test now passes.
 
+** LEGACY-M36: Windows sandbox acceptance legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Windows.md][Windows sandbox acceptance historical record]].
+
+*** Deliverables
+    - [ ] Carry forward pending Windows sandbox review and acceptance around both interpose and opt-in AppContainer, including filesystem policy, process/network restriction and configuration/test gaps. Preserve the distinction from WinFsp filesystem transport and respect Windows Sandbox Transparency's current scope.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * Notes for implementation subagents
 
   This is a strict sequential campaign. Each milestone lands as ONE

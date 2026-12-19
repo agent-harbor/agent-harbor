@@ -346,53 +346,122 @@ impl AhLib {
     /// The `{category}` reported on [`AhLibError::NotFound`] is the parent path
     /// (everything before the last `/`), and `{name}` the final component.
     pub fn load_path(&self, relative: &str) -> Result<String, AhLibError> {
-        let (category, filename) = match relative.rsplit_once('/') {
-            Some((c, f)) => (c.to_string(), f.to_string()),
-            None => (String::new(), relative.to_string()),
-        };
-        let relative = relative.to_string();
+        match self.layers(relative).next() {
+            Some(layer) => layer.text,
+            None => Err(self.not_found(relative)),
+        }
+    }
 
-        // 1. Check overlay first
-        if let Some(ref overlay) = self.overlay_path {
-            let path = overlay.join(&relative);
-            if path.exists() {
-                tracing::debug!(path = %path.display(), "Loading from overlay");
-                return std::fs::read_to_string(&path)
-                    .map_err(|source| AhLibError::ReadError { path, source });
+    /// Every copy of the asset `relative` along the chain, highest precedence
+    /// first: the overlay's, then the base's, or the embedded one when no base
+    /// is configured (a base replaces the embedded assets, so it is never
+    /// followed by them). A tier without the file contributes nothing, so the
+    /// result is empty when no tier has it.
+    ///
+    /// [`Self::load_path`] is the first element of this list. Readers that
+    /// must be able to refuse one copy and fall back to the next — the
+    /// world-data loader, which refuses a schema version it does not read
+    /// (`specs/ah-lib/ah-lib-overview.md` § 5) — walk the whole list instead,
+    /// followed by [`Self::embedded_layer`] when the list does not end there.
+    pub fn load_path_layers(&self, relative: &str) -> Vec<AssetLayer> {
+        self.layers(relative).collect()
+    }
+
+    /// The chain walk behind [`Self::load_path`] and
+    /// [`Self::load_path_layers`]. Lazy, so `load_path` reads only the copy it
+    /// returns and never the lower tiers' copies.
+    fn layers<'a>(&'a self, relative: &'a str) -> impl Iterator<Item = AssetLayer> + 'a {
+        let on_disk = [
+            (AssetTier::Overlay, self.overlay_path.as_ref()),
+            (AssetTier::Base, self.base_path.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(move |(tier, root)| {
+            let path = root?.join(relative);
+            if !path.exists() {
+                return None;
             }
-        }
-
-        // 2. Check base directory
-        if let Some(ref base) = self.base_path {
-            let path = base.join(&relative);
-            if path.exists() {
-                tracing::debug!(path = %path.display(), "Loading from base");
-                return std::fs::read_to_string(&path)
-                    .map_err(|source| AhLibError::ReadError { path, source });
+            tracing::debug!(path = %path.display(), tier = tier.label(), "Loading ah-lib asset");
+            let text = std::fs::read_to_string(&path).map_err(|source| AhLibError::ReadError {
+                path: path.clone(),
+                source,
+            });
+            Some(AssetLayer {
+                tier,
+                path: Some(path),
+                text,
+            })
+        });
+        // A base replaces the embedded assets: they end the chain only
+        // without one. `once_with` defers the copy out of the binary until
+        // the walk gets that far.
+        let embedded = std::iter::once_with(move || {
+            if self.base_path.is_none() {
+                Self::embedded_layer(relative)
+            } else {
+                None
             }
-            // Base replaces embedded — don't fall through
-            return Err(AhLibError::NotFound {
-                category: category.to_string(),
-                name: filename.to_string(),
-                base_path: Some(base.clone()),
-            });
-        }
-
-        // 3. Fall back to embedded assets
-        if let Some(file) = EmbeddedAhLib::get(&relative) {
-            tracing::debug!(asset = %relative, "Loading from embedded assets");
-            return String::from_utf8(file.data.to_vec()).map_err(|_| AhLibError::NotFound {
-                category: category.to_string(),
-                name: filename.to_string(),
-                base_path: None,
-            });
-        }
-
-        Err(AhLibError::NotFound {
-            category: category.to_string(),
-            name: filename.to_string(),
-            base_path: None,
         })
+        .flatten();
+        on_disk.chain(embedded)
+    }
+
+    /// The copy of the asset `relative` compiled into this binary, whatever
+    /// base is configured; `None` when the binary embeds no such file.
+    ///
+    /// [`Self::load_path_layers`] ends at this copy only when no base is
+    /// configured. The world-data loader also falls back to it under a base:
+    /// the embedded copy is the one file guaranteed to carry a schema version
+    /// this build reads (`specs/ah-lib/ah-lib-overview.md` § 5, "ending at
+    /// the copy embedded in the release").
+    pub fn embedded_layer(relative: &str) -> Option<AssetLayer> {
+        let file = EmbeddedAhLib::get(relative)?;
+        tracing::debug!(asset = %relative, "Loading from embedded assets");
+        let text =
+            String::from_utf8(file.data.to_vec()).map_err(|_| not_found_error(relative, None));
+        Some(AssetLayer {
+            tier: AssetTier::Embedded,
+            path: None,
+            text,
+        })
+    }
+
+    /// The [`AhLibError::NotFound`] for `relative` under this chain's base.
+    fn not_found(&self, relative: &str) -> AhLibError {
+        not_found_error(relative, self.base_path.clone())
+    }
+}
+
+/// [`AhLibError::NotFound`] for the asset path `relative`: `{category}` is the
+/// parent path (everything before the last `/`), `{name}` the final component.
+fn not_found_error(relative: &str, base_path: Option<PathBuf>) -> AhLibError {
+    let (category, filename) = relative.rsplit_once('/').unwrap_or(("", relative));
+    AhLibError::NotFound {
+        category: category.to_string(),
+        name: filename.to_string(),
+        base_path,
+    }
+}
+
+/// One tier's copy of a file asset, as [`AhLib::load_path_layers`] found it.
+#[derive(Debug)]
+pub struct AssetLayer {
+    /// The tier the copy is in.
+    pub tier: AssetTier,
+    /// The file on disk; `None` for the embedded copy.
+    pub path: Option<PathBuf>,
+    /// Its text, or why it could not be read.
+    pub text: Result<String, AhLibError>,
+}
+
+impl AssetLayer {
+    /// Where the copy is, for diagnostics: the file's path, or
+    /// `embedded ah-lib`.
+    pub fn location(&self) -> String {
+        match &self.path {
+            Some(path) => path.display().to_string(),
+            None => "embedded ah-lib".to_string(),
+        }
     }
 }
 
@@ -1015,5 +1084,72 @@ mod tests {
 
         assert!(ah_lib.skill("Base-Skill").is_ok());
         assert!(ah_lib.skill("Overlay-Skill").is_ok());
+    }
+
+    /// `load_path_layers` lists every tier's copy, highest first, and a base
+    /// is never followed by the embedded copy; `load_path` is its first entry.
+    #[test]
+    fn test_load_path_layers_lists_each_tier_copy() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("base");
+        let overlay = temp.path().join("overlay");
+        for (root, text) in [(&base, "base copy"), (&overlay, "overlay copy")] {
+            std::fs::create_dir_all(root.join("world-data")).expect("dir");
+            std::fs::write(root.join("world-data/x.toml"), text).expect("write");
+        }
+        std::fs::write(base.join("world-data/only-base.toml"), "base only").expect("write");
+
+        let ah_lib = AhLib::new_quiet(Some(base.clone()), Some(overlay.clone()));
+        let layers = ah_lib.load_path_layers("world-data/x.toml");
+        let summary: Vec<(AssetTier, String)> = layers
+            .iter()
+            .map(|layer| (layer.tier, layer.text.as_ref().cloned().unwrap_or_default()))
+            .collect();
+        let log = write_test_log(
+            "load_path_layers_lists_each_tier_copy",
+            &format!("{summary:?}\n"),
+        );
+        let hint = log_failure_hint(&log);
+        assert_eq!(
+            summary,
+            [
+                (AssetTier::Overlay, "overlay copy".to_string()),
+                (AssetTier::Base, "base copy".to_string()),
+            ],
+            "{hint}"
+        );
+        assert_eq!(
+            ah_lib.load_path("world-data/x.toml").expect("first"),
+            "overlay copy",
+            "{hint}"
+        );
+        let only_base = ah_lib.load_path_layers("world-data/only-base.toml");
+        assert_eq!(only_base.len(), 1, "{hint}");
+        assert_eq!(only_base[0].tier, AssetTier::Base, "{hint}");
+        assert!(
+            ah_lib.load_path_layers("world-data/missing.toml").is_empty(),
+            "{hint}"
+        );
+
+        // A base replaces the embedded assets: an asset only embedded has no
+        // copy under a base, and its one copy without a base is the embedded one.
+        let embedded_only = "review-agents/Shared-Review-Harness.md";
+        assert!(ah_lib.load_path_layers(embedded_only).is_empty(), "{hint}");
+        let embedded = AhLib::embedded().load_path_layers(embedded_only);
+        assert_eq!(embedded.len(), 1, "{hint}");
+        assert_eq!(embedded[0].tier, AssetTier::Embedded, "{hint}");
+        assert_eq!(embedded[0].location(), "embedded ah-lib", "{hint}");
+        // `embedded_layer` reaches that copy regardless of the base.
+        let direct = AhLib::embedded_layer(embedded_only).expect("embedded copy");
+        assert_eq!(direct.tier, AssetTier::Embedded, "{hint}");
+        assert_eq!(
+            direct.text.as_ref().ok(),
+            embedded[0].text.as_ref().ok(),
+            "{hint}"
+        );
+        assert!(
+            AhLib::embedded_layer("world-data/missing.toml").is_none(),
+            "{hint}"
+        );
     }
 }

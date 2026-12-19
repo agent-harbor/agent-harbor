@@ -1,10 +1,10 @@
 ---
 title: Active Proxy — Deterministic LLM Output Correction
 status: Draft
-last_updated: 2026-08-27
+last_updated: 2026-12-16
 ---
 
-<!-- cspell:words argv callid direnv NDJSON prewarmed QuickJS redirections reparsed reprobuild Reprobuild shellwords unreviewed Wasmtime worldview -->
+<!-- cspell:words syncq systen argv callid direnv NDJSON prewarmed QuickJS redirections reparsed reprobuild Reprobuild shellwords unreviewed Wasmtime worldview -->
 
 # Active Proxy — Deterministic LLM Output Correction
 
@@ -38,6 +38,30 @@ complete-tool-call gate specified by
 rules use the existing [Extensions](Extensions.md) installation and enablement model,
 but have a dedicated response-correction protocol rather than extending the
 UI-focused [Plugin Framework](Plugin-Framework.md) wire contract.
+
+## Authoritative requirements
+
+Stated by the operator on 2026-12-16, relayed by agy-cloud-mgr (Track F6;
+operator-requests ledger R81 is the fleet-side half). Namespace `AP`. Only the
+operator changes these; the design below serves them.
+
+### AP-AREQ1: Synchronous questions can be rewritten into asynchronous ones
+
+An opt-in option of the LLM proxy turns a question tool call the model makes
+(`AskUserQuestion`, `ask_question`, `request_user_input`, …) into a submission
+to the asynchronous question system. The agent is told, as that call's result,
+that its question will be answered asynchronously, with its id and how to query
+its status. Off by default. Operator, verbatim: "I wonder if we can add an
+option to the LLM proxy to rewrite the synchronous question asking to our new
+async systen which should notify the asking agent that they question will be
+answered asynchronously (and give them pointers for querying its status)".
+_Why:_ a blocking question stalls the agent until a person is at its terminal;
+the asynchronous system routes the question to whoever answers and lets the
+agent continue. _Observed:_ with the option on, Claude Code's `AskUserQuestion`
+reaches the agent as a `Bash` call of `fleet-ask submit-from-tool`, whose
+output (the question id and status pointers) is the tool result the model
+reads next; with it off, the agent shows its own question dialog as before.
+Design: [Asynchronous question rewrite](#asynchronous-question-rewrite).
 
 ## Goals
 
@@ -1164,7 +1188,7 @@ Audit retention, encryption, export, and redaction follow
 
 A turn the proxy answers itself has no provider-original item, and its audit
 record says so rather than leaving the field absent. The one such turn today is
-the first-response `ah agent monitor` bootstrap
+the first-response `ah agent notifications` bootstrap
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
 It is recorded **before** delivery, in an append-only JSONL ledger, as an
 `agent-harbor.synthesized-turn.v1` record carrying:
@@ -1253,7 +1277,7 @@ warm call carries what a forwarded request would.
   or names another conversation, is forwarded as usual.
 - **How entries arrive.** The Manager host delivers each entry to the
   baseline as a user turn: as a prompt to the resumed baseline, or as an
-  `ah agent monitor` notification where the baseline runs Claude Code's
+  `ah agent notifications` notification where the baseline runs Claude Code's
   `Monitor` stream tool (2.1.140–2.1.332), started by the first-response
   monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
@@ -1284,9 +1308,17 @@ warm call carries what a forwarded request would.
   never from a counter, so a retried request gets the answer it got before
   (`llm_api_proxy::manager_seed`):
   - a turn whose last message answers step _k_'s calls gets step _k+1_, and
-    after the last step the **hand-off** turn; the first main-loop turn (one
-    that offers tools) gets step 1, and a request offering no tools (a quota
-    probe, a title request) gets the fixed reply. A step is one assistant
+    after the last step the **hand-off** turn; the first main-loop turn gets
+    step 1, and any other request offering no tools (a quota probe, a title
+    request) gets the fixed reply. The first main-loop turn is one that
+    offers tools, or one whose user turn holds the launcher's start prompt
+    (`SEED_START_PROMPT`) as a text block of its own; a title request quotes
+    the prompt inside its own text, so it stays a side request. A first
+    main-loop turn that offers no tools fails at step 1 as `tool_not_offered`
+    ("The request offered no tools."), never answered with the fixed reply,
+    so a misread of the request's tools ends in a recorded failure, not a
+    baseline that exits without a hand-off. _Approved 2026-12-05 by ZK (FM20
+    follow-up 4: a tool-less first seed turn fails visibly)._ A step is one assistant
     turn: its text, then its calls as `tool_use` blocks with positional ids
     (`toolu_ahseed_<step>_<call>`), `stop_reason: tool_use`, zero usage and
     a `msg_agentharbor_seed_` id, marked
@@ -1309,7 +1341,13 @@ warm call carries what a forwarded request would.
     `400` (which Claude Code does not retry), so a session that believes something false is never fed or forked.
     Whether the seed was handed off or failed is kept per baseline in the
     spec's `state_dir`, so a restarted proxy answers as before; a kept state
-    it cannot read counts as failed;
+    it cannot read counts as failed. A fork's stage (role `fork`, naming the
+    same baseline and `state_dir`) reads that kept state too, and while it
+    says the seed failed it refuses every Messages request of the fork with
+    `400`, whatever launched the fork, so no fork of a failed baseline
+    reaches the model; the server refuses to adopt such a baseline
+    ([REST-Service/API.md → Adopt a Seeded Baseline](REST-Service/API.md#adopt-a-seeded-baseline)).
+    _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
   - each answered step, the hand-off and a failure are one ledger record:
     `manager_seed_turn` (the step, its tools and ids), `manager_seed_handoff`,
     `manager_seed_failed` (the step, call, tool, reason and at most 512 bytes
@@ -1323,6 +1361,15 @@ warm call carries what a forwarded request would.
     `e2e_claude_code_seed_reads_current_bytes_and_hands_off`): a scripted Read
     holds bytes written just before the launch, the fork's first upstream Edit
     of that file applies, and a seed whose Read fails is refused afterwards.
+    Shown in fleet mode too (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`,
+    `e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code`): through the
+    real fleet proxy, server and device relay, the capture session's ledger
+    holds the seed's records, no request of S reaches the provider, a fork's
+    turns carry the seeded history, and a failed seed's next launch is refused
+    even when its spec carries no script. The tools a request offers include
+    those Claude Code adds or withdraws mid-conversation (system-role
+    `tool_addition` and `tool_removal` blocks, under its
+    `mid-conversation-tool-changes` and `inline-tools` betas).
 - **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
   the one agent this mechanism is decided for. The OpenAI Responses rule the
   measurement build used for Codex (the last `input` item that is a user
@@ -1635,6 +1682,141 @@ non-goal.
 - **Never reported as provider output.** Expected tool events and LLM API call
   records are taken from the provider's response. The managed proxy keeps the
   provider's response beside the noted one for exactly those consumers.
+
+## Asynchronous question rewrite
+
+_Serves: AP-AREQ1._ It is built in the transparent-capture MITM
+(`crates/llm-api-proxy/src/question_rewrite/`). The general correction pipeline
+above (M5/M6 of [Active-Proxy.milestones.org](../milestones/Active-Proxy.milestones.org))
+is not a prerequisite. The rewrite is a **tool substitution**, not a
+correction. It deliberately changes the tool the model chose, so it is never
+`silent_safe`. It runs only when the operator enables it, independently of
+`active-proxy.mode`, and the operator's configuration names the one command
+it may substitute (§ "No authority expansion": the target command is
+operator-authorized, and the agent's own permission, approval and sandbox
+policy still governs running it).
+
+### Configuration
+
+```toml
+[active-proxy.rewrite-sync-questions]
+enabled = false                                   # the default
+tools = ["AskUserQuestion", "ask_question", "request_user_input"]
+target-cmd = "fleet-ask submit-from-tool"         # or "ah feedback create --from-tool"
+extra-args = []                                   # passed to target-cmd before --tool
+payload = "auto"                                  # auto | file | heredoc
+payload-dir = "/tmp"                              # where file payloads go
+```
+
+| Source                                            | Keys                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Config file                                       | `[active-proxy.rewrite-sync-questions]` as above (`enabled`, `tools`, `target-cmd`, `extra-args`)                                                                                                                                                                                                                                                   |
+| Environment (`ah` → proxy launch)                 | `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS` (`on`/`off`), `…_TOOLS` (comma-separated), `…_TARGET_CMD`, `…_EXTRA_ARGS` (unit-separator `\x1f`-joined), `…_PAYLOAD`, `…_PAYLOAD_DIR`                                                                                                                                                                     |
+| Proxy CLI (`raw-tls-mitm`, `raw-tls-mitm-launch`) | `--rewrite-sync-questions`, `--rewrite-sync-questions-tool <NAME>` (repeatable; replaces the default list), `--rewrite-sync-questions-target-cmd <CMD>`, `--rewrite-sync-questions-extra-arg <ARG>` (repeatable), `--rewrite-sync-questions-payload <MODE>`, `--rewrite-sync-questions-payload-dir <DIR>`, `--rewrite-sync-questions-ledger <PATH>` |
+
+An environment value overrides the config file key by key; `ah` exports the
+effective value to the proxy it launches. Validation fails the launch, not the
+rewrite: each word of `target-cmd` and each tool name must match
+`[A-Za-z0-9_./:@%+=,-]+`, and `payload-dir` must be an absolute path of those
+characters. An extra argument may be any string without NUL and is
+single-quoted for the shell. `target-cmd` defaults to
+`fleet-ask submit-from-tool` (the fleet adapter, R81).
+`ah feedback create --from-tool` is the native target
+([Agent-Feedback.md](Agent-Feedback.md#asynchronous-questions-from-the-llm-proxy)).
+
+### Mechanism
+
+1. **Live tool catalog.** For each inference request the proxy reads the tool
+   declarations the agent sent (Anthropic `tools[].input_schema`, Chat
+   `tools[].function.parameters`, Responses `tools[].parameters`, Gemini
+   `tools[].functionDeclarations[].parameters|parametersJsonSchema`, the Code
+   Assist `request` envelope included). It selects the first declared shell
+   tool in this order: `Bash` (Claude Code), `exec_command`, `shell_command`,
+   `shell` (Codex), `run_command` (AntiGravity), `run_shell_command` (Gemini
+   CLI). A tool reachable only inside a Codex `type: "custom"` JavaScript host
+   is not declared callable and does not count.
+2. **Complete-tool-call gate.** A response tool call whose name is in `tools`
+   is held, with every later byte of the response, until the call is
+   complete: Anthropic `content_block_stop`; Chat a `finish_reason`; Responses
+   `response.output_item.done`; Gemini each chunk (its parts are whole); JSON
+   bodies at their end. Bytes before the call stream unchanged.
+3. **Rewrite.** The call becomes a call of the shell tool, running one of:
+
+   ```text
+   <target-cmd> [<'extra-arg'> …] --tool <name> --payload-file <payload-dir>/ah-syncq-<12 hex>.json --unlink
+   <target-cmd> [<'extra-arg'> …] --tool <name> <<'AHQ_<6 hex>'
+   <raw JSON arguments>
+   AHQ_<6 hex>
+   ```
+
+   The payload is the call's raw JSON arguments: the argument bytes the
+   provider sent for a string carrier (Anthropic `partial_json`
+   concatenation, Chat/Responses `arguments`), and the compact JSON
+   serialization of Anthropic JSON `input` and Gemini `args`. `payload =
+"file"` writes it to a new `0600` file (never an existing one) and passes
+   its path. The target reads the file and removes it (`--unlink`). With
+   `heredoc`, the payload is the target's stdin, in a here-document whose
+   single-quoted delimiter turns off every expansion in its body (POSIX Shell
+   Command Language §2.7.4). The delimiter is `AHQ_` and six hex digits of the
+   payload's digest, re-drawn until no line of the payload equals it. Either
+   way no quote, backtick, `$(…)`, newline or Unicode in the question can
+   reach the shell. `auto` (the default) is `file` for a proxy that launched
+   the agent on its own host (`raw-tls-mitm-launch`), and `heredoc` for any
+   other proxy (`raw-tls-mitm`), which cannot write the agent's filesystem.
+   `payload-dir` must be visible to the agent. An agent sandbox with a
+   private `/tmp` needs a shared `payload-dir`, or `payload = "heredoc"`. A
+   payload file that cannot be written is sent as a here-document.
+
+   **Tokens.** The rewritten call is replayed in the agent's history on every
+   later turn (full-history replay), so each of its tokens is paid again per
+   turn, as input to the model. A `file` payload leaves only about 20 tokens
+   there (the command and a path), and the question text is never
+   duplicated. A here-document carries the JSON once, as written. Base64, by
+   contrast, is 4/3 of the bytes and about 2.5 times the BPE tokens, because
+   random base64 substrings rarely merge. The explanation field is two words
+   for the same reason.
+
+   The shell tool's arguments are built from its declared schema. The command
+   goes in `command`, `cmd` or `CommandLine`. An `array` command is `sh -c
+<command>` for a here-document, or the file payload's argv itself. A
+   declared `description`/`toolSummary`/`justification` gets `Async
+question`. A required `WaitMsBeforeAsync` gets `30000`. A required
+   `SafeToAutoRun` gets `false`, never `true`. A required field outside this
+   table means the call passes through unchanged. The rewrite keeps every
+   identifier (`tool_use` id, `call_id`, item id, Gemini `functionCall.id`) and
+   every repeated representation (Responses `output_item.added`, argument
+   delta/done events, `output_item.done`, and the item's copy in
+   `response.completed`).
+
+4. **Command routing.** The delivered command is what the command-routing
+   allowlist is populated from, before the bytes are released (§ "Tool
+   execution and command routing").
+5. **Execution.** The harness runs the command on the agent's host.
+   `target-cmd` reads the payload (the file, else stdin), submits the question asynchronously (with
+   its file packaging and triage), and prints the question id, its status and
+   the commands to poll or wait for the answer. That output is the tool result
+   the model reads. `target-cmd` must exit 0 once the question is accepted.
+
+### Fallback and ledger
+
+The original call passes through untouched (and any payload file is
+removed) when the option is off, when the
+catalog has no recognized shell tool, when the arguments are not a complete
+JSON object, when the shell schema needs a field the table cannot fill, when
+the body is content-encoded, when a held response exceeds 8 MiB, on a
+WebSocket transport, and when the ledger cannot record
+the rewrite. A question is never swallowed or truncated.
+
+Every rewrite and every pass-through of a question call is recorded **before
+delivery** as one `agent-harbor.question-rewrite.v1` JSON line in
+`<out-dir>/question-rewrite-ledger.jsonl` (or the `--rewrite-sync-questions-ledger`
+path). A line holds `decision` (`rewritten` | `passthrough`), `reason`,
+`wire`, `streaming`, the original tool name, call id, shell tool,
+`target_cmd`, `payload_mode` and `payload_file`, and the SHA-256 and byte length of the original payload and of
+the delivered arguments. It holds no question text. The rewritten call is
+what the agent replays next; the proxy does not fold it back. The record's
+call id and delivered-arguments digest are what the M6 convergence checker
+compares the replayed history with.
 
 ## Modes and failure behavior
 

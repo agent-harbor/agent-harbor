@@ -1,0 +1,56 @@
+#+TITLE: A stop confirms a recorded process tree absent without fencing it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor sup-core-m4-pause (544ab75fa5 + the M4 pause signal-stop change), by reading the code
+  :area: crates/ah-session-supervision/src/runner_stop.rs (fence_runner_execution); its callers crates/ah-rest-server/src/executor/adopted_runner.rs (fence_recorded_execution) and crates/ah-session-supervision/src/replacement_stop.rs
+  :found_by: review of M4 deliverable 7 (pause of a daemon-launched session without a session cgroup)
+  :END:
+
+* Observed
+
+  A runner that has no session cgroup (no delegated unit, no reachable user
+  manager) now records its agent's process tree in its manifest, under
+  =containment.process_tree= (root PID, start time, process group, boot),
+  so that the daemon can pause it with signals. The stop path does not read
+  it. =fence_runner_execution= looks only at =containment.execution= and
+  =containment.cgroup=; with neither it returns
+  =ReplacementExecutionAbsence::NotStarted=. So the stop of an adopted
+  runner, or of a fenced recovery replacement, that has no session cgroup:
+
+  1. retires the runner (=SIGTERM=, then =SIGKILL= after the grace,
+     through a pidfd checked against its start time; there is no unit to
+     stop);
+  2. reports the agent's execution "not started", that is, absent, although
+     the manifest records that it started and nothing has signalled it.
+
+  Whether the agent's tree then ends is up to the runner's own teardown and
+  to the terminal hangup when the runner's PTY master closes (=SIGHUP= and
+  =SIGCONT= to the agent, the session leader). A helper that left the
+  agent's process group, or one that ignores =SIGHUP=, runs on, and if the
+  session was paused by =signal-stop= it stays stopped with no owner.
+  Nothing confirms any of it gone. This was already true before the
+  process tree was recorded (the manifest then recorded nothing); recording
+  the tree makes it fixable.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §4 step 6: "stop its whole local
+  process tree … and confirm it gone. An unreachable execution is not
+  assumed dead." §3.4 rule 2: where no session cgroup can be had, a
+  confirmation from the root's process group and the remembered members
+  (tier =ProcessGroupOnly=) is accepted, and rule 3: the fence says which
+  tier proved absence. A manifest that records =containment.process_tree=
+  should be fenced through that tier (=SessionContainer::adopt_recorded_tree=
+  already takes the tree over by identity, and its =kill= and =wait_empty=
+  fence the root's group and its descendants), with =SIGCONT= so a stopped
+  member acts on the kill, and confirmed with
+  =ReplacementAbsenceBoundary::ProcessGroup=; a root that is gone with its
+  group number free is the limit rule 2 already names.
+
+  Not changed in the M4 pause work: what a stop does is §4 step 6 and the
+  M4 stop deliverable's scope, not the pause decision's, and it needs a
+  decision on how a stop proves absence for a tree whose root has already
+  exited.

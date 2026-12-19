@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words keyrings rockylinux
+#
+# The install script trusts the APT and DNF/YUM repositories only through the
+# keyring package (specs/Packaging.md § "The release key and its keyring
+# package", Checks; approved 2026-12-11 by ZK).
+#
+# This runs CI's end-to-end harness (scripts/build-test-repos.sh,
+# scripts/serve-test-repos.sh, scripts/verify-install-script-e2e.sh) on
+# packages built here, so it runs on a developer host without the multi-hour
+# package build:
+#   1. build-test-repos.sh signs the APT and YUM repositories with a throwaway
+#      key it generates, writes that key's public half to keys/, and replaces
+#      the keyring packages with ones that carry it;
+#   2. on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9 and fedora:41,
+#      the bundle, pinned to that key and run without SKIP_GPG_CHECK, installs
+#      agent-harbor-archive-keyring, agent-harbor and tmux from those
+#      repositories; afterwards the source or .repo names the keyring
+#      package's file, the package owns it, and `apt-get update` (which fails
+#      once the file is moved away) or `dnf makecache` verifies the repository
+#      through it (verify-install-script-e2e.sh);
+#   3. negative controls: the bundle refuses a served keyring that holds a key
+#      outside its pinned list (the pinned key plus another one) on debian:12
+#      and rockylinux:9, and a bundle pinned to packaging/keys/ refuses the
+#      throwaway key; each writes no keyring file and no repository
+#      configuration.
+#
+# Mock justification: the package payloads are stand-ins
+# (tests/lib/nfpm_packages.py stages them; `ah` is a small script that
+# performs the one activation step the verification needs, linking
+# /var/lib/agent-harbor/current, and prints a version; oq and
+# agentharborfs-fuse print a line), and the packages depend only on each
+# other (keep_only_own_depends), because the real payloads need the
+# multi-hour Nix build and the Electron libraries a large download. The
+# packages are real nFPM packages of the real configs, the keyring package is
+# the real one, and the install script, the repository scripts, the signing,
+# the containers' package managers and their signature checks are real. The
+# containers use the host network for the distributions' own packages (tmux,
+# gnupg, ca-certificates).
+#
+# Opt-in: needs docker, network and the dev shell (nfpm, reprepro,
+# createrepo_c, rpm). Run with `just test-install-script-signed-repos`.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-signed-repos.XXXXXX.log")"
+work="$(mktemp -d)"
+server_pid_file="${work}/serve.pid"
+cleanup() {
+  "${root}/scripts/serve-test-repos.sh" --stop --pid-file "${server_pid_file}" >>"$log" 2>&1 || true
+  # Package files the containers' root wrote into nothing here: every mount is
+  # read-only, so the scratch directory is the caller's alone.
+  rm -rf "${work:?}"
+}
+trap cleanup EXIT
+
+for tool in docker nfpm reprepro createrepo_c rpm dpkg-deb python3; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "install-script-signed-repos-test: ${tool} not found (enter the Nix dev shell; docker is needed)" >&2
+    exit 2
+  }
+done
+
+failures=0
+checks=0
+pass() {
+  checks=$((checks + 1))
+  printf 'ok: %s\n' "$1" | tee -a "$log"
+}
+fail() {
+  failures=$((failures + 1))
+  printf 'FAIL: %s\n' "$1" | tee -a "$log" >&2
+}
+
+# --- 1. packages and signed repositories -------------------------------------
+dist="${work}/dist"
+mkdir -p "$dist"
+if ! python3 -I - "$root" "$dist" "${work}/stage" >>"$log" 2>&1 <<'PY'; then
+import sys
+from pathlib import Path
+
+root, dist, stage_dir = (Path(arg) for arg in sys.argv[1:])
+sys.path.insert(0, str(root / "tests/lib"))
+from nfpm_packages import build, config_text, keep_only_own_depends, stage  # noqa: E402
+
+AH = """#!/bin/sh
+# A stand-in ah: the package's postinstall activates the payload with
+# `ah daemon activate-installed-version`; this links the activation store's
+# `current` to the installed version, the one step the install script's
+# verification reads. Anything else prints a version.
+if [ "${1:-}" = daemon ] && [ "${2:-}" = activate-installed-version ]; then
+  shift 2
+  dir="" store=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --installed-version-dir) dir="$2"; shift 2 ;;
+    --activation-store) store="$2"; shift 2 ;;
+    *) shift ;;
+    esac
+  done
+  ln -sfn "$dir" "$store/current"
+  exit 0
+fi
+echo "ah 0.6.17 (stand-in, channel release)"
+"""
+variables = stage(stage_dir, ah_script=AH)
+for name in ("oq", "agentharborfs-fuse", "agentharborfs-daemon"):
+    payload = Path(variables["BINDIR"]) / name
+    payload.write_text(f"#!/bin/sh\necho '{name} 0.6.17 (stand-in)'\n")
+    payload.chmod(0o755)
+for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"):
+    for packager in ("deb", "rpm"):
+        package = build(keep_only_own_depends(config_text(name, variables), keep_keyring=True), packager,
+                        stage_dir / "out" / name / packager)
+        package.rename(dist / package.name)
+# The keyring package of the real keys, as the release builds it: the test
+# repositories must replace it with the throwaway key's.
+for packager in ("deb", "rpm"):
+    package = build(config_text("agent-harbor-archive-keyring", variables), packager,
+                    stage_dir / "out" / "keyring" / packager)
+    package.rename(dist / package.name)
+PY
+  fail "building the stand-in packages (log: ${log})"
+  exit 1
+fi
+pass "built the stand-in packages: $(find "$dist" -type f -printf '%f ' | sort)"
+
+repos="${work}/repos"
+if ! "${root}/scripts/build-test-repos.sh" -i "$dist" -o "$repos" >>"$log" 2>&1; then
+  fail "build-test-repos.sh failed (log: ${log})"
+  exit 1
+fi
+mapfile -t keys < <(find "${repos}/keys" -name '*.asc' -printf '%f\n')
+release_key="$(find "${root}/packaging/keys" -name '*.asc' -printf '%f\n')"
+if [[ "${#keys[@]}" -eq 1 && "${keys[0]}" != "${release_key}" ]]; then
+  pass "build-test-repos.sh wrote one throwaway key: ${keys[0]%.asc}"
+else
+  fail "build-test-repos.sh keys/: ${keys[*]:-none} (the release key is ${release_key})"
+fi
+throwaway="${keys[0]%.asc}"
+served="$(python3 -I "${root}/scripts/archive_keyring.py" keyring-fingerprints "${repos}/apt/agent-harbor-archive-keyring.pgp" 2>&1)"
+if [[ "$served" == "$throwaway" ]]; then pass "the APT repository serves the throwaway key's keyring"; else fail "the APT repository serves: ${served}"; fi
+# The keyring package in the repository carries the throwaway key, not the release key.
+pool_deb="$(find "${repos}/apt/pool" -name 'agent-harbor-archive-keyring_*_all.deb' -print -quit)"
+if [[ -n "$pool_deb" ]] && dpkg-deb --fsys-tarfile "$pool_deb" | tar -xOf - ./usr/share/keyrings/agent-harbor-archive-keyring.pgp |
+  cmp -s - "${repos}/apt/agent-harbor-archive-keyring.pgp"; then
+  pass "the APT repository's keyring package carries the served keyring"
+else
+  fail "the APT repository's keyring package does not carry the served keyring (${pool_deb:-none})"
+fi
+if [[ "$(find "$repos/apt/pool" "$repos/yum/packages" -type f -name 'agent-harbor-archive-keyring[_-][0-9]*' | wc -l)" -eq 2 ]]; then
+  pass "one keyring package in each of the APT and YUM repositories"
+else
+  fail "keyring packages: $(find "$repos" -name 'agent-harbor-archive-keyring*' | tr '\n' ' ')"
+fi
+
+port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+if ! "${root}/scripts/serve-test-repos.sh" -d "$repos" -p "$port" --background --pid-file "$server_pid_file" >>"$log" 2>&1; then
+  fail "serve-test-repos.sh did not start (log: ${log})"
+  exit 1
+fi
+for _ in $(seq 1 50); do
+  curl -fsS "http://localhost:${port}/apt/agent-harbor-archive-keyring.pgp" -o /dev/null 2>/dev/null && break
+  sleep 0.2
+done
+
+# --- 2. the five distributions -------------------------------------------------
+for distro in debian:12 ubuntu:22.04 ubuntu:24.04 rockylinux:9 fedora:41; do
+  if "${root}/scripts/verify-install-script-e2e.sh" --repo-url "http://localhost:${port}" \
+    --keys-dir "${repos}/keys" --skip-webui "$distro" >>"$log" 2>&1; then
+    pass "${distro}: installed from the throwaway-signed repository and verified it through the keyring package"
+  else
+    fail "${distro}: verify-install-script-e2e.sh failed (log: ${log})"
+  fi
+done
+
+# --- 3. negative controls ------------------------------------------------------
+bundle_pinned="${work}/bundle-pinned"
+bundle_release="${work}/bundle-release"
+"${root}/scripts/bundle-install-script.sh" --without-windows --keys-dir "${repos}/keys" "$bundle_pinned" >>"$log" 2>&1
+"${root}/scripts/bundle-install-script.sh" --without-windows "$bundle_release" >>"$log" 2>&1
+
+# refused NAME IMAGE BUNDLE ENV...: the bundle must stop with the refusal and
+# leave no keyring file and no repository configuration.
+refused() {
+  local name="$1" image="$2" bundle="$3" output status
+  shift 3
+  local env_args=()
+  local kv
+  for kv in "$@"; do env_args+=(-e "$kv"); done
+  output="$(docker run --rm --network host -v "${bundle}/install.sh:/install.sh:ro" -e NO_COLOR=true "${env_args[@]}" \
+    "$image" sh -c 'sh -s -- --yes </install.sh; status=$?
+for f in /usr/share/keyrings/agent-harbor-archive-keyring.pgp /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor \
+  /etc/apt/sources.list.d/agent-harbor.list /etc/yum.repos.d/agent-harbor.repo; do
+  [ ! -e "$f" ] || echo "LEFT-BEHIND $f"
+done
+exit $status' 2>&1)"
+  status=$?
+  printf '$ refused %s (%s): exit %s\n%s\n' "$name" "$image" "$status" "$output" >>"$log"
+  if [[ "$status" -ne 0 && "$output" == *"Refusing the repository keyring"* && "$output" != *LEFT-BEHIND* ]]; then
+    pass "${name}: refused, nothing written"
+  else
+    fail "${name}: exit ${status}; refusal $([[ "$output" == *"Refusing the repository keyring"* ]] && echo shown || echo missing); $(grep -o 'LEFT-BEHIND [^ ]*' <<<"$output" | tr '\n' ' ')"
+  fi
+}
+
+refused "a bundle pinned to packaging/keys against the throwaway key (APT)" debian:12 "$bundle_release" \
+  "APT_REPO_URL=http://localhost:${port}/apt"
+
+# The served keyrings gain a key outside the pinned list.
+outsider_home="$(mktemp -d)"
+gpg_bin="$(bash -c 'source "$1/scripts/lib/gnupg-tools.sh"; gnupg_tool gpg' _ "$root")"
+"$gpg_bin" --homedir "$outsider_home" --batch --quiet --passphrase '' \
+  --quick-gen-key "outsider <outsider@test.invalid>" ed25519 sign 1d >>"$log" 2>&1
+outsider="$("$gpg_bin" --homedir "$outsider_home" --batch --with-colons --list-keys | awk -F: '/^fpr:/ { print $10; exit }')"
+mkdir -p "${work}/two-keys"
+cp "${repos}/keys/${throwaway}.asc" "${work}/two-keys/"
+"$gpg_bin" --homedir "$outsider_home" --batch --armor --export "$outsider" >"${work}/two-keys/${outsider}.asc"
+"$(dirname "$gpg_bin")/gpgconf" --homedir "$outsider_home" --kill gpg-agent >/dev/null 2>&1 || true
+rm -rf "${outsider_home:?}"
+python3 -I "${root}/scripts/archive_keyring.py" build "${work}/two-keys" "${work}/two-keys-out" >>"$log" 2>&1
+cp "${work}/two-keys-out/agent-harbor-archive-keyring.pgp" "${repos}/apt/"
+cp "${work}/two-keys-out/agent-harbor-archive-keyring.asc" "${repos}/yum/"
+refused "a served keyring with a key outside the pinned list (APT)" debian:12 "$bundle_pinned" \
+  "APT_REPO_URL=http://localhost:${port}/apt"
+refused "a served keyring with a key outside the pinned list (DNF)" rockylinux:9 "$bundle_pinned" \
+  "YUM_REPO_URL=http://localhost:${port}/yum"
+
+if [[ "$failures" -ne 0 ]]; then
+  echo "install-script-signed-repos-test: ${failures} of $((checks + failures)) checks failed; log: ${log}" >&2
+  exit 1
+fi
+echo "install-script-signed-repos-test: ${checks} checks passed; log: ${log}"

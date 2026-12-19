@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. Decision J approved 2026-11-27 by operator (relayed by fm-mgr), option (a): M7b built the chat-binding fallback for proposal decisions 2026-11-27 through the function the grantee resolver uses, stated as not reachable today (its spec text approved 2026-11-28 by operator, relayed by fm-mgr); M7b is completed (landed 2026-11-29, `be610611c7`). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. M8: the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7; its spec is approved (2026-11-29 by operator (relayed by fm-mgr)) and implementation is starting. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). The capability-model proposal was approved 2026-11-28 by operator (relayed by fm-mgr), as a whole with the four rulings of that day (its entries in M4, M5, M6 and M7). M7f's Spec Changes entries 1 to 4 were approved 2026-11-30 by ZK; the operator's ruling of that day replaced the REST-server and remote-executor refusals of entries 5 to 7 with shielding on every launch path, and the rewritten entries 5 to 7 were approved 2026-12-02 by ZK; slice S1 (a task the REST server launches itself) is built, and S2 and S3 wait on SaaS M8 slices B1 and B2. Still `approval: pending`: the other M6 entries and M5's WordPress.com entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
-  :last_updated: 2026-12-02
+  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. Decision J approved 2026-11-27 by operator (relayed by fm-mgr), option (a): M7b built the chat-binding fallback for proposal decisions 2026-11-27 through the function the grantee resolver uses, stated as not reachable today (its spec text approved 2026-11-28 by operator, relayed by fm-mgr); M7b is completed (landed 2026-11-29, `be610611c7`). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. M8: the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7; its spec is approved (2026-11-29 by operator (relayed by fm-mgr)) and implementation is starting. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). The capability-model proposal was approved 2026-11-28 by operator (relayed by fm-mgr), as a whole with the four rulings of that day (its entries in M4, M5, M6 and M7). M7f's Spec Changes entries 1 to 4 were approved 2026-11-30 by ZK; the operator's ruling of that day replaced the REST-server and remote-executor refusals of entries 5 to 7 with shielding on every launch path, and the rewritten entries 5 to 7 were approved 2026-12-02 by ZK; slice S1 (a task the REST server launches itself) is built and landed (agents `72826d21f52b`, pushed `ddbb96256a8`); S2 (a task an image starting point hands to a remote REST access point, which since SaaS M8 B1 delivers the selection) is built 2026-12-04 and its Spec Changes entries 8 to 10 were approved 2026-12-05 by ZK; S3 waits on SaaS M8 slice B2. Still `approval: pending`: the other M6 entries and M5's WordPress.com entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :last_updated: 2026-12-05
   :current_milestone: M7f
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
@@ -1888,8 +1888,8 @@
     - [x] (Decision E: one `PlaceholderMap` in the proxy.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
     - [x] (Decision E: the gateway refuses tokenized arguments under `third_party_no_store`.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
     - [x] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. The local `ah <agent>` launch path refuses an unshielded route (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); every path that does not yet hand the patterns to the session's proxy refuses every pattern-declaring connector before any side effect, in one shared wording (`refuse_shield_patterns_without_a_shielding_proxy`). Built 2026-11-17 (d58525f73c) with the REST server's task launch and the remote executors among the refusing paths; the operator's ruling of 2026-11-30 (below) replaces those refusals with shielding, path by path.
-    - [x] (S1, operator ruling 2026-11-30: the patterns reach the session's LLM proxy on every launch path, through the existing remote-launch abstraction, derived on the receiving side from the session's delivered selection.) Every receiving launch that ends in the local launch code feeds the union of the session's effective connectors' `shield_patterns` to the session's LLM proxy: a task the REST server launches itself, including a task another server hands to it over REST once that hand-off delivers the selection. The server resolves the patterns with the shared `ah_extensions::gateway_launch::connector_shield_patterns` (an unknown name refuses the task before provisioning and again before materialization) and hands each pattern-declaring connector of the task's set to the launcher it spawns in `AH_BROKERED_CONNECTOR_EXTENSIONS`; the launcher adds their patterns to its own (`apply_handed_off_connectors`) and refuses an unshielded route as the local launch does. A role's set, which nothing hands to its sessions' proxies, still refuses such a connector. Done 2026-11-30.
-    - [ ] (S2, after SaaS M8 slice B1 delivers the selection on the remote REST hand-off and `ah agent start --executor`.) Lift the sending-side refusal of a task handed off by its image starting point to a remote REST access point (the executor's pre-provisioning check, `ServerLaunchRoute::MayHandOff`) once `dispatch_remote_rest_task` delivers the task's `extensions`: the receiving server shields it through S1. `ah agent start --executor` drops the selection today, so nothing of it runs until B1.
+    - [x] (S1, operator ruling 2026-11-30: the patterns reach the session's LLM proxy on every launch path, through the existing remote-launch abstraction, derived on the receiving side from the session's delivered selection.) Every receiving launch that ends in the local launch code feeds the union of the session's effective connectors' `shield_patterns` to the session's LLM proxy: a task the REST server launches itself, including a task another server hands to it over REST once that hand-off delivers the selection. The server resolves the patterns with the shared `ah_extensions::gateway_launch::connector_shield_patterns` (an unknown name refuses the task before provisioning and again before materialization) and hands each pattern-declaring connector of the task's set to the launcher it spawns in `AH_BROKERED_CONNECTOR_EXTENSIONS`; the launcher adds their patterns to its own (`apply_handed_off_connectors`) and refuses an unshielded route as the local launch does. A role's set, which nothing hands to its sessions' proxies, still refuses such a connector. Done 2026-11-30; landed on agents as `72826d21f52b` (pushed `ddbb96256a8`).
+    - [x] (S2, after SaaS M8 slice B1 delivers the selection on the remote REST hand-off and `ah agent start --executor`.) Lift the sending-side refusal of a task handed off by its image starting point to a remote REST access point (the executor's pre-provisioning check, `ServerLaunchRoute::MayHandOff`) once `dispatch_remote_rest_task` delivers the task's `extensions`: the receiving server shields it through S1. `ah agent start --executor` drops the selection today, so nothing of it runs until B1. Done 2026-12-04: the check asks the image launcher the starting point is routed to whether its launch may run the session in a delegated VM (`ProviderNativeImageLauncher::may_run_in_delegated_vm`); a launch that hands off over REST (`ServerLaunchRoute::MayHandOffOverRest`) resolves the patterns and is no longer refused, a launch that may delegate (`MayRunInDelegatedVm`, also no launcher or an unresolvable starting point) is still refused, and provisioning refuses a launch that may delegate when the check assumed it would not. The Direct API `ah agent start` had no M7f refusal to lift (B1 made it deliver the selection; a server shields what it launches itself, and an `--executor` placement is S3's).
     - [ ] (S3, after SaaS M8 slice B2 delivers the selection to the executor daemon's `ExecuteAgent`.) Make the executor daemon's `execute_agent` (devcontainer and vm executors, local and cloud orchestrators; hosted and bring-your-own placements; the guest of a delegated cloud VM) derive the patterns from the selection it is delivered and resolves, run them in the session's capture proxy there (the in-VM `TlsMitmProxy` of `spawn_session_mitm_proxy` is built with `request_shield_runtime: None` and runs only with `AH_IN_VM_MITM_ENABLE=1`; a relay-served guest session uses the host relay), and refuse the launch where no shielding proxy runs; then lift the remote-executor refusal in `AgentStartArgs::run` and `remote_extras_bundle_env` and the delegated-VM part of the image hand-off refusal.
     - [x] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); Spec Changes entries 1 to 4 approved 2026-11-30 by ZK. Entries 5 to 7, rewritten 2026-11-30 to the operator's ruling (every launch path hands the patterns to the session's proxy, derived on the receiving side; a path that cannot deliver the selection refuses the task; S2/S3 paths stated as a dated gap), are pending.
 
@@ -1927,16 +1927,16 @@
       falsifying_mutation: Applied 2026-11-30: making is_handed_off_connector count credentials only (the pre-S1 brokered-only hand-over) fails it: the launcher is started without AH_BROKERED_CONNECTOR_EXTENSIONS. On the pre-S1 code the task is refused before provisioning and no launcher starts
     - test_name: a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them
       file: crates/ah-rest-server/tests/task_create_extensions_consume.rs
-      description: (S1; replaces a_rest_task_without_shield_patterns_is_not_refused_at_launch.) Through the server's real resolution (refuse_unlaunchable_connector_set) and consumption seam, a task set's pattern-declaring connector is allowed on ServerLaunchRoute::ThisServer, materialized and handed over (ConsumedExtensions::handed_off_connectors), and refused before provisioning on MayHandOff; a role set's one is refused by both; an unknown pattern name is refused on every route and before anything is materialized; a connector declaring neither credential nor pattern is allowed everywhere and not handed over
+      description: (S1; replaces a_rest_task_without_shield_patterns_is_not_refused_at_launch.) Through the server's real resolution (refuse_unlaunchable_connector_set) and consumption seam, a task set's pattern-declaring connector is allowed on ServerLaunchRoute::ThisServer, materialized and handed over (ConsumedExtensions::handed_off_connectors), and refused before provisioning on MayHandOff (since S2, 2026-12-04: allowed on MayHandOffOverRest and refused on MayRunInDelegatedVm); a role set's one is refused on every route; an unknown pattern name is refused on every route and before anything is materialized; a connector declaring neither credential nor pattern is allowed everywhere and not handed over
       status: passing 2026-11-30
       falsifying_mutation: Applied 2026-11-30 (with the previous one): the task set handed off nothing (handed_off_connectors == [])
     - test_name: an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector
       file: crates/ah-rest-server/tests/task_create_extensions_consume.rs
-      description: With the organization enabling an Extension that is not installed (it resolves but does not load), the server's pre-provisioning check of a task that may be handed off (ServerLaunchRoute::MayHandOff) still refuses the pattern-declaring connector beside it; consumption of the same set stops at the unloadable Extension, showing that loading the set in one call would have skipped the check
+      description: With the organization enabling an Extension that is not installed (it resolves but does not load), the server's pre-provisioning check of a task that may be handed off (ServerLaunchRoute::MayHandOff; since S2 MayRunInDelegatedVm) still refuses the pattern-declaring connector beside it; consumption of the same set stops at the unloadable Extension, showing that loading the set in one call would have skipped the check
       status: passing 2026-11-30
     - test_name: connector_check_route_counts_an_image_starting_point_as_a_hand_off
       file: crates/ah-rest-server/src/executor/tests/mod.rs
-      description: (S1.) TaskExecutor::connector_check_route over real sessions and a real starting-point store: an exact image starting point is MayHandOff; the same repository resolving to its branch, and a contract-prepared view, are ThisServer
+      description: (S1; S2 2026-12-04.) TaskExecutor::connector_check_route over real sessions and a real starting-point store: an exact image starting point is MayHandOff (since S2: MayRunInDelegatedVm with no image launcher; with the production routed launcher over the real devcontainer, local VM and cloud VM launchers, a cloud VM image is MayRunInDelegatedVm and a local VM image MayHandOffOverRest); the same repository resolving to its branch, and a contract-prepared view, are ThisServer
       status: passing 2026-11-30
       falsifying_mutation: Applied 2026-11-30: returning ThisServer for an image artifact or a dirty source-only delta fails the first assertion (left: ThisServer)
     - test_name: a_handed_off_connectors_patterns_shield_the_rest_launched_session
@@ -1966,6 +1966,22 @@
       file: crates/ah-extensions/src/gateway_launch.rs
       description: (S1.) is_handed_off_connector holds for a connector declaring a session credential or a shield pattern, and for nothing else
       status: passing 2026-11-30
+    - test_name: a_remote_rest_handoff_delivers_the_connector_and_the_target_session_is_shielded
+      file: crates/ah-cli/tests/connector_shield_handed_off_launch.rs
+      description: (S2.) Two real REST servers in the test process. A task naming a connector that declares iban and routing_number, started on the origin from an exact image starting point whose launcher hands the session to the target server's REST access point (RestHandoffImageLauncher, declaring no delegated VM), is handed off rather than refused (origin Completed, no shield-pattern error); the target server resolves the delivered selection and hands the connector's directory to the launcher it spawns in AH_BROKERED_CONNECTOR_EXTENSIONS; the real ah claude run on that hand-over (through a front standing in for the server's `ah agent record` chain) wraps a stand-in agent in the real llm-api-proxy with both patterns, and a Messages request whose tool_result carries an IBAN and a routing number reaches a recording provider as distinct [AH_TKN_<hex>] tokens only (leak oracle over raw, base64, base64url, hex and URL encodings)
+      status: passing 2026-12-05
+      vacuity_guard: The provider must receive exactly one request containing the unshielded remainder ("amount 1200.00") and two distinct tokens; the target's launch must carry exactly the connector's directory
+      falsifying_mutation: Applied 2026-12-05, each restored afterwards: the sender dropping the selection (`remote_rest_create_task_request_for_session` sending `extensions: None`) fails it at the leak oracle, which runs before the hand-over check (the IBAN reached the provider raw and URL-encoded); the receiving server handing over credentialed connectors only (`is_handed_off_connector` ignoring `shield_patterns`) fails it the same way
+    - test_name: a_pattern_declaring_connector_is_refused_a_delegated_vm_launch_before_the_launcher_runs
+      file: crates/ah-rest-server/tests/connector_shield_image_handoff.rs
+      description: (S2.) The production TaskExecutor::start_task of a cloud VM image task (a recording image launcher that may delegate) naming a connector declaring iban fails the session with the shared refusal naming the connector, the pattern and the cloud VM, and the launcher is never called; the same task naming a connector without patterns reaches the launcher
+      status: passing 2026-12-05
+      falsifying_mutation: Applied 2026-12-05: answering MayHandOffOverRest for every image in connector_check_route fails it (the check lets the connector through and only the provisioning guard refuses the launch, without the shared refusal naming the connector)
+    - test_name: a_launch_that_may_delegate_after_the_check_is_refused_before_the_launcher_runs
+      file: crates/ah-rest-server/tests/connector_shield_image_handoff.rs
+      description: (S2.) When the launcher answers the pre-provisioning check that its launch would not delegate and provisioning that it may (the starting point resolved differently in between), provisioning refuses the launch before calling the launcher, naming the reason
+      status: passing 2026-12-05
+      falsifying_mutation: Applied 2026-12-05: refuse_unchecked_delegated_vm_launch returning Ok(()) fails it (the launch is not refused and the launcher runs)
     - test_name: a_remote_executor_launch_with_a_shield_pattern_connector_is_refused
       file: crates/ah-cli/tests/connector_shield_remote_executor.rs
       description: The real ah binary launching on --sandbox-type vm and devcontainer refuses a connector declaring shield_patterns before argument validation and before any executor boots, naming the connector, its patterns and the remote executor; the same launch of a connector declaring none passes the check
@@ -2017,6 +2033,22 @@
       summary: Rewritten 2026-11-30 to the operator's ruling: every launch path derives the patterns from the session's own Extension selection and hands them to the session's proxy; the local launch and a task the REST server launches itself do; as of 2026-11-30 a task an image starting point hands off, a launch on a remote executor and a role's set refuse such connectors until their hand-off delivers the selection.
       commits: 23cf94f590
       approval: _Approved 2026-12-02 by ZK (M7f Spec Changes entries 5-7: every launch path shields)._
+
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Credential Vault Acquisition and Egress Brokering (status); Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data ("Every launch path hands the patterns to the session's proxy"); Implementation; Key Integration Tests
+      summary: S2 (2026-12-04), the lift entries 5 to 7 scheduled for when M8 delivers the selection. A task an image starting point hands to a remote REST access point is shielded (new item under "Every launch path": `dispatch_remote_rest_task` sends the stored selection, SaaS M8 B1, and the target launches it as its own task; the originating executor resolves the patterns before provisioning and no longer refuses them). New item: a Direct API `ah agent start` sends its selection (B1) and its server shields a task it launches itself; an `--executor` placement is stated as not shielded (its hosted placement delivers the selection only to prompt assembly, D3 unbuilt, so none of its connectors runs there, and the executor daemon runs no patterns; S3; reviewer correction 2026-12-05 of an overclaiming first draft). The "Still refused" list now names only a task an image starting point may run in a delegated cloud VM (decided before provisioning by asking the routed image launcher, `ProviderNativeImageLauncher::may_run_in_delegated_vm`, which fails closed; no launcher or an unresolvable starting point is refused too; provisioning asks again right before the launch and refuses a launch that may delegate when the check assumed it would not), the remote executors (a hosted placement named as one) and the role sets. Status line, item 3, the Implementation pointer and Key Integration Tests (the S2 tests) say the same.
+      commits: 461535f06b0
+      approval: _Approved 2026-12-05 by ZK (M7f S2: image hand-offs to a remote REST server shield)._
+    - spec: specs/Outbound-Secret-Shielding.md
+      sections: Department pattern registry ("Every launch path")
+      summary: S2 (2026-12-04): a task an image starting point hands to a remote REST access point is shielded by the server its hand-off delivers the selection to; a task an image starting point may run in a delegated cloud VM, a remote executor and a role's set still refuse, until S3; a hosted placement (`ah agent start --executor` against a server) is stated as not shielded, since it does not deliver the selection to its executor and so none of its connectors runs there (reviewer correction 2026-12-05: the first draft listed it among the refusing paths, which it is not). Drops the stale "`ah agent start --executor` drops it".
+      commits: 461535f06b0
+      approval: _Approved 2026-12-05 by ZK (M7f S2: image hand-offs to a remote REST server shield)._
+    - spec: specs/Configuration.md
+      sections: Outbound Secret Shielding
+      summary: S2 (2026-12-04): the same narrowing of the refused paths as entry 9.
+      commits: 461535f06b0
+      approval: _Approved 2026-12-05 by ZK (M7f S2: image hand-offs to a remote REST server shield)._
 
 *** Implementation Details
     `ah_active_proxy::shield` gains `TokenMinter` and the free walk functions
@@ -2148,6 +2180,71 @@
     from a hosted placement, not at all; what it is delivered is M8 B2's
     design, so S3 waits for it.
 
+    S2 (2026-12-04; SaaS M8 B1 merged as `aaaf2196bc` and `993d378953`).
+    `ServerLaunchRoute::MayHandOff` is split in two:
+    `MayHandOffOverRest`, on which the task set's patterns are resolved as on
+    `ThisServer` (an unknown name refuses) and nothing is refused, and
+    `MayRunInDelegatedVm`, refused with `DELEGATED_VM_UNSHIELDED_WHY`
+    (formerly `HANDOFF_UNSHIELDED_WHY`). Which one an image launch is cannot
+    be read from the resolution (the handoff kind is the launcher's), so the
+    `ProviderNativeImageLauncher` trait gained `may_run_in_delegated_vm(runtime,
+    artifact kind, provider)`, default `true` (a launcher that does not say
+    fails closed): the devcontainer OCI and local VM launchers answer `false`
+    (they return only remote REST access points), the cloud VM launcher
+    `true`, and `RoutedProviderNativeImageLauncher` the answer of the route
+    the shape matches (`true` for none). `connector_check_route` asks the
+    executor's launcher for an image artifact, and for a dirty source-only
+    delta about the clean artifact it launches; no launcher, or a resolution
+    error, is `MayRunInDelegatedVm`. TOCTOU: the check and provisioning
+    resolve the starting point separately, so `refuse_unlaunchable_connector_set`
+    now returns the route it checked and `start_task_inner` provisions through
+    `provision_workspace_on_checked_route`, which, right before each
+    `launch_image_starting_point` call, refuses a launch the launcher says may
+    delegate unless the check assumed `MayRunInDelegatedVm`
+    (`refuse_unchecked_delegated_vm_launch`); `provision_workspace` is the
+    tests' unchecked form. Not changed: `dispatch_remote_rest_task` and
+    `remote_rest_create_task_request_for_session` (B1's), the CLI's Direct API
+    path (`dispatch_direct_remote` runs before
+    `refuse_remote_executor_shield_patterns` and never had an M7f refusal),
+    `AgentStartArgs::run`'s and `remote_extras_bundle_env`'s remote-executor
+    refusals, the role-set refusal and the executor daemon (S3). The
+    receiving server's version is whatever the image ships, and the hand-off
+    has no version negotiation. Reviewed 2026-12-05 (independent reviewer)
+    against the history: no receiving version materializes the delivered
+    selection's pattern-declaring connector unshielded. A server older than
+    the `extras` to `extensions` key rename (`a96f23fa460`, M9g, 2026-11-29)
+    has no `extensions` field, and `CreateTaskRequest` does not deny unknown
+    fields, so it ignores the delivered selection: the connector is never
+    materialized there, and the selection is silently dropped (the drop
+    issue `issues/2026-11-28-remote-hand-offs-and-hosted-placement-drop-a-tasks-extension-selection.org`
+    describes, now on the receiving side). From `a96f23fa460` until S1
+    (`72826d21f52b`) the server reads `extensions` and refuses such a
+    connector on every route (deliverable 4, `d58525f73c`, 2026-11-17, an
+    ancestor of `a96f23fa460`); from S1 on it shields it. Not covered by S2:
+    a server older than deliverable 4 still runs a pattern-declaring
+    connector its own layered `[extensions] default` enables unshielded,
+    whatever the hand-off delivers.
+
+    Evidence for S2 (2026-12-04/05, each step one heavy-slot hold):
+    `cargo check -p ah-rest-server --tests` and `cargo check -p ah-cli --test
+    connector_shield_handed_off_launch` clean; `cargo clippy -p ah-rest-server
+    --tests -- -D warnings` and `cargo clippy -p ah-cli --test
+    connector_shield_handed_off_launch -- -D warnings` clean; `cargo fmt`.
+    ah-rest-server (`just test-rust-package-focused`):
+    `binary(=connector_shield_image_handoff)` 2/2,
+    `binary(=task_create_extensions_consume)` 8/8,
+    `binary(=remote_rest_handoff_extension_selection)` 3/3 (B1's, unchanged),
+    `binary_id(=ah-rest-server) & (test(connector_check_route) |
+    test(/extensions_consume/) | test(/starting_point_image_launcher/) |
+    test(/cloud_vm_image_launcher/) | test(/m64_/) | test(/image/))` 53/53.
+    ah-cli: `binary(=connector_shield_handed_off_launch) |
+    binary(=connector_shield_remote_executor)` 6/6 (the still-refused
+    `--sandbox-type vm|devcontainer` launch included). The e2e test's first
+    runs failed in the harness (the image recorded through a second handle
+    while the origin ran: "database is locked"; the target's task not
+    started, since a read-only server runs no claim loop), fixed in the test.
+    The four falsifying mutations are on the Verification entries.
+
     Evidence for S1 (2026-11-30, each step its own hold of the heavy-build
     lock): `cargo check -p ah-extensions -p ah-rest-server -p ah-cli --tests`
     clean (no warning in these crates); `just test-rust-package-focused
@@ -2236,11 +2333,12 @@
     (same filter) 5/5 and ah-cli (same filter) 44/44.
 
 *** Outstanding Tasks
-    - [X] S1: a task the REST server launches itself hands its pattern-declaring connectors to its launcher, which runs their patterns in the session's LLM proxy (operator ruling 2026-11-30; Deliverables). Done 2026-11-30.
-    - [ ] S2 (blocked on SaaS M8 slice B1): lift the image-starting-point hand-off refusal for a remote REST access point once `dispatch_remote_rest_task` delivers the selection; the receiving server shields through S1. Deliverables.
+    - [X] S1: a task the REST server launches itself hands its pattern-declaring connectors to its launcher, which runs their patterns in the session's LLM proxy (operator ruling 2026-11-30; Deliverables). Done 2026-11-30; landed on agents as `72826d21f52b` (pushed `ddbb96256a8`).
+    - [X] S2 (was blocked on SaaS M8 slice B1, merged `aaaf2196bc`, `993d378953`): lift the image-starting-point hand-off refusal for a remote REST access point once `dispatch_remote_rest_task` delivers the selection; the receiving server shields through S1. Deliverables. Done 2026-12-04; reviewed and committed 2026-12-05 as `461535f06b0` (not yet pushed).
     - [ ] S3 (blocked on SaaS M8 slice B2): the executor daemon's `execute_agent` derives and runs the patterns (or refuses), then the remote-executor and delegated-VM refusals are lifted. Deliverables.
     - Tool-result text that is itself JSON is scanned as text (emails, phones, identifiers are found), not walked by key, so a structured contact name inside a JSON-string tool result is not tokenized by its key.
     - [X] Operator approval of Spec Changes entries 5 to 7 (rewritten 2026-11-30 to the operator's ruling): approved 2026-12-02 by ZK; entries 1 to 4 were approved 2026-11-30 by ZK. `:status:` stays `partially_completed` until S2 and S3 are done.
+    - [X] Operator approval of Spec Changes entries 8 to 10 (S2's status amendments, 2026-12-04). Approved 2026-12-05 by ZK.
 
 *** Key Source Files
     - `crates/ah-active-proxy/src/shield/session.rs`: `TokenMinter`, `tokenize_json_with`, `tokenize_text_with`, `is_token`, `contains_token`.
@@ -2253,7 +2351,7 @@
     - `crates/ah-cli/src/agent_launchers.rs`: `SHIELD_DEPARTMENT_PATTERNS_ENV`, `secret_shielding_launch_args`.
     - `crates/ah-cli/src/extensions/gateway.rs`: `--session-trust-class`, the tokenized-argument refusal.
     - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant; `refuse_shield_patterns_without_a_shielding_proxy`, the shared unshielded-launch refusal.
-    - `crates/ah-rest-server/src/extensions_consume.rs`: `refuse_unlaunchable_connector_set`, `ServerLaunchRoute`, `HANDOFF_UNSHIELDED_WHY`, `ROLE_SET_UNSHIELDED_WHY`, the consumption-time checks (`refuse_connector_set_on_server_launch`), `ConsumedExtensions::handed_off_connectors`.
+    - `crates/ah-rest-server/src/extensions_consume.rs`: `refuse_unlaunchable_connector_set`, `ServerLaunchRoute`, `DELEGATED_VM_UNSHIELDED_WHY` (S2; `HANDOFF_UNSHIELDED_WHY` before), `ROLE_SET_UNSHIELDED_WHY`, the consumption-time checks (`refuse_connector_set_on_server_launch`), `ConsumedExtensions::handed_off_connectors`.
     - `crates/ah-rest-server/src/executor.rs`: the pre-provisioning check in `start_task_inner`, `connector_check_route`, `push_handed_off_connectors_env`.
     - `crates/ah-extensions/src/gateway_launch.rs`: `connector_shield_patterns` (the one shared resolution), `is_handed_off_connector`.
     - `crates/ah-cli/src/agent/extensions_launch.rs`: `apply_handed_off_connectors`, `add_department_shield_patterns`.
@@ -2262,6 +2360,9 @@
     - `crates/ah-cli/src/agent/start.rs`: `refuse_remote_executor_shield_patterns` (also run by `remote_extras_bundle_env`).
     - `crates/ah-cli/tests/connector_shield_remote_executor.rs` (new).
     - `crates/llm-api-proxy/tests/department_shield_live.rs` (new).
+    - `crates/ah-rest-server/src/starting_point_image_launcher.rs`: `ProviderNativeImageLauncher::may_run_in_delegated_vm` (S2), answered by the devcontainer, local VM and cloud VM launchers and the routed launcher.
+    - `crates/ah-rest-server/src/executor.rs`: `connector_check_route` (S2: `MayHandOffOverRest` / `MayRunInDelegatedVm`), `provision_workspace_on_checked_route`, `refuse_unchecked_delegated_vm_launch`.
+    - `crates/ah-rest-server/tests/connector_shield_image_handoff.rs` (new, S2).
 
 ** M7: Connector Runtime Enforcement Closure (live shielding, broker materialization, tools/list, chat-binding)
    :PROPERTIES:
@@ -2340,7 +2441,7 @@
     - [X] Decision I, approved 2026-11-15 by operator (relayed by fm-mgr): a fresh-sandbox executor. The daemon runs each approved write-gated call by starting the connector's declared command in a new sandbox (the session's profile, credentials only via the broker); a lost reply is ambiguous unless the connector declares the call idempotent. M7e's credential path waits on M7d (decision H, which M7d waited on, was decided 2026-11-19). The question as relayed: Decision I (blocks M7e): transports for approved calls. (a) A server-side stdio executor: the daemon runs the command its own Extension store declares, with brokered credentials; a lost answer is ambiguous unless the connector is declared idempotent; this runs third-party code in the daemon and needs explicit approval, and where it runs and whether it is sandboxed are part of the decision. (b) HTTP only: the M4-M6 connectors also ship a streamable HTTP endpoint. (c) Also proxy `http`/`sse` connector servers on the agent side. Recommended: (a).
     - [X] Decision J, approved 2026-11-27 by operator (relayed by fm-mgr): option (a). Implement the chat-binding fallback for proposal decisions now, through one function shared with `DefaultGranteeResolver` so the two resolvers cannot drift, and state in the spec and the plan that the path is not reachable today (multi-tenant servers answer 404 to proposals; single-user mode has no JWT principal). Built 2026-11-27 in M7b. The question as relayed: Decision J (blocks M7b): whether to implement the chat-binding fallback for proposal decisions now, although no proposal-serving server reaches it (proposals answer 404 on multi-tenant servers, and single-user mode has no JWT claims). (a) Implement it through one function shared with `DefaultGranteeResolver`, stated as not reachable today. (b) Defer it. (c) Map single-user per-user API key user ids to people (widens the scope). Recommended: (a).
     Scope items that need a human's approval before the work they gate:
-    - [X] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text. M7a's two entries were approved 2026-11-15 by operator (relayed by fm-mgr), and every entry of M7c, M7d and M7e was approved 2026-11-21 by operator, relayed by fm-mgr; M7b's entry was approved 2026-11-28 by operator (relayed by fm-mgr); M7f's entries 1 to 4 were approved 2026-11-30 by ZK, and its entries 5 to 7, rewritten that day to the operator's ruling, were approved 2026-12-02 by ZK.
+    - [X] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text. M7a's two entries were approved 2026-11-15 by operator (relayed by fm-mgr), and every entry of M7c, M7d and M7e was approved 2026-11-21 by operator, relayed by fm-mgr; M7b's entry was approved 2026-11-28 by operator (relayed by fm-mgr); M7f's entries 1 to 4 were approved 2026-11-30 by ZK, and its entries 5 to 7, rewritten that day to the operator's ruling, were approved 2026-12-02 by ZK; its entries 8 to 10 (S2) were approved 2026-12-05 by ZK.
     - [X] F1 (the out-of-uid broker serving connector hosts) is not part of M7: decision F chose the launcher broker (F3), and the platform extension of the out-of-uid TPWI broker to connector hosts with a tenant-vault handoff is its own future milestone, M8 (a platform spec change that only a human can approve); approved 2026-11-15 by operator (relayed by fm-mgr).
     - [X] I-(a) runs third-party Extension code with the operator's authority: approved with the sandbox decided, a new sandbox per approved call with the session's profile and credentials only via the broker; approved 2026-11-15 by operator (relayed by fm-mgr).
     - [X] Decision X, approved 2026-11-15 by operator (relayed by fm-mgr): broker only. `allowed_egress_hosts` is not fed into the sandbox network allowlist; a placeholder is useless off the broker, so direct egress leaks nothing.
@@ -3313,7 +3414,7 @@
     - [x] Package `google-workspace-docs`, `notion-knowledge`, `docusign-pandadoc-legal` and the `legal-suite` preset under `ah-lib/extensions/` (manifest, skill and README each; the preset a manifest and README), as built-in Extensions, without the tools that wait on decision O (next item). `legal-suite` depends on exactly the three connectors; it names no practice, so decision K does not govern it.
     - [ ] (Was blocked on decision O. The capability model, approved 2026-11-28 by operator (relayed by fm-mgr), names each tool's capability. Since 2026-11-27 the tools wait on the approval of their own spec text: § Legal and knowledge connector handlers, "Write tools", agent-proposed, `approval: pending`, Spec Changes below. `gdocs.suggestions.create` also waits on the operator question "What `gdocs.suggestions.create` sends", Outstanding Tasks. The text gives seven tools their rule, arguments, request, result and executor credential, and gives the three connectors an `access_mode` option, default `write-gated`. The build is test-first, Verification below.) Every write tool, each of whose approval category is conditional, two-category or unstated: `gdocs.comments.reply` and `gdocs.suggestions.create` ("`legal.approve` for legal folders"); `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`, `pandadoc.documents.send` and `docusign.envelopes.send` (the row's column "`legal.approve` / `publication.approve`" covers the drafts as well as the sends); and `notion.pages.update` and `notion.databases.create_row` (the column offers both categories and the row states none). Until O is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`) and no function sends one.
     - [x] Implement the Legal & Knowledge MCP connector handlers (`google-workspace`, `notion`, `docusign-pandadoc`): Drive folder listings, Google Docs as Markdown with suggested edits inline and comment threads, Sheets ranges; Notion search, page properties, database rows with an edited-after filter and a one-way Markdown mirror (bidirectional mirroring's write half is decision O, above); the PandaDoc intake queue and document details; the clause diff against `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` as pure functions (`split_clauses`, `clause_diff`, `line_diff`). The skills direct the agent to file contracts under `departments/legal/msas/` and Notion mirrors under `departments/ops/inbox/notion/`; the server writes no file (as M4 and M5 resolved).
-    - [ ] `notion.databases.query` includes rows edited at the `edited_after` instant (§ Legal and knowledge connector handlers): send Notion's `on_or_after`, not `after`, in `query_database`'s `last_edited_time` filter, and describe the argument as "rows edited at or after this instant", so a mirror resuming from its checkpoint does not skip rows that share it; extend `notion_pages_mirror_to_markdown_and_database_rows_flatten` to assert the filter.
+    - [x] `notion.databases.query` includes rows edited at the `edited_after` instant (§ Legal and knowledge connector handlers): send Notion's `on_or_after`, not `after`, in `database_query`'s `last_edited_time` filter, and describe the argument as "rows edited at or after this instant", so a mirror resuming from its checkpoint does not skip rows that share it; extend `notion_pages_mirror_to_markdown_and_database_rows_flatten` to assert the filter. Built 2026-12-13, with `a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once`; Verification below.
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) DocuSign's per-account base URI host as an egress host and an API base the handler can reach; until then `docusign-pandadoc-legal` declares only `account.docusign.com` and the DocuSign tools send nothing. Its listing function is tested in process.
     - [ ] (Unspecified; Outstanding Tasks.) Downloading counterparty PDFs into `departments/legal/msas/`.
     - [ ] (Waits on the approval of § Legal and knowledge connector handlers, "Write tools", Spec Changes below. M7e is completed. Partly built 2026-11-29, test-first ahead of approval at the coordinating manager's direction: slice S1, Notion. `notion-knowledge` has its `access_mode` option, its two `knowledge.write` rules and `notion-write-token`; the `notion` handler lists `notion.pages.update` and `notion.databases.create_row` in `write-gated` mode only and runs them, through `update_page_properties` and `create_database_row`, only as an approved execution; Verification below. Slice S2, PandaDoc, built the same way 2026-11-30: `docusign-pandadoc-legal` has its `access_mode` option, the `contracts.draft` rule of `pandadoc.documents.create_from_template`, the `contracts.send` rule of `pandadoc.documents.send` and `pandadoc-write-oauth`; the `docusign-pandadoc` handler lists both in `write-gated` mode only and runs them, through `create_document_from_template` and `send_document`, only as an approved execution. Slice S3a, the DocuSign writes, built the same way 2026-12-02: the `contracts.draft` rule of `docusign.envelopes.create_draft`, and the `contracts.send` rule of `docusign.envelopes.send`, without an executor credential (`docusign-write-oauth` waits on S3b and on the operator question on two-provider executor credentials, Outstanding Tasks); the handler lists both in `write-gated` mode only and runs them, through `create_draft_envelope` and `send_envelope`, only as an approved execution, and with no DocuSign client in production an approved one sends nothing. Not built: the Google Workspace slice (`gdocs.comments.reply` and its ancestor walk), and S3b, operator decision (a) (no DocuSign session credential, its read on the executor route), which waits on the registry amendment in § Capabilities and Grant Bundles (Outstanding Tasks).) Write functions for the legal writes and executing an approved one, with each connector's `[[executor_credentials]]`: `google-workspace-write-oauth` (`drive`), `notion-write-token`, `pandadoc-write-oauth` (`read`, `write`) and `docusign-write-oauth` (`signature`). The DocuSign functions are tested in process only, and an approved DocuSign call sends nothing until the per-tenant host template exists.
@@ -3484,8 +3585,13 @@
       allowed_mocks: The intercepting proxy stands in for the M7c broker and replays the Drive, Docs and Sheets APIs; the binary, TLS and certificate checks are real
     - test_name: notion_pages_mirror_to_markdown_and_database_rows_flatten
       file: crates/ah-mcp-connector/tests/legal_connectors.rs
-      description: Search returns pages and databases, a page is mirrored to Markdown over two pages of children and a nested block, database rows are queried with the edited-after filter (normalized to UTC) and their properties flattened, malformed arguments are -32602, and every request carried the Notion-Version header and the bearer token to api.notion.com
-      status: passing 2026-11-15
+      description: Search returns pages and databases, a page is mirrored to Markdown over two pages of children and a nested block, database rows are queried with the edited-after filter (normalized to UTC) and their properties flattened, malformed arguments are -32602, and every request carried the Notion-Version header and the bearer token to api.notion.com (amended 2026-12-13: the query's body is asserted, its `last_edited_time` filter Notion's inclusive `on_or_after`)
+      status: passing 2026-11-15; passing 2026-12-13 as amended (it failed before the fix, the handler sending `after`)
+      allowed_mocks: As above, replaying the Notion API
+    - test_name: a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once
+      file: crates/ah-mcp-connector/tests/legal_connectors.rs
+      description: A poll resumed from its checkpoint (the newest `last_edited_at` the first poll returned) sends `edited_after` as Notion's `on_or_after` at that instant normalised to UTC, and gets back both rows at that instant: the row added at it since the first poll, and the checkpoint's own row once, with the id and `last_edited_at` the first poll returned (the key by which the `notion-mirror` skill skips a row the mirror holds). The fixtures answer the exclusive `after` the handler used to send as Notion would, with no row
+      status: passing 2026-12-13 (it failed before the fix: the resumed poll returned no row)
       allowed_mocks: As above, replaying the Notion API
     - test_name: pandadoc_intake_and_clause_diffs_run_and_docusign_is_never_reached
       file: crates/ah-mcp-connector/tests/legal_connectors.rs
@@ -4509,6 +4615,7 @@
     - [ ] Extend the out-of-uid broker beyond its four LLM hosts: a shared connector broker service of the broker service account (per tenant where the tenant's hub runs in its own AgentHarborOS instance) that holds a standing, opt-in vault identity, binds connector credentials handed over from the tenant vault (not a `--secret-file`) into per-call (or, outside a third-party grant, per-session) binding tables drawn from the launcher's frozen list, re-seals rotated grants as their sole holder, applies `ConnectorRelay::substitute` and the destination lock to connector hosts exactly as the M7c launcher broker does, and keeps the secrets outside the session's uid and the REST server's. Wire the launch-time setup at both launch points (`ah agent start` and the executor daemon's `execute_agent`): under a third-party grant, the lift conditions, the frozen binding list (`connector_binding_specs`, gaining the executor credentials) kept with the session's record on the REST server, and connector servers started with no placeholder, `HTTPS_PROXY` or connector CA in a `third_party_native_minimal_v1` sandbox; outside a third-party grant, the service's session table where no launcher broker runs. Wire the service binding in the approved-call executor (`connector_call.rs` `run_planned_call`), under the new `third_party_native_minimal_v2` profile and its own conformance artifact (the second port), which the grant router selects only for an approved call's confinement; `third_party_native_minimal_v1` is unchanged.
     - [ ] Deliver the task's Extension selection on every hand-off that starts the session elsewhere, or refuse the task: the remote REST hand-off (`executor.rs` `dispatch_remote_rest_task`, also reached by the VM and devcontainer image launchers, through `remote_rest_create_task_request_for_session`) and `ah agent start --executor` (`start.rs` `build_direct_remote_task_request`) send the selection as the target's `extras` instead of `extras: None`; a hosted or bring-your-own placement (`hosted_placement.rs`) sends an Extension bundle the executor daemon installs (`install_remote_extras_bundle` in `execute_agent`, as on the `vm` route), instead of using the selection only for `placement_prompt_snapshot`; a hand-off that cannot deliver it refuses the task before its agent starts, naming the selection (REST-Service/API.md "A task's Extensions are delivered or the task is refused"; `specs/Department-SaaS-Connectors.md` § `--with` Selection item 2). Closes `issues/2026-11-28-remote-hand-offs-and-hosted-placement-drop-a-tasks-extension-selection.org` (operator, 2026-11-28 (relayed by fm-mgr)).
     - [ ] Lift the refusals this milestone gates: the platform's refusal of credentialed write-gated connectors (for sessions not under a third-party grant, where the service brokers them) and the `third_party_no_store` refusal of credentialed connectors (M7d, counting `[[executor_credentials]]`), on every launch path, once the session binds no connector credential of its own, its sandbox reaches no connector listener, its approved calls bind through the out-of-uid broker, and the grant's consent lists the connectors with their tools marked cross-service.
+    - [ ] Restore the registration under a third-party grant at launch point 1, blocked on Sandbox-Profiles SBP-M10 (`milestones/2026-09-29-Sandbox-Profiles.milestones.org`, `** SBP-M10`): once SBP-M10 admits the floor's `third_party_native_minimal_v1` through the grant router, a launch under a grant handed a valid token registers the third-party record before its spawn point, spends the token and then spawns its agent, and one whose registration fails (server unreachable, or token refused) is refused naming `session_registration_failed` before its spawn point (platform TPWI connector hosts rule 5, first bullet; decision 21). Until then `ah agent start`'s sandbox admission refuses every launch under a grant with `sandbox_field_not_enforced` before it registers, and `crates/ah-cli/tests/session_registration_launch.rs` pins that order; whoever lands SBP-M10 restores the grant halves of the original `a_launch_registers_its_record_with_its_token_before_the_agent_starts` and `a_launch_whose_registration_fails_is_refused_under_a_grant_only` and deletes `issues/2026-12-09-a-third-party-grant-launch-is-refused-at-sandbox-admission-before-it-registers.org` (Implementation Details, merge of `agents` 2026-12-09).
 
 *** Verification
     - test_name: e2e_out_of_uid_broker_serves_a_connector_host_from_the_tenant_vault
@@ -4524,6 +4631,55 @@
       description: For each hand-off that starts a session elsewhere (the remote REST hand-off through dispatch_remote_rest_task, ah agent start --executor through build_direct_remote_task_request, and a hosted placement), a task with a non-empty extras.with naming a real Extension is started with that Extension materialized where the agent runs, and one naming an Extension the target cannot materialize is refused before its agent starts with a failure_reason naming it; no hand-off starts the task without it (REST-Service/API.md "A task's Extensions are delivered or the task is refused"; Department-SaaS-Connectors.md § --with Selection item 2)
       status: pending
       negative_control: Reverting a hand-off to today's extras: None (or a hosted placement to a bundle-less ExecuteAgentRequest) makes its case fail, because the target starts the agent with no Extension materialized; a task with an empty selection on the same hand-off still starts, so the test is not satisfied by refusing every task
+    - test_name: a_remote_rest_handoff_delivers_the_tasks_extension_selection
+      file: crates/ah-rest-server/tests/remote_rest_handoff_extension_selection.rs
+      description: Slice B1, remote REST hand-off. Two real REST servers; the originating server's production executor hands an image-backed task to the second through dispatch_remote_rest_task and the production RestClientRemoteRestTaskDispatcher. The target server's task records the originating task's selection unchanged (with, including a pinned version and per-task options, without, and a role's selection) as its extras, which the target's own launch resolves (TPWI rule 11, decision 13; DSC item 8)
+      status: passing
+      negative_control: Reverting remote_rest_create_task_request_for_session to extras None makes it fail (the target task carries no selection; observed before the change, log b1-red.log). It is also the control of the grant test: the same task without the grant is handed off with its selection
+    - test_name: a_remote_rest_handoff_whose_extension_bundle_is_over_one_mib_is_refused_before_anything_is_sent
+      file: crates/ah-rest-server/tests/remote_rest_handoff_extension_selection.rs
+      description: Slice B1, D4 on the remote REST hand-off. A selection whose extras serializes to more than 1,048,576 bytes fails the originating session naming the selection and the cap (no option value echoed), and the target server holds no session (TPWI rule 11, decision 20)
+      status: passing
+      negative_control: The delivery test's selection, under the cap, is handed off on the same path
+    - test_name: a_session_under_a_third_party_grant_is_refused_a_remote_rest_handoff_before_anything_is_sent
+      file: crates/ah-rest-server/tests/remote_rest_handoff_extension_selection.rs
+      description: Slice B1, D2 on the remote REST hand-off. Under AH_THIRD_PARTY_GRANT the originating session fails naming the grant and decision 18, and the target server holds no session (TPWI rule 11, decision 18)
+      status: passing
+      negative_control: a_remote_rest_handoff_delivers_the_tasks_extension_selection, the same task without the grant, is handed off with its selection
+    - test_name: agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras
+      file: crates/ah-cli/tests/direct_remote_extension_selection.rs
+      description: Slice B1, ah agent start against a server (the build_direct_remote_task_request route --executor rides). The real ah binary with --with (a pinned version with an option, and a bare name), --without, --role-with and --role-without creates the task on a real REST server with that selection as its extras
+      status: passing
+      negative_control: Reverting build_direct_remote_task_request to extras None makes it fail (observed before the change, log remote-b1-red.log); it is also the control of the grant test
+    - test_name: agent_start_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent
+      file: crates/ah-cli/tests/direct_remote_extension_selection.rs
+      description: Slice B1, D2 on ah agent start against a server. Under AH_THIRD_PARTY_GRANT=1 the same launch fails naming the grant and decision 18, and the server holds no session
+      status: passing
+      negative_control: agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras, the same launch without the grant
+    - test_name: agent_start_executor_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent
+      file: crates/ah-cli/tests/direct_remote_extension_selection.rs
+      description: Slice B1, D2 on ah agent start --executor against a server (rule 11 names it). Under AH_THIRD_PARTY_GRANT=1 the real ah binary with --executor exec-1 fails naming the grant and decision 18, and the server holds no session
+      status: passing
+      negative_control: agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras, a launch without the grant, is created on the same kind of server
+    - test_name: agent_start_against_a_server_with_an_extension_bundle_over_one_mib_is_refused_before_anything_is_sent
+      file: crates/ah-cli/tests/direct_remote_extension_selection.rs
+      description: Slice B1, D4 on ah agent start against a server. Eleven --with entries whose extras serializes to more than 1 MiB fail the launch naming the selection and the cap, and the server holds no session
+      status: passing
+      negative_control: The delivery test's selection, under the cap, is created on the same server
+    - test_name: the_remote_rest_bundle_is_capped_at_one_mib_as_sent
+      file: crates/ah-extensions/src/handoff.rs
+      description: Slice B1. The shared cap is measured on the serialized extras: exactly 1,048,576 bytes is delivered, one byte more is refused naming the selection and the cap, and no option value is printed
+      status: passing
+    - test_name: direct_remote_under_a_third_party_grant_is_refused_with_or_without_an_executor
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Slice B1, D2 scope. Under AH_THIRD_PARTY_GRANT a Direct API start is refused naming the grant and decision 18, with no --executor and naming --executor alike (rule 11), and the server's create-task endpoint is never hit
+      status: passing
+      negative_control: The same two starts without the grant are sent
+    - test_name: direct_remote_refuses_an_undeliverable_selection_before_task_creation
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Slice B1. A --with or --role-with selector that cannot be put into the request refuses the Direct API launch naming it, and the server's create-task endpoint is never hit
+      status: passing
+      negative_control: direct_remote_task_request_carries_the_extension_selection, valid selectors on the same builder, are delivered
     - test_name: an_executor_only_connector_is_refused_in_a_third_party_session
       file: crates/ah-extensions/src/gateway_launch.rs
       description: Slice A. Under a third-party grant the shared launch refusal (refuse_credentialed_connectors_in_third_party_session) counts [[executor_credentials]]: a connector declaring only an executor credential, and the real built-in quickbooks-accounting manifest, are refused, both named, and the message names executor credentials and M8 (TPWI § Department SaaS connector hosts through the out-of-uid broker, rule 9, last bullet; decision 5)
@@ -4575,6 +4731,145 @@
       description: Slice C end to end, through the ah binary and the real REST server under the standard preset. With AH_THIRD_PARTY_GRANT in the gateway's environment a read is refused naming rule 10 and a write is held by the server as a proposal; with the launcher's --session-trust-class third-party-no-store and no marker the read is refused the same way; no call under the grant reaches the stub connector's server
       status: passing
       negative_control: The same read through a gateway with neither the marker nor the flag (trusted-local) runs on the stub connector's server, and it is the only tools/call that server receives
+    - test_name: t_third_party_native_profile_v2_conformance_linux
+      file: crates/sandbox-third-party-profile/tests/t_third_party_native_profile_conformance_linux.rs
+      description: Slice D. The `third_party_native_minimal_v2` conformance suite on a real kernel (no mock; gated like the `_v1` suite, a skip is a failure under AH_REQUIRE_LANDLOCK_FIXTURE=1). Against one fixture with three loopback listeners, the probe's `confined-v2` role establishes `_v2` (the witness reports `third_party_native_minimal_v2`, Landlock allowed ports exactly the broker's and the connector listener's) and every `_v1` denial row holds with both ports granted, answering exactly as under `_v1`; the broker and connector ports pass Landlock (failing only at routing in the empty netns) while a third port is PermissionDenied; the unconfined baseline connects to all three. The measured result, signed as a `_v2` artifact (`profile_name` `third_party_native_minimal_v2`, version 2.0.0), admits the `_v2` selection the router's rule produces for an approved call, is refused (profile_name_mismatch) for the session's `_v1` selection, a `_v1` artifact is refused for the `_v2` selection, and a failing `_v2` artifact refuses the call even with a fallback executor configured (TPWI rule 7; Sandbox-Profiles.md, the M8 note)
+      status: passing 2026-12-04 (gpu-server-002, Landlock ABI 7, kernel 6.18.55; `AH_REQUIRE_LANDLOCK_FIXTURE=1 just test-rust-package sandbox-third-party-profile` 20/20, log d-profile-green.log); red before the connector grant (the connector port was PermissionDenied under `confined-v2`, log d-profile-red.log)
+      negative_control: The `_v1` control in the same test: the `confined` role on the same fixture refuses the connector listener's port with PermissionDenied while its broker port passes Landlock, and grants only the broker's port; `t_third_party_native_profile_conformance_linux` (the `_v1` suite) still passes unchanged
+    - test_name: a_v2_request_naming_the_broker_port_twice_is_refused_before_confinement
+      file: crates/sandbox-third-party-profile/src/lib.rs
+      description: Slice D. A `_v2` request whose connector listener port equals the broker's is refused (third_party_profile_connector_port_is_the_broker_port) before unshare, so no confinement granting one port is reported as `_v2`; `only_a_connector_listener_grant_makes_a_request_v2` pins that a request is `_v2` exactly when it grants the connector port
+      status: passing 2026-12-04 (d-profile-green.log)
+      negative_control: The same request with distinct ports reaches the next check (a missing scratch directory)
+    - test_name: an_approved_connector_call_that_binds_a_credential_selects_v2
+      file: crates/ah-sandbox/src/grant_router.rs
+      description: Slice D, the router's rule. `select_third_party_confinement` returns the `_v2` selection (version 2.0.0) for an approved connector call whose frozen binding list has 1 or more entries; `a_third_party_session_selects_v1_and_never_v2` pins `_v1` for the session and for an approved call with an empty list; `configuration_never_selects_v2` pins that the configured name does not resolve and a generic alias (even to 2.0.0) is refused against a `_v2` artifact (TPWI rule 7; Sandbox-Profiles.md, the M8 note)
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-sandbox` 80/80, log d-sandbox-green.log)
+      negative_control: Red against a router that always selected `_v1` (log d-router-red.log: this test, `each_profile_is_admitted_only_by_its_own_artifact`, `a_v2_artifact_must_carry_the_v2_version` and `an_approved_call_without_a_passing_v2_artifact_is_refused_and_never_falls_back` failed)
+    - test_name: each_profile_is_admitted_only_by_its_own_artifact
+      file: crates/ah-sandbox/src/grant_router.rs
+      description: Slice D, gate condition 2. The 2x2 of {`_v1`, `_v2`} artifact by {session, approved-call} selection: each artifact admits its own profile's selection under a witness reporting that profile, and is refused for the other with profile_name_mismatch naming the selected profile
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-sandbox` 80/80, log d-sandbox-green.log)
+      negative_control: The diagonal is the control of the off-diagonal refusals
+    - test_name: an_approved_call_without_a_passing_v2_artifact_is_refused_and_never_falls_back
+      file: crates/ah-sandbox/src/grant_router.rs
+      description: Slice D. With stronger executors configured, an approved call's `_v2` selection with no artifact, only a `_v1` artifact, or a failing `_v2` artifact is RoutingDecision::Refuse, never FallBack and never `_v1` (TPWI rule 7)
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-sandbox` 80/80, log d-sandbox-green.log)
+      negative_control: A passing `_v2` artifact routes the call natively under a `_v2` witness, and the session's `_v1` selection with the same policy and no artifact falls back
+    - test_name: t_the_floor_accepts_v2_only_for_an_approved_credential_binding_call
+      file: crates/ah-config-types/src/policy_floor.rs
+      description: Slice D, the policy floor (TPWI floor, Sandbox item as amended by M8). `third_party_confinement_profile_floor` pins `_v1` for the session and for an approved call with no binding, and `_v2` for an approved call that binds a credential; the other profile, generic names and near-miss spellings are third_party_sandbox_profile_required. `t_a_configured_v2_is_refused_for_the_session_at_every_scope` pins that the configured `sandbox.profile` still refuses `_v2` at every scope; `the_floor_and_the_grant_router_choose_the_same_confinement_profile` (sandbox_profiles/tests.rs) holds the floor and the router to the same answer
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-config-types` 430/430, log d-config-green.log)
+      negative_control: Each confinement's own profile is accepted, so the refusals are not a floor that refuses everything
+
+    - test_name: an_executor_credential_binds_only_in_an_approved_calls_table
+      file: crates/ah-cli/tests/connector_broker_vault.rs
+      description: Slice E1. With a real vault and the packaged quickbooks-accounting and xero-accounting manifests: QuickBooks has no session spec and one executor spec (qbo-write-oauth, kind ExecutorCredential), the same from executor_binding_specs and from the approved-call plan (approved_call_binding_specs); a session's load (load_connector_relay) refuses it naming the credential and [[executor_credentials]], an approved call's load (load_approved_call_relay) binds it; xero-accounting's session spec (kind SessionCredential) binds in a session's table and is refused by an approved call's
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-cli --test connector_broker_vault` 2/2, log e1-after-cbv2.log); red with `BindingTable::accepts` returning true for every pair (log e1-red-cbv.log: "a session's table bound an executor credential")
+      negative_control: The session-table bind of xero-oauth and the approved-call bind of qbo-write-oauth in the same test succeed, so the refusals are not a load that refuses everything
+    - test_name: executor_credentials_bind_with_the_executor_kind_and_session_specs_are_unchanged, an_approved_calls_plan_binds_its_executor_credentials, a_credential_declared_by_two_connectors_is_refused_in_either_kind
+      file: crates/ah-extensions/src/connector_binding.rs
+      description: Slice E1. connector_binding_specs returns a connector's [[credentials]] exactly as before (now kind SessionCredential) and never its [[executor_credentials]]; executor_binding_specs returns those (kind ExecutorCredential), which only BindingTable::ApprovedCall accepts; a plan's specs equal the manifest's; a (service, name) declared by two connectors is refused in either kind
+      status: passing 2026-12-05 (`just test-rust-package-focused ah-extensions -E 'test(/connector_binding::|approved_call::/)'` 8/8, log e1-ext.log)
+      negative_control: An Extension without [connector_policy] in the same call contributes no spec of either kind
+    - test_name: each_binding_table_accepts_exactly_its_own_kind
+      file: crates/ah-credentials/src/connector_binding.rs
+      description: Slice E1. BindingTable::Session accepts only SessionCredential and BindingTable::ApprovedCall only ExecutorCredential
+      status: passing 2026-12-05 (`just test-rust-package-focused ah-credentials --lib -E 'test(/connector_binding::/)'` 1/1, log e1-cred.log)
+
+    - test_name: session_connector_record_store_on_sqlite, session_connector_record_store_on_postgres
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2a, the record's immutability (TPWI rule 5, decision 21; D6). On the real migrated schema of both backends: a record is written once and reads back as written; a second insert for the session (other trust class and bindings) answers AlreadyRegistered and leaves the first unchanged (since slice E2b's re-key, another organization's insert of the same session id is its own row); of eight concurrent first inserts exactly one is written; the database refuses an unknown trust class; reads are scoped to the organization; the record survives reopening the database. `migration_policy` pins the new migration
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-local-db -E 'binary(session_connector_records) | binary(migration_policy)'` 8/8, log e2a-localdb.log)
+      negative_control: The first insert of each session succeeds, so the refusal is not a store that refuses every write
+    - test_name: a_third_party_sessions_approved_call_is_not_sent
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: Slice E2a (TPWI rule 9; DSC item 6). With the M7e fixture (real server, store, vault, sandbox and broker; mock SaaS API), a third-party record (class third-party-no-store, grant marker set, the connector's frozen list) is registered; a second, trusted registration is refused and the first is unchanged; the approved call ends failed, retryable, with a dispatch_failed receipt naming third_party_approved_call_not_sent and rule 9, and no run directory, no connector server and no request to the SaaS API exist
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-cli --test connector_approved_call` 5/5, log e2a-green-cac.log); red with `launcher_broker_refusal` returning None (log e2a-red-cac.log: the call was executed)
+      negative_control: a_registered_trusted_sessions_approved_call_runs_as_before
+    - test_name: a_registered_trusted_sessions_approved_call_runs_as_before
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: Slice E2a, the negative control: a trusted-local record changes nothing; the approved write is executed with the executor's write key through the call's launcher broker
+      status: passing 2026-12-05 (log e2a-green-cac.log; also passing under the red mutation)
+    - test_name: an_unregistered_sessions_call_is_refused_on_a_server_under_a_grant
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: Slice E2a, D7's refusing arm (TPWI decision 22): no record, and the server's own process carries AH_THIRD_PARTY_GRANT; the call ends failed with unregistered_session_approved_call_not_sent naming decision 22, and nothing starts or reaches the SaaS API. D7's other arm (no record on a trusted-local server runs as before) is the two unchanged M7e tests of the same file, whose session has no record
+      status: passing 2026-12-05 (log e2a-green-cac.log); red with `launcher_broker_refusal` returning None (log e2a-red-cac.log)
+      negative_control: the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials and an_approved_write_uses_the_executor_write_credential (no record, no marker: executed)
+    - test_name: only_a_trusted_session_may_use_the_launcher_broker, the_plan_carries_the_session_record_and_requires_it
+      file: crates/ah-extensions/src/approved_call.rs
+      description: Slice E2a. A registered record is third-party by class or by marker and refused naming rule 9; a trusted record and an unregistered session on a trusted server are not refused; an unregistered session on a server under a grant is refused naming decision 22. The plan's wire form carries the record, and a plan without `session` does not parse; the trust class ids equal SessionTrustClass's
+      status: passing 2026-12-05 (`just test-rust-package-focused ah-extensions -E 'test(/approved_call::|connector_binding::|builtin::/)'` 49/50, log e2a-ext.log; the one failure is the pre-existing `test_accounting_operations_practice_wraps_the_skill` drift recorded under slice E1)
+    - test_name: the_launcher_broker_never_serves_a_third_party_sessions_plan
+      file: crates/ah-cli/src/extensions/connector_call.rs
+      description: Slice E2a. `ah extensions connector-call` refuses, before run_planned_call, a third-party session's plan and an unregistered session's plan from a server under a grant, and accepts a trusted session's
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-cli --lib connector_call::` 4/4, log e2a-cli-lib.log)
+      negative_control: The trusted and unregistered-on-a-trusted-server plans in the same test are accepted
+    - test_name: a_binding_spec_has_a_stable_wire_form
+      file: crates/ah-credentials/src/connector_binding.rs
+      description: Slice E2a. ConnectorBindingSpec's serde form (field names, snake_case kind), round trip, unknown fields refused
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-credentials --lib -E 'test(/connector_binding::/)'` 2/2, log e2a-cred.log)
+    - test_name: session_connector_record_store_on_sqlite
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1 additions (TPWI rule 5, decision 21), on SQLite: a token registers its session once in the organization it was minted for and is then unknown; a fresh token for a registered session answers AlreadyRegistered, changes nothing and is spent; a token for one session registers nothing for another and is spent; another organization's token for the same session id does not take the owner's record; of eight concurrent presentations of one token exactly one registers
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red with the token read instead of deleted (log rv-e2b-red-erase.log) and with the organization taken from the request (log rv-e2b-red-org.log)
+    - test_name: session_connector_record_store_on_postgres
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1 additions, the same on PostgreSQL
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red under the same two mutations
+    - test_name: the_rekey_migration_keeps_the_records_on_sqlite
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1. The real migration files applied in order to a SQLite database holding only E2a's table: the re-keying migration keeps every record column for column, then admits another organization's record of the same session id and refuses a second in the same organization; its down migration keeps every record and restores the session-only key
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red with the re-key reverted (log rv-e2b-red-rekey.log)
+    - test_name: the_rekey_migration_keeps_the_records_on_postgres
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1. The same on PostgreSQL, in a schema of the test's own
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red with the re-key reverted (log rv-e2b-red-rekey.log)
+    - test_name: a_registration_with_the_sessions_own_or_any_other_credential_is_refused
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (TPWI rule 5), over the real server and every middleware layer. The session's AhSessionToken (403), a REST credential, no credential and a guessed token write nothing; the token the server minted registers (the one variable changed)
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: a_token_registers_once_and_the_record_never_changes
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (decision 21). The minted token registers once; presented again 401 and the record unchanged; a fresh token for the registered session 409, record unchanged, and spent
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: a_token_for_one_session_cannot_register_another
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1. A token minted for one session registers nothing for another, and the attempt spends it
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: another_organization_cannot_take_a_sessions_record
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (the E2a review finding). Another organization's token for the same session id lands in that organization only; the owner's registration and its approved calls' read are unaffected
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: the_server_keeps_no_token_in_the_clear_and_erases_a_spent_one
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (decision 21). Only the token's hash is stored, with its organization and session, and the row is erased when spent
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: a_body_that_does_not_parse_spends_nothing_and_tells_nothing
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1. An unparsable body answers the same 400 for the session's token and a forged one, writes nothing, and the token then registers
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: test_a_launch_is_handed_its_sessions_single_use_registration_token
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Slice E2b-1 (decision 21). The executor hands the launch a token for its own session and this server over the launch-secrets descriptor, in neither its environment, its arguments nor the durable supervision record; the token registers once
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --lib -E 'test(/managed_launch::/)'` 19/19, log rv-e2b-rs-lib.log)
+      negative_control: test_an_executor_without_a_registration_url_hands_no_token
+    - test_name: test_an_executor_without_a_registration_url_hands_no_token
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Slice E2b-1. An executor with no registration URL mints no token and hands no descriptor
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --lib -E 'test(/managed_launch::/)'` 19/19, log rv-e2b-rs-lib.log)
+    - test_name: a_direct_launch_under_a_third_party_grant_is_refused_before_the_agent_starts
+      file: crates/ah-cli/tests/session_registration_launch.rs
+      description: Slice E2b-1, launch point 1 through the real `ah agent start`. Under a grant a launch with no token is refused naming session_registration_token_missing and never reaches its spawn point (the AH_TEST_HOLD_BEFORE_SPAWN_UNTIL seam, before the agent and the LLM proxy); without the grant the same launch starts the agent
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-cli --test session_registration_launch` 3/3, log rv-e2b-launch.log); red with the refusal disabled (log rv-e2b-red-launch.log)
+    - test_name: a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_grant_launch_first
+      file: crates/ah-cli/tests/session_registration_launch.rs
+      description: Slice E2b-1. A launch without a grant handed a token has registered its trusted-local record when it reaches its spawn point, and the token is spent. Under a grant a launch handed a valid token is refused naming sandbox_field_not_enforced before it registers: it never reaches its spawn point or starts the agent, the server holds no record of the session and the token still registers (the merge of `agents` 2026-12-09; the registration under a grant waits on SBP-M10, Deliverables, `issues/2026-12-09-a-third-party-grant-launch-is-refused-at-sandbox-admission-before-it-registers.org`)
+      status: passing 2026-12-09 (gpu-server-002, `just test-rust-package-focused ah-cli --test session_registration_launch` 3/3, log remote-pin-launch.log); red with the registration moved ahead of sandbox admission, the record registered under a grant (log remote-falsify-registers.log)
+    - test_name: a_failed_registration_stops_no_launch_and_sandbox_admission_refuses_a_grant_launch_first
+      file: crates/ah-cli/tests/session_registration_launch.rs
+      description: Slice E2b-1. Without a grant an unreachable server does not stop the launch. Under a grant a launch whose server is unreachable, or refuses its token, is refused naming sandbox_field_not_enforced and not session_registration_failed, before its spawn point (the merge of `agents` 2026-12-09; the refusal naming session_registration_failed waits on SBP-M10, Deliverables, `issues/2026-12-09-a-third-party-grant-launch-is-refused-at-sandbox-admission-before-it-registers.org`)
+      status: passing 2026-12-09 (gpu-server-002, `just test-rust-package-focused ah-cli --test session_registration_launch` 3/3, log remote-pin-launch.log); red with the registration moved ahead of sandbox admission, the refusal naming session_registration_failed (log remote-falsify-fails.log)
 
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
@@ -4729,10 +5024,378 @@
       the existing
       `issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`
       is the same separation gap for the M7d broker's proxy secret.
+    - Slice B1 (2026-11-29): the remote REST hand-off and `ah agent start`
+      against a server deliver the task's Extension selection or refuse the
+      task, and refuse a session under a third-party grant (TPWI rule 11,
+      decisions 13, 18 and 20; DSC item 8; decisions D2 and D4). One module,
+      `ah_extensions::handoff`, holds the cap
+      (`HANDOFF_EXTENSION_BUNDLE_MAX_BYTES`, 1,048,576), the grant refusal
+      and the remote REST bundle check, so both paths apply the same rules.
+      - *Remote REST hand-off.* `dispatch_remote_rest_task` first refuses
+        under the grant, then reads the session's stored selection
+        (`stored_task_extras_request`; an unreadable one refuses), and
+        `remote_rest_create_task_request_for_session` sends it as the target's
+        `extras` (with `without` and `roles`) instead of `extras: None`. Each
+        refusal goes through the existing failure path
+        (`fail_task_start_after_workspace_error`, an `error` event), before
+        the dispatcher is called, so nothing reaches the target. The
+        session's recorded `error` event is the error's `Display`, which
+        prints only the outermost layer, so the refusal is part of the
+        error's own message (`session <id>: <refusal>`), not hidden under a
+        `session <id>` context. The local VM
+        and devcontainer image launchers reach this function, so they inherit
+        it; the launched environment itself is booted before the hand-off is
+        known (the launcher's outcome says it is a remote REST access point),
+        so a refused task's environment is cleaned up by that failure path,
+        not avoided.
+      - *`ah agent start` against a server* (`--api-base-url` / `--server`,
+        with or without `--executor`). `build_direct_remote_task_request`
+        sends `direct_remote_extras_request()`: `--with` (structured, with
+        pinned version and per-task options, through the selector parser
+        `ah task create` uses, now shared as `task::rest_extras_with_entry`),
+        `--without`, `--role-with` (options kept) and `--role-without`. A
+        selector that does not parse refuses the launch naming it. Before
+        building, `dispatch_direct_remote` refuses every start under the
+        grant, with or without `--executor`, naming the grant and decision
+        18, as rule 11 says (`ah agent start --executor` refuses a task under
+        a third-party grant before anything is sent to the target). The
+        first B1 build let a start naming `--executor` through on the
+        driver's reading (2026-11-30) that it asks for a hosted placement,
+        which decision 18 allows; that narrowing was a driver error,
+        corrected 2026-12-02. After building it applies the cap to every
+        start; both run before the credential projection's executor lookup
+        and the create call.
+      - *Hosted placement with a selection is not refused yet.* The driver
+        asked (2026-11-30) for a task with a non-empty selection routed to a
+        hosted placement to be refused until B2, if that is small and local
+        to the hub's routing (`handlers/tasks.rs`, `hosted_byo_request`). It
+        is not: Enabled-Practices EP2 places such tasks today and uses the
+        selection for the assembled prompt, and
+        `hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart`
+        (crates/ah-cli/tests/hosted_executor_workspace.rs) creates a hosted
+        task whose per-role selection is a prompt-only practice, delivered
+        through the prompt snapshot. A blanket refusal would break that
+        approved behaviour; telling a prompt-only selection from one with
+        parts the executor must materialize needs the selection resolved at
+        the hub. Left to B2.
+      - *How the grant is detected.* Both paths read the launching process's
+        `AH_THIRD_PARTY_GRANT` (`third_party_grant_presence_from_env`), the
+        marker every other launch-time refusal of a third-party session reads
+        on those paths (the REST server's `refuse_unlaunchable_connector_set`
+        and consumption; the CLI's policy floor and remote-executor refusal).
+        The session cannot drop it: it is set by the executor that launches
+        the server or the CLI, and the check runs in that process before the
+        task leaves it. The refusal does not depend on the task having a
+        selection.
+      - *How the 1 MiB is measured* (an implied mechanic; the spec says "as
+        sent"). On these two paths the bundle is the target's `extras`
+        object, unresolved, so its size is the length of its JSON
+        serialization (`serde_json::to_vec`), the bytes it occupies in the
+        request body. Exactly 1,048,576 bytes is delivered; one more refuses.
+        Option values are not echoed into the refusal.
+      - *Not in B1.* Hosted and bring-your-own placement (slice B2, decision
+        D3) still use the selection only for `placement_prompt_snapshot`. So
+        `ah agent start --executor <id>`, which the server routes to a hosted
+        placement, now sends the selection to the server, but the executor
+        does not receive it until B2; `ah agent start` against a server
+        without `--executor` is delivered end to end. The umbrella
+        verification `every_hand_off_delivers_the_tasks_extension_selection_or_refuses_the_task`
+        stays pending until B2, and the B1 tests are listed under their own
+        names.
+
+    - Slice D (2026-12-04): `third_party_native_minimal_v2`, its own
+      conformance artifact and the grant router's rule for approved calls
+      (TPWI rule 7, decisions 4, 12 and 14; DSC item 5; Sandbox-Profiles.md
+      § Named, versioned confinement profiles, the M8 note).
+      - *Names.* `ah-sandbox::conformance` keeps `THIRD_PARTY_PROFILE_NAME`
+        and `THIRD_PARTY_PROFILE_VERSION` (`_v1`, `1.0.0`) unchanged and adds
+        `THIRD_PARTY_PROFILE_V2_NAME`, `THIRD_PARTY_PROFILE_V2_VERSION` and the
+        closed set `ThirdPartyProfile { MinimalV1, MinimalV2 }`. The policy
+        floor keeps `THIRD_PARTY_SANDBOX_PROFILE` (`_v1`, the pin of the
+        configured `sandbox.profile`, so a configured `_v2` is still refused
+        for a session) and adds `THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE`.
+        The configuration catalog (`sandbox_profiles.rs`, its
+        `THIRD_PARTY_PROFILE_VERSION` and `BUILTIN_PROFILES`) and
+        `ConfinementProfile` are unchanged: nothing in configuration selects
+        `_v2`.
+      - *`_v2`'s version is `2.0.0`* (an implied mechanic; the spec fixes
+        only `profile_name`). It keeps the version in step with the name's
+        major version, which is how `ConfinementProfile`'s wire form (the
+        unversioned `third_party_native_minimal` plus a version) tells the two
+        profiles apart.
+      - *Router rule.* `grant_router::select_third_party_confinement(ConfinementSubject)`
+        returns `_v2` only for `ApprovedConnectorCall { frozen_binding_count > 0 }`
+        and `_v1` for `Session` and for an approved call whose session binds
+        no connector credential (the rule grants `_v2` "only" to the
+        credential-binding case, and the service holds no table for the
+        other). The `_v2` selection, `ProfileSelection::ThirdPartyNativeMinimalV2`,
+        carries an `ApprovedConnectorCallSelection` with no public
+        constructor, so that function is its only producer. The gate matches
+        `profile_name` against the selected profile's name, so neither
+        version's artifact satisfies the other; a generic alias resolves to
+        `_v1`'s name whatever version it carries; the witness reports its
+        profile (`NativeRoutingWitness::profile`). `route_third_party_grant`
+        refuses a `_v2` selection whose gate fails instead of consulting the
+        fallback list (rule 7: refused before anything is sent, never run
+        elsewhere).
+      - *Policy floor.* `third_party_confinement_profile_floor(ThirdPartyConfinement, requested)`
+        is the `GrantFloor::Pin` shape per confinement: `_v2` for an approved
+        call with a non-empty frozen binding list, `_v1` otherwise; anything
+        else is `third_party_sandbox_profile_required`. A test in
+        `sandbox_profiles/tests.rs` holds the floor and the router to the same
+        answer (`ah-sandbox` cannot depend on the configuration crate).
+      - *Realization.* `ProfileRequest::connector_listener_tcp_port`
+        (`with_connector_listener_tcp_port`) grants one more `CONNECT_TCP`
+        port in the same Landlock rule and makes the request `_v2`
+        (`ProfileRequest::profile`, reported back by
+        `ThirdPartyConfinement::profile`); a `_v1` request grants what it did
+        before. A connector port equal to the broker's is refused before any
+        irreversible step (`third_party_profile_connector_port_is_the_broker_port`).
+        The conformance probe gained the `confined-v2` role and
+        `--connector-port`, which every role probes, so a `_v1` run on the same
+        fixture is the control.
+      - *What it does not do.* No caller selects or applies `_v2` yet: the
+        approved-call executor's use of it is slice I, and a launcher's
+        application of any profile is SBP-M10's.
+
+    - Slice E1 (2026-12-05): the connector binding code leaves `ah-cli`, and
+      a binding spec carries its kind (DSC M8 items 1 and 3; TPWI connector
+      hosts rules 1, 3, 5 and 9). A refactor plus an additive kind: no launch
+      path binds anything it did not bind before.
+      - *Where it lives now, and why.* The bridge split along the crate
+        graph, because no single existing crate sees both the manifests and
+        the vault: `ah-extensions` depends on `ah-credentials` (through
+        `ah-core`), so the vault load cannot live in `ah-extensions` without
+        new dependencies there, and the spec computed from manifests cannot
+        live in `ah-credentials`. The REST server (E2) and the broker service
+        (G, in `llm-api-proxy`) both already depend on both crates; the REST
+        server never depends on `llm-api-proxy` (which depends on it), so
+        neither half could go there.
+        - `ah_credentials::connector_binding`: `ConnectorBindingSpec` (now with
+          `kind`), `ConnectorBindingKind { SessionCredential, ExecutorCredential }`,
+          `BindingTable { Session, ApprovedCall }` with `accepts`, and, Unix
+          only, the vault load: `load_binding_table(vault, specs, table)`,
+          `load_connector_relay` (a session's table, the old name and
+          behaviour), `load_approved_call_relay` and `VaultTokenService`. The
+          crate gains `ah-credential-broker` as a Unix dependency (no new
+          crate: the broker links only crates `ah-credentials` already does).
+        - `ah_credentials::service_oauth`: the provider profiles, the sealed
+          `OAuthBundle`, `validate_endpoint_url` and the token-endpoint client
+          (`token_request`, `refresh_access_token`), which the load and its
+          refresh need; moved unchanged from `ah-cli`'s
+          `credentials::service_oauth`, which keeps the interactive acquisition
+          and the operator prompt and re-exports the moved items under their
+          old paths (its tests still run there, through the re-exports).
+        - `ah_extensions::connector_binding`: `connector_binding_specs`
+          (unchanged output, now `SessionCredential`), `executor_binding_specs`
+          (new) and `approved_call_binding_specs(plan)` (new; what
+          `ah extensions connector-call` built inline before). It re-exports
+          the spec types. `ah-extensions` gains a direct `ah-credentials`
+          dependency (already transitive).
+        - `ah-cli`'s `credentials::service_credentials::broker_bridge` keeps
+          its public paths as re-exports and one composition of its own,
+          `load_connector_bindings`. `connector_broker_launch::start_connector_broker`
+          takes the `BindingTable`: the session's broker passes `Session`,
+          the approved-call executor `ApprovedCall`.
+      - *The kind.* A spec's kind is the manifest table it came from. A
+        binding table accepts one kind, and `load_binding_table` refuses the
+        whole load, before it reads the vault, when a spec of another kind is
+        in it, naming the credential and its manifest table. So an executor
+        credential cannot reach a session's broker by a caller passing the
+        wrong list (the M7e falsifying mutation of
+        `the_session_never_sees_the_executor_write_credential` is now refused
+        in the load as well), and an approved call's table refuses a session
+        credential. DSC item 1 lets an approved call's table hold the called
+        connector's `[[credentials]]` for a held read once the executor runs
+        held reads; none does, so `ApprovedCall` does not accept them yet.
+      - *Deliberately unchanged.* `connector_binding_specs` still returns
+        only `[[credentials]]`: DSC item 3's "gaining the executor
+        credentials" is the launcher's frozen list for E2, which E2 builds
+        from `connector_binding_specs` and `executor_binding_specs`. Every
+        error message of the load is the same text. `llm-api-proxy`
+        (`ConnectorRelay::substitute`, `ConnectorEgressBroker`,
+        `ConnectorBrokerConfig`, `resolve_credential_broker`) is untouched.
+        The specs carry no serde form yet: E2 chooses the record's wire form.
+
+    - Slice E2a (2026-12-05): the session connector record, the approved
+      call's plan carrying it, and the fail-closed refusal of a third-party
+      session's approved call (D6's record half, D7; TPWI connector hosts
+      rules 5 and 9, decisions 21 and 22; DSC M8 items 3 and 6). E2 was split
+      at the driver's direction (2026-12-05) after the implementation agent
+      stopped on the registration channel; E2a is the part that does not
+      depend on it.
+      - *Blocked on an operator decision: the registration channel.* Rule 5
+        accepts the registration "only from the launcher's channel, never from
+        the session's own requests". No existing launcher-to-server
+        authentication tells a launcher from its session's processes, which
+        share its uid (rule 3 counts the launcher in the session's uid): the
+        launcher reaches its server with the user's REST credential (or none on
+        a single-user daemon) or the session's own `AH_SESSION_TOKEN`; the
+        control socket's kernel attestation sees only PID-namespace sandboxes,
+        and `sandbox-third-party-profile` creates none; launch secrets
+        (`ah_proc_contain::launch_secrets`) run server-to-launcher only. The
+        executor daemon's `execute_agent` has a candidate in its enrolled,
+        certificate-authenticated fleet connection (the recording-upload token
+        pattern). Options (a) a one-time per-session token minted by the server
+        and handed over the launch-secrets channel, (b) a Unix-socket route
+        accepting only the `ah agent start` process the server spawned (by
+        pidfd), (c) the server registering at spawn from the selection it
+        already resolves, and launch point 2's fleet route, are with the
+        operator. Until decided, no HTTP route and no launch point registers a
+        record, so every session is unregistered.
+      - *Storage: an insert-only table, not the session's runtime document.*
+        Migration `20261212090000_session_connector_records` (SQLite and
+        PostgreSQL): `session_id` primary key, `org_id`, `trust_class`
+        (checked against `trusted-local`/`third-party-no-store`),
+        `third_party_grant` (0/1), `bindings` (the frozen list as JSON),
+        `registered_at`. `ah_local_db::SessionConnectorRecordStore` has
+        `insert` (`ON CONFLICT (session_id) DO NOTHING`, answering
+        `RecordInsert::AlreadyRegistered` for a second insert, whatever it
+        carries and from whichever organization) and an org-scoped `load`, and
+        no update or delete. Not `InternalSession`: every
+        `SessionStore::update_session` rewrites the runtime document from the
+        copy it read, so a record registered between a launch stage's read and
+        write would be lost. Hosted posture: class U, like the connector
+        proposals it serves (`UNSERVED_TENANT_TABLES` in `ah-migrate` and the
+        boot check's list in `dependencies.rs`). No foreign key to `sessions`,
+        and no row is deleted when the session ends (an implied mechanic: rule
+        5 forbids deletion only while the session lives; a proposal approved
+        after its session ended still needs the record).
+      - *Wire form.* `ConnectorBindingSpec` and `ConnectorBindingKind` gain
+        serde (field names as in Rust, `snake_case` kinds, unknown fields
+        refused). `ah_extensions::approved_call` gains `SessionTrustClassId`
+        (the ids of `SessionTrustClass`, pinned equal by a test),
+        `SessionConnectorRecord { trust_class, third_party_grant,
+        frozen_bindings }` and `ApprovedCallSession { Registered { record } |
+        Unregistered { server_under_third_party_grant } }`, which
+        `ApprovedCallPlan::session` carries; the field is required, so a plan
+        that does not say is refused rather than read as trusted. A record is
+        third-party when its class or its marker says so (the stricter half
+        wins; implied mechanic).
+      - *Server.* `ah_rest_server::session_connector_record`:
+        `register_session_connector_record` (no caller but tests until the
+        channel is decided), `session_connector_record` and
+        `approved_call_session`, which `stdio_target` calls with the server's
+        own process marker (`AH_THIRD_PARTY_GRANT`, the input of its other
+        third-party refusals). A record that does not read back refuses the
+        approval (`422`, nothing claimed), never reads as none.
+      - *Fail closed.* `ApprovedCallSession::launcher_broker_refusal` is the
+        one decision: a registered third-party session is refused
+        (`third_party_approved_call_not_sent`, naming rule 9: the service of
+        slice G does not exist, and the launcher broker is never a fallback);
+        an unregistered session is refused only when the server is under a
+        grant (`unregistered_session_approved_call_not_sent`, naming rule 9 and
+        decision 22); otherwise the call runs as before. `stdio_attempt`
+        checks it first and returns `StdioCallOutcome::NotSent` before any run
+        directory, `ah extensions connector-call` or connector server exists
+        (the proposal's existing `failed`, `retryable`, `dispatch_failed`
+        state); `connector-call` refuses such a plan too, before
+        `run_planned_call`.
+      - *Not done here.* The registration route and both launch points' calls
+        to it (pending the decision above); the frozen-list check of a call's
+        specs (rule 5), which matters only once a third-party call can run
+        (G); the service handover (G) and `_v2` confinement (I); lifting any
+        refusal (I).
+
+    - Slice E2b (2026-12-06): the launcher's registration channel, decided as
+      option (a) by TPWI connector hosts rule 5's first bullet and decision 21
+      (platform 67f4d8f, approved 2026-12-06 by ZK). Split at review
+      (2026-12-07): E2b-1 is the token, the route and launch point 1
+      (`ah agent start`); E2b-2 is launch point 2 (`execute_agent`).
+      - *Token.* `session_connector_record::mint_registration_token`: `ahsrt_`
+        and 256 bits from the OS random source, hex-encoded; the server keeps
+        only its SHA-256, with the organization and the session it was minted
+        for, in `session_registration_tokens` (migration
+        `20261212090100_session_registration_tokens`, both backends; primary
+        key `(org_id, session_id)`, the hash unique; minting again replaces an
+        unspent token; class U in `ah-migrate` and the boot check). The same
+        migration re-keys `session_connector_records` to `(org_id,
+        session_id)`, so another organization's record of a session id is its
+        own row (the E2a review finding), keeping every existing row.
+      - *Hand-over.* The REST server's `TaskExecutor`, on a server that is not
+        multi-tenant and has a URL its sessions reach it at, mints a token for
+        every session it launches locally and adds it to the launch secrets
+        (`LaunchSecrets::session_registration`, an inherited descriptor; never
+        the environment, argv, a file or the supervision record). The
+        launcher process holds it apart from the other launch secrets; it
+        passes to a re-run of the launcher or from the recorder to the
+        launcher only while unspent, and leaves each process that hands it on.
+      - *Route.* `POST /api/v1/sessions/{id}/connector-record`
+        (REST-Service/API.md § "Register a session's connector record"):
+        tenant-exempt, reads no principal, authenticated by the token in its
+        body alone; a session capability token is refused (`403`) by the
+        data-endpoint layer. `SessionRegistrationTokenStore::register` deletes
+        the token (`DELETE … RETURNING`, so of concurrent presentations only one
+        finds it) and inserts the record in the token's organization, for the
+        token's session only, in one transaction; any presentation spends the
+        token. `201`/`401`/`409`/`400` (an unparsable body, nothing spent)/`404`
+        (multi-tenant).
+      - *Launch point 1.* `ah agent start` (`start_session_registration.rs`):
+        under a third-party grant a launch that holds no token is refused
+        (`session_registration_token_missing`) right after the launch's other
+        pure refusals; after every re-run and before the agent is spawned the
+        launcher spends its token, and under a grant a failed registration
+        refuses the launch (`session_registration_failed`). Without a grant a
+        failure is logged and the launch goes on.
+      - *Not done here (E2b-2).* `execute_agent` is not wired, so a launch
+        through it under a grant holds no token and is refused by its
+        launcher.
+
+    - Merge of `agents` (2026-12-09, `origin/agents` 2eaeb76eff into
+      `saas-m8` cf642c838d). Upstream 2c6958de6b (Sandbox-Profiles SBP-M3)
+      makes `ah agent start` admit its sandbox (`lower_sandbox`, through
+      `sandbox_selection::lower_to_sandbox_config`) after M8's missing-token
+      refusal and before `register_session_connector_record` and the spawn
+      point. Under a third-party grant the floor pins
+      `third_party_native_minimal_v1` (brokered network, no host view, a
+      confinement profile), which that admission refuses with
+      `sandbox_field_not_enforced` (Sandbox-Spec § Backend admission) until
+      SBP-M10 runs grant launches through the grant router. So every launch
+      under a grant that holds a token is now refused before it registers,
+      and the halves under a grant of two E2b-1 launch tests failed. Option
+      (a), approved by fm-mgr 2026-12-09: the two tests pin that order
+      (renamed
+      `a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_grant_launch_first`
+      and
+      `a_failed_registration_stops_no_launch_and_sandbox_admission_refuses_a_grant_launch_first`;
+      under a grant the refusal names `sandbox_field_not_enforced`, the token
+      is unspent and the server holds no record), the launches without a grant
+      pass `--no-sandbox` because the repository configuration selects the
+      floor's profile for every launch, and the registration code and the REST
+      server's registration tests are unchanged. The registration under a
+      grant, and its failure's refusal, are an open deliverable blocked on
+      SBP-M10, recorded in
+      `issues/2026-12-09-a-third-party-grant-launch-is-refused-at-sandbox-admission-before-it-registers.org`.
+      The same merge's review found E2b-1's own regression in
+      `tpwi_m17_policy_floor` `t_third_party_floor_ignores_hostile_repo_config`:
+      its first positive control (a launch under a grant with no server and
+      no prompt) expected `validate_args`'s empty-start refusal to be the next
+      gate after the floor, but E2b-1's token refusal comes first. The control
+      now asserts `session_registration_token_missing`, its precedence half
+      asserts that the hostile config's refusal names neither, and the second
+      control is unchanged: against a server, `run` still meets the
+      decision-18 hand-off refusal first, with nothing sent.
+
+    - Merge of `agents` (2026-12-12, `origin/agents` ff26680e87 into
+      `saas-m8` 5c75049ab1). The landing queue bounced 5c75049ab1 as
+      `migration-order`: `agents` had gained migrations up to
+      `20261211140000_fleet_remedies`, after M8's two. They are renamed
+      `20261212090000_session_connector_records` and
+      `20261212090100_session_registration_tokens` in both directories (their
+      contents are unchanged apart from the version each `.down.sql` names), and
+      their manifest lines move to the end of
+      `crates/ah-local-db/tests/fixtures/migration_checksums.sha384`. The two
+      unserved-tenant-table lists hold upstream's new table and M8's two (61).
 
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
     - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
+    - [X] Slice B1: the remote REST hand-off and `ah agent start` against a server deliver the Extension selection as the target's `extras` or refuse the task; under a third-party grant the remote REST hand-off and `ah agent start` against a server, with or without `--executor`, refuse before anything is sent (D2; the `--executor` refusal corrected 2026-12-02, Implementation Details); a bundle over 1 MiB is refused (D4) (Implementation Details, Verification). Done 2026-12-02 (independent review: with the hand-off module's grant refusal, cap and delivery reverted, all six B1 integration tests fail; restored, they pass). Deliverable 3 stays open until slice B2 (hosted placement, D3) is done.
+    - [X] Slice D: `third_party_native_minimal_v2` (the connector listener's port beside the provider broker's), its own conformance probe and artifact, the grant router's rule selecting it only for an approved connector call of a session whose frozen binding list is not empty (refused, never fallen back, without a passing `_v2` artifact), and the policy floor's per-confinement pin (Implementation Details, Verification). Done 2026-12-04 (independent review: with `select_third_party_confinement` forced to `_v1`, four router tests fail; with the connector port's Landlock grant removed, `t_third_party_native_profile_v2_conformance_linux` fails under AH_REQUIRE_LANDLOCK_FIXTURE=1 because the connector port is PermissionDenied; restored, sandbox-third-party-profile 20/20, ah-sandbox 80/80 and ah-config-types 430/430 pass). No approved call runs under it until slice I.
+    - [X] Slice E1: the connector binding code moved out of `ah-cli` (specs and kind in `ah-credentials`/`ah-extensions`, the vault load and the OAuth refresh core in `ah-credentials`), and `ConnectorBindingSpec` carries a kind, executor credentials binding only in an approved call's table (Implementation Details, Verification). Done 2026-12-05 (independent review: the moved code is the removed code apart from the kind plumbing, every error message unchanged, llm-api-proxy untouched; before E1 the approved-call executor bound only the plan's `[[executor_credentials]]`, so `ApprovedCall` refusing session credentials changes no path; with `BindingTable::accepts` forced true, `an_executor_credential_binds_only_in_an_approved_calls_table` fails ("a session's table bound an executor credential", log rv-e1-red-cbv.log); restored byte-identical, connector_broker_vault 2/2, connector_approved_call 2/2, connector_broker_launch 4/4, the ah-cli lib set 57/57 and ah-credentials 920/920 pass; ah-extensions 369/370, its one failure `test_accounting_operations_practice_wraps_the_skill` being pre-existing drift between ah-lib's standalone and packaged accounting-operations skill, which E1 does not touch). Behaviour preserved, the same tests before and after the move (logs e1-base-* and e1-after-*, gpu-server-002): ah-cli lib `service_oauth::|service_credentials::|connector_broker_launch::|extensions_launch::|connector_call::` 57/57 and 57/57; `--test connector_broker_vault` 1/1 and 2/2 (the new test); `--test connector_gateway_cli` 9/9 and 9/9; `--test tpwi_m17_policy_floor` 6/6 and 6/6; `--test connector_approved_call` 2/2 and 2/2; `--test connector_broker_launch` 4/4 and 4/4; llm-api-proxy `--test connector_egress_broker` 7/7 and 7/7.
+    - [X] Slice E2a: the insert-only session connector record (store, wire form, server read), `ApprovedCallPlan::session`, a third-party session's approved call not sent naming rule 9 (and refused by `connector-call`), and D7's two arms (Implementation Details, Verification). Done 2026-12-06 (independent review: no route or launch point calls `register_session_connector_record`; `ApprovedCallPlan::session` has no serde default; the D7 marker is read from the server's own environment; an unreadable record refuses the approval. With `launcher_broker_refusal` forced to None, `a_third_party_sessions_approved_call_is_not_sent` and `an_unregistered_sessions_call_is_refused_on_a_server_under_a_grant` fail, 3 of 5 pass (log rv-e2a-red-cac.log); with the store's insert turned into an upsert, both `session_connector_record_store_on_*` fail ("a second registration must be refused", log rv-e2a-red-localdb.log); restored byte-identical, gpu-server-002: ah-local-db `session_connector_records | migration_policy` 8/8 (rv-e2a-localdb.log), ah-cli `--test connector_approved_call` 5/5 (rv-e2a-cac.log), ah-cli lib `connector_call::` 4/4 (rv-e2a-cli-lib.log), ah-rest-server `--test connector_proposals` 45/45 (rv-e2a-rs-proposals2.log), ah-extensions `approved_call::|connector_binding::` 10/10 (rv-e2a-ext.log), ah-migrate 7/7 (rv-e2a-migrate.log), ah-rest-server `hosted_rls_boot` unserved-table tests 2/2 (rv-e2a-rlsboot.log)).
+    - [X] Slice E2b-1: the launcher's registration channel of platform TPWI connector hosts rule 5 and decision 21 (platform 67f4d8f, approved 2026-12-06 by ZK, relayed by fm-mgr) for launch point 1: the single-use registration token (minted per session by the placing REST server's executor, kept only as its hash, handed to the launcher over the launch secrets), the route `POST /api/v1/sessions/{id}/connector-record` (token only, spent on any presentation, org from the token, refusing the session's own credentials), the records re-keyed to `(org_id, session_id)` (the E2a review finding), and `ah agent start` registering after every re-run and before its agent, a launch under a grant with no token or a failed registration refused (Implementation Details, Verification). Done 2026-12-07 (independent review: with the launcher's missing-token refusal disabled, `a_direct_launch_under_a_third_party_grant_is_refused_before_the_agent_starts` fails, the launch running on to the proxy's `ahr_raw_body_capture_forbidden` (log rv-e2b-red-launch.log); with the registration moved after the spawn-point seam, the registration test reads Unregistered at the spawn point and a refused launch reaches it (log rv-e2b-red-launch-order.log); with the token read instead of deleted, both `session_connector_record_store_on_*` fail ("the token is spent", log rv-e2b-red-erase.log); with the record's organization taken from the request's tenant instead of the token, both fail (log rv-e2b-red-org.log); with the re-key reverted in both migrations and the insert, all four `session_connector_records` tests fail (log rv-e2b-red-rekey.log); each restored byte-identical (sha256 checked). Green on gpu-server-002: ah-local-db `session_connector_records` and `migration_policy` 10/10 (rv-e2b-localdb.log), ah-rest-server `--test session_connector_registration` 6/6 (rv-e2b-rest.log), ah-cli `--test session_registration_launch` 3/3 (rv-e2b-launch.log), ah-rest-server lib `managed_launch::` 19/19 (rv-e2b-rs-lib.log). The review added the spawn-point assertions to the launch tests, the 403 and unparsable-body checks to the route tests and the re-key migration tests. ah-proc-contain's two failing workspace scans (`every_secret_looking_environment_name_is_scrubbed_or_explained`, `every_server_secret_read_goes_through_the_snapshot`) name only variables in files E2b does not touch and are pre-existing.)
+    - [ ] Slice E2b-2: launch point 2, the executor daemon's `execute_agent`, which today hands its launch no token, so a launch through it under a grant is refused by its launcher: the hub's placement minting the token, a sealed reference to it delivered through the SVID-authenticated channel (the durable queue must hold no secret), the executor handing it to the `ah agent start` it spawns, and the fleet-certificate registration route (Implementation Details, slice E2b).
     - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
 
 ** M9: Gated-Executor Manifest and Wrapped Upstream stdio MCP
@@ -4752,6 +5415,12 @@
     - [ ] `[[gate_mcp_tools]]`: the gateway maps an upstream tool to an operation, hides and refuses unmapped upstream tools, pins `tools_digest` and reports drift once.
     - [ ] The wrapped stdio server's `env` for proxy use and a digest-pinned command inside the Extension payload, run by the M7e executor with the executor credential.
     - [ ] A built-in Extension of one service wrapping that vendor's own MCP server, as the proof.
+    - [X] Extension-crate half of the wrapped-MCP gate: the `tools_digest` field, the per-tool `schema_digest`, `tool_digest`/`tools_digest`, and `ToolMap::assess` (changed and new tools held back, unchanged tools keep working); tests in `crates/ah-extensions/tests/gate_mcp_digest.rs`.
+    - [X] Gateway-side state in `crates/ah-cli/src/extensions/wrapped_mcp.rs` (`WrappedTools`: assessment of the latest `tools/list`, a tool resolves to its operation or is held, nothing passes before the first list, a drift is reported once) and the approved-call replay: `ApprovedCallPlan.upstream_tools`/`upstream_tool()` send the vendor's tool name and refuse an operation the wrapped server's map does not resolve (`crates/ah-extensions/src/approved_call.rs`, `crates/ah-rest-server/src/handlers/proposals.rs`).
+    - [X] Gateway hook in `gateway.rs` (built on saas-connectors' slice 8): `filtered()` keeps a wrapped tool only when `WrappedTools` advertises it, `on_tool_call` judges the mapped operation (a call before any list is refused), a paginated list is withheld, and a drift is reported once through `ProposalSink::report_drift` and appended to `wrapped-tool-drift.jsonl` in the session's state directory.
+    - [ ] Deliver the drift report to the session's owner: `ProposalSink::report_drift` defaults to the `ah_audit` log and the state-directory file, because no daemon endpoint for a gateway notice exists yet; a REST endpoint (or an inbox item) and a `RestProposalSink` override complete it.
+    - [ ] Auto-updated classification resources (spec: DSC § "Auto-updated classification resources", approved 2026-12-06): the bundle format and its validator (records checked by `validate_gate`, never looser than the Extension's own tier, read-only only with `risk = "read"`); the fetcher (background interval, rate-limited fetch on an unknown tool digest with a short bound, mirror setting, no user identifier in the request); signature verification against the keys shipped in the binary, version and expiry rules, rollback and revoke handling, offline behaviour; `ah resources status` and `ah resources rollback`; a bundle shipped inside the binary; signing in CI and publishing to `https://downloads.agent-harbor.com/resources/` after one reviewer's approval; the unknown-digest fetch in the gateway (M9's gateway hook leaves it returning "no newer bundle"). Tests with a local bundle server and corrupted, expired, replayed, revoked and loosening bundles.
+    - [ ] Later, each with its own validator and approval: the same mechanism carrying credential-matrix rows, OAuth profile endpoints and the version probe's scenario files (not yet specified).
 
 *** Verification
     - test_name: test_gate_manifest_validation_refuses_each_rule
@@ -4761,11 +5430,11 @@
     - test_name: test_wrapped_stdio_mcp_hides_unmapped_tools_and_holds_writes
       file: crates/ah-cli/tests/gate_wrapped_mcp.rs
       description: A real vendor-shaped stdio MCP fixture behind the real gateway: unmapped tools absent from tools/list and refused, a write held as a proposal, an approval executing it in the call's sandbox with the executor credential only.
-      status: pending, not written yet
+      status: passing (2026-12-07, home-pc)
     - test_name: test_wrapped_stdio_mcp_digest_drift_is_unmapped
       file: crates/ah-cli/tests/gate_wrapped_mcp.rs
       description: The fixture adds a tool and changes a schema after install: both are unmapped, the drift is reported once, an Extension update re-pins.
-      status: pending, not written yet
+      status: passing (2026-12-07, home-pc)
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
@@ -4773,6 +5442,12 @@
       summary: Adds the `gate_*` manifest tables, the wrapped-upstream-MCP rules and their validation.
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
       approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 3: "The list is judged whole")
+      summary: A paginated wrapped `tools/list` is withheld from the agent, and a `tools/call` before the first list is refused.
+      commits: the gateway hook (b058bdf700, agents 24331dba192b); the text approved 2026-12-07
+      approval: _Approved 2026-12-07 by ZK (M9 list rules)._
 
 ** M10: HTTP Gate for REST APIs in the Egress Broker
    :PROPERTIES:

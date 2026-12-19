@@ -26,6 +26,10 @@ import {
   warmthChip,
   inboxSessionLabel,
   inboxSessionTitle,
+  inboxItemExplanation,
+  inboxItemKey,
+  inboxItemTitle,
+  type InboxSession,
 } from './inbox-vm.js';
 
 /** The server's clock is 5 s ahead of this one in every case. */
@@ -294,7 +298,7 @@ describe('sortByInbox', () => {
 });
 
 describe('inboxSessionLabel', () => {
-  const session = (over: Partial<InboxItem['session']>): InboxItem['session'] => ({
+  const session = (over: Partial<InboxSession>): InboxSession => ({
     id: '420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
     agent: 'claude',
     status: 'running',
@@ -321,7 +325,7 @@ describe('inboxSessionLabel', () => {
 });
 
 describe('inboxSessionTitle (SH-AREQ6)', () => {
-  const session = (over: Partial<InboxItem['session']>): InboxItem['session'] => ({
+  const session = (over: Partial<InboxSession>): InboxSession => ({
     id: '420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
     agent: 'claude',
     status: 'running',
@@ -346,5 +350,68 @@ describe('inboxSessionTitle (SH-AREQ6)', () => {
     expect(
       inboxSessionTitle(session({ handle: handle(true), title: 'Fix the parser', label: 'L' })),
     ).toBe('L');
+  });
+});
+
+/**
+ * An item no session raised (specs/Inbox-Prioritization.md § Inbox Items,
+ * `unreviewed_note`; API.md § Inbox: `session` is absent and the explanation
+ * names the item).
+ */
+describe('an item without a session', () => {
+  const NOTE = '0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f';
+  function note(position: number, excerpt: string | null, id = NOTE): InboxItem {
+    const name = excerpt === null ? "Note · couldn't transcribe" : `Note · ${excerpt}`;
+    return {
+      id: `note:${id}`,
+      kind: 'unreviewed_note',
+      priority: 'low',
+      effectivePriority: 'low',
+      position,
+      explanation: `${name} · waiting 2 hours`,
+      enteredAt: iso(T0 - 7_200_000),
+      note: { id, capturedAt: iso(T0 - 7_200_000), surface: 'phone-app', excerpt },
+    };
+  }
+
+  it('is keyed by its own id, and a session item by its session', () => {
+    expect(inboxItemKey(note(1, 'rotate the key'))).toBe(`note:${NOTE}`);
+    expect(inboxItemKey(item('a', 1))).toBe('a');
+  });
+
+  it('is titled by its note, or says the note could not be transcribed', () => {
+    expect(inboxItemTitle(note(1, 'rotate the key'))).toBe('Note · rotate the key');
+    expect(inboxItemTitle(note(1, null))).toBe("Note · couldn't transcribe");
+    expect(
+      inboxItemTitle(
+        item('a', 1, { session: { id: 'a', agent: 'x', status: 'running', label: 'Fix it' } }),
+      ),
+    ).toBe('Fix it');
+  });
+
+  it('shows how long it has waited below its title, without naming it twice', () => {
+    expect(inboxItemExplanation(note(1, 'rotate the key'), now())).toBe('waiting 2 hours');
+    expect(inboxItemExplanation(note(1, null), now())).toBe('waiting 2 hours');
+    expect(inboxItemExplanation(item('a', 1), now())).toBe('normal priority');
+  });
+
+  it('Next walks the notes in their order, beside the session items', () => {
+    const navigator = new InboxNavigator(now);
+    const second = '7a6b5c4d-2222-4e3f-8a9b-0c1d2e3f4a5b';
+    navigator.update(
+      response([item('a', 1), note(2, 'first note'), note(3, 'second note', second)]),
+    );
+    expect(navigator.next()?.session?.id).toBe('a');
+    expect(navigator.next()?.id).toBe(`note:${NOTE}`);
+    expect(navigator.position()).toEqual({ index: 2, total: 3 });
+    expect(navigator.peekNext()?.session?.id).toBe('a');
+    navigator.show(inboxItemKey(note(3, 'second note', second)));
+    expect(navigator.current()?.note?.excerpt).toBe('second note');
+    expect(navigator.prev()?.id).toBe(`note:${NOTE}`);
+  });
+
+  it('is not a session, so the session list never sorts by it', () => {
+    const sessions = [{ id: 'x' }, { id: 'a' }];
+    expect(sortByInbox(sessions, [note(1, 'n'), item('a', 2)]).map(s => s.id)).toEqual(['a', 'x']);
   });
 });

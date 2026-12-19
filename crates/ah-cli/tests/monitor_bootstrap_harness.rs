@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The first-response `ah agent monitor` bootstrap from the agent harness's
+//! The first-response `ah agent notifications` bootstrap from the agent harness's
 //! side (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 //! bootstrap", milestone M9) — the **higher layer** over
 //! `crates/llm-api-proxy/tests/monitor_bootstrap.rs`.
@@ -455,7 +455,7 @@ fn assemble(sse: &str) -> Value {
 }
 
 /// The harness's monitor process, killed if the test fails before the session
-/// ends it, so a failed run leaves no `ah agent monitor` behind.
+/// ends it, so a failed run leaves no `ah agent notifications` behind.
 struct MonitorProcess(std::process::Child);
 
 impl Drop for MonitorProcess {
@@ -479,7 +479,7 @@ fn wait_for(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
 }
 
 /// A fake Claude Code harness runs the proxy's synthesized `Monitor` call, and
-/// the real `ah agent monitor` it starts — with no session environment at all
+/// the real `ah agent notifications` it starts — with no session environment at all
 /// — streams the session's queue: its presence keeps a restarted proxy from
 /// bootstrapping again, a queued event reaches the harness as one stdout line,
 /// the tool result goes upstream folded, and the monitor exits and withdraws
@@ -1182,7 +1182,7 @@ async fn run_real_claude_code(
 /// absent from `tools` — and off: Claude Code runs the synthesized `Monitor`
 /// call with no permission prompt, and the proxy's re-arm of the watch the
 /// session's end ended (the bound command with `--since` appended, which only
-/// the prefix rule admits) with none either; the real `ah agent monitor` it
+/// the prefix rule admits) with none either; the real `ah agent notifications` it
 /// starts records the session's presence; a queued event reaches the model as
 /// a `<task-notification>`; the provider never sees the synthesized turn, and
 /// every request carries the pinned conversation id; ending the session ends
@@ -1231,7 +1231,7 @@ fn an_appended_argument_cannot_re_point_the_bound_monitor() {
             .env_remove("AH_SESSION_ID")
             .stdin(Stdio::null())
             .reliable_output()
-            .expect("run ah agent monitor");
+            .expect("run ah agent notifications");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success() && stderr.contains("cannot be used multiple times"),
@@ -1839,7 +1839,14 @@ async fn launch_with_ah_agent_start(
             .env("AH_SESSION_ID", LAUNCHED_SESSION);
     } else {
         command
-            .args(["agent", "start", "--agent", "claude", "--no-record"])
+            .args([
+                "agent",
+                "start",
+                "--no-sandbox",
+                "--agent",
+                "claude",
+                "--no-record",
+            ])
             .args((mode == LaunchMode::NonInteractive).then_some("--non-interactive"))
             .args(["--working-copy", "in-place", "--cwd"])
             .arg(&work)
@@ -2315,7 +2322,7 @@ const ONE_SHOT_EXIT_BOUND: Duration = Duration::from_secs(60);
 /// and a managed proxy (`--llm-api-proxy-url`, the real server behind a
 /// recording front) — a verified claude-code version gets the bootstrap at both
 /// ends from one resolution: Claude is started under a fresh `--session-id`
-/// with a process `--settings` allowing the bound `ah agent monitor` command
+/// with a process `--settings` allowing the bound `ah agent notifications` command
 /// (with further arguments, by one prefix rule), written into no settings
 /// file; the proxy is handed a spec pinning that same conversation, for the
 /// launched session, in the authenticated

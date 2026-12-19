@@ -5,17 +5,26 @@
  * The call panel and the call bar (WebUI-PRD.md WCALL-AREQ4) in each call
  * state, fed from the call's stand-in (stand-ins/calls.ts; never the network,
  * never a microphone): a call in progress with the assistant's finding and a
- * decision, connecting, the timings shown, a muted microphone, ended by a
- * hang-up, a hang-up that failed, and the call bar.
+ * decision, connecting, each of Voice-Channel.md's other states (you're
+ * speaking, thinking, speaking, interrupted, reconnecting, error), the timings
+ * shown, a muted microphone, ended by a hang-up, a hang-up that failed, the
+ * verdict after the call (being written, to confirm, low confidence, recorded
+ * as decided; WCALL-AREQ5), Show on… with two open screens and with none
+ * (WCALL-AREQ9), and the call bar.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
-import { createCallVM } from '~/lib/voice/calls/call';
+import { createCallVM, type CallState } from '~/lib/voice/calls/call';
 import { createCallActivation } from '~/lib/voice/calls/activation';
-import { STORY_ANSWERED_AT, createStandInCall, type StandInCallOptions } from '~/stand-ins/calls';
-import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
+import {
+  STORY_ANSWERED_AT,
+  STORY_CALL_EVENTS,
+  createStandInCall,
+  type StandInCallOptions,
+} from '~/stand-ins/calls';
+import { CallBar, CallPanel, type CallMicrophoneState, type CallShowOn } from './CallPanel';
 
 const meta: Meta<typeof CallPanel> = {
   title: 'Calls/Call panel',
@@ -32,7 +41,7 @@ const FACTS = ['fes-m13', 'upload_dialog.spec.ts', 'dev'];
 
 function panel(
   options: StandInCallOptions = {},
-  view: { microphone?: CallMicrophoneState; showTimings?: boolean } = {},
+  view: { microphone?: CallMicrophoneState; showTimings?: boolean; showOn?: CallShowOn } = {},
 ) {
   const call = createStandInCall(options);
   const vm = createCallVM(call.services, {
@@ -48,6 +57,7 @@ function panel(
         facts={FACTS}
         microphone={view.microphone}
         showTimings={view.showTimings}
+        showOn={view.showOn}
         onCollapse={() => {}}
       />
     </div>
@@ -72,6 +82,31 @@ export const Connecting: Story = {
   render: () => panel({ events: [], elapsedSecs: 0 }),
 };
 
+/** The call in one of Voice-Channel.md's states, after the in-progress call's frames. */
+function inState(state: CallState, label: string): Story {
+  return {
+    render: () => panel({ events: [...STORY_CALL_EVENTS, { event: 'state', state }] }),
+    play: async ({ canvasElement }) => {
+      await expect(within(canvasElement).getByTestId('call-state')).toHaveTextContent(
+        new RegExp(`^${label}`),
+      );
+    },
+  };
+}
+
+/** The user is speaking. */
+export const UserSpeaking: Story = inState('user_speaking', "You're speaking");
+/** The turn is being answered. */
+export const Thinking: Story = inState('thinking', 'Thinking');
+/** The talker is speaking. */
+export const Speaking: Story = inState('speaking', 'Speaking');
+/** The user cut the talker off. */
+export const Interrupted: Story = inState('interrupted', 'Interrupted');
+/** The call's connection is being made again. */
+export const Reconnecting: Story = inState('reconnecting', 'Reconnecting');
+/** The call failed. */
+export const Errored: Story = inState('error', 'Error');
+
 /** Settings → Calls → Show call timings: the per-turn latencies, the prepared opening's first audio. */
 export const WithTimings: Story = {
   render: () => panel({}, { showTimings: true }),
@@ -82,9 +117,99 @@ export const WithTimings: Story = {
   },
 };
 
+/** Show on… (WCALL-AREQ9) opened: the user's two other open screens. */
+export const ShowOnTwoScreens: Story = {
+  render: () =>
+    panel(
+      {},
+      {
+        showOn: {
+          targets: async () => [
+            { id: 'tv-1', label: 'Living room TV' },
+            { id: 'desk', label: 'Desk' },
+          ],
+          show: async () => undefined,
+        },
+      },
+    ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('call-show-on'));
+    await expect(await canvas.findAllByTestId('call-show-on-target')).toHaveLength(2);
+  },
+};
+
+/** Show on… opened with no other screen open. */
+export const ShowOnNoOtherScreen: Story = {
+  render: () => panel({}, { showOn: { targets: async () => [], show: async () => undefined } }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('call-show-on'));
+    await expect(await canvas.findByTestId('call-show-on-empty')).toHaveTextContent(
+      'No other screen is open',
+    );
+  },
+};
+
 /** The microphone muted: its state is always shown. */
 export const MicrophoneMuted: Story = {
   render: () => panel({}, { microphone: 'muted' }),
+};
+
+const ENDED = { event: 'ended', reason: 'user_requested' } as const;
+const VERDICT_TEXT =
+  'The question: retry the fes-m13 landing, or hold the branch?\n\nThe decision: hold the branch until the upload test is fixed.\nThe reason: it failed the same way twice.\nFollow-up: the session files the test fix.';
+
+/** After the call (WCALL-AREQ5): the verdict being written. */
+export const VerdictWriting: Story = {
+  render: () => panel({ events: [...STORY_CALL_EVENTS, ENDED] }),
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByTestId('call-verdict-writing')).toHaveTextContent(
+      'Writing the verdict…',
+    );
+  },
+};
+
+/** The verdict to review: Confirm hands it to the Manager, Edit confirms an edited text, Discard relays nothing. */
+export const VerdictToConfirm: Story = {
+  render: () =>
+    panel({
+      events: [
+        ...STORY_CALL_EVENTS,
+        ENDED,
+        { event: 'verdict', n: 1, state: 'to_confirm', text: VERDICT_TEXT, confidence: 'medium' },
+      ],
+    }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByTestId('call-verdict-text')).toHaveTextContent('hold the branch');
+    await userEvent.click(canvas.getByTestId('call-verdict-confirm'));
+    await expect(await canvas.findByTestId('call-verdict-state')).toHaveTextContent('Confirmed');
+  },
+};
+
+/** A low confidence is shown first, and marked. */
+export const VerdictLowConfidence: Story = {
+  render: () =>
+    panel({
+      events: [
+        ...STORY_CALL_EVENTS,
+        ENDED,
+        { event: 'verdict', n: 1, state: 'to_confirm', text: VERDICT_TEXT, confidence: 'low' },
+      ],
+    }),
+};
+
+/** A decision the user delegated: recorded as decided, without Confirm. */
+export const VerdictRecordedAsDecided: Story = {
+  render: () =>
+    panel({
+      events: [
+        ...STORY_CALL_EVENTS,
+        ENDED,
+        { event: 'verdict', n: 1, state: 'delegated', text: VERDICT_TEXT },
+      ],
+    }),
 };
 
 /** Hang up: the call ends, and the panel says why. */

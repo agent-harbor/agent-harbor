@@ -708,7 +708,20 @@ pub(crate) async fn launch_usable_accounts(
 ) -> (Vec<Account>, Vec<(Account, String)>) {
     let mut usable = Vec::new();
     let mut unusable = Vec::new();
+    let now_ms = chrono::Utc::now().timestamp_millis();
     for account in accounts {
+        // MAS-AREQ8: an account whose standing is not `active` (disabled by
+        // the operator, or by an automatic source) is never chosen, as one
+        // whose status is not active is not.
+        let standing = ah_credentials::standing::standing_of(&account);
+        if !standing.is_active() {
+            let reason = format!(
+                "its standing is {}",
+                ah_credentials::standing::describe_standing(&standing, now_ms)
+            );
+            unusable.push((account, reason));
+            continue;
+        }
         if account.status != AccountStatus::Active {
             let reason = if account.status == AccountStatus::Expired {
                 "signed out: its login is marked expired".to_string()
@@ -2753,5 +2766,57 @@ mod tests {
             launch_account_name("gemini:work", AgentSoftware::Acp).unwrap(),
             "work"
         );
+    }
+
+    /// An account whose standing is not `active` (`ah credentials disable`,
+    /// or an automatic source: MAS-AREQ8) is never chosen implicitly, as an
+    /// account whose status is not active is not: step-0 smoke 7
+    /// (2026-12-08) chose an account its organization refuses after the
+    /// operator had disabled it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_account_not_in_good_standing_is_never_chosen_implicitly() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let mut disabled = make_account("disabled", AgentSoftware::Codex, AccountStatus::Active);
+        disabled.standing = Some(ah_credentials::standing::AccountStanding {
+            state: ah_credentials::standing::StandingState::Disabled,
+            detail: "organization refuses subscription access".into(),
+            since_ms: 1_765_152_000_000,
+            source: Some(ah_credentials::standing::StandingSource::Operator),
+            actor: "m4/operator".into(),
+        });
+        write_test_credentials(&config, &disabled).await;
+        registry.add_account(disabled.clone()).await.unwrap();
+        registry.save().await.unwrap();
+        let resolution = AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
+            persisted_affinity: None,
+        };
+        let only_disabled = resolve_account(&config, &resolution).await.unwrap();
+        assert!(
+            matches!(only_disabled, ResolvedCredentials::EnvironmentFallback),
+            "a disabled account was chosen: {only_disabled:?}"
+        );
+        let (usable, unusable) = launch_usable_accounts(&config, vec![disabled]).await;
+        assert!(usable.is_empty());
+        assert!(unusable[0].1.contains("disabled"), "{:?}", unusable[0].1);
+
+        let good = make_account("good", AgentSoftware::Codex, AccountStatus::Active);
+        write_test_credentials(&config, &good).await;
+        registry.add_account(good).await.unwrap();
+        registry.save().await.unwrap();
+        match resolve_account(&config, &resolution).await.unwrap() {
+            ResolvedCredentials::Account(chosen) => assert_eq!(chosen.name, "good"),
+            other => panic!("expected the account in good standing, got {other:?}"),
+        }
     }
 }

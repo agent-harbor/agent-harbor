@@ -593,14 +593,18 @@ const ZCODE_SCENARIO_REPLY: &str = "The code word in notes.txt is marigold.";
 
 /// The real ZCode CLI: `AH_ZCODE_BINARY` when set (the adapter honours it
 /// too), else `zcode` on `PATH` when that answers as the CLI. The ZCode
-/// desktop app installs an Electron launcher under the same name, whose
-/// `--version` does not print a bare CLI version, so a PATH match must prove
-/// itself first.
+/// desktop app installs an Electron launcher under the same name, which opens
+/// the desktop window for any argument, `--version` included
+/// (`specs/3rd-Party-Agents/Zai-ZCode.md` § "Identifying the first-party
+/// agent"). A PATH match is therefore inspected without being run first
+/// (`ah_agents::zcode_probe`), and only then must it prove itself by printing
+/// a bare CLI version.
 fn zcode_cli_binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("AH_ZCODE_BINARY").filter(|path| !path.is_empty()) {
         return Some(PathBuf::from(path));
     }
     let found = which::which("zcode").ok()?;
+    ah_agents::zcode_probe::check_probe_target(&found).ok()?;
     let output = Command::new(&found).arg("--version").reliable_output().ok()?;
     let version = String::from_utf8_lossy(&output.stdout);
     let version = version.trim();

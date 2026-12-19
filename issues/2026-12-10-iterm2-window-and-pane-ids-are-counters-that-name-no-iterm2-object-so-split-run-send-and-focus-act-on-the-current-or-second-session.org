@@ -1,0 +1,91 @@
+#+TITLE: iTerm2 window and pane ids are counters that name no iTerm2 object, so =split_pane=, =run_command=, =send_text= and the focus calls act on the current or the second session of the front tab
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/iterm2.rs (ids, =split_pane=, =run_command=, =send_text=, =focus_window=, =focus_pane=, =current_window=, =current_pane=, =list_windows=, =list_panes=)
+  :spec: =specs/Terminal-Multiplexers/iTerm2.md= § Capabilities Summary (Addressability), § Launching Commands in Each Pane, § Focusing an Existing Task's Pane/Window; =specs/CLI/tui.md= § Multiplexer window references
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  Ids (=crates/ah-mux/src/iterm2.rs@6f500b6726=):
+  - =open_window= returns =iterm2-window-<n>= and =split_pane= =iterm2-pane-<n>=, from per-process
+    counters (:73-85, :100-110). =list_windows= returns =window-<index>=, an index in the front-to-back
+    window order (:193-232, :546-558). =list_panes= returns the constant =["pane-1"]= whatever the
+    window (:560-568). =current_window= returns the window's AppleScript =id= and =current_pane= the
+    session's =unique id= (:490-544). No method takes any of these forms as an address.
+  Targets:
+  - =split_pane= ignores =window=, =target=, =percent= and =opts.env=, splits
+    =current session of current tab of current window= (:349-357), and writes the command to
+    =second session of current tab of current window= (:368-376). That is the new pane only when the
+    split session is the first of its tab; in a tab that already has a side pane, the command is
+    typed into an existing pane.
+  - =run_command= and =send_text= write to ="current session"= when the id starts with
+    =iterm2-window-= or ends in =.0=, and to ="second session"= otherwise, always of the front
+    window's current tab (:397-402, :432-437).
+  - =focus_window= only runs =activate= (:457-471); =focus_pane= selects the current session of
+    window 1 (:473-488).
+  Text:
+  - =send_text= uses =write text=, which ends the text with a newline, and escapes only the double
+    quote (:440-450): a backslash sequence in the text is read by AppleScript, and a text ending in
+    =\= escapes the closing quote, so the script does not compile. =run_command= builds its line the
+    same way, with =cd <cwd>= not quoted (:404-421).
+
+  In production: inside iTerm2, workspace tools with =placement = split= go through the split routine
+  (=crates/ah-tui/src/workspace_tools.rs:541-547,570@6f500b6726=), which calls
+  =split_pane(target: <viewer's session>)= (=crates/ah-tui-multiplexer/src/view_placement.rs:224-231@6f500b6726=).
+  The second tool splits whichever session is current by then and its command goes to the tab's
+  second session, typically the first tool's pane. A multi-agent launch with a split mode splits
+  =split_source= for each further session (=crates/ah-tui-multiplexer/src/session_launcher.rs:613-623@6f500b6726=)
+  and records the counter as the session's pane (:636-645).
+
+  Impact: Under iTerm2 a second split (a second workspace tool, the next session of a multi-agent
+  launch) has its command typed into a pane that is already running something, and no id Agent
+  Harbor stores can address its pane again.
+
+* Expected
+  - =specs/Terminal-Multiplexers/iTerm2.md:16@6f500b6726= "Addressability: current window/session;
+    iterate windows/tabs/sessions"; :18 "AppleScript can =select= sessions and =activate= the app";
+    :59 "Use =write text= on the target session"; :67 find the task's window by its title and
+    =activate= it.
+  - =crates/ah-mux-core/src/lib.rs:227-232@6f500b6726=: =split_pane= splits "the given target pane";
+    "The id names the pane that was opened ... a backend that opened no pane, or cannot tell which pane
+    it opened, returns an error rather than an id that names no pane." :397-400: the id
+    =current_pane= returns "has the form the backend's other operations take and report".
+  - =specs/CLI/tui.md:40-47@6f500b6726=: "a reference resolves to the same pane for as long as the
+    session exists ... A reference that silently re-points sends one session's input to another
+    session's pane".
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:69@6f500b6726= and lib.rs:246:
+    =send_text= sends "literal text to a pane (including newlines)"; iTerm2's =write text= takes a
+    =newline= parameter to leave the newline out.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 330,568p crates/ah-mux/src/iterm2.rs=
+  - =rg -n 'second session|current session|next_(window|pane)_id' crates/ah-mux/src/iterm2.rs=
+
+* Suggested direction
+  Use the session =unique id= as =PaneId= and the window =id= as =WindowId= everywhere (=split=
+  returns the new session; address sessions with =first session of ... whose unique id is "<id>"=),
+  =write text ... newline NO= for =send_text=, and escape backslashes as well as quotes.
+
+* Related
+  - =issues/2026-12-10-iterm2-open-window-sets-no-title-and-ignores-the-init-command-env-profile-and-focus-so-a-new-iterm2-tab-gets-only-a-shell.org=
+  - =issues/2026-12-10-under-kitty-iterm2-windows-terminal-and-tilix-the-split-routine-splits-the-sessions-pane-again-for-every-view.org=
+  - =issues/2026-12-10-tmux-send-text-is-not-literal-key-names-and-leading-dashes-in-the-text-are-parsed-by-send-keys.org=,
+    =issues/2026-12-10-kitty-send-text-and-run-command-are-not-literal-escapes-are-interpreted-and-a-leading-dash-is-parsed-as-an-option.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  With a fake =osascript= that saves its scripts, call =split_pane(None, Some(&"<uuid>".into()),
+  ..., Some("x"))= and =send_text(&"iterm2-pane-3".into(), "a\\b")=: the scripts address =current
+  session ...= / =second session ...= and contain =write text "a\b"=. On a Mac: in a tab with two
+  panes and the right one focused, =split_pane= with a command types the command into the right pane
+  instead of the new one.

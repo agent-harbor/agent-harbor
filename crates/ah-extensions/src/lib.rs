@@ -32,19 +32,23 @@
 #![deny(missing_docs)]
 
 pub mod active_proxy;
+pub mod agent_config_pieces;
 pub mod approved_call;
 pub mod audit;
 pub mod builtin;
 pub mod capability;
 pub mod capability_set;
+pub mod connector_binding;
 pub mod connector_capability;
 pub mod enablement;
 pub mod entitlement;
 pub mod floor;
 pub mod fragment;
 pub mod gate;
+pub mod gate_mcp;
 pub mod gateway_launch;
 pub mod grants;
+pub mod handoff;
 pub mod install;
 pub mod intent_requests;
 pub mod manage;
@@ -62,6 +66,8 @@ pub mod revocation;
 pub mod role;
 pub mod runtime_grant_projection;
 pub mod schema;
+/// An Extension's `[setup]` table and its setup plan's typed operations (VA-I4).
+pub mod setup;
 pub mod site_pack;
 pub mod site_pack_promotion;
 pub mod slots;

@@ -26,8 +26,20 @@
 //! A person running `ah agent start` directly is not involved: the environment
 //! unlock keeps working. Not available on Windows, where a launch that needs these
 //! values fails at the unlock or the entitlement check, with the reason.
+//!
+//! The same channel carries the session's **registration token**
+//! ([`SessionRegistration`]): the single-use token with which the launcher
+//! registers the session's connector record with the REST server that placed the
+//! session, before the agent starts (platform `specs/Third-Party-Web-Integration.md`
+//! § "Department SaaS connector hosts through the out-of-uid broker", rule 5 and
+//! decision 21). Unlike the other values it is taken out of this process's
+//! memory by the one step that spends it ([`take_session_registration`]), and is
+//! handed on only by a process that has not spent it: to a re-run of the launcher
+//! ([`hand_to_rerun`]) or by the recorder to the launcher ([`handed_on`]). A
+//! launch that has spent it hands on nothing, so a later launch of the same
+//! process tree cannot present it again.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +75,40 @@ pub struct LaunchSecrets {
     /// name one of [`SHIELD_ENV_VARS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shield: Vec<(String, String)>,
+    /// The session's registration token, with the session it was minted for
+    /// and the REST server that accepts it ([`SessionRegistration`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_registration: Option<SessionRegistration>,
+}
+
+/// The single-use token a launcher registers its session's connector record
+/// with (platform `specs/Third-Party-Web-Integration.md` § "Department SaaS
+/// connector hosts through the out-of-uid broker", rule 5, decision 21).
+///
+/// The REST server that places the session mints it for that session in that
+/// session's organization and keeps only its hash; it accepts it for one
+/// registration and erases it. It reaches the launcher only through this
+/// module's channel, never the environment, the command line or a file.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRegistration {
+    /// The session the token was minted for.
+    pub session_id: String,
+    /// The base URL of the REST server that minted it (`…/api/v1`), the one
+    /// server that accepts it.
+    pub server_url: String,
+    /// The token itself.
+    pub token: String,
+}
+
+impl std::fmt::Debug for SessionRegistration {
+    /// Names the session and the server, never the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRegistration")
+            .field("session_id", &self.session_id)
+            .field("server_url", &self.server_url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for LaunchSecrets {
@@ -75,6 +121,7 @@ impl std::fmt::Debug for LaunchSecrets {
                 "shield",
                 &self.shield.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
             )
+            .field("session_registration", &self.session_registration)
             .finish()
     }
 }
@@ -115,6 +162,9 @@ impl LaunchSecrets {
                 .platform_token
                 .then(|| non_empty(var("AH_PLATFORM_TOKEN").ok()))
                 .flatten(),
+            // Minted per session by the server's executor, never read from
+            // its environment.
+            session_registration: None,
             shield: if needs.shield {
                 SHIELD_ENV_VARS
                     .iter()
@@ -152,7 +202,10 @@ impl LaunchSecrets {
 
     /// Whether there is nothing to hand over.
     pub fn is_empty(&self) -> bool {
-        self.vault_passphrase.is_none() && self.platform_token.is_none() && self.shield.is_empty()
+        self.vault_passphrase.is_none()
+            && self.platform_token.is_none()
+            && self.shield.is_empty()
+            && self.session_registration.is_none()
     }
 }
 
@@ -171,9 +224,54 @@ pub struct LaunchSecretNeeds {
 
 static HELD: OnceLock<LaunchSecrets> = OnceLock::new();
 
-/// The values this process received, if any.
+/// The registration token this process received and has not spent or handed
+/// on. Kept apart from [`HELD`], which never changes, because spending the
+/// token removes it.
+static REGISTRATION: Mutex<Option<SessionRegistration>> = Mutex::new(None);
+
+/// The values this process received, if any. Never carries the registration
+/// token, which [`take_session_registration`] gives out once.
 pub fn held() -> Option<&'static LaunchSecrets> {
     HELD.get()
+}
+
+fn registration_slot() -> std::sync::MutexGuard<'static, Option<SessionRegistration>> {
+    // The slot holds plain data, so a panic elsewhere cannot leave it torn.
+    REGISTRATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether this process holds a registration token it has not spent or handed
+/// on. Takes nothing.
+pub fn holds_session_registration() -> bool {
+    registration_slot().is_some()
+}
+
+/// Take the registration token out of this process, for the one step that
+/// spends it. Afterwards nothing this process hands on carries it.
+pub fn take_session_registration() -> Option<SessionRegistration> {
+    registration_slot().take()
+}
+
+/// What this process hands to the next process of the launch: everything it
+/// received, with the registration token if it still holds it, which then
+/// leaves this process. `None` when it received nothing.
+pub fn handed_on() -> Option<LaunchSecrets> {
+    let registration = take_session_registration();
+    let mut values = held().cloned();
+    if registration.is_some() {
+        values.get_or_insert_with(LaunchSecrets::default).session_registration = registration;
+    }
+    values
+}
+
+/// Keep `values` as what this process received: the registration token in its
+/// own slot, the rest in [`HELD`].
+#[cfg_attr(not(unix), allow(dead_code))]
+fn hold(mut values: LaunchSecrets) {
+    if let Some(registration) = values.session_registration.take() {
+        *registration_slot() = Some(registration);
+    }
+    let _ = HELD.set(values);
 }
 
 /// Read and close what this process was handed, and remove the variables that
@@ -200,9 +298,7 @@ pub fn take_at_process_start() {
             (None, None) => return,
         };
         match read {
-            Ok(values) => {
-                let _ = HELD.set(values);
-            }
+            Ok(values) => hold(values),
             // Logging is not set up yet this early in `main`, so the failure goes
             // to stderr, through `Write` so that a closed stderr is not a panic
             // (specs/Logging-Guidelines.md, "Before logging is initialized").
@@ -219,15 +315,16 @@ pub fn take_at_process_start() {
 /// Hand what this process holds to a re-run of itself: a launch that relaunches
 /// into a scope, a branch view or another account starts over and reads it again.
 /// Keep what this returns until the command has been spawned, then drop it, so the
-/// read end closes in this process.
+/// read end closes in this process. An unspent registration token goes to the
+/// re-run and leaves this process ([`handed_on`]); a spent one is not handed on.
 #[cfg(unix)]
 pub fn hand_to_rerun(
     command: &mut std::process::Command,
 ) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
-    let Some(values) = held() else {
+    let Some(values) = handed_on() else {
         return Ok(None);
     };
-    let read = open_descriptor(values)?;
+    let read = open_descriptor(&values)?;
     attach_descriptor(command, &read);
     Ok(Some(read))
 }
@@ -241,7 +338,6 @@ mod unix {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -258,7 +354,7 @@ mod unix {
         Ok(payload)
     }
 
-    fn decode(reader: impl Read) -> io::Result<LaunchSecrets> {
+    pub(super) fn decode(reader: impl Read) -> io::Result<LaunchSecrets> {
         let mut payload = Vec::new();
         reader.take(MAX_PAYLOAD_BYTES as u64 + 1).read_to_end(&mut payload)?;
         Ok(serde_json::from_slice(&payload)?)
@@ -332,13 +428,7 @@ mod unix {
     }
 
     pub(super) fn read_socket(path: &Path) -> io::Result<LaunchSecrets> {
-        #[cfg(target_os = "linux")]
-        if let Some(name) = path.to_str().and_then(|path| path.strip_prefix(ABSTRACT)) {
-            use std::os::linux::net::SocketAddrExt;
-            let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-            return decode(UnixStream::connect_addr(&address)?);
-        }
-        decode(UnixStream::connect(path)?)
+        decode(crate::private_socket::connect(path)?)
     }
 
     /// How long a recorder waits for its child to ask.
@@ -351,7 +441,7 @@ mod unix {
     /// value has been taken or the wait ends.
     pub fn serve_once(values: LaunchSecrets) -> io::Result<PathBuf> {
         let payload = encode(&values)?;
-        let (listener, address, directory) = bind_private()?;
+        let (listener, address, directory) = crate::private_socket::bind("agent-harbor-launch")?;
         listener.set_nonblocking(true)?;
         std::thread::Builder::new().name("launch-secrets".into()).spawn(move || {
             let _directory = directory;
@@ -359,7 +449,7 @@ mod unix {
             while Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        if peer_is_this_user(&stream) {
+                        if crate::private_socket::peer_is_this_user(&stream) {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.write_all(&payload);
                             return;
@@ -374,65 +464,6 @@ mod unix {
         })?;
         Ok(address)
     }
-
-    /// The prefix that marks an abstract socket's address in [`SOCKET_ENV`].
-    #[cfg(target_os = "linux")]
-    const ABSTRACT: &str = "@";
-
-    #[cfg(target_os = "linux")]
-    fn bind_private() -> io::Result<(UnixListener, PathBuf, Option<tempfile::TempDir>)> {
-        use std::os::linux::net::SocketAddrExt;
-        let mut name = [0u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut name)?;
-        let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
-        let name = format!("agent-harbor-launch-{name}");
-        let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-        let listener = UnixListener::bind_addr(&address)?;
-        Ok((listener, PathBuf::from(format!("{ABSTRACT}{name}")), None))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn bind_private() -> io::Result<(UnixListener, PathBuf, Option<tempfile::TempDir>)> {
-        // A socket's path is short, and a private $TMPDIR can be long.
-        let base = Some(std::env::temp_dir())
-            .filter(|dir| dir.as_os_str().len() < 60)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let directory = tempfile::Builder::new().prefix("ahls").tempdir_in(base)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
-        let path = directory.path().join("s");
-        let listener = UnixListener::bind(&path)?;
-        Ok((listener, path, Some(directory)))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
-        let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: a connected socket and an out-buffer of the size given.
-        let answer = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut peer).cast(),
-                &mut size,
-            )
-        };
-        (answer == 0).then_some(peer.uid)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
-        let (mut uid, mut gid) = (0, 0);
-        // SAFETY: a connected socket and two valid out-pointers.
-        (unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
-    }
-
-    fn peer_is_this_user(stream: &UnixStream) -> bool {
-        // SAFETY: always succeeds.
-        peer_uid(stream) == Some(unsafe { libc::geteuid() })
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -446,6 +477,7 @@ mod tests {
             vault_passphrase: Some("p".into()),
             platform_token: Some("t".into()),
             shield: vec![("AH_SHIELD_SECRET".into(), "s\u{1f}s2".into())],
+            session_registration: None,
         }
     }
 
@@ -609,6 +641,69 @@ mod tests {
         );
         let values = unix::read_socket(&path).expect("still served to this user");
         assert_eq!(values.platform_token.as_deref(), Some("t"));
+    }
+
+    fn registration() -> SessionRegistration {
+        SessionRegistration {
+            session_id: "session-1".into(),
+            server_url: "http://127.0.0.1:1/api/v1".into(),
+            token: "registration-token-value".into(),
+        }
+    }
+
+    /// The registration token is given out once: the spending step takes it,
+    /// and a process that spent it hands on everything else but not the token.
+    /// A process that has not spent it hands it on once and keeps no copy.
+    /// Runs in a process of its own (nextest), so the statics are this test's.
+    #[test]
+    #[serial_test::serial]
+    fn the_registration_token_is_given_out_once() {
+        hold(LaunchSecrets {
+            platform_token: Some("t".into()),
+            session_registration: Some(registration()),
+            ..Default::default()
+        });
+        assert!(
+            held().is_some_and(|held| held.session_registration.is_none()),
+            "the token is never in the values every reader sees"
+        );
+        assert!(holds_session_registration());
+        let handed = handed_on().expect("values to hand on");
+        assert_eq!(handed.session_registration, Some(registration()));
+        assert_eq!(handed.platform_token.as_deref(), Some("t"));
+        assert!(
+            !holds_session_registration(),
+            "handed on, so no longer held"
+        );
+        let again = handed_on().expect("the other values are still handed on");
+        assert_eq!(again.session_registration, None, "handed on once");
+        assert_eq!(take_session_registration(), None);
+    }
+
+    /// A pipe carrying only a registration token is a launch that needs
+    /// something: the payload round-trips through a real descriptor.
+    #[test]
+    fn a_registration_alone_is_handed_over() {
+        let values = LaunchSecrets {
+            session_registration: Some(registration()),
+            ..Default::default()
+        };
+        assert!(!values.is_empty());
+        let read = open_descriptor(&values).unwrap();
+        let mut file = std::fs::File::from(read);
+        let decoded = unix::decode(&mut file).unwrap();
+        assert_eq!(decoded.session_registration, Some(registration()));
+    }
+
+    #[test]
+    fn the_debug_form_says_nothing_of_the_registration_token() {
+        let values = LaunchSecrets {
+            session_registration: Some(registration()),
+            ..Default::default()
+        };
+        let shown = format!("{values:?}");
+        assert!(!shown.contains("registration-token-value"), "{shown}");
+        assert!(shown.contains("session-1"), "{shown}");
     }
 
     #[test]

@@ -1,0 +1,40 @@
+#+TITLE: Local-Mode's CLI examples use ah list and ah session status, which do not exist
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Local-Mode.md= § 4, =crates/ah-cli/src/lib.rs= (=Commands=), =crates/ah-cli/src/session_cmd.rs= (=SessionCommands=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =Commands= (crates/ah-cli/src/lib.rs:466@0abed1535a) has no =List= variant and no =list=
+  alias. =SessionCommands= (crates/ah-cli/src/session_cmd.rs:41@0abed1535a) has =list=, =show=,
+  =get=, =watch=, =logs= and others, but no =status=. (=ah agent replay=, the fourth example,
+  exists.)
+
+* Expected
+
+  specs/Local-Mode.md@0abed1535a, § 4 CLI Interaction in Local Mode: :135 "ah list" ("List
+  tasks managed by the local daemon") and :138 "ah session status <session-id>". Proposed:
+  =ah session list= and =ah session show <session-id>=.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: run each of the four § 4 examples and expect
+  each to be accepted by the CLI. By reading, =ah list= and =ah session status x= both end in
+  a clap "unrecognized subcommand" error today. Control: =ah agent replay= and the proposed
+  =ah session list= / =ah session show <session-id>= parse today. The fix is to the spec
+  text, so the run is a one-off check, not a kept test.

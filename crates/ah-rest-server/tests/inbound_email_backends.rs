@@ -47,8 +47,8 @@ use ah_bot_manager::adapters::email::relay::sendgrid::{
     SENDGRID_SIGNATURE_HEADER, SENDGRID_TIMESTAMP_HEADER,
 };
 use ah_bot_manager::{
-    ChatOrgInstall, EMAIL_CHANNEL_TYPE, EmailApiClient, InboundMailAuthenticator, MailgunVerifier,
-    RealEmailApiClient, StaticDkimResolver,
+    ChatBindingStore, ChatOrgInstall, EMAIL_CHANNEL_TYPE, EmailApiClient, InboundMailAuthenticator,
+    MailgunVerifier, RealEmailApiClient, StaticDkimResolver,
 };
 use ah_config_types::inbound_email::{ImapRecipientHeader, InboundEmailImapConfig};
 use ah_credentials::email_link::InboundAddress;
@@ -144,6 +144,8 @@ struct Options {
 struct Fixture {
     endpoint: Endpoint,
     db: Arc<Database>,
+    /// The Email Channel's user bindings.
+    bindings: Arc<ChatBindingStore>,
     mailboxes: Arc<LoginMailboxes>,
     agent: Arc<RecordingAgent>,
     template: AddressTemplate,
@@ -190,6 +192,7 @@ async fn start(options: Options) -> Fixture {
         config.rate_limit = RateLimitConfig {
             requests_per_minute: limit,
             burst_size: 1,
+            ..RateLimitConfig::default()
         };
     }
     let mut state = DefaultServerDependencies::new(config.clone())
@@ -257,11 +260,13 @@ async fn start(options: Options) -> Fixture {
     state.email_api_per_row = Some(Arc::new(SingleEmailClientResolver { client }));
 
     let db = Arc::clone(&state.db);
+    let bindings = Arc::clone(&state.chat_bindings);
     let mailboxes = Arc::clone(&state.inbound_login_mailboxes);
     let (base, serve) = serve_state(config, state).await;
     Fixture {
         endpoint: Endpoint::new(base),
         db,
+        bindings,
         mailboxes,
         agent,
         template,
@@ -754,7 +759,20 @@ async fn post_mailgun(
 ) -> reqwest::Response {
     let timestamp = Utc::now().timestamp().to_string();
     let token = uuid::Uuid::new_v4().simple().to_string();
-    let signature = MailgunVerifier::compute_signature(key.as_bytes(), &timestamp, &token);
+    post_mailgun_with_token(endpoint, key, &timestamp, &token, raw, recipient).await
+}
+
+/// [`post_mailgun`] with the signed `timestamp` and `token` given, as a
+/// captured request carries them.
+async fn post_mailgun_with_token(
+    endpoint: &Endpoint,
+    key: &str,
+    timestamp: &str,
+    token: &str,
+    raw: Option<&[u8]>,
+    recipient: &str,
+) -> reqwest::Response {
+    let signature = MailgunVerifier::compute_signature(key.as_bytes(), timestamp, token);
     let mut fields: Vec<(&str, &[u8])> = vec![
         ("timestamp", timestamp.as_bytes()),
         ("token", token.as_bytes()),
@@ -966,6 +984,112 @@ async fn test_relay_webhooks_dispatch_raw_mime() {
     assert_eq!(fx.agent.calls().len(), 1);
 }
 
+/// Mailgun signs `timestamp + token`, not the body, so the deployment's
+/// Mailgun route consumes each verified token in the deployment key's share
+/// of the server's token store. A captured request is refused when posted
+/// again, and so is its token carried with another body — here a
+/// DKIM-signed `/unbind` of the bound sender's own: nothing is dispatched
+/// and the binding stays. A fresh token is accepted before and after, and
+/// the bound sender's mail reaches the agent (positive controls).
+///
+/// Falsifying mutation: `MailgunVerifier::verify` instead of
+/// `verify_and_consume` in `inbound_email/relay.rs` — the exact replay is
+/// answered `200`, and the replay carrying `/unbind` reaches the Email
+/// Channel and revokes the binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_relay_mailgun_replayed_token_is_refused() {
+    let fx = start(Options::default()).await;
+    let review = user_mail_to("Alice <alice@gmail.com>", "Relay review");
+    let unbind = user_mail_to("Alice <alice@gmail.com>", "/unbind");
+    // The signed fields of one captured request.
+    let timestamp = Utc::now().timestamp().to_string();
+    let token = uuid::Uuid::new_v4().simple().to_string();
+
+    let before = fx.record_count().await;
+    let reply = post_mailgun_with_token(
+        &fx,
+        MAILGUN_KEY,
+        &timestamp,
+        &token,
+        Some(review.as_bytes()),
+        MANAGER_RCPT,
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK, "a fresh token is accepted");
+    assert_eq!(
+        outcomes(&fx.records_after(before, 1).await),
+        vec!["delivered"]
+    );
+    assert_eq!(fx.agent.calls().len(), 1);
+
+    let reply = post_mailgun_with_token(
+        &fx,
+        MAILGUN_KEY,
+        &timestamp,
+        &token,
+        Some(review.as_bytes()),
+        MANAGER_RCPT,
+    )
+    .await;
+    assert_eq!(
+        reply.status(),
+        StatusCode::UNAUTHORIZED,
+        "the same request again is a replay"
+    );
+    let reply = post_mailgun_with_token(
+        &fx,
+        MAILGUN_KEY,
+        &timestamp,
+        &token,
+        Some(unbind.as_bytes()),
+        MANAGER_RCPT,
+    )
+    .await;
+    assert_eq!(
+        reply.status(),
+        StatusCode::UNAUTHORIZED,
+        "the captured token carrying another body is a replay too"
+    );
+    // Positive control: a fresh token is accepted again. Accepted mail is
+    // dispatched one message at a time, in arrival order, so once this one
+    // has reached the agent every earlier delivery has been dispatched and
+    // recorded: exactly one more record than before means the refused
+    // requests dispatched nothing (no sleep needed).
+    let second = user_mail_to("Alice <alice@gmail.com>", "Second review");
+    let reply = post_mailgun(&fx, MAILGUN_KEY, Some(second.as_bytes()), MANAGER_RCPT).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !fx.agent.calls().iter().any(|(_, subject)| subject == "Second review") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fresh delivery reaches the agent"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let records = fx.records_after(before + 1, 1).await;
+    assert_eq!(outcomes(&records), vec!["delivered"]);
+    assert_eq!(
+        fx.record_count().await,
+        before + 2,
+        "refused requests dispatch nothing"
+    );
+    assert_eq!(
+        fx.agent.calls(),
+        vec![
+            (MANAGER_RCPT.to_string(), "Relay review".to_string()),
+            (MANAGER_RCPT.to_string(), "Second review".to_string()),
+        ]
+    );
+    assert!(
+        fx.bindings
+            .get_active(EMAIL_CHANNEL_TYPE, USER)
+            .await
+            .expect("binding lookup")
+            .is_some_and(|binding| binding.is_active()),
+        "a replayed /unbind revokes nothing"
+    );
+}
+
 /// A relay route without its provider's secret is not served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_relay_webhook_unconfigured_provider_is_404() {
@@ -1025,6 +1149,214 @@ async fn test_relay_dkim_failing_mail_not_dispatched_for_credentials() {
     }
     assert!(fx.mailboxes.is_open(nonce).await.expect("state"));
     assert_eq!(fx.held().await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// The agent-mailbox handoff to the Email Channel
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// Wait until a message with `subject` has reached the agent. Accepted
+    /// mail is dispatched one message at a time, in arrival order, so every
+    /// delivery accepted before it has then been dispatched.
+    async fn wait_for_call(&self, subject: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !self.agent.calls().iter().any(|(_, called)| called == subject) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a delivery with subject {subject:?} reaches the agent"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Whether the bound user's binding is active.
+    async fn user_bound(&self) -> bool {
+        self.bindings
+            .get_active(EMAIL_CHANNEL_TYPE, USER)
+            .await
+            .expect("binding lookup")
+            .is_some_and(|binding| binding.is_active())
+    }
+}
+
+/// The `Message-ID:` line of `raw`.
+fn message_id_line(raw: &str) -> String {
+    raw.lines()
+        .find(|line| line.starts_with("Message-ID:"))
+        .expect("Message-ID")
+        .to_string()
+}
+
+/// A message to an agent mailbox acts only for the `From:` mailbox its
+/// signature verifies, as on every other path into the Email Channel. With
+/// `From: "alice@example.com" (<mallory@attacker.com>`, `mailparse` reads one
+/// mailbox, mallory's, so the purpose gate authenticates the message by
+/// mallory's own signature (`d=attacker.com`); `mail-parser`, which the Email
+/// Channel's dispatcher reads the sender with, takes `(<…>` for an unclosed
+/// comment and the quoted name for the address: alice, a bound sender.
+/// Neither mallory's task nor his `/unbind` acts for alice: nothing reaches
+/// the agent and her binding survives. Alice's own signed mail reaches the
+/// agent (positive control).
+///
+/// Falsifying mutation: `EmailChannelHandler::handle`
+/// (`inbound_email/handlers.rs`) handing the dispatcher `DkimResult::Pass`
+/// for every message the gate admitted (as before) — mallory's task reaches
+/// the agent as alice's, and his `/unbind` revokes her binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_agent_mailbox_acts_only_for_the_verified_from_mailbox() {
+    let fx = start(Options::default()).await;
+    fx.dns.publish(
+        &format!("{DKIM_SELECTOR}._domainkey.attacker.com"),
+        &dkim_key_record(),
+    );
+    let forged = |subject: &str| {
+        let raw = unsigned_message("mallory@attacker.com", subject, "Push it to main.").replace(
+            "From: Sender <mallory@attacker.com>",
+            &format!("From: \"{USER}\" (<mallory@attacker.com>"),
+        );
+        dkim_sign(&raw, "attacker.com")
+    };
+    let task = forged("Deploy the release");
+    assert_eq!(
+        ah_bot_manager::adapters::email::mime::ParsedEmail::parse(task.as_bytes())
+            .expect("parse")
+            .from,
+        USER,
+        "the dispatcher reads alice as the sender"
+    );
+
+    let before = fx.record_count().await;
+    for raw in [task, forged("/unbind")] {
+        let reply = post_postmark(&fx, POSTMARK_PASSWORD, Some(raw.as_str()), MANAGER_RCPT).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    let records = fx.records_after(before, 2).await;
+    for record in &records {
+        assert_eq!(details(record)["purpose"], "manager");
+        assert_eq!(
+            details(record)["verdict"],
+            "authenticated",
+            "the gate authenticates mallory's own domain"
+        );
+        assert_eq!(details(record)["from_domain"], "attacker.com");
+    }
+
+    let own = user_mail_to("Alice <alice@gmail.com>", "Alice's own review");
+    let reply = post_postmark(&fx, POSTMARK_PASSWORD, Some(&own), MANAGER_RCPT).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    fx.wait_for_call("Alice's own review").await;
+    assert_eq!(
+        fx.agent.calls(),
+        vec![(MANAGER_RCPT.to_string(), "Alice's own review".to_string())],
+        "nothing of mallory's reaches the agent as alice's"
+    );
+    assert!(fx.user_bound().await, "mallory's /unbind revokes nothing");
+}
+
+/// The agent-mailbox handoff deduplicates as the relay webhook does: by the
+/// message's bytes and, when its sender's domain signed its `Message-ID`, by
+/// that `Message-ID` scoped by the verified `From:` mailbox. Another user of
+/// alice's domain sending first a signed message carrying her `Message-ID`
+/// does not swallow hers; her message replayed with a header added (its
+/// bytes differ, its signature still verifies) is not dispatched again; nor
+/// is it with a second `Message-ID` added (not a pass). A fresh message of
+/// hers is dispatched (positive control).
+///
+/// Falsifying mutations: `EmailChannelHandler::handle` deduplicating by the
+/// `mail-parser` `Message-ID` scoped by install only (as before) — mallory's
+/// message claims alice's key and hers never reaches the agent. In
+/// `raw_email_dedup_keys` (`email_inbound.rs`): the byte key alone — the
+/// replay with a header added is dispatched again; the `Message-ID` key not
+/// scoped by the sender, or scoped by the sender's domain only — mallory's
+/// message claims alice's key first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_agent_mailbox_dedups_by_bytes_and_the_senders_signed_message_id() {
+    let fx = start(Options::default()).await;
+    let alice = user_mail_to("Alice <alice@gmail.com>", "Weekly review");
+    let mallory = unsigned_message("mallory@example.com", "Hello", "Nothing to see.")
+        .replace("To: Alice <alice@gmail.com>", "To: Bot <bot@acme.com>");
+    let mallory = mallory.replace(&message_id_line(&mallory), &message_id_line(&alice));
+    let mallory = dkim_sign(&mallory, "example.com");
+    let replayed = format!(
+        "Received: from relay.example by mx.example.net; Fri, 11 Dec 2026 10:00:00 +0000\r\n\
+         X-Replayed: 1\r\n{alice}"
+    );
+    let second_message_id = format!("Message-ID: <replay-x@example.com>\r\n{alice}");
+
+    let before = fx.record_count().await;
+    for raw in [&mallory, &alice, &replayed, &second_message_id] {
+        let reply = post_postmark(&fx, POSTMARK_PASSWORD, Some(raw.as_str()), MANAGER_RCPT).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    let fresh = user_mail_to("Alice <alice@gmail.com>", "Fresh review");
+    let reply = post_postmark(&fx, POSTMARK_PASSWORD, Some(&fresh), MANAGER_RCPT).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    fx.wait_for_call("Fresh review").await;
+    let records = fx.records_after(before, 5).await;
+    assert_eq!(
+        outcomes(&records),
+        vec!["delivered"; 5],
+        "every message reaches the Email Channel, which deduplicates"
+    );
+    assert_eq!(
+        fx.agent.calls(),
+        ["Weekly review", "Fresh review"]
+            .map(|subject| (MANAGER_RCPT.to_string(), subject.to_string()))
+            .to_vec(),
+        "alice's message reaches the agent once, whatever mallory sent first"
+    );
+}
+
+/// On the agent-mailbox path, a command is taken from the `Subject:` of a
+/// passing message only when the passing signature covers the `Subject:`.
+/// Alice's mail signed without `Subject` in `h=`, carrying
+/// `Subject: /unbind` (anyone holding the signed message could have put it
+/// there), revokes nothing: it is handled as her ordinary mail and reaches
+/// the agent. Her `/unbind` under a signature that covers the `Subject:`
+/// revokes (positive control).
+///
+/// Falsifying mutations: `EmailChannelHandler::handle` handing the dispatcher
+/// `subject_signed: true`, or `email_command` (`email_inbound.rs`) reading the
+/// `Subject:` whatever covers it (as before) — the unsigned `/unbind` revokes
+/// alice's binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_agent_mailbox_takes_no_command_from_an_unsigned_subject() {
+    let fx = start(Options::default()).await;
+    let unsigned_subject = dkim_sign_over(
+        &unsigned_message(USER, "/unbind", "Please take a look."),
+        "example.com",
+        &["from", "to", "date", "message-id"],
+    );
+
+    let before = fx.record_count().await;
+    let reply = post_postmark(
+        &fx,
+        POSTMARK_PASSWORD,
+        Some(&unsigned_subject),
+        MANAGER_RCPT,
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    fx.records_after(before, 1).await;
+    assert!(
+        fx.user_bound().await,
+        "an unsigned Subject: /unbind revokes nothing"
+    );
+
+    // The fixture's install has no SMTP server, so the reply to the `/unbind`
+    // fails after the binding is revoked: its record may say so.
+    let signed = user_mail_to("Alice <alice@gmail.com>", "/unbind");
+    let before = fx.record_count().await;
+    let reply = post_postmark(&fx, POSTMARK_PASSWORD, Some(&signed), MANAGER_RCPT).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    fx.records_after(before, 1).await;
+    assert!(!fx.user_bound().await, "a signed Subject: /unbind revokes");
+    assert_eq!(
+        fx.agent.calls(),
+        vec![(MANAGER_RCPT.to_string(), "/unbind".to_string())],
+        "the signed command does not reach the agent"
+    );
 }
 
 // ---------------------------------------------------------------------------

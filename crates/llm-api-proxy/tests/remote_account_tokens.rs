@@ -549,6 +549,7 @@ async fn a_usage_record_posted_again_is_counted_once() {
     let hub = UsageHub::start("msg_tokens_a").await;
     let service_file = work.path().join("service-token");
     std::fs::write(&service_file, format!("{SERVICE_TOKEN}\n")).expect("write service token");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&service_file, std::fs::Permissions::from_mode(0o600))

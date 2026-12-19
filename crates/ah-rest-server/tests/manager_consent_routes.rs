@@ -59,7 +59,9 @@ impl Route {
     fn kind(self) -> ActKind {
         match self {
             Route::Prompt | Route::Input => ActKind::Prompt,
-            Route::Answer | Route::TaskAnswer => ActKind::AnswerQuestion,
+            // The answer routes raise a fresh feedback request the session
+            // is not held on: an async one, answered under `feedback` (q7).
+            Route::Answer | Route::TaskAnswer => ActKind::AnswerFeedback,
             Route::Permission => ActKind::DecidePermission,
         }
     }
@@ -260,8 +262,10 @@ fn a_manager_jwt_is_refused_on_a_session_without_auto_answer() {
 }
 
 /// A Manager acts only within the target's consent: a target that consents to
-/// `questions` takes an answer and refuses a permission decision (and a bare
-/// prompt is allowed: it consented to something); `all` allows everything.
+/// `feedback` takes an answer to the async feedback request it sent, one that
+/// consents to `questions` refuses it (q7), a target that consents to
+/// `permissions` takes a permission decision, a bare prompt is allowed to any
+/// target that consented to something, and `all` allows everything.
 ///
 /// Mutation: drop the consent check and this goes red.
 #[test]
@@ -274,6 +278,7 @@ fn a_manager_jwt_acts_only_within_the_targets_consent() {
         for (consent, label) in [
             (&["questions"][..], "questions"),
             (&["permissions"][..], "permissions"),
+            (&["feedback"][..], "feedback"),
             (&["all"][..], "all"),
         ] {
             let target = target(&hub, ORG_A, Some(consent)).await;
@@ -282,6 +287,7 @@ fn a_manager_jwt_acts_only_within_the_targets_consent() {
                     ActKind::Prompt => true,
                     ActKind::AnswerQuestion => label == "questions" || label == "all",
                     ActKind::DecidePermission => label == "permissions" || label == "all",
+                    ActKind::AnswerFeedback => label == "feedback" || label == "all",
                 };
                 let (status, body) = act(&hub, ORG_A, &target, route, &token).await;
                 if want {
@@ -572,11 +578,17 @@ fn the_consent_rule_pins_the_managers_own_boundary() {
             boundary.allow_answer_permission,
             "{set:?}"
         );
+        assert_eq!(
+            consent_permits(Some(&block), ActKind::AnswerFeedback),
+            boundary.allow_async_feedback,
+            "{set:?}"
+        );
     }
     for kind in [
         ActKind::Prompt,
         ActKind::AnswerQuestion,
         ActKind::DecidePermission,
+        ActKind::AnswerFeedback,
     ] {
         assert!(!consent_permits(None, kind), "no block, {kind:?}");
         let empty = ManagerRequest::default();
@@ -612,7 +624,10 @@ fn the_inbox_answer_and_approve_routes_need_the_matching_consent() {
         for (consent, answer_ok, approve_ok) in [
             (None, false, false),
             (Some(&["none"][..]), false, false),
-            (Some(&["questions"][..]), true, false),
+            // The answer route answers an async feedback request here, which
+            // `feedback` covers and `questions` alone does not (q7).
+            (Some(&["questions"][..]), false, false),
+            (Some(&["feedback"][..]), true, false),
             (Some(&["permissions"][..]), false, true),
             (Some(&["all"][..]), true, true),
         ] {
@@ -672,7 +687,6 @@ fn approval_request_decisions_stay_denied_to_a_manager_token() {
             "/proposals/p-1/approve".to_string(),
             "/conversation-dispatches/d-1/approve".to_string(),
             "/conversation-dispatches/d-1/reject".to_string(),
-            "/inbox/items/item-1/claim".to_string(),
             format!("/sessions/{session}/suggestions/s-1/approve"),
         ];
         let body = json!({ "decision": "approve", "claimant": "manager" });
@@ -840,6 +854,857 @@ fn inbox_answer_and_approve_on_real_inbox_items_follow_the_targets_consent() {
                 format!("{name} on B's session is {status}: {response}")
             });
         }
+        f.finish();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A Manager session's own claim (`specs/REST-Service/API.md` § Claim an inbox
+// item, "A Manager session's own claim"; the issue
+// `issues/2026-12-06-a-manager-session-cannot-claim-an-inbox-item-with-its-own-credential.org`).
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/inbox/items/{item}/claim` with `authorization` (a full
+/// header value), and `body` when given (no body at all otherwise).
+async fn claim_with(
+    hub: &Hub,
+    authorization: &str,
+    item: &str,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let mut request = hub
+        .client
+        .post(hub.url(&format!("/inbox/items/{item}/claim")))
+        .header(reqwest::header::AUTHORIZATION, authorization);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    answer_of(request).await
+}
+
+/// `DELETE /api/v1/inbox/items/{item}/claim` with `authorization`, naming
+/// `claimant` in the query when given.
+async fn release_with(
+    hub: &Hub,
+    authorization: &str,
+    item: &str,
+    claimant: Option<&str>,
+) -> (u16, Value) {
+    let mut request = hub
+        .client
+        .delete(hub.url(&format!("/inbox/items/{item}/claim")))
+        .header(reqwest::header::AUTHORIZATION, authorization);
+    if let Some(claimant) = claimant {
+        request = request.query(&[("claimant", claimant)]);
+    }
+    answer_of(request).await
+}
+
+async fn answer_of(request: reqwest::RequestBuilder) -> (u16, Value) {
+    let response = request.send().await.expect("the hub answers");
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+fn bearer_header(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+/// The claim the hub holds on `item` now: its claimant and expiry.
+fn hub_holder(hub: &Hub, item: &str) -> Option<(String, u64)> {
+    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("positive time");
+    hub.server_config
+        .as_ref()
+        .expect("an in-process hub")
+        .inbox_claims
+        .holder(item, now)
+        .map(|claim| (claim.claimant, claim.expires_at_ms))
+}
+
+/// Two distinct Manager sessions of `org`: one conversation each.
+async fn two_manager_sessions(hub: &Hub, org: &str) -> (String, String) {
+    hub.start_conversation(org, "the first question for the Manager").await;
+    hub.start_conversation(org, "the second question for the Manager").await;
+    let sessions = hub.manager_sessions_within(org, 2, DUE).await;
+    let ids: Vec<String> = sessions
+        .iter()
+        .filter_map(|session| session["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        ids.len() >= 2,
+        "premise: two conversations give {org} two Manager sessions: {ids:?}"
+    );
+    (ids[0].clone(), ids[1].clone())
+}
+
+/// A session of `org` consenting to `consent`, parked on a question (`gate`
+/// false) or a permission gate (`gate` true): its session and its item's id,
+/// as the hub's real inbox lists it.
+async fn parked_item(
+    hub: &Hub,
+    org: &str,
+    token: &str,
+    consent: Option<&[&str]>,
+    gate: bool,
+) -> (String, String) {
+    let target = target(hub, org, consent).await;
+    park(hub, &target.session, gate).await;
+    let kind = if gate {
+        "permission_gate"
+    } else {
+        "blocked_question"
+    };
+    let item = inbox_item_of(hub, token, &target.session, kind).await;
+    (
+        target.session,
+        item["id"].as_str().expect("the item's id").to_string(),
+    )
+}
+
+/// Issue test 1. A Manager session claims a consented item with its own
+/// token and no claimant: the claim is recorded under its session id. A
+/// second Manager session's token is then refused `409` naming the first;
+/// the first renews (`200`, naming itself in the body this time) and
+/// releases (`204`, no query), and the item is free again. A claim with no
+/// body at all is the same claim.
+///
+/// Mutation: drop the routes from `MANAGER_TOKEN_ALLOWLIST` and every
+/// Manager call here is the rule's `403`.
+#[test]
+fn a_manager_session_claims_renews_and_releases_under_its_own_id() {
+    run_large("manager-own-claim", || async {
+        let hub = hub().await;
+        let (first, second) = two_manager_sessions(&hub, ORG_A).await;
+        let first_token = bearer_header(&manager_token(ORG_A, &first));
+        let second_token = bearer_header(&manager_token(ORG_A, &second));
+        let (_, item) = parked_item(
+            &hub,
+            ORG_A,
+            &manager_token(ORG_A, &first),
+            Some(&["questions"]),
+            false,
+        )
+        .await;
+        let mut f = Findings::default();
+
+        let (status, body) = claim_with(&hub, &first_token, &item, Some(&json!({}))).await;
+        f.check(status == 200 && body["claimant"] == first.as_str(), || {
+            format!("the first Manager's claim is {status}, wanted 200 under {first}: {body}")
+        });
+        f.check(
+            hub_holder(&hub, &item).map(|(claimant, _)| claimant) == Some(first.clone()),
+            || format!("the hub holds {:?}, not {first}", hub_holder(&hub, &item)),
+        );
+
+        let (status, body) = claim_with(&hub, &second_token, &item, Some(&json!({}))).await;
+        f.check(status == 409 && body["claimant"] == first.as_str(), || {
+            format!("the second Manager's claim is {status}, wanted 409 naming {first}: {body}")
+        });
+
+        let (status, body) = claim_with(
+            &hub,
+            &first_token,
+            &item,
+            Some(&json!({ "claimant": first })),
+        )
+        .await;
+        f.check(status == 200 && body["claimant"] == first.as_str(), || {
+            format!("the first Manager's renewal is {status}: {body}")
+        });
+
+        let (status, body) = release_with(&hub, &first_token, &item, None).await;
+        f.check(status == 204, || {
+            format!("the first Manager's release is {status}: {body}")
+        });
+        f.check(hub_holder(&hub, &item).is_none(), || {
+            format!("the release left {:?}", hub_holder(&hub, &item))
+        });
+
+        // No body at all, released naming itself in the query.
+        let (status, body) = claim_with(&hub, &second_token, &item, None).await;
+        f.check(status == 200 && body["claimant"] == second.as_str(), || {
+            format!("a bodiless claim is {status}, wanted 200 under {second}: {body}")
+        });
+        let (status, body) = release_with(&hub, &second_token, &item, Some(&second)).await;
+        f.check(status == 204 && hub_holder(&hub, &item).is_none(), || {
+            format!(
+                "a release naming itself is {status} ({body}), holder {:?}",
+                hub_holder(&hub, &item)
+            )
+        });
+        f.finish();
+    });
+}
+
+/// Issue test 2. A Manager token never claims, renews or releases as anyone
+/// else: a body or query claimant naming an `evaluation-scheduler:` key or
+/// another session is refused `403`, on claim and on release, and the held
+/// claim is unchanged (same holder, same expiry).
+///
+/// Mutation: take the body's claimant instead of the token's session id and
+/// this goes red.
+#[test]
+fn a_manager_token_cannot_claim_or_release_as_another_claimant() {
+    run_large("manager-own-claim-claimant", || async {
+        let hub = hub().await;
+        let (first, second) = two_manager_sessions(&hub, ORG_A).await;
+        let first_token = bearer_header(&manager_token(ORG_A, &first));
+        let second_token = bearer_header(&manager_token(ORG_A, &second));
+        let (_, item) = parked_item(
+            &hub,
+            ORG_A,
+            &manager_token(ORG_A, &first),
+            Some(&["all"]),
+            false,
+        )
+        .await;
+        let mut f = Findings::default();
+        let (status, body) = claim_with(&hub, &first_token, &item, None).await;
+        assert_eq!(status, 200, "premise: the first Manager claims: {body}");
+        let held = hub_holder(&hub, &item);
+        let scheduler = "evaluation-scheduler:3b1f";
+
+        for (who, token, claimant) in [
+            ("the first", &first_token, scheduler),
+            ("the first", &first_token, second.as_str()),
+            ("the second", &second_token, scheduler),
+            ("the second", &second_token, first.as_str()),
+        ] {
+            let (status, body) =
+                claim_with(&hub, token, &item, Some(&json!({ "claimant": claimant }))).await;
+            f.check(status == 403, || {
+                format!("{who} Manager claiming as {claimant} is {status}, not 403: {body}")
+            });
+            let (status, body) = release_with(&hub, token, &item, Some(claimant)).await;
+            f.check(status == 403, || {
+                format!("{who} Manager releasing as {claimant} is {status}, not 403: {body}")
+            });
+            f.check(hub_holder(&hub, &item) == held, || {
+                format!(
+                    "{who} Manager as {claimant} changed the claim: {held:?} -> {:?}",
+                    hub_holder(&hub, &item)
+                )
+            });
+        }
+
+        // The second Manager releasing under its own id (no claimant) frees
+        // nothing it does not hold: `204`, the first's claim unchanged.
+        let (status, body) = release_with(&hub, &second_token, &item, None).await;
+        f.check(status == 204 && hub_holder(&hub, &item) == held, || {
+            format!(
+                "the second Manager's own release is {status} ({body}): {held:?} -> {:?}",
+                hub_holder(&hub, &item)
+            )
+        });
+
+        // Another tenant's Manager does not see the item: its claim is `404`,
+        // its release a no-op `204`, and the claim is unchanged.
+        let other = manager_session_of(&hub, ORG_B).await;
+        let other_token = bearer_header(&manager_token(ORG_B, &other));
+        let (status, body) = claim_with(&hub, &other_token, &item, None).await;
+        f.check(status == 404, || {
+            format!("another tenant's Manager claiming is {status}, not 404: {body}")
+        });
+        let (status, body) = release_with(&hub, &other_token, &item, None).await;
+        f.check(status == 204 && hub_holder(&hub, &item) == held, || {
+            format!(
+                "another tenant's Manager releasing is {status} ({body}): {held:?} -> {:?}",
+                hub_holder(&hub, &item)
+            )
+        });
+        f.finish();
+    });
+}
+
+/// The act a Manager's claim needs per item kind: a question's and a gate's
+/// as the scheduler tells them apart (a blocked question without its text
+/// may be a gate), a prompt for an ended turn, and none for the kinds that
+/// are a person's to decide, whose claim is refused whatever the consent.
+#[test]
+fn a_manager_claim_needs_the_act_its_item_kind_asks_for() {
+    use ah_inbox::InboxItemKind as Kind;
+    use ah_rest_server::manager_consent::act_for_item;
+    let cases = [
+        (Kind::BlockedQuestion, true, Some(ActKind::AnswerQuestion)),
+        (
+            Kind::BlockedQuestion,
+            false,
+            Some(ActKind::DecidePermission),
+        ),
+        (Kind::PermissionGate, false, Some(ActKind::DecidePermission)),
+        (Kind::PermissionGate, true, Some(ActKind::DecidePermission)),
+        (Kind::EndedTurn, false, Some(ActKind::Prompt)),
+        (Kind::LoginRequest, false, None),
+        (Kind::ApprovalRequest, false, None),
+        (Kind::BudgetApprovalRequired, false, None),
+        (Kind::AsyncFeedback, true, Some(ActKind::AnswerFeedback)),
+        (Kind::SecurityApproval, false, None),
+        (Kind::AreqApproval, false, None),
+        (Kind::InteractiveCommand, false, None),
+    ];
+    for (kind, has_question, want) in cases {
+        assert_eq!(
+            act_for_item(kind, has_question),
+            want,
+            "{kind:?} (question text: {has_question})"
+        );
+    }
+}
+
+/// Issue test 3. A Manager's claim needs the item session's consent to the
+/// item's act: `questions` (or `all`) for a question, `permissions` (or
+/// `all`) for a held permission gate. No block, `none`, and a set that covers
+/// only something else are refused `403` naming consent, and the item stays
+/// unclaimed. A release needs no consent.
+///
+/// Mutation: drop the consent check from the claim and this goes red.
+#[test]
+fn a_manager_claim_needs_the_items_session_consent() {
+    run_large("manager-own-claim-consent", || async {
+        let hub = hub().await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let raw = manager_token(ORG_A, &manager);
+        let token = bearer_header(&raw);
+        let mut f = Findings::default();
+        // (consent, may claim the question, may claim the gate)
+        for (consent, question_ok, gate_ok) in [
+            (None, false, false),
+            (Some(&["none"][..]), false, false),
+            (Some(&["feedback"][..]), false, false),
+            (Some(&["questions"][..]), true, false),
+            (Some(&["permissions"][..]), false, true),
+            (Some(&["all"][..]), true, true),
+        ] {
+            for (gate, want) in [(false, question_ok), (true, gate_ok)] {
+                let (_, item) = parked_item(&hub, ORG_A, &raw, consent, gate).await;
+                let what = if gate { "gate" } else { "question" };
+                let (status, body) = claim_with(&hub, &token, &item, None).await;
+                if want {
+                    f.check(
+                        status == 200 && body["claimant"] == manager.as_str(),
+                        || format!("consent {consent:?}: the {what} claim is {status}: {body}"),
+                    );
+                } else {
+                    f.check(
+                        status == 403 && body.to_string().contains("consent"),
+                        || {
+                            format!(
+                                "consent {consent:?}: the {what} claim is {status}, not a 403 \
+                                 naming consent: {body}"
+                            )
+                        },
+                    );
+                    f.check(hub_holder(&hub, &item).is_none(), || {
+                        format!(
+                            "consent {consent:?}: the refused {what} claim left {:?}",
+                            hub_holder(&hub, &item)
+                        )
+                    });
+                }
+                // A release needs no consent.
+                let (status, body) = release_with(&hub, &token, &item, None).await;
+                f.check(status == 204 && hub_holder(&hub, &item).is_none(), || {
+                    format!("consent {consent:?}: the {what} release is {status}: {body}")
+                });
+            }
+        }
+        f.finish();
+    });
+}
+
+/// Issue test 4, the negative controls. An agent's credentials stay refused
+/// on both claim routes: a session capability token and an SDK token, under
+/// any claimant. A Manager token stays refused on § Deliver a Manager
+/// decision. The installer's own token still names its claimant: a claim
+/// without one is `400`, a release without one too.
+///
+/// Mutation: let the claim route take an agent credential, or put the
+/// decision route on the allowlist, and this goes red.
+#[test]
+fn agent_credentials_stay_refused_and_a_manager_never_delivers_a_decision() {
+    run_large("manager-own-claim-controls", || async {
+        let hub = hub().await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let raw = manager_token(ORG_A, &manager);
+        let (session, item) = parked_item(&hub, ORG_A, &raw, Some(&["all"]), false).await;
+        let harness = hub.harness.as_ref().expect("an in-process hub");
+        let capability = harness
+            .sdk_tokens
+            .mint_session_capability_token(&session, &[])
+            .expect("mint a session capability token");
+        let sdk = harness.sdk_tokens.mint_manager_token(&session).expect("mint an SDK token");
+        let mut f = Findings::default();
+        for authorization in [
+            format!("AhSessionToken {capability}"),
+            format!("AhSdkToken {sdk}"),
+        ] {
+            for claimant in [
+                manager.as_str(),
+                "evaluation-scheduler:3b1f",
+                session.as_str(),
+            ] {
+                let (status, body) = claim_with(
+                    &hub,
+                    &authorization,
+                    &item,
+                    Some(&json!({ "claimant": claimant })),
+                )
+                .await;
+                f.check(status == 403, || {
+                    format!("{authorization} claiming as {claimant}: {status}, not 403: {body}")
+                });
+                let (status, body) =
+                    release_with(&hub, &authorization, &item, Some(claimant)).await;
+                f.check(status == 403, || {
+                    format!("{authorization} releasing as {claimant}: {status}, not 403: {body}")
+                });
+            }
+        }
+        f.check(hub_holder(&hub, &item).is_none(), || {
+            format!("an agent credential took {:?}", hub_holder(&hub, &item))
+        });
+
+        let decision = json!({
+            "itemId": item,
+            "claimant": manager,
+            "decision": { "kind": "answer", "text": "SQLite" },
+        });
+        let (status, body) = send(
+            &hub,
+            &raw,
+            Method::POST,
+            &format!("/sessions/{session}/manager-decision"),
+            &decision,
+        )
+        .await;
+        f.check(
+            status == 403 && body.to_string().contains("a Manager token may not call this route"),
+            || format!("a Manager token's decision is {status}, not the rule's 403: {body}"),
+        );
+
+        let installer = bearer_header(&bearer(ORG_A));
+        let (status, body) = claim_with(&hub, &installer, &item, Some(&json!({}))).await;
+        f.check(status == 400, || {
+            format!("the installer's claim without a claimant is {status}, not 400: {body}")
+        });
+        let (status, body) = release_with(&hub, &installer, &item, None).await;
+        f.check(status == 400, || {
+            format!("the installer's release without a claimant is {status}, not 400: {body}")
+        });
+        f.finish();
+    });
+}
+
+/// Issue test 5. A direct session's item claimed with a Manager token on the
+/// hub is taken at its origin, down the origin's reverse stream, under the
+/// Manager session's id: one claim, the origin's, relayed unchanged, and none
+/// on the hub. The release goes the same way. The origin is played by the
+/// test over the real `GET /api/v1/daemon-channel` stream and its answer
+/// route, as a daemon does; the hub is single-user with REST authentication,
+/// which is where direct sessions are registered.
+///
+/// Mutation: relay the body's claimant instead of the token's session id and
+/// the claimant the origin sees goes wrong.
+#[test]
+fn a_manager_claim_on_a_direct_sessions_item_is_taken_at_its_origin() {
+    run_large("manager-own-claim-direct", || async {
+        use ah_rest_api_contract::{
+            DAEMON_CHANNEL_REQUEST_EVENT, DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer,
+            DirectSessionRegistration, ManagerRequest, SessionStatus,
+        };
+        use ah_rest_server::daemon_channel::DaemonChannelRequest;
+        const ORIGIN: &str = "device-origin";
+        const SESSION: &str = "direct-manager-claim";
+
+        let hub = Hub::start(HubSpec {
+            single_user_jwt: true,
+            ..HubSpec::new(Shape::SingleUser)
+        })
+        .await;
+        let org = manager_hub::default_org();
+        let manager = manager_session_of(&hub, org).await;
+        let raw = mint_manager_jwt_with(
+            &config(),
+            ah_rest_server::manager_consent::LOCAL_OWNER_SUBJECT,
+            &tenant(org),
+            &manager,
+            Duration::from_secs(600),
+        )
+        .expect("mint the Manager's credential");
+        let token = bearer_header(&raw);
+        let installer = bearer_header(&bearer(org));
+
+        // The origin registers its session, consenting to questions.
+        let registration = DirectSessionRegistration {
+            agent: Some("claude-code".to_string()),
+            manager: Some(ManagerRequest {
+                auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+                ..ManagerRequest::default()
+            }),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        };
+        let response = hub
+            .client
+            .put(hub.url(&format!("/sessions/{SESSION}/direct")))
+            .header(reqwest::header::AUTHORIZATION, &installer)
+            .header(DIRECT_SESSION_ORIGIN_HEADER, ORIGIN)
+            .json(&registration)
+            .send()
+            .await
+            .expect("register the direct session");
+        assert!(
+            response.status().is_success(),
+            "premise: the direct session registers: {}",
+            response.status()
+        );
+        park(&hub, SESSION, false).await;
+        let item = inbox_item_of(&hub, &raw, SESSION, "blocked_question").await["id"]
+            .as_str()
+            .expect("the item's id")
+            .to_string();
+
+        // The origin's reverse stream: every claim request it is sent is
+        // reported and answered as the origin's own lease.
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<DaemonChannelRequest>();
+        let mut stream = hub
+            .client
+            .get(hub.url("/daemon-channel"))
+            .header(reqwest::header::AUTHORIZATION, &installer)
+            .header(DIRECT_SESSION_ORIGIN_HEADER, ORIGIN)
+            .send()
+            .await
+            .expect("open the reverse stream");
+        assert!(stream.status().is_success(), "premise: the stream opens");
+        let answers = hub.client.clone();
+        let answer_url = hub.url("/daemon-channel");
+        let origin_auth = installer.clone();
+        let origin = tokio::spawn(async move {
+            let mut buffer = String::new();
+            while let Ok(Some(chunk)) = stream.chunk().await {
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(end) = buffer.find("\n\n") {
+                    let frame: String = buffer.drain(..end + 2).collect();
+                    let is_request = frame
+                        .lines()
+                        .any(|line| line == format!("event: {DAEMON_CHANNEL_REQUEST_EVENT}"));
+                    let data: String = frame
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim_start)
+                        .collect();
+                    if !is_request {
+                        continue;
+                    }
+                    let Ok(request) = serde_json::from_str::<DaemonChannelRequest>(&data) else {
+                        continue;
+                    };
+                    let answer = match &request {
+                        DaemonChannelRequest::ClaimItem { id, claimant, .. } => Some((
+                            id.clone(),
+                            DaemonDiffAnswer {
+                                status: 200,
+                                body: json!({
+                                    "claimant": claimant,
+                                    "expiresAt": "2099-01-01T00:00:00Z",
+                                }),
+                            },
+                        )),
+                        DaemonChannelRequest::ReleaseClaim { id, .. } => Some((
+                            id.clone(),
+                            DaemonDiffAnswer {
+                                status: 204,
+                                body: Value::Null,
+                            },
+                        )),
+                        _ => None,
+                    };
+                    let _ = seen_tx.send(request);
+                    if let Some((id, answer)) = answer {
+                        let _ = answers
+                            .post(format!("{answer_url}/{id}"))
+                            .header(reqwest::header::AUTHORIZATION, &origin_auth)
+                            .header(DIRECT_SESSION_ORIGIN_HEADER, ORIGIN)
+                            .json(&answer)
+                            .send()
+                            .await;
+                    }
+                }
+            }
+        });
+        let mut f = Findings::default();
+
+        let (status, body) = claim_with(&hub, &token, &item, None).await;
+        f.check(
+            status == 200 && body["claimant"] == manager.as_str(),
+            || format!("the relayed claim is {status}, wanted 200 under {manager}: {body}"),
+        );
+        let relayed = tokio::time::timeout(DUE, seen.recv()).await.ok().flatten();
+        f.check(
+            matches!(
+                &relayed,
+                Some(DaemonChannelRequest::ClaimItem { claimant, item_id, session_id, .. })
+                    if *claimant == manager && *item_id == item && session_id == SESSION
+            ),
+            || format!("the origin was sent {relayed:?}, not a claim under {manager}"),
+        );
+        f.check(hub_holder(&hub, &item).is_none(), || {
+            format!(
+                "the hub keeps a claim of its own: {:?}",
+                hub_holder(&hub, &item)
+            )
+        });
+
+        let (status, body) = release_with(&hub, &token, &item, None).await;
+        f.check(status == 204, || {
+            format!("the relayed release is {status}: {body}")
+        });
+        let relayed = tokio::time::timeout(DUE, seen.recv()).await.ok().flatten();
+        f.check(
+            matches!(
+                &relayed,
+                Some(DaemonChannelRequest::ReleaseClaim { claimant, .. }) if *claimant == manager
+            ),
+            || format!("the origin was sent {relayed:?}, not a release under {manager}"),
+        );
+        f.check(
+            tokio::time::timeout(Duration::from_millis(500), seen.recv()).await.is_err(),
+            || "the origin was sent more than one claim and one release".to_string(),
+        );
+        origin.abort();
+        f.finish();
+    });
+}
+
+/// q7 (approved 2026-12-10). A Manager's claim on an `async_feedback` item,
+/// a feedback request its session sent and kept working past, needs that
+/// session's consent to `feedback` (or `all`); `questions` alone, and no
+/// consent, are refused `403` naming consent and leave the item unclaimed. A
+/// release needs no consent.
+///
+/// Mutation: map `AsyncFeedback` to no act in `act_for_item` (a person's
+/// decision, as before q7) and the `feedback` and `all` rows go red; map it to
+/// `AnswerQuestion` and the `questions` row does.
+#[test]
+fn a_manager_claim_on_an_async_feedback_item_needs_feedback() {
+    run_large("manager-claim-async-feedback", || async {
+        let hub = hub().await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let token = bearer_header(&manager_token(ORG_A, &manager));
+        let mut f = Findings::default();
+        for (consent, want) in [
+            (None, false),
+            (Some(&["questions"][..]), false),
+            (Some(&["feedback"][..]), true),
+            (Some(&["all"][..]), true),
+        ] {
+            let target = target(&hub, ORG_A, consent).await;
+            let (status, body) = hub
+                .post(
+                    ORG_A,
+                    &format!("/tasks/{}/feedback", target.task),
+                    &json!({
+                        "type": "question",
+                        "question": "Which plan?",
+                        "sessionId": target.session,
+                    }),
+                )
+                .await;
+            assert!(allowed(status), "raise a request: {status} {body}");
+            let (status, inbox) = hub.get(ORG_A, "/inbox").await;
+            assert!(allowed(status), "read the inbox: {status} {inbox}");
+            let item = inbox["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| {
+                    item["kind"] == "async_feedback" && item["session"]["id"] == target.session
+                })
+                .and_then(|item| item["id"].as_str())
+                .unwrap_or_else(|| panic!("the request's async_feedback item: {inbox}"))
+                .to_string();
+            let (status, body) = claim_with(&hub, &token, &item, None).await;
+            if want {
+                f.check(
+                    status == 200 && body["claimant"] == manager.as_str(),
+                    || format!("consent {consent:?}: the claim is {status}: {body}"),
+                );
+            } else {
+                f.check(
+                    status == 403 && body.to_string().contains("consent"),
+                    || format!("consent {consent:?}: the claim is {status}, not a 403 naming consent: {body}"),
+                );
+                f.check(hub_holder(&hub, &item).is_none(), || {
+                    format!(
+                        "consent {consent:?}: the refused claim left {:?}",
+                        hub_holder(&hub, &item)
+                    )
+                });
+            }
+            let (status, body) = release_with(&hub, &token, &item, None).await;
+            f.check(status == 204 && hub_holder(&hub, &item).is_none(), || {
+                format!("consent {consent:?}: the release is {status}: {body}")
+            });
+        }
+        f.finish();
+    });
+}
+
+/// q7 (approved 2026-12-10). A feedback request that names no session (a
+/// human-response wait's) is opted in by the default auto-answer set of the
+/// user who created its task. Unset, that set is `questions`, `permissions`,
+/// `feedback` and `continue`, so the Manager may claim its item
+/// (`feedback:<requestId>`) and answer it; a token naming a session that is
+/// not a Manager's may not. Once the user narrows the set to `questions`, the
+/// Manager's claim and answer are refused `403` naming consent, and the
+/// item is the operator's alone: another caller's claim on it is `404`, as
+/// for an `unreviewed_note`. The user's `PUT` of a value that is not a
+/// category is `400`.
+///
+/// The request is written to the hub's store, as the server's own wait
+/// operation writes one: raising it through a workflow's wait would need a
+/// workflow run, which is not what this test is about.
+///
+/// Mutation: keep the flat `403` for a request with no session and the first
+/// claim and answer go red; ignore the set and the narrowed ones do; skip
+/// the Manager-session check and the worker's token is let through; list a
+/// `feedback:` item as never waiting and another caller's claim on a covered
+/// one goes red.
+#[test]
+fn a_request_with_no_session_is_answered_under_the_creators_default_set() {
+    run_large("manager-answer-sessionless", || async {
+        // The user's preferences go to the hub's own directory, not the crate.
+        let hub = Hub::start(HubSpec {
+            recordings: true,
+            ..HubSpec::new(Shape::MultiTenant)
+        })
+        .await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let token = manager_token(ORG_A, &manager);
+        let installer = bearer(ORG_A);
+        let mut f = Findings::default();
+        let target = target(&hub, ORG_A, Some(&["all"])).await;
+        let db = hub.harness.as_ref().expect("an in-process hub").db.clone();
+        let raise = |question: &'static str| {
+            let db = db.clone();
+            let task = target.task.clone();
+            async move {
+                ah_local_db::FeedbackRequestStore::for_database(&db, &tenant(ORG_A))
+                    .create(&ah_local_db::CreateFeedbackRequestParams {
+                        task_id: task,
+                        feedback_type: ah_local_db::FeedbackType::Question,
+                        question: question.to_string(),
+                        options: None,
+                        attachments: None,
+                        context: None,
+                        session_id: None,
+                        content_dir: None,
+                        timeout: None,
+                        expires_at: None,
+                        origin: None,
+                        questions: None,
+                    })
+                    .await
+                    .expect("raise a request with no session")
+                    .id
+                    .0
+            }
+        };
+        let answer = |fid: i64| {
+            let path = format!("/tasks/{}/feedback/{fid}/respond", target.task);
+            (path, json!({ "response": { "text": "Approved." } }))
+        };
+
+        let claim = |fid: i64| format!("/inbox/items/feedback:{fid}/claim");
+
+        // The creator set nothing: the default lets the Manager claim and answer.
+        let fid = raise("Approve the release?").await;
+        let (status, response) = send(&hub, &token, Method::POST, &claim(fid), &json!({})).await;
+        f.check(status == 200, || {
+            format!("unset default set: the Manager's claim is {status}: {response}")
+        });
+        let (path, body) = answer(fid);
+        let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+        f.check(allowed(status), || {
+            format!("unset default set: the Manager's answer is {status}: {response}")
+        });
+
+        // While the set covers it, the item is claimed as any item: by another
+        // caller too. (The control for the `404` below, which an item that
+        // never waits would also answer.)
+        let fid = raise("Approve the migration?").await;
+        let (status, response) = send(
+            &hub,
+            &installer,
+            Method::POST,
+            &claim(fid),
+            &json!({ "claimant": "another-manager" }),
+        )
+        .await;
+        f.check(status == 200, || {
+            format!("unset default set: another caller's claim is {status}, not 200: {response}")
+        });
+
+        // A token naming a session that is not a Manager's is no Manager.
+        let worker = manager_token(ORG_A, &target.session);
+        let (path, body) = answer(raise("Approve the rollback?").await);
+        let (status, response) = send(&hub, &worker, Method::POST, &path, &body).await;
+        f.check(status == 403, || {
+            format!(
+                "a worker session's token answered a request with no session: {status}: {response}"
+            )
+        });
+
+        // A value that is not a category is refused, naming it.
+        let (status, response) = send(
+            &hub,
+            &installer,
+            Method::PUT,
+            "/user/preferences",
+            &json!({ "manager_default_auto_answer": ["feedbak"] }),
+        )
+        .await;
+        f.check(
+            status == 400 && response.to_string().contains("feedbak"),
+            || format!("a typo in the set is {status}, not a 400 naming it: {response}"),
+        );
+
+        // Narrowed to `questions`: the Manager may not answer.
+        let (status, response) = send(
+            &hub,
+            &installer,
+            Method::PUT,
+            "/user/preferences",
+            &json!({ "manager_default_auto_answer": ["questions"] }),
+        )
+        .await;
+        f.check(allowed(status), || {
+            format!("set the default set: {status}: {response}")
+        });
+        let fid = raise("Approve the hotfix?").await;
+        let (status, response) = send(&hub, &token, Method::POST, &claim(fid), &json!({})).await;
+        f.check(status == 403 && response.to_string().contains("consent"), || {
+            format!("narrowed set: the Manager's claim is {status}, not a 403 naming consent: {response}")
+        });
+        let (status, response) = send(
+            &hub,
+            &installer,
+            Method::POST,
+            &claim(fid),
+            &json!({ "claimant": "another-manager" }),
+        )
+        .await;
+        f.check(status == 404, || {
+            format!("narrowed set: another caller's claim is {status}, not 404: {response}")
+        });
+        let (path, body) = answer(fid);
+        let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+        f.check(status == 403 && response.to_string().contains("consent"), || {
+            format!("narrowed set: the Manager's answer is {status}, not a 403 naming consent: {response}")
+        });
         f.finish();
     });
 }

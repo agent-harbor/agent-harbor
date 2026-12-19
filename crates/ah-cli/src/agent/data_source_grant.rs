@@ -167,13 +167,13 @@ pub fn directory_exposure(
 /// Naming the target and the granted directories.
 pub fn require_path_hiding_sandbox(
     exposure: &DirectoryExposure,
-    sandbox: bool,
-    sandbox_type: &str,
+    kind: ah_domain_types::sandbox::SandboxKind,
 ) -> anyhow::Result<()> {
+    use ah_domain_types::sandbox::SandboxKind;
     if !exposure.grants_any() {
         return Ok(());
     }
-    let local = sandbox && matches!(sandbox_type, "" | "local");
+    let local = kind == SandboxKind::Local;
     // The Windows local sandbox leaves filesystem isolation to the workspace
     // provider and does not hide directory sources yet, so a grant there
     // would expose a directory next to others it cannot hide.
@@ -186,15 +186,15 @@ pub fn require_path_hiding_sandbox(
              Windows sandbox cannot hide the other directory sources yet"
         );
     }
-    let target = if sandbox {
-        format!("the {sandbox_type} sandbox")
-    } else {
+    let target = if kind == SandboxKind::Disabled {
         "an unsandboxed launch".to_string()
+    } else {
+        format!("the {kind} sandbox")
     };
     anyhow::bail!(
         "refusing to launch: the session is granted a directory data source, which only the \
          local sandbox can expose while hiding the others, and {target} cannot; launch with \
-         --sandbox (local) or without the directory grant"
+         the local sandbox profile or without the directory grant"
     )
 }
 
@@ -257,7 +257,8 @@ mod tests {
         assert_eq!(none.hidden.len(), 3);
         assert!(!none.grants_any());
         assert!(none.governance.is_empty());
-        require_path_hiding_sandbox(&none, false, "").expect("nothing granted, nothing to refuse");
+        require_path_hiding_sandbox(&none, ah_domain_types::sandbox::SandboxKind::Disabled)
+            .expect("nothing granted, nothing to refuse");
 
         let grant = launch_grant(
             &["directory:notes".to_string()],
@@ -287,14 +288,19 @@ mod tests {
         );
 
         // The launch targets that cannot hide paths are refused.
-        for (sandbox, kind) in [(false, ""), (true, "vm"), (true, "devcontainer")] {
+        use ah_domain_types::sandbox::SandboxKind;
+        for kind in [
+            SandboxKind::Disabled,
+            SandboxKind::Vm,
+            SandboxKind::Devcontainer,
+        ] {
             assert!(
-                require_path_hiding_sandbox(&exposure, sandbox, kind).is_err(),
-                "{sandbox} {kind}"
+                require_path_hiding_sandbox(&exposure, kind).is_err(),
+                "{kind}"
             );
         }
         assert_eq!(
-            require_path_hiding_sandbox(&exposure, true, "local").is_ok(),
+            require_path_hiding_sandbox(&exposure, SandboxKind::Local).is_ok(),
             !cfg!(target_os = "windows"),
             "the local sandbox hides directories on Linux and macOS"
         );

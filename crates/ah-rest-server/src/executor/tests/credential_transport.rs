@@ -56,7 +56,6 @@ fn every_agent_software_has_an_explicit_credential_transport_category() {
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ])
     );
     assert_eq!(

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (branch fes-plan-statuses)
   :recorded: 2026-11-28
   :observed_in: agent-harbor =agents= (c52caf2ac5), =crates/ah-rest-server/src/milestone_parser.rs=; raised by the ctf-proto manager (Note 564) from nim-agents' =initiatives.parseMilestoneFile=, which mirrors it
   :area: crates/ah-rest-server/src/milestone_parser.rs (verification counts), crates/ah-cli/src/lint/status_gate.rs (the rule it should share)
@@ -55,3 +55,19 @@
     the server computes it" and does the same exact match, so it is faithful
     to the server. Fixing the server fixes the rule both follow, and
     nim-agents should then follow the leading-token rule too.
+
+* Fix
+
+  - =crates/ah-rest-server/src/milestone_parser.rs= now has the one rule:
+    =verification_status_token= reads the leading token, and
+    =verification_outcome= maps =passing=, =passed=, =completed= and =done=
+    to passing, =failing= and =failed= to failing, =pending= to pending,
+    and anything else to none. The parser counts by it.
+  - =crates/ah-cli/src/lint/status_gate.rs= =verification_is_passing= now
+    calls the same function, so a served plan's counts and the lint's
+    verdict cannot differ. The lint's =rules.rs= keeps its own copy of the
+    token reader for its vocabulary check, which also accepts =delivered=.
+  - Test: =milestone_parser::tests::test_annotated_and_aliased_verification_statuses_count=.
+  - nim-agents' =initiatives.parseMilestoneFile= mirrors the server and
+    should follow the leading-token rule too. That is outside this
+    repository.

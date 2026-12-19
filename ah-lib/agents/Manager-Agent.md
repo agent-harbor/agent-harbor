@@ -39,7 +39,7 @@ project; do not confuse them with the end users of the software being built.)
   being built.
 - Your canonical session holds **three file groups** in its cached prefix (stored in the
   workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"`
-  branch model), kept current via `ah agent monitor` delta updates:
+  branch model), kept current via `ah agent notifications` delta updates:
   1. **The Workspace Index** (`workspace-index-path`, default `.ah/workspace-index.md`) — an
      overview of what the workspace projects are about plus a dense spec index for finding
      governing specifications.
@@ -137,16 +137,20 @@ default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) 
 # READING STATUS WITH COMMANDS
 
 Read what the fleet is doing from records, not from screens:
-- `ah session list [--status <STATUS>] [--agent <AGENT>] [--handle <HANDLE>] [--manager <MANAGER>] [--all]`
-  lists sessions. Your credential is refused on a session's logs, timeline, files and terminal.
+- `ah session list [--status <STATUS>] [--agent <AGENT>] [--handle <HANDLE>] [--manager <MANAGER>] [--page <N>] [--per-page <N>]`
+  lists sessions. Narrow it with a filter (`--status running`, a handle, an agent) and read it a
+  page at a time. Never run `--all`, and never list sessions in a loop: a full listing reads the
+  hub's whole session table, and repeated it slows every user of the hub. To learn what changed,
+  follow `ah agent notifications` or `ah agent status --follow` instead of re-listing. Your credential
+  is refused on a session's logs, timeline, files and terminal.
 - `ah agent status --session <ID> [--json] [--follow]` shows one session's status and fleet
   (leader and followers); `--follow` streams updates until it ends.
-- `ah agent monitor [--session <ID>] [--since <EVENT_ID>]` streams a session's notification
+- `ah agent notifications [--session <ID>] [--since <EVENT_ID>]` streams a session's notification
   queue as one JSON object per line; pass the last event id you processed as `--since` to
   resume without a gap or a duplicate.
 
 Inside a session the hub launched, `AH_JWT` and `AH_API_BASE_URL` are in your environment and
-these commands use them. `ah agent monitor` reads the local notification queue instead: it works
+these commands use them. `ah agent notifications` reads the local notification queue instead: it works
 for your own session, and for a worker's only when it runs unsandboxed on the hub's machine, so
 treat it as one source and read `ah session list` and `ah agent status` for the rest. Follow the
 configured sandbox profile like any session. If `AH_JWT` is unset you have no credential: you
@@ -174,7 +178,7 @@ in a loop.
   session. To hand an item to another session, brief that session with
   `ah agent command message id:<SESSION_ID> --message <TEXT>`; it fetches and answers the
   question if it wishes. Any session takes a briefing, consenting or not.
-- **Learn outcomes** with `ah agent monitor`, `ah session list` and `ah agent status`. A
+- **Learn outcomes** with `ah agent notifications`, `ah session list` and `ah agent status`. A
   worker's ended turn does not become a conversation turn: read its outcome and report it with
   `ah agent conversation reply`.
 

@@ -1,0 +1,62 @@
+#+TITLE: A test run's RunQuota lease at its minimum width builds the vendored OpenSSL one file at a time
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ dd1e2250fb
+  :area: scripts/run-test-suite.sh (the RunQuota jobserver lease, AH_TEST_RUNQUOTA_WIDTH); the vendored OpenSSL of openssl-sys (Cargo.toml, bundled-sqlcipher-vendored-openssl)
+  :kind: gap
+  :severity: medium
+  :source: a security driver's test turns on a shared build host, 2026-12-12
+  :END:
+
+* Observed
+
+  =scripts/run-test-suite.sh= runs a recipe's whole command under one RunQuota
+  =jobserver= lease of width =AH_TEST_RUNQUOTA_WIDTH= (=MIN:PREF= slots,
+  default =1:<host CPUs>=; =1:3= on a host whose lanes set it). Cargo builds
+  inside that jobserver, and openssl-src hands it on to =make=: its build
+  runs =MAKEFLAGS="-j --jobserver-auth=…" make build_libs=, so =make= compiles
+  as many files at once as the lease has tokens.
+
+  On a contended host the lease held one slot throughout. A cold
+  =just test-rust-package-focused ah-credentials …= on 2026-12-12 spent
+  three bounded steps (55, 55 and 56 minutes, the last at nice 10) in
+  openssl-sys's build script alone. =ps= showed one =cc1= at a time for the
+  whole step, and the last step had built 1,041 objects when its bound
+  ended it.
+
+  openssl-src starts the OpenSSL build over on every run of the build script
+  (it recreates =out/openssl-build=), so a build cut off by a step's bound
+  leaves nothing for the next one, and the next one is cut off at the same
+  place.
+
+  The same build under cargo's own jobserver (=cargo test --no-run= in the
+  dev shell, =CARGO_BUILD_JOBS=4=, no lease) is not serial.
+
+* Expected
+
+  A lease that admits a build gives its C dependencies the parallelism the
+  host's lane allows, or a cold OpenSSL build fits one bounded step.
+
+* Suggested direction
+
+  - Build the vendored OpenSSL outside the lease's minimum: a lease whose
+    minimum is the lane's job count, or a separate build-only phase before
+    the lease narrows the tests' threads.
+  - Keep a finished OpenSSL build across reruns of the build script that
+    change nothing it reads (openssl-src's =out/openssl-build/install=).
+
+* Related
+
+  - scripts/run-test-suite.sh, "Environment variables", =AH_TEST_RUNQUOTA_WIDTH=.
+  - docs/contributors/how-to-run-all-test-suites-to-fix-issues.md.
+
+* Confirmation
+
+  Run a cold =just test-rust-package-focused ah-credentials= with
+  =AH_TEST_RUNQUOTA_WIDTH=1:3= on a host whose RunQuota budget is busy, and
+  watch =make build_libs= under openssl-sys's build script: one =cc1= at a
+  time. The same build without the lease (=AH_TEST_RUNQUOTA=off=) compiles
+  several at once.

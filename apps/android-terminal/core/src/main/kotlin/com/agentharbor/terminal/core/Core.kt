@@ -110,12 +110,23 @@ object BootPolicy {
     }
 }
 
-data class WatchdogLimits(val noFramesSeconds: Long, val flatLevelSeconds: Long, val flatLevelRms: Double)
+data class WatchdogLimits(val noFramesSeconds: Long, val flatLevelSeconds: Long, val flatLevelRms: Double) {
+    companion object {
+        /**
+         * The terminal's self-test (specs/Phone-PWA.md § The Terminal App, "The
+         * self-test"): a restart after 30 s without frames, or after 3 minutes
+         * below the silence floor. The 3 minutes are shorter than the hub's
+         * 5-minute deaf alert (specs/Voice-Apps.md § Voice Endpoints), so the
+         * app tries its own restart before the operator is alerted.
+         */
+        fun forTerminal() = WatchdogLimits(noFramesSeconds = 30, flatLevelSeconds = 180, flatLevelRms = 0.0005)
+    }
+}
 
 enum class Verdict { OK, RESTART_PIPELINE }
 
 /**
- * The audio self-test (plan PHN-T2): no frames for `noFramesSeconds`, or a
+ * The audio self-test (Phone-PWA.md § The Terminal App): no frames for `noFramesSeconds`, or a
  * level that never rises above `flatLevelRms` for `flatLevelSeconds` (a
  * microphone that delivers silence: "deaf"), restarts the audio pipeline.
  */

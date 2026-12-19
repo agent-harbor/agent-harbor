@@ -81,7 +81,6 @@
 //! on whatever now occupies that index.
 
 use std::collections::BTreeSet;
-use std::process::Stdio;
 use std::time::Duration;
 
 use ah_domain_types::desktop_protocol::AccessibilityNode;
@@ -487,11 +486,17 @@ impl Mac2Client {
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .with_context(|| format!("connecting to Appium at {}", self.base_url))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| {
+                format!(
+                    "connecting to Appium at {}",
+                    super::appium_server::redacted_endpoint(&self.base_url)
+                )
+            })?;
         if !response.status().is_success() {
             bail!(
                 "Appium at {} returned HTTP {}",
-                self.base_url,
+                super::appium_server::redacted_endpoint(&self.base_url),
                 response.status()
             );
         }
@@ -522,6 +527,7 @@ impl Mac2Client {
             .json(&body)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("creating Mac2 session")?;
         let status = response.status();
         let payload: serde_json::Value =
@@ -537,7 +543,12 @@ impl Mac2Client {
     }
 
     pub async fn delete_session(&self, session_id: &str) {
-        let _ = self.http.delete(format!("{}/session/{session_id}", self.base_url)).send().await;
+        let _ = self
+            .http
+            .delete(format!("{}/session/{session_id}", self.base_url))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url);
     }
 
     /// `GET /session/{id}/source` — the accessibility tree as XML.
@@ -605,6 +616,7 @@ impl Mac2Client {
             ))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("querying the Mac2 active element")?;
         if !response.status().is_success() {
             return Ok(None);
@@ -663,6 +675,7 @@ impl Mac2Client {
             .json(&serde_json::json!({ "using": "xpath", "value": xpath }))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("resolving a Mac2 element by XPath")?;
         let status = response.status();
         let payload: serde_json::Value =
@@ -761,6 +774,7 @@ impl Mac2Client {
             .get(format!("{}{path}", self.base_url))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("requesting {what}"))?;
         let status = response.status();
         let payload: serde_json::Value =
@@ -779,6 +793,7 @@ impl Mac2Client {
             .json(body)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| what.to_string())?;
         let status = response.status();
         if !status.is_success() {
@@ -865,7 +880,8 @@ pub fn roles_in(tree: &AccessibilityNode) -> BTreeSet<String> {
 pub struct AppiumServerRecord {
     /// Process id of the running `appium server`.
     pub pid: u32,
-    /// Where it listens; the same value as `DesktopSession::appium_endpoint`.
+    /// Where it listens, including the secret base path; the same value as
+    /// `DesktopSession::appium_endpoint` (SEC-498).
     pub endpoint: String,
     /// How many times this session's server has been restarted. Preserved
     /// across restarts, which is how a caller can tell recovery apart from a
@@ -890,7 +906,16 @@ fn save_record(session_id: &str, record: &AppiumServerRecord) -> Result<()> {
             .with_context(|| format!("create desktop session metadata dir {}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(record).context("serialize Appium server record")?;
-    std::fs::write(&path, bytes)
+    // The record carries the endpoint's secret base path (SEC-498): replace it
+    // with a fresh `0600` file, never writing through whatever is in its place.
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("remove {}", path.display()));
+        }
+    }
+    super::appium_server::write_new_private_file(&path, &bytes)
         .with_context(|| format!("write Appium server record to {}", path.display()))
 }
 
@@ -910,7 +935,14 @@ fn process_is_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-/// Start an Appium server for `session_id` on `endpoint`.
+/// Start an Appium server for `session_id` on `endpoint`, bounded by the life
+/// of process `host_pid` (the session's lifecycle host).
+///
+/// `endpoint` is either a bare origin (`http://127.0.0.1:<port>`, a new
+/// server: it is given a fresh secret base path) or the endpoint the session
+/// already records (a restart: its base path is kept, so clients that resolved
+/// the session keep working). The returned record's `endpoint` is the one to
+/// record and use, base path included (SEC-498; see [`super::appium_server`]).
 ///
 /// The server is *fully detached*, via the classic double fork: `ah` spawns a
 /// `/bin/sh` that backgrounds Appium and exits immediately, so the server is
@@ -930,23 +962,39 @@ fn process_is_alive(pid: u32) -> bool {
 /// process to go away before binding its port — would wait forever on a
 /// process that is already dead. Reparenting to launchd makes the pid honest.
 ///
-/// The arguments are passed to `sh` positionally (`$0`…`$3`) rather than
-/// interpolated into the script text, so no path needs quoting and nothing in a
-/// path can be read as shell syntax.
+/// Detached is not unbounded: the launcher leaves a watcher beside the server
+/// that stops it when `host_pid` is gone, so a host that dies without its
+/// teardown (SIGKILL, a crash) does not leave the operator's login session
+/// drivable ([`super::appium_server::spawn_guarded`]).
 pub async fn start_server(
     session_id: &str,
     endpoint: &str,
     restart_count: u32,
     log_path: &std::path::Path,
+    host_pid: u32,
 ) -> Result<AppiumServerRecord> {
-    use ah_process_output::ReliableOutput;
-    use std::os::unix::process::CommandExt;
+    use super::appium_server;
 
-    let client = Mac2Client::new(endpoint);
-    if client.check_status().await.is_ok() {
+    let address = appium_server::parse_endpoint(endpoint)?;
+    if address.host != "127.0.0.1" && address.host != "localhost" && address.host != "::1" {
         bail!(
-            "an Appium server is already answering at {endpoint}; \
-             stop it before starting another for desktop session {session_id}"
+            "refusing to start an Appium server for desktop session {session_id} on {}: \
+             it drives the operator's login session and must listen on loopback only",
+            address.host
+        );
+    }
+    let base_path = address.base_path.clone().unwrap_or_else(appium_server::new_base_path);
+    let endpoint = appium_server::endpoint_with_base_path(&address, &base_path);
+    let shown = appium_server::redacted_endpoint(&endpoint);
+
+    // Anything already listening on the port — with or without our path — is
+    // not ours to talk to: the probe is on the bare origin's TCP port.
+    if std::net::TcpStream::connect((address.host.as_str(), address.port)).is_ok() {
+        bail!(
+            "something is already listening on {}:{}; stop it before starting the Appium \
+             server for desktop session {session_id}",
+            address.host,
+            address.port
         );
     }
 
@@ -955,61 +1003,30 @@ pub async fn start_server(
          It is pinned by the Nix flake (nix/package-sets/computer-use.nix); \
          run inside the dev shell or install the packaged runtime.",
     )?;
-    let (host, port) = endpoint_host_port(endpoint)?;
 
-    if let Some(parent) = log_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create Appium log dir {}", parent.display()))?;
-    }
+    // The log and the config both carry the base path: they live in the
+    // session's artifacts dir, which must be the operator's alone.
+    let private_dir = log_path
+        .parent()
+        .ok_or_else(|| anyhow!("Appium log path {} has no parent", log_path.display()))?;
+    appium_server::ensure_private_dir(private_dir)?;
+    let config = appium_server::write_server_config(private_dir, &address, &base_path)?;
 
-    let mut command = std::process::Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(
-            r#""$0" server --address "$1" --port "$2" --log-level info >"$3" 2>&1 &
-               printf %s "$!""#,
-        )
-        .arg(&appium)
-        .arg(&host)
-        .arg(port.to_string())
-        .arg(log_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // The launcher shell leads its own process group, so a Ctrl-C in the shell
-    // that created the desktop session does not take the session's automation
-    // server down with it.
-    command.process_group(0);
-
-    let launcher = command
-        .reliable_output()
-        .with_context(|| format!("spawn Appium server from {}", appium.display()))?;
-    if !launcher.status.success() {
-        bail!(
-            "the Appium launcher shell exited with {}: {}",
-            launcher.status,
-            String::from_utf8_lossy(&launcher.stderr).trim()
-        );
-    }
-    let pid: u32 = String::from_utf8_lossy(&launcher.stdout).trim().parse().with_context(|| {
-        format!(
-            "the Appium launcher shell did not report a pid (stdout {:?}, stderr {:?})",
-            String::from_utf8_lossy(&launcher.stdout),
-            String::from_utf8_lossy(&launcher.stderr)
-        )
-    })?;
+    let pid = appium_server::spawn_guarded(&appium, &config, log_path, host_pid)?;
 
     let record = AppiumServerRecord {
         pid,
-        endpoint: endpoint.to_string(),
+        endpoint: endpoint.clone(),
         restart_count,
     };
 
+    let client = Mac2Client::new(&endpoint);
     if let Err(error) = wait_for_server(&client, pid, Duration::from_secs(90)).await {
         stop_pid(pid).await;
         return Err(error).with_context(|| {
             format!(
-                "Appium server for desktop session {session_id} did not become ready; log: {}",
+                "Appium server for desktop session {session_id} at {shown} did not become ready; \
+                 log: {}",
                 log_path.display()
             )
         });
@@ -1089,6 +1106,7 @@ pub async fn restart_server(
     session_id: &str,
     endpoint: &str,
     log_path: &std::path::Path,
+    host_pid: u32,
 ) -> Result<AppiumServerRecord> {
     let previous = load_record(session_id);
     let restart_count = previous.as_ref().map(|r| r.restart_count + 1).unwrap_or(1);
@@ -1099,27 +1117,17 @@ pub async fn restart_server(
     forget_record(session_id);
 
     // The listening socket can outlive the process for a moment; wait for the
-    // endpoint to actually stop answering so the new server is not mistaken for
-    // the old one by its own readiness probe.
-    let client = Mac2Client::new(endpoint);
+    // port to actually close so the new server is not mistaken for the old one
+    // by its own readiness probe.
+    let address = super::appium_server::parse_endpoint(endpoint)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while client.check_status().await.is_ok() && std::time::Instant::now() < deadline {
+    while std::net::TcpStream::connect((address.host.as_str(), address.port)).is_ok()
+        && std::time::Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    start_server(session_id, endpoint, restart_count, log_path).await
-}
-
-fn endpoint_host_port(endpoint: &str) -> Result<(String, u16)> {
-    let url =
-        url::Url::parse(endpoint).with_context(|| format!("parse Appium endpoint {endpoint}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("Appium endpoint is missing a host: {endpoint}"))?;
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow!("Appium endpoint is missing a port: {endpoint}"))?;
-    Ok((host.to_string(), port))
+    start_server(session_id, endpoint, restart_count, log_path, host_pid).await
 }
 
 // ---------------------------------------------------------------------------

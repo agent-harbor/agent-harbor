@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: NI-M8 is complete (answer 1 and decision 3, § Hand-off (2026-11-14, part 2)); its open risks are listed there. NI-M6's AFTER half is done (2026-12-04): ledger precision 86.3% against 41.7% BEFORE; its misses are three open issues of 2026-12-04 (ledger sessions known-and-empty beside visible background work; working after the turn ended, "Goal paused" among them; native-question waiting_on_operator with awaiting_input false). NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
-  :last_updated: 2026-11-22
+  :last_updated: 2026-12-05
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
@@ -89,7 +89,7 @@
 
 ** NI-M2: The detector: task ledger and session state
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: NI-M1
    :END:
 
@@ -249,7 +249,7 @@
 *** Hand-off (2026-11-11, NI-M6 BEFORE)
     State: NI-M6's BEFORE half is recorded under NI-M6 (§ Before sample). The session that did NI-M3 and NI-M4 stopped there, at its context budget.
     Next, in this order:
-    - The ledger-sourced misses (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=). They bear on the AFTER half, which will read every session from the ledger.
+    - The ledger-sourced misses (issue 2026-11-11, closed by 45ac9ee5b9). They bear on the AFTER half, which will read every session from the ledger.
       Manager, 2026-11-11: this gates pin 21. No build ships where the new detector is less precise on the live fleet than today's rule (41.7% against 72.7% in the BEFORE sample).
       Method: use the six sessions checked in the issue. For each, find:
       - its recorder's build on its host (=ah --version=, or the store path from the hub's executor record);
@@ -345,7 +345,7 @@
    Finding: the ledger-sourced sessions are wrong 7 times in 12, and the hub
    shows every count 0 for the six checked that run monitors, shells,
    sub-agents or a pending wakeup on screen
-   (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=).
+   (issue 2026-11-11, closed by 45ac9ee5b9).
 
 *** Before sample (2026-11-11)
   Capture window (sampled screens): 2026-11-11T21:00:16Z to 2026-11-11T21:01:00Z
@@ -663,6 +663,14 @@
       description: A recorded sample of at least 30 awaiting sessions with their screens, classified by hand, and the detector's precision and recall on it before and after.
       status: done (2026-12-04): precision 85.5% on all 76 awaiting sessions (ledger 86.3%, BEFORE 41.7%; today's rule BEFORE 72.7%); recall 63.7% (ledger 74.6%), measured on all 153 running sessions with a stable state and a usable screen; § After sample (2026-12-04). The misses are three open issues of 2026-12-04.
 
+*** Hand-off (2026-12-05, the ledger-sourced issue closed)
+    State: the last part of issue 2026-11-11 (ledger-sourced sessions report no background work their screens show) is fixed in 45ac9ee5b9; the issue file is deleted. The causes found in November were fixed then (c628f94e5b6, 759ce1a2707); what stayed open was that nothing lowered the ledger's classes once the session watcher stopped following the main transcript, so a watcher that failed closed left the ledger's last counts published.
+    Spec: Session-Activity-States.md T0, amended in its own commit: after a fail-closed the classes are unobservable while the agent runs and are never reported at the stale counts; once the agent has exited they are known and empty (T6), whichever comes first.
+    Code: =Signal::ClassesWithdrawn= (ah-agent-activity: sticky, drops the items and their deadlines, no later signal raises a withdrawn class until =AgentExited=); the watcher clears =main_transcript_followed= when it fails closed, and never sets it again once failed (ah-agents); the state feed withdraws once when the flag clears after it was set, and the passthrough recorder looks once more after the watcher's channel closes (ah-tui).
+    Review: one adversarial review; its blocker (the passthrough recorder almost never saw the flag clear: the channel closes a moment after) and its should-fix (the flag set again after a fail-closed) are fixed, with the exit case (T6). Not changed: a fail-close while draining the session's end also withdraws, which the exit then makes known and empty.
+    Evidence: ah-agent-activity 234/234; ah-tui lib 1093/1093; ah-agents lib all pass but 11 failures and one muse timeout that fail the same way on a clean tree (missing mock-agent / ah test binaries, live_anti_halting), and four timeouts under load not rerun on a clean tree, in code this change does not touch (two acp_session terminal tests, muse export, the minimax_code real-binary test); clippy -D warnings on ah-agent-activity, ah-agents, ah-tui, ah-cli. Red then green: the tracker, watcher and feed tests, and =test_ni_t0_a_watcher_that_fails_closed_withdraws_the_ledger{,_native}= (ah-cli runner_prepare_upgrade_lu_m6; a recording that counts a sub-agent publishes it unobservable after a second, unregistered session makes its watcher fail closed). The LU-M6 end-to-end files under load (high-mem-server at load 200+) failed with and without the change on agents that never started; the one native rollback test that failed only with the change passed alone (nixos-ci-bare-003).
+    Related, open: issues/2026-12-04-ledger-sessions-still-report-every-class-known-and-empty-while-their-screens-show-monitors-and-sub-agents.org (NI-M6's AFTER sample, on builds without this fix). A watcher that failed closed after following is one way to publish every class known and empty, and this fix ends it; whether it explains those six sessions is not verified, so that issue stays open.
+
 ** NI-M7: How an execution ends (operator decisions, 2026-11-12)
    :PROPERTIES:
    :status: done
@@ -896,3 +904,159 @@
 *** Hand-off (2026-11-22, decision 3 landed)
     Decision 3 had stayed on =wip/ni-m8-d3= since 2026-11-14 (its =agents= push never happened). Rebased onto =agents= at f56f7d043. The one conflict was in =run_watch_loop= (recorder_ingest.rs), where =agents= had added discovery's =unsettled= flag (e189868bb, wake discovery on changes) to the same two rule 3 verdict sites and the fork exclusion to the pin site: both kept; =unsettled= is computed from the reason's =followed()=, as it was from the old =follow=, and a fork's main transcript is logged on start as before.
     Evidence on the rebased tree: ah-agents and ah-tui NI-M8, answer 1, /clear and late-root tests 15/15; ah-cli =runner_prepare_upgrade_lu_m6= NI-M8 tests 4/4 (both recorders' attribution tests and the sub-agent counts); clippy =-D warnings= on ah-agents, ah-tui and ah-cli, all targets.
+
+** NI-M9: An expired login waits on the operator and goes to credential rotation (NI-AREQ3)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: NI-M8
+   :END:
+
+   A turn that ends because the agent's login expired parks the session as a
+   =login_expired= wait (=waiting_on_operator=, reason =login_expired=) that
+   outlives the agent, and the wait goes to credential rotation: a switch to a
+   permitted alternate account, or a login request, either of which resumes
+   the session with a continuation prompt. The detector reads Claude Code's
+   =authentication_failed= API-error line and a provider =401= the LLM proxy
+   passed on to the agent, local or remote.
+
+*** Spec Changes
+    - spec: specs/WebUI-PRD.md
+      sections: Needs Input: Authoritative Requirements (NI-AREQ3)
+      summary: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation.
+      commits: eefcdbea34 410f044cf7
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/Session-Activity-States.md
+      sections: An expired login (its rotation block)
+      summary: The detector (the API-error line's code; a passed-on provider 401), the kind (a) wait that holds whatever runs and outlives the agent, and rotation: a balanced switch recorded as auth_failure or a login request, each resuming with a continuation prompt and SessionResumed (system).
+      commits: eefcdbea34 410f044cf7 01f6fb09a8
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: the inbox item kinds; the rotation block
+      summary: The inbox serves the login_expired kind and an InboxLoginRotation block (outcome, reason, loginRequestId, actions [send_login]).
+      commits: 01f6fb09a8
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/Inbox-Prioritization.md
+      sections: the Expired login row and its kind rule
+      summary: An expired login is its own inbox kind, ranked as a wait that outlives the agent.
+      commits: 01f6fb09a8
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/LLM-Traffic-Sources.md
+      sections: Proxy capture records
+      summary: A relayed capture record carries loginRejected when the answer passed on to the agent was the provider refusing its login.
+      commits: 22365572d0
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+
+*** Deliverables
+    - [X] Slice 1, the detector (=crates/ah-agent-activity=): =ClaudeTaskLedger= parks the =authentication_failed= line as =ParkKind::LoginExpired=; =Signal::LoginRejected=; the publisher's =reason=. dbd9e075dd, landed in b4f1f38ff2.
+    - [X] Slice 2, the transport: =AwaitingInputKind::LoginExpired= (wire rule 3), =InboxItemKind::LoginExpired= that outlives the agent, =state_reason= on the session view. 1066dc2089, landed in 9b96dcb750.
+    - [X] Slice 4, rotation (=crates/ah-rest-server/src/login_rotation.rs=): =switch_on_behalf= with reason =auth_failure=, then the continuation prompt and =SessionResumed= (system); otherwise a login request bound to the session whose completion resumes it; the =InboxLoginRotation= block. 01f6fb09a8, landed in 8ba1cd88e3.
+    - [X] Slice 3a, the local 401: the =LoginRejected= proxy notice (selector 16), sent by the MITM and the rewriting proxy (Responses HTTP and WebSocket, Anthropic, chat, Gemini) and applied by both recorders. b5dd79fe1f and 764119d9dc, landed in bf59f165ce.
+    - [X] Slice 3b, the remote 401: =login_rejected= in the capture log, =loginRejected= on the relayed record, read by both recorders. 22365572d0, landed in d3b8b7ba24.
+
+*** Verification
+    - test_name: the_real_expired_login_line_parks_as_login_expired
+      description: Slice 1, crates/ah-agent-activity/tests/login_expired.rs, with its neighbours (the code, not the wording; holds whatever runs and outlives the agent; published at once and released by a resume).
+      vacuity_guard: the real Claude Code line (2.1.322) parks, and the state reads waiting_on_operator with reason login_expired
+      negative_control: a rate limit, a server error, the 403 organization refusal and a 401 the agent recovered from are not an expired login; a plain turn end names no reason
+      falsifying_mutation: each behaviour disabled in turn (the park kind, the hold, the reason) turned its test red
+      status: passing (2026-12-10)
+    - test_name: test_ni_areq3_an_expired_login_is_its_own_wait_and_outlives_the_agent
+      description: Slice 2, crates/ah-rest-server/src/inbox_tests.rs and the recorder's an_expired_login_parks_at_once_with_its_own_refinement: the kind, survival through completed, failed and finished, dismissal by cancelled, release by a resume and by working, the reason in the view.
+      negative_control: cancelled dismisses the item; a resume and a working state release it
+      falsifying_mutation: the kind mapping, the outlives rule, the reason and the recorder's refinement, each reverted, turned a test red
+      status: passing (2026-12-10)
+    - test_name: an_expired_login_is_rotated_to_another_account_and_the_session_resumes
+      description: Slice 4, crates/ah-rest-server/tests/account_switch_hub.rs against a stand-in proxy, with an_expired_login_with_no_alternate_raises_a_login_request_whose_completion_resumes and an_expired_login_no_proxy_holds_raises_a_login_request.
+      vacuity_guard: the switch is recorded with reason auth_failure, the continuation prompt is delivered and the wait leaves the inbox
+      falsifying_mutation: no resume after a switch, no login request, and no resume on the request's completion each turned its path red
+      status: passing (2026-12-10)
+    - test_name: a_provider_401_passed_on_is_announced_on_every_local_path
+      description: Slice 3a, crates/llm-api-proxy/tests/login_rejected_notice.rs (every local path), with only_a_provider_401_passed_on_is_a_login_rejection and the recorder's a_proxy_login_refusal_makes_the_next_turn_end_an_expired_login.
+      negative_control: the_organization_refusal_and_other_answers_are_not_login_rejections; a_recorder_that_did_not_declare_the_notice_is_not_sent_it
+      falsifying_mutation: the classifier and reader gating, the MITM emitter, the rewriting proxy's emitter and the recorder's application, each reverted, turned a test red
+      status: passing (2026-12-11)
+    - test_name: remote_capture_log_marks_a_provider_login_refusal
+      description: Slice 3b, crates/llm-api-proxy/tests/remote_injection.rs, end to end through the remote proxy with a one-account session, with a_login_refusal_is_logged_and_served_with_its_record and the recorder's a_remote_proxy_batch_carries_its_login_refusals.
+      vacuity_guard: the expired-login 401 reaches the agent and its log line is marked
+      negative_control: the organization refusal's 401 and a 200 on the same session are not marked
+      falsifying_mutation: the injection's pass-through, the capture log, the relay mapping and the recorder's batch reading, each reverted, turned a test red
+      status: passing (2026-12-11)
+
+** NI-M10: Monitors, wakeups, the edit drought and session expectations (operator decisions, 2026-12-18)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NI-M9
+   :END:
+
+   The operator's decisions of 2026-12-18 on NI-OD1 and NI-OD2, and the
+   detector and the per-session expectations his answer asked for, and his
+   decisions of 2026-12-19: the attention signals' optional pre-filter, the
+   signals of a session without a Manager, the 15-minute threshold and how
+   the wakes are delivered. NI-M0 closes once the items still pending are
+   decided.
+
+*** Spec Changes
+    - spec: specs/Session-Activity-States.md
+      sections: Signals (T2); NI-OD1; NI-OD2; the blocking table
+      summary: A running Monitor keeps a session out of the inbox, except the notifications Monitor the proxy synthesised, which the ledger leaves out of watchers by its recorded tool-call id; a pending ScheduleWakeup is work in flight.
+      commits: b770753b0e
+      approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
+    - spec: specs/Agent-Anti-Halting.md
+      sections: AAH-AREQ6; Edit Drought Detector
+      summary: No edit for [anti_halting.edit_drought] after (default 15m) wakes the session's Manager as a stalled task; it runs on the hub and is never an inbox item.
+      commits: b770753b0e
+      approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ56; Triggers
+      summary: A Manager sets quiet_until, edit_drought off and expect_input_by on a session (REST and ah session expect, on the card, cleared at session end); an edit drought and a passed expect_input_by wake it.
+      commits: b770753b0e
+      approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
+    - spec: specs/Session-Activity-States.md
+      sections: NI-OD2; Agent-Anti-Halting.md Edit Drought Detector; Manager-Agent.md FM-AREQ56, Triggers; Workspace-Feed.md What the feed carries
+      summary: An optional Claude Haiku 5.5 pre-filter in front of the Manager's event fork drops a working attention signal; a session without a Manager raises its edit drought and attention signals in the operator's inbox; the threshold stays 15m; both wakes are workspace feed events delivered as fork triggers.
+      commits: fe3e446a57 and the commit that records these decisions
+      approval: approved 2026-12-19 by ZK (NI wake delivery; NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)
+
+*** Deliverables
+    - [ ] The proxy records the tool-call id of the notifications Monitor it synthesises in its first-response bootstrap, and ClaudeTaskLedger (crates/ah-agent-activity/src/claude_ledger.rs, which today counts every Monitor) leaves exactly the task that call started out of watchers.
+    - [ ] A pending ScheduleWakeup counts as work in flight in the inbox's wait (NI-OD8), with its fire time on the card.
+    - [ ] The edit-drought detector on the hub: an edit is a successful file-edit tool call, the shim's FileWrite, a commit or a push; [anti_halting.edit_drought] after, default 15m; a stalled-task wake of the session's Manager, only while the session is not waiting on the operator, never an inbox item.
+    - [ ] Session expectations: quiet_until, edit_drought off and expect_input_by, through the REST API and ah session expect; shown on the session card, cleared at session end; a passed expect_input_by wakes the Manager.
+    - [ ] The wakes: session.edit_drought and session.input_overdue are workspace feed events, delivered to the Manager as fork triggers and never fed into its baseline; a session without a Manager raises its edit drought and a passed expect_input_by in the operator's inbox (the latter a Manager decision 2026-12-19, open to the operator's veto).
+    - [ ] The attention signals (a wakeup turn repeating its report, a prose wait): each wakes the Manager's event fork, or the operator's inbox for a session without a Manager; the optional Claude Haiku 5.5 pre-filter ([manager.attention_pre_filter] enabled, true by default: a Manager decision 2026-12-19, open to the operator's veto) drops a working one.
+
+*** Verification
+    - test_name: the_bootstrapped_notifications_monitor_is_not_a_watcher
+      description: In crates/ah-agent-activity, a transcript whose Monitor call carries the recorded bootstrap tool-call id leaves the session's turn end needing input, as if nothing ran.
+      negative_control: an agent-armed Monitor running ah agent notifications, with any other id, is a watcher and keeps the session waiting_on_background
+      falsifying_mutation: ignoring the recorded id counts the bootstrapped Monitor again
+      status: pending
+    - test_name: a_pending_wakeup_is_work_in_flight
+      description: A session-state scenario where a turn ends with a ScheduleWakeup pending stays waiting_on_background until scheduled_task_fire, and its card carries the fire time.
+      status: pending
+    - test_name: an_edit_drought_wakes_the_manager_after_15_minutes
+      description: On the hub, a working session with no edit for 15 minutes raises one stalled-task wake for its Manager and no inbox item; an edit-tool write, a shim FileWrite, a commit and a push each reset it.
+      vacuity_guard: the wake reaches the Manager's trigger queue
+      negative_control: a session that edits every few minutes raises nothing, and neither does one waiting on the operator
+      status: pending
+    - test_name: edit_drought_off_and_quiet_until_hold_the_wake
+      description: edit_drought off prevents the wake for that session only; quiet_until delays it to the time given and silences nothing else.
+      status: pending
+    - test_name: expect_input_by_wakes_the_manager
+      description: A session that has neither asked nor finished by expect_input_by wakes its Manager; one that asked or finished first does not.
+      status: pending
+    - test_name: session_expectations_are_shown_and_cleared
+      description: ah session expect and the REST route set each expectation; the session card shows it, and it is gone after the session ends.
+      status: pending
+    - test_name: the_wakes_are_feed_events_that_fork_the_manager
+      description: An edit drought and a passed expect_input_by are recorded as session.edit_drought and session.input_overdue feed events for the session's Manager, and a session without a Manager raises each as an operator inbox item instead.
+      negative_control: the Manager's baseline is never fed the wake itself
+      status: pending
+    - test_name: the_attention_pre_filter_drops_only_working_signals
+      description: With [manager.attention_pre_filter] enabled, a signal the pre-filter answers working wakes nothing, and waiting_on_operator or stuck wakes the Manager's event fork with the answer attached; with it off, every signal wakes the fork.
+      falsifying_mutation: letting the pre-filter raise an inbox item itself fails it
+      status: pending
+
+*** Pending
+    - Not yet put to the operator: the edit drought's agent-proposed details (the rest of the working-time rule, one wake per drought and its closure, what the wake says, a floor on lowering after, a monitoring session launched with edit_drought off).
+    - Not yet put to the operator: that expectations are recorded in the Manager's journal, and whether they survive a relaunch.

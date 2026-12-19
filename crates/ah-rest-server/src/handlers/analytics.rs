@@ -25,7 +25,8 @@ use ah_analytics::{
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     AnalyticsCounter, AnalyticsQuery, AnalyticsRollup, AnalyticsSample, AnalyticsScopeTier,
-    FilterQuery, Session, SessionSnapshotFootprint,
+    FilterQuery, PreventedHaltLeafGroup, PreventedHaltLeafName, PreventedHaltLeafTable, Session,
+    SessionSnapshotFootprint,
 };
 use axum::{
     Extension, Json,
@@ -186,4 +187,43 @@ pub async fn get_analytics(
         samples,
         snapshot_footprint: footprint,
     }))
+}
+
+/// The prevented-halt leaf table as `GET
+/// /api/v1/analytics/prevented-halt-leaves` serves it: every leaf of
+/// [`ah_analytics::prevented_halts::leaf::LEAVES`] in its order, and every
+/// group of [`ah_analytics::prevented_halts::leaf::GROUPS`] with its note
+/// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+///
+/// This copies the one table in code onto the wire and adds nothing: the
+/// WebUI renders a leaf's name only from this answer, so it shows what the TUI
+/// shows. Public so the cross-surface fixture the WebUI tests read is written
+/// from exactly what the server serves.
+pub fn prevented_halt_leaf_table() -> PreventedHaltLeafTable {
+    use ah_analytics::prevented_halts::leaf;
+    PreventedHaltLeafTable {
+        leaves: leaf::LEAVES
+            .iter()
+            .map(|l| PreventedHaltLeafName {
+                key: l.key.to_string(),
+                name: l.name.to_string(),
+                group: l.group.to_string(),
+            })
+            .collect(),
+        groups: leaf::GROUPS
+            .iter()
+            .map(|g| PreventedHaltLeafGroup {
+                key: g.key.to_string(),
+                name: g.name.to_string(),
+                note: g.note.map(str::to_string),
+            })
+            .collect(),
+    }
+}
+
+/// `GET /api/v1/analytics/prevented-halt-leaves` — the leaf names, from the
+/// one table in code ([`prevented_halt_leaf_table`]). The same for every
+/// caller: it names causes, and carries no session's data.
+pub async fn get_prevented_halt_leaves() -> Json<PreventedHaltLeafTable> {
+    Json(prevented_halt_leaf_table())
 }

@@ -26,6 +26,13 @@
 //!   `FeaturesReannounceResponse`, on a stream of its own, replaces that
 //!   organization's inventory. Both on the hosted gateway login and on the
 //!   workstation's SQLite database.
+//! * **The chat-history import token (HSS6).** An executor asks for it with
+//!   `IssueChatHistoryImportToken` (`specs/Hub-Synced-Session-Search.md` §
+//!   "How a device obtains the import token"): a workstation gateway (SQLite)
+//!   and a single-owner PostgreSQL hub's gateway issue a `chat_history_import`
+//!   token carrying the SVID's executor id and organization; a multi-tenant
+//!   (hosted PostgreSQL) gateway, a gateway without a signing key and a
+//!   per-session VM's identity are refused.
 //!
 //! These run on every platform: the helpers use nothing Unix-specific.
 
@@ -1887,7 +1894,9 @@ async fn ask(connection: &quinn::Connection, message: &ControlMessage) -> Option
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::parallel(env)]
 async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
-    use ah_connectivity::control_messages::{IssueRecordingUploadToken, IssueSessionImportToken};
+    use ah_connectivity::control_messages::{
+        IssueChatHistoryImportToken, IssueRecordingUploadToken, IssueSessionImportToken,
+    };
     let mut log = TestLog::new("session-scoped-tokens");
     let ca = generate_test_ca();
     let (database, _dir) = local_database().await;
@@ -1966,11 +1975,16 @@ async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
         &ControlMessage::IssueSessionImportToken(IssueSessionImportToken {}),
     )
     .await;
+    let chat_import = ask(
+        &connection,
+        &ControlMessage::IssueChatHistoryImportToken(IssueChatHistoryImportToken {}),
+    )
+    .await;
     let issued = |answer: &Option<ControlMessage>| {
         matches!(answer, Some(ControlMessage::RecordingUploadTokenIssued(_)))
     };
     log.record(format!(
-        "own={} other={} import={}",
+        "own={} other={} import={} chat_import={chat_import:?}",
         issued(&own),
         issued(&other),
         issued(&import)
@@ -1983,6 +1997,14 @@ async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
         "another session's recording token must not be issued to a per-session VM"
     );
     assert!(!issued(&import), "a per-session VM imports no sessions");
+    assert!(
+        matches!(
+            chat_import,
+            Some(ControlMessage::RecordingUploadTokenRefused(_))
+        ),
+        "a per-session VM serves an agent session, which must not write the owner's chat \
+         history: {chat_import:?}"
+    );
 }
 
 /// The executor side of the long-running-daemon test: dial the gateway with
@@ -3101,4 +3123,413 @@ async fn hosted_recorder_counts_one_executor_once_across_concurrent_orders() {
     );
     assert_eq!(after_first, (vec!["exec-twice".to_string()], true));
     assert_eq!(after_second, (vec![], false));
+}
+
+/// What the gateway holds for `executor_id` of the local fleet tenant: its
+/// lease (owned?, epoch), its registry bindings, its presence, its stored
+/// inventory and whether `session`'s route still names an executor.
+async fn local_holdings(
+    gateway: &Gateway,
+    database: &Database,
+    executor_id: &str,
+    session: &str,
+) -> String {
+    let lease = ExecutorGatewayStore::new(database.pool())
+        .get(DEFAULT_CELL_ID, executor_id, LOCAL_TENANT)
+        .await
+        .expect("read the local lease")
+        .map(|lease| (lease.owner_node.is_some(), lease.epoch));
+    let presence = gateway
+        .presence
+        .snapshot_in(executor_id, &PresenceScope::org(LOCAL_TENANT.to_string()))
+        .await
+        .map(|record| record.state.presence);
+    let routed = matches!(
+        gateway.router.route_session(session).await,
+        Some(ExecutorRoute::Executor { .. })
+    );
+    format!(
+        "lease={lease:?} bindings={} presence={presence:?} inventory={:?} routed={routed}",
+        gateway.registry.list_bindings().await.len(),
+        inventory(database.pool(), executor_id, LOCAL_TENANT).await,
+    )
+}
+
+/// A daemon handed over to a successor (`specs/Auto-Daemonization.md`
+/// § Automatic fleet enrollment, step 4, amended 2026-12-08): the
+/// predecessor leaves its enrollment connection open and the successor
+/// connects as the same executor before the predecessor's connection goes
+/// away. When the older connection then closes, the gateway leaves
+/// everything the newer one holds: its lease (the newer claim's epoch fences
+/// the older release), its registry binding and presence, its stored
+/// feature inventory and the routes of its sessions. Without that fence the
+/// older connection's close took the executor out of placement, wiped its
+/// inventory and dropped its sessions' routes while the successor served
+/// (`issues/2026-12-08-a-hand-over-drain-announces-goodbye-so-the-hub-drops-the-executor-even-when-a-successor-takes-over.org`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn an_older_connection_closing_after_a_newer_one_claimed_leaves_the_newer_ones_holdings() {
+    let mut log = TestLog::new("older-closes-after-newer-claimed");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-handover"), &[], true);
+    let (older, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-handover",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let older = older.expect("the predecessor's connection is admitted");
+    let (newer, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-handover",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let newer = newer.expect("the successor's connection is admitted");
+    let client: Arc<dyn ExecutorPullClient> = Arc::new(InertPullClient);
+    gateway
+        .router
+        .set_executor_route_with_tenant(
+            "sess-handover",
+            "exec-handover".to_string(),
+            LOCAL_TENANT.to_string(),
+            client,
+        )
+        .await;
+    let before = local_holdings(&gateway, &database, "exec-handover", "sess-handover").await;
+
+    older.close();
+    gateway.wait_finished(1).await;
+    let after = local_holdings(&gateway, &database, "exec-handover", "sess-handover").await;
+    log.record(format!("before={before}\nafter the older close={after}"));
+    newer.close();
+    gateway.wait_finished(2).await;
+
+    assert_eq!(
+        before,
+        "lease=Some((true, 2)) bindings=1 presence=Some(Available) \
+         inventory=[\"os.linux=available\", \"vm.kvm=available\"] routed=true",
+        "the newer connection's claim holds the lease at epoch 2"
+    );
+    assert_eq!(
+        after, before,
+        "the older connection's close must leave the newer connection's holdings"
+    );
+}
+
+/// The other order: the predecessor's connection goes away before the
+/// successor connects (a crash, or a successor slower than the server's
+/// idle timeout). The gateway releases the executor on that close, as for
+/// any daemon that went away, and the successor's connection claims it
+/// afresh with a newer epoch and holds everything again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn an_older_connection_closing_before_a_newer_one_connects_is_released_and_reclaimed() {
+    let mut log = TestLog::new("older-closes-before-newer-connects");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-handover"), &[], true);
+    let (older, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-handover",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let older = older.expect("the predecessor's connection is admitted");
+    older.close();
+    gateway.wait_finished(1).await;
+    let gone = local_holdings(&gateway, &database, "exec-handover", "sess-handover").await;
+
+    let (newer, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-handover",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let newer = newer.expect("the successor's connection is admitted");
+    let client: Arc<dyn ExecutorPullClient> = Arc::new(InertPullClient);
+    gateway
+        .router
+        .set_executor_route_with_tenant(
+            "sess-handover",
+            "exec-handover".to_string(),
+            LOCAL_TENANT.to_string(),
+            client,
+        )
+        .await;
+    let reclaimed = local_holdings(&gateway, &database, "exec-handover", "sess-handover").await;
+    log.record(format!(
+        "after the older close={gone}\nafter the newer connect={reclaimed}"
+    ));
+    newer.close();
+    gateway.wait_finished(2).await;
+
+    assert_eq!(
+        gone, "lease=Some((false, 1)) bindings=0 presence=None inventory=[] routed=false",
+        "a close with no newer connection releases the executor"
+    );
+    assert_eq!(
+        reclaimed,
+        "lease=Some((true, 2)) bindings=1 presence=Some(Available) \
+         inventory=[\"os.linux=available\", \"vm.kvm=available\"] routed=true",
+        "the newer connection claims the executor afresh"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The chat-history import token (HSS6)
+// ---------------------------------------------------------------------------
+
+/// Ask for a chat-history import token over `connection`.
+async fn ask_chat_history_import_token(connection: &quinn::Connection) -> Option<ControlMessage> {
+    ask(
+        connection,
+        &ControlMessage::IssueChatHistoryImportToken(
+            ah_connectivity::control_messages::IssueChatHistoryImportToken {},
+        ),
+    )
+    .await
+}
+
+/// The claims of an issued token, validated by the hub's own signer, or a
+/// description of the answer that issued none.
+fn issued_claims(
+    answer: &Option<ControlMessage>,
+    signer: &ah_rest_server::recording_upload_auth::RecordingUploadTokens,
+) -> Result<
+    (
+        ah_rest_server::recording_upload_auth::RecordingUploadClaims,
+        u64,
+    ),
+    String,
+> {
+    match answer {
+        Some(ControlMessage::RecordingUploadTokenIssued(issued)) => signer
+            .validate(&issued.token)
+            .map(|claims| (claims, issued.expires_in_secs))
+            .map_err(|error| format!("an issued token that does not validate: {error}")),
+        other => Err(format!("no token: {other:?}")),
+    }
+}
+
+/// Check that `claims` are a `chat_history_import` token for `executor_id`
+/// of `org_id`, naming no session, for at most an hour.
+fn assert_chat_history_import_claims(
+    claims: &ah_rest_server::recording_upload_auth::RecordingUploadClaims,
+    expires_in_secs: u64,
+    executor_id: &str,
+    org_id: &str,
+) {
+    use ah_rest_server::recording_upload_auth::RecordingUploadScope;
+    assert_eq!(
+        claims.scope_kind(),
+        Some(RecordingUploadScope::ChatHistoryImport),
+        "{claims:?}"
+    );
+    assert_eq!(
+        claims.executor_id, executor_id,
+        "the SVID's executor: {claims:?}"
+    );
+    assert_eq!(claims.org_id, org_id, "the SVID's organization: {claims:?}");
+    assert!(
+        claims.sid.is_empty(),
+        "the token names no session: {claims:?}"
+    );
+    assert!(
+        expires_in_secs > 0 && expires_in_secs <= 3_600,
+        "a recording-upload token's lifetime, at most an hour: {expires_in_secs}"
+    );
+}
+
+/// HSS6 (`specs/Hub-Synced-Session-Search.md` § "How a device obtains the
+/// import token"): a workstation hub's gateway (SQLite, single-user) answers
+/// `IssueChatHistoryImportToken` with a `chat_history_import` token carrying
+/// the executor id and organization of the connection's SVID, signed by the
+/// hub's signer; a gateway without a signing key refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn a_workstation_gateway_issues_a_chat_history_import_token() {
+    let mut log = TestLog::new("chat-history-import-token-local");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let signer = ah_rest_server::recording_upload_auth::RecordingUploadTokens::ephemeral();
+    let gateway = Gateway::start_with_recording_tokens(
+        &ca,
+        database.clone(),
+        LOCAL_TENANT,
+        Some(signer.clone()),
+    )
+    .await;
+    let executor_id = "exec-chat-import";
+    let svid = issue_leaf(&ca, &executor_spiffe_id(executor_id), &[], true);
+    record_svid(
+        &database,
+        &svid,
+        executor_id,
+        chrono::Utc::now().timestamp() - 1,
+    )
+    .await;
+    let (executor, connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        executor_id,
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the executor is admitted");
+    let answer = ask_chat_history_import_token(&connection).await;
+    log.record(format!("answer: {answer:?}"));
+    executor.close();
+    gateway.wait_finished(1).await;
+    let (claims, expires_in_secs) = issued_claims(&answer, &signer).expect("a token");
+    assert_chat_history_import_claims(&claims, expires_in_secs, executor_id, LOCAL_TENANT);
+
+    // Without a signing key nothing can be issued.
+    let (database, _dir) = local_database().await;
+    let keyless = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    record_svid(
+        &database,
+        &svid,
+        executor_id,
+        chrono::Utc::now().timestamp() - 1,
+    )
+    .await;
+    let (executor, connection) = Executor::connect(
+        &ca,
+        keyless.addr,
+        executor_id,
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the executor is admitted");
+    let answer = ask_chat_history_import_token(&connection).await;
+    log.record(format!("keyless answer: {answer:?}"));
+    executor.close();
+    keyless.wait_finished(1).await;
+    assert!(
+        matches!(answer, Some(ControlMessage::RecordingUploadTokenRefused(_))),
+        "a gateway without a signing key refuses: {answer:?}"
+    );
+}
+
+/// HSS6: a multi-tenant server does not serve the chat-history ingestion
+/// route (`501`), so its gateway refuses the token; it is recognised as for
+/// `session_import`, by its PostgreSQL store (the hosted gateway login).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
+async fn a_multi_tenant_gateway_refuses_a_chat_history_import_token() {
+    let mut log = TestLog::new("chat-history-import-token-hosted");
+    let ca = generate_test_ca();
+    let cell = HostedCell::prepare(&ca, "chatimp").await;
+    let gateway = Gateway::start_with_recording_tokens(
+        &ca,
+        cell.gateway.clone(),
+        "unused-on-postgres",
+        Some(ah_rest_server::recording_upload_auth::RecordingUploadTokens::ephemeral()),
+    )
+    .await;
+    let (executor, connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        &cell.instance_id,
+        &cell.svid_a,
+        &cell.org_a,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("org A's executor is admitted");
+    let answer = ask_chat_history_import_token(&connection).await;
+    log.record(format!("answer: {answer:?}"));
+    executor.close();
+    gateway.wait_finished(1).await;
+    drop(gateway);
+    cell.release().await;
+    assert!(
+        matches!(answer, Some(ControlMessage::RecordingUploadTokenRefused(_))),
+        "a multi-tenant gateway issues no chat-history import token: {answer:?}"
+    );
+}
+
+/// HSS6: a single-owner PostgreSQL hub is a single-user hub that serves the
+/// chat-history ingestion route, so its gateway, whose fleet state shares
+/// the hub's single-owner database, issues the token although its store is
+/// PostgreSQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn a_single_owner_postgres_gateway_issues_a_chat_history_import_token() {
+    let mut log = TestLog::new("chat-history-import-token-single-owner");
+    let admin_url = postgres_url();
+    let dbname = format!("gwchatimp_{}", uniq());
+    let admin = any_pool(&admin_url).await;
+    sqlx::raw_sql(&format!("CREATE DATABASE {dbname}"))
+        .execute(&admin)
+        .await
+        .expect("create the hub's database");
+    let database = Arc::new(
+        Database::open_single_owner_postgres(
+            &url_with_database(&admin_url, &dbname),
+            &PoolConfig::default(),
+        )
+        .await
+        .expect("open the hub's single-owner PostgreSQL database"),
+    );
+    let ca = generate_test_ca();
+    let signer = ah_rest_server::recording_upload_auth::RecordingUploadTokens::ephemeral();
+    let gateway = Gateway::start_with_recording_tokens(
+        &ca,
+        database.clone(),
+        LOCAL_TENANT,
+        Some(signer.clone()),
+    )
+    .await;
+    let executor_id = "exec-chat-import-pg";
+    let svid = issue_leaf(&ca, &executor_spiffe_id(executor_id), &[], true);
+    record_svid(
+        &database,
+        &svid,
+        executor_id,
+        chrono::Utc::now().timestamp() - 1,
+    )
+    .await;
+    let (executor, connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        executor_id,
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the executor is admitted");
+    let answer = ask_chat_history_import_token(&connection).await;
+    log.record(format!("answer: {answer:?}"));
+    executor.close();
+    gateway.wait_finished(1).await;
+    drop(gateway);
+    database.pool().close().await;
+    let _ = sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)"))
+        .execute(&admin)
+        .await;
+    admin.close().await;
+    let (claims, expires_in_secs) = issued_claims(&answer, &signer).expect("a token");
+    assert_chat_history_import_claims(&claims, expires_in_secs, executor_id, LOCAL_TENANT);
 }

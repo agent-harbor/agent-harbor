@@ -20,13 +20,15 @@
 
 import { createSignal, type Accessor } from 'solid-js';
 
+import { t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 export type CallActivationMode = 'open' | 'click' | 'hold';
 
 /** The modes, in the order the panel offers them, with their words. */
-export const CALL_ACTIVATION_MODES: { mode: CallActivationMode; label: string }[] = [
-  { mode: 'open', label: 'Open microphone' },
-  { mode: 'click', label: 'Click to talk' },
-  { mode: 'hold', label: 'Hold to talk' },
+export const CALL_ACTIVATION_MODES: { mode: CallActivationMode; label: Msg }[] = [
+  { mode: 'open', label: t`Open microphone` },
+  { mode: 'click', label: t`Click to talk` },
+  { mode: 'hold', label: t`Hold to talk` },
 ];
 
 /** The storage key of the remembered mode. */
@@ -48,6 +50,11 @@ export interface CallActivation {
   /** Hold-to-talk: the control is held, then released. */
   holdStart(): void;
   holdEnd(): void;
+  /**
+   * Mutes or unmutes in any mode, leaving the mode as chosen: the compact call
+   * bar's microphone button on a phone with its keyboard up (WCALL-AREQ4).
+   */
+  toggle(): void;
 }
 
 function isMode(value: unknown): value is CallActivationMode {
@@ -97,6 +104,9 @@ export function createCallActivation(
     },
     holdEnd() {
       if (mode() === 'hold') setTalking(false);
+    },
+    toggle() {
+      setTalking(!talking());
     },
   };
 }

@@ -1,0 +1,63 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Feedback and Starting-Point Review Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings the code in line with an Agent-Feedback or Session-Starting-Points section; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-12-04
+  :executive_summary: Planned: the session copy of a feedback answer names its request (FSRG-M1); a launch records its session before preparing the starting point it selected (FSRG-M2).
+  :current_milestone: FSRG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make feedback delivery and starting-point garbage collection meet what Agent-Feedback.md and Session-Starting-Points.md state.
+  :related_specs: [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]], [[file:../specs/Session-Starting-Points.md][Session-Starting-Points.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** FSRG-M1: The session copy of a feedback answer names the request it answers
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The message the server delivers into the session when a feedback request is answered is framed as the answer to that request: it names the request's =feedbackId= and its question, then the answer and any comment ([[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "3. Wait for a response", "Blocking is safe for a session-bound request").
+
+*** Verification
+    - test_name: the_session_copy_of_an_answer_names_its_feedback_request
+      description: Answer a session-bound options request whose session is live; the text delivered into the session contains the request's feedbackId and its question as well as the selected option. Today it is the bare answer (compose_feedback_message). Control: the row the agent polls carries the same answer.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/feedback.rs - =compose_feedback_message= composes the bare answer and comment.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
+
+** FSRG-M2: A launch records its session before it prepares the starting point it selected
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Every launch path that selects a starting point records its session, naming the starting point (=base_snapshot_id=, and the artifact identity for an image), before =prepare_workspace= reads the snapshot, so a garbage-collection claim between selection and preparation is refused ([[file:../specs/Session-Starting-Points.md][Session-Starting-Points.md]] § "A starting point in use is never deleted"). Where a path prepares first, it is reordered.
+
+*** Verification
+    - test_name: a_gc_claim_after_selection_is_refused_once_the_session_is_recorded
+      description: Select a starting point for a launch, then run claim_for_gc_if_not_in_use for it before the workspace is prepared; the claim is refused and the launch prepares and runs. Control: with no launch, the same claim succeeds.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-local-db/src/models.rs - =claim_for_gc_if_not_in_use=, the conditional claim.
+    - crates/ah-starting-point/src/host_fs.rs - =prepare_workspace=, =delete=.
+
+*** Outstanding Tasks
+    - [ ] Trace the launch paths (CLI, daemon, REST) for the order of the session insert and =prepare_workspace=; write the test above against the first path that prepares first.

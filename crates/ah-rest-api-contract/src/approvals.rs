@@ -49,6 +49,11 @@ pub const APPROVAL_CATEGORIES: [RequestCategory; 3] = [
 /// [`APPROVAL_CATEGORIES`] and refuses a `site_pack` step.
 pub const SITE_PACK_APPROVAL_CATEGORY: RequestCategory = RequestCategory::OrgChange;
 
+/// The category of an [`ApprovalStepKind::SetupPlan`] request: changing what
+/// an installed Extension configures in the organization is the authority that
+/// changes the organization's configuration.
+pub const SETUP_PLAN_CATEGORY: RequestCategory = RequestCategory::OrgChange;
+
 /// The category of a [`ApprovalStepKind::SitePackPromotion`] request:
 /// `org.change`, the authority over the organization's own set in
 /// `.ah/org/` (`specs/Extensions.md` § "Promotion and publication",
@@ -106,6 +111,14 @@ pub enum ApprovalStepKind {
     /// Harbor's publication gate raises one, and no session capability covers
     /// it.
     SitePackPublication,
+    /// An Extension's setup plan (`specs/Extensions.md` § "The setup plan and
+    /// its operations"): the typed operations a setup session will apply. The
+    /// `details` carry the Extension (`extension`), the plan's hash
+    /// (`planHash`) and one `operation` per typed operation; an approval
+    /// covers that hash only. Its category is [`SETUP_PLAN_CATEGORY`]
+    /// (`org.change`); only the hub raises one, when a setup session submits
+    /// its plan, and no session capability covers it, so a person decides.
+    SetupPlan,
 }
 
 impl ApprovalStepKind {
@@ -117,6 +130,7 @@ impl ApprovalStepKind {
             ApprovalStepKind::SitePack => Some(SITE_PACK_APPROVAL_CATEGORY),
             ApprovalStepKind::SitePackPromotion => Some(SITE_PACK_PROMOTION_CATEGORY),
             ApprovalStepKind::SitePackPublication => Some(SITE_PACK_PUBLICATION_CATEGORY),
+            ApprovalStepKind::SetupPlan => Some(SETUP_PLAN_CATEGORY),
             ApprovalStepKind::Message
             | ApprovalStepKind::Offer
             | ApprovalStepKind::Transfer
@@ -939,6 +953,67 @@ pub struct WithdrawApprovalRequest {
     pub reason: Option<String>,
 }
 
+/// Response of `POST /api/v1/approval-requests/{id}/decision-challenge`: a
+/// single-use challenge an enrolled front-end has its platform sign to decide
+/// the request (`specs/Interactive-Login-Requests.md` APR-AREQ12). It is bound
+/// to the request and to the decision it was asked for (the body of the
+/// challenge request: `decision`, `editedText`, `reason`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionChallenge {
+    /// The challenge, base64url; sent back in `Ah-Decision-Challenge`.
+    pub challenge: String,
+    /// When it stops being accepted (ISO 8601, UTC): five minutes from now.
+    pub expires_at: String,
+    /// The bytes the platform signs (ECDSA P-256 with SHA-256), base64url:
+    /// `ah-approval-decision-v1`, the request id, the challenge and the
+    /// SHA-256 of the decision, one per line. The signature (DER or the
+    /// 64-byte `r || s`, base64url) goes in `Ah-Decision-Signature`.
+    pub signed_message: String,
+}
+
+/// Body of `POST /api/v1/approval-front-ends`: enrol a front-end to decide
+/// approval requests itself (APR-AREQ12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnrolApprovalFrontEnd {
+    /// Its name (`codetracer`): 1..=64 ASCII letters, digits, `-`, `_`, `.`.
+    pub name: String,
+    /// The public half of its decision key, held in its platform's key store:
+    /// a P-256 point, uncompressed SEC1, base64url.
+    pub public_key: String,
+}
+
+/// An enrolled approval front-end (APR-AREQ12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalFrontEnd {
+    /// Its name.
+    pub name: String,
+    /// The person who enrolled it; its decisions are that person's.
+    pub enrolled_by: String,
+    /// When it was enrolled.
+    pub enrolled_at: String,
+    /// When it last decided a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    /// When it was revoked; a revoked front-end's decisions are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+/// Response of `GET /api/v1/approval-front-ends`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalFrontEndList {
+    /// The organization's front-ends, revoked ones included, by name.
+    pub front_ends: Vec<ApprovalFrontEnd>,
+}
+
 /// Response of `GET /api/v1/approval-requests`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -1030,6 +1105,9 @@ impl Capability {
             ApprovalStepKind::SitePack
             | ApprovalStepKind::SitePackPromotion
             | ApprovalStepKind::SitePackPublication => &[],
+            // An Extension's setup plan is the person's decision
+            // (Extensions.md § `[setup]`, condition 1).
+            ApprovalStepKind::SetupPlan => &[],
         }
     }
 }

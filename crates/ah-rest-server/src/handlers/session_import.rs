@@ -337,6 +337,17 @@ fn import_identity(
     )
 }
 
+/// The refusal of an owner credential (anything but a `session_import`
+/// token) on an import route of a multi-tenant server (see the module docs,
+/// "Identity"). The handlers and the routes' rate-limit layer answer it alike.
+pub(crate) fn multi_tenant_owner_credential_refusal() -> ServerError {
+    ServerError::Forbidden(
+        "a multi-tenant server registers imported sessions only with the importing \
+         executor's session_import token"
+            .to_string(),
+    )
+}
+
 /// The origin node and owner of the caller of an import route: the
 /// registration and the held lookup derive them alike (see the module docs,
 /// "Identity"), so a host's lookup names exactly the keys its registrations
@@ -359,11 +370,10 @@ fn caller_identity(
         };
     }
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
-        return Err(ServerError::Forbidden(
-            "a multi-tenant server registers imported sessions only with the importing \
-             executor's session_import token"
-                .to_string(),
-        ));
+        // The routes' rate-limit layer refuses these requests first, with
+        // this same answer (`crate::middleware::session_import_rate_limit`);
+        // the handler keeps the check so the identity never rests on a layer.
+        return Err(multi_tenant_owner_credential_refusal());
     }
     let device_id = device_id.map(str::trim).unwrap_or_default();
     if device_id.is_empty() {
@@ -613,6 +623,17 @@ async fn create(
     }
     tx.commit().await.map_err(|e| internal(e.into()))?;
 
+    // Publish a session lifecycle creation event so any live WorkspaceSidebar
+    // subscribed to `/api/v1/session-lifecycle/events` displays the newly
+    // imported session immediately without waiting for a poll cycle.
+    if let Some(journal) = state.session_store.session_lifecycle() {
+        if let Ok(Some(internal)) =
+            state.session_store.get_session_for_tenant(&session_id, org_id, true).await
+        {
+            journal.internal_session_created(&internal, None);
+        }
+    }
+
     response(state, &stored, SessionImportAction::Created).await.map(Some)
 }
 
@@ -661,6 +682,7 @@ fn session_record(session_id: &str, request: &SessionImportRequest) -> SessionRe
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }

@@ -1,0 +1,49 @@
+#+TITLE: No gate compiles the workspace for macOS, so a change that only builds on Linux reaches agents and breaks the macOS build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor @ 7915bc0590 (agents), found by a macOS release dry run; fixed by 744f6f313a (merged as 3e81e25a1b)
+  :area: the local and CI gates (=.pre-commit-config.yaml= clippy, =.github/workflows/ci.yml=); the macOS app and CLI builds
+  :kind: gap
+  :severity: high
+  :END:
+
+* Observed
+
+  =7915bc0590= ("one account for the seeded Manager; sandboxed host-home launches
+  take stored accounts") reached =agents= and did not compile for macOS. The
+  break was found by a macOS build, not before the commit landed, and was fixed
+  afterwards by =744f6f313a=. The commit passed every gate on its way to
+  =agents=, because none of them compiles for macOS:
+
+  - the pre-commit and pre-push clippy hooks lint the host target only, and the
+    hosts that land work are Linux;
+  - the landing queue's gate runs those hooks;
+  - =agents= has no CI, and the macOS outputs are built only by release
+    workflows and by developers on a Mac.
+
+  This is the same gap as the musl one in
+  [[file:2026-12-07-no-gate-compiles-the-workspace-for-musl-so-a-glibc-only-libc-api-reaches-agents-and-breaks-every-linux-release.org][no gate compiles the workspace for musl]]:
+  a target the product ships for is compiled only at release time.
+
+* Expected
+
+  A change that does not compile for a shipped target (macOS on aarch64 and
+  x86_64, as the packaging spec lists them) is refused before it lands on
+  =agents=, not found by the next macOS build.
+
+* Options
+
+  1. A landing-queue or pre-push check running =cargo check --target
+     aarch64-apple-darwin= on the packages a push touches. It needs the Apple
+     target's std in the toolchain; crates that link system frameworks need a
+     macOS host or SDK, so this covers type and cfg errors only.
+  2. The landing queue dispatches a macOS CI job for pushes that change Rust
+     code and waits for it. Real build, but macOS runners are few.
+  3. A scheduled macOS build of =agents= reporting a failure to the committer.
+     Catches the break within a day, does not refuse it.
+
+  Options 1 and 2 of this issue and of the musl one can share one mechanism: a
+  per-target check the queue runs for every shipped target.

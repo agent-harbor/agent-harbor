@@ -184,14 +184,22 @@
           "$ref": "#/$defs/sessions"
         },
         "backlog": {
-          "$ref": "#/$defs/sessions"
+          "description": "Backlog supply B (Balance-Model.md, Backlog supply B), or null when the server has no source of ready work (decided 2026-11-27): then unknown.backlog is 1 and the state is unknown. Never 0 for an unknown backlog.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sessions"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "operator": {
           "description": "Proposed 2026-11-24: the operator supply O in sustainable sessions (Balance-Model.md, Operator supply), this pool's share of the fleet-wide O; in the total, O itself.",
           "$ref": "#/$defs/sessions"
         },
         "throughput": {
-          "description": "min(compute, inference, backlog, operator); min(compute, inference, backlog) while operator is absent.",
+          "description": "min(compute, inference, backlog, operator) over the supplies present: operator while absent and backlog while null take no part in the minimum.",
           "$ref": "#/$defs/sessions"
         },
         "waiting_on_operator": {
@@ -216,6 +224,26 @@
           ]
         }
       },
+      "allOf": [
+        {
+          "description": "An unknown backlog (null) makes the pool's state unknown (Balance-Model.md, Binding resource and state, decided 2026-11-27).",
+          "if": {
+            "required": ["backlog"],
+            "properties": {
+              "backlog": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "unknown"
+              }
+            }
+          }
+        }
+      ],
       "if": {
         "properties": {
           "state": {
@@ -298,7 +326,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "executor", "ownership", "idle_hours", "auto_stop_at"],
+          "required": ["kind", "executor", "ownership", "idle_hours", "projected_idle_hours", "auto_stop_at"],
           "properties": {
             "kind": {
               "const": "rented_compute_idling"
@@ -311,9 +339,21 @@
               "enum": ["managed", "cloud"]
             },
             "idle_hours": {
-              "description": "Hours run with no session in the last fleet.balance.window, projected to the auto-stop.",
+              "description": "Hours run with no session so far: elapsed idle time only (operator, 2026-11-27).",
               "type": "number",
               "minimum": 0
+            },
+            "projected_idle_hours": {
+              "description": "idle_hours plus the hours left until the auto-stop, or null when the executor has none (operator, 2026-11-27).",
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "auto_stop_at": {
               "description": "The executor's auto-stop, or null when it has none.",
@@ -438,8 +478,15 @@
           "$ref": "#/$defs/count"
         },
         "ready": {
-          "description": "ready_work: ready milestones and ready issues.",
-          "$ref": "#/$defs/count"
+          "description": "ready_work: ready milestones and ready issues; null when the server has no source of ready work (decided 2026-11-27), never 0 for an unknown count.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/count"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "waiting_on_operator": {
           "description": "The sum of total.waiting_on_operator's kinds; the popup's on you. A session blocked in the inbox counts here and not in running.",
@@ -471,7 +518,15 @@
           "$ref": "#/$defs/sessions"
         },
         "backlog": {
-          "$ref": "#/$defs/sessions"
+          "description": "The pools' backlog sum, or null when the backlog is unknown (decided 2026-11-27).",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sessions"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "operator": {
           "description": "Proposed 2026-11-24: the operator supply O in sustainable sessions (Balance-Model.md, Operator supply), this pool's share of the fleet-wide O; in the total, O itself.",
@@ -503,6 +558,12 @@
         "operator": {
           "description": "Proposed 2026-11-24: 1 when the operator verdict is unknown, else 0.",
           "$ref": "#/$defs/count"
+        },
+        "backlog": {
+          "description": "Decided 2026-11-27 (Balance-Model.md, Backlog supply B): 1 when the server has no source of ready work, else 0. Fleet-wide: the same in every pool and the total. Optional like operator, so older snapshots stay valid; absent reads as 0.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
         }
       }
     },

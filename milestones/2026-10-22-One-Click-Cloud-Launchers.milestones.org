@@ -641,3 +641,28 @@
     - specs/One-Click-Cloud-Launchers.md
     - crates/ah-cli/src/server/tls_internal.rs
     - crates/ah-cli/src/server/bootstrap_token.rs
+
+** M8: Recovering a hub onto a retained data volume
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4, M5
+   :complexity: small
+   :END:
+
+   Spec: =specs/One-Click-Cloud-Launchers.md= § "Recovering a hub onto a retained data volume". Today every Terraform module creates its own data volume unconditionally (=aws_ebs_volume.data=, =hcloud_volume.data=, =oci_core_volume.data=, =digitalocean_volume.data= and the GCP and Azure equivalents) and no template takes an existing volume, so an operator whose instance and launcher state are gone has no supported way to attach the retained volume to a new hub.
+
+*** Deliverables
+    - [ ] Each Terraform module takes =existing_data_volume_id= (default unset): when set it creates no volume, attaches the named one, and checks its region and zone before creating the instance.
+    - [ ] Each 1-click template (CloudFormation, ARM, OCI stack) takes the equivalent parameter with the same behaviour.
+    - [ ] =docs/guides/self-hosted-cloud-launchers.md= gives, per provider, the recovery procedure: stop or terminate the former instance, detach the volume, launch with the input set; and the =terraform import= route for a user who still has the volume in a state file.
+
+*** Verification
+    - test_name: test_cloud_launcher_existing_data_volume_input
+      file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+      description: For each provider module, =terraform plan= with =existing_data_volume_id= set plans no data-volume resource and one attachment of the named id, and without it plans the volume as today; each template exposes the parameter and creates no volume when it is set.
+      status: pending
+    - test_name: retained_volume_recovery_boots_the_same_hub
+      file: crates/ah-cloud-bootstrap/tests/ (QEMU/KVM boot of the packaged image, as M6's REAL IMAGE BOOT)
+      description: A hub claimed on a data volume is powered off; a new instance with a different launcher document attaches the same volume through the new input; the hub comes up with its recorded TLS mode and database, its owner and API keys, and no new bootstrap token; attaching a volume that is still attached to a running instance fails before any instance is created.
+      status: pending
+

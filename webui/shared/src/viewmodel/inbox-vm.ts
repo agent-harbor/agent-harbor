@@ -35,7 +35,77 @@ import type {
   SessionPriority,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
 import { sessionHandleDisplay } from '../lib/session-handle.js';
+
+/** The session an inbox item belongs to, when a session raised it. */
+export type InboxSession = NonNullable<InboxItem['session']>;
+
+/** An inbox item a session raised: every kind but the ones that need none. */
+export type SessionInboxItem = InboxItem & { session: InboxSession };
+
+/** Whether a session raised `item` (its `session` is present). */
+export function hasSession(item: InboxItem): item is SessionInboxItem {
+  return item.session !== undefined;
+}
+
+/**
+ * What the navigator, the bell and the pages key an item by: its session,
+ * whose page is the item's page, or the item's own id when no session raised
+ * it (an `unreviewed_note`, a `call_verdict` of a call no session started;
+ * specs/REST-Service/API.md § Inbox). A session id never takes the shape
+ * `note:…` or `verdict:…`, so the two never meet.
+ */
+export function inboxItemKey(item: InboxItem): string {
+  return item.session?.id ?? item.id;
+}
+
+/**
+ * How an item no session raised is named, in the current locale: what it
+ * stands for, as its explanation begins (specs/Inbox-Prioritization.md
+ * § Inbox Items, "What it shows").
+ */
+function sessionlessTitle(item: InboxItem): string {
+  if (item.kind === 'unreviewed_note') {
+    const excerpt = item.note?.excerpt;
+    return excerpt
+      ? format(
+          t({ comment: 'excerpt: the start of a voice note’s transcript.' })`Note · ${excerpt}`,
+        )
+      : format(t`Note · couldn't transcribe`);
+  }
+  if (item.kind === 'call_verdict' && item.call) {
+    const title = item.call.title;
+    return format(
+      t({ comment: 'title: the title of the call the verdict is for.' })`Call verdict · ${title}`,
+    );
+  }
+  return item.explanation;
+}
+
+/**
+ * The name the server's own (English) explanation of an item no session
+ * raised begins with, which {@link inboxItemExplanation} strips. It matches
+ * server text, so it is never localized.
+ */
+function sessionlessExplanationPrefix(item: InboxItem): string {
+  if (item.kind === 'unreviewed_note') {
+    const excerpt = item.note?.excerpt;
+    return excerpt ? `Note · ${excerpt}` : "Note · couldn't transcribe";
+  }
+  if (item.kind === 'call_verdict' && item.call) return `Call verdict · ${item.call.title}`;
+  return item.explanation;
+}
+
+/** The title of any inbox item: its session's ({@link inboxSessionTitle}), else what it stands for. */
+export function inboxItemTitle(item: InboxItem): string {
+  return item.session ? inboxSessionTitle(item.session) : sessionlessTitle(item);
+}
+
+/** The tooltip of any inbox item's title ({@link inboxSessionTooltip}). */
+export function inboxItemTooltip(item: InboxItem): string {
+  return item.session ? inboxSessionTooltip(item.session) : sessionlessTitle(item);
+}
 
 /** A connected server missing from a daemon's merged inbox, and why. */
 export type InboxDegradedServer = NonNullable<InboxResponse['degraded']>[number];
@@ -67,8 +137,21 @@ export function formatCountdown(leftMs: number): string {
 /** `12m`, or `1h05m` from an hour, for the compact card indicator. */
 export function formatMinutesLeft(leftMs: number): string {
   const minutes = Math.max(0, Math.floor(leftMs / 60_000));
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`;
+  if (minutes < 60) {
+    return format(
+      t({
+        comment: 'Compact time left: minutes is a number of minutes, m abbreviates minutes.',
+      })`${minutes}m`,
+    );
+  }
+  const hours = Math.floor(minutes / 60);
+  const mm = String(minutes % 60).padStart(2, '0');
+  return format(
+    t({
+      comment:
+        'Compact time left: hours is a number of hours, mm two-digit minutes; h and m abbreviate hours and minutes.',
+    })`${hours}h${mm}m`,
+  );
 }
 
 export type PriorityTone = 'urgent' | 'high' | 'low';
@@ -83,17 +166,20 @@ export interface PriorityChip {
 export function priorityChip(level: SessionPriority | undefined): PriorityChip | null {
   switch (level) {
     case 'urgent':
-      return { level, label: 'Urgent', tone: 'urgent' };
+      return { level, label: format(t({ ctx: 'session priority' })`Urgent`), tone: 'urgent' };
     case 'high':
-      return { level, label: 'High', tone: 'high' };
+      return { level, label: format(t({ ctx: 'session priority' })`High`), tone: 'high' };
     case 'low':
-      return { level, label: 'Low', tone: 'low' };
+      return { level, label: format(t({ ctx: 'session priority' })`Low`), tone: 'low' };
     default:
       return null;
   }
 }
 
 export type WarmthTone = 'warm' | 'expiring' | 'cold';
+
+/** The chip text of a cold prompt cache. */
+const coldLabel = () => format(t({ ctx: 'prompt cache' })`cold`);
 
 export interface WarmthChip {
   tone: WarmthTone;
@@ -124,21 +210,42 @@ export function warmthChip(
   // The server's state was computed at its read; past the deadline the cache
   // is cold whatever it said.
   if ((warmth.state === 'warm' || warmth.state === 'expiring') && timed && left <= 0) {
-    return { tone: 'cold', label: 'cold' };
+    return { tone: 'cold', label: coldLabel() };
   }
   switch (warmth.state) {
     case 'warm': {
-      if (!timed) return { tone: 'warm', label: 'likely warm' };
+      if (!timed) return { tone: 'warm', label: format(t({ ctx: 'prompt cache' })`likely warm`) };
       const countdown = compact ? formatMinutesLeft(left) : formatCountdown(left);
-      return { tone: 'warm', label: `warm ${countdown}`, countdown };
+      return {
+        tone: 'warm',
+        label: format(
+          t({
+            ctx: 'prompt cache',
+            comment:
+              'The prompt cache is warm; countdown: the time until it expires, e.g. 3:12 or 12m.',
+          })`warm ${countdown}`,
+        ),
+        countdown,
+      };
     }
     case 'expiring': {
-      if (compact || !timed) return { tone: 'expiring', label: 'expiring' };
+      if (compact || !timed) {
+        return { tone: 'expiring', label: format(t({ ctx: 'prompt cache' })`expiring`) };
+      }
       const countdown = formatCountdown(left);
-      return { tone: 'expiring', label: `expiring ${countdown}`, countdown };
+      return {
+        tone: 'expiring',
+        label: format(
+          t({
+            ctx: 'prompt cache',
+            comment: 'The prompt cache is about to expire; countdown: the time left, e.g. 0:41.',
+          })`expiring ${countdown}`,
+        ),
+        countdown,
+      };
     }
     case 'cold':
-      return { tone: 'cold', label: 'cold' };
+      return { tone: 'cold', label: coldLabel() };
     default:
       return null;
   }
@@ -150,7 +257,7 @@ export function warmthChip(
  * has room for it), else [`inboxSessionLabel`]. A superseded handle is not the
  * session's name any more and does not title it.
  */
-export function inboxSessionTitle(session: InboxItem['session']): string {
+export function inboxSessionTitle(session: InboxSession): string {
   const handle = sessionHandleDisplay(session);
   return handle && !handle.superseded ? handle.text : inboxSessionLabel(session);
 }
@@ -160,7 +267,7 @@ export function inboxSessionTitle(session: InboxItem['session']): string {
  * the session is doing, its title or agent) when the handle titles the item,
  * else nothing beyond the title itself.
  */
-export function inboxSessionTooltip(session: InboxItem['session']): string {
+export function inboxSessionTooltip(session: InboxSession): string {
   return inboxSessionLabel(session);
 }
 
@@ -170,13 +277,28 @@ export function inboxSessionTooltip(session: InboxItem['session']): string {
  * for every client). An older server sends none; then the title, else the
  * short id with the host, so a row never shows a bare full session id.
  */
-export function inboxSessionLabel(session: InboxItem['session']): string {
+export function inboxSessionLabel(session: InboxSession): string {
   if (session.label) return session.label;
   const host = session.host;
-  if (session.title) return host ? `${session.title} (${host})` : session.title;
+  const title = session.title;
+  if (title) {
+    return host
+      ? format(
+          t({
+            comment: 'title: the session’s title; host: the machine it runs on.',
+          })`${title} (${host})`,
+        )
+      : title;
+  }
   const first = session.id.split('-')[0] ?? '';
   const short = first.length >= 6 ? first : session.id;
-  return host ? `${short} on ${host}` : short;
+  return host
+    ? format(
+        t({
+          comment: 'short: a short session id; host: the machine the session runs on.',
+        })`${short} on ${host}`,
+      )
+    : short;
 }
 
 /**
@@ -189,10 +311,25 @@ export function liveExplanation(item: InboxItem, serverNowMs: number): string {
   if (!deadline || item.cacheWarmth?.confidence === 'learned') return item.explanation;
   const left = Date.parse(deadline) - serverNowMs;
   if (!Number.isFinite(left)) return item.explanation;
+  // The explanation is the server's English text, so the countdown spliced
+  // into it stays English too.
   return item.explanation.replace(
     /cache warm, \d+(?::\d{2}){1,2} left/,
     left > 0 ? `cache warm, ${formatCountdown(left)} left` : 'cache cold',
   );
+}
+
+/**
+ * The line under an item's title: {@link liveExplanation}, less the name an
+ * item no session raised begins its explanation with, which its title
+ * already shows ("Note · rotate the key · waiting 2 hours" reads "waiting 2
+ * hours").
+ */
+export function inboxItemExplanation(item: InboxItem, serverNowMs: number): string {
+  const line = liveExplanation(item, serverNowMs);
+  if (item.session) return line;
+  const name = `${sessionlessExplanationPrefix(item)} · `;
+  return line.startsWith(name) ? line.slice(name.length) : line;
 }
 
 /** The operator's place in the inbox, as {@link InboxNavigator.place} saves it. */
@@ -206,8 +343,10 @@ export interface NavigatorPlace {
 /**
  * Prev / Next over the server's order (module docs).
  *
- * Items are keyed by their session: an item's page is its session's
- * task-details page, so the session is what the operator is "on".
+ * Items are keyed by {@link inboxItemKey}: an item's page is its session's
+ * task-details page, so the session is what the operator is "on"; an item no
+ * session raised has a page of its own (a note's is the Notes page focused on
+ * it), keyed by the item's id.
  */
 export class InboxNavigator {
   private order: InboxItem[] = [];
@@ -224,7 +363,7 @@ export class InboxNavigator {
   /** Take a fresh order from the server. The item on screen stays. */
   update(response: InboxResponse): void {
     this.order = [...response.items].sort((a, b) => a.position - b.position);
-    for (const item of this.order) this.known.set(item.session.id, item);
+    for (const item of this.order) this.known.set(inboxItemKey(item), item);
     this.missing = response.degraded ?? [];
     this.indexing = { backfill: response.backfill ?? null, unknown: response.unknown ?? 0 };
     const generated = Date.parse(response.generatedAt);
@@ -266,7 +405,7 @@ export class InboxNavigator {
   current(): InboxItem | null {
     if (this.currentSession === null) return null;
     return (
-      this.order.find(item => item.session.id === this.currentSession) ??
+      this.order.find(item => inboxItemKey(item) === this.currentSession) ??
       this.known.get(this.currentSession) ??
       null
     );
@@ -274,25 +413,25 @@ export class InboxNavigator {
 
   /** Whether the item on screen still waits. */
   currentWaits(): boolean {
-    return this.order.some(item => item.session.id === this.currentSession);
+    return this.order.some(item => inboxItemKey(item) === this.currentSession);
   }
 
   /** "2 of 5": the current item's place in the order, when it is in it. */
   position(): { index: number; total: number } | null {
-    const index = this.order.findIndex(item => item.session.id === this.currentSession);
+    const index = this.order.findIndex(item => inboxItemKey(item) === this.currentSession);
     return index < 0 ? null : { index: index + 1, total: this.order.length };
   }
 
   /** The item Next would open: the top of the order but the one on screen. */
   peekNext(): InboxItem | null {
-    return this.order.find(item => item.session.id !== this.currentSession) ?? null;
+    return this.order.find(item => inboxItemKey(item) !== this.currentSession) ?? null;
   }
 
   /** The item Prev would open: the one visited last. */
   peekPrev(): InboxItem | null {
     const back = this.visited[this.visited.length - 1];
     if (back === undefined) return null;
-    return this.order.find(item => item.session.id === back) ?? this.known.get(back) ?? null;
+    return this.order.find(item => inboxItemKey(item) === back) ?? this.known.get(back) ?? null;
   }
 
   canPrev(): boolean {
@@ -304,7 +443,7 @@ export class InboxNavigator {
     const target = this.peekNext();
     if (!target) return null;
     this.remember();
-    this.currentSession = target.session.id;
+    this.currentSession = inboxItemKey(target);
     return target;
   }
 
@@ -366,7 +505,8 @@ export class InboxNavigator {
   /** Take up a place saved by {@link place}. */
   restore(place: NavigatorPlace): void {
     for (const item of place.items) {
-      if (!this.known.has(item.session.id)) this.known.set(item.session.id, item);
+      const key = inboxItemKey(item);
+      if (!this.known.has(key)) this.known.set(key, item);
     }
     this.visited = place.visited.filter(id => this.known.has(id));
     this.currentSession = place.current;
@@ -387,7 +527,10 @@ export function sortByInbox<T extends { id: string }>(
   sessions: readonly T[],
   inbox: readonly InboxItem[],
 ): T[] {
-  const place = new Map(inbox.map(item => [item.session.id, item.position]));
+  // Only a session's item places a session; one no session raised places none.
+  const place = new Map(
+    inbox.flatMap(item => (item.session ? [[item.session.id, item.position] as const] : [])),
+  );
   return sessions
     .map((session, index) => ({ session, index, position: place.get(session.id) }))
     .sort((a, b) => {

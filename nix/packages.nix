@@ -28,6 +28,15 @@
         "--features"
         "ah-cli/vault-os-keychain"
       ];
+      # APR-AREQ14/15 (specs/Interactive-Login-Requests.md): the key-custody
+      # broker (`ah server key-custody --decision-keys`) holds approval
+      # front-ends' decision keys in the TPM through tpm2-tss
+      # (`ah-cli`'s `key-custody-tpm` feature). Linux only; tpm2-tss is a
+      # build input of the derivations that pass these flags.
+      linuxKeyCustodyTpmFeatures = pkgs.lib.optionals isLinux [
+        "--features"
+        "ah-cli/key-custody-tpm"
+      ];
       portableLinuxDynamicLinker =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "/lib/ld-linux-aarch64.so.1"
@@ -1003,6 +1012,9 @@
         ++ pkgs.lib.optionals isLinux [
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The TPM backend of the key-custody broker's decision keys
+          # (`linuxKeyCustodyTpmFeatures`).
+          pkgs.tpm2-tss
         ];
         env = {
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
@@ -1040,7 +1052,8 @@
           "ah-mcp-connector"
         ]
         # The Secret Service on Linux, as in `ah-binary` below.
-        ++ linuxSecretServiceFeatures;
+        ++ linuxSecretServiceFeatures
+        ++ linuxKeyCustodyTpmFeatures;
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI (unwrapped)";
@@ -1188,6 +1201,9 @@
         ++ pkgs.lib.optionals isLinux [
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The TPM backend of the key-custody broker's decision keys
+          # (`linuxKeyCustodyTpmFeatures`).
+          pkgs.tpm2-tss
         ];
         cargoBuildFlags = [
           # `--bin` alone resolves only within the workspace's default members
@@ -1235,7 +1251,8 @@
         # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody,
         # decision Q52). The store's libdbus is vendored (built from source
         # by `libdbus-sys`), so no system library is added.
-        ++ linuxSecretServiceFeatures;
+        ++ linuxSecretServiceFeatures
+        ++ linuxKeyCustodyTpmFeatures;
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
         env = {
@@ -1838,6 +1855,11 @@
               # packages in a NixOS system's environment.systemPackages.
               install -Dm0644 ${../packaging/linux/polkit/org.agentharbor.approval.policy} \
                 $out/share/polkit-1/actions/org.agentharbor.approval.policy
+              # APR-AREQ14/15: the polkit action the key-custody broker
+              # authenticates the person with before it signs an approval
+              # front-end's decision (ah_key_custody::decision).
+              install -Dm0644 ${../packaging/linux/polkit/dev.agentharbor.approvals.decide.policy} \
+                $out/share/polkit-1/actions/dev.agentharbor.approvals.decide.policy
             ''}
           '';
 
@@ -2000,6 +2022,88 @@
       ah-portable-release = stripPortableAh "ah-portable-release" (
         withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl
       );
+
+      # The CodeTracer test kit (codetracer-pm spec/GUI/Agent-Harbor-Front-End.md,
+      # "Running the Agent Harbor suites in CI"): `mock-agent` and the e2e
+      # scenarios in one byte-reproducible tarball, which CodeTracer's CI
+      # fetches by sha256 without reading this repository. It carries no `ah`:
+      # CodeTracer takes `ah` from the published release tarball, because the
+      # dev-channel `ah` built here embeds internal host names and notes
+      # (agent-harbor-pm issue, 2026-12-12). `mock-agent` is a static musl
+      # build, so it runs without the Nix store.
+      # It links libseccomp through ah-core's sandbox, so it takes the same
+      # static inputs as `ah-musl` below.
+      mock-agent-musl = workspaceStaticRustPlatform.buildRustPackage {
+        pname = "mock-agent-musl";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        cargoBuildFlags = [
+          "--package"
+          "mock-agent"
+          "--bin"
+          "mock-agent"
+        ];
+        doCheck = false;
+        CARGO_BUILD_TARGET = muslRustTarget;
+        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+        nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+        buildInputs = with pkgs.pkgsStatic; [
+          libseccomp.dev
+          libseccomp.lib
+          openssl.dev
+          openssl.out
+        ];
+        PKG_CONFIG_ALL_STATIC = "1";
+        OPENSSL_STATIC = "1";
+        LIBSECCOMP_STATIC = "1";
+        OPENSSL_NO_VENDOR = "1";
+        meta = with pkgs.lib; {
+          description = "Agent Harbor's scenario-driven mock ACP agent (musl static build)";
+          license = licenses.agpl3Only;
+          mainProgram = "mock-agent";
+          platforms = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+        };
+      };
+      mock-agent-portable = pkgs.runCommand "mock-agent-portable" { } ''
+        mkdir -p $out/bin
+        cp ${mock-agent-musl}/bin/mock-agent $out/bin/mock-agent
+        chmod +w $out/bin/mock-agent
+        ${pkgs.stdenv.cc.bintools.bintools}/bin/strip --strip-all $out/bin/mock-agent
+        chmod -w $out/bin/mock-agent
+      '';
+      e2e-scenarios = pkgs.runCommand "agent-harbor-e2e-scenarios" { } ''
+        mkdir -p $out/share/e2e-scenarios
+        cp ${../tests/scenarios/e2e}/*.yaml $out/share/e2e-scenarios/
+      '';
+      ah-test-kit = pkgs.runCommand "ah-test-kit" { } ''
+        mkdir -p $out/bin $out/share
+        cp ${mock-agent-portable}/bin/mock-agent $out/bin/mock-agent
+        cp -r ${e2e-scenarios}/share/e2e-scenarios $out/share/e2e-scenarios
+        echo ${pkgs.lib.escapeShellArg flakeRevision} > $out/REVISION
+      '';
+      # Byte-reproducible from its commit (sorted names, mtime 0, owner 0,
+      # gzip -n), so a rebuild publishes the same sha256.
+      ah-test-kit-tarball =
+        pkgs.runCommand "ah-test-kit-tarball"
+          {
+            nativeBuildInputs = [
+              pkgs.gnutar
+              pkgs.gzip
+            ];
+          }
+          ''
+            mkdir -p $out work/ah-test-kit
+            cp -r ${ah-test-kit}/. work/ah-test-kit/
+            chmod -R u+w work
+            name=ah-test-kit-${pkgs.stdenv.hostPlatform.system}.tar.gz
+            tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              --format=gnu -C work -cf - ah-test-kit | gzip -n -9 > $out/$name
+            (cd $out && sha256sum $name > $name.sha256)
+          '';
 
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
@@ -3214,6 +3318,72 @@
           doCheck = true;
         };
 
+        # The sandbox crates for the static musl target the release builds
+        # (`ah-musl-static`, `ah-portable-release`): sandbox-fs,
+        # sandbox-cgroups, sandbox-core with every default feature, and
+        # sbx-helper, the binary over sandbox-core. They call the kernel
+        # through `libc` (mount_setattr, openat2, statx, cgroup files),
+        # where glibc and musl differ in what the libc crate defines: a call
+        # that compiles against glibc can fail to compile for musl, which
+        # only the release build used to find. The unit tests of sandbox-fs
+        # and sandbox-cgroups then run against musl too. Gated before a push
+        # by the `sandbox-crates-musl` hook (scripts/hooks/check-sandbox-musl.sh).
+        sandbox-crates-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-sandbox-crates-musl-check";
+          version = agentHarborVersion;
+          # Without the WebUI bundle: none of these crates embeds it, and
+          # with it every WebUI landing rebuilt the check behind a hermetic
+          # Yarn and Vite build (specs/Agents-Branch-Gates.md AGG-AREQ1;
+          # scripts/hooks/test_sandbox_musl_trigger.py SandboxMuslSourceTest).
+          src = rustWorkspaceSourceWithoutWebui;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--package"
+            "sandbox-core"
+            "--package"
+            "sbx-helper"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--lib"
+          ];
+          # Built and linked exactly as `ah-musl` is: for the release's musl
+          # target, fully static.
+          CARGO_BUILD_TARGET = muslRustTarget;
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+          nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+          buildInputs = with pkgs.pkgsStatic; [
+            libseccomp.dev
+            libseccomp.lib
+            openssl.dev
+            openssl.out
+          ];
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          # Link libseccomp as a static library, after the objects that
+          # use it; as a plain `-lseccomp` it lands after `-lc` and its libc
+          # references (fdopen, fclose) stay unresolved.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${pkgs.pkgsStatic.libseccomp.lib}/lib";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+          doCheck = true;
+          # A check: nothing to install beyond proof that it built and passed.
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            touch "$out/passed"
+            runHook postInstall
+          '';
+        };
+
         agent-harbor-ah-lib-runtime =
           pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
             {
@@ -3613,7 +3783,25 @@
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;
         appimage-runtime-aarch64 = appimageRuntime.runtimes.aarch64;
         appimage-toolset = appimageRuntime.toolset;
-        ah-background = linuxBackground.native;
+        # `.readBackCandidate` (never shipped, not built by any workflow) is
+        # ah-background with GNOME Shell put on the notification read-back
+        # allowlist, which ships empty (finding 138): the opt-in nixosTest
+        # ah-voice-read-back-desktop-test checks that candidate's action path
+        # with it, and only that run may justify a non-empty allowlist.
+        ah-background = linuxBackground.native // {
+          readBackCandidate = linuxBackground.mkNative (
+            linuxBackground.binary.overrideAttrs (old: {
+              pname = "agent-harbor-background-read-back-candidate";
+              doCheck = false;
+              postPatch = (old.postPatch or "") + ''
+                substituteInPlace crates/ah-background/src/notifications.rs \
+                  --replace-fail \
+                    'const ALLOWLISTED_SERVERS: &[(&str, &str)] = &[];' \
+                    'const ALLOWLISTED_SERVERS: &[(&str, &str)] = &[("gnome-shell", "GNOME")];'
+              '';
+            })
+          );
+        };
         ah-background-portable = linuxBackground.portable;
         ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;
         ah-background-portable-release = linuxBackground.mkPortable linuxBackgroundRelease;
@@ -3623,6 +3811,12 @@
         agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
         ah-portable = ah-portable;
         inherit ah-portable-release;
+        inherit
+          mock-agent-portable
+          e2e-scenarios
+          ah-test-kit
+          ah-test-kit-tarball
+          ;
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         inherit ah-fs-snapshots-daemon-portable-release;
         agent-harbor-fs = agent-harbor-fs;

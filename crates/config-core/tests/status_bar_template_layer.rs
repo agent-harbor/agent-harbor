@@ -70,9 +70,11 @@ fn a_rejected_template_is_reported_with_its_key_file_and_widget() {
             "`{spacer}` appears more than twice",
         ),
         (
-            "template-native-live = \"{halts}, {context}\"",
+            // Text belongs to the entry before it (SVSB-AREQ20): text with
+            // none before it is a fault.
+            "template-native-live = \"then {halts} {context}\"",
             "tui.status-bar.template-native-live",
-            "text outside braces",
+            "text `then` has no widget before it",
         ),
         // A widget's priority (SVSB-AREQ15), 0 to 99, never on `{spacer}`.
         (

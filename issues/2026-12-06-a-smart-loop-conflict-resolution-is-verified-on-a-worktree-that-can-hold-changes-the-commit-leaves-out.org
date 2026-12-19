@@ -1,0 +1,78 @@
+#+TITLE: A smart-loop conflict resolution is verified on a worktree that can hold changes the commit leaves out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ c396eaabe5a8
+  :area: crates/ah-cli/src/review/conflict.rs (=resolve_review_conflict_inner=), specs/CLI/review.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-1, batch r30d002), checked by an independent reader 2026-12-06
+  :END:
+
+* Observed
+
+  =resolve_review_conflict_inner= stages the conflicting paths
+  (=git add --all -- <conflicts>=), asks git for unmerged paths, runs each
+  =--resolution-check= command with =current_dir= set to the coordinator
+  worktree, and then commits the index. The check sees the whole working
+  tree, unstaged and untracked files included; the commit holds only what
+  was staged. Nothing compares the two, and nothing refuses a change outside
+  the conflicting paths. When the resolver committed the merge itself, the
+  commit is amended as it is, whatever files it touched.
+
+  So a resolver that resolves a conflict in =a.rs= by calling a helper it
+  adds to the non-conflicting =b.rs= passes verification (the worktree has
+  =b.rs=) and lands a commit without the helper. With
+  =--merge-policy on-pass= that commit reaches the invoking branch.
+  =ah-lib/loops/smart/Review-Merge-Conflict.md= tells the resolver "Do not
+  "fix" anything that is not part of the conflict", but that is an
+  instruction to the agent, not a check.
+
+* Expected
+
+  =specs/CLI/review.md= § "HOW A =--loop smart= RESOLUTION IS VERIFIED AND
+  ATTRIBUTED", step 2: "The resolution may change only the conflicting
+  paths: a modified, deleted or untracked file anywhere else in the
+  coordinator worktree, or a difference outside those paths between a merge
+  the resolver committed itself and the conflicted merge, refuses it. The
+  tree step 3 verifies is therefore the tree step 4 commits."
+
+* Evidence
+
+  Demonstrated by a search of the code at =c396eaabe5a8= (=agents=): the
+  only git calls between the resolver and the commit are the staging, the
+  unmerged-path query and the commit itself. No =status=, =--porcelain=,
+  =ls-files --others= or diff of the worktree against the index.
+
+  #+begin_example
+  $ git grep -n -E '"(add|diff|status|ls-files|commit)"' -- crates/ah-cli/src/review/conflict.rs
+  crates/ah-cli/src/review/conflict.rs:710:            &["add", "--all", "--"],
+  crates/ah-cli/src/review/conflict.rs:716:            &["diff", "--name-only", "--diff-filter=U"],
+  crates/ah-cli/src/review/conflict.rs:771:        vec!["commit", "--amend", "--reset-author", "--allow-empty", "-m"]
+  crates/ah-cli/src/review/conflict.rs:773:        vec!["commit", "--no-verify", "-m"]
+  #+end_example
+
+  The checks run at lines 731-760 with =.current_dir(&request.worktree)=.
+  Not run: the landing of an unverified tree was inferred from the code.
+  Reaching it needs a resolver that edits a file outside the conflict,
+  which the prompt forbids, hence =medium=.
+
+* Suggested direction
+
+  Before the checks, list changes outside the conflicting paths
+  (=git status --porcelain --untracked-files=all= in the uncommitted case;
+  =git diff --name-only <conflicted-merge-tree> HEAD= when the resolver
+  committed) and refuse with a reason naming them.
+
+* Related
+
+  - =ah-lib/loops/smart/Review-Merge-Conflict.md= (the resolver's prompt)
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test is a
+  conflict-resolution test whose fake resolver resolves the conflict and
+  also writes an untracked file the check needs: the resolution must be
+  refused, and today it is committed.

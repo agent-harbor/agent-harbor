@@ -11,7 +11,8 @@
 //! hub is never asked. What the parser accepts is then mapped onto what
 //! today's hub serves ([`plan_hub_request`]): the free-text words become the
 //! canonical `q`, and an `agent:` filter its `agent` parameter. Every other
-//! operator parses but is refused here as `not_served`, naming the operator:
+//! operator, an exclusion (`-word`) among them, parses but is refused here as
+//! `not_served`, naming the operator:
 //! the hub reads `q` as plain words until its backend reads the language
 //! (after SDS30), so sending it would silently search for something else,
 //! and filtering the hub's hits on the client would only look like the
@@ -248,6 +249,18 @@ pub fn plan_hub_request(
                     ));
                 }
             },
+            // Today's hub reads `q` as plain words, so `-draft` sent there
+            // would search for `draft`: the opposite of the exclusion.
+            TermKind::Exclusion(_) => problems.push(QueryProblem::at(
+                query,
+                term.span,
+                NOT_SERVED,
+                "-",
+                term.span.start,
+                format!(
+                    "The exclusion {typed} is not served by this hub yet ({hint}); sent as words it would search for what it excludes"
+                ),
+            )),
             TermKind::Scope { key, .. } => problems.push(QueryProblem::at(
                 query,
                 term.span,
@@ -477,7 +490,7 @@ mod tests {
     #[test]
     fn operators_the_hub_cannot_honour_are_refused_by_name() {
         let problems = plan_hub_request(
-            "retry title: -agent:codex host:a \"a phrase\" flak* since:7d #main @a,b",
+            "retry title: -agent:codex host:a \"a phrase\" flak* since:7d #main @a,b -draft",
             SEARCH_ENDPOINT,
         )
         .unwrap_err();
@@ -492,6 +505,7 @@ mod tests {
                 ("not_served", Some("since:"), Some(50)),
                 ("not_served", Some("#"), Some(59)),
                 ("not_served", Some("@"), Some(65)),
+                ("not_served", Some("-"), Some(70)),
             ]
         );
     }
@@ -520,6 +534,37 @@ mod tests {
         assert_eq!(
             codes(&problems),
             vec![("not_served", Some("url:"), Some(0))]
+        );
+    }
+
+    /// An exclusion is refused, never sent: today's hub reads `q` as plain
+    /// words, so `-draft` there would search for `draft`. Every spelling of
+    /// it (phrase, prefix, URL) is refused at its `-`, for the search and
+    /// the excerpt; an exclusion alone stays the parser's `exclusion_only`.
+    #[test]
+    fn an_exclusion_is_refused_until_the_hub_serves_it() {
+        let pr = "https://github.com/example-org/ledger/pull/4242";
+        for (query, position) in [
+            ("retry -draft".to_string(), 6),
+            ("retry -\"wip commit\"".to_string(), 6),
+            ("retry -migrat*".to_string(), 6),
+            (format!("retry -{pr}"), 6),
+            ("@codex retry -draft".to_string(), 13),
+        ] {
+            let problems = plan_hub_request(&query, SEARCH_ENDPOINT).unwrap_err();
+            assert_eq!(
+                codes(&problems),
+                vec![("not_served", Some("-"), Some(position))],
+                "{query}"
+            );
+            assert!(problems[0].message.contains("exclusion"), "{query}");
+        }
+        let problems = plan_hub_request("backoff -draft", EXCERPT_ENDPOINT).unwrap_err();
+        assert_eq!(codes(&problems), vec![("not_served", Some("-"), Some(8))]);
+        let problems = plan_hub_request("-draft", SEARCH_ENDPOINT).unwrap_err();
+        assert_eq!(
+            codes(&problems),
+            vec![("exclusion_only", Some("-"), Some(0))]
         );
     }
 

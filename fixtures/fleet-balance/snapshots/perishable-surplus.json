@@ -23,7 +23,8 @@
       "unknown": {
         "executors": 1,
         "accounts": 1,
-        "operator": 0
+        "operator": 0,
+        "backlog": 0
       }
     },
     {
@@ -46,7 +47,8 @@
       "unknown": {
         "executors": 0,
         "accounts": 1,
-        "operator": 0
+        "operator": 0,
+        "backlog": 0
       }
     }
   ],
@@ -66,7 +68,8 @@
     "unknown": {
       "executors": 1,
       "accounts": 1,
-      "operator": 0
+      "operator": 0,
+      "backlog": 0
     }
   },
   "perishable": [
@@ -88,7 +91,8 @@
       "kind": "rented_compute_idling",
       "executor": "managed-tee-1",
       "ownership": "managed",
-      "idle_hours": 2.5,
+      "idle_hours": 0.75,
+      "projected_idle_hours": 2.5,
       "auto_stop_at": "2026-11-09T12:00:00Z"
     },
     {
@@ -96,6 +100,7 @@
       "executor": "cloud-vm-1",
       "ownership": "cloud",
       "idle_hours": 0.5,
+      "projected_idle_hours": null,
       "auto_stop_at": null
     }
   ],

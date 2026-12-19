@@ -33,6 +33,7 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ah_domain_types::AgentSoftware;
 use ah_recorder::TerminalState;
@@ -43,13 +44,15 @@ use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::FsSnapshotMode;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
-use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ah_tui::workspace_tools::{ToolOpening, WorkspaceTool, WorkspaceToolError, WorkspaceTools};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
+
+#[path = "support/viewer_dependencies.rs"]
+mod viewer_dependencies;
 
 // ---------------------------------------------------------------------------
 // Logging (AGENTS.md "Test writing guidelines")
@@ -102,7 +105,9 @@ const CONTEXT: &str = "30% ctx";
 /// rate, long idle (the request completed at the epoch's first millisecond).
 const COST: &str = "$0.18";
 const RATE: &str = "$0.00/h";
-const CAPTION: &str = "Ctrl+6 then key";
+/// The leader caption: the `{leader}` widget and the default template's text
+/// after it (SVSB-AREQ20), then its compact form, the text shortened to `…`.
+const CAPTION: &str = "Ctrl+6 then";
 const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
 /// The model of the fixture's request (`claude-sonnet-4-5`) as the `model`
 /// widget names it (SVSB-AREQ14, assets/model-names.json).
@@ -126,22 +131,7 @@ impl TerminalModeSwitch for NoSwitch {
 }
 
 fn make_native(width: u16, mode: SessionViewerMode) -> SessionViewerViewModel {
-    use ah_core::WorkspaceFilesEnumerator;
-    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
-
-    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
-        Arc::new(ah_repo::VcsRepo::new(PathBuf::from(".")).unwrap());
-    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
-        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
-    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
-        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
-    );
-    let autocomplete_deps = Arc::new(AutocompleteDependencies {
-        workspace_files,
-        workspace_workflows,
-        workspace_terms,
-        settings: Settings::default(),
-    });
+    let autocomplete_deps = viewer_dependencies::viewer_dependencies(Settings::default());
     let task_entry = SessionViewerViewModel::build_task_entry_view_model(
         &autocomplete_deps,
         "status-row",
@@ -160,13 +150,81 @@ fn make_native(width: u16, mode: SessionViewerMode) -> SessionViewerViewModel {
     )
 }
 
+/// M16b: the status-row tests' viewers and Activity models get the
+/// dependencies `ah session view` gives a viewer outside any repository, so
+/// that none indexes the agent-harbor checkout
+/// (`support/viewer_dependencies.rs`). That index took four of these tests
+/// past nextest's 60-second limit.
+///
+/// Falsifying mutation: `viewer_dependencies` enumerating the working
+/// directory (`ah_repo::VcsRepo::new(".")`, as the helpers did before M16b)
+/// fails the first assertion with the checkout's tracked-file count.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_row_fixtures_do_not_index_the_checkout() {
+    use futures::StreamExt as _;
+
+    let mut log = TestLog::new("the_status_row_fixtures_do_not_index_the_checkout");
+    let deps = viewer_dependencies::viewer_dependencies(Settings::default());
+    let files = deps
+        .workspace_files
+        .stream_repository_files()
+        .await
+        .expect("the workspace file stream")
+        .count()
+        .await;
+    log.line(format!("workspace files: {files}"));
+    assert_eq!(
+        files, 0,
+        "the status-row viewers enumerate the workspace's files"
+    );
+    // The term index of an empty workspace is ready at once. The bound is
+    // generous for a loaded host; the checkout's index takes tens of seconds
+    // in a debug build.
+    let started = Instant::now();
+    while !deps.workspace_terms.is_ready() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the workspace term index was not ready in 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    log.line(format!("term index ready in {:?}", started.elapsed()));
+}
+
+/// M16b: building, drawing and dropping a live status-row session costs
+/// milliseconds, so a test that narrows the row one column at a time (about
+/// 400 sessions) stays well inside nextest's 60-second limit. Twenty in 5 s
+/// leaves a wide margin for a loaded host. With an Activity model that
+/// indexes the checkout they took 19.4 s on gpu-server-002 (2026-12-13), and
+/// the narrowing test 428 s.
+///
+/// Falsifying mutation: `make_activity` passing no autocomplete dependencies
+/// (the Activity model then indexes the working directory,
+/// `viewer::default_autocomplete_dependencies`) fails it.
+#[test]
+fn twenty_live_status_row_sessions_take_seconds_not_minutes() {
+    let mut log = TestLog::new("twenty_live_status_row_sessions_take_seconds_not_minutes");
+    let started = Instant::now();
+    for width in 100..120u16 {
+        let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+        let row = status_row(&mut session, width);
+        log.line(format!("{width}: {:?} {row:?}", started.elapsed()));
+    }
+    let elapsed = started.elapsed();
+    log.line(format!("twenty sessions in {elapsed:?}"));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "twenty live sessions took {elapsed:?}"
+    );
+}
+
 fn make_activity() -> AgentSessionViewModel {
     AgentSessionViewModel::new(
         "status-row",
         Vec::new(),
         HEIGHT as usize - 4,
         Settings::default(),
-        None,
+        Some(viewer_dependencies::viewer_dependencies(Settings::default())),
         Theme::default(),
     )
 }
@@ -327,30 +385,32 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 
 /// The live recorder's left group: the leader caption, then New
 /// conversation and All shortcuts by their post-leader keys (SVSB-AREQ14,
-/// the operator's decision of 2026-12-02); the caption is docked (two
-/// spaces).
+/// the operator's decision of 2026-12-02); the caption ends in the
+/// template's text, so one space follows it (SVSB-AREQ20).
 fn live_left(caption: &str) -> String {
-    format!("{caption}  {LIVE_SHORTCUTS}")
+    format!("{caption} {LIVE_SHORTCUTS}")
 }
 
-/// M16: the native live recorder's default row, `{leader:5} {new:20}
-/// {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {spacer} {model:75}
-/// {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65}
+/// M17 (SVSB-AREQ20; M16's test of the same rows, brought to the new
+/// caption): the native live recorder's default row, `{leader:5} then
+/// {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {spacer}
+/// {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65}
 /// {shared:60}` (§ Layout), for Claude Code (gutter 2) and Codex (gutter 1),
 /// with snapshots on and off, at 80, 120 and 200 columns: exact rows.
 ///
-/// The leader caption is the row's first item, the shortcuts follow it, and
-/// the indicators end at the right gutter; nothing is centred and there is
-/// no runway (SVSB-AREQ17). 200 columns show both groups whole. At 120 the
-/// labels shorten (the caption, the halts and the changes) and, with
-/// snapshots on, nothing else needs to go. At 80 New conversation (20) drops,
-/// then All shortcuts (40) and the caption with it, the last leader command
-/// gone: the indicators are kept before any shortcut. Without snapshots there
-/// is no changes segment (SVSB-AREQ1) and no New conversation (SVSB-AREQ18).
-/// No row has a scroll position (SVSB-AREQ2).
+/// The leader caption `Ctrl+6 then` is the row's first item, the shortcuts
+/// follow it one space on, and the indicators end at the right gutter;
+/// nothing is centred and there is no runway (SVSB-AREQ17). 200 columns show
+/// both groups whole. At 120 the labels shorten (`then` to `…`, the halts and
+/// the changes) and, with snapshots on, nothing else needs to go. At 80 New
+/// conversation (20) drops, then All shortcuts (40) and the caption with it,
+/// the last leader command gone: the indicators are kept before any
+/// shortcut. Without snapshots there is no changes segment (SVSB-AREQ1) and
+/// no New conversation (SVSB-AREQ18). No row has a scroll position
+/// (SVSB-AREQ2), and the word `key` is gone (SVSB-AREQ20).
 #[test]
-fn m16_default_rows_at_80_120_and_200_columns() {
-    let mut log = TestLog::new("m16_default_rows_at_80_120_and_200_columns");
+fn m17_default_rows_at_80_120_and_200_columns() {
+    let mut log = TestLog::new("m17_default_rows_at_80_120_and_200_columns");
     for (agent, inset) in AGENTS {
         for snapshots in [FsSnapshotMode::Enabled, FsSnapshotMode::Disabled] {
             let on = snapshots == FsSnapshotMode::Enabled;
@@ -366,21 +426,14 @@ fn m16_default_rows_at_80_120_and_200_columns() {
                         "",
                         &indicators(&sep(HALTS, CHANGES)),
                     ),
-                    // Codex's narrower gutters leave room for the changes'
-                    // disk size.
+                    // The compact caption leaves room for the changes' disk
+                    // size in both agents' gutters.
                     (true, 120) => expected_row(
                         width,
                         inset,
                         &live_left(CAPTION_SHORT),
                         "",
-                        &indicators(&sep(
-                            HALTS_COMPACT,
-                            if inset == 2 {
-                                CHANGES_NO_DISK
-                            } else {
-                                "5 changes \u{00B7} 412 MB"
-                            },
-                        )),
+                        &indicators(&sep(HALTS_COMPACT, "5 changes \u{00B7} 412 MB")),
                     ),
                     (true, _) => expected_row(
                         width,
@@ -394,7 +447,7 @@ fn m16_default_rows_at_80_120_and_200_columns() {
                     (false, 200 | 120) => expected_row(
                         width,
                         inset,
-                        &format!("{CAPTION}  {HELP}"),
+                        &format!("{CAPTION} {HELP}"),
                         "",
                         &indicators(HALTS),
                     ),
@@ -402,12 +455,13 @@ fn m16_default_rows_at_80_120_and_200_columns() {
                     (false, _) => expected_row(
                         width,
                         inset,
-                        &format!("{CAPTION_SHORT}  {HELP}"),
+                        &format!("{CAPTION_SHORT} {HELP}"),
                         "",
                         &indicators(HALTS_COMPACT),
                     ),
                 };
                 assert_eq!(row, expected, "{agent:?}, {snapshots:?}, {width} columns");
+                assert!(!row.contains("key"), "SVSB-AREQ20: {row:?}");
                 // No runway (SVSB-AREQ17) and no centred group: whatever the
                 // row shows ends at the right gutter.
                 assert!(!row.contains('\u{27f3}'), "{row:?}");
@@ -464,7 +518,7 @@ fn m16_new_conversation_is_offered_only_where_it_can_act() {
         assert_eq!(row.contains("New conversation"), offered, "{case}: {row:?}");
         // Vacuity guard: the rest of the left group is there either way.
         assert!(
-            row.contains(&format!("{CAPTION}  ")) && row.contains(HELP),
+            row.contains(&format!("{CAPTION} ")) && row.contains(HELP),
             "{case}: {row:?}"
         );
 
@@ -781,9 +835,9 @@ impl WorkspaceTools for RecordingTools {
         &mut self,
         tool: WorkspaceTool,
         opening: ToolOpening,
-    ) -> Result<(), WorkspaceToolError> {
+    ) -> Result<ah_tui::workspace_tools::ToolOpened, WorkspaceToolError> {
         self.calls.lock().unwrap().push((tool, opening));
-        Ok(())
+        Ok(ah_tui::workspace_tools::ToolOpened::Placed)
     }
 }
 
@@ -824,7 +878,7 @@ fn status_row_tools_widget_lists_configured_tools() {
     let width = 202;
     let tools = RecordingTools::with(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
     let right = indicators(&sep(HALTS, CHANGES));
-    let left = |tail: &str| format!("{CAPTION}  {LIVE_SHORTCUTS}{tail}");
+    let left = |tail: &str| format!("{CAPTION} {LIVE_SHORTCUTS}{tail}");
 
     // The Agent Activity view of the live recorder.
     let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
@@ -1070,7 +1124,7 @@ fn status_row_tools_widget_has_no_keys_without_a_leader() {
             !row.contains("t Shell") && !row.contains("g Changes") && !row.contains("e Editor"),
             "no chip carries a key: {row:?}"
         );
-        assert!(!row.contains("then key"), "no leader caption: {row:?}");
+        assert!(!row.contains("Ctrl+6"), "no leader caption: {row:?}");
 
         let changes = column_of(&row, "Changes ");
         let outcome = click(&mut session, changes + 1);

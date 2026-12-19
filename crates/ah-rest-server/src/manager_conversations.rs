@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use ah_config_types::duration::parse_config_duration;
 use ah_rest_api_contract::areq_ledger::{
-    Conversation, ConversationLastTurn, ConversationOrigin, ConversationOriginEvent,
-    ConversationState, ConversationSummary, ConversationTurn, ConversationWaiting,
-    CreateConversationRequest, TurnAuthor,
+    Conversation, ConversationLastTurn, ConversationLineage, ConversationOrigin,
+    ConversationOriginEvent, ConversationState, ConversationSummary, ConversationTurn,
+    ConversationWaiting, CreateConversationRequest, LineageRole, TurnAuthor,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -125,6 +125,12 @@ struct Stored {
     /// The operator has read the turns up to this one.
     last_read_seq: u64,
     turns: Vec<ConversationTurn>,
+    /// The routing decisions, in the order they were made: which session
+    /// served which turn (the `lineage` frames of the conversation's event
+    /// stream, `crate::manager_conversation_stream`). Files written before
+    /// the stream existed have none.
+    #[serde(default)]
+    lineage: Vec<ConversationLineage>,
 }
 
 fn default_tenant() -> String {
@@ -143,6 +149,31 @@ pub type Scope<'a> = Option<&'a str>;
 impl Stored {
     fn visible_to(&self, scope: Scope<'_>) -> bool {
         scope.is_none_or(|tenant| self.tenant == tenant)
+    }
+
+    /// The routing decision a Manager turn of `session` reveals, unless one
+    /// is already recorded for the turn it answers (the turn router records
+    /// its decision when it makes it). The turn it answers is the latest
+    /// operator turn, or its own `seq` in a conversation the Manager opened.
+    fn record_reply_lineage(&mut self, session: &str, seq: u64, now: DateTime<Utc>) {
+        let for_turn = self
+            .turns
+            .iter()
+            .rev()
+            .find(|turn| turn.author == TurnAuthor::Operator)
+            .map_or(seq, |turn| turn.seq);
+        let replies = || self.lineage.iter().filter(|known| known.role == LineageRole::Reply);
+        if replies().any(|known| known.for_turn == for_turn) {
+            return;
+        }
+        let reused = replies().next_back().is_some_and(|last| last.session_id == session);
+        self.lineage.push(ConversationLineage {
+            session_id: session.to_string(),
+            role: LineageRole::Reply,
+            for_turn,
+            reused,
+            at: now,
+        });
     }
 
     fn last_activity(&self) -> DateTime<Utc> {
@@ -173,6 +204,10 @@ pub struct ConversationStore {
     settings: ConversationSettings,
     hide_after: chrono::Duration,
     conversations: Mutex<BTreeMap<String, Stored>>,
+    /// Bumped on every change to any conversation, so a conversation's
+    /// event stream wakes when a turn or a routing decision is recorded
+    /// ([`Self::subscribe_changes`]).
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for ConversationStore {
@@ -232,7 +267,54 @@ impl ConversationStore {
             settings,
             hide_after,
             conversations: Mutex::new(conversations),
+            changes: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// A receiver that sees a new value after every change to any
+    /// conversation. A reader re-reads the conversation it follows
+    /// ([`Self::stream_view`]); the value itself means nothing.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    /// A conversation's turns and routing decisions, for its event stream.
+    pub fn stream_view(
+        &self,
+        scope: Scope<'_>,
+        id: &str,
+    ) -> ServerResult<(Vec<ConversationTurn>, Vec<ConversationLineage>)> {
+        let conversations = self.lock();
+        let stored = conversations
+            .get(id)
+            .filter(|stored| stored.visible_to(scope))
+            .ok_or_else(|| not_found(id))?;
+        Ok((stored.turns.clone(), stored.lineage.clone()))
+    }
+
+    /// Record a routing decision. The same decision recorded twice (the same
+    /// session, role and turn) is kept once.
+    pub fn record_lineage(
+        &self,
+        scope: Scope<'_>,
+        id: &str,
+        entry: ConversationLineage,
+    ) -> ServerResult<()> {
+        self.update(scope, id, |stored| {
+            let known = stored.lineage.iter().any(|known| {
+                known.session_id == entry.session_id
+                    && known.role == entry.role
+                    && known.for_turn == entry.for_turn
+            });
+            if !known {
+                stored.lineage.push(entry);
+            }
+            Ok(())
+        })
     }
 
     /// Whether a settled conversation is summarized before it is hidden.
@@ -405,6 +487,20 @@ impl ConversationStore {
     /// The operator's first message of each conversation the operator
     /// started that `scope` sees, with when it was sent (the composer's
     /// prompt history).
+    /// The session that answered conversation `id`'s latest Manager turn
+    /// (its summary's `current_session_id`), without building the summary:
+    /// the inbox reads it for every AREQ awaiting approval on every read.
+    pub fn current_session_id(&self, scope: Scope<'_>, id: &str) -> Option<String> {
+        let conversations = self.lock();
+        let stored = conversations.get(id).filter(|stored| stored.visible_to(scope))?;
+        stored
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.author == TurnAuthor::Manager)
+            .and_then(|t| t.fork_session_id.clone())
+    }
+
     pub fn first_operator_messages(&self, scope: Scope<'_>) -> Vec<(String, DateTime<Utc>)> {
         self.lock()
             .values()
@@ -504,6 +600,7 @@ impl ConversationStore {
                 at: now,
                 fork_session_id: None,
             }],
+            lineage: Vec::new(),
         };
         self.save(&stored)?;
         let conversation = Conversation {
@@ -511,6 +608,7 @@ impl ConversationStore {
             turns: stored.turns.clone(),
         };
         self.lock().insert(stored.id.clone(), stored);
+        self.changed();
         Ok(conversation)
     }
 
@@ -529,6 +627,8 @@ impl ConversationStore {
         let result = change(&mut updated)?;
         self.save(&updated)?;
         *stored = updated;
+        drop(conversations);
+        self.changed();
         Ok(result)
     }
 
@@ -556,6 +656,9 @@ impl ConversationStore {
                 at: now,
                 fork_session_id,
             };
+            if let (TurnAuthor::Manager, Some(session)) = (author, &turn.fork_session_id) {
+                stored.record_reply_lineage(session, turn.seq, now);
+            }
             stored.turns.push(turn.clone());
             stored.settled_at = None;
             stored.settle_note = None;
@@ -1069,6 +1172,7 @@ mod tests {
             summary_attempted_at: None,
             last_read_seq: 0,
             turns: vec![],
+            lineage: Vec::new(),
         })
         .unwrap();
         json.as_object_mut().unwrap().remove("tenant");

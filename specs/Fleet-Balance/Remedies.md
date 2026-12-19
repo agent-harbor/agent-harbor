@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-11-26
+last_updated: 2026-12-17
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
@@ -16,6 +16,15 @@ last_updated: 2026-11-26
 > and (☐ amended, proposed 2026-11-24)
 > [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
+>
+> ✓ Five amendments approved by the operator, 2026-12-10 (relayed by
+> agent-upgrades): the lifecycle's transitions (2026-11-30: ranked out,
+> declined, a cancelled or expired request), ranking out keeping the id
+> (2026-11-30), an action's own verification with its `inconclusive` end
+> (2026-12-05), condition 4 of `near_limit` counting any pool (2026-11-30),
+> and an action's default autonomy below its highest (2026-12-01). The
+> admission reserve (2026-11-30) is not among them: it waits for the rental
+> plan.
 
 ## Summary
 
@@ -173,7 +182,7 @@ span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
      by the workspace's cap ([§ Ranking principles](#ranking-principles))
      does not count. A remediable deficit in one pool (macOS work with no
      macOS executor) keeps the fleet at `remedies-left` however the operator
-     binds `any` (☐ Proposed 2026-11-30); and
+     binds `any` (✓ approved 2026-12-10); and
    - no steering-reduction remedy is unaddressed: no `operator.*` remedy
      (but `away_work`) is `proposed`, `offered` or snoozed by a dismissal.
      One that ended `done`, `verified`, `unverified` or under a standing
@@ -256,8 +265,10 @@ stateDiagram-v2
   in_progress --> failed
   done --> verified: the pool's supply moved
   done --> unverified: verification window passed without the move
+  done --> inconclusive: the action's own verification could not judge
   verified --> [*]
   unverified --> [*]
+  inconclusive --> [*]
   failed --> [*]
   dismissed --> [*]
   expired --> [*]
@@ -274,7 +285,7 @@ stateDiagram-v2
 - **Ranking out.** An offered remedy that falls out of the top offers while its
   condition holds goes back to `proposed`, keeping its id, and its
   notification is retracted; it is offered again under the same id when it
-  ranks back in (☐ Proposed 2026-11-30).
+  ranks back in (✓ approved 2026-12-10).
 - **Verification.** A remedy is `verified` when its artifact exists and the
   pool's supply has grown by at least half the chosen option's `effect_sessions`
   within `fleet.balance.verify-window` (default 2 hours, or 24 hours for
@@ -283,6 +294,41 @@ stateDiagram-v2
   session, or ready work that has been counted. Otherwise it ends `unverified`.
   Unverified remedies lower the ranking of their action for that pool until the
   next success, so an action that does not help stops being offered first.
+  An action's catalogue may define its own verification instead;
+  [Away-Hours.md → Lifecycle](Away-Hours.md#lifecycle) does, and adds the
+  `inconclusive` end for a window whose evidence cannot judge the remedy.
+- **Running an accepted action.** _Choice 2026-12-17 (decided by
+  agent-upgrades for FBAL-M5; ☐ not yet approved by the operator):_ an
+  accepted remedy's action is carried out by the **action runner** of its
+  action. The server stores `offered → accepted` (with `accepted_by` and the
+  chosen option) and `accepted → in_progress` before it calls the runner, so
+  a second accept of the same remedy is refused by the lifecycle. At
+  `execute` the runner carries the action out; at `prepare` it prepares the
+  action up to the step a person takes
+  ([§ Autonomy](#autonomy)). For `operator.away_work`, which runs inline
+  ([Away-Hours.md → The remedy](Away-Hours.md#the-remedy-operatoraway_work)),
+  preparing opens the Manager conversation with the prepared request
+  ([Away-Hours.md → The action](Away-Hours.md#the-action-a-request-to-the-fleet-manager),
+  [Fleet-Summary.md → Remedies](Fleet-Summary.md#remedies)). Its states
+  follow its own table ([Away-Hours.md → Lifecycle](Away-Hours.md#lifecycle));
+  the `prepare` rule below applies to the other kinds. The runner's answer
+  moves the record:
+  - it finished every step: `in_progress → done`, and verification follows
+    as above;
+  - it failed: `in_progress → failed`;
+  - the action is still in flight: the record stays `in_progress`, with the
+    ids of what it has produced so far in `evidence`, until the runner
+    reports one of the other answers;
+  - a step only a person can take, which is where every `prepare`-level
+    action stops: `in_progress → waiting_on_person`, with the request's id
+    in `evidence`, as in Waiting on a person above.
+
+  Each move is a stored state change, so it is a key event and a `remedy`
+  event like any other. The runner sets only the status and `evidence`. When
+  the server starts, a record left `in_progress` whose runner is gone moves
+  to `failed`, with `interrupted` in its `evidence`; a runner may add
+  resumption later. Until the catalogue actions are implemented by their own
+  plans, no runner exists outside tests.
 
 ## Autonomy
 
@@ -296,7 +342,7 @@ Each action in the catalogues declares the highest level it supports, and
 its default level when that is lower than the highest. The operator sets an
 action's level, up to its highest, with
 `fleet.balance.remedies.<action>.autonomy`; a level above the highest is
-refused. _Amended 2026-12-01 (☐ proposed): the default level._ An action runs
+refused. _Amended 2026-12-01 (✓ approved 2026-12-10): the default level._ An action runs
 at `execute` only when all of these hold:
 
 - it is free, or it costs money under a **remedy policy** (below);
@@ -304,6 +350,18 @@ at `execute` only when all of these hold:
 - the principal that runs it holds the grants it needs, such as `task.create`
   for a planning session started by the fleet manager
   ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ the key is read with the rest of `[fleet-balance]`
+([Configuration.md → `[fleet-balance]` Section](../Configuration.md#fleet-balance-section)),
+as `[fleet-balance.remedies.<category>.<name>] autonomy`. An action runs at
+its configured level, else its default level, else its highest. A configured
+level above the action's highest is an error reported, naming its key, when
+the configuration is loaded and by `ah health`; the action runs at its
+default level, and the rest of the configuration loads, as for the burn
+priors. An action name that matches no action is an unknown key of
+`[fleet-balance]` and, like that section's other unknown keys, fails the
+schema validation of the whole configuration load.
 
 ## Spend authority
 
@@ -328,7 +386,11 @@ at `execute` only when all of these hold:
   admissions therefore cannot pass the caps together. A failed provisioning
   releases its reservation; a held unit's reservation is replaced by its
   metered charges as they are reconciled, and released when it is terminated
-  (☐ Proposed 2026-11-30).
+  (☐ Proposed 2026-11-30). Its verification,
+  `test_concurrent_rental_admissions_never_pass_the_caps`, waits under
+  FBAL-M4's Deferred work in
+  [the Fleet-Balance plan](../../milestones/2026-11-18-Fleet-Balance-Feed.milestones.org)
+  for the rental plan.
 - No remedy policy makes Agent Harbor buy a subscription or a machine. A
   purchase is paid by Agent Harbor only in a session the operator granted the
   payment capability, within its caps and payees, from a vault payment method
@@ -388,6 +450,28 @@ Open remedies of all kinds are ranked by, in order:
 The top `fleet.balance.remedies.offer-count` (default 3) are `offered`. The
 popup shows two of them ([Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)).
 
+_Choices made in implementation, 2026-12-10 (decided by agent-upgrades for
+FBAL-M4; ☐ not yet approved by the operator):_
+
+- An action whose last remedy for the pool ended `unverified`
+  ([§ Lifecycle](#lifecycle)) ranks after the other remedies of its own cost
+  class only, so a free unverified action still ranks before a costing
+  verified one.
+- "Never holds back a costing remedy that the free ones do not cover" is
+  judged per pool and capacity kind, the same capacity, not across kinds.
+- Release remedies relieve no bottleneck, so they are ranked in a list of
+  their own; at most one is offered beside the top offers.
+- The baseline that verification compares the pool's supply against is taken
+  when the remedy is accepted.
+- "Open", for condition 4 of
+  [§ Near the practical limit](#near-the-practical-limit), means every status
+  that is not terminal, including `done` while verification is pending.
+- Rule 3 gains nothing in a pool with no deficit: such a remedy ranks by
+  rules 1, 2 and 4 only.
+- Rules 3 and 4 judge one option of a remedy, the one with the greatest
+  throughput gained, ties going to the quicker, so the two rules never mix
+  two options.
+
 ## Delivery
 
 - Each offered remedy is a level-triggered notification keyed `remedy:<id>`
@@ -416,8 +500,29 @@ popup shows two of them ([Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies))
 | POST   | `/api/v1/fleet/remedies/{id}/accept`   | Accept an option (`{"option": 0}`); `spend.approve` if priced |
 | POST   | `/api/v1/fleet/remedies/{id}/dismiss`  | Dismiss (`{"snooze": "24h"}` or `{"rule": true}`)             |
 
-A `remedy` SSE event on the fleet event stream carries each state change. The CLI
+A `remedy` SSE event on the fleet event stream carries each state change.
+_Choice 2026-12-10 (decided by agent-upgrades for FBAL-M4; ☐ not yet approved
+by the operator):_ a subscriber whose requests are tagged as the tray's
+receives the popup's projection of the remedy, with no options, prices or
+evidence, since the tray never shows prices; other subscribers receive the full
+record. The CLI
 is [CLI/fleet.md → `ah fleet remedy`](../CLI/fleet.md#ah-fleet-remedy).
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ accept is served first only for an option that runs inline
+(no money and no decision), at `execute` or `prepare` ([§ Lifecycle](#lifecycle),
+running an accepted action); an inline remedy at `recommend`, which has
+nothing to run, and an option that does not run inline are refused as
+needing confirmation on the remedy's page. A caller accepts when they may see
+the organization's fleet, as for the balance, and hold the grants the action
+runs with; the fleet manager's principal accepts `execute`-level remedies
+within its grants ([§ Delivery](#delivery)). The status codes are in
+[REST-Service/API.md](../REST-Service/API.md), Fleet remedies.
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ client-only navigation, such as opening the inbox from the
+popup ([Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)), is not a
+remedy accept, and the server runs nothing for it.
 
 ## Testing Strategy
 

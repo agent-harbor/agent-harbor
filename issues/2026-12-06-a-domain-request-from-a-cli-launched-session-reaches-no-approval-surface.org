@@ -1,0 +1,118 @@
+#+TITLE: A domain request from a CLI-launched session reaches no approval surface
+
+* Issue
+  :PROPERTIES:
+  :status: provisional awaiting a test that parks a domain request from an ah agent start session and finds it on no surface
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 1806d08c93 (branch sbp, with the SBP-M4 work), read from the code during the Sandbox Profiles SBP-M4 review
+  :area: crates/ah-cli/src/agent/sudo.rs, crates/ah-tui/src/acp_client.rs, crates/ah-rest-server/src/domain_approvals.rs, crates/ah-cli/src/sandbox.rs
+  :END:
+
+* Observed
+
+  An =ah agent start= session armed for dynamic domains
+  (=--allow-dynamic-domains=) arms the egress broker through
+  =ArmedBroker::arm= (=crates/ah-cli/src/agent/start.rs= ~l.13852,
+  =arm_sudo_broker=). =arm= (=crates/ah-cli/src/agent/sudo.rs= ~l.300)
+  creates the domain approval registry, =PendingRegistry::new()= (~l.323, no
+  timeout), and keeps it in the launching process, where the broker's decider
+  parks every =ah agent request-domain= on it. Nothing outside that process
+  can see or resolve it:
+
+  - =ArmedBroker::domain_registry()= (~l.441), the accessor documented as the
+    way "for an out-of-process approval surface (TUI/WebUI/REST — EG1) to list
+    and resolve pending domain requests", has no production caller; its only
+    caller is the unit test in the same file (~l.699).
+  - The TUI's agent session loop shows a domain approval dialog only when it
+    is given a registry, and the one production constructor of its
+    parameters passes =domain_registry: None=
+    (=crates/ah-tui/src/acp_client.rs= ~l.3511, with the comment that "the
+    launch path" wires it; no launch path does).
+  - The REST =DomainApprovalBridge= (=crates/ah-rest-server/src/domain_approvals.rs=)
+    is process-local, and its =register()= (~l.56) is called only by tests
+    (the =domain_approvals.rs= unit test, =tests/domain_approvals.rs=,
+    =tests/inbox_security_approval.rs=). In production it holds no session,
+    so =GET /api/v1/sessions/{id}/domain-approvals= and the inbox's
+    =security_approval= items never show a parked domain request.
+  - The only thing that resolves a domain request is the headless
+    auto-approver behind =AH_NET_AUTO_APPROVE_DOMAINS= (=sudo.rs= ~l.210,
+    ~l.341), which is documented as a test seam and not a production default.
+
+  So a real user's domain request parks with no surface to decide it, and,
+  since the registry has no timeout, the agent's =request-domain= waits with
+  no deadline.
+
+  Separately, =ah sandbox= never arms the broker: its process configuration
+  sets =resolver_control_fd: None= (=crates/ah-cli/src/sandbox.rs= ~l.2439)
+  and it does not call =ArmedBroker::arm=.
+
+* Expected
+
+  =specs/Sandboxing/Egress-Broker.md= § Implementation Status marks session
+  supervision and approval integration implemented (✓), and:
+
+  - § Approval bus integration: a domain approval "is routed exactly like a
+    filesystem =AccessRequest= or a =SudoApprovalRequest=; the concrete
+    surfaces (TUI dialog, WebUI inbox, REST endpoints) … bridge to the same
+    =PendingRegistry= =list_pending= / =resolve= seam".
+  - § UI routing (EG1): the TUI approval dialog, the WebUI notification inbox
+    and the session-scoped REST endpoints bridge to the broker's
+    =PendingRegistry=; user story US-001: "I see an approval dialog and click
+    Approve (or Deny)".
+  - § Who arms the broker (and Sandbox-Spec § Backend admission, the
+    =network: Brokered= bullet): every launch of a =brokered= spec runs the
+    egress broker; under a session its domain requests go to that session's
+    approval queue (the TUI dialog, the WebUI inbox, the session's REST
+    endpoints), and a standalone =ah sandbox= asks in its own terminal.
+
+  A domain request from a session the user launched must therefore reach
+  that session's approval queue, and a decision there must resolve it.
+  Without that, =network: brokered= (which relies on the broker for every
+  host it reaches) and =--allow-dynamic-domains= block the agent on its first
+  =request-domain=.
+
+* Evidence
+
+  Inferred from reading the code at =1806d08c93= with the SBP-M4 work in the
+  tree; nothing was run. The callers were found with:
+
+  #+begin_src sh
+  grep -rn "domain_registry()" crates --include='*.rs'
+  grep -rn "domain_registry:" crates --include='*.rs'
+  grep -rn "domain_approvals.register\|bridge.register" crates --include='*.rs'
+  grep -rn "AH_NET_AUTO_APPROVE_DOMAINS\|AUTO_APPROVE_DOMAINS_ENV" crates --include='*.rs'
+  grep -n "resolver_control_fd" crates/ah-cli/src/sandbox.rs
+  #+end_src
+
+  =domain_registry()= is called only at =sudo.rs= ~l.699 (a test); the only
+  non-test =domain_registry:= value is =None= at =acp_client.rs= ~l.3511 (the
+  other in =crates/ah-tui/src/agent_session_loop.rs= is inside =mod tests=);
+  =register()= is called only in the tests listed above.
+
+* Suggested direction
+
+  Wire the armed broker's domain registry to the surfaces the spec names:
+  hand it to the TUI session loop when =ah agent start= runs one, and register
+  it with the REST server's =DomainApprovalBridge= (and so the inbox) for the
+  session, across the process boundary between the session and the server.
+  The sudo approval registry (=sudo_registry: None= beside it, and
+  =SudoApprovalBridge=) has the same shape and should be checked in the same
+  change.
+
+* Related
+
+  - =milestones/2026-09-29-Sandbox-Profiles.milestones.org=, SBP-M4
+    deliverables Q5 (a)–(d): arming the broker for =brokered= specs (in =ah
+    sandbox= with a terminal prompt, and under a session without
+    =--allow-dynamic-domains=); routing to the session's queue there depends
+    on this fix.
+  - =specs/Sandboxing/Egress-Broker.md= § Who arms the broker.
+
+* Confirmation
+
+  An integration test that starts =ah agent start= with
+  =--allow-dynamic-domains= (no =AH_NET_AUTO_APPROVE_DOMAINS=) and a REST
+  server, runs =ah agent request-domain <host>= inside the session, and
+  expects the request at =GET /api/v1/sessions/{id}/domain-approvals=. The
+  defect is demonstrated when the list stays empty while the request is
+  parked.

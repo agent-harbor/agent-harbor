@@ -1,0 +1,84 @@
+#+TITLE: Release jobs have no timeout, so a hung leg sits for hours and blocks the Linux repositories
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: Release run 48330124163 attempt 1 (tag v0.6.19, 2eaeb76efff9), 2026-12-09; dry run 48084610683 (same commit), 2026-12-08
+  :area: =.github/workflows/release.yml= (=build-windows-arm64='s "Set up the Reprobuild dev environment" step, which has no step timeout); the m3 runner host, which serves every arm64 class; the release's silent =nix build= steps
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  Attempt 1 of run 48330124163 ran for 7 h 54 min (14:59Z to 22:53Z) without
+  finishing, and was cancelled by hand. The logs, read after the cancel, show
+  three different things.
+
+  1. *Windows arm64 hung.* "Build Windows installers (arm64)" (runner
+     =garm-stsxikwgnc0i=, class =eph-win-arm64=) started the dev-env step's
+     first =repro exec= witness at 16:00:24Z. It printed nothing more until
+     the cancel at 22:53:06Z: 6 h 53 min. The job's =timeout-minutes= is 1080
+     and the step has none, so nothing would have ended it before 18 h. The
+     dry run's Windows arm64 job sat in the same step for 9 h 35 min (18:42Z
+     to 04:17Z), and then failed.
+  2. *The Linux arm64 legs never got a runner.* "Build Electron Linux (arm64)"
+     and "Build portable Linux binaries (aarch64)" (class =eph-linux-arm64=)
+     were never assigned one. They do not depend on the Windows job. Every
+     arm64 class, Linux, macOS and Windows-ARM, runs as a VM on the one m3 host
+     ([[https://github.com/metacraft-labs/infra/blob/live/docs/runbooks/Ephemeral-Runner-Fleet.runbook.md][Ephemeral Runner Fleet runbook]],
+     "m3"). The hung Windows-ARM VM held m3's capacity for the whole time. In
+     the dry run the Linux arm64 legs got m3 first and passed, and the portable
+     leg started only when the Electron leg finished.
+  3. *The x64 AppImage was not hung.* "Build Electron Linux (x64)" was still
+     building the musl CLI payloads:
+     - =ah-fs-snapshots-daemon= from 21:07Z;
+     - =ah-mcp-connector= from 21:28Z;
+     - =llm-api-proxy= from 21:33Z until the cancel.
+
+     Its last log line, at 21:50:41Z, was a garbage collection. =nix build=
+     prints nothing while a derivation compiles, so the log was silent although
+     the build was progressing. The dry run's same job took 5 h 54 min on the
+     same runner (=gpu-server-001=, load average 38 to 72), more than an hour
+     of it on =llm-api-proxy=. The cancel after 62 min of silence therefore
+     also threw away about 8 h of x64 work. That job's =timeout-minutes= is
+     720.
+
+  So the Linux repositories waited on a hung Windows arm64 step. They did so
+  through the shared arm64 host, not through any =needs:= edge.
+
+* Expected
+
+  - A step that stops making progress ends and reports within a bound set from
+    its healthy time, so a release is blocked for an hour, not a night.
+  - A hung leg of one platform does not hold the capacity another platform's
+    leg needs. This matters most when the release is a deliberate Linux-only
+    one under an exception
+    ([[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ3).
+  - A long build shows that it is progressing, so silence is a reliable sign of
+    a hang.
+  - Neither a person nor a hang detector reads log silence from =nix build= as
+    a hang. =nix build= without =-L= is silent for as long as one derivation
+    compiles, often over an hour on a loaded host. The hand-applied rule "cancel
+    after 60 minutes of silence" cancelled a healthy x64 leg and lost about
+    8 h of work. Until the builds print progress (option 3), a leg counts as
+    hung only when its processes stop using CPU: check the runner's process
+    tree (the =nix= or =rustc= process and its CPU time), not the log's age.
+
+* Options
+
+  1. A =timeout-minutes= on =build-windows-arm64='s and =build-windows-x64='s
+     dev-env step, set from their healthy times, and a timeout inside the
+     action's =repro exec= witness.
+  2. Find and fix the witness hang itself, in the shared setup action or in
+     =repro exec= on Windows-ARM, where it lives. A timeout only bounds the
+     damage.
+  3. Make the release's =nix build= calls print progress (=-L= or
+     =--print-build-logs=, or a periodic heartbeat), so a silent log means a
+     hang and can be cut on silence. Any automatic hang detector waits for
+     this: until then, it must judge a leg by the CPU use of its process tree,
+     never by log silence.
+  4. Have the Linux arm64 legs claim m3 before the Windows-ARM leg, or give
+     them reserved capacity. Alternatively, add a release input that leaves
+     the Windows and macOS legs out of a Linux-only release.

@@ -1,0 +1,41 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-canvas-replay"
+description = "Infinite-Canvas Multi-Session Replay indexer, AHCF/AHCR binary codec, redaction, and synthetic fleet bundle generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ah-canvas-synth"
+path = "src/bin/ah-canvas-synth.rs"
+
+[dependencies]
+ah-credentials = { workspace = true }
+ah-recorder = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-vault-crypto = { workspace = true }
+anyhow = { workspace = true }
+byteorder = "1.5"
+chrono = { workspace = true }
+clap = { workspace = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+rayon = "1.10"
+regex = "1.10"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+vt100 = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

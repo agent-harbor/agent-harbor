@@ -1006,6 +1006,7 @@ impl ChannelInboundDispatcher {
                         channel: Some(r.channel_type.clone()),
                         platform_handle: Some(r.sender.clone()),
                         peer_session_id: None,
+                        peer_host: None,
                     },
                 };
                 GroupBufferMessage::new(from, r.content)

@@ -1,0 +1,113 @@
+#+TITLE: A launch under a third-party grant is refused at sandbox admission before it registers its session connector record
+
+* Issue
+  :PROPERTIES:
+  :status: open (blocked on Sandbox-Profiles SBP-M10; whoever lands SBP-M10 restores the two tests below)
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor saas-m8 @ cf642c838d merging agents @ 2eaeb76eff
+  :area: crates/ah-cli/src/agent/start.rs, crates/ah-cli/src/sandbox_selection.rs, crates/ah-cli/tests/session_registration_launch.rs
+  :found_by: saas-m8 (merge of origin/agents into Department SaaS Connectors M8)
+  :END:
+
+* Observed
+
+  Upstream =2c6958de6b= ("feat(sandbox): reduce every command through the
+  profile resolver (SBP-M3)") makes =ah agent start= admit its sandbox with
+  =self.lower_sandbox()?= (=sandbox_selection::lower_to_sandbox_config=).
+  Under a third-party grant the policy floor pins the profile
+  =third_party_native_minimal_v1= (=host_view= none, brokered network, a
+  confinement profile), and the lowering refuses it with
+  =sandbox_field_not_enforced=: no launch path lowers brokered egress or a
+  restricted host view yet (SBP-M4), and a confinement profile runs only
+  through the grant router, which no launcher calls yet (SBP-M10).
+
+  =StartArgs::run= in =crates/ah-cli/src/agent/start.rs= runs, in order:
+
+  1. =refuse_unregistrable_third_party_launch()=, M8's missing-token refusal
+     (=session_registration_token_missing=);
+  2. =lower_sandbox()=, which refuses every launch under a grant;
+  3. =register_session_connector_record()=, then
+     =hold_before_spawn_for_tests()= (the spawn point).
+
+  So every launch under a grant that holds a token is refused at step 2,
+  before it presents its token. On the merge two tests of
+  =crates/ah-cli/tests/session_registration_launch.rs= failed as written:
+
+  - =a_launch_registers_its_record_with_its_token_before_the_agent_starts=.
+    Its half under a grant asserted that a launch handed a valid token over
+    the launch-secrets descriptor (=AH_THIRD_PARTY_GRANT=1=, the floor's
+    configuration) has registered its record by the time it reaches its
+    spawn point: =seen_at_spawn_point= equal to
+    =registered(SessionTrustClassId::ThirdPartyNoStore, true)=, the server's
+    =approved_call_session= read the same afterwards, and the refusal did not
+    name =session_registration_token_missing=. That launch was also the
+    positive control of the refused launches under a grant: getting past the
+    registration, a launch under a grant reaches its spawn point. It now never
+    registers and never reaches the spawn point.
+  - =a_launch_whose_registration_fails_is_refused_under_a_grant_only=.
+    Its half under a grant asserted that a launch whose server cannot be
+    reached, and one whose server refuses its token (a token it never
+    minted), is refused naming =session_registration_failed= before its spawn
+    point, and that the refused token's session stays unregistered. It now
+    gets =sandbox_field_not_enforced= instead.
+
+  The registration code (=start.rs=, =start_session_registration.rs=) and
+  the REST server's registration tests are unchanged.
+
+* Expected
+
+  Platform =specs/Third-Party-Web-Integration.md= § "Department SaaS
+  connector hosts through the out-of-uid broker", rule 5, first bullet
+  (decision 21): "At both launch points of rule 11 (`ah agent start` and the
+  executor daemon's `execute_agent`), the launcher registers the session's
+  frozen binding list, with its trust class and grant marker, with that REST
+  server **before the agent starts**, presenting the session's
+  **registration token**. [...] A launch with no token [...] cannot
+  register, and under a third-party grant it is refused before the agent
+  starts; so is a launch whose registration fails because the server is
+  unreachable or refuses."
+
+  =specs/Sandboxing/Sandbox-Spec.md= § Backend admission: "A backend that
+  cannot enforce a field the spec sets refuses and names the field. It never
+  ignores the field." and "`confinement` is admitted only with a
+  `NativeRoutingWitness` from the grant router". Today's refusal is therefore
+  correct, and a launch under a grant can run, and so register, only once
+  SBP-M10 (=milestones/2026-09-29-Sandbox-Profiles.milestones.org=,
+  =** SBP-M10=, which depends on SBP-M4) admits the floor's profile with the
+  grant router's witness.
+
+  Once it does, a launch under a grant:
+
+  - handed a valid token registers the third-party record
+    (=ThirdPartyNoStore=, grant marker set) before it reaches its spawn point
+    and spends the token, and the agent then spawns;
+  - whose registration fails (server unreachable, or token refused) is
+    refused naming =session_registration_failed= before its spawn point, and
+    no record is written.
+
+* Notes
+
+  Until then the two tests pin today's order instead (approved by fm-mgr
+  2026-12-09, option (a)), under new names:
+
+  - =a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_grant_launch_first=:
+    without a grant the trusted-local record is registered at the spawn
+    point and the token spent; under a grant with a valid token the launch is
+    refused naming =sandbox_field_not_enforced=, never reaches the spawn
+    point or starts the agent, the server holds no record of the session
+    and the token still registers.
+  - =a_failed_registration_stops_no_launch_and_sandbox_admission_refuses_a_grant_launch_first=:
+    under a grant, the unreachable-server and the refused-token launches are
+    refused naming =sandbox_field_not_enforced= and not
+    =session_registration_failed=, before the spawn point; without a grant
+    an unreachable server does not stop the launch.
+
+  Whoever lands SBP-M10 restores the two original tests' grant halves, as
+  listed under Observed (=git show cf642c838d:crates/ah-cli/tests/session_registration_launch.rs=),
+  in place of the halves under a grant that pin the refusal, and deletes this
+  file. If the launch under a grant then meets the LLM proxy's later refusal
+  (=ahr_raw_body_capture_forbidden=), the spawn point still tells the two
+  apart, as it did in the original tests, because the spawn point comes
+  before the proxy starts. Tracked in
+  M8 of =milestones/2026-10-22-Department-SaaS-Connectors.milestones.org=
+  (Deliverables, Implementation Details).

@@ -229,6 +229,21 @@ skills = true
   registered only while the Extension's enablement comes from configured-tier
   layers alone; an Extension a checkout's own configuration enables contributes
   no materializer.
+- **`[[commands]]`, `[[instructions]]`, `[[subagents]]` and `[[hooks]]`**
+  carry [Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)
+  items: a slash command, a scoped instruction rule, a custom subagent and a
+  lifecycle hook. Each entry has the fields of the configuration key it
+  mirrors (`agent-config.commands.<name>`, `agent-config.rules.<name>`,
+  `agent-config.subagents.<name>`, `[[agent-config.hooks]]`), spelled
+  `snake_case`, plus its `name` (a hook's `id`); a template or prompt may come
+  from an Extension-relative file (`prompt_file`, `file`). The same validation
+  as the configuration's applies (name syntax, the template grammar, neutral
+  tool names, hook matchers). They derive `affects_sessions = true`. A
+  `[[hooks]]` entry, and a `[[commands]]` entry whose template may run a shell
+  command (`!{…}` inline, or a `prompt_file` the manifest check cannot read),
+  are code-bearing and derive the `privileged` warning. The configuration's
+  item of the same name shadows an Extension's, and the launch report names
+  the Extension.
 - **`[[options]]`** is the typed options schema (below); values
   interpolate into any piece via `${options.<key>}`.
 - **`superseded_by`** is an optional author-side deprecation pointer to a
@@ -244,10 +259,11 @@ An Extension's configuration keys are `extensions.<name>.*`, in the same table
 as the `[extensions]` section's own keys. The section's keys are therefore
 **reserved names** that no Extension may take:
 
-| Reserved name | The section key it would collide with                                                 |
-| ------------- | ------------------------------------------------------------------------------------- |
-| `default`     | `extensions.default`, the default-set list                                            |
-| `trust`       | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`) |
+| Reserved name  | The section key it would collide with                                                                                                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `default`      | `extensions.default`, the default-set list                                                                                                                                                                          |
+| `trust`        | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`)                                                                                                                               |
+| `agent-config` | the implicit Extension the `[agent-config]` configuration section becomes at launch ([Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)) |
 
 A name must also be one key segment, so it may not contain `.`. The manifest
 validator refuses a reserved or dotted `name` wherever a manifest is
@@ -1209,12 +1225,12 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
-| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
-| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex                            |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | -------------------------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | `.cursor/skills/…` | (unverified)              | `.agents/skills/<name>/SKILL.md` |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml`                    |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —                                |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain                     |
 
 **Claude Code's MCP servers are not written into the workspace.** A local or
 REST launch of Claude Code delivers an Extension's MCP servers through the
@@ -1230,10 +1246,40 @@ this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
 chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
 native MCP file only for `McpDelivery::NativeFile`.
 
+Beyond the four columns above (facets re-checked against the configuration
+survey of 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`, in
+Shared Agent Configuration milestone SAC-M0): Gemini CLI, Copilot CLI and Amp
+take skills at `.agents/skills/<name>/SKILL.md`, the location each of them
+reads at both the project and the user scope, so the same path is right for a
+workspace root and for a delivery home. Gemini CLI's MCP servers reach it
+through its launcher's `settings.json` `mcpServers`, Amp's through
+`amp --mcp-config` and Muse's through `muse -c mcpServers.<name>=…`. Goose,
+Muse, OpenCode, Qwen Code, Grok Build, ZCode, MiniMax Code and Antigravity can
+host skills, but Agent Harbor writes none for them yet, so their skill facet is
+_unverified_, as are the MCP facets of Copilot CLI (its launch flag is not in
+the current command reference), OpenCode, Qwen Code, Grok Build, ZCode and
+MiniMax Code. The authoritative records of skills and MCP servers are the
+`skills` and `mcp-servers` entries of the
+[Agent Capability Model's configuration facet](Agent-Capability-Model.md#configuration-facet)
+(`crates/ah-scenario-format/src/agent_question/config_facet_records.rs`),
+pinned to the survey by the test `sac_m0_capability_facets_match_survey`;
+the plugin facet stays in `AgentSoftware::extra_translation_capability` in
+`crates/ah-domain-types`.
+
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
-(`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
-that cannot host a piece yields an honest _unsupported_ result, surfaced
-to the user, never a silent no-op.
+(`extension_piece_support`: the configuration facet for skills and MCP
+servers, read at the version in `extra_translation_capability`, and the
+plugin facet) to decide feasibility; an agent that cannot host a piece yields
+an honest _unsupported_ result, surfaced to the user, never a silent no-op.
+
+The Shared Agent Configuration pieces (`[[commands]]`, `[[instructions]]`,
+`[[subagents]]`, `[[hooks]]`) are translated with the implicit `agent-config`
+Extension by `ah_agents::agent_config`, one module per concept, under the
+delivery rules and capability facets of
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go);
+each launch reports them in its launch report. Commands have emitters
+([Commands.md](Shared-Agent-Configuration/Commands.md)); the other three are
+reported `unsupported` until their milestones add them.
 
 ## Site packs (SITE-AREQ1–SITE-AREQ6)
 
@@ -1469,7 +1515,7 @@ Fixed by milestone SP2; implemented in
 the organization's set and its history, the publisher interface),
 `crates/ah-rest-server/src/handlers/site_pack_approvals.rs` (the two gates,
 `promote_site_packs` and `publish_site_packs`) and
-`crates/ah-cli/src/extras/site_pack.rs` (`ah extensions site-pack`). A pack an
+`crates/ah-cli/src/extensions/site_pack.rs` (`ah extensions site-pack`). A pack an
 agent wrote in a workspace's `tools/`, shaped as an Extension with a
 `[[site_packs]]` entry (SITE-AREQ1, SITE-AREQ6), leaves the workspace in two
 ways, each behind a person's approval of its exact version.
@@ -2192,6 +2238,7 @@ ruling of 2026-12-01 (DI2), approved with the drop-in package.)_
 - [2026-09-25-Extensions.milestones.org](../milestones/2026-09-25-Extensions.milestones.org) — the implementation plan (EX0–EX17; the EX10–EX17 corrective series renders this unified model).
 - [Extensions-Marketplace-WebUI.md](Extensions-Marketplace-WebUI.md) — the definitive WebUI Marketplace surface spec (screens, endpoints, schema-driven forms, and the OSS/commercial gating boundary).
 - [Plugin-Framework.md](Plugin-Framework.md) — the UI plugins folded into `[[ui_plugins]]`; its per-`(org, plugin)` enablement is replaced by the `extensions.<name>.enabled` keys here.
+- [Design-System/UI-Kit.md](Design-System/UI-Kit.md) — ☐ planned, approved 2026-12-17: the Extension Page Kit an Extension's web and TUI pages are built with, so they follow every Agent Harbor theme.
 - [Credentials-Management.md](Credentials-Management.md), [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) — the vault this reuses.
 - [Configuration.md](Configuration.md) — the layered config engine, the `extensions` fragment, universal pins, and the file-reference schemes this rides.
 - [Configuration-System-Reform.milestones.org](../milestones/Configuration-System-Reform.milestones.org) — the general mechanism (CFG1 layer model + pins, CFG3 `config_fragments`, CFG7 file references) Extensions enablement/options depend on.
@@ -2250,6 +2297,85 @@ order, restoring each before-value that has not changed since, and a changed one
 the user instead of being overwritten. Re-running setup replaces the previous plan's resources
 through a new approved plan. The setup session's record (the plan, its decision, each operation
 with its before- and after-values, the self-test result) is kept like any session's.
+
+#### The setup plan and its operations
+
+A setup plan is a list of **typed operations**, each one change with its target and new value:
+
+| Operation           | Target                                                                 | Value               | Reverted by                                        |
+| ------------------- | ---------------------------------------------------------------------- | ------------------- | -------------------------------------------------- |
+| `config_key`        | a configuration key and its scope (`org`, `team`, `workspace`, `repo`) | the TOML value      | removing the key from the setup's fragment         |
+| `execution_profile` | `ext:<extension>/<id>`                                                 | the profile's table | removing the profile from the setup's fragment     |
+| `state_file`        | a path relative to the Extension's state directory                     | the file's contents | restoring the file, or deleting the one it created |
+
+Bindings and credential references are not operations yet: a plan that names one is refused
+when it is submitted, and setup asks for them in its report instead.
+
+- **Submitting.** The setup session submits its plan to the hub. The hub checks each operation
+  against what a setup may change (above) and refuses the whole plan on the first that it may
+  not, naming it. A plan it accepts becomes an approval request, a step of kind `setup_plan`
+  bound to the plan's hash, raised by the hub and never by an agent, like a site-pack step; the
+  person decides it under the conditions below.
+- **Applying.** The session asks the hub to apply each operation of the approved plan, in the
+  plan's order. The hub applies an operation only if it is, byte for byte, the next one of the
+  approved plan not yet applied; any other is refused, and nothing is written. Before writing,
+  the hub reads the target's **before-value** (or that it was absent) and records it with the
+  **after-value**, under the owner key (part kind `setup`).
+- **Failing.** An operation that fails stops the plan: no later operation is applied, the
+  operations already applied are reverted in reverse order as below, and the person who approved
+  the plan is told, with each operation left as it was and why.
+- **Reverting.** On removal, disable, an update that drops `[setup]`, or a re-run's new plan,
+  the hub reverts the recorded operations in reverse order. Each is reverted only while its
+  target still holds the after-value (a compare-and-swap write); one the user changed since is
+  left as it is and listed, with both values, in the result and in an inbox item for the user.
+- **The record** of each operation (target, before-value, after-value, applied and reverted
+  times, or why it was left) is kept with the setup session's record.
+
+_Approved 2026-12-16 by ZK (VA-I4 setup plan and operations, with the failure rule)._
+
+**Where the operations write.** A setup writes only its own resources, so that reverting it
+never touches what the user or another subsystem set:
+
+- **The setup's fragment.** `config_key` and `execution_profile` operations write the setup's
+  own named fragment, `extension-setup:<extension>`
+  ([Configuration.md § Named fragments](Configuration.md#named-fragments)): a `config_key` at
+  its scope, an `execution_profile` as `execution-profiles."ext:<extension>/<id>"` at the `org`
+  scope. No other fragment is written, the user's own included. Fragments in a layer own
+  disjoint keys, so an operation whose key another fragment at that scope already holds fails
+  when it is applied (the failure rule above), and setup asks for that change in its report.
+- **Before- and after-values.** For a fragment key, the before-value recorded is the key's value
+  in that scope's assembled layer before the write. Reverting removes the key from the setup's
+  fragment, so whatever the lower layers set shows again. The compare-and-swap compares the
+  setup fragment's own value with the after-value: an edit the user made in the setup's
+  fragment leaves the operation in place and listed, and a value the user set elsewhere is not
+  the setup's and is never written. For a `state_file`, the before-value is the file's earlier
+  contents, or that it was absent.
+- **Who decides a plan.** A `setup_plan` step is in the `org.change` request category
+  ([APR-AREQ10](Interactive-Login-Requests.md#apr-areq10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved)),
+  because a plan changes the organization's configuration: it is decided by a person who holds
+  `org.change`, never by the setup agent, and it is never covered by a standing grant.
+
+_Approved 2026-12-17 by ZK (VA-I4 targets and approval category)._
+
+**The state directory** is `<state>/extensions/<extension>/`, where `<state>` is the hub's state
+root: the directory that holds its `state.db`, which is `$AH_HOME` when that is set and otherwise
+the build channel's state root
+([Local-State-Channels.md § State roots](Local-State-Channels.md#state-roots),
+[§ Explicit overrides](Local-State-Channels.md#explicit-overrides)). It is never under the
+configuration directory, which an administrator may make read-only, manage centrally or put on a
+network share: moving the configuration file never moves the data directories
+([Configuration.md § Choosing the user configuration location](Configuration.md#choosing-the-user-configuration-location-user-config-location)). The
+directory has no key or variable of its own: it moves with the state root, so a hub whose service
+manager supplies a state directory (a systemd unit's `StateDirectory=`, given to the hub as
+`AH_HOME` or `XDG_STATE_HOME`) keeps Extension state there too. A `state_file` path is relative to
+it and never leaves it. Each write is atomic: the contents go to a temporary file in the same
+directory, which is then renamed over the target, so a reader sees the old file or the new one,
+never part of either. A state directory that cannot be created or written fails the operation
+under the failure rule above. Setup runs on a local or single-organization hub; a multi-tenant
+hub does not offer it yet and answers its setup routes as not found, and its uninstall reverts no
+setup.
+
+_Approved 2026-12-17 by ZK (VA-I4 state directory)._
 
 #### Conditions from the approval and site-pack lanes
 
@@ -2568,3 +2694,11 @@ each declares its default enablement, which is the lowest-precedence value of it
 - A built-in whose manifest is missing, ambiguous, invalid, reserved or named
   differently from its directory is left out and reported by
   `ah extensions list`.
+- **Parsed once per text.** Every configuration resolution discovers the
+  built-ins, and a daemon resolves its configuration every few seconds, so a
+  process parses and validates each manifest text once and reuses the result
+  while that text is unchanged (an edited manifest is parsed again; a manifest
+  that does not parse is reported on every discovery with the same message).
+  The daemon logs its reads every ten minutes while they change
+  (`built-in manifest reads since the start`, `hits` and `misses`, on the
+  `ah_hub_perf` target).

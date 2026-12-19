@@ -1,0 +1,52 @@
+#+TITLE: VCP-M1d's commit reverted landed WebUI-PRD text and three phone stories it did not mean to touch
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on the restore-phone-texts branch (mobile-pwa), not yet on agents
+  :recorded: 2026-12-04
+  :observed_in: agents 33a2ca55d2 (Merge call-surfaces (c1c8c43db58d) into agents), from c01351a0cc
+  :area: specs/WebUI-PRD.md (WUI-PHONE-AREQ1; WHOME-AREQ2's "How the tree stays current"), webui/app/src/stories/pages/TaskDetails.stories.tsx
+  :END:
+
+* Observed
+
+  ~c01351a0cc~ ("feat(webui): the call panel takes the right sidebar's place
+  (VCP-M1d)") was made on an older copy of two files than its parent held. Its
+  diff against its own parent (~886202e68a~) removes text that had already
+  landed:
+
+  - WUI-PHONE-AREQ1 goes back to its 2026-12-01 "approval pending" draft. That
+    drops ZK's recorded approvals of 2026-12-02 (PHN-M1) and 2026-12-03
+    (call-surfaces q7), and the approved text itself: the safe areas of the
+    bottom band, the 44 px targets, the on-screen keyboard bullet, 320 px
+    reflow, touch only, and their observations.
+  - WHOME-AREQ2's "How the tree stays current" (OBS-M16, 2026-12-01, proposed)
+    is deleted, 47 lines.
+  - In ~TaskDetails.stories.tsx~, the ~phone-frame~ import and the
+    ~PhoneKeyboardLiveCall~, ~DefaultIPhone~ and ~DefaultPixel~ stories are
+    deleted. ~scripts/design-review-groups.ts~ still lists
+    ~pages-taskdetails--phone-keyboard-live-call~, which then names no story.
+
+  The commit's message and its milestone line describe only the call panel's
+  placement, so the removals were not intended. Nothing failed at landing,
+  because no test reads the spec text and the stories' tests enumerate the
+  stories that exist.
+
+* Expected
+
+  A commit changes only the text its change needs (specs/WebUI-PRD.md stays
+  the record of what the operator approved; an approval line is removed only
+  by the operator's decision). The design review group lists only stories that
+  exist (specs/Design-System/WebUI-Design-Brief.md, the ~phone~ group).
+
+* Fix
+
+  The removed hunks are re-applied over the current file, keeping
+  VCP-M1d's own changes (WCALL-AREQ4's placement and its q6 approval, the
+  ~RingAnsweredCallPanel~ checks). ~PhoneKeyboardLiveCall~ gets its own play,
+  because below the narrow breakpoint the panel is the call page's full-size
+  layout (WCALL-AREQ7), not the right sidebar's place that
+  ~RingAnsweredCallPanel~ now asserts.
+
+  Not fixed here: a check that every id in ~design-review-groups.ts~ names an
+  existing story would have caught the stories' loss at commit time.

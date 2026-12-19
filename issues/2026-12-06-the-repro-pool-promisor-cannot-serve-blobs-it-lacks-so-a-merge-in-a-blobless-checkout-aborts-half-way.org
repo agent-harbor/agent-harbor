@@ -1,0 +1,48 @@
+#+TITLE: The repro-pool promisor cannot serve blobs it lacks, so a merge in a blobless checkout aborts half-way
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor =halt-leaves= @ =d0f726c976= merging =origin/agents= @ =6814049473= (1270 commits); nixos-ci-bare-001, a checkout created by =repro= with the =repro-pool= promisor remote (=partialclonefilter blob:none=)
+  :area: the =repro-pool= remote: =~/.cache/reprobuild/clones/github.com/agent-harbor/agent-harbor.git/repro/shared-pool-upload-pack=
+  :owner: reprobuild (=metacraft-labs/reprobuild=, the shared clones pool and its upload-pack shim); recorded here because it broke agent-harbor work
+  :severity: high (a merge leaves the working tree with files deleted, and nothing says so beyond a fatal line)
+  :END:
+
+* Observed
+
+  =git merge --no-commit origin/agents= exited 128 part-way through updating
+  the working tree:
+
+  #+begin_example
+  repro pool transport: could not refill shared pool: fatal: remote error: upload-pack: not our ref 01e2fa7d860fac3c4c6189229515408bbb02332e; without haves: fatal: remote error: upload-pack: not our ref 01e2fa7d860fac3c4c6189229515408bbb02332e
+  fatal: the remote end hung up unexpectedly
+  fatal: could not fetch 75637d5074306a0381a7b73af617f965b2ccbe0c from promisor remote
+  #+end_example
+
+  No =MERGE_HEAD= was left, but eight tracked files had been deleted from the
+  working tree (=git status= showed them as =D=). They had to be restored
+  from =HEAD= by hand. =git grep <pattern> origin/agents= in the same checkout
+  hung on the same lazy fetch until it was stopped.
+
+  =git rev-list --objects --missing=print origin/agents ^HEAD= listed 1231
+  missing objects. One =git fetch origin <shas>= straight from GitHub
+  supplied all of them, and the merge then ran. A second merge a few hours
+  later needed the same workaround for 6 objects.
+
+* Expected
+
+  A checkout whose objects alternate to the shared pool can read any object
+  reachable from a ref it fetched. When the pool lacks a blob, the promisor
+  fetches it from the pool's upstream (here GitHub) rather than failing on
+  =not our ref=. A git operation that cannot get an object fails before it
+  touches the working tree.
+
+* Workaround
+
+  Before a merge, list the missing objects with
+  =git rev-list --objects --missing=print <rev> ^HEAD= and fetch them from
+  =origin= by sha in one
+  =git -c fetch.negotiationAlgorithm=noop fetch --no-tags --no-write-fetch-head origin <shas>=.
+  This compensates for the defect and is not a fix.

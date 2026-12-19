@@ -39,8 +39,18 @@ fn occupancy(store: &mut AnalyticsStore, session: &str, role: &str, ts: u64, occ
 fn rolled_store() -> AnalyticsStore {
     let mut store = AnalyticsStore::new();
     let s1 = Scope::Session("s1".into());
-    store.add_counter(s1.clone(), Metric::PreventedHalt, "kind=proxy", 2);
-    store.add_counter(s1.clone(), Metric::PreventedHalt, "kind=manager", 1);
+    store.add_counter(
+        s1.clone(),
+        Metric::PreventedHalt,
+        "leaf=proxy.rate_limit",
+        2,
+    );
+    store.add_counter(
+        s1.clone(),
+        Metric::PreventedHalt,
+        "leaf=manager.continue",
+        1,
+    );
     store.add_counter(s1.clone(), Metric::Tokens, "input", 500);
     store.add_counter(s1.clone(), Metric::Tokens, "output", 120);
     store.add_counter(s1.clone(), Metric::ModelRequests, "model=claude-opus", 3);

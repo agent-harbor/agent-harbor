@@ -18,6 +18,40 @@ export interface VoiceSurface {
   label: string;
 }
 
+/**
+ * A surface's capabilities (specs/Voice-Channel.md § Surface capabilities),
+ * each absent when a declaration leaves it out: the hub then keeps the one
+ * declared before.
+ */
+export interface VoiceSurfaceCapabilities {
+  kind?: 'browser' | 'app' | 'pwa' | 'endpoint';
+  mic?: boolean;
+  speaker?: boolean;
+  screen?: 'none' | 'small' | 'desktop' | 'large';
+  inputs?: ('keyboard' | 'pointer' | 'touch' | 'dpad' | 'voice')[];
+  /** A device someone other than the user may operate (a TV, a shared room). */
+  shared?: boolean;
+}
+
+/**
+ * A surface as the hub keeps it (`GET /api/v1/voice/surfaces`;
+ * specs/Voice-Channel.md § Surface capabilities).
+ */
+export interface VoiceKnownSurface extends VoiceSurface, VoiceSurfaceCapabilities {
+  /** RFC 3339: when it last declared itself or subscribed to the ring stream. */
+  lastSeenAt: string;
+  /**
+   * A page is subscribed to the ring stream as this surface now. A hub that
+   * does not report it is read as offline.
+   */
+  online: boolean;
+}
+
+/** A declaration of a surface (`PUT /api/v1/voice/surfaces/{surfaceId}`). */
+export interface VoiceSurfaceDeclaration extends VoiceSurfaceCapabilities {
+  label: string;
+}
+
 export type VoiceRingKind = 'call_request' | 'urgent_call';
 
 /** A ringing call, as `GET /api/v1/voice/rings` lists it. */
@@ -51,7 +85,9 @@ export type VoiceRingEvent =
       ringId: string;
       outcome: VoiceRingOutcome;
       by?: VoiceSurface | undefined;
-    };
+    }
+  /** Show on… (WebUI-PRD.md WCALL-AREQ9): show call `callId` on surface `surface`. */
+  | { event: 'display'; callId: string; title: string; surface: string };
 
 /** What a response came to: won (with the call an answer opened), or lost to
  * an earlier response, whose outcome and surface the hub's `409` names. */
@@ -64,10 +100,14 @@ export const VOICE_RING_SSE_EVENTS = {
   started: 'ring_started',
   updated: 'ring_updated',
   ended: 'ring_ended',
+  display: 'display',
 } as const;
 
 const OUTCOMES: readonly string[] = ['answered', 'declined', 'later', 'text_me', 'unanswered'];
 const KINDS: readonly string[] = ['call_request', 'urgent_call'];
+const SURFACE_KINDS: readonly string[] = ['browser', 'app', 'pwa', 'endpoint'];
+const SCREENS: readonly string[] = ['none', 'small', 'desktop', 'large'];
+const INPUTS: readonly string[] = ['keyboard', 'pointer', 'touch', 'dpad', 'voice'];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -141,7 +181,51 @@ export function parseVoiceRingEvent(name: string, data: string): VoiceRingEvent 
     const by = readSurface(body['by']);
     return by ? { event: name, ringId, outcome, by } : { event: name, ringId, outcome };
   }
+  if (name === VOICE_RING_SSE_EVENTS.display) {
+    const { callId, title, surface } = body;
+    return typeof callId === 'string' && typeof title === 'string' && typeof surface === 'string'
+      ? { event: name, callId, title, surface }
+      : null;
+  }
   return null;
+}
+
+/**
+ * A surface the hub lists, checked: an id, a label and a last-seen time are
+ * required; each capability is kept only when it is one the spec lists.
+ */
+function readKnownSurface(value: unknown): VoiceKnownSurface | null {
+  if (!isRecord(value)) return null;
+  const { id, label, lastSeenAt, online, kind, mic, speaker, screen, inputs, shared } = value;
+  if (typeof id !== 'string' || typeof label !== 'string' || typeof lastSeenAt !== 'string') {
+    return null;
+  }
+  const surface: VoiceKnownSurface = { id, label, lastSeenAt, online: online === true };
+  if (typeof kind === 'string' && SURFACE_KINDS.includes(kind)) {
+    surface.kind = kind as NonNullable<VoiceSurfaceCapabilities['kind']>;
+  }
+  if (typeof mic === 'boolean') surface.mic = mic;
+  if (typeof speaker === 'boolean') surface.speaker = speaker;
+  if (typeof screen === 'string' && SCREENS.includes(screen)) {
+    surface.screen = screen as NonNullable<VoiceSurfaceCapabilities['screen']>;
+  }
+  if (Array.isArray(inputs)) {
+    surface.inputs = inputs.filter(
+      (input): input is NonNullable<VoiceSurfaceCapabilities['inputs']>[number] =>
+        typeof input === 'string' && INPUTS.includes(input),
+    );
+  }
+  if (typeof shared === 'boolean') surface.shared = shared;
+  return surface;
+}
+
+/** Reads the list `GET /api/v1/voice/surfaces` returns, dropping malformed surfaces. */
+export function readVoiceSurfaces(body: unknown): VoiceKnownSurface[] {
+  if (!isRecord(body) || !Array.isArray(body['surfaces'])) return [];
+  return body['surfaces'].flatMap(value => {
+    const surface = readKnownSurface(value);
+    return surface ? [surface] : [];
+  });
 }
 
 /** Reads the list `GET /api/v1/voice/rings` returns, dropping malformed rings. */
@@ -151,6 +235,35 @@ export function readVoiceRings(body: unknown): VoiceRing[] {
     const ring = readRing(value);
     return ring ? [ring] : [];
   });
+}
+
+/**
+ * The answer to turning the inbox voice mode on
+ * (`POST /api/v1/voice/inbox-mode`; specs/Voice-Channel.md § The Inbox Voice
+ * Mode): the call it opened, or why it opened none. Nothing waiting and the
+ * mode already on are answers (`409`), not failures.
+ */
+export type VoiceInboxModeStart =
+  | { on: true; callId: string }
+  | { on: false; reason: 'nothing_waits' }
+  | { on: false; reason: 'already_on'; callId: string };
+
+/** Reads the `201` of turning the inbox voice mode on. */
+export function readVoiceInboxModeStarted(body: unknown): VoiceInboxModeStart | null {
+  if (!isRecord(body) || typeof body['callId'] !== 'string') return null;
+  return { on: true, callId: body['callId'] };
+}
+
+/**
+ * Reads the `409` of turning the inbox voice mode on: the mode is already on
+ * (the body names its call) or nothing waits (it names none).
+ */
+export function readVoiceInboxModeRefusal(body: unknown): VoiceInboxModeStart | null {
+  if (!isRecord(body)) return null;
+  const callId = body['callId'];
+  return typeof callId === 'string'
+    ? { on: false, reason: 'already_on', callId }
+    : { on: false, reason: 'nothing_waits' };
 }
 
 /** Reads a winning response's body. */
@@ -205,4 +318,60 @@ export function voiceRingResponseRequest(
     path: `/manager/urgent-calls/${id}/respond`,
     body: response === 'later' ? { response, surface, laterUntil } : { response, surface },
   };
+}
+
+/**
+ * One of an answered call's verdicts, as the hub keeps it
+ * (`GET`/`POST /api/v1/voice/calls/{callId}/verdicts`; specs/WebUI-PRD.md
+ * WCALL-AREQ5): its number (the item's, 1 for a call's one verdict; `null`
+ * where the engine numbers it so), its state, its text, the error of one the
+ * engine could not write, and the assistant's confidence when the engine
+ * gives it.
+ */
+export interface VoiceCallVerdict {
+  n: number | null;
+  /** `to_confirm`, `confirmed`, `discarded`, `delegated` or `failed`. */
+  state: string;
+  text?: string | undefined;
+  error?: string | undefined;
+  /** The assistant's confidence: `high`, `medium` or `low`. */
+  confidence?: string | undefined;
+  /** The turns the confidence cites, ascending. */
+  confidenceTurns?: number[] | undefined;
+}
+
+const CONFIDENCE_LEVELS = ['high', 'medium', 'low'];
+
+/** A verdict's confidence: the hub's `{level, turns}`, or a bare level. */
+function readConfidence(value: unknown): { level: string; turns: number[] } | undefined {
+  if (typeof value === 'string') {
+    return CONFIDENCE_LEVELS.includes(value) ? { level: value, turns: [] } : undefined;
+  }
+  if (!isRecord(value) || typeof value['level'] !== 'string') return undefined;
+  if (!CONFIDENCE_LEVELS.includes(value['level'])) return undefined;
+  const turns = Array.isArray(value['turns'])
+    ? value['turns'].filter((turn): turn is number => Number.isInteger(turn))
+    : [];
+  return { level: value['level'], turns };
+}
+
+/** What the user does with a verdict. */
+export type VoiceCallVerdictAction = 'confirm' | 'discard';
+
+/** Reads a verdict, or `null` when the value is not one. */
+export function readVoiceCallVerdict(value: unknown): VoiceCallVerdict | null {
+  if (!isRecord(value) || typeof value['state'] !== 'string') return null;
+  const n = value['n'];
+  if (n !== null && typeof n !== 'number') return null;
+  const verdict: VoiceCallVerdict = { n, state: value['state'] };
+  for (const key of ['text', 'error'] as const) {
+    const field = value[key];
+    if (typeof field === 'string') verdict[key] = field;
+  }
+  const confidence = readConfidence(value['confidence']);
+  if (confidence) {
+    verdict.confidence = confidence.level;
+    if (confidence.turns.length > 0) verdict.confidenceTurns = confidence.turns;
+  }
+  return verdict;
 }

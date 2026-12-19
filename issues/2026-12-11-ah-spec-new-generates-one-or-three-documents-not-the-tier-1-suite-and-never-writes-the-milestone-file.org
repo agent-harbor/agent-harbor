@@ -1,0 +1,90 @@
+#+TITLE: =ah spec new= generates one document (=--quick=) or three (=--deep=) instead of the Tier-1 suite Spec-Writing.md says is always generated, and never writes the milestone file or finalizes statuses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: ah-lib/loops/rigid/spec-new.ts (DEEP_DOCUMENTS, executeLoop, generateSpecIndex)
+  :spec: =specs/Spec-Writing.md= "Tier 1: Core Documents (Both quickspec and deepspec)", "Iterative Generation Process" (Phases 3-5), "Relationship to Milestone Files"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =executeLoop= (ah-lib/loops/rigid/spec-new.ts@56b0a9b1b7) generates:
+  - =--quick= (the default): =Authoritative-Requirements.md= and one
+    =Spec.md= from =spec-generation.md= (:234-242, :268-274); it returns at
+    :302-305 with no =Spec-Index.md=.
+  - =--deep=: =Authoritative-Requirements.md=, then =PRD.md=,
+    =Architecture.md= and =API.md= (=DEEP_DOCUMENTS=, :57-65), then
+    =Spec-Index.md= (:276-294), then the refinement hand-off.
+
+  Every document is generated independently from its template with only
+  =PROJECT_DESCRIPTION= and =FEATURE_CONTEXT= (:244-248); no earlier
+  document and no existing spec is given to the next one. There is no
+  consistency/correction pass for =--quick=, no step that changes
+  =proposed= to =draft=, and no =.milestones.org= is written in either mode.
+  None of the templates (=ah-lib/workflows/spec-generation.md=, =spec-prd.md=,
+  =spec-architecture.md=, =spec-api.md=) asks for =[status:proposed]=
+  markers. =--deep= runs no research step and writes no =Research/= folder.
+
+  The CLI help says the same thing as the code
+  (crates/ah-cli/src/spec.rs:154-164@56b0a9b1b7: quick produces "a single combined
+  spec ... Spec.md"; deep produces =Spec-Index.md=, =PRD.md=,
+  =Architecture.md=, =API.md=).
+
+* Expected
+  specs/Spec-Writing.md:320-334@56b0a9b1b7: "Tier 1: Core Documents (Both
+  quickspec and deepspec) — These documents are always generated:
+  =Authoritative-Requirements.md=, =Initiative-Brief.md=, =PRD.md=,
+  =MVP-Definition.md=, =UX-Flows.md=, =Architecture.md=, =API-Contracts.md=,
+  =Information-Architecture.md=, =Deployment-Overview.md=".
+  :266 (quickspec) "Generates core documents only (5-8 documents)"; :286
+  (deepspec) "Generates full document suite (15-30+ documents)".
+
+  :557: "Documents are generated one-by-one, with each subsequent document
+  informed by all previously generated documents", and :573 "Mark all new content
+  as [status:proposed]". :593-602: quickspec runs one error-correction iteration
+  (identify contradictions, generate a correction report, apply corrections).
+
+  :626-630 (Phase 5: Finalization): "1. Update all document statuses from
+  =proposed= to =draft= 2. Generate =Spec-Index.md= listing all documents with
+  summaries 3. Create initial =YYYY-MM-DD-<Initiative>.milestones.org= with
+  milestones". :2741: "Generated specifications create an initial
+  =.milestones.org= file". :1051 and :1081 (Research Integration (deepspec)):
+  "Before generating business documents, deepspec performs market research" and
+  "All research findings are documented in =<Initiative>/Research/=".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. ah-lib/tests/generation-pipelines.test.ts already pins
+  the =--quick= output to =Authoritative-Requirements.md= and =Spec.md=
+  ("writes Spec.md and the Tier-1 document, and stops there" asserts one prompt and
+  no =Spec-Index.md=). The narrowing was deliberate:
+  milestones/ah-workflow-commands.milestones.org:297 records "=--quick= ...
+  deliberately produces only =Spec.md= plus the Tier-1 document". Spec-Writing.md
+  was not changed to match, and milestones/Spec-Writing.milestones.org:143 marks
+  "with the document taxonomy unchanged" as done.
+
+* Related
+  - issues/2026-12-10-ah-spec-new-output-dir-is-a-projects-root-not-the-documented-output-directory.org
+    (output location; different defect).
+  - The generation prompts of Spec-Writing.md § "Stage-Specific Prompts"
+    (:1493-2495), which it calls "the exact prompts used at each stage", are not
+    the templates in use; part of the same gap.
+  - Searched issues/ and milestones/ for "Initiative-Brief", "MVP-Definition",
+    "document set", "Spec.md": nothing plans the Tier-1 set.
+
+* Confirmation
+  Not yet confirmed. Run =ah spec new --quick --project-name demo "A todo
+  app"= with a mocked provider: the directory holds =Authoritative-Requirements.md=
+  and =Spec.md= only. A test in ah-lib/tests/generation-pipelines.test.ts that
+  asserts the Tier-1 set of Spec-Writing.md:320-334, a =Spec-Index.md= and a
+  =.milestones.org= after =--quick= fails today. Control: the existing case
+  "writes Spec.md and the Tier-1 document, and stops there" passes, and
+  =--deep= does write =Spec-Index.md=, so the harness sees the files a run
+  writes. If the narrowing is kept, the check becomes a doc check that
+  Spec-Writing.md lists the documents the CLI help (spec.rs:154-164) names.

@@ -1,0 +1,65 @@
+#+TITLE: The agent-harbor .deb and .rpm do not recommend screen or wl-screenrec, which Packaging.md lists as soft dependencies
+# cspell:ignore libgbm
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =packaging/nfpm/agent-harbor.yaml= (=recommends=, =overrides.rpm.recommends=)
+  :spec: =specs/Packaging.md= § Soft Dependencies; § System Dependencies
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The Debian =recommends= list (packaging/nfpm/agent-harbor.yaml:126-142@421bab188)
+  is sway, wtype, at-spi2-core, dbus, grim, wf-recorder, ffmpeg, tesseract-ocr,
+  nodejs, =chromium (>= 1)=, xdg-utils, libsecret-1-0, libnotify4,
+  libappindicator3-1, zellij and xvfb. The RPM override
+  (packaging/nfpm/agent-harbor.yaml:216-232@421bab188) is the same set under
+  Fedora names, ending in zellij and xorg-x11-server-Xvfb. Neither names
+  =screen= or =wl-screenrec=. (Mesa is covered: =libgbm1= / =libgbm.so.1= is a
+  hard dependency.)
+
+* Expected
+
+  specs/Packaging.md:1590-1610@421bab188 defines a soft dependency as "Listed
+  as =Recommends:= (deb/rpm) in package metadata" and lists:
+
+  #+begin_example
+  | `screen`       | Alternative terminal multiplexer | `which screen` |
+  | GUI test tools | Xvfb, mesa, wl-screenrec         | `which Xvfb`   |
+  #+end_example
+
+  and the System Dependencies table (specs/Packaging.md:2173-2174@421bab188)
+  marks "=zellij=, =screen=" and "GUI test tools (Xvfb, mesa, wl-screenrec)" as
+  Soft. Either both packages recommend =screen= and =wl-screenrec=, or the two
+  tables drop them (for example because the packages need not pull in test
+  tools).
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run. The reading: the Debian
+  =recommends= (packaging/nfpm/agent-harbor.yaml:126-142@421bab188) and
+  the RPM override (packaging/nfpm/agent-harbor.yaml:216-232@421bab188).
+
+* Related
+
+  - specs/Packaging.md § Soft Dependency Support Across Package Formats
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in
+  =tests/nfpm_package_relations_test.py= (or a rule in
+  =scripts/check_nfpm_packages.py=) that compares the package
+  recommendations with the Soft rows of specs/Packaging.md:1590-1610 and
+  asserts that =dpkg-deb -f agent-harbor_<ver>_amd64.deb Recommends= and
+  =rpm -qp --recommends agent-harbor-<ver>-1.x86_64.rpm= both list =screen=
+  and =wl-screenrec=. Today they list neither. (If the fix drops the two
+  from the spec tables instead, the test asserts the tables and the
+  packages agree.) Control: both outputs list =zellij= and the Xvfb
+  package (=xvfb= / =xorg-x11-server-Xvfb=), before and after the fix.

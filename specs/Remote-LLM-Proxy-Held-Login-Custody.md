@@ -87,7 +87,8 @@ codex work` on the proxy host. The login exists nowhere else. Because the
      and exits non-zero;
   3. seals the login as a **handover object**: the existing
      `ah-registry-credential/v1` envelope with `handover_to: <DEVICE_ID>`
-     is sealed under the UMK like any registry object, and that sealed
+     carries a random `handover_id` and is sealed under the UMK like any
+     registry object, and that sealed
      object is sealed again under a fresh data key wrapped only to the
      target device's X25519 public key from the vault's device roster
      (`ah_vault_crypto::wrap::wrap_to_recipient`, the wrapping enrollment
@@ -114,7 +115,13 @@ codex work` on the proxy host. The login exists nowhere else. Because the
   so it is a stale object the relay served again (versions are not
   authenticated), and storing its spent token would trip reuse detection
   at the provider. `pull` replaces it with a tombstone, reports it and
-  leaves the held login unchanged.
+  leaves the held login unchanged. "Already held" is not the only guard,
+  because a removal or a transfer ends the holding: the proxy host keeps the
+  `handover_id` of every handover it has taken or refused in its store, apart
+  from the entries, through `ah credentials remove`, a transfer and a restore
+  of the store, and a handover whose `handover_id` is recorded there is
+  treated the same way, before anything is written or the provider is
+  contacted. The id is inside the UMK seal, so the relay cannot change it.
 
 - **Moving custody to another proxy host.** Start `serve-remote` on the new
   host with its own store; its registration then names the new store. On the
@@ -160,7 +167,7 @@ credentials reauth` fixes it); a transient failure is a warning.
 
 **Removing a held login** (`ah credentials remove` on the proxy host)
 deletes the key file, the journal and the entry, and leaves the tombstone in
-the vault. Nothing is revoked at the provider, and the tombstone keeps every
+the vault and the taken `handover_id`s in the store. Nothing is revoked at the provider, and the tombstone keeps every
 device from reviving a retired copy of the removed login; a later login
 under the same name replaces it. The proxy stops serving the account on its
 next connection and pushes `held_accounts` without it.

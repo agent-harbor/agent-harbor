@@ -36,16 +36,29 @@
 //!   (production hotfix 191b9fa4d5's guarantee, kept when the view replaced
 //!   its read cache; agent-upgrades, 2026-11-30). At most every
 //!   [`SQLITE_FRESHNESS_INTERVAL`], a read starts one probe (single-flight)
-//!   in the background: `PRAGMA data_version` on the view's own read-only
-//!   connection, which takes no pool connection and logs no statement. When
-//!   it moved, every organization is marked as for a watcher's notice, and
-//!   rebuilt in the background at most once per
-//!   [`SQLITE_FRESHNESS_INTERVAL`]: another process's write is seen within
-//!   about twice that interval. `data_version` moves with every commit to
-//!   the file, this process's too, so an organization being read costs at
-//!   most one background rebuild per interval while the hub writes, and
-//!   none while it is quiet. A read never waits for the probe, so a warm
-//!   read still issues no statement.
+//!   in the background, on the view's own read-only connection (no pool
+//!   connection, no statement logged). It reads a fingerprint of the
+//!   account-limit tables only ([`FINGERPRINT_SQL`]), not `PRAGMA
+//!   data_version`, which moves with every commit to the file, the hub's own
+//!   session and event writes too: on production 0.6.18 that started a full
+//!   rebuild every interval (HF-al-view). Every rebuild reads the fingerprint
+//!   before it reads the tables; a probe that finds it moved since, with no
+//!   notice of this process's writes to explain it (notices are taken
+//!   first, and again after a short wait, since a write's notice follows its
+//!   commit), marks every organization as for a watcher's notice: another
+//!   connection's write is seen within about twice the interval.
+//! - **A background rebuild** (the safety net's) holds no lock a read waits
+//!   for: it reads every account's history on its own, and installs its
+//!   reading only when no newer one was installed meanwhile (the view's
+//!   generation); when one was, the newer view keeps its rows and takes the
+//!   background reading's history for each account whose runway windows did
+//!   not change in between ([`StoredAccounts::with_history_of`]). A read that
+//!   must see this process's write waits only for the rebuild of the
+//!   accounts written (HF-al-view: it used to queue behind a full rebuild
+//!   holding the same lock, a convoy of about 5 s per turn).
+//! - **The rendered list** of `GET /api/v1/account-limits` is computed off
+//!   the async workers and shared by the reads of the same query within one
+//!   second of one view ([`AccountLimitsView::rendered_list`]).
 //! - **The credential registry** (`accounts.toml`, not in the database) is
 //!   checked with one `stat` per read: a changed file is read again before
 //!   the read answers. The parts of an account the registry's file does not
@@ -64,6 +77,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use crate::error::ServerResult;
+use ah_rest_api_contract::{AccountLimitsList, AccountLimitsQuery};
+
 use crate::handlers::account_limits::{AccountRows, StoredAccounts};
 use crate::state::AppState;
 
@@ -85,6 +100,51 @@ pub const SQLITE_FRESHNESS_INTERVAL: Duration = Duration::from_secs(5);
 /// not hold (a sealed payload's provider, the presence of a legacy key file)
 /// may be before they are read again.
 pub const REGISTRY_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// The fingerprint of the account-limit tables a view is built from: per
+/// table its row count and the sum of its rows' write times (every insert
+/// and update of these tables sets `updated_at_ms`), and the newest history
+/// row's `rowid` (the history is only appended to by the writes the view
+/// reads). Small tables, read whole; the history's `max(rowid)` is one step
+/// down its b-tree. Moved by any write to these tables, by any connection,
+/// and by nothing else, with these exceptions (production 0.6.18 HF-al-view,
+/// accepted by hub-perf-lead): an UPDATE that writes the same
+/// `updated_at_ms` a row already had (the same millisecond), an UPDATE of
+/// history rows alone (the `local_seq` shift), and a DELETE of history rows
+/// (pruning). The skew re-merge, which rewrites history rows, rewrites the
+/// windows too, which moves it.
+pub(crate) const FINGERPRINT_SQL: &str = "SELECT \
+    (SELECT count(*) FROM account_limit_windows), \
+    (SELECT coalesce(sum(updated_at_ms), 0) FROM account_limit_windows), \
+    (SELECT count(*) FROM account_credential_facts), \
+    (SELECT coalesce(sum(updated_at_ms), 0) FROM account_credential_facts), \
+    (SELECT count(*) FROM account_limit_collector_state), \
+    (SELECT coalesce(sum(updated_at_ms), 0) FROM account_limit_collector_state), \
+    (SELECT count(*) FROM account_limit_device_status), \
+    (SELECT coalesce(sum(updated_at_ms), 0) FROM account_limit_device_status), \
+    (SELECT count(*) FROM account_limit_device_rosters), \
+    (SELECT coalesce(sum(updated_at_ms), 0) FROM account_limit_device_rosters), \
+    (SELECT count(*) FROM account_limit_latest_bindings), \
+    (SELECT coalesce(sum(updated_at_ms), 0) FROM account_limit_latest_bindings), \
+    (SELECT coalesce(max(rowid), 0) FROM account_limit_observations)";
+
+/// A reading of [`FINGERPRINT_SQL`].
+type Fingerprint = Vec<i64>;
+
+/// How long a probe that saw the fingerprint move waits for the notices of
+/// this process's writes before it calls the change another connection's:
+/// a write's notice is sent just after its commit.
+const NOTICE_GRACE: Duration = Duration::from_millis(250);
+
+/// The longest a read waits for the view to take this process's writes it
+/// saw (production 0.6.18 HF-al-view2): past it, the read serves the view it
+/// has, counted as a stale serve (`ah_hub_account_limits_view_stale_serves_total`).
+/// A saturated pool or a stream of writes cannot hold a read longer.
+pub const VIEW_WAIT_BOUND: Duration = Duration::from_secs(2);
+
+/// The longest a read waits for an organization's first view (there is no
+/// earlier one to serve).
+pub const FIRST_VIEW_WAIT: Duration = Duration::from_secs(30);
 
 /// The written mark of a change notice that names no account: the
 /// organization-wide tables, which every rebuild reads.
@@ -121,12 +181,13 @@ struct Inner {
     probe: Probe,
 }
 
-/// The SQLite freshness probe: its own read-only connection, the
-/// `data_version` it last read, when it last started, and whether one runs.
+/// The SQLite freshness probe: its own read-only connection, the fingerprint
+/// the views were last built at, when it last started, and whether one runs.
 #[derive(Default)]
 struct Probe {
     connection: Option<sqlx::AnyPool>,
-    data_version: Option<i64>,
+    /// The fingerprint the last installed rebuild read before its reads.
+    seen: Option<Fingerprint>,
     started_at: Option<Instant>,
     running: bool,
 }
@@ -151,10 +212,22 @@ struct FileIdentity {
 /// One organization's view.
 #[derive(Default)]
 struct Org {
-    /// Held while the view is rebuilt: one rebuild at a time, and the reads
-    /// that wait for one share it.
-    build: tokio::sync::Mutex<()>,
     state: Mutex<OrgState>,
+    /// Notified when a rebuild for the reads ends (installed or failed):
+    /// the reads waiting for it check whether it took their marks
+    /// (HF-al-view2).
+    rebuilt: tokio::sync::Notify,
+    /// The lists rendered from the current view, by query and second
+    /// ([`AccountLimitsView::rendered_list`]).
+    rendered: Mutex<Rendered>,
+}
+
+/// The lists rendered from one view within one second, by query.
+#[derive(Default)]
+struct Rendered {
+    stored: Option<Arc<StoredAccounts>>,
+    second: i64,
+    lists: HashMap<String, Arc<tokio::sync::OnceCell<AccountLimitsList>>>,
 }
 
 #[derive(Default)]
@@ -172,6 +245,22 @@ struct OrgState {
     full_at: Option<Instant>,
     /// Whether a background rebuild is running.
     background: bool,
+    /// How many views were installed: a background rebuild installs its
+    /// reading as is only when none was installed since it started.
+    generation: u64,
+    /// How many write marks were made (this process's notices, a lagged
+    /// channel, a changed registry), and how many of them the installed
+    /// view took: a read waits for a view that took every mark it saw
+    /// (HF-al-view2).
+    marks: u64,
+    installed_marks: u64,
+    /// A detached rebuild for the reads is running
+    /// ([`AccountLimitsView::rebuild_for_reads`]).
+    rebuilding: bool,
+    /// The marks the last failed rebuild for the reads took, whether the
+    /// registry was what failed, and the message: the reads that waited for
+    /// those marks are answered with it.
+    failed: Option<(u64, bool, String)>,
 }
 
 /// Why a rebuild failed.
@@ -180,6 +269,38 @@ enum Failed {
     Registry(crate::error::ServerError),
     /// The store could not be read.
     Store(crate::error::ServerError),
+}
+
+/// Clears `rebuilding` if the detached rebuild for the reads ends without
+/// doing so (a panic): the marks it took are lost, so a full rebuild is
+/// called for, and the waiting reads are woken (HF-al-view2).
+struct RebuildingGuard {
+    org: Arc<Org>,
+    done: bool,
+}
+
+impl Drop for RebuildingGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        {
+            let mut org_state = lock(&self.org.state);
+            org_state.rebuilding = false;
+            org_state.full_now = true;
+        }
+        self.org.rebuilt.notify_waiters();
+    }
+}
+
+/// Who rebuilds a view ([`AccountLimitsView::rebuild`]).
+#[derive(Clone, Copy)]
+enum Rebuild {
+    /// The rebuild the reads wait for, detached from them
+    /// ([`AccountLimitsView::rebuild_for_reads`], HF-al-view2).
+    Read,
+    /// The safety net, in the background, without the lock.
+    Background,
 }
 
 /// What a read finds to do.
@@ -197,7 +318,68 @@ impl AccountLimitsView {
     }
 
     /// The stored part of `org_id`'s accounts, from the view (module docs).
+    /// How long the read waited for it is `ah_hub_account_limits_view_wait_seconds`.
     pub(crate) async fn stored(
+        self: &Arc<Self>,
+        state: &AppState,
+        org_id: &str,
+    ) -> ServerResult<Arc<StoredAccounts>> {
+        let started = Instant::now();
+        let stored = self.stored_now(state, org_id).await;
+        ah_hub_metrics::hub()
+            .account_limits_view_wait_seconds
+            .with(&[])
+            .observe_duration(started.elapsed());
+        stored
+    }
+
+    /// The list `GET /api/v1/account-limits` renders for `query` at `now_ms`
+    /// from the view ([`crate::handlers::account_limits::list_view`] over
+    /// [`StoredAccounts::at`]), rendered off the async workers, once per view,
+    /// query and second: the reads of one second share it (production
+    /// 0.6.18 HF-al-view; the list is polled hundreds of times a minute).
+    pub(crate) async fn rendered_list(
+        self: &Arc<Self>,
+        state: &AppState,
+        org_id: &str,
+        query: &AccountLimitsQuery,
+        own_device_id: Option<&str>,
+        now_ms: i64,
+    ) -> ServerResult<AccountLimitsList> {
+        let stored = self.stored(state, org_id).await?;
+        let org = self.org_of(org_id);
+        let second = now_ms.div_euclid(1000);
+        let key = serde_json::to_string(query).unwrap_or_default();
+        let cell = {
+            let mut rendered = lock(&org.rendered);
+            let current = rendered.second == second
+                && rendered.stored.as_ref().is_some_and(|held| Arc::ptr_eq(held, &stored));
+            if !current {
+                rendered.stored = Some(Arc::clone(&stored));
+                rendered.second = second;
+                rendered.lists.clear();
+            }
+            Arc::clone(rendered.lists.entry(key).or_default())
+        };
+        let list = cell
+            .get_or_try_init(|| {
+                let query = query.clone();
+                let own_device_id = own_device_id.map(str::to_string);
+                crate::handlers::sessions::off_worker(move || {
+                    let accounts = stored.at(own_device_id.as_deref(), now_ms);
+                    crate::handlers::account_limits::list_view(&accounts, &query, now_ms)
+                })
+            })
+            .await?;
+        Ok(list.clone())
+    }
+
+    /// `org_id`'s view, made empty when it has none.
+    fn org_of(&self, org_id: &str) -> Arc<Org> {
+        Arc::clone(lock(&self.inner).orgs.entry(org_id.to_string()).or_default())
+    }
+
+    async fn stored_now(
         self: &Arc<Self>,
         state: &AppState,
         org_id: &str,
@@ -206,32 +388,119 @@ impl AccountLimitsView {
         if registry_changed {
             self.invalidate_registry();
         }
-        loop {
-            match self.due(state, &org) {
-                Due::Serve(stored) => return Ok(stored),
-                Due::Rebuild => {}
-            }
-            let _build = org.build.lock().await;
-            // Another read may have rebuilt it while this one waited.
-            if let Due::Serve(stored) = self.due_without_background(&org) {
-                return Ok(stored);
-            }
-            match self.rebuild(state, org_id, &org, false).await {
-                Ok(()) => {}
-                // An unreadable registry is the read's answer, as it was
-                // from the store (a 503 with a fixed message): the accounts
-                // it lists are not known.
-                Err(Failed::Registry(error)) => return Err(error),
-                // The previous view, when there is one, rather than no
-                // answer: a later read tries the rebuild again.
-                Err(Failed::Store(error)) => {
-                    return match lock(&org.state).stored.clone() {
-                        Some(stored) => Ok(stored),
-                        None => Err(error),
-                    };
-                }
-            }
+        if let Due::Serve(stored) = self.due(state, &org) {
+            return Ok(stored);
         }
+        // This process's writes (or no view yet): wait for a view that took
+        // every mark this read saw, made by a rebuild no read drives
+        // (HF-al-view2), at most VIEW_WAIT_BOUND when there is a view to
+        // serve. A later write does not send this read back to wait.
+        let need = lock(&org.state).marks;
+        self.rebuild_for_reads(state, org_id, &org);
+        let started = Instant::now();
+        loop {
+            let rebuilt = org.rebuilt.notified();
+            tokio::pin!(rebuilt);
+            rebuilt.as_mut().enable();
+            let bound = {
+                let org_state = lock(&org.state);
+                if org_state.installed_marks >= need {
+                    if let Some(stored) = &org_state.stored {
+                        return Ok(Arc::clone(stored));
+                    }
+                }
+                if let Some((took, registry, message)) = &org_state.failed {
+                    if *took >= need {
+                        // An unreadable registry is the read's answer, as it
+                        // was from the store; a store failure serves the
+                        // previous view, when there is one.
+                        return match (&org_state.stored, registry) {
+                            (Some(stored), false) => Ok(Arc::clone(stored)),
+                            _ => Err(crate::error::ServerError::ServiceUnavailable(
+                                message.clone(),
+                            )),
+                        };
+                    }
+                }
+                if org_state.stored.is_some() {
+                    VIEW_WAIT_BOUND
+                } else {
+                    FIRST_VIEW_WAIT
+                }
+            };
+            let Some(remaining) = bound.checked_sub(started.elapsed()) else {
+                let stored = lock(&org.state).stored.clone();
+                return match stored {
+                    Some(stored) => {
+                        ah_hub_metrics::hub()
+                            .account_limits_view_stale_serves_total
+                            .with(&[])
+                            .inc();
+                        tracing::debug!(
+                            org_id,
+                            "account limits view: served without this process's latest writes \
+                             after {bound:?}"
+                        );
+                        Ok(stored)
+                    }
+                    None => Err(crate::error::ServerError::ServiceUnavailable(
+                        "the account limits are not read yet".to_string(),
+                    )),
+                };
+            };
+            // A rebuild that ends after `enable` wakes this wait.
+            let _ = tokio::time::timeout(remaining, rebuilt).await;
+        }
+    }
+
+    /// Start the detached rebuild for the reads of `org`, unless one runs
+    /// (HF-al-view2). It takes the write marks made so far, reads through the
+    /// read pool (never the main pool, which writes can saturate), installs,
+    /// and goes again while marks were made meanwhile; it ends, clearing
+    /// `rebuilding` under the same lock as its last check, when there are
+    /// none. A read dropped while it waits changes nothing: no read drives it.
+    /// A panic is caught by [`RebuildingGuard`], which clears the flag and
+    /// calls for a full rebuild.
+    fn rebuild_for_reads(self: &Arc<Self>, state: &AppState, org_id: &str, org: &Arc<Org>) {
+        {
+            let mut org_state = lock(&org.state);
+            if org_state.rebuilding {
+                return;
+            }
+            org_state.rebuilding = true;
+        }
+        let (view, state, org, org_id) = (
+            Arc::clone(self),
+            state.clone(),
+            Arc::clone(org),
+            org_id.to_string(),
+        );
+        tokio::spawn(ah_hub_metrics::in_background(
+            ah_hub_metrics::Job::AccountLimitsView,
+            async move {
+                let mut guard = RebuildingGuard {
+                    org: Arc::clone(&org),
+                    done: false,
+                };
+                loop {
+                    let result = view.rebuild(&state, &org_id, &org, Rebuild::Read).await;
+                    let again = {
+                        let mut org_state = lock(&org.state);
+                        let again =
+                            result.is_ok() && (org_state.full_now || !org_state.written.is_empty());
+                        if !again {
+                            org_state.rebuilding = false;
+                        }
+                        again
+                    };
+                    org.rebuilt.notify_waiters();
+                    if !again {
+                        break;
+                    }
+                }
+                guard.done = true;
+            },
+        ));
     }
 
     /// How many rebuilds read every account's history.
@@ -264,12 +533,32 @@ impl AccountLimitsView {
                 }
             }
         }
+        Self::apply_notices(&mut inner, notices, lagged);
+        let registry_changed = match &inner.registry {
+            Some(registry) => {
+                registry.file != file || registry.read_at.elapsed() >= REGISTRY_MAX_AGE
+            }
+            None => false,
+        };
+        let org = Arc::clone(inner.orgs.entry(org_id.to_string()).or_default());
+        (org, registry_changed)
+    }
+
+    /// Mark the organizations `notices` name, and every one when the channel
+    /// lagged.
+    fn apply_notices(
+        inner: &mut Inner,
+        notices: Vec<ah_local_db::AccountLimitChange>,
+        lagged: bool,
+    ) {
         for change in notices {
             match (change.origin, change.org_id) {
                 (ah_local_db::ChangeOrigin::InProcess, Some(org)) => {
                     let account = change.account_id.unwrap_or_default();
                     let entry = inner.orgs.entry(org).or_default();
-                    lock(&entry.state).written.insert(account);
+                    let mut org_state = lock(&entry.state);
+                    org_state.written.insert(account);
+                    org_state.marks += 1;
                 }
                 // Another process's commit, or a notice naming no
                 // organization: the safety net.
@@ -282,17 +571,11 @@ impl AccountLimitsView {
         }
         if lagged {
             for org in inner.orgs.values() {
-                lock(&org.state).full_now = true;
+                let mut org_state = lock(&org.state);
+                org_state.full_now = true;
+                org_state.marks += 1;
             }
         }
-        let registry_changed = match &inner.registry {
-            Some(registry) => {
-                registry.file != file || registry.read_at.elapsed() >= REGISTRY_MAX_AGE
-            }
-            None => false,
-        };
-        let org = Arc::clone(inner.orgs.entry(org_id.to_string()).or_default());
-        (org, registry_changed)
     }
 
     /// Forget the registry's accounts: every organization's view is rebuilt
@@ -303,7 +586,9 @@ impl AccountLimitsView {
         let mut inner = lock(&self.inner);
         inner.registry = None;
         for org in inner.orgs.values() {
-            lock(&org.state).written.insert(NO_ACCOUNT.to_string());
+            let mut org_state = lock(&org.state);
+            org_state.written.insert(NO_ACCOUNT.to_string());
+            org_state.marks += 1;
         }
     }
 
@@ -339,9 +624,10 @@ impl AccountLimitsView {
     }
 
     /// Start the SQLite freshness probe when it is due and none runs (module
-    /// docs). It marks every organization external when `data_version`
-    /// moved since the last probe; the next reads rebuild them in the
-    /// background.
+    /// docs). It marks every organization external when the account-limit
+    /// tables' fingerprint moved since the last rebuild read it and no
+    /// notice of this process's writes explains it; the next reads rebuild
+    /// them in the background.
     fn probe_freshness(self: &Arc<Self>, state: &AppState) {
         {
             let mut inner = lock(&self.inner);
@@ -358,19 +644,96 @@ impl AccountLimitsView {
         let view = Arc::clone(self);
         let db = Arc::clone(&state.db);
         tokio::spawn(async move {
-            let version = view.read_data_version(&db).await;
-            let mut inner = lock(&view.inner);
-            inner.probe.running = false;
-            let Some(version) = version else {
-                return;
-            };
-            if inner.probe.data_version.is_some_and(|last| last != version) {
-                for org in inner.orgs.values() {
-                    lock(&org.state).external = true;
+            let result = view.probe(&db).await;
+            lock(&view.inner).probe.running = false;
+            ah_hub_metrics::hub().account_limits_view_probes_total.with(&[result]).inc();
+        });
+    }
+
+    /// One freshness probe (module docs); its result for the metric.
+    async fn probe(&self, db: &ah_local_db::Database) -> &'static str {
+        let Some(fingerprint) = self.read_fingerprint(db).await else {
+            return "failed";
+        };
+        let moved = |view: &Self| {
+            let inner = lock(&view.inner);
+            match &inner.probe.seen {
+                // Nothing built yet: the first rebuild reads it.
+                None => false,
+                Some(seen) => *seen != fingerprint,
+            }
+        };
+        if !moved(self) {
+            return "unchanged";
+        }
+        // A write of this process moves it too: its notice names it, and
+        // the next read of its organization rebuilds (and reads the
+        // fingerprint again). The notice follows the commit: wait for it.
+        if self.notices_pending() {
+            return "explained";
+        }
+        tokio::time::sleep(NOTICE_GRACE).await;
+        if self.notices_pending() || !moved(self) {
+            return "explained";
+        }
+        let inner = lock(&self.inner);
+        for org in inner.orgs.values() {
+            lock(&org.state).external = true;
+        }
+        "external"
+    }
+
+    /// Apply the change notices received so far, and say whether any
+    /// organization has this process's writes still to rebuild.
+    fn notices_pending(&self) -> bool {
+        let mut inner = lock(&self.inner);
+        let mut notices = Vec::new();
+        let mut lagged = false;
+        if let Some(changes) = inner.changes.as_mut() {
+            loop {
+                match changes.try_recv() {
+                    Ok(change) => notices.push(change),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => lagged = true,
+                    Err(_) => break,
                 }
             }
-            inner.probe.data_version = Some(version);
-        });
+        }
+        Self::apply_notices(&mut inner, notices, lagged);
+        inner.orgs.values().any(|org| {
+            let org_state = lock(&org.state);
+            !org_state.written.is_empty() || org_state.full_now
+        })
+    }
+
+    /// The account-limit tables' fingerprint ([`FINGERPRINT_SQL`]) on the
+    /// probe's own read-only connection; `None` on PostgreSQL, in memory, or
+    /// when it cannot be read (logged).
+    async fn read_fingerprint(&self, db: &ah_local_db::Database) -> Option<Fingerprint> {
+        if db.backend() != ah_local_db::DatabaseBackend::Sqlite {
+            return None;
+        }
+        let existing = lock(&self.inner).probe.connection.clone();
+        let connection = match existing {
+            Some(connection) => connection,
+            None => {
+                let connection = db.side_read_connection()?;
+                lock(&self.inner).probe.connection = Some(connection.clone());
+                connection
+            }
+        };
+        match sqlx::query(FINGERPRINT_SQL).fetch_one(&connection).await {
+            Ok(row) => {
+                use sqlx::Row as _;
+                (0..row.len()).map(|index| row.try_get::<i64, _>(index).ok()).collect()
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "account limits view: the account-limit tables' fingerprint could not be \
+                     read: {error:#}"
+                );
+                None
+            }
+        }
     }
 
     /// `PRAGMA data_version` on the probe's own read-only connection
@@ -381,6 +744,7 @@ impl AccountLimitsView {
     /// Production 0.6.18 HF9: the connection used to be built from the
     /// database URL alone, so on an encrypted `daemon.sqlite` (SDS3) it opened
     /// unkeyed and every probe failed with "file is not a database".
+    #[cfg(test)]
     pub(crate) async fn read_data_version(&self, db: &ah_local_db::Database) -> Option<i64> {
         let existing = lock(&self.inner).probe.connection.clone();
         let connection = match existing {
@@ -400,18 +764,6 @@ impl AccountLimitsView {
         }
     }
 
-    /// [`Self::due`] without starting anything: for a read that holds the
-    /// build lock.
-    fn due_without_background(&self, org: &Org) -> Due {
-        let org_state = lock(&org.state);
-        match org_state.stored.clone() {
-            Some(stored) if !org_state.full_now && org_state.written.is_empty() => {
-                Due::Serve(stored)
-            }
-            _ => Due::Rebuild,
-        }
-    }
-
     /// Rebuild `org`'s view in a task the read does not wait for.
     fn rebuild_in_background(self: &Arc<Self>, state: &AppState, org: &Arc<Org>) {
         let view = Arc::clone(self);
@@ -421,20 +773,26 @@ impl AccountLimitsView {
             lock(&org.state).background = false;
             return;
         };
-        tokio::spawn(async move {
-            {
-                let _build = org.build.lock().await;
-                if let Err(Failed::Registry(error) | Failed::Store(error)) =
-                    view.rebuild(&state, &org_id, &org, true).await
+        // HF-holders: its pooled-connection acquires are labelled
+        // `workload="account_limits_view"`, not `unattributed`.
+        tokio::spawn(ah_hub_metrics::in_background(
+            ah_hub_metrics::Job::AccountLimitsView,
+            async move {
                 {
-                    tracing::warn!(
-                        org_id,
-                        "account limits view: a background rebuild failed: {error:#}"
-                    );
+                    // HF-al-view: a background rebuild holds no lock a read waits
+                    // for; it installs by the view's generation.
+                    if let Err(Failed::Registry(error) | Failed::Store(error)) =
+                        view.rebuild(&state, &org_id, &org, Rebuild::Background).await
+                    {
+                        tracing::warn!(
+                            org_id,
+                            "account limits view: a background rebuild failed: {error:#}"
+                        );
+                    }
                 }
-            }
-            lock(&org.state).background = false;
-        });
+                lock(&org.state).background = false;
+            },
+        ));
     }
 
     fn org_id_of(&self, org: &Arc<Org>) -> Option<String> {
@@ -445,31 +803,62 @@ impl AccountLimitsView {
             .map(|(org_id, _)| org_id.clone())
     }
 
-    /// Rebuild `org`'s view now; the caller holds its build lock. Reads the
-    /// history of the accounts written since the last rebuild only, unless
-    /// `full`, a full rebuild is due, or there is no view yet.
+    /// Rebuild `org`'s view now.
+    ///
+    /// The reads' rebuild ([`Rebuild::Read`], detached from every read,
+    /// one at a time: [`Self::rebuild_for_reads`]) takes the write marks made
+    /// so far, reads the history of the accounts written since the last
+    /// rebuild only, unless a full rebuild is due or there is no view yet,
+    /// installs its reading and records the marks it took. Both kinds read
+    /// through the read pool, never the main pool (HF-al-view2). Each
+    /// statement is its own autocommit read, so a view can mix tables across a
+    /// concurrent write; harmless, since that write's own mark brings the next
+    /// rebuild.
+    /// A background rebuild ([`Rebuild::Background`]) reads every
+    /// account's history, takes none of the read's work (the written marks
+    /// stay for the next read), and installs its reading only if no view was
+    /// installed since it started; otherwise the newer view takes its history
+    /// where the runway windows did not change ([`StoredAccounts::with_history_of`]).
+    ///
+    /// Either reads the account-limit tables' fingerprint first: once
+    /// installed, it is what the freshness probe compares with.
     async fn rebuild(
         &self,
         state: &AppState,
         org_id: &str,
         org: &Org,
-        full: bool,
+        kind: Rebuild,
     ) -> Result<(), Failed> {
-        let (earlier, written, full) = {
+        let background = matches!(kind, Rebuild::Background);
+        // `took`: the marks this rebuild takes (HF-al-view2), every one made
+        // before it, read under the same lock that takes their written marks.
+        let (earlier, written, full, generation, took) = {
             let mut org_state = lock(&org.state);
-            let full = full || org_state.full_now || org_state.stored.is_none();
-            let written = std::mem::take(&mut org_state.written);
-            org_state.full_now = false;
-            if full {
+            let generation = org_state.generation;
+            let took = org_state.marks;
+            if background {
                 org_state.external = false;
                 org_state.full_at = Some(Instant::now());
+                (None, HashSet::new(), true, generation, took)
+            } else {
+                let full = org_state.full_now || org_state.stored.is_none();
+                let written = std::mem::take(&mut org_state.written);
+                org_state.full_now = false;
+                if full {
+                    org_state.external = false;
+                    org_state.full_at = Some(Instant::now());
+                }
+                (org_state.stored.clone(), written, full, generation, took)
             }
-            (org_state.stored.clone(), written, full)
         };
+        let fingerprint = self.read_fingerprint(&state.db).await;
         let registered = match self.registry(state).await {
             Ok(registered) => registered,
             Err(error) => {
-                self.restore(org, written, full);
+                self.restore(org, written, full, background);
+                if !background {
+                    lock(&org.state).failed = Some((took, true, error.to_string()));
+                }
                 return Err(Failed::Registry(error));
             }
         };
@@ -478,8 +867,10 @@ impl AccountLimitsView {
             _ => None,
         };
         let now = chrono::Utc::now().timestamp_millis();
+        // The read pool, never the main pool (HF-al-view2): a main pool the
+        // writes saturate must not stall the view.
         let read = crate::handlers::account_limits::read_stored_accounts(
-            state.db.pool(),
+            state.db.read_pool(),
             registered.as_ref().clone(),
             state.config.credential_registry.is_some(),
             org_id,
@@ -487,28 +878,66 @@ impl AccountLimitsView {
             reuse,
         )
         .await;
-        match read {
-            Ok(stored) => {
-                lock(&org.state).stored = Some(Arc::new(stored));
-                let counter = if full {
-                    &self.full_rebuilds
-                } else {
-                    &self.targeted_rebuilds
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
+        let stored = match read {
+            Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(org_id, "account limits view: a rebuild failed: {error:#}");
-                self.restore(org, written, full);
-                Err(Failed::Store(error))
+                self.restore(org, written, full, background);
+                if !background {
+                    lock(&org.state).failed = Some((took, false, error.to_string()));
+                }
+                return Err(Failed::Store(error));
             }
+        };
+        let merged = {
+            let mut org_state = lock(&org.state);
+            let overtaken = background && org_state.generation != generation;
+            let installed = match (&org_state.stored, overtaken) {
+                (Some(newer), true) => Arc::new(newer.with_history_of(&stored)),
+                _ => Arc::new(stored),
+            };
+            org_state.stored = Some(installed);
+            org_state.generation += 1;
+            if !background {
+                org_state.installed_marks = org_state.installed_marks.max(took);
+                org_state.failed = None;
+            }
+            overtaken
+        };
+        if let Some(fingerprint) = fingerprint {
+            let mut inner = lock(&self.inner);
+            // Another organization's write that moved the fingerprint since
+            // the last rebuild is not in this one: its view is checked too.
+            if inner.probe.seen.as_ref().is_some_and(|seen| *seen != fingerprint) {
+                for (other_id, other) in &inner.orgs {
+                    if other_id != org_id {
+                        lock(&other.state).external = true;
+                    }
+                }
+            }
+            inner.probe.seen = Some(fingerprint);
         }
+        let (counter, label) = if full {
+            (
+                &self.full_rebuilds,
+                if merged { "full_merged" } else { "full" },
+            )
+        } else {
+            (&self.targeted_rebuilds, "targeted")
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        ah_hub_metrics::hub().account_limits_view_rebuilds_total.with(&[label]).inc();
+        Ok(())
     }
 
     /// Put back what a failed rebuild took, so a later read tries again.
-    fn restore(&self, org: &Org, written: HashSet<String>, full: bool) {
+    fn restore(&self, org: &Org, written: HashSet<String>, full: bool, background: bool) {
         let mut org_state = lock(&org.state);
+        if background {
+            // The safety net tries again after its interval.
+            org_state.external = true;
+            return;
+        }
         org_state.written.extend(written);
         if full {
             org_state.full_now = true;

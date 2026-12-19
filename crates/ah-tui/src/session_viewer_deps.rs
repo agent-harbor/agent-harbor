@@ -52,6 +52,26 @@ pub struct SessionStatusRowFacts {
     pub agent_screen_facts: &'static [ah_scenario_format::agent_question::ScreenFact],
 }
 
+/// A recording replayed in the session viewer (`ah agent replay --viewer
+/// --ui`, `specs/ah-agent-record.md` § `--viewer` with `--ui`, `--theme` and
+/// `--frozen`). Its session events are folded into the Agent Activity model
+/// before the loop starts, on a clock that steps with the recording's own
+/// times, so a card's duration is the recorded one and the clock ends at the
+/// recording's last record.
+#[derive(Clone, Debug, Default)]
+pub struct RecordedReplay {
+    /// The session events, in recorded order, each with its record's time
+    /// (Unix nanoseconds).
+    pub events: Vec<(u64, ah_core::SessionEvent)>,
+    /// The time of the recording's first record.
+    pub start_ts_ns: u64,
+    /// The time of the recording's last record.
+    pub end_ts_ns: u64,
+    /// `--frozen`: the clock stays at the last record while the viewer runs,
+    /// and animations show their first frame.
+    pub frozen: bool,
+}
+
 /// Bundles all dependencies required to run an agent session loop.
 pub struct AgentSessionDependencies {
     pub recording_terminal_state: Rc<RefCell<TerminalState>>,
@@ -76,6 +96,15 @@ pub struct AgentSessionDependencies {
     pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     /// Workspace root, used to read files opened in-viewer via click-to-open.
     pub workspace_root: Option<std::path::PathBuf>,
+    /// The Agent Harbor session whose workspace tools (terminal, changes
+    /// viewer, editor) this viewer opens from its status row's chips, each
+    /// through `ah session run <id>` with [`Self::workspace_root`] as the
+    /// session's workspace (`specs/TUI-PRD.md` § Task Window and Workspace
+    /// Tools, TWT-AREQ2; `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ13).
+    /// `Some` for the post-record viewer (the recorded session's id); `None`
+    /// (or no workspace root) leaves every tool unconfigured, so the row
+    /// shows no chip.
+    pub workspace_tools_session_id: Option<String>,
     /// REST-backed Share popup seam (Session-Sharing M12). When present
     /// (remote/REST session), the agent-activity loop drives the popup's
     /// mint / list / revoke against it LIVE; `None` for local / mock / ACP
@@ -138,6 +167,11 @@ pub struct AgentSessionDependencies {
     /// session without such a follower.
     pub follower_updates_rx:
         Option<crossbeam_channel::Receiver<crate::follower_updates::FollowerUpdate>>,
+    /// A recording replayed in this viewer (`ah agent replay --viewer --ui`,
+    /// `specs/ah-agent-record.md`): its session events, folded into the
+    /// Agent Activity model before the loop starts. `None` for every other
+    /// session.
+    pub recorded_replay: Option<RecordedReplay>,
     /// Live contract-`SessionEvent` stream from a joined **shared** session
     /// (`ah session join` S3). When present, the agent-session loop folds each
     /// event into the Agent Activity model via
@@ -176,6 +210,7 @@ impl Clone for AgentSessionDependencies {
             show_task_entry: self.show_task_entry,
             terminal_link_spans: self.terminal_link_spans.clone(),
             workspace_root: self.workspace_root.clone(),
+            workspace_tools_session_id: self.workspace_tools_session_id.clone(),
             session_share_api: self.session_share_api.clone(),
             session_id: self.session_id.clone(),
             agent_display_name: self.agent_display_name.clone(),
@@ -190,6 +225,7 @@ impl Clone for AgentSessionDependencies {
             live_session_event_rx: None, // Receivers cannot be cloned, so we set to None
             shared_view_banner: self.shared_view_banner.clone(),
             has_native_view: self.has_native_view,
+            recorded_replay: self.recorded_replay.clone(),
         }
     }
 }
@@ -217,6 +253,7 @@ impl AgentSessionDependencies {
             show_task_entry: true,
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            workspace_tools_session_id: None,
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
@@ -231,6 +268,7 @@ impl AgentSessionDependencies {
             live_session_event_rx: None,
             shared_view_banner: None,
             has_native_view: true,
+            recorded_replay: None,
         }
     }
 
@@ -259,6 +297,7 @@ impl AgentSessionDependencies {
             show_task_entry: true,
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            workspace_tools_session_id: None,
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
@@ -273,6 +312,7 @@ impl AgentSessionDependencies {
             live_session_event_rx: None,
             shared_view_banner: None,
             has_native_view: true,
+            recorded_replay: None,
         }
     }
 }

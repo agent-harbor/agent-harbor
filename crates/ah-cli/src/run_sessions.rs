@@ -79,6 +79,80 @@ use tracing::{debug, warn};
 /// The status a run's session row carries while it is going.
 const STATUS_RUNNING: &str = "running";
 
+/// What a launch records about the workspace it prepared on its session row
+/// (`specs/CLI/README.md` § "Session Workspace Recording"), written by
+/// [`RunSessions::record_workspace`] into the row's `runtime_config`
+/// `workspace` object, the shape the REST projection reads back as
+/// `ah_rest_api_contract::WorkspaceInfo`.
+///
+/// It is also the `RecordWorkspace` wire operation's body
+/// (`crate::session_write::SessionOp::RecordWorkspace`), so every field
+/// added after the first release defaults when an older launcher omits it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceRecord {
+    /// The provider that made the workspace (`zfs`, `btrfs`, `agentharborfs`,
+    /// `git`), or `in_place` for a genuinely in-place working copy. A record
+    /// of what made it, never the session's opt-in to continuous snapshots
+    /// (that is [`Self::continuous_snapshots`]).
+    pub provider: String,
+    /// Where the agent sees its workspace (`mountPath`), "where the agent's
+    /// processes run" (`specs/CLI/README.md` § "Session Workspace
+    /// Recording"). For a working copy bound over the source path in the
+    /// agent's mount namespace (a direct launch's ZFS/Btrfs `cow-overlay`
+    /// clone, and on Linux an AgentHarborFS branch made through the kernel
+    /// transport: [`agentharborfs_branch_is_bound_over_source`]) that is the
+    /// source path; for any other AgentHarborFS branch (interpose, or off
+    /// Linux), the host-visible branch directory the agent works in.
+    pub mount_path: PathBuf,
+    /// The working copy's own path and dataset, for a working copy bound
+    /// over `mount_path` (`boundClone`): what `ah session run` binds over it
+    /// again (`crate::session_run`). The dataset is empty for an
+    /// AgentHarborFS branch, whose cleanup token names none.
+    pub bound_clone: Option<(PathBuf, String)>,
+    /// The resolved working-copy mode (`WorkingCopyMode::as_str`), kept as
+    /// `workingCopy`. Absent from a launcher that predates it.
+    #[serde(default)]
+    pub working_copy: Option<String>,
+    /// An AgentHarborFS workspace's `ah branch` id, provider metadata kept as
+    /// `branchId`. Absent for every other provider, and from a launcher that
+    /// predates it.
+    #[serde(default)]
+    pub branch_id: Option<String>,
+    /// An AgentHarborFS workspace's transport ([`agentharborfs_transport`]:
+    /// `fuse`, `fskit`, `winfsp`, `interpose`), provider metadata kept as
+    /// `transport` beside the branch id. Absent for every other provider, and
+    /// from a launcher that predates it.
+    #[serde(default)]
+    pub transport: Option<String>,
+    /// The launch's opt-in to continuous snapshots, the decision it exports
+    /// to its agent as `AH_CONTINUOUS_SNAPSHOTS`, kept as
+    /// `continuousSnapshots` (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+    /// § "Continuous snapshots are opt-in"). The REST server's automatic
+    /// per-event snapshots read it. `None` when the launch's value was
+    /// decided by an orchestrator's `--continuous-snapshots` override, and
+    /// from a launcher that predates it; a record without it is off. Written
+    /// only where the row's record has none
+    /// ([`RunSessions::record_workspace_direct`]).
+    #[serde(default)]
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
+}
+
+impl WorkspaceRecord {
+    /// A record of `provider` at `mount_path` and nothing else; the launch
+    /// fills in what it knows.
+    pub fn new(provider: impl Into<String>, mount_path: impl Into<PathBuf>) -> Self {
+        Self {
+            provider: provider.into(),
+            mount_path: mount_path.into(),
+            bound_clone: None,
+            working_copy: None,
+            branch_id: None,
+            transport: None,
+            continuous_snapshots: None,
+        }
+    }
+}
+
 /// The name a launch asks its session to be given (`--name`, with
 /// `--replace`; `specs/Session-Handles.md` SH-AREQ1, SH-AREQ5).
 ///
@@ -150,6 +224,10 @@ pub struct RunSessions {
     /// it. Set only by a launch that also ends its session through this
     /// handle ([`Self::wait_for_launch_baselines_at_most`]).
     launch_baseline_wait: Option<Duration>,
+    /// Write only through the daemon (`route`): a write no daemon performs is
+    /// reported and left undone, never written to the file here
+    /// ([`Self::through_daemon_only`]).
+    daemon_only: bool,
 }
 
 /// What a run's session row records about the work the run is.
@@ -178,6 +256,11 @@ pub struct LaunchRunDescriptor<'a> {
     /// provider and `ah session diff` reads the branch; `None` keeps the REST
     /// projection's default for a run in the checkout itself.
     pub workspace_provider: Option<&'a str>,
+    /// The launch's opt-in to continuous snapshots, recorded beside
+    /// `workspace_provider` as `continuousSnapshots` when the run acts in a
+    /// branch (`specs/CLI/README.md` § "Session Workspace Recording"). `None`
+    /// records no decision, which reads as off.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// The agent the work will use, when the run knows one. `None` for a run
     /// whose agent is chosen per sub-session rather than once.
     pub agent: Option<AgentSoftware>,
@@ -269,20 +352,31 @@ fn named_paths(named: &[std::path::PathBuf], total: usize) -> String {
 }
 
 /// How long a launch waits for the local daemon to start or accept it before it
-/// goes on without it. The underlying waits (spawn lock, readiness, connect
-/// retries) add up to two minutes, which a daemon stuck on its own database lock
-/// or migration spends in full while the user sees a blank terminal.
+/// goes on without it, when `AH_DAEMON_DISCOVERY_TIMEOUT` is unset. The
+/// underlying waits (spawn lock, readiness, connect retries) add up to two
+/// minutes, which a daemon stuck on its own database lock or migration spends
+/// in full while the user sees a blank terminal.
 pub(crate) const LAUNCH_DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The bound of [`within_launch_daemon_wait`]: the discovery timeout when
+/// `AH_DAEMON_DISCOVERY_TIMEOUT` is set (a harness that records the daemon
+/// raises every wait for it, and a launch that gave up after 30 s went on to
+/// open the recorded daemon's database itself), otherwise
+/// [`LAUNCH_DAEMON_WAIT`].
+pub(crate) fn launch_daemon_wait() -> Duration {
+    let raw = std::env::var(ah_server::client::DAEMON_DISCOVERY_TIMEOUT_ENV).ok();
+    launch_daemon_wait_from(raw.as_deref(), ah_server::client::daemon_discovery_timeout)
+}
+
 /// Run `wait`, a launch's wait on the local daemon, for at most
-/// [`LAUNCH_DAEMON_WAIT`]. On expiry the launch is told on the terminal and in
-/// the log which wait it gave up on and the likeliest cause, and `None` comes
-/// back so the launch goes on without the daemon.
+/// [`launch_daemon_wait`]. On expiry the launch is told on the terminal and in
+/// the log which wait it gave up on and what it saw of the daemon, and `None`
+/// comes back so the launch goes on without the daemon.
 pub(crate) async fn within_launch_daemon_wait<T>(
     what: &str,
     wait: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    within_daemon_wait(LAUNCH_DAEMON_WAIT, what, wait).await
+    within_daemon_wait(launch_daemon_wait(), what, wait).await
 }
 
 /// [`within_launch_daemon_wait`] with the bound given, so a test need not wait
@@ -295,11 +389,13 @@ async fn within_daemon_wait<T>(
     match tokio::time::timeout(bound, wait).await {
         Ok(done) => Some(done),
         Err(_elapsed) => {
-            let text = format!(
-                "{what} did not finish within {}s; the daemon is probably busy on its own \
-                 database (daemon.sqlite is write-locked) or migrating it. The launch goes on \
-                 without it.",
-                bound.as_secs()
+            let pid_file = crate::daemon::resolve_active_pid_file_path();
+            let text = launch_daemon_wait_expired_text(
+                what,
+                bound,
+                &pid_file,
+                crate::rest_cli::recorded_local_daemon_pid(&pid_file),
+                crate::rest_cli::last_local_daemon_probe_error().as_deref(),
             );
             warn!(
                 component = "ah-cli",
@@ -310,6 +406,45 @@ async fn within_daemon_wait<T>(
             None
         }
     }
+}
+
+/// The bound of [`within_launch_daemon_wait`] for the given
+/// `AH_DAEMON_DISCOVERY_TIMEOUT` value (`raw`); `discovery` is the discovery
+/// timeout it resolves to.
+fn launch_daemon_wait_from(raw: Option<&str>, discovery: impl FnOnce() -> Duration) -> Duration {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => discovery(),
+        _ => LAUNCH_DAEMON_WAIT,
+    }
+}
+
+/// What a launch says when its wait on the daemon ran out: what it waited
+/// for and how long, the daemon its PID file records, and the readiness
+/// probe's last error. It guesses no cause.
+fn launch_daemon_wait_expired_text(
+    what: &str,
+    bound: Duration,
+    pid_file: &Path,
+    pid: Option<u32>,
+    last_probe_error: Option<&str>,
+) -> String {
+    let daemon = match pid {
+        Some(pid) => format!(
+            "the local daemon recorded in {} is pid {pid}",
+            pid_file.display()
+        ),
+        None => format!("there was no PID file at {}", pid_file.display()),
+    };
+    let probe = match last_probe_error {
+        Some(error) => format!("its last readiness probe failed: {error}"),
+        None => "no readiness probe had failed".to_string(),
+    };
+    format!(
+        "{what} did not finish within {} (the launch's wait on the daemon; \
+         AH_DAEMON_DISCOVERY_TIMEOUT sets it); {daemon}; {probe}. The launch goes on \
+         without it.",
+        seconds(bound)
+    )
 }
 
 pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -394,6 +529,18 @@ impl RunSessions {
                 operation = "run_sessions",
                 "no daemon performs session writes ({reason}); writing the registry directly"
             ),
+        }
+        // Only the direct path is refused: a daemon that performs the writes
+        // (above) is how a launch registers under `AH_DAEMON_DB_DIRECT_OPEN=refuse`.
+        if let Some(refusal) = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+            "registering this run's session",
+            crate::daemon::direct_db_open::DirectDbOpen::Primary,
+        ) {
+            Self::complain(format_args!(
+                "{refusal}, so this run registers no session and `ah session show {run_id}` \
+                 will not resolve it"
+            ));
+            return None;
         }
         if let Some(parent) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -519,6 +666,7 @@ impl RunSessions {
             prompt: review_task_prompt(summary, reviewers),
             workspace_path: repo_root,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(agent),
             workers: reviewers,
             // `ah review` takes no `--priority`; its run starts at the default.
@@ -566,6 +714,138 @@ impl RunSessions {
             Some(reply) => Self::settle_result(reply),
             None => self.try_register_launch_direct(descriptor).await,
         }
+    }
+
+    /// [`Self::try_register_launch`] in the catalog workspace that enrolled
+    /// the checkout `descriptor.workspace_path` is in: the session a connector
+    /// launch with no session id asks the daemon to register
+    /// (`specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", "The workspace whose policy the registered session reads").
+    ///
+    /// The session's capability policy is its catalog workspace's, or the
+    /// tenant default when it has none (APR-AREQ11), so the registration
+    /// records the workspace ([`Self::enrolling_workspace`]) on the session
+    /// row and on its task row (`workspace_uid`), which is where the server
+    /// reads a session's workspace from. A directory no workspace enrolled
+    /// registers a session with none. A directory more than one workspace
+    /// enrolled registers nothing and fails, naming them (agent-proposed
+    /// 2026-12-04, `approval: pending`).
+    ///
+    /// Performed by the daemon on its own pool: the match reads this host's
+    /// catalog, which is the daemon's database.
+    pub async fn try_register_launch_in_catalog_workspace(
+        &self,
+        descriptor: &LaunchRunDescriptor<'_>,
+    ) -> anyhow::Result<()> {
+        // The tenant the row is registered in ([`Self::write_launch_rows`]),
+        // whose catalog the checkout is matched against.
+        let tenant = TenantContext::default();
+        let workspace = self
+            .enrolling_workspace(descriptor.workspace_path, tenant.org_id().as_str())
+            .await?;
+        self.try_register_launch(descriptor).await?;
+        if let Some(uid) = workspace {
+            self.record_workspace_uid(&uid).await?;
+        }
+        Ok(())
+    }
+
+    /// Record on this run's existing session row the catalog workspace that
+    /// enrolled the checkout `dir` is in, as
+    /// [`Self::try_register_launch_in_catalog_workspace`] records it on a row
+    /// it registers: for a connector launch whose session its launcher
+    /// registered (a recorded `ah <agent>` launch hands its `--no-record`
+    /// child its session), so that session reads the same workspace's policy
+    /// (`specs/Department-SaaS-Connectors.md` § "The workspace whose policy
+    /// the registered session reads"). No match leaves the row as it is (the
+    /// tenant default); more than one fails, naming them, and changes
+    /// nothing. Performed by the daemon on its own pool.
+    ///
+    /// Only a row that runs for no catalog workspace yet takes one: a
+    /// session's workspace decides the policy its connector calls read, so a
+    /// request naming a session that already has one (its own, or its
+    /// task's), or no session, is refused and changes nothing; a session is
+    /// never re-pointed ([`Self::record_workspace_uid`]).
+    pub async fn record_catalog_workspace(&self, dir: &Path) -> anyhow::Result<()> {
+        let tenant = self.session_tenant(&self.run_id).await?;
+        if let Some(uid) = self.enrolling_workspace(dir, tenant.org_id().as_str()).await? {
+            self.record_workspace_uid(&uid).await?;
+        }
+        Ok(())
+    }
+
+    /// The daemon's database, which only the daemon's copy of a run has (it
+    /// is built over the daemon's pool); refused, naming what was asked
+    /// (`what`), on any other copy.
+    fn daemon_database(&self, what: &str) -> anyhow::Result<&ah_local_db::Database> {
+        match self.db.get() {
+            Some(manager) => Ok(manager.database()),
+            None => anyhow::bail!("only the daemon {what}, on the database it owns"),
+        }
+    }
+
+    /// The one catalog workspace of organization `org` that enrolled the
+    /// checkout `dir` is in, if any ([`enrolling_catalog_workspaces`]); an
+    /// error naming them when more than one did. Only the daemon's copy of a
+    /// run answers it.
+    async fn enrolling_workspace(&self, dir: &Path, org: &str) -> anyhow::Result<Option<String>> {
+        let database = self.daemon_database("matches a session to a catalog workspace")?;
+        let mut enrolled = enrolling_catalog_workspaces(database, org, dir).await?;
+        if enrolled.len() > 1 {
+            anyhow::bail!(
+                "{} is in a checkout that more than one catalog workspace enrolled ({}), and \
+                 neither workspace's capability policy is more plainly this launch's; launch \
+                 from a checkout only one of them enrolled, or with --session-id naming a \
+                 session of the workspace you mean",
+                dir.display(),
+                enrolled.join(", ")
+            );
+        }
+        Ok(enrolled.pop())
+    }
+
+    /// Record catalog workspace `uid` on this run's session row and its task
+    /// row, in the session's tenant, where the server reads a session's
+    /// workspace from — only while neither runs for a catalog workspace yet.
+    ///
+    /// One conditional `UPDATE` decides it, so two requests at once cannot
+    /// both pass a check and then both write: the row takes the workspace
+    /// only while its `workspace_uid` and its task's are empty, and a request
+    /// that updates no row is refused, naming the session; it never moves the
+    /// session to another workspace. The task row is filled in the same
+    /// transaction, and only while it has none.
+    async fn record_workspace_uid(&self, uid: &str) -> anyhow::Result<()> {
+        let database = self.daemon_database("records a session's catalog workspace")?;
+        let tenant = self.session_tenant(&self.run_id).await?;
+        let mut tx = database.begin_tenant_tx(tenant.org_id().as_str()).await?;
+        // The daemon's database is SQLite (`?` placeholders).
+        let session = sqlx::query(
+            "UPDATE sessions SET workspace_uid = ? WHERE id = ? AND workspace_uid IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = sessions.task_id \
+             AND t.workspace_uid IS NOT NULL)",
+        )
+        .bind(uid)
+        .bind(&self.run_id)
+        .execute(tx.as_mut())
+        .await?
+        .rows_affected();
+        if session != 1 {
+            anyhow::bail!(
+                "session {} already runs for a catalog workspace, or there is no such session; a \
+                 session's workspace is recorded once and never re-pointed",
+                self.run_id
+            );
+        }
+        sqlx::query(
+            "UPDATE tasks SET workspace_uid = ? WHERE workspace_uid IS NULL \
+             AND id = (SELECT task_id FROM sessions WHERE id = ?)",
+        )
+        .bind(uid)
+        .bind(&self.run_id)
+        .execute(tx.as_mut())
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// [`Self::register_launch`] for a launch that must not start when its
@@ -1246,7 +1526,7 @@ impl RunSessions {
     /// mapping and answers `None` for both resource-axis states, so using it
     /// here would have read a legitimately `finished` child as live and
     /// rewritten it. One vocabulary decides "has this ended", and it is the
-    /// same one `ah agent monitor` exits on.
+    /// same one `ah agent notifications` exits on.
     ///
     /// Silent when a child row cannot be read: this is a best-effort registrar
     /// (see the module header), and a status that could not be fetched is not a
@@ -1420,6 +1700,68 @@ impl RunSessions {
         }
     }
 
+    /// The runtime-configuration keys a session's sandbox spec is recorded
+    /// under: the spec's canonical JSON object and its digest.
+    pub const SANDBOX_SPEC_KEY: &'static str = "sandboxSpec";
+    /// See [`Self::SANDBOX_SPEC_KEY`].
+    pub const SANDBOX_SPEC_DIGEST_KEY: &'static str = "sandboxSpecDigest";
+
+    /// Record the sandbox spec this run executes under, and its digest, on its
+    /// session row (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process
+    /// boundaries: "the session record stores the spec and its digest"),
+    /// through the daemon while one runs. Best-effort like the other records.
+    pub async fn record_sandbox_spec(&self, spec: &ah_domain_types::sandbox::SandboxSpec) {
+        let text = spec.canonical_json();
+        let digest = spec.digest().as_str().to_string();
+        let op = SessionOp::RecordSandboxSpec {
+            spec: text.clone(),
+            digest: digest.clone(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record the sandbox spec", reply),
+            None => self.record_sandbox_spec_text(&text, &digest).await,
+        }
+    }
+
+    /// [`Self::record_sandbox_spec`] on this process's own database.
+    pub(crate) async fn record_sandbox_spec_text(&self, spec: &str, digest: &str) {
+        if self.writes_suspended("recording the sandbox spec") {
+            return;
+        }
+        let Ok(spec) = serde_json::from_str::<serde_json::Value>(spec) else {
+            Self::complain(format_args!("the sandbox spec to record is not JSON"));
+            return;
+        };
+        let tenant = match self.session_tenant(&self.run_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not resolve the session tenant to record its sandbox spec: {error:#}"
+                ));
+                return;
+            }
+        };
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
+        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+            return;
+        };
+        // Merged into the existing runtime_config, preserving its other keys.
+        let mut map: serde_json::Map<String, serde_json::Value> = record
+            .runtime_config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        map.insert(Self::SANDBOX_SPEC_KEY.to_string(), spec);
+        map.insert(
+            Self::SANDBOX_SPEC_DIGEST_KEY.to_string(),
+            serde_json::Value::String(digest.to_string()),
+        );
+        record.runtime_config = Some(serde_json::Value::Object(map).to_string());
+        if let Err(error) = sessions.update(&record).await {
+            self.write_failed("record the sandbox spec", &format_args!("{error:#}"));
+        }
+    }
+
     /// [`Self::record_seed_direct`] through the daemon while one runs: a
     /// handle whose daemon performs the writes has no pool of its own, so the
     /// direct write cannot run in it.
@@ -1504,31 +1846,19 @@ impl RunSessions {
     }
 
     /// [`Self::record_workspace_direct`] through the daemon while one runs.
-    pub async fn record_workspace(
-        &self,
-        provider: &str,
-        mount_path: &Path,
-        bound_clone: Option<(&Path, &str)>,
-        working_copy: Option<&str>,
-    ) {
-        let op = SessionOp::RecordWorkspace {
-            provider: provider.to_string(),
-            mount_path: mount_path.to_path_buf(),
-            bound_clone: bound_clone.map(|(path, name)| (path.to_path_buf(), name.to_string())),
-            working_copy: working_copy.map(str::to_string),
-        };
+    pub async fn record_workspace(&self, record: &WorkspaceRecord) {
+        let op = SessionOp::RecordWorkspace(record.clone());
         match self.routed(op).await {
             Some(reply) => Self::settle("record the workspace", reply),
-            None => {
-                self.record_workspace_direct(provider, mount_path, bound_clone, working_copy)
-                    .await
-            }
+            None => self.record_workspace_direct(record).await,
         }
     }
 
-    /// Record the resolved workspace provider — and, for a namespaced clone
-    /// bound over the workspace path, its dataset and clone path — onto this
-    /// run's session row, at workspace-prep time.
+    /// Record the workspace this run's launch prepared ([`WorkspaceRecord`]:
+    /// the resolved provider, where the agent sees the workspace, a bound
+    /// clone's path and dataset, the working-copy mode, an AgentHarborFS
+    /// branch's id and transport, and the launch's opt-in to continuous
+    /// snapshots) onto this run's session row, at workspace-prep time.
     ///
     /// [`Self::register_launch`] writes the row BEFORE the workspace clone
     /// exists, and sets a provider only for a `--branch` launch. So an
@@ -1543,22 +1873,11 @@ impl RunSessions {
     /// launch already wrote. `in_place` is recorded only for a genuinely
     /// in-place working copy; anything else records its real provider.
     ///
-    /// `mount_path` is where the agent sees its workspace. For a clone bound
-    /// over the source path in the agent's mount namespace (a direct launch's
-    /// ZFS/Btrfs `cow-overlay` workspace) that is the source path, and
-    /// `bound_clone` names the clone's own path and dataset — what
-    /// `ah session run` binds over it again (`crate::session_run`).
-    /// `working_copy` is the resolved working-copy mode
-    /// (`WorkingCopyMode::as_str`: `cow-overlay`, `worktree`, `in-place`), kept
-    /// as `workingCopy` (`specs/CLI/README.md` § "Session Workspace
-    /// Recording"); the REST projection does not read it.
-    pub(crate) async fn record_workspace_direct(
-        &self,
-        provider: &str,
-        mount_path: &Path,
-        bound_clone: Option<(&Path, &str)>,
-        working_copy: Option<&str>,
-    ) {
+    /// The keys are those of `specs/CLI/README.md` § "Session Workspace
+    /// Recording": `snapshotProvider`, `mountPath`, `boundClone`,
+    /// `workingCopy`, `branchId`, `transport` and `continuousSnapshots`. The
+    /// REST projection reads all but `workingCopy` and `branchId`.
+    pub(crate) async fn record_workspace_direct(&self, record: &WorkspaceRecord) {
         if self.writes_suspended("recording the resolved workspace provider") {
             return;
         }
@@ -1573,48 +1892,38 @@ impl RunSessions {
             }
         };
         let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
-        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+        let Ok(Some(mut row)) = sessions.get(&self.run_id).await else {
             return;
         };
         // Merge into the existing runtime_config, preserving its other keys
-        // (`unit`, `worker_noun`, the worker list). The `workspace` object is
-        // the shape `parse_persisted_runtime_config` reads back as
-        // `WorkspaceInfo` (`snapshotProvider`, `mountPath`, `boundClone`).
-        let mut map: serde_json::Map<String, serde_json::Value> = record
+        // (`unit`, `worker_noun`, the worker list).
+        let mut map: serde_json::Map<String, serde_json::Value> = row
             .runtime_config
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default();
-        let mut workspace = serde_json::Map::new();
-        workspace.insert(
-            "snapshotProvider".to_string(),
-            serde_json::Value::String(provider.to_string()),
-        );
-        workspace.insert(
-            "mountPath".to_string(),
-            serde_json::Value::String(mount_path.to_string_lossy().into_owned()),
-        );
-        if let Some((clone_path, dataset)) = bound_clone {
-            workspace.insert(
-                "boundClone".to_string(),
-                serde_json::json!({
-                    "clonePath": clone_path.to_string_lossy(),
-                    "dataset": dataset,
-                }),
-            );
-        }
-        if let Some(working_copy) = working_copy {
-            workspace.insert(
-                "workingCopy".to_string(),
-                serde_json::Value::String(working_copy.to_string()),
-            );
+        let mut workspace = workspace_record_json(record);
+        // The opt-in already on the record stands: the REST server records it
+        // for a session it creates (`on` when the request names a provider),
+        // and the agent it launches is told `--continuous-snapshots off` only
+        // to keep the agent's own hook quiet, because the server takes those
+        // snapshots (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+        // § "Continuous snapshots are opt-in"). A launcher writes its decision
+        // only where the record has none.
+        if let Some(existing) = map
+            .get("workspace")
+            .and_then(|workspace| workspace.get(CONTINUOUS_SNAPSHOTS_KEY))
+            .filter(|value| value.as_str().is_some_and(|value| !value.trim().is_empty()))
+            .cloned()
+        {
+            workspace.insert(CONTINUOUS_SNAPSHOTS_KEY.to_string(), existing);
         }
         map.insert(
             "workspace".to_string(),
             serde_json::Value::Object(workspace),
         );
-        record.runtime_config = Some(serde_json::Value::Object(map).to_string());
-        if let Err(error) = sessions.update(&record).await {
+        row.runtime_config = Some(serde_json::Value::Object(map).to_string());
+        if let Err(error) = sessions.update(&row).await {
             self.write_failed(
                 "record the resolved workspace provider",
                 &format_args!("{error:#}"),
@@ -2229,6 +2538,128 @@ pub(crate) fn clone_dataset_from_cleanup_token(token: &str) -> Option<String> {
     None
 }
 
+/// The transport an AgentHarborFS branch was made through, the `transport` a
+/// launch records in the workspace's provider metadata (`specs/CLI/README.md`
+/// § "Session Workspace Recording"): `fuse` (FUSE-T on macOS included),
+/// `fskit`, `winfsp` or `interpose`. Every AgentHarborFS workspace gets one,
+/// so the REST server's per-event snapshots can always tell a direct launch's
+/// branch apart (`ah_rest_server::auto_snapshot::session_snapshot_provider`).
+///
+/// The transport is chosen by `ah branch create`, which the launch runs; what
+/// it hands back that says which one it took is the shape of the branch's
+/// cleanup token (`ah_fs_snapshots`' `agentharborfs:interpose…` tokens for an
+/// interpose branch, `agentharborfs:fuse:` for a branch of the daemon's
+/// kernel-transport mount: FUSE, FUSE-T on macOS, WinFsp on Windows; an FSKit
+/// session's token is an opaque id, which on macOS no other transport uses).
+/// Where the token cannot say (none was handed back), the launch's own
+/// selector decides (`selector`, its `--fs-snapshots` or the configured one:
+/// `agentharborfs-fskit`, `agentharborfs-interpose`,
+/// `agentharborfs-fuse`/`-winfsp`), and a bare `agentharborfs` the
+/// platform's default (FSKit on macOS, WinFsp on Windows, FUSE elsewhere).
+/// `os` is `std::env::consts::OS`, injected so every platform's rule is
+/// unit-tested here.
+///
+/// Known limit, accepted for TUI Workspace Tools M2: on macOS every opaque
+/// token reads as `fskit`, but an FSKit session is not the only one with an
+/// opaque token. A branch made from a snapshot of an interpose session gets
+/// one from `generate_unique_id` (`ah_fs_snapshots`'
+/// `AgentHarborFsProvider::branch_from_snapshot`), so that branch is labelled
+/// `fskit`. The fix is for `ah branch create` to report the transport it
+/// used (issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org).
+pub(crate) fn agentharborfs_transport(
+    selector: crate::tui::FsSnapshotsType,
+    cleanup_token: &str,
+    os: &str,
+) -> &'static str {
+    use crate::tui::FsSnapshotsType;
+    let kernel = if os == "windows" { "winfsp" } else { "fuse" };
+    let token = cleanup_token.trim();
+    if token.starts_with("agentharborfs:interpose") {
+        // `agentharborfs:interpose:` and Windows' `agentharborfs:interpose-direct:`.
+        return "interpose";
+    }
+    if token.starts_with("agentharborfs:fuse:") {
+        return kernel;
+    }
+    if os == "macos" && !token.is_empty() {
+        return "fskit";
+    }
+    match selector {
+        FsSnapshotsType::AgentHarborFsInterpose => "interpose",
+        FsSnapshotsType::AgentHarborFsFskit => "fskit",
+        FsSnapshotsType::AgentHarborFsFuse => kernel,
+        _ => match os {
+            "macos" => "fskit",
+            _ => kernel,
+        },
+    }
+}
+
+/// Whether a launch binds an AgentHarborFS branch made through `transport`
+/// ([`agentharborfs_transport`]) over the source path, as it binds a ZFS or
+/// Btrfs clone, on `os` (`std::env::consts::OS`, injected so every
+/// platform's rule is unit-tested here).
+///
+/// Only on Linux, and only a branch of the kernel transport's mount (`fuse`):
+/// that branch is an ordinary directory at another path, which the
+/// path-preserving view binds over the repository
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md`, "Adaptations vs the legacy
+/// plan"; `specs/CLI/snapshot.md` § `ah branch exec`, "Working directory and
+/// path preservation"). An interpose branch is already seen at the source
+/// path by the processes bound to it, and off Linux there is no mount
+/// namespace to bind in (FSKit, WinFsp, FUSE-T on macOS): the agent runs in
+/// the branch directory.
+pub(crate) fn agentharborfs_branch_is_bound_over_source(transport: &str, os: &str) -> bool {
+    os == "linux" && transport == "fuse"
+}
+
+/// The workspace record's key for the session's opt-in to continuous snapshots.
+const CONTINUOUS_SNAPSHOTS_KEY: &str = "continuousSnapshots";
+
+/// The `workspace` object [`RunSessions::record_workspace_direct`] writes for
+/// `record`, in the shape `parse_persisted_runtime_config` reads back as the
+/// REST session's `WorkspaceInfo`.
+fn workspace_record_json(record: &WorkspaceRecord) -> serde_json::Map<String, serde_json::Value> {
+    let mut workspace = serde_json::Map::new();
+    workspace.insert(
+        "snapshotProvider".to_string(),
+        serde_json::Value::String(record.provider.clone()),
+    );
+    workspace.insert(
+        "mountPath".to_string(),
+        serde_json::Value::String(record.mount_path.to_string_lossy().into_owned()),
+    );
+    if let Some((clone_path, dataset)) = &record.bound_clone {
+        workspace.insert(
+            "boundClone".to_string(),
+            serde_json::json!({
+                "clonePath": clone_path.to_string_lossy(),
+                "dataset": dataset,
+            }),
+        );
+    }
+    let optional = [
+        ("workingCopy", record.working_copy.as_deref()),
+        ("branchId", record.branch_id.as_deref()),
+        ("transport", record.transport.as_deref()),
+        (
+            CONTINUOUS_SNAPSHOTS_KEY,
+            record
+                .continuous_snapshots
+                .map(ah_rest_api_contract::ContinuousSnapshots::as_str),
+        ),
+    ];
+    for (key, value) in optional {
+        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+            workspace.insert(
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+    }
+    workspace
+}
+
 /// Write a launch's `--name` and `--replace` into its row's runtime
 /// configuration, where `ah_local_db::session_handles::HandleRequest::
 /// from_runtime_config` reads them back when the row is inserted.
@@ -2290,13 +2721,15 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     }
     if let Some(provider) = descriptor.workspace_provider {
         // The shape `parse_persisted_runtime_config` reads back as the REST
-        // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`).
+        // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`), with
+        // the launch's opt-in to continuous snapshots.
+        let record = WorkspaceRecord {
+            continuous_snapshots: descriptor.continuous_snapshots,
+            ..WorkspaceRecord::new(provider, descriptor.workspace_path)
+        };
         map.insert(
             "workspace".to_string(),
-            serde_json::json!({
-                "snapshotProvider": provider,
-                "mountPath": descriptor.workspace_path.to_string_lossy(),
-            }),
+            serde_json::Value::Object(workspace_record_json(&record)),
         );
     }
     serde_json::Value::Object(map).to_string()
@@ -2401,6 +2834,7 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -2438,6 +2872,52 @@ async fn open_direct_pool(path: &Path) -> Result<DatabaseManager, String> {
     .map_err(|error| format!("{error:#}"))
 }
 
+/// The catalog workspaces (`ws_<ULID>`) that enrolled the checkout `dir` is
+/// in, as this host's catalog (`database`, organization `org`) records them:
+/// the identity of
+/// every `.ah-workspace` marker at `dir` or above it
+/// (`specs/Workspace-Repositories.md` § "Identity") whose enrollment is in
+/// force here (enrolled or provisional), nearest first, each once.
+///
+/// The marker is how a checkout names the workspace that enrolled it; it is
+/// what `ah task` and `ah exec` already send the local daemon as a launch's
+/// workspace (`crate::workspace_enrollment::enrolled_workspace_id`). That
+/// reads only the nearest marker. This reads every one above it too, because
+/// a checkout that is a member of an enrolled multi-repository workspace and
+/// is itself enrolled is a checkout two workspaces enrolled, and the caller
+/// must see both. A marker that names no identity, or one this host has no
+/// record of in force, enrolled nothing here.
+pub async fn enrolling_catalog_workspaces(
+    database: &ah_local_db::Database,
+    org: &str,
+    dir: &Path,
+) -> anyhow::Result<Vec<String>> {
+    use ah_core::workspace::{DetectionMethod, WorkspaceIdKind, detect_workspace};
+    let mut enrolled: Vec<String> = Vec::new();
+    let mut cursor = Some(dir.to_path_buf());
+    while let Some(at) = cursor.take() {
+        let Some(workspace) = detect_workspace(&at) else {
+            break;
+        };
+        if workspace.detection_method != DetectionMethod::ExplicitMarker {
+            break;
+        }
+        if workspace.id_kind == WorkspaceIdKind::Enrolled && !enrolled.contains(&workspace.id) {
+            let mut tx = database.begin_tenant_tx(org).await?;
+            let record =
+                ah_local_db::WorkspaceCatalog::get(tx.as_mut(), org, &workspace.id).await?;
+            tx.commit().await?;
+            if record.is_some_and(|record| record.enrollment.state.is_active()) {
+                enrolled.push(workspace.id.clone());
+            }
+        }
+        // The next marker is above this workspace's root; `detect_workspace`
+        // stops at the filesystem root, the home and the temporary directory.
+        cursor = workspace.root.parent().map(Path::to_path_buf);
+    }
+    Ok(enrolled)
+}
+
 impl From<&LaunchRunDescriptor<'_>> for LaunchWire {
     fn from(descriptor: &LaunchRunDescriptor<'_>) -> Self {
         Self {
@@ -2447,6 +2927,7 @@ impl From<&LaunchRunDescriptor<'_>> for LaunchWire {
             prompt: descriptor.prompt.clone(),
             workspace_path: descriptor.workspace_path.to_path_buf(),
             workspace_provider: descriptor.workspace_provider.map(str::to_string),
+            continuous_snapshots: descriptor.continuous_snapshots,
             agent: descriptor.agent,
             workers: descriptor.workers.to_vec(),
             priority: descriptor.priority,
@@ -2476,7 +2957,23 @@ impl RunSessions {
             lock_timed_out_at: std::sync::Mutex::new(None),
             pending_baselines: std::sync::Mutex::default(),
             launch_baseline_wait: None,
+            daemon_only: false,
         }
+    }
+
+    /// A handle on run `run_id` that writes only through the daemon `route`
+    /// names, for a session that must be one the daemon's server holds: the
+    /// session a connector launch registered with the daemon
+    /// (`specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", "How the launch asks, and how long the session lives"). A
+    /// write no daemon performs is reported and left to the daemon, whose
+    /// startup sweep settles a `running` row whose launcher is gone; this
+    /// handle never opens the file.
+    pub(crate) fn through_daemon_only(route: SessionWriteRoute, run_id: &str) -> Self {
+        let path = route.database().to_path_buf();
+        let mut sessions = Self::with_parts(None, &path, run_id, Some(route));
+        sessions.daemon_only = true;
+        sessions
     }
 
     /// The daemon's own copy of a run: `db` is the daemon's pool and nothing
@@ -2519,12 +3016,41 @@ impl RunSessions {
                     "the daemon declined the registry write ({message}); writing it directly"
                 ),
                 Ok(reply) => return Some(reply),
+                Err(Unavailable(reason)) if self.daemon_only => {
+                    return Some(SessionWriteReply::Failed {
+                        message: format!(
+                            "no daemon answered ({reason}); the row of session {} is left to \
+                             the daemon's startup sweep",
+                            self.run_id
+                        ),
+                    });
+                }
                 Err(Unavailable(reason)) => debug!(
                     component = "ah-cli",
                     operation = "run_sessions",
                     "the daemon is unavailable for the registry write ({reason}); writing it \
                      directly"
                 ),
+            }
+        }
+        if self.daemon_only {
+            return Some(SessionWriteReply::Failed {
+                message: format!(
+                    "the daemon declined the write; the row of session {} is left to the \
+                     daemon's startup sweep",
+                    self.run_id
+                ),
+            });
+        }
+        // Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+        // instance lock, the write is not made here: opening the file is what
+        // the setting refuses (`crate::daemon::direct_db_open`).
+        if self.db.get().is_none() {
+            if let Some(refusal) = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+                "writing this run's session rows",
+                crate::daemon::direct_db_open::DirectDbOpen::Primary,
+            ) {
+                return Some(SessionWriteReply::Failed { message: refusal });
             }
         }
         match self.db.get_or_try_init(|| open_direct_pool(&self.database_path)).await {
@@ -2821,15 +3347,15 @@ mod tests {
         // any workspace clone exists and with no provider.
         runs.register_run("merge test", dir.path(), AgentSoftware::Acp, &[]).await;
         // The preparing process records the resolved provider + bound clone.
-        runs.record_workspace(
-            "zfs",
-            std::path::Path::new("/home/op/agent-harbor"),
-            Some((
-                std::path::Path::new("/home/op/agent-harbor"),
-                "zfs_root/root/home-ah_branch_branch-x",
+        runs.record_workspace(&WorkspaceRecord {
+            bound_clone: Some((
+                "/home/op/agent-harbor".into(),
+                "zfs_root/root/home-ah_branch_branch-x".to_string(),
             )),
-            Some("cow-overlay"),
-        )
+            working_copy: Some("cow-overlay".to_string()),
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+            ..WorkspaceRecord::new("zfs", "/home/op/agent-harbor")
+        })
         .await;
         let tenant = TenantContext::default();
         let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
@@ -2849,8 +3375,295 @@ mod tests {
         assert_eq!(ws.mount_path, "/home/op/agent-harbor");
         let bound = ws.bound_clone.expect("bound clone recorded");
         assert_eq!(bound.dataset, "zfs_root/root/home-ah_branch_branch-x");
-        // The resolved working-copy mode is kept beside them.
+        // The resolved working-copy mode is kept beside them, and the
+        // launch's opt-in to continuous snapshots, which the REST projection
+        // reads.
         assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
+        assert_eq!(cfg["workspace"]["continuousSnapshots"], "off", "{cfg}");
+        assert_eq!(
+            ws.continuous_snapshots,
+            Some(ah_rest_api_contract::ContinuousSnapshots::Off)
+        );
+        assert!(cfg["workspace"].get("transport").is_none(), "{cfg}");
+    }
+
+    /// A direct AgentHarborFS launch records the host-visible branch
+    /// directory its agent works in as the workspace path, the provider
+    /// `agentharborfs`, no bound clone, and the branch's id and transport
+    /// beside the working-copy mode and the opt-in.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_keeps_an_agentharborfs_branch_directory_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-agentharborfs";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("afs test", dir.path(), AgentSoftware::Acp, &[]).await;
+        let branch_dir = "/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8";
+        runs.record_workspace(&WorkspaceRecord {
+            working_copy: Some("cow-overlay".to_string()),
+            branch_id: Some("br-1".to_string()),
+            transport: Some("fuse".to_string()),
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::On),
+            ..WorkspaceRecord::new("agentharborfs", branch_dir)
+        })
+        .await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        let ws: ah_rest_api_contract::WorkspaceInfo =
+            serde_json::from_value(cfg["workspace"].clone()).unwrap();
+        assert_eq!(ws.snapshot_provider, "agentharborfs");
+        assert_eq!(ws.mount_path, branch_dir);
+        assert!(ws.bound_clone.is_none(), "{cfg}");
+        assert_eq!(ws.transport.as_deref(), Some("fuse"), "{cfg}");
+        assert!(ws.continuous_snapshots_on(), "{cfg}");
+        assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
+        assert_eq!(cfg["workspace"]["branchId"], "br-1", "{cfg}");
+        assert_eq!(cfg["workspace"]["transport"], "fuse", "{cfg}");
+        assert_eq!(cfg["workspace"]["continuousSnapshots"], "on", "{cfg}");
+    }
+
+    /// A record with no opt-in decision writes no `continuousSnapshots` key,
+    /// which every reader takes as off.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_without_a_decision_writes_no_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-no-decision";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("no decision", dir.path(), AgentSoftware::Acp, &[]).await;
+        runs.record_workspace(&WorkspaceRecord::new("in_place", "/w/repo")).await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        assert!(
+            cfg["workspace"].get("continuousSnapshots").is_none(),
+            "{cfg}"
+        );
+        let ws: ah_rest_api_contract::WorkspaceInfo =
+            serde_json::from_value(cfg["workspace"].clone()).unwrap();
+        assert!(!ws.continuous_snapshots_on(), "{cfg}");
+    }
+
+    /// A `--branch` launch registers its row with the branch's provider and
+    /// its opt-in to continuous snapshots, and the REST server takes no
+    /// per-event snapshots of it, even recorded `on`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_branch_launch_registers_its_opt_in_beside_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        for (run_id, decision, expected) in [
+            (
+                "branch-launch-on",
+                Some(ah_rest_api_contract::ContinuousSnapshots::On),
+                Some("on"),
+            ),
+            (
+                "branch-launch-off",
+                Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+                Some("off"),
+            ),
+            ("branch-launch-none", None, None),
+        ] {
+            let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+            runs.register_launch(&LaunchRunDescriptor {
+                unit: "claude",
+                role: "launch",
+                worker_noun: "workers",
+                prompt: "p".to_string(),
+                workspace_path: std::path::Path::new("/w/branch"),
+                workspace_provider: Some("zfs"),
+                continuous_snapshots: decision,
+                agent: Some(AgentSoftware::Claude),
+                workers: &[],
+                priority: ah_domain_types::SessionPriority::default(),
+                origin_front_end: Default::default(),
+                description: None,
+                name: None,
+                manager: None,
+            })
+            .await;
+            let tenant = TenantContext::default();
+            let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+            let row = store.get(run_id).await.unwrap().unwrap();
+            let cfg: serde_json::Value =
+                serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+            assert_eq!(cfg["workspace"]["snapshotProvider"], "zfs", "{cfg}");
+            assert_eq!(
+                cfg["workspace"]["continuousSnapshots"].as_str(),
+                expected,
+                "{run_id}: {cfg}"
+            );
+            // The REST server, reading the row as after a restart, takes no
+            // per-event snapshots of a launch's session, even one recorded
+            // `on`: the launch's own hook takes them.
+            use ah_rest_server::models::SessionStore as _;
+            let server = ah_rest_server::models::DatabaseSessionStore::new(std::sync::Arc::new(
+                ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                    .await
+                    .unwrap(),
+            ));
+            let internal = server.get_session(run_id).await.unwrap().expect("the server reads it");
+            assert_eq!(
+                internal.session.workspace.continuous_snapshots_on(),
+                expected == Some("on"),
+                "{run_id}: vacuity, the server reads the recorded opt-in"
+            );
+            assert_eq!(
+                ah_rest_server::auto_snapshot::session_snapshot_provider(
+                    &internal.session,
+                    internal.creator()
+                ),
+                None,
+                "{run_id}: no server snapshots of a --branch launch's session"
+            );
+        }
+    }
+
+    /// The transport a launch records for its AgentHarborFS workspace: what
+    /// `ah branch create` took, as its cleanup token says (interpose; the
+    /// kernel transport's mount, which is FUSE, FUSE-T on macOS and WinFsp on
+    /// Windows; an FSKit session's opaque id on macOS), else the launch's own
+    /// selector, else the platform's default. Every case names one.
+    #[test]
+    fn an_agentharborfs_cleanup_token_names_the_transport_recorded() {
+        use crate::tui::FsSnapshotsType::{
+            AgentHarborFs, AgentHarborFsFskit, AgentHarborFsFuse, AgentHarborFsInterpose, Auto,
+        };
+        let fuse_token = "agentharborfs:fuse:53b996fc00000002:/run/user/1000/agentharborfs:dev";
+        let fskit_token = "01HVZ6K9T1N8S6M3V3Q3F0X5B7";
+        let cases = [
+            // (selector, token, os, transport)
+            (AgentHarborFs, fuse_token, "linux", "fuse"),
+            (AgentHarborFs, fuse_token, "macos", "fuse"),
+            (AgentHarborFs, fuse_token, "windows", "winfsp"),
+            (AgentHarborFsFskit, fuse_token, "macos", "fuse"),
+            (
+                AgentHarborFs,
+                "agentharborfs:interpose:agentharborfs-session:abc",
+                "linux",
+                "interpose",
+            ),
+            (
+                AgentHarborFs,
+                "agentharborfs:interpose:agentharborfs-session:abc",
+                "macos",
+                "interpose",
+            ),
+            (
+                AgentHarborFs,
+                "agentharborfs:interpose-direct:C:\\repo",
+                "windows",
+                "interpose",
+            ),
+            // FSKit: its session's token is an opaque id, which on macOS no
+            // other transport uses.
+            (AgentHarborFs, fskit_token, "macos", "fskit"),
+            (AgentHarborFsFskit, fskit_token, "macos", "fskit"),
+            (Auto, fskit_token, "macos", "fskit"),
+            // No token handed back: the launch's selector, then the platform.
+            (AgentHarborFsFskit, "", "macos", "fskit"),
+            (AgentHarborFsInterpose, "", "linux", "interpose"),
+            (AgentHarborFsFuse, "", "macos", "fuse"),
+            (AgentHarborFsFuse, "", "windows", "winfsp"),
+            (AgentHarborFs, "", "macos", "fskit"),
+            (AgentHarborFs, "", "windows", "winfsp"),
+            (AgentHarborFs, "", "linux", "fuse"),
+            (Auto, "", "linux", "fuse"),
+        ];
+        for (selector, token, os, expected) in cases {
+            assert_eq!(
+                agentharborfs_transport(selector, token, os),
+                expected,
+                "{selector:?} {token:?} on {os}"
+            );
+        }
+    }
+
+    /// On Linux a kernel-transport (FUSE) AgentHarborFS branch is bound over
+    /// the source path; an interpose branch, and every transport off Linux
+    /// (FUSE-T on macOS included), runs in its branch directory.
+    #[test]
+    fn only_a_linux_kernel_transport_agentharborfs_branch_is_bound_over_the_source() {
+        let cases = [
+            // (transport, os, bound)
+            ("fuse", "linux", true),
+            ("interpose", "linux", false),
+            ("fuse", "macos", false),
+            ("fskit", "macos", false),
+            ("interpose", "macos", false),
+            ("winfsp", "windows", false),
+            ("interpose", "windows", false),
+        ];
+        for (transport, os, bound) in cases {
+            assert_eq!(
+                agentharborfs_branch_is_bound_over_source(transport, os),
+                bound,
+                "{transport} on {os}"
+            );
+        }
+        // What a Linux launch derives from its branch's cleanup token.
+        use crate::tui::FsSnapshotsType::{AgentHarborFs, AgentHarborFsInterpose};
+        let fuse_token = "agentharborfs:fuse:53b996fc00000002:/run/user/1000/agentharborfs:dev";
+        let interpose_token = "agentharborfs:interpose:agentharborfs-session:abc";
+        assert!(agentharborfs_branch_is_bound_over_source(
+            agentharborfs_transport(AgentHarborFs, fuse_token, "linux"),
+            "linux"
+        ));
+        assert!(!agentharborfs_branch_is_bound_over_source(
+            agentharborfs_transport(AgentHarborFsInterpose, interpose_token, "linux"),
+            "linux"
+        ));
+    }
+
+    /// The opt-in already on a row's workspace record stands: a launcher's
+    /// record keeps it (the REST server's `on` for a session it created,
+    /// whose agent is launched `--continuous-snapshots off`), and writes its
+    /// own decision only where the record has none.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_keeps_the_opt_in_already_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-keeps-opt-in";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("keeps opt-in", dir.path(), AgentSoftware::Acp, &[]).await;
+        let read = || async {
+            let tenant = TenantContext::default();
+            let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+            let row = store.get(run_id).await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(row.runtime_config.as_deref().unwrap())
+                .unwrap()["workspace"]
+                .clone()
+        };
+        // No record yet: the launcher's decision is written.
+        runs.record_workspace(&WorkspaceRecord {
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::On),
+            ..WorkspaceRecord::new("zfs", "/w/repo")
+        })
+        .await;
+        assert_eq!(read().await["continuousSnapshots"], "on");
+        // A later record with another decision, or none, keeps it.
+        for later in [Some(ah_rest_api_contract::ContinuousSnapshots::Off), None] {
+            runs.record_workspace(&WorkspaceRecord {
+                continuous_snapshots: later,
+                ..WorkspaceRecord::new("agentharborfs", "/w/branch")
+            })
+            .await;
+            let workspace = read().await;
+            assert_eq!(
+                workspace["continuousSnapshots"], "on",
+                "{later:?}: {workspace}"
+            );
+            assert_eq!(workspace["mountPath"], "/w/branch", "the rest is rewritten");
+        }
     }
 
     /// A seeded parent's affinity: bound to `work`, with a repository in its
@@ -2945,6 +3758,56 @@ mod tests {
         let kept = store.account_affinity(run_id).await.unwrap().unwrap();
         assert_eq!(kept.associated_account.as_deref(), Some("personal"));
         assert!(kept.history_exposed_repositories.is_empty(), "{kept:?}");
+    }
+
+    /// FM2 Spec Changes record 23 (`specs/Credentials-Management.md`, "What
+    /// the record holds, and how it grows"): a seeded session records the
+    /// workspace facts of its own launch and inherits its parent's exposure
+    /// set, not its parent's facts, whichever of the two writes reaches its
+    /// row first (the seed's inherited affinity, or the launch's facts).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_seeded_session_records_its_own_workspace_facts_and_inherits_the_parents_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let tenant = TenantContext::default();
+        let mut parent = seed_parent_affinity();
+        parent.workspace_facts = Some(ah_domain_types::WorkspaceFacts {
+            repositories: vec!["repo-a".to_string(), "repo-parked".to_string()],
+            view_is_subset: true,
+        });
+        let own = ah_domain_types::WorkspaceFacts {
+            repositories: vec!["repo-b".to_string()],
+            view_is_subset: false,
+        };
+        for (run_id, launch_first) in [("seed-then-launch", false), ("launch-then-seed", true)] {
+            let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+            runs.register_run("seed test", dir.path(), AgentSoftware::Codex, &[]).await;
+            let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+            if launch_first {
+                assert!(store.record_workspace_facts(run_id, &own).await.unwrap());
+            }
+            let affinity = crate::session_seed::seed_affinity(&parent, 42);
+            assert_eq!(
+                affinity.workspace_facts, None,
+                "{run_id}: the parent's are not inherited"
+            );
+            runs.record_seed(&seed_record("parent-facts"), Some(affinity)).await;
+            if !launch_first {
+                assert!(store.record_workspace_facts(run_id, &own).await.unwrap());
+            }
+            let row = store.account_affinity(run_id).await.unwrap().unwrap();
+            assert_eq!(
+                row.workspace_facts,
+                Some(own.clone()),
+                "{run_id}: its own launch's facts"
+            );
+            assert_eq!(
+                row.history_exposed_repositories,
+                vec!["repo-a".to_string()],
+                "{run_id}: the parent's exposure set"
+            );
+        }
     }
 
     #[test]
@@ -3111,6 +3974,7 @@ mod tests {
             prompt: "in-place launch in a large workspace".to_string(),
             workspace_path: &workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
@@ -3231,6 +4095,7 @@ mod tests {
             prompt: "stopped in-place launch".to_string(),
             workspace_path: &workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
@@ -3333,6 +4198,7 @@ mod tests {
             prompt: "in-place launch".to_string(),
             workspace_path: &workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
@@ -3719,7 +4585,7 @@ mod tests {
     ///
     /// 1. One child's exit moves one row. A surviving batch fails here,
     ///    because it would move both.
-    /// 2. The moved row is terminal by the vocabulary `ah agent monitor`
+    /// 2. The moved row is terminal by the vocabulary `ah agent notifications`
     ///    exits on, and carries no outcome. Both halves matter: terminal so a
     ///    reader leaves, outcome-free so nothing reads a verdict out of it.
     /// 3. Release adds the verdict, and does not touch the sibling.
@@ -3981,6 +4847,7 @@ mod tests {
             prompt: "say something".to_string(),
             workspace_path: workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
@@ -4160,6 +5027,66 @@ mod daemon_wait_tests {
         assert_eq!(outcome, Some(7));
     }
 
+    /// `AH_DAEMON_DISCOVERY_TIMEOUT` set: a harness that records the daemon
+    /// raised every wait for it, the launch's included (the launch's fixed
+    /// 30 s sent a recorded daemon's launch on without it, and the launch
+    /// then opened the daemon's database itself). Unset or blank: 30 s.
+    #[test]
+    fn the_launch_daemon_wait_honours_the_discovery_timeout_when_it_is_set() {
+        let discovery = || Duration::from_secs(7200);
+        assert_eq!(
+            super::launch_daemon_wait_from(None, discovery),
+            super::LAUNCH_DAEMON_WAIT
+        );
+        assert_eq!(
+            super::launch_daemon_wait_from(Some(" "), discovery),
+            super::LAUNCH_DAEMON_WAIT
+        );
+        assert_eq!(
+            super::launch_daemon_wait_from(Some("2h"), discovery),
+            Duration::from_secs(7200)
+        );
+    }
+
+    /// The expiry message states what was observed (the bound, the daemon's
+    /// pid and PID file, the readiness probe's last error) and guesses no
+    /// cause: "daemon.sqlite is write-locked" was printed whatever the daemon
+    /// was doing.
+    #[test]
+    fn the_launch_daemon_wait_expiry_states_only_what_was_observed() {
+        let pid_file = std::path::Path::new("/run/ah/server.pid");
+        let text = super::launch_daemon_wait_expired_text(
+            "starting the local daemon",
+            Duration::from_secs(1800),
+            pid_file,
+            Some(4242),
+            Some("probing local daemon health readiness: operation timed out"),
+        );
+        assert!(!text.contains("write-locked"), "{text}");
+        assert!(!text.contains("probably"), "{text}");
+        for observed in [
+            "starting the local daemon",
+            "1800 s",
+            "pid 4242",
+            "/run/ah/server.pid",
+            "operation timed out",
+            "AH_DAEMON_DISCOVERY_TIMEOUT",
+        ] {
+            assert!(text.contains(observed), "missing {observed:?}: {text}");
+        }
+        let text = super::launch_daemon_wait_expired_text(
+            "starting the local daemon",
+            Duration::from_secs(30),
+            pid_file,
+            None,
+            None,
+        );
+        assert!(
+            text.contains("no PID file") && text.contains("30 s"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn the_launch_waits_for_the_daemon_far_less_than_the_discovery_timeout() {
         assert!(super::LAUNCH_DAEMON_WAIT < Duration::from_secs(120));
@@ -4222,5 +5149,29 @@ mod routing_tests {
         assert!(runs.db.get().is_some());
         runs.register_run("direct", dir.path(), AgentSoftware::Acp, &[]).await;
         assert_eq!(runs.run_status().await.as_deref(), Some("running"));
+    }
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock but does not perform the session writes (here it has no
+    /// control socket), neither [`RunSessions::open`] nor a routed handle's
+    /// write falls back to opening the daemon's database: the run goes on
+    /// without its row, as the refusal says.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_no_write_falls_back_to_opening_a_running_daemons_database() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        assert!(
+            RunSessions::open("run-refused").await.is_none(),
+            "no handle when only the direct path is left"
+        );
+        daemon.assert_untouched("RunSessions::open");
+
+        let route = SessionWriteRoute::for_database(daemon.database());
+        let runs = RunSessions::with_parts(None, daemon.database(), "run-routed", Some(route));
+        let workspace = tempfile::tempdir().expect("workspace");
+        runs.register_run("refused", workspace.path(), AgentSoftware::Acp, &[]).await;
+        daemon.assert_untouched("RunSessions::register_run on a routed handle");
+        assert!(runs.db.get().is_none(), "no fallback pool was opened");
     }
 }

@@ -43,7 +43,7 @@ import {
   type SeriesPoint,
 } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
 import { intersectSpans, spanHours } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
-import { aboutSessionHours } from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
+import { sessionHoursPerNightLabel } from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
 import { sampleSeries } from '@agent-harbor/webui-shared/lib/fleet-summary/activity-buffer';
 import { formatRate } from '@agent-harbor/webui-shared/lib/fleet-summary/burn-grade';
 import { fmtLoad } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
@@ -78,6 +78,7 @@ import {
   fmtSessions,
   lossSeries,
   operatorSupply,
+  readyWorkProxy,
   sessionHours,
   type BalancePool,
   type BalanceSample,
@@ -90,30 +91,30 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
+import { currentLocalizer, format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import { ResponseIcon, burnGlyph } from './FleetPulseStrip';
 import type { ActivitySpan, FleetPulseVM, Indicator } from './fleet-pulse-vm';
 
 /** What each capacity measures, in one line (the user-facing names: You, Inference, Machines, Ready work). */
-const FACTOR_BLURB: Record<Factor, string> = {
-  operator: 'The sessions you can keep answered over the next 5 hours.',
-  inference: "The sessions your accounts' quota can sustain over the next 5 hours.",
-  compute: 'Room on your machines for more sessions (CPU, memory, slots).',
-  backlog: 'Sessions running plus milestones and issues ready to start.',
+const FACTOR_BLURB: Record<Factor, Msg> = {
+  operator: t`The sessions you can keep answered over the next 5 hours.`,
+  inference: t`The sessions your accounts' quota can sustain over the next 5 hours.`,
+  compute: t`Room on your machines for more sessions (CPU, memory, slots).`,
+  backlog: t`Sessions running plus milestones and issues ready to start.`,
 };
 
 const LABEL = 'text-[11px] font-semibold uppercase tracking-wide text-secondary';
 
-/** A sentence continued after a colon: "…: the server does not measure …". */
-const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
-
 /**
- * A node's disclosure chevron: points right while closed and turns down
- * while open. A remedy, which goes somewhere, ends in an arrow instead.
+ * A node's disclosure chevron: points to the line end while closed (right,
+ * mirrored in an RTL layout) and turns down while open. A
+ * remedy, which goes somewhere, ends in an arrow instead.
  */
 function Chevron(props: { open: boolean; class?: string }): JSX.Element {
   return (
     <svg
-      class={`inline-block h-3 w-3 flex-none transition-transform duration-fast ${props.open ? 'rotate-90' : ''} ${props.class ?? 'text-secondary'}`}
+      class={`inline-block h-3 w-3 flex-none transition-transform duration-fast rtl:-scale-x-100 ${props.open ? 'rotate-90 rtl:-rotate-90' : ''} ${props.class ?? 'text-secondary'}`}
       viewBox="0 0 12 12"
       fill="none"
       stroke="currentColor"
@@ -141,15 +142,19 @@ function loadTone(load: number, overloaded = load > 1): string {
   return load > CPU_TARGET ? 'text-status-warning-text' : '';
 }
 
-/** One clock in the dialog, 24-hour ("13:40"), like its durations ("20h", "1h24m"). */
-const clockTime = (t: number) =>
-  new Date(t).toLocaleTimeString(undefined, {
+/**
+ * One clock in the dialog, 24-hour ("13:40"), like its durations ("20h",
+ * "1h24m"), in the interface's locale (specs/Localization.md: never an
+ * ambient default the user did not choose).
+ */
+const clockTime = (time: number) =>
+  new Date(time).toLocaleTimeString(currentLocalizer().locale, {
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
   });
-const dayTime = (t: number) =>
-  new Date(t).toLocaleString(undefined, {
+const dayTime = (time: number) =>
+  new Date(time).toLocaleString(currentLocalizer().locale, {
     weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
@@ -185,7 +190,16 @@ export function Unavailable(props: {
             class="h-2.5 w-24 rounded-sm bg-surface-skeleton motion-safe:animate-pulse"
             aria-hidden="true"
           />
-          <span class="sr-only">Loading {props.what}</span>
+          <span class="sr-only">
+            {(() => {
+              const what = props.what;
+              return format(
+                t({
+                  comment: '{$what} names a fleet read, e.g. "Balance history"',
+                })`Loading ${what}`,
+              );
+            })()}
+          </span>
         </Match>
         <Match when={gap()}>
           <span class="flex items-center gap-1.5 text-xs font-medium text-secondary">
@@ -200,7 +214,15 @@ export function Unavailable(props: {
               <circle cx="8" cy="8" r="6.25" stroke-dasharray="2.5 2" />
               <path d="M8 5v3.5M8 11h.01" stroke-linecap="round" />
             </svg>
-            {props.what}: not reported
+            {(() => {
+              const what = props.what;
+              return format(
+                t({
+                  comment:
+                    '{$what} names a fleet read the server does not serve, e.g. "Balance history"',
+                })`${what}: not reported`,
+              );
+            })()}
           </span>
           <span class="text-[11px] text-muted" title={GAP_SOURCE[gap()!]}>
             {GAP_NEEDS[gap()!]}
@@ -208,7 +230,14 @@ export function Unavailable(props: {
         </Match>
         <Match when={props.feed.state === 'error'}>
           <span class="text-xs font-medium text-status-error-text">
-            {props.what}: could not be read
+            {(() => {
+              const what = props.what;
+              return format(
+                t({
+                  comment: '{$what} names a fleet read that failed, e.g. "Balance history"',
+                })`${what}: could not be read`,
+              );
+            })()}
           </span>
           <span class="text-[11px] text-muted">
             {props.feed.state === 'error' ? props.feed.message : ''}
@@ -245,28 +274,57 @@ export function wasteLines(
       const hours = (Date.parse(p.resets_at) - now) / 3_600_000;
       if (hours >= 0 && hours <= 24)
         out.push({
-          text: `${p.account}'s quota resets in ${fmtDuration(Math.max(1, Math.round(hours)) * 3600)}, ${hoursFmt(p.session_hours)} session-hours unused`,
+          text: (() => {
+            const account = p.account;
+            const duration = fmtDuration(Math.max(1, Math.round(hours)) * 3600);
+            const unused = hoursFmt(p.session_hours);
+            return format(
+              t({
+                comment:
+                  '{$account} is an account name, {$duration} a short duration ("3h"), {$unused} a decimal number of session-hours',
+              })`${account}'s quota resets in ${duration}, ${unused} session-hours unused`,
+            );
+          })(),
           executor: null,
         });
     } else if (p.idle_hours > 1) {
       out.push({
-        text: `${p.executor} (rented) idle ${fmtDuration(p.idle_hours * 3600)}`,
+        text: (() => {
+          const executor = p.executor;
+          const duration = fmtDuration(p.idle_hours * 3600);
+          return format(
+            t({
+              comment: '{$executor} is a machine name, {$duration} a short duration ("3h")',
+            })`${executor} (rented) idle ${duration}`,
+          );
+        })(),
         executor: p.executor,
       });
     }
   }
   const away = snapshot?.away_waste;
-  const night = (n: number) => `${aboutSessionHours(n)} session-hours a night`;
-  if (away?.compute != null)
+  if (away?.compute != null) {
+    const amount = sessionHoursPerNightLabel(away.compute);
     out.push({
-      text: `Machine capacity unused while you're away, ${night(away.compute)}`,
+      text: format(
+        t({
+          comment: 'amount: an approximate figure per night, e.g. "about 6 session-hours a night"',
+        })`Machine capacity unused while you're away, ${amount}`,
+      ),
       executor: null,
     });
-  if (away?.inference != null)
+  }
+  if (away?.inference != null) {
+    const amount = sessionHoursPerNightLabel(away.inference);
     out.push({
-      text: `Inference quota unused while you're away, ${night(away.inference)}`,
+      text: format(
+        t({
+          comment: 'amount: an approximate figure per night, e.g. "about 6 session-hours a night"',
+        })`Inference quota unused while you're away, ${amount}`,
+      ),
       executor: null,
     });
+  }
   return out;
 }
 
@@ -282,19 +340,44 @@ function cpuRows(vm: FleetPulseVM): ExecutorCpu[] | null {
 
 function cpuLabel(vm: FleetPulseVM): string {
   const c = vm.cpu();
-  return c
-    ? `Fleet CPU profile: ${c.online} machines sorted by load against the ideal ${Math.round(CPU_TARGET * 100)}%; ${c.overloaded} overloaded, ${c.underused} under-used`
-    : 'Fleet CPU not reported';
+  if (!c) return format(t`Fleet CPU not reported`);
+  const online = c.online;
+  const ideal = Math.round(CPU_TARGET * 100);
+  const overloaded = c.overloaded;
+  const underused = c.underused;
+  return format(
+    t({
+      comment:
+        'An accessible chart name; {$online}, {$overloaded} and {$underused} count machines, {$ideal} is a percentage',
+    })`Fleet CPU profile: ${online} machines sorted by load against the ideal ${ideal}%; ${overloaded} overloaded, ${underused} under-used`,
+  );
 }
 
 function cpuDetail(vm: FleetPulseVM): string {
   const c = vm.cpu();
-  if (!c) return vm.executorCpu().state === 'loading' ? 'Reading…' : 'Not reported yet';
+  if (!c)
+    return vm.executorCpu().state === 'loading' ? format(t`Reading…`) : format(t`Not reported yet`);
   const parts: string[] = [];
-  if (c.overloaded > 0) parts.push(`▲ ${c.overloaded} overloaded`);
-  if (c.underused > 0) parts.push(`${c.underused} under-used`);
-  if (c.offline > 0) parts.push(`${c.offline} offline (dotted, at the right)`);
-  return parts.length > 0 ? parts.join(' · ') : 'At the ideal';
+  const overloaded = c.overloaded;
+  const underused = c.underused;
+  const offline = c.offline;
+  if (overloaded > 0)
+    parts.push(
+      `▲ ${format(tn('{$overloaded} overloaded', '{$overloaded} overloaded', { overloaded }))}`,
+    );
+  if (underused > 0)
+    parts.push(format(tn('{$underused} under-used', '{$underused} under-used', { underused })));
+  if (offline > 0)
+    parts.push(
+      format(
+        tn(
+          '{$offline} offline (dotted, at the right)',
+          '{$offline} offline (dotted, at the right)',
+          { offline },
+        ),
+      ),
+    );
+  return parts.length > 0 ? parts.join(' · ') : format(t`At the ideal`);
 }
 
 /** A window switch, the one segmented control (`.segmented`) as a radio group. */
@@ -330,7 +413,7 @@ const DRILL_RANGES: readonly SummaryRange[] = ['1h', '24h', '7d'];
 function RangeSwitch(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <Segmented
-      label="Time range"
+      label={format(t`Time range`)}
       options={DRILL_RANGES}
       value={props.vm.range()}
       onChange={r => props.vm.setRange(r)}
@@ -365,10 +448,71 @@ function Plot(props: {
   );
 }
 
+/**
+ * The sentences that name a capacity as the bottleneck, whole per capacity
+ * (each language words "was the bottleneck" for its own subject).
+ */
+const BOTTLENECK_TEXT: Record<Factor, { shaded: Msg; band: Msg; lossTitle: Msg; lossBlurb: Msg }> =
+  {
+    operator: {
+      shaded: t`In sessions. Shaded: the hours the bottleneck was your answers.`,
+      band: t`The bottleneck: your answers`,
+      lossTitle: t`Unused while your answers were the bottleneck`,
+      lossBlurb: t`Sessions that could have run if your answers hadn't been the bottleneck.`,
+    },
+    inference: {
+      shaded: t`In sessions. Shaded: the hours the bottleneck was inference.`,
+      band: t`The bottleneck: inference`,
+      lossTitle: t`Unused while inference was the bottleneck`,
+      lossBlurb: t`Sessions that could have run if inference hadn't been the bottleneck.`,
+    },
+    compute: {
+      shaded: t`In sessions. Shaded: the hours the bottleneck was machines.`,
+      band: t`The bottleneck: machines`,
+      lossTitle: t`Unused while machines were the bottleneck`,
+      lossBlurb: t`Sessions that could have run if machines hadn't been the bottleneck.`,
+    },
+    backlog: {
+      shaded: t`In sessions. Shaded: the hours the bottleneck was ready work.`,
+      band: t`The bottleneck: ready work`,
+      lossTitle: t`Unused while ready work was the bottleneck`,
+      lossBlurb: t`Sessions that could have run if ready work hadn't been the bottleneck.`,
+    },
+  };
+
+/** "No sessions went unused because of <capacity> over <the range>." */
+function noLossText(factor: Factor, range: string): string {
+  switch (factor) {
+    case 'operator':
+      return format(
+        t({
+          comment: '{$range} is a span such as "the last 24 h"',
+        })`No sessions went unused because of your answers over ${range}.`,
+      );
+    case 'inference':
+      return format(
+        t({
+          comment: '{$range} is a span such as "the last 24 h"',
+        })`No sessions went unused because of inference over ${range}.`,
+      );
+    case 'compute':
+      return format(
+        t({
+          comment: '{$range} is a span such as "the last 24 h"',
+        })`No sessions went unused because of machines over ${range}.`,
+      );
+    case 'backlog':
+      return format(
+        t({
+          comment: '{$range} is a span such as "the last 24 h"',
+        })`No sessions went unused because of ready work over ${range}.`,
+      );
+  }
+}
+
 function SupplyPlot(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
   const vm = props.vm;
   const name = () => CAPACITY_NAME[props.factor];
-  const phrase = () => BOTTLENECK_PHRASE[props.factor];
   const data = createMemo(() => {
     const h = vm.history();
     if (h.state !== 'ready') return null;
@@ -384,21 +528,51 @@ function SupplyPlot(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
   });
   return (
     <Plot
-      title={`${name()}: capacity and throughput`}
-      blurb={`In sessions. Shaded: the hours the bottleneck was ${phrase()}.`}
+      title={(() => {
+        const capacity = name();
+        return format(
+          t({
+            comment: '{$capacity} is a capacity name: You, Inference, Machines or Ready work',
+          })`${capacity}: capacity and throughput`,
+        );
+      })()}
+      blurb={format(BOTTLENECK_TEXT[props.factor].shaded)}
       testId={`fleet-plot-${props.factor}-supply`}
     >
-      <Show when={data()} fallback={<Unavailable feed={vm.history()} what="Balance history" />}>
+      <Show
+        when={data()}
+        fallback={<Unavailable feed={vm.history()} what={format(t`Balance history`)} />}
+      >
         <TimeSeriesChart
-          title={`${name()}: capacity and throughput in sessions`}
+          title={(() => {
+            const capacity = name();
+            return format(
+              t({
+                comment: '{$capacity} is a capacity name: You, Inference, Machines or Ready work',
+              })`${capacity}: capacity and throughput in sessions`,
+            );
+          })()}
           series={[
-            { id: 'supply', label: `${name()} capacity`, points: data()!.supply, area: true },
-            { id: 'throughput', label: 'Throughput', points: data()!.throughput },
+            {
+              id: 'supply',
+              label: (() => {
+                const capacity = name();
+                return format(
+                  t({
+                    comment:
+                      'A chart series; {$capacity} is a capacity name: You, Inference, Machines or Ready work',
+                  })`${capacity} capacity`,
+                );
+              })(),
+              points: data()!.supply,
+              area: true,
+            },
+            { id: 'throughput', label: format(t`Throughput`), points: data()!.throughput },
           ]}
           span={vm.rangeSpan()}
           format={sessionsFmt}
           formatTime={timeFormat(vm.range())}
-          bands={{ label: `The bottleneck: ${phrase()}`, spans: data()!.bound }}
+          bands={{ label: format(BOTTLENECK_TEXT[props.factor].band), spans: data()!.bound }}
           testId={`fleet-chart-${props.factor}-supply`}
         />
       </Show>
@@ -411,18 +585,18 @@ function SupplyPlot(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
  * for the quantity ("unused") and one title for every capacity.
  */
 function lossText(factor: Factor): { title: string; blurb: string } {
-  const phrase = BOTTLENECK_PHRASE[factor];
   return {
-    title: `Unused while ${phrase} ${factor === 'backlog' || factor === 'inference' ? 'was' : 'were'} the bottleneck`,
-    blurb: `Sessions that could have run if ${phrase} hadn't been the bottleneck.`,
+    title: format(BOTTLENECK_TEXT[factor].lossTitle),
+    blurb: format(BOTTLENECK_TEXT[factor].lossBlurb),
   };
 }
 
-const RANGE_WORDS: Record<SummaryRange, string> = {
-  '1h': 'the last hour',
-  '24h': 'the last 24 h',
-  '7d': 'the last 7 days',
-  '30d': 'the last 30 days',
+/** A range as a phrase that continues a sentence ("over the last 24 h"). */
+const RANGE_WORDS: Record<SummaryRange, Msg> = {
+  '1h': t`the last hour`,
+  '24h': t`the last 24 h`,
+  '7d': t`the last 7 days`,
+  '30d': t`the last 30 days`,
 };
 
 function LossPlot(props: {
@@ -444,7 +618,16 @@ function LossPlot(props: {
     <Plot
       title={text().title}
       blurb={none() ? '' : text().blurb}
-      figure={data() ? `${hoursFmt(data()!.hours)} session-hours unused` : null}
+      figure={(() => {
+        const d = data();
+        if (!d) return null;
+        const hours = hoursFmt(d.hours);
+        return format(
+          t({
+            comment: '{$hours} is a decimal number of session-hours, e.g. "1.5"',
+          })`${hours} session-hours unused`,
+        );
+      })()}
       testId={`fleet-plot-${props.factor}-loss`}
     >
       <Show when={data()} fallback={<Unavailable feed={vm.history()} what={text().title} />}>
@@ -452,17 +635,24 @@ function LossPlot(props: {
           when={!none()}
           fallback={
             <p class="text-xs text-secondary" data-testid={`fleet-plot-${props.factor}-loss-none`}>
-              No sessions went unused because of {BOTTLENECK_PHRASE[props.factor]} over{' '}
-              {RANGE_WORDS[vm.range()]}.
+              {noLossText(props.factor, format(RANGE_WORDS[vm.range()]))}
             </p>
           }
         >
           <TimeSeriesChart
-            title={`${text().title}, sessions per sample`}
+            title={(() => {
+              const title = text().title;
+              return format(
+                t({
+                  comment:
+                    '{$title} is a chart title such as "Unused while machines were the bottleneck"',
+                })`${title}, sessions per sample`,
+              );
+            })()}
             series={[
               {
                 id: 'loss',
-                label: 'Sessions unused',
+                label: format(t`Sessions unused`),
                 points: data()!.points,
                 area: true,
                 step: true,
@@ -518,7 +708,7 @@ function Multiples(props: {
             <span class="min-w-0 truncate text-[11px] text-primary" title={row.name}>
               {row.name}
               <Show when={row.note}>
-                <span class="ml-1 text-muted">{row.note}</span>
+                <span class="ms-1 text-muted">{row.note}</span>
               </Show>
             </span>
             {/* Without lines the middle cell stays empty: values keep the right edge. */}
@@ -535,9 +725,7 @@ function Multiples(props: {
                 label={props.label(row.name, row.latest)}
               />
             </Show>
-            <span
-              class={`text-right text-[11px] tabular-nums ${row.latestClass || 'text-heading'}`}
-            >
+            <span class={`text-end text-[11px] tabular-nums ${row.latestClass || 'text-heading'}`}>
               {row.latest}
             </span>
           </li>
@@ -592,9 +780,18 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
         {
           name,
           points: x.load.map(p => ({ t: p.t, v: p.v === null ? null : p.v * 100 })),
-          latest: !online || load === null ? 'offline' : fmtLoad(load),
+          latest: !online || load === null ? format(t`offline`) : fmtLoad(load),
           latestClass: !online || load === null ? 'text-muted' : loadTone(load, now?.d.overloaded),
-          note: `${x.cores}c${x.ownership === 'owned' ? '' : ' · rented'}`,
+          note: (() => {
+            const cores = x.cores;
+            return x.ownership === 'owned'
+              ? format(t({ comment: 'A machine\'s core count, abbreviated: "16c"' })`${cores}c`)
+              : format(
+                  t({
+                    comment: 'A rented machine\'s core count, abbreviated: "16c · rented"',
+                  })`${cores}c · rented`,
+                );
+          })(),
         },
       ];
     });
@@ -604,7 +801,16 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
   const recordingNote = () => {
     const from = vm.recordedFrom();
     return from !== null && from > vm.span().from + 5 * 60_000
-      ? `Recorded since ${clockTime(from)}, when this page opened. ${GAP_NEEDS['activity-history']}`
+      ? (() => {
+          const time = clockTime(from);
+          const reason = GAP_NEEDS['activity-history'];
+          return format(
+            t({
+              comment:
+                '{$time} is a clock time ("13:40"); {$reason} a sentence on what the server lacks',
+            })`Recorded since ${time}, when this page opened. ${reason}`,
+          );
+        })()
       : null;
   };
   // In the same order as the CPU lists above (the CPU read's), the rest after them.
@@ -618,7 +824,7 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
         return {
           name: m.device,
           points: m.points,
-          latest: last === null ? 'offline' : String(last),
+          latest: last === null ? format(t`offline`) : String(last),
           latestClass: last === null ? 'text-muted' : '',
         };
       })
@@ -627,14 +833,18 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <>
       <Plot
-        title="CPU per machine now"
-        blurb="Most loaded at the left, offline dotted at the right; hover a point for its machine."
+        title={format(t`CPU per machine now`)}
+        blurb={format(
+          t`Most loaded at the left, offline dotted at the right; hover a point for its machine.`,
+        )}
         figure={cpuDetail(vm)}
         testId="fleet-plot-compute-profile"
       >
         <Show
           when={cpuRows(vm)}
-          fallback={<Unavailable feed={vm.executorCpu()} what="CPU per machine" height={96} />}
+          fallback={
+            <Unavailable feed={vm.executorCpu()} what={format(t`CPU per machine`)} height={96} />
+          }
         >
           <div class="grid grid-cols-[2.25rem_1fr] gap-x-1.5">
             <LoadAxis top={top()} />
@@ -651,42 +861,63 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
       </Plot>
       <SupplyPlot vm={vm} factor="compute" />
       <Plot
-        title="CPU per machine over time"
-        blurb={`Load on each machine's cores (busy share plus pressure), the most loaded first; the thin line is the ideal (${fmtLoad(CPU_TARGET)}).`}
+        title={format(t`CPU per machine over time`)}
+        blurb={(() => {
+          const ideal = fmtLoad(CPU_TARGET);
+          return format(
+            t({
+              comment: '{$ideal} is a CPU load percentage, e.g. "70%"',
+            })`Load on each machine's cores (busy share plus pressure), the most loaded first; the thin line is the ideal (${ideal}).`,
+          );
+        })()}
         testId="fleet-plot-compute-cpu"
       >
         <Show
           when={cpu()}
-          fallback={<Unavailable feed={vm.executorHistory()} what="CPU per machine over time" />}
+          fallback={
+            <Unavailable feed={vm.executorHistory()} what={format(t`CPU per machine over time`)} />
+          }
         >
           <Multiples
             rows={cpu()!}
             span={vm.rangeSpan()}
             reference={CPU_TARGET * 100}
             top={top() * 100}
-            label={(n, l) => `${n} CPU load, now ${l}`}
+            label={(name, value) =>
+              format(
+                t({
+                  comment: '{$name} is a machine or account name, {$value} its latest value',
+                })`${name} CPU load, now ${value}`,
+              )
+            }
             testId="fleet-cpu-multiples"
           />
         </Show>
       </Plot>
       <LossPlot vm={vm} factor="compute" />
       <Plot
-        title="Sessions per machine"
-        blurb="Working sessions on each machine, from the live activity stream."
+        title={format(t`Sessions per machine`)}
+        blurb={format(t`Working sessions on each machine, from the live activity stream.`)}
         testId="fleet-plot-compute-machines"
       >
         <Show
           when={perMachine().length > 0}
           fallback={
             <p class="text-[11px] text-muted">
-              No per-machine breakdown: this server reports one machine only.
+              {format(t`No per-machine breakdown: this server reports one machine only.`)}
             </p>
           }
         >
           <Multiples
             rows={perMachine()}
             span={vm.span()}
-            label={(n, l) => `${n} working sessions, now ${l}`}
+            label={(name, value) =>
+              format(
+                t({
+                  comment: '{$name} is a machine or account name, {$value} its latest value',
+                })`${name} working sessions, now ${value}`,
+              )
+            }
             testId="fleet-machine-multiples"
           />
         </Show>
@@ -721,21 +952,32 @@ function InferenceView(props: { vm: FleetPulseVM }): JSX.Element {
         factor="inference"
         bands={
           noUsable() && noUsable()!.spans.length > 0
-            ? { label: 'No usable account', spans: noUsable()!.spans, tone: 'error' as const }
+            ? {
+                label: format(t`No usable account`),
+                spans: noUsable()!.spans,
+                tone: 'error' as const,
+              }
             : null
         }
       />
       <Plot
-        title="Account windows"
-        blurb="Each account's limit window nearest its cap, in percent used."
-        figure={
-          noUsable() ? `${fmtDuration(noUsable()!.hours * 3600)} with no usable account` : null
-        }
+        title={format(t`Account windows`)}
+        blurb={format(t`Each account's limit window nearest its cap, in percent used.`)}
+        figure={(() => {
+          const n = noUsable();
+          if (!n) return null;
+          const duration = fmtDuration(n.hours * 3600);
+          return format(
+            t({
+              comment: '{$duration} is a short duration ("3h20m")',
+            })`${duration} with no usable account`,
+          );
+        })()}
         testId="fleet-plot-inference-accounts"
       >
         <Show
           when={accounts()}
-          fallback={<Unavailable feed={vm.accountHistory()} what="Account windows" />}
+          fallback={<Unavailable feed={vm.accountHistory()} what={format(t`Account windows`)} />}
         >
           <Multiples
             rows={accounts()!.map(a => {
@@ -749,7 +991,13 @@ function InferenceView(props: { vm: FleetPulseVM }): JSX.Element {
             })}
             span={vm.rangeSpan()}
             reference={100}
-            label={(n, l) => `${n} window used, now ${l}`}
+            label={(name, value) =>
+              format(
+                t({
+                  comment: '{$name} is a machine or account name, {$value} its latest value',
+                })`${name} window used, now ${value}`,
+              )
+            }
             testId="fleet-account-multiples"
           />
         </Show>
@@ -789,30 +1037,44 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
     <>
       <SupplyPlot vm={vm} factor="operator" />
       <Plot
-        title="Your answer time"
-        blurb="How long sessions waited for your answer, per hour; dashed, only while you were present."
+        title={format(t`Your answer time`)}
+        blurb={format(
+          t`How long sessions waited for your answer, per hour; dashed, only while you were present.`,
+        )}
         figure={(() => {
           const s = vm.responseStat();
-          return s ? `${s.kind === 'median' ? 'median' : 'longest wait now'} ${s.text}` : null;
+          if (!s) return null;
+          const duration = s.text;
+          return s.kind === 'median'
+            ? format(
+                t({
+                  comment: 'Your median answer time; {$duration} is short ("4m")',
+                })`median ${duration}`,
+              )
+            : format(
+                t({
+                  comment: 'The longest current wait; {$duration} is short ("12m")',
+                })`longest wait now ${duration}`,
+              );
         })()}
         testId="fleet-plot-operator-latency"
       >
         <Show
           when={op()}
-          fallback={<Unavailable feed={vm.operatorHistory()} what="Response latency" />}
+          fallback={<Unavailable feed={vm.operatorHistory()} what={format(t`Response latency`)} />}
         >
           <TimeSeriesChart
-            title="Your answer time, the median and the median while present, in minutes"
+            title={format(t`Your answer time, the median and the median while present, in minutes`)}
             series={[
               {
                 id: 'p50',
-                label: 'Median',
+                label: format(t`Median`),
                 points: op()!.p50.map(p => ({ t: p.t, v: p.v === null ? null : p.v / 60 })),
                 area: true,
               },
               {
                 id: 'present',
-                label: 'Median while present',
+                label: format(t`Median while present`),
                 // The brand colour dashed: told apart from the grey dashed target.
                 class: 'text-brand-primary',
                 dashed: true,
@@ -825,7 +1087,19 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
             tickSteps={ANSWER_TICK_MINUTES}
             reference={
               target()
-                ? { value: target()! / 60, label: `Target ${durationFmt(target()!)}`, dashed: true }
+                ? {
+                    value: target()! / 60,
+                    label: (() => {
+                      const duration = durationFmt(target()!);
+                      return format(
+                        t({
+                          comment:
+                            'A chart rule: the answer-time target; {$duration} is short ("5m")',
+                        })`Target ${duration}`,
+                      );
+                    })(),
+                    dashed: true,
+                  }
                 : null
             }
             testId="fleet-chart-operator-latency"
@@ -833,15 +1107,26 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
         </Show>
       </Plot>
       <Plot
-        title="Waiting for input"
-        blurb="Over the last hour, from the inbox as this page recorded it."
-        figure={vm.waitingOnYou() !== null ? `${vm.waitingOnYou()} waiting now` : null}
+        title={format(t`Waiting for input`)}
+        blurb={format(t`Over the last hour, from the inbox as this page recorded it.`)}
+        figure={(() => {
+          const count = vm.waitingOnYou();
+          return count !== null
+            ? format(tn('{$count} waiting now', '{$count} waiting now', { count }))
+            : null;
+        })()}
         testId="fleet-plot-operator-waiting"
       >
         <TimeSeriesChart
-          title="Sessions waiting for your input"
+          title={format(t`Sessions waiting for your input`)}
           series={[
-            { id: 'waiting', label: 'Waiting', points: vm.waitingSeries(), step: true, area: true },
+            {
+              id: 'waiting',
+              label: format(t`Waiting`),
+              points: vm.waitingSeries(),
+              step: true,
+              area: true,
+            },
           ]}
           span={vm.span()}
           format={sessionsFmt}
@@ -852,38 +1137,53 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
       </Plot>
       <LossPlot vm={vm} factor="operator" />
       <Plot
-        title="Who answered"
-        blurb={`Requests answered by you, by the fleet manager and automatically, over ${RANGE_WORDS[vm.range()]}.`}
+        title={format(t`Who answered`)}
+        blurb={(() => {
+          const range = format(RANGE_WORDS[vm.range()]);
+          return format(
+            t({
+              comment: '{$range} is a span such as "the last 24 h"',
+            })`Requests answered by you, by the fleet manager and automatically, over ${range}.`,
+          );
+        })()}
         testId="fleet-plot-operator-answered"
       >
         <Show
           when={op()}
-          fallback={<Unavailable feed={vm.operatorHistory()} what="Who answered" height={48} />}
+          fallback={
+            <Unavailable feed={vm.operatorHistory()} what={format(t`Who answered`)} height={48} />
+          }
         >
           <dl class="grid grid-cols-3 gap-2 text-xs" data-testid="fleet-operator-answered">
             <div class="rounded-md bg-surface-inset px-2 py-1.5">
-              <dt class="text-[11px] text-secondary">You</dt>
+              <dt class="text-[11px] text-secondary">
+                {format(t({ comment: 'Who answered: the operator' })`You`)}
+              </dt>
               <dd class="tabular-nums text-heading">{answeredTotal().operator}</dd>
             </div>
             <div class="rounded-md bg-surface-inset px-2 py-1.5">
-              <dt class="text-[11px] text-secondary">Fleet manager</dt>
+              <dt class="text-[11px] text-secondary">{format(t`Fleet manager`)}</dt>
               <dd class="tabular-nums text-heading">{answeredTotal().manager}</dd>
             </div>
             <div class="rounded-md bg-surface-inset px-2 py-1.5">
-              <dt class="text-[11px] text-secondary">Automatic</dt>
+              <dt class="text-[11px] text-secondary">
+                {format(t({ comment: 'Who answered: answered automatically' })`Automatic`)}
+              </dt>
               <dd class="tabular-nums text-heading">{answeredTotal().auto_answer}</dd>
             </div>
           </dl>
         </Show>
       </Plot>
       <Plot
-        title="Attention"
-        blurb="Your active minutes per hour by surface, from your own daemon. Only you see it."
+        title={format(t`Attention`)}
+        blurb={format(
+          t`Your active minutes per hour by surface, from your own daemon. Only you see it.`,
+        )}
         testId="fleet-plot-operator-attention"
       >
         <Unavailable
           feed={{ state: 'unavailable', gap: 'attention' }}
-          what="Attention"
+          what={format(t`Attention`)}
           height={48}
         />
       </Plot>
@@ -908,8 +1208,8 @@ function BacklogView(props: { vm: FleetPulseVM }): JSX.Element {
     <>
       <SupplyPlot vm={vm} factor="backlog" />
       <Plot
-        title="Ready and running work"
-        blurb="Milestones and issues ready to start, against the sessions running."
+        title={format(t`Ready and running work`)}
+        blurb={format(t`Milestones and issues ready to start, against the sessions running.`)}
         testId="fleet-plot-backlog-work"
       >
         <Show
@@ -921,23 +1221,28 @@ function BacklogView(props: { vm: FleetPulseVM }): JSX.Element {
                   ? { state: 'unavailable', gap: 'balance-history' }
                   : vm.history()
               }
-              what="Ready and running work"
+              what={format(t`Ready and running work`)}
             />
           }
         >
           <TimeSeriesChart
-            title="Ready and running work in sessions"
+            title={format(t`Ready and running work in sessions`)}
             series={[
               {
                 id: 'ready',
                 label: work()!.ready.every(p => p.v === 0)
-                  ? 'Ready: nothing over the range'
-                  : 'Ready',
+                  ? format(t`Ready: nothing over the range`)
+                  : format(t({ comment: 'A chart series: work ready to start' })`Ready`),
                 points: work()!.ready,
                 area: true,
                 step: true,
               },
-              { id: 'running', label: 'Running', points: work()!.running, step: true },
+              {
+                id: 'running',
+                label: format(t({ comment: 'A chart series: sessions running' })`Running`),
+                points: work()!.running,
+                step: true,
+              },
             ]}
             span={vm.rangeSpan()}
             format={sessionsFmt}
@@ -948,19 +1253,31 @@ function BacklogView(props: { vm: FleetPulseVM }): JSX.Element {
       </Plot>
       <LossPlot vm={vm} factor="backlog" />
       <Plot
-        title="Waiting on you"
-        blurb="Specs, plans, inbox items and issues waiting on your decision."
-        figure={vm.waitingOnYou() !== null ? `${vm.waitingOnYou()} in the inbox now` : null}
+        title={format(t`Waiting on you`)}
+        blurb={format(t`Specs, plans, inbox items and issues waiting on your decision.`)}
+        figure={(() => {
+          const count = vm.waitingOnYou();
+          return count !== null
+            ? format(tn('{$count} in the inbox now', '{$count} in the inbox now', { count }))
+            : null;
+        })()}
         testId="fleet-plot-backlog-waiting"
       >
         <Show
           when={work()}
-          fallback={<Unavailable feed={vm.history()} what="Waiting-on-you history" height={48} />}
+          fallback={
+            <Unavailable feed={vm.history()} what={format(t`Waiting-on-you history`)} height={48} />
+          }
         >
           <TimeSeriesChart
-            title="Work waiting on you"
+            title={format(t`Work waiting on you`)}
             series={[
-              { id: 'waiting', label: 'Waiting on you', points: work()!.waiting, step: true },
+              {
+                id: 'waiting',
+                label: format(t`Waiting on you`),
+                points: work()!.waiting,
+                step: true,
+              },
             ]}
             span={vm.rangeSpan()}
             format={sessionsFmt}
@@ -980,7 +1297,7 @@ const INDICATOR_RANGES: IndicatorRange[] = ['1h', '24h'];
 function IndicatorRangeSwitch(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <Segmented
-      label="Indicator window"
+      label={format(t`Indicator window`)}
       options={INDICATOR_RANGES}
       value={props.vm.indicatorRange()}
       onChange={r => props.vm.setIndicatorRange(r)}
@@ -1006,7 +1323,7 @@ function IndicatorPanel(props: {
     >
       <div class="flex items-baseline gap-3">
         <span class="text-xs text-primary">{props.figure}</span>
-        <span class="ml-auto">
+        <span class="ms-auto">
           <IndicatorRangeSwitch vm={props.vm} />
         </span>
       </div>
@@ -1066,9 +1383,22 @@ function IndicatorTile(props: {
           <h4 class="truncate text-[11px] font-semibold uppercase tracking-wide text-secondary">
             {props.title}
           </h4>
-          <span class="ml-auto">
-            <NodeToggle vm={props.vm} level={0} id={props.id} label={`${props.title} details`}>
-              Details
+          <span class="ms-auto">
+            <NodeToggle
+              vm={props.vm}
+              level={0}
+              id={props.id}
+              label={(() => {
+                const indicator = props.title;
+                return format(
+                  t({
+                    comment:
+                      'An indicator\'s Details button; {$indicator} is its name, e.g. "Sessions"',
+                  })`${indicator} details`,
+                );
+              })()}
+            >
+              {format(t({ comment: "A button that opens an indicator's details" })`Details`)}
             </NodeToggle>
           </span>
         </div>
@@ -1091,11 +1421,11 @@ function IndicatorTile(props: {
           class={`mt-0.5 flex h-3 items-center justify-between gap-1 text-[10px] leading-none text-muted ${props.pager ? '' : '@max-[380px]/indicators:hidden'}`}
         >
           <span class="@max-[380px]/indicators:invisible" aria-hidden="true">
-            −1h
+            {format(t({ comment: "The time axis's start: one hour ago" })`−1h`)}
           </span>
           {props.pager}
           <span class="@max-[380px]/indicators:invisible" aria-hidden="true">
-            now
+            {format(t({ comment: "The time axis's end: the present moment" })`now`)}
           </span>
         </div>
         {/* An empty chart has no lines to name: the row stays, for the tiles' one height, but empty. */}
@@ -1114,7 +1444,7 @@ function IndicatorTile(props: {
 /** A chart rule's swatch in a legend or an axis row: dashed for a target, solid for an ideal. */
 function RuleSwatch(props: { dashed?: boolean }): JSX.Element {
   return (
-    <svg class="mr-0.5 inline-block h-1.5 w-3 align-middle" viewBox="0 0 12 6" aria-hidden="true">
+    <svg class="me-0.5 inline-block h-1.5 w-3 align-middle" viewBox="0 0 12 6" aria-hidden="true">
       <line
         x1="0"
         x2="12"
@@ -1137,10 +1467,10 @@ function emptyChart(
   points: ReadonlyArray<{ t: number; v: number | null }>,
   unavailable: boolean,
 ): string | null {
-  if (unavailable) return 'not reported';
+  if (unavailable) return format(t`not reported`);
   const ts = points.filter(p => p.v !== null).map(p => p.t);
   const covered = ts.length ? Math.max(...ts) - Math.min(...ts) : 0;
-  return covered >= 120_000 ? null : 'collecting since this page opened';
+  return covered >= 120_000 ? null : format(t`collecting since this page opened`);
 }
 
 /**
@@ -1157,9 +1487,20 @@ function MachinesStatus(props: { online: number; total: number; long?: boolean }
       class={all() ? 'text-secondary' : 'text-status-error-text'}
       data-testid={props.long ? 'fleet-cpu-executors' : 'fleet-tile-cpu-machines-status'}
     >
-      {all()
-        ? `${props.total} machine${props.total === 1 ? '' : 's'}${props.long ? ', all online' : ' online'}`
-        : `${props.total - props.online} of ${props.total} machines offline`}
+      {(() => {
+        const total = props.total;
+        if (all())
+          return props.long
+            ? format(tn('{$total} machine, all online', '{$total} machines, all online', { total }))
+            : format(tn('{$total} machine online', '{$total} machines online', { total }));
+        const offline = props.total - props.online;
+        return format(
+          tn('{$offline} of {$total} machines offline', '{$offline} of {$total} machines offline', {
+            offline,
+            total,
+          }),
+        );
+      })()}
     </span>
   );
 }
@@ -1204,21 +1545,50 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
         <IndicatorTile
           vm={vm}
           id="sessions"
-          title="Sessions"
+          title={format(t`Sessions`)}
           value={
             <>
-              {vm.latest()?.activeAgents ?? '–'}
-              <span class="text-xs font-normal text-secondary"> working</span>
+              {vm.latest()?.activeAgents ?? '–'}{' '}
+              <span class="text-xs font-normal text-secondary">
+                {format(
+                  t({
+                    comment:
+                      'Follows the number of working sessions, in a smaller face: "12 working"',
+                  })`working`,
+                )}
+              </span>
             </>
           }
           detail={
             <>
-              <span class="text-status-waiting-text">{vm.waitingOnYou() ?? '–'} waiting</span>
+              <span class="text-status-waiting-text">
+                {(() => {
+                  const count = vm.waitingOnYou();
+                  return count === null
+                    ? format(t({ comment: 'The waiting count is not known' })`– waiting`)
+                    : format(tn('{$count} waiting', '{$count} waiting', { count }));
+                })()}
+              </span>
               <Show when={vm.responseStat()}>
                 {st => (
                   <>
                     {' · '}
-                    {st().kind === 'median' ? 'answer' : 'oldest'} {st().text}
+                    {(() => {
+                      const duration = st().text;
+                      return st().kind === 'median'
+                        ? format(
+                            t({
+                              comment:
+                                'Your median answer time, compact; {$duration} is short ("4m")',
+                            })`answer ${duration}`,
+                          )
+                        : format(
+                            t({
+                              comment:
+                                'The longest current wait, compact; {$duration} is short ("12m")',
+                            })`oldest ${duration}`,
+                          );
+                    })()}
                   </>
                 )}
               </Show>
@@ -1232,18 +1602,26 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
               span={vm.span()}
               step
               area
-              label="Working sessions and those waiting on you, the last hour, 5 minutes a step"
+              label={format(
+                t`Working sessions and those waiting on you, the last hour, 5 minutes a step`,
+              )}
               testId="fleet-tile-chart-sessions"
             />
           }
           empty={emptyChart(vm.sessionsSeries(), streamDown())}
           legend={
             <>
-              <LegendItem swatch={<LineSwatch />} name="working" title="Working sessions" />
+              <LegendItem
+                swatch={<LineSwatch />}
+                name={format(t({ comment: 'A chart legend entry: working sessions' })`working`)}
+                title={format(t`Working sessions`)}
+              />
               <LegendItem
                 swatch={<LineSwatch dash="3 2" class="text-status-waiting" />}
-                name="waiting"
-                title="Sessions waiting on you"
+                name={format(
+                  t({ comment: 'A chart legend entry: sessions waiting on you' })`waiting`,
+                )}
+                title={format(t`Sessions waiting on you`)}
               />
             </>
           }
@@ -1251,15 +1629,17 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
         <IndicatorTile
           vm={vm}
           id="burn"
-          title="Token burn"
+          title={format(t`Token burn`)}
           value={
             <>
-              {vm.burn()?.rateText ?? '–'}
-              <span class="text-xs font-normal text-secondary"> tok/s</span>
+              {vm.burn()?.rateText ?? '–'}{' '}
+              <span class="text-xs font-normal text-secondary">
+                {format(t({ comment: 'The unit tokens per second, abbreviated' })`tok/s`)}
+              </span>
             </>
           }
           detail={
-            <Show when={vm.burn()} fallback="rate and target not reported">
+            <Show when={vm.burn()} fallback={format(t`rate and target not reported`)}>
               {b => (
                 <>
                   <Show when={burnGlyph(b().position)}>
@@ -1267,7 +1647,14 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
                       {burnGlyph(b().position)}{' '}
                     </span>
                   </Show>
-                  {b().percent !== null ? `${b().percent}% of target` : b().detail}
+                  {(() => {
+                    const percent = b().percent;
+                    return percent !== null
+                      ? format(
+                          t({ comment: '{$percent} is a whole percentage' })`${percent}% of target`,
+                        )
+                      : b().detail;
+                  })()}
                 </>
               )}
             </Show>
@@ -1280,19 +1667,30 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
               reference={vm.burn()?.target ?? null}
               referenceDashed
               smooth
-              label="Tokens per second against the target, the last hour"
+              label={format(t`Tokens per second against the target, the last hour`)}
               testId="fleet-tile-chart-burn"
             />
           }
           empty={emptyChart(vm.burnSeries(), streamDown())}
           legend={
             <>
-              <LegendItem swatch={<LineSwatch />} name="tok/s" title="Tokens per second" />
+              <LegendItem
+                swatch={<LineSwatch />}
+                name={format(t({ comment: 'The unit tokens per second, abbreviated' })`tok/s`)}
+                title={format(t`Tokens per second`)}
+              />
               <Show when={(vm.burn()?.target ?? 0) > 0}>
                 <LegendItem
                   swatch={<RuleSwatch dashed />}
-                  name="target"
-                  title={`Target ${formatRate(vm.burn()!.target)} tok/s`}
+                  name={format(t({ comment: 'A chart legend entry: the target rate' })`target`)}
+                  title={(() => {
+                    const rate = formatRate(vm.burn()!.target);
+                    return format(
+                      t({
+                        comment: '{$rate} is a compact rate, e.g. "3.9k"',
+                      })`Target ${rate} tok/s`,
+                    );
+                  })()}
                 />
               </Show>
             </>
@@ -1301,7 +1699,7 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
         <IndicatorTile
           vm={vm}
           id="cpu"
-          title="Fleet CPU"
+          title={format(t`Fleet CPU`)}
           value={
             <>
               <span
@@ -1309,12 +1707,18 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
                 data-testid="fleet-tile-cpu-mean"
               >
                 {mean() === null ? '–' : fmtLoad(mean()!)}
+              </span>{' '}
+              <span class="text-xs font-normal text-secondary">
+                {format(
+                  t({
+                    comment: 'Follows the fleet\'s CPU load, in a smaller face: "62% average"',
+                  })`average`,
+                )}
               </span>
-              <span class="text-xs font-normal text-secondary"> average</span>
             </>
           }
           detail={
-            <Show when={counts()} fallback="machines not reported">
+            <Show when={counts()} fallback={format(t`machines not reported`)}>
               {n => <MachinesStatus online={n().online} total={n().total} />}
             </Show>
           }
@@ -1336,8 +1740,8 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
                     {l => (
                       <LegendItem
                         swatch={<LineSwatch width={l.width} opacity={l.opacity} dash={l.dash} />}
-                        name={l.short}
-                        title={`${l.name} load of the online machines${l.id === 'highest' ? '; upright ticks along the top where it is above this scale' : ''}`}
+                        name={format(l.short)}
+                        title={format(l.title)}
                       />
                     )}
                   </For>
@@ -1345,14 +1749,23 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
               >
                 <LegendItem
                   swatch={<span class="inline-block h-2 w-1.5 rounded-[1px] bg-brand-primary" />}
-                  name="machines"
-                  title="Each machine's load now, the most loaded at the left"
+                  name={format(
+                    t({ comment: 'A chart legend entry: one bar per machine' })`machines`,
+                  )}
+                  title={format(t`Each machine's load now, the most loaded at the left`)}
                 />
               </Show>
               <LegendItem
                 swatch={<RuleSwatch />}
-                name={`ideal ${fmtLoad(CPU_TARGET)}`}
-                title="The ideal load"
+                name={(() => {
+                  const ideal = fmtLoad(CPU_TARGET);
+                  return format(
+                    t({
+                      comment: 'A compact chart legend entry; {$ideal} is a CPU load percentage',
+                    })`ideal ${ideal}`,
+                  );
+                })()}
+                title={format(t`The ideal load`)}
               />
             </>
           }
@@ -1368,7 +1781,14 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
                   statusColours={false}
                   clipAbove
                   maxGapMs={vm.cpuMaxGapMs}
-                  label={`Fleet CPU load, the last hour: ${vm.cpuWords()}`}
+                  label={(() => {
+                    const words = vm.cpuWords();
+                    return format(
+                      t({
+                        comment: '{$words} describes the CPU loads in words',
+                      })`Fleet CPU load, the last hour: ${words}`,
+                    );
+                  })()}
                   testId="fleet-tile-chart-cpu"
                 />
               }
@@ -1377,7 +1797,15 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
                 <CpuBars
                   executors={rows()}
                   height={32}
-                  label={`Each machine's CPU now: ${cpuDetail(vm)}`}
+                  label={(() => {
+                    const detail = cpuDetail(vm);
+                    return format(
+                      t({
+                        comment:
+                          '{$detail} summarizes the machines, e.g. "2 overloaded · 1 offline"',
+                      })`Each machine's CPU now: ${detail}`,
+                    );
+                  })()}
                   testId="fleet-tile-cpu-machines"
                 />
               )}
@@ -1391,9 +1819,14 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
 
 /** "Since this page opened": the window's history is a gap, so the plot starts with the page. */
 function coverageNote(data: { coverage: string; gap: FleetGap | null }): string | null {
-  return data.coverage === 'since-open'
-    ? `Since this page opened.${data.gap ? ` ${GAP_NEEDS[data.gap]}` : ''}`
-    : null;
+  if (data.coverage !== 'since-open') return null;
+  if (!data.gap) return format(t`Since this page opened.`);
+  const reason = GAP_NEEDS[data.gap];
+  return format(
+    t({
+      comment: '{$reason} is a sentence on what the server does not keep yet',
+    })`Since this page opened. ${reason}`,
+  );
 }
 
 function SessionsPanel(props: { vm: FleetPulseVM }): JSX.Element {
@@ -1405,14 +1838,24 @@ function SessionsPanel(props: { vm: FleetPulseVM }): JSX.Element {
     <IndicatorPanel
       vm={vm}
       id="sessions"
-      title="Sessions"
+      title={format(t`Sessions`)}
       note={coverageNote(data())}
       figure={
         <>
-          {vm.latest()?.activeAgents ?? '–'} working
+          {(() => {
+            const count = vm.latest()?.activeAgents;
+            return count === undefined
+              ? format(t({ comment: 'The working count is not known' })`– working`)
+              : format(tn('{$count} working', '{$count} working', { count }));
+          })()}
           <Show when={vm.waitingOnYou() !== null}>
             {' · '}
-            <span class="text-status-waiting-text">{vm.waitingOnYou()} waiting on you</span>
+            <span class="text-status-waiting-text">
+              {(() => {
+                const count = vm.waitingOnYou() ?? 0;
+                return format(tn('{$count} waiting on you', '{$count} waiting on you', { count }));
+              })()}
+            </span>
           </Show>
           <Show when={vm.responseStat()}>
             {stat => (
@@ -1427,18 +1870,18 @@ function SessionsPanel(props: { vm: FleetPulseVM }): JSX.Element {
       }
     >
       <TimeSeriesChart
-        title="Working sessions and sessions waiting on you"
+        title={format(t`Working sessions and sessions waiting on you`)}
         series={[
           {
             id: 'working',
-            label: 'Working',
+            label: format(t({ comment: 'A chart series: working sessions' })`Working`),
             points: stepSeries(sampleSeries(data().samples, 'activeAgents', bucket()), step()),
             step: true,
             area: true,
           },
           {
             id: 'waiting',
-            label: 'Waiting on you',
+            label: format(t`Waiting on you`),
             points: stepSeries(sampleSeries(data().samples, 'waiting', bucket()), step()),
             step: true,
             dashed: true,
@@ -1463,7 +1906,7 @@ function BurnPanel(props: { vm: FleetPulseVM }): JSX.Element {
     <IndicatorPanel
       vm={vm}
       id="burn"
-      title="Token burn"
+      title={format(t`Token burn`)}
       note={coverageNote(data())}
       figure={
         <Show when={vm.burn()} fallback="–">
@@ -1474,18 +1917,27 @@ function BurnPanel(props: { vm: FleetPulseVM }): JSX.Element {
                   {burnGlyph(b().position)}{' '}
                 </span>
               </Show>
-              {b().rateText} tok/s · {b().detail}
+              {(() => {
+                const rate = b().rateText;
+                const detail = b().detail;
+                return format(
+                  t({
+                    comment:
+                      '{$rate} is a compact rate ("3.4k"), {$detail} how it compares with the target',
+                  })`${rate} tok/s · ${detail}`,
+                );
+              })()}
             </>
           )}
         </Show>
       }
     >
       <TimeSeriesChart
-        title="Tokens per second against the target"
+        title={format(t`Tokens per second against the target`)}
         series={[
           {
             id: 'burn',
-            label: 'Tokens per second',
+            label: format(t`Tokens per second`),
             points: sampleSeries(
               data().samples,
               'tokensPerSec',
@@ -1497,7 +1949,16 @@ function BurnPanel(props: { vm: FleetPulseVM }): JSX.Element {
         ]}
         reference={
           target() > 0
-            ? { value: target(), label: `Target ${formatRate(target())} tok/s`, dashed: true }
+            ? {
+                value: target(),
+                label: (() => {
+                  const rate = formatRate(target());
+                  return format(
+                    t({ comment: '{$rate} is a compact rate, e.g. "3.9k"' })`Target ${rate} tok/s`,
+                  );
+                })(),
+                dashed: true,
+              }
             : null
         }
         span={vm.indicatorSpan()}
@@ -1514,17 +1975,17 @@ function BurnPanel(props: { vm: FleetPulseVM }): JSX.Element {
 function LoadAxis(props: { top: number }): JSX.Element {
   return (
     <div
-      class="relative h-[96px] text-right text-[10px] tabular-nums text-secondary"
+      class="relative h-[96px] text-end text-[10px] tabular-nums text-secondary"
       aria-hidden="true"
     >
-      <span class="absolute right-0 top-0 -translate-y-1/3">{fmtLoad(props.top)}</span>
+      <span class="absolute end-0 top-0 -translate-y-1/3">{fmtLoad(props.top)}</span>
       <span
-        class="absolute right-0 -translate-y-1/2"
+        class="absolute end-0 -translate-y-1/2"
         style={{ top: `${(1 - CPU_TARGET / props.top) * 100}%` }}
       >
         {fmtLoad(CPU_TARGET)}
       </span>
-      <span class="absolute bottom-0 right-0 translate-y-1/3">0%</span>
+      <span class="absolute bottom-0 end-0 translate-y-1/3">0%</span>
     </div>
   );
 }
@@ -1544,9 +2005,33 @@ function cpuTop(highest: number): number {
  * line's colour.
  */
 const CPU_LINES = [
-  { id: 'average', name: 'Average', short: 'avg', width: 1.5, opacity: 1, dash: undefined },
-  { id: 'highest', name: 'Highest', short: 'high', width: 1, opacity: 0.55, dash: undefined },
-  { id: 'lowest', name: 'Lowest', short: 'low', width: 1, opacity: 0.55, dash: '2 2' },
+  {
+    id: 'average',
+    name: t({ comment: 'A CPU chart line: the average load' })`Average`,
+    short: t({ comment: 'A compact legend entry: the average load' })`avg`,
+    title: t`Average load of the online machines`,
+    width: 1.5,
+    opacity: 1,
+    dash: undefined,
+  },
+  {
+    id: 'highest',
+    name: t({ comment: 'A CPU chart line: the highest load' })`Highest`,
+    short: t({ comment: 'A compact legend entry: the highest load' })`high`,
+    title: t`Highest load of the online machines; upright ticks along the top where it is above this scale`,
+    width: 1,
+    opacity: 0.55,
+    dash: undefined,
+  },
+  {
+    id: 'lowest',
+    name: t({ comment: 'A CPU chart line: the lowest load' })`Lowest`,
+    short: t({ comment: 'A compact legend entry: the lowest load' })`low`,
+    title: t`Lowest load of the online machines`,
+    width: 1,
+    opacity: 0.55,
+    dash: '2 2',
+  },
 ] as const;
 
 /** A line's swatch in a legend: its colour class, weight, opacity and dash. */
@@ -1587,13 +2072,20 @@ function CpuLegend(): JSX.Element {
         {l => (
           <span class="inline-flex items-center gap-1" data-line={l.id}>
             <LineSwatch width={l.width} opacity={l.opacity} dash={l.dash} />
-            {l.name}
+            {format(l.name)}
           </span>
         )}
       </For>
       <span class="inline-flex items-center gap-1">
         <RuleSwatch />
-        Ideal {fmtLoad(CPU_TARGET)}
+        {(() => {
+          const ideal = fmtLoad(CPU_TARGET);
+          return format(
+            t({
+              comment: 'A chart legend entry; {$ideal} is a CPU load percentage',
+            })`Ideal ${ideal}`,
+          );
+        })()}
       </span>
     </p>
   );
@@ -1621,14 +2113,36 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
     <IndicatorPanel
       vm={vm}
       id="cpu"
-      title="Fleet CPU"
+      title={format(t`Fleet CPU`)}
       note={data().samples.length > 0 ? coverageNote(data()) : null}
       figure={
         <>
-          <Show when={now()?.mean != null} fallback="CPU –">
-            <span class={loadTone(now()!.mean!)}>{fmtLoad(now()!.mean!)} average</span> · highest{' '}
-            <span class={loadTone(now()!.max!)}>{fmtLoad(now()!.max!)}</span> · lowest{' '}
-            {fmtLoad(now()!.min!)}
+          <Show
+            when={now()?.mean != null}
+            fallback={format(t({ comment: 'The fleet CPU load is not known' })`CPU –`)}
+          >
+            <span class={loadTone(now()!.mean!)}>
+              {(() => {
+                const load = fmtLoad(now()!.mean!);
+                return format(
+                  t({
+                    comment: 'The fleet\'s average CPU load; {$load} is a percentage ("62%")',
+                  })`${load} average`,
+                );
+              })()}
+            </span>
+            {' · '}
+            {format(t({ comment: 'Precedes the highest CPU load: "highest 95%"' })`highest`)}{' '}
+            <span class={loadTone(now()!.max!)}>{fmtLoad(now()!.max!)}</span>
+            {' · '}
+            {(() => {
+              const load = fmtLoad(now()!.min!);
+              return format(
+                t({
+                  comment: 'The lowest CPU load; {$load} is a percentage ("12%")',
+                })`lowest ${load}`,
+              );
+            })()}
           </Show>
           <Show when={counts()}>
             {n => (
@@ -1644,7 +2158,9 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
       <Show when={vm.cpuView() === 'machines'}>
         <Show
           when={cpuRows(vm)}
-          fallback={<Unavailable feed={vm.executorCpu()} what="Each machine's CPU" height={96} />}
+          fallback={
+            <Unavailable feed={vm.executorCpu()} what={format(t`Each machine's CPU`)} height={96} />
+          }
         >
           {rows => (
             <div class="grid grid-cols-[2.25rem_1fr] gap-x-1.5">
@@ -1652,7 +2168,14 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
               <CpuBars
                 executors={rows()}
                 top={machinesTop()}
-                label={`Each machine's CPU now, the most loaded at the left: ${cpuDetail(vm)}`}
+                label={(() => {
+                  const detail = cpuDetail(vm);
+                  return format(
+                    t({
+                      comment: '{$detail} summarizes the machines, e.g. "2 overloaded · 1 offline"',
+                    })`Each machine's CPU now, the most loaded at the left: ${detail}`,
+                  );
+                })()}
                 testId="fleet-chart-cpu-machines"
               />
               <span />
@@ -1660,8 +2183,8 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
                 class="mt-0.5 flex justify-between text-[10px] text-secondary"
                 aria-hidden="true"
               >
-                <span>most loaded</span>
-                <span>least loaded, then offline</span>
+                <span>{format(t`most loaded`)}</span>
+                <span>{format(t`least loaded, then offline`)}</span>
               </div>
             </div>
           )}
@@ -1671,7 +2194,7 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
         when={vm.cpuView() === 'series' && data().samples.some(s => s.mean !== null)}
         fallback={
           <Show when={vm.cpuView() === 'series'}>
-            <Unavailable feed={vm.executorCpu()} what="Fleet CPU" height={96} />
+            <Unavailable feed={vm.executorCpu()} what={format(t`Fleet CPU`)} height={96} />
           </Show>
         }
       >
@@ -1688,7 +2211,14 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
               maxGapMs={
                 vm.indicatorRange() === '24h' ? 3 * INDICATOR_BUCKET_MS['24h'] : vm.cpuMaxGapMs
               }
-              label={`Fleet CPU load: ${vm.cpuWords()}`}
+              label={(() => {
+                const words = vm.cpuWords();
+                return format(
+                  t({
+                    comment: '{$words} describes the CPU loads in words',
+                  })`Fleet CPU load: ${words}`,
+                );
+              })()}
               testId="fleet-chart-cpu"
             />
           </div>
@@ -1700,13 +2230,13 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
           </div>
         </div>
         <table class="sr-only">
-          <caption>Fleet CPU load, the latest samples</caption>
+          <caption>{format(t`Fleet CPU load, the latest samples`)}</caption>
           <thead>
             <tr>
-              <th>Time</th>
-              <th>Average</th>
-              <th>Highest</th>
-              <th>Lowest</th>
+              <th>{format(t({ comment: 'A table column: when the sample was taken' })`Time`)}</th>
+              <th>{format(CPU_LINES[0].name)}</th>
+              <th>{format(CPU_LINES[1].name)}</th>
+              <th>{format(CPU_LINES[2].name)}</th>
             </tr>
           </thead>
           <tbody>
@@ -1738,7 +2268,7 @@ function RemedyRow(props: {
     <li>
       <button
         type="button"
-        class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs focus-ring disabled:cursor-default ${
+        class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-start text-xs focus-ring disabled:cursor-default ${
           props.first
             ? 'bg-brand-primary/15 font-medium text-heading hover:bg-brand-primary/25'
             : 'text-primary hover:bg-surface-hover'
@@ -1748,10 +2278,12 @@ function RemedyRow(props: {
         data-testid="fleet-remedy"
         data-kind={r().kind}
       >
-        <span class="min-w-0 flex-1 text-pretty">{r().summary}</span>
+        <span class="min-w-0 flex-1 text-pretty" dir="auto">
+          {r().summary}
+        </span>
         {/* A remedy goes somewhere: an arrow, never a node's disclosure chevron. */}
         <Show when={r().href}>
-          <span class="flex-none text-secondary" aria-hidden="true">
+          <span class="flex-none text-secondary rtl:-scale-x-100" aria-hidden="true">
             →
           </span>
         </Show>
@@ -1784,7 +2316,15 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
   };
   const reassurance = () => {
     const l = vm.practicalLimit();
-    return `The fleet is running close to what's practically possible: the manager already resolves ${Math.round((l.share ?? 0) * 100)}% of blocked sessions on its own, and you've been active ${fmtDuration(l.activeHours * 3600)} over ${SPAN_WORDS[vm.activitySpan()]}.`;
+    const share = Math.round((l.share ?? 0) * 100);
+    const active = fmtDuration(l.activeHours * 3600);
+    const span = format(SPAN_WORDS[vm.activitySpan()]);
+    return format(
+      t({
+        comment:
+          '{$share} is a whole percentage, {$active} a short duration ("20h"), {$span} a span such as "the last 7 days"',
+      })`The fleet is running close to what's practically possible: the manager already resolves ${share}% of blocked sessions on its own, and you've been active ${active} over ${span}.`,
+    );
   };
   return (
     <section class="space-y-2" data-testid="fleet-balance" data-state={vm.practicalLimit().state}>
@@ -1793,12 +2333,14 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
         fallback={
           <Show
             when={vm.balance().state !== 'loading'}
-            fallback={<p class="text-sm text-muted">Reading the balance…</p>}
+            fallback={<p class="text-sm text-muted">{format(t`Reading the balance…`)}</p>}
           >
             <p class="text-sm text-secondary" data-testid="fleet-balance-unavailable">
               {vm.balance().state === 'unavailable'
-                ? `The current bottleneck is not measured: ${lowerFirst(GAP_NEEDS.balance)}`
-                : 'The current bottleneck is not measured: the balance could not be read.'}
+                ? format(
+                    t`The current bottleneck is not measured: the server does not measure the four capacities yet.`,
+                  )
+                : format(t`The current bottleneck is not measured: the balance could not be read.`)}
             </p>
           </Show>
         }
@@ -1821,7 +2363,15 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
             {reassurance()}
           </p>
           <p class="text-xs text-secondary text-pretty" data-testid="fleet-headline-bottleneck">
-            {vm.headline()} That is expected at this level of autonomy.
+            {(() => {
+              const headline = vm.headline() ?? '';
+              return format(
+                t({
+                  comment:
+                    '{$headline} is the bottleneck sentence, e.g. "The current bottleneck is machines."',
+                })`${headline} That is expected at this level of autonomy.`,
+              );
+            })()}
           </p>
         </Show>
       </Show>
@@ -1849,14 +2399,14 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
                 </svg>
               </Show>
               {near()
-                ? 'Nothing to do: this is a healthy load.'
-                : 'No remedy would raise throughput now.'}
+                ? format(t`Nothing to do: this is a healthy load.`)
+                : format(t`No remedy would raise throughput now.`)}
             </p>
           </Match>
           <Match when={vm.remedies().state === 'ready'}>
             <Show when={state() === 'remedies-left'}>
               <h3 class={`${LABEL} mb-1`} data-testid="fleet-remedies-left">
-                What's left before the practical limit
+                {format(t`What's left before the practical limit`)}
               </h3>
             </Show>
             <ul class="space-y-1">
@@ -1866,14 +2416,14 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
             </ul>
           </Match>
           <Match when={true}>
-            <Unavailable feed={vm.remedies()} what="Remedies" height={40} />
+            <Unavailable feed={vm.remedies()} what={format(t`Remedies`)} height={40} />
           </Match>
         </Switch>
       </div>
       <Show when={release().length > 0}>
         {/* Its own block, a section's gap below the remedies or "Nothing to do". */}
         <div class="pt-2" data-testid="fleet-remedies-waste">
-          <h3 class={`${LABEL} mb-1`}>Going to waste</h3>
+          <h3 class={`${LABEL} mb-1`}>{format(t`Going to waste`)}</h3>
           <ul class="space-y-1">
             <For each={release()}>{r => <RemedyRow vm={vm} remedy={r} first={false} />}</For>
           </ul>
@@ -1887,27 +2437,59 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
 function proxy(vm: FleetPulseVM, f: Factor): string {
   switch (f) {
     case 'operator': {
-      const w = vm.waitingOnYou();
-      if (w === null) return 'the inbox is not read';
-      return w === 0
-        ? 'nothing waiting on you'
-        : `${w} waiting, the longest ${fmtDuration(vm.oldestWaitSeconds() ?? 0)}`;
+      const count = vm.waitingOnYou();
+      if (count === null) return format(t`the inbox is not read`);
+      if (count === 0) return format(t`nothing waiting on you`);
+      const duration = fmtDuration(vm.oldestWaitSeconds() ?? 0);
+      return format(
+        tn(
+          '{$count} waiting, the longest {$duration}',
+          '{$count} waiting, the longest {$duration}',
+          {
+            count,
+            duration,
+          },
+        ),
+      );
     }
     case 'inference': {
       const a = vm.accounts();
-      return a.state === 'ready'
-        ? `${a.value.usable} of ${a.value.total} accounts usable${a.value.atLimit ? `, ${a.value.atLimit} at a limit` : ''}${a.value.needsSignIn ? `, ${a.value.needsSignIn} signed out` : ''}`
-        : 'accounts not read';
+      if (a.state !== 'ready') return format(t`accounts not read`);
+      const total = a.value.total;
+      const usable = a.value.usable;
+      const atLimit = a.value.atLimit;
+      const signedOut = a.value.needsSignIn;
+      const parts = [
+        format(
+          tn('{$usable} of {$total} account usable', '{$usable} of {$total} accounts usable', {
+            total,
+            usable,
+          }),
+        ),
+      ];
+      if (atLimit)
+        parts.push(format(tn('{$atLimit} at a limit', '{$atLimit} at a limit', { atLimit })));
+      if (signedOut)
+        parts.push(format(tn('{$signedOut} signed out', '{$signedOut} signed out', { signedOut })));
+      return parts.join(', ');
     }
     case 'compute': {
       const n = vm.executorCounts();
-      return n ? `${n.online} of ${n.total} machines up` : 'machines not reported';
+      if (!n) return format(t`machines not reported`);
+      const total = n.total;
+      const online = n.online;
+      return format(
+        tn('{$online} of {$total} machine up', '{$online} of {$total} machines up', {
+          total,
+          online,
+        }),
+      );
     }
     case 'backlog': {
       const b = vm.balance();
       return b.state === 'ready'
-        ? `${b.value.fleet.work.ready} ready to start`
-        : 'ready work not reported';
+        ? readyWorkProxy(b.value.fleet.work.ready)
+        : format(t`ready work not reported`);
     }
   }
 }
@@ -1924,21 +2506,37 @@ function Capacities(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <section data-testid="fleet-capacities">
       <div class="flex items-baseline justify-between">
-        <h3 class={LABEL}>Capacity now</h3>
-        <span class="text-[10px] text-muted">sustainable sessions · trend over {vm.range()}</span>
+        <h3 class={LABEL}>{format(t`Capacity now`)}</h3>
+        <span class="text-[10px] text-muted">
+          {(() => {
+            const range = vm.range();
+            return format(
+              t({
+                comment: '{$range} is a compact span: "1h", "24h" or "7d"',
+              })`sustainable sessions · trend over ${range}`,
+            );
+          })()}
+        </span>
       </div>
       {/* The bars' key next to them, above the rows: an open drill-down never pushes it away. */}
       <Show when={vm.pool()}>
         {p => (
           <p class="mb-1 px-1.5 text-[11px] text-secondary" data-testid="fleet-capacity-key">
-            The rule is what runs ({fmtSessions(p().throughput)}); a bar past it is spare.
+            {(() => {
+              const throughput = fmtSessions(p().throughput);
+              return format(
+                t({
+                  comment: '{$throughput} is a number of sessions',
+                })`The rule is what runs (${throughput}); a bar past it is spare.`,
+              );
+            })()}
           </p>
         )}
       </Show>
       <div
         class={vm.pool() ? '' : 'mt-1.5'}
         role="list"
-        aria-label="You, inference, machines and ready work in sustainable sessions"
+        aria-label={format(t`You, inference, machines and ready work in sustainable sessions`)}
       >
         <For each={CAPACITY_ROWS}>
           {f => {
@@ -1949,11 +2547,35 @@ function Capacities(props: { vm: FleetPulseVM }): JSX.Element {
               <div role="listitem">
                 <button
                   type="button"
-                  class={`grid w-full grid-cols-[5rem_1fr_2.25rem_4.5rem_0.75rem] items-center gap-2 px-1.5 py-1 text-left ${nodeRowClass(open())}`}
+                  class={`grid w-full grid-cols-[5rem_1fr_2.25rem_4.5rem_0.75rem] items-center gap-2 px-1.5 py-1 text-start ${nodeRowClass(open())}`}
                   onClick={() => vm.toggleNode(1, `factor:${f}`)}
                   aria-expanded={open()}
                   data-node={`factor:${f}`}
-                  aria-label={`${CAPACITY_NAME[f]}: ${v() === null ? proxy(vm, f) : `${fmtSessions(v()!)} sessions`}${limiting() ? ', the bottleneck' : ''}. Show the details of ${CAPACITY_NAME[f]}`}
+                  aria-label={(() => {
+                    const capacity = CAPACITY_NAME[f];
+                    const sessions = v() === null ? '' : fmtSessions(v()!);
+                    const value =
+                      v() === null
+                        ? proxy(vm, f)
+                        : format(
+                            t({
+                              comment: '{$sessions} is a possibly decimal number of sessions',
+                            })`${sessions} sessions`,
+                          );
+                    return limiting()
+                      ? format(
+                          t({
+                            comment:
+                              '{$capacity} is a capacity name (You, Inference, Machines, Ready work), {$value} its value in words',
+                          })`${capacity}: ${value}, the bottleneck. Show the details of ${capacity}`,
+                        )
+                      : format(
+                          t({
+                            comment:
+                              '{$capacity} is a capacity name (You, Inference, Machines, Ready work), {$value} its value in words',
+                          })`${capacity}: ${value}. Show the details of ${capacity}`,
+                        );
+                  })()}
                   data-testid={`fleet-factor-${f}`}
                   data-binding={limiting() ? '' : undefined}
                 >
@@ -1972,17 +2594,19 @@ function Capacities(props: { vm: FleetPulseVM }): JSX.Element {
                       }
                     >
                       <span
-                        class={`absolute inset-y-0 left-0 rounded-sm ${limiting() ? 'bg-brand-primary' : 'bg-brand-primary/35'}`}
+                        class={`absolute inset-y-0 start-0 rounded-sm ${limiting() ? 'bg-brand-primary' : 'bg-brand-primary/35'}`}
                         style={{ width: `${(v()! / scale()) * 100}%` }}
                       />
                       <span
                         class="absolute -inset-y-0.5 w-px bg-text-heading"
-                        style={{ left: `${((vm.pool()?.throughput ?? 0) / scale()) * 100}%` }}
+                        style={{
+                          'inset-inline-start': `${((vm.pool()?.throughput ?? 0) / scale()) * 100}%`,
+                        }}
                         aria-hidden="true"
                       />
                     </Show>
                   </span>
-                  <span class="text-right text-xs font-semibold tabular-nums text-heading">
+                  <span class="text-end text-xs font-semibold tabular-nums text-heading">
                     {v() === null ? '' : fmtSessions(v()!)}
                   </span>
                   <span class="relative block h-3.5">
@@ -1995,7 +2619,16 @@ function Capacities(props: { vm: FleetPulseVM }): JSX.Element {
                             v: (s[f] as number | undefined) ?? null,
                           }))}
                           span={vm.rangeSpan()}
-                          label={`${CAPACITY_NAME[f]} over the last ${vm.range()}`}
+                          label={(() => {
+                            const capacity = CAPACITY_NAME[f];
+                            const range = vm.range();
+                            return format(
+                              t({
+                                comment:
+                                  '{$capacity} is a capacity name (You, Inference, Machines, Ready work), {$range} a compact span ("24h")',
+                              })`${capacity} over the last ${range}`,
+                            );
+                          })()}
                         />
                       )}
                     </Show>
@@ -2007,7 +2640,15 @@ function Capacities(props: { vm: FleetPulseVM }): JSX.Element {
                     vm={vm}
                     level={1}
                     id={`factor:${f}`}
-                    title={`${CAPACITY_NAME[f]} in detail`}
+                    title={(() => {
+                      const capacity = CAPACITY_NAME[f];
+                      return format(
+                        t({
+                          comment:
+                            '{$capacity} is a capacity name: You, Inference, Machines or Ready work',
+                        })`${capacity} in detail`,
+                      );
+                    })()}
                   >
                     <FactorDrill vm={vm} factor={f} />
                   </NodeArea>
@@ -2044,10 +2685,25 @@ function OtherPools(props: { vm: FleetPulseVM }): JSX.Element {
     <For each={pools()}>
       {p => (
         <p class="mt-1.5 px-1.5 text-xs text-primary text-pretty" data-testid="fleet-other-pool">
-          Sessions that need {p.label}: the bottleneck is {bottleneckNames(p.state)};{' '}
-          {fmtSessions(p.throughput)} can run,{' '}
-          {fmtSessions(p.throughput + (p.deficit_sessions ?? 0))} could without{' '}
-          {p.state.includes('+') ? 'them' : 'it'}.
+          {(() => {
+            const pool = p.label;
+            const bottleneck = bottleneckNames(p.state);
+            const running = fmtSessions(p.throughput);
+            const possible = fmtSessions(p.throughput + (p.deficit_sessions ?? 0));
+            return p.state.includes('+')
+              ? format(
+                  t({
+                    comment:
+                      '{$pool} is a pool such as "macOS"; {$bottleneck} names two or more capacities ("machines and inference"); {$running} and {$possible} count sessions',
+                  })`Sessions that need ${pool}: the bottleneck is ${bottleneck}; ${running} can run, ${possible} could without them.`,
+                )
+              : format(
+                  t({
+                    comment:
+                      '{$pool} is a pool such as "macOS"; {$bottleneck} names one capacity ("machines"); {$running} and {$possible} count sessions',
+                  })`Sessions that need ${pool}: the bottleneck is ${bottleneck}; ${running} can run, ${possible} could without it.`,
+                );
+          })()}
         </p>
       )}
     </For>
@@ -2064,14 +2720,18 @@ function Waste(props: { vm: FleetPulseVM }): JSX.Element {
   const lines = () => wasteLines(snapshot(), vm.now());
   return (
     <section data-testid="fleet-waste">
-      <h3 class={`${LABEL} mb-1`}>Going to waste</h3>
+      <h3 class={`${LABEL} mb-1`}>{format(t`Going to waste`)}</h3>
       <Show
         when={snapshot()}
-        fallback={<p class="text-xs text-muted">Not measured: {lowerFirst(GAP_NEEDS.balance)}</p>}
+        fallback={
+          <p class="text-xs text-muted">
+            {format(t`Not measured: the server does not measure the four capacities yet.`)}
+          </p>
+        }
       >
         <Show
           when={lines().length > 0}
-          fallback={<p class="text-xs text-secondary">Nothing is going to waste.</p>}
+          fallback={<p class="text-xs text-secondary">{format(t`Nothing is going to waste.`)}</p>}
         >
           <For each={lines()}>
             {line => (
@@ -2115,20 +2775,38 @@ function Changes(props: { vm: FleetPulseVM }): JSX.Element {
     return h.state === 'ready' ? h.value.samples : null;
   };
   const changes = createMemo(() => bottleneckChanges(samples() ?? []));
-  const words = (state: string) =>
-    state === 'balanced'
-      ? 'no bottleneck: balanced'
-      : `the bottleneck became ${bottleneckNames(state)}`;
+  const words = (state: string) => {
+    if (state === 'balanced') return format(t`no bottleneck: balanced`);
+    const bottleneck = bottleneckNames(state);
+    return format(
+      t({
+        comment: '{$bottleneck} names one or more capacities ("machines and inference")',
+      })`the bottleneck became ${bottleneck}`,
+    );
+  };
   return (
     <section data-testid="fleet-changes">
-      <p class="mb-1 text-[11px] text-secondary">Over the last {vm.range()}</p>
+      <p class="mb-1 text-[11px] text-secondary">
+        {(() => {
+          const range = vm.range();
+          return format(
+            t({
+              comment: '{$range} is a compact span: "1h", "24h" or "7d"',
+            })`Over the last ${range}`,
+          );
+        })()}
+      </p>
       <Show
         when={samples()}
-        fallback={<Unavailable feed={vm.history()} what="The bottleneck over time" height={40} />}
+        fallback={
+          <Unavailable feed={vm.history()} what={format(t`The bottleneck over time`)} height={40} />
+        }
       >
         <Show
           when={changes().length > 0}
-          fallback={<p class="text-xs text-secondary">The same bottleneck throughout.</p>}
+          fallback={
+            <p class="text-xs text-secondary">{format(t`The same bottleneck throughout.`)}</p>
+          }
         >
           <ul class="space-y-0.5">
             <For each={changes()}>
@@ -2156,20 +2834,20 @@ function Changes(props: { vm: FleetPulseVM }): JSX.Element {
  * the user's `ui.fleet.cpuView`.
  */
 function CpuViewPager(props: { vm: FleetPulseVM }): JSX.Element {
-  const views: Array<[FleetCpuView, string]> = [
-    ['series', 'Over time'],
-    ['machines', 'Each machine now'],
+  const views: Array<[FleetCpuView, Msg]> = [
+    ['series', t`Over time`],
+    ['machines', t`Each machine now`],
   ];
   return (
-    <div role="radiogroup" aria-label="Fleet CPU view" class="flex items-center gap-2">
+    <div role="radiogroup" aria-label={format(t`Fleet CPU view`)} class="flex items-center gap-2">
       <For each={views}>
         {([id, label]) => (
           <button
             type="button"
             role="radio"
             aria-checked={props.vm.cpuView() === id}
-            aria-label={label}
-            title={label}
+            aria-label={format(label)}
+            title={format(label)}
             class="relative flex h-3 w-3 items-center justify-center rounded-full before:absolute before:-inset-1.5 before:content-[''] focus-ring"
             onClick={() => props.vm.setCpuView(id)}
             data-testid={`fleet-cpu-view-${id}`}
@@ -2188,17 +2866,18 @@ function CpuViewPager(props: { vm: FleetPulseVM }): JSX.Element {
   );
 }
 
-const SURFACE_NAME: Record<string, string> = {
-  inbox: 'Inbox',
-  session: 'Sessions',
-  review: 'Review',
-  spec: 'Specs',
-  manager: 'Manager',
-  fleet: 'Fleet',
-  launcher: 'Launcher',
-  settings: 'Settings',
-  voice: 'Voice',
-  other: 'Other',
+/** The operator's surfaces (G8's `surface`), named as the app names them. */
+const SURFACE_NAME: Record<string, Msg> = {
+  inbox: t({ comment: 'An app surface' })`Inbox`,
+  session: t`Sessions`,
+  review: t({ comment: 'An app surface' })`Review`,
+  spec: t({ comment: 'An app surface' })`Specs`,
+  manager: t({ comment: 'An app surface: the fleet manager' })`Manager`,
+  fleet: t({ comment: 'An app surface' })`Fleet`,
+  launcher: t({ comment: 'An app surface' })`Launcher`,
+  settings: t({ comment: 'An app surface' })`Settings`,
+  voice: t({ comment: 'An app surface' })`Voice`,
+  other: t({ comment: 'An app surface: any other' })`Other`,
 };
 
 /** One lane of the activity: a label, a cell per bucket of the span, and a total at the right. */
@@ -2216,8 +2895,8 @@ function ActivityLane(props: {
       <span class="text-[11px] text-secondary">{props.label}</span>
       <div class={`flex h-3 ${props.cells.length > 40 ? '' : 'gap-px'}`} aria-hidden="true">
         <For each={props.cells}>
-          {t => {
-            const v = () => props.value(t);
+          {cell => {
+            const v = () => props.value(cell);
             return (
               <span
                 class={`h-full flex-1 ${props.cells.length > 40 ? '' : 'rounded-[2px]'} ${v() === null ? 'bg-transparent' : (props.tone ?? 'bg-brand-primary')}`}
@@ -2232,15 +2911,16 @@ function ActivityLane(props: {
           }}
         </For>
       </div>
-      <span class="text-right text-[11px] tabular-nums text-primary">{props.total}</span>
+      <span class="text-end text-[11px] tabular-nums text-primary">{props.total}</span>
     </div>
   );
 }
 
-const SPAN_WORDS: Record<ActivitySpan, string> = {
-  '24h': 'the last 24 h',
-  '7d': 'the last 7 days',
-  '30d': 'the last 30 days',
+/** A span as a phrase that continues a sentence ("over the last 7 days"). */
+const SPAN_WORDS: Record<ActivitySpan, Msg> = {
+  '24h': t`the last 24 h`,
+  '7d': t`the last 7 days`,
+  '30d': t`the last 30 days`,
 };
 /** Each span's cells: an hour over a day, two hours over a week, a day over a month. */
 const SPAN_CELL_MS: Record<ActivitySpan, number> = {
@@ -2269,20 +2949,47 @@ function useOperatorTotals(vm: FleetPulseVM) {
     attention: (start: number) => (att() ? sumAttention(att()!, start, to()) : null),
     answers: (start: number) => (responses() ? sumResponses(responses()!, start, to()) : null),
     median: () => {
-      const t = vm.responseTimes();
-      return t.state === 'ready' && t.value.median_seconds !== null
-        ? fmtDuration(t.value.median_seconds)
+      const times = vm.responseTimes();
+      return times.state === 'ready' && times.value.median_seconds !== null
+        ? fmtDuration(times.value.median_seconds)
         : null;
     },
     /** The median's line: "median 4m", or "no answers in the last 24h" when its window holds none. */
     medianLine: () => {
-      const t = vm.responseTimes();
-      if (t.state !== 'ready') return null;
-      return t.value.median_seconds !== null
-        ? `median ${fmtDuration(t.value.median_seconds)}`
-        : `no answers in the last ${fmtDuration(t.value.window_seconds)}`;
+      const times = vm.responseTimes();
+      if (times.state !== 'ready') return null;
+      if (times.value.median_seconds !== null) {
+        const duration = fmtDuration(times.value.median_seconds);
+        return format(
+          t({
+            comment: 'Your median answer time; {$duration} is short ("4m")',
+          })`median ${duration}`,
+        );
+      }
+      const window = fmtDuration(times.value.window_seconds);
+      return format(
+        t({ comment: '{$window} is a short duration ("24h")' })`no answers in the last ${window}`,
+      );
     },
   };
+}
+
+/** A count of typed or dictated characters, compact: "1.2k chars". */
+function charsText(characters: number): string {
+  const count = fmtCount(characters);
+  return format(
+    t({
+      comment: 'Characters typed or dictated; {$count} is a compact number ("1.2k")',
+    })`${count} chars`,
+  );
+}
+
+/** A count of words read, compact: "3.4k words". */
+function wordsText(wordsRead: number): string {
+  const count = fmtCount(wordsRead);
+  return format(
+    t({ comment: 'Words read; {$count} is a compact number ("3.4k")' })`${count} words`,
+  );
 }
 
 /** "Resolved without you": the answers the manager or an automatic answer gave, compact. */
@@ -2293,7 +3000,9 @@ function withoutYou(r: { answers: number; forYou: number } | null): string | nul
 /** Their share of all answered items: "42% of answers". */
 function withoutYouShare(r: { answers: number; forYou: number } | null): string | null {
   const all = r ? r.answers + r.forYou : 0;
-  return r && all ? `${Math.round((r.forYou / all) * 100)}% of answers` : null;
+  if (!r || !all) return null;
+  const percent = Math.round((r.forYou / all) * 100);
+  return format(t({ comment: '{$percent} is a whole percentage' })`${percent}% of answers`);
 }
 
 const ACTIVITY_SPANS: ActivitySpan[] = ['24h', '7d', '30d'];
@@ -2308,30 +3017,30 @@ const ACTIVITY_SPANS: ActivitySpan[] = ['24h', '7d', '30d'];
  */
 function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
-  const t = useOperatorTotals(vm);
+  const totals = useOperatorTotals(vm);
   const cellMs = () => SPAN_CELL_MS[vm.activitySpan()];
   const cells = createMemo(() => {
-    const end = Math.floor(t.to() / cellMs()) * cellMs();
+    const end = Math.floor(totals.to() / cellMs()) * cellMs();
     const n = Math.round(RANGE_MS[vm.activitySpan()] / cellMs());
     return Array.from({ length: n }, (_, i) => end - (n - 1 - i) * cellMs());
   });
   const inCell = (stepT: number, cell: number) => stepT >= cell && stepT < cell + cellMs();
   const active = (cell: number) => {
-    const a = t.att();
+    const a = totals.att();
     if (!a) return null;
     return a.steps
       .filter(s => inCell(s.t, cell))
       .reduce((n, s) => n + s.surfaces.reduce((m, x) => m + x.active_seconds, 0), 0);
   };
   const answersIn = (cell: number) => {
-    const r = t.responses();
+    const r = totals.responses();
     if (!r) return null;
     return r.by_responder.filter(b => inCell(b.t, cell)).reduce((n, b) => n + b.operator, 0);
   };
   const maxAnswers = createMemo(() => Math.max(1, ...cells().map(c => answersIn(c) ?? 0)));
   const surfaces = createMemo(() =>
-    t.att()
-      ? surfaceHours(t.att()!, t.from(), t.to())
+    totals.att()
+      ? surfaceHours(totals.att()!, totals.from(), totals.to())
           .slice(0, 3)
           .map(s => {
             const byCell = new Map<number, number>();
@@ -2346,7 +3055,7 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
   const maxSurface = createMemo(() =>
     Math.max(1, ...surfaces().flatMap(s => [...s.byCell.values()])),
   );
-  const spanTotals = createMemo(() => t.attention(t.from()));
+  const spanTotals = createMemo(() => totals.attention(totals.from()));
   const waiting = createMemo(() => {
     const d = vm.spanActivity();
     const samples = d.state === 'ready' ? d.value : vm.indicatorActivity().samples;
@@ -2356,14 +3065,14 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
       Math.min(cellMs(), 3_600_000),
     );
   });
-  const ticks = () => [t.from(), (t.from() + t.to()) / 2, t.to()];
+  const ticks = () => [totals.from(), (totals.from() + totals.to()) / 2, totals.to()];
   const tickLabel = (x: number) => (vm.activitySpan() === '24h' ? clockTime(x) : dayTime(x));
   return (
     <div class="space-y-3" data-testid="fleet-operator-activity">
       <div class="flex items-center justify-between">
-        <span class="text-[11px] text-secondary">{SPAN_WORDS[vm.activitySpan()]}</span>
+        <span class="text-[11px] text-secondary">{format(SPAN_WORDS[vm.activitySpan()])}</span>
         <Segmented
-          label="Activity span"
+          label={format(t`Activity span`)}
           options={ACTIVITY_SPANS}
           value={vm.activitySpan()}
           onChange={span => vm.setActivitySpan(span)}
@@ -2372,11 +3081,13 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
       </div>
       <div class="space-y-1">
         <Show
-          when={t.att()}
-          fallback={<Unavailable feed={vm.spanAttention()} what="Your activity" height={32} />}
+          when={totals.att()}
+          fallback={
+            <Unavailable feed={vm.spanAttention()} what={format(t`Your activity`)} height={32} />
+          }
         >
           <ActivityLane
-            label="Active"
+            label={format(t({ comment: 'An activity lane: when you were active' })`Active`)}
             cells={cells()}
             value={active}
             max={cellMs() / 1000}
@@ -2388,30 +3099,48 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
           class="grid grid-cols-[5.5rem_1fr_3rem] items-center gap-2"
           data-testid="fleet-activity-waiting"
         >
-          <span class="text-[11px] text-secondary">Waiting on you</span>
+          <span class="text-[11px] text-secondary">{format(t`Waiting on you`)}</span>
           <div class="relative h-5">
             <Sparkline
               class="absolute inset-0 h-full w-full text-status-waiting"
               points={waiting()}
-              span={{ from: t.from(), to: t.to() }}
+              span={{ from: totals.from(), to: totals.to() }}
               step
               area
-              label={`Sessions waiting on you over ${SPAN_WORDS[vm.activitySpan()]}`}
+              label={(() => {
+                const span = format(SPAN_WORDS[vm.activitySpan()]);
+                return format(
+                  t({
+                    comment: '{$span} is a span such as "the last 7 days"',
+                  })`Sessions waiting on you over ${span}`,
+                );
+              })()}
             />
           </div>
-          <span class="text-right text-[11px] tabular-nums text-primary">
-            {vm.waitingOnYou() ?? '–'} now
+          <span class="text-end text-[11px] tabular-nums text-primary">
+            {(() => {
+              const count = vm.waitingOnYou();
+              return count === null
+                ? format(t({ comment: 'The waiting count is not known' })`– now`)
+                : format(
+                    t({
+                      comment: 'The sessions waiting on you now; {$count} is a number',
+                    })`${count} now`,
+                  );
+            })()}
           </span>
         </div>
         <Show
-          when={t.responses()}
-          fallback={<Unavailable feed={vm.spanResponses()} what="Your answers" height={32} />}
+          when={totals.responses()}
+          fallback={
+            <Unavailable feed={vm.spanResponses()} what={format(t`Your answers`)} height={32} />
+          }
         >
           <div
             class="grid grid-cols-[5.5rem_1fr_3rem] items-center gap-2"
             data-testid="fleet-activity-answers"
           >
-            <span class="text-[11px] text-secondary">Your answers</span>
+            <span class="text-[11px] text-secondary">{format(t`Your answers`)}</span>
             <div class="flex h-4 items-end" aria-hidden="true">
               <For each={cells()}>
                 {c => (
@@ -2422,15 +3151,15 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
                 )}
               </For>
             </div>
-            <span class="text-right text-[11px] tabular-nums text-primary">
-              {t.answers(t.from())?.answers ?? 0}
+            <span class="text-end text-[11px] tabular-nums text-primary">
+              {totals.answers(totals.from())?.answers ?? 0}
             </span>
           </div>
         </Show>
         <For each={surfaces()}>
           {s => (
             <ActivityLane
-              label={SURFACE_NAME[s.surface] ?? s.surface}
+              label={SURFACE_NAME[s.surface] ? format(SURFACE_NAME[s.surface]!) : s.surface}
               cells={cells()}
               value={c => s.byCell.get(c) ?? 0}
               max={maxSurface()}
@@ -2465,60 +3194,62 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
  */
 function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
-  const t = useOperatorTotals(vm);
+  const totals = useOperatorTotals(vm);
   const today = () => vm.todayStart();
   const cells = createMemo(() => {
-    const aT = t.attention(today());
-    const aS = t.attention(t.from());
-    const rT = t.answers(today());
-    const rS = t.answers(t.from());
+    const aT = totals.attention(today());
+    const aS = totals.attention(totals.from());
+    const rT = totals.answers(today());
+    const rS = totals.answers(totals.from());
     const p = vm.policies();
     return [
       {
         id: 'active',
-        label: 'Active time',
+        label: format(t`Active time`),
         today: aT && fmtDuration(aT.activeSeconds),
         span: aS && fmtDuration(aS.activeSeconds),
         feed: vm.spanAttention(),
       },
       {
         id: 'input',
-        label: 'Typed or dictated',
-        today: aT && `${fmtCount(aT.characters)} chars`,
-        span: aS && `${fmtCount(aS.characters)} chars`,
+        label: format(t`Typed or dictated`),
+        today: aT && charsText(aT.characters),
+        span: aS && charsText(aS.characters),
         feed: vm.spanAttention(),
       },
       {
         id: 'read',
-        label: aS?.gaze ? 'Read (est., gaze)' : 'Read (est.)',
-        today: aT && `${fmtCount(aT.wordsRead)} words`,
-        span: aS && `${fmtCount(aS.wordsRead)} words`,
+        label: aS?.gaze
+          ? format(t({ comment: 'Words read, estimated from gaze tracking' })`Read (est., gaze)`)
+          : format(t({ comment: 'Words read, estimated' })`Read (est.)`),
+        today: aT && wordsText(aT.wordsRead),
+        span: aS && wordsText(aS.wordsRead),
         feed: vm.spanAttention(),
       },
       {
         id: 'answers',
-        label: 'Your answers',
+        label: format(t`Your answers`),
         today: rT && fmtCount(rT.answers),
         span: rS && fmtCount(rS.answers),
         feed: vm.spanResponses(),
       },
       {
         id: 'without-you',
-        label: 'Resolved without you',
+        label: format(t`Resolved without you`),
         today: rT && [withoutYou(rT), withoutYouShare(rT)].filter(Boolean).join(' · '),
         span: rS && [withoutYou(rS), withoutYouShare(rS)].filter(Boolean).join(' · '),
         feed: vm.spanResponses(),
       },
       {
         id: 'median',
-        label: 'Median answer, 24 h',
-        today: t.median(),
+        label: format(t`Median answer, 24 h`),
+        today: totals.median(),
         span: null,
         feed: vm.responseTimes(),
       },
       {
         id: 'policies',
-        label: 'Policies codified',
+        label: format(t`Policies codified`),
         today: p.today.state === 'ready' ? String(p.today.value.count) : null,
         span: p.span.state === 'ready' ? String(p.span.value.count) : null,
         feed: p.span,
@@ -2529,7 +3260,7 @@ function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
     <div
       class="grid grid-cols-4 gap-gutter-grid"
       role="list"
-      aria-label="Your numbers, today and over the span"
+      aria-label={format(t`Your numbers, today and over the span`)}
       data-testid="fleet-operator-numbers"
     >
       <For each={cells()}>
@@ -2549,9 +3280,9 @@ function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
             <div class="text-sm font-semibold tabular-nums text-heading">{c.today ?? '–'}</div>
             <div class="truncate text-[10px] tabular-nums text-muted">
               {c.id === 'median'
-                ? 'from the inbox'
+                ? format(t`from the inbox`)
                 : c.span === null
-                  ? 'not reported yet'
+                  ? format(t`not reported yet`)
                   : `${vm.activitySpan()}: ${c.span}`}
             </div>
           </div>
@@ -2565,18 +3296,18 @@ const CAPACITY_ROWS: Factor[] = ['operator', 'inference', 'compute', 'backlog'];
 
 /** The tree's node names, for the trail and the areas' headings. */
 function nodeLabel(id: string): string {
-  const fixed: Record<string, string> = {
-    sessions: 'Sessions',
-    burn: 'Token burn',
-    cpu: 'Fleet CPU',
-    answers: 'Your answers',
-    'without-you': 'Resolved without you',
-    active: 'Active time',
-    commits: 'Commits and lines',
-    capacity: 'Capacity and waste',
-    changes: 'What changed',
+  const fixed: Record<string, Msg> = {
+    sessions: t`Sessions`,
+    burn: t`Token burn`,
+    cpu: t`Fleet CPU`,
+    answers: t`Your answers`,
+    'without-you': t`Resolved without you`,
+    active: t`Active time`,
+    commits: t`Commits and lines`,
+    capacity: t`Capacity and waste`,
+    changes: t`What changed`,
   };
-  if (fixed[id]) return fixed[id]!;
+  if (fixed[id]) return format(fixed[id]!);
   const [kind, name] = id.split(':') as [string, string];
   if (kind === 'factor') return CAPACITY_NAME[name as Factor] ?? name;
   return name ?? id;
@@ -2741,8 +3472,15 @@ function NodeArea(props: {
           </h4>
           <button
             type="button"
-            class="ml-auto rounded px-1.5 text-sm leading-none text-muted hover:text-heading focus-ring"
-            aria-label={`Close ${props.title}`}
+            class="ms-auto rounded px-1.5 text-sm leading-none text-muted hover:text-heading focus-ring"
+            aria-label={(() => {
+              const title = props.title;
+              return format(
+                t({
+                  comment: 'Closes a details area; {$title} is its heading, e.g. "Token burn"',
+                })`Close ${title}`,
+              );
+            })()}
             onClick={() => closeAt(props.vm, props.level)}
             data-testid={`fleet-area-close-${props.id}`}
           >
@@ -2761,7 +3499,7 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
     <Show when={props.vm.path().length > 0}>
       <nav
         class="sticky -top-4 z-10 -mx-5 -mt-4 flex items-center gap-1 bg-surface-popup px-5 py-2 text-[11px]"
-        aria-label="Open details"
+        aria-label={format(t`Open details`)}
         data-testid="fleet-trail"
       >
         <button
@@ -2769,12 +3507,12 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
           class="text-secondary hover:text-heading focus-ring"
           onClick={() => closeAt(props.vm, 0)}
         >
-          Fleet
+          {format(t({ comment: "The breadcrumb trail's root: the fleet dialog" })`Fleet`)}
         </button>
         <For each={props.vm.path()}>
           {(id, i) => (
             <>
-              <span class="text-muted" aria-hidden="true">
+              <span class="text-muted rtl:-scale-x-100" aria-hidden="true">
                 ›
               </span>
               <button
@@ -2793,11 +3531,11 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
         </For>
         <button
           type="button"
-          class="ml-auto text-secondary hover:text-heading focus-ring"
+          class="ms-auto text-secondary hover:text-heading focus-ring"
           onClick={() => closeAt(props.vm, 0)}
           data-testid="fleet-collapse-all"
         >
-          Collapse all
+          {format(t`Collapse all`)}
         </button>
       </nav>
     </Show>
@@ -2812,12 +3550,25 @@ function FactorDrill(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
     <>
       <div class="flex items-center justify-between gap-3">
         <p class="text-xs text-secondary">
-          {FACTOR_BLURB[f()]}
+          {format(FACTOR_BLURB[f()])}
           <Show when={vm.pool()}>
             {' '}
-            {supplyOf(vm.pool(), f()) === null
-              ? 'Not measured yet.'
-              : `Now ${fmtSessions(supplyOf(vm.pool(), f())!)} sessions${binds(vm.pool()!.state, f()) ? ': the bottleneck.' : '.'}`}
+            {(() => {
+              const supply = supplyOf(vm.pool(), f());
+              if (supply === null) return format(t`Not measured yet.`);
+              const sessions = fmtSessions(supply);
+              return binds(vm.pool()!.state, f())
+                ? format(
+                    t({
+                      comment: '{$sessions} is a possibly decimal number of sessions',
+                    })`Now ${sessions} sessions: the bottleneck.`,
+                  )
+                : format(
+                    t({
+                      comment: '{$sessions} is a possibly decimal number of sessions',
+                    })`Now ${sessions} sessions.`,
+                  );
+            })()}
           </Show>
         </p>
         <RangeSwitch vm={vm} />
@@ -2843,6 +3594,22 @@ function FactorDrill(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
 const usd = (v: number) =>
   `$${v >= 1000 ? `${(v / 1000).toFixed(1).replace(/\.0$/, '')}k` : v.toFixed(v >= 100 ? 0 : 2)}`;
 
+/**
+ * A whole formatted sentence with one of its values set in `class`: the
+ * message stays one sentence for translators and the value keeps its
+ * emphasis wherever the translation puts it.
+ */
+function Emphasis(props: { text: string; part: string; class: string }): JSX.Element {
+  const at = () => props.text.indexOf(props.part);
+  return (
+    <Show when={at() >= 0} fallback={props.text}>
+      {props.text.slice(0, at())}
+      <span class={props.class}>{props.part}</span>
+      {props.text.slice(at() + props.part.length)}
+    </Show>
+  );
+}
+
 /** Token burn in detail: each model's rate, share, cache hits, billing and API-rate equivalent. */
 function BurnDetail(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
@@ -2865,7 +3632,9 @@ function BurnDetail(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <Show
       when={rows()}
-      fallback={<Unavailable feed={vm.tokensByModel()} what="Tokens per model" height={48} />}
+      fallback={
+        <Unavailable feed={vm.tokensByModel()} what={format(t`Tokens per model`)} height={48} />
+      }
     >
       {list => (
         <>
@@ -2875,33 +3644,66 @@ function BurnDetail(props: { vm: FleetPulseVM }): JSX.Element {
             when={cost() !== null}
             fallback={
               <p class="text-xs text-secondary" data-testid="fleet-burn-equivalent">
-                Over {SPAN_WORDS[vm.activitySpan()]}, your subscriptions served tokens worth{' '}
-                <span class="font-semibold text-heading">{usd(subscriptionUsd())}</span> at API
-                rates. What they cost is not recorded, so the saving is unknown.
+                {(() => {
+                  const span = format(SPAN_WORDS[vm.activitySpan()]);
+                  const worth = usd(subscriptionUsd());
+                  return (
+                    <Emphasis
+                      text={format(
+                        t({
+                          comment:
+                            '{$span} is a span such as "the last 7 days", {$worth} a dollar amount ("$412")',
+                        })`Over ${span}, your subscriptions served tokens worth ${worth} at API rates. What they cost is not recorded, so the saving is unknown.`,
+                      )}
+                      part={worth}
+                      class="font-semibold text-heading"
+                    />
+                  );
+                })()}
               </p>
             }
           >
             <p class="text-sm text-primary" data-testid="fleet-burn-savings">
-              Your subscriptions saved{' '}
-              <span class="font-semibold text-status-success-text">
-                {usd(Math.max(0, subscriptionUsd() - cost()!))}
-              </span>{' '}
-              vs API rates over {SPAN_WORDS[vm.activitySpan()]}.
+              {(() => {
+                const saved = usd(Math.max(0, subscriptionUsd() - cost()!));
+                const span = format(SPAN_WORDS[vm.activitySpan()]);
+                return (
+                  <Emphasis
+                    text={format(
+                      t({
+                        comment:
+                          '{$saved} is a dollar amount ("$412"), {$span} a span such as "the last 7 days"',
+                      })`Your subscriptions saved ${saved} vs API rates over ${span}.`,
+                    )}
+                    part={saved}
+                    class="font-semibold text-status-success-text"
+                  />
+                );
+              })()}
             </p>
             <p class="text-[11px] text-secondary" data-testid="fleet-burn-equivalent">
-              Your subscription models' tokens were worth {usd(subscriptionUsd())} at API rates; the
-              subscriptions cost {usd(cost()!)} over the same days (their prices, prorated).
+              {(() => {
+                const worth = usd(subscriptionUsd());
+                const paid = usd(cost()!);
+                return format(
+                  t({
+                    comment: '{$worth} and {$paid} are dollar amounts ("$412")',
+                  })`Your subscription models' tokens were worth ${worth} at API rates; the subscriptions cost ${paid} over the same days (their prices, prorated).`,
+                );
+              })()}
             </p>
           </Show>
           <table class="w-full text-xs" data-testid="fleet-burn-models">
             <thead>
-              <tr class="text-left text-[10px] text-secondary">
-                <th class="py-1 font-normal">Model</th>
-                <th class="py-1 font-normal">Share of tokens</th>
-                <th class="py-1 text-right font-normal">tok/s now</th>
-                <th class="py-1 text-right font-normal">Cache hits</th>
-                <th class="py-1 pl-3 font-normal">Paid by</th>
-                <th class="py-1 text-right font-normal">At API rates</th>
+              <tr class="text-start text-[10px] text-secondary">
+                <th class="py-1 font-normal">{format(t`Model`)}</th>
+                <th class="py-1 font-normal">{format(t`Share of tokens`)}</th>
+                <th class="py-1 text-end font-normal">
+                  {format(t({ comment: 'Tokens per second now, abbreviated' })`tok/s now`)}
+                </th>
+                <th class="py-1 text-end font-normal">{format(t`Cache hits`)}</th>
+                <th class="py-1 ps-3 font-normal">{format(t`Paid by`)}</th>
+                <th class="py-1 text-end font-normal">{format(t`At API rates`)}</th>
               </tr>
             </thead>
             <tbody>
@@ -2911,7 +3713,9 @@ function BurnDetail(props: { vm: FleetPulseVM }): JSX.Element {
                   const inputs = m.input_tokens + m.cache_read_tokens + m.cache_write_tokens;
                   return (
                     <tr class="border-t border-bdr-subtle" data-model={m.model}>
-                      <td class="py-1 text-primary">{m.model}</td>
+                      <td class="py-1 text-primary" dir="ltr">
+                        {m.model}
+                      </td>
                       <td class="py-1">
                         <span class="flex items-center gap-1.5">
                           <span class="h-1.5 w-16 rounded-sm bg-surface-hover">
@@ -2925,16 +3729,18 @@ function BurnDetail(props: { vm: FleetPulseVM }): JSX.Element {
                           </span>
                         </span>
                       </td>
-                      <td class="py-1 text-right tabular-nums text-primary">
+                      <td class="py-1 text-end tabular-nums text-primary">
                         {formatRate(m.tokens_per_sec_now)}
                       </td>
-                      <td class="py-1 text-right tabular-nums text-secondary">
+                      <td class="py-1 text-end tabular-nums text-secondary">
                         {inputs ? `${Math.round((m.cache_read_tokens / inputs) * 100)}%` : '–'}
                       </td>
-                      <td class="py-1 pl-3 text-secondary">
-                        {m.billing === 'api' ? 'API' : 'subscription'}
+                      <td class="py-1 ps-3 text-secondary">
+                        {m.billing === 'api'
+                          ? format(t({ comment: 'Paid by: per-token API billing' })`API`)
+                          : format(t({ comment: 'Paid by: a subscription plan' })`subscription`)}
                       </td>
-                      <td class="py-1 text-right tabular-nums text-primary">
+                      <td class="py-1 text-end tabular-nums text-primary">
                         {m.api_rate_equivalent_usd === null ? '–' : usd(m.api_rate_equivalent_usd)}
                       </td>
                     </tr>
@@ -2968,29 +3774,37 @@ function SessionsDetail(props: { vm: FleetPulseVM }): JSX.Element {
       <Show
         when={groups()}
         fallback={
-          <Unavailable feed={vm.sessionsBreakdown()} what="Sessions per project" height={40} />
+          <Unavailable
+            feed={vm.sessionsBreakdown()}
+            what={format(t`Sessions per project`)}
+            height={40}
+          />
         }
       >
         {list => (
           <table class="w-full text-xs" data-testid="fleet-sessions-breakdown">
             <thead>
-              <tr class="text-left text-[10px] text-secondary">
-                <th class="py-1 font-normal">Project</th>
-                <th class="py-1 font-normal">Agent</th>
-                <th class="py-1 text-right font-normal">Working</th>
-                <th class="py-1 text-right font-normal">Waiting on you</th>
+              <tr class="text-start text-[10px] text-secondary">
+                <th class="py-1 font-normal">{format(t`Project`)}</th>
+                <th class="py-1 font-normal">{format(t`Agent`)}</th>
+                <th class="py-1 text-end font-normal">
+                  {format(t({ comment: 'A table column: working sessions' })`Working`)}
+                </th>
+                <th class="py-1 text-end font-normal">{format(t`Waiting on you`)}</th>
               </tr>
             </thead>
             <tbody>
               <For each={list()}>
                 {g => (
                   <tr class="border-t border-bdr-subtle">
-                    <td class="py-1 text-primary">{g.project}</td>
-                    <td class="py-1 text-secondary">{g.agent}</td>
-                    <td class="py-1 text-right tabular-nums text-primary">{g.working}</td>
-                    <td class="py-1 text-right tabular-nums text-status-waiting-text">
-                      {g.waiting}
+                    <td class="py-1 text-primary" dir="auto">
+                      {g.project}
                     </td>
+                    <td class="py-1 text-secondary" dir="auto">
+                      {g.agent}
+                    </td>
+                    <td class="py-1 text-end tabular-nums text-primary">{g.working}</td>
+                    <td class="py-1 text-end tabular-nums text-status-waiting-text">{g.waiting}</td>
                   </tr>
                 )}
               </For>
@@ -3000,11 +3814,20 @@ function SessionsDetail(props: { vm: FleetPulseVM }): JSX.Element {
       </Show>
       <div>
         <div class="mb-1 text-[11px] text-secondary">
-          How long your answers took, {SPAN_WORDS[vm.activitySpan()]}
+          {(() => {
+            const span = format(SPAN_WORDS[vm.activitySpan()]);
+            return format(
+              t({
+                comment: '{$span} is a span such as "the last 7 days"',
+              })`How long your answers took, ${span}`,
+            );
+          })()}
         </div>
         <Show
           when={hist()}
-          fallback={<Unavailable feed={vm.responseHistogram()} what="Answer times" height={40} />}
+          fallback={
+            <Unavailable feed={vm.responseHistogram()} what={format(t`Answer times`)} height={40} />
+          }
         >
           {h => (
             <div class="flex h-16 items-end gap-0.5" data-testid="fleet-response-histogram">
@@ -3041,24 +3864,26 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <Show
       when={rows().length > 0}
-      fallback={<Unavailable feed={vm.executorCpu()} what="Each machine's CPU" height={40} />}
+      fallback={
+        <Unavailable feed={vm.executorCpu()} what={format(t`Each machine's CPU`)} height={40} />
+      }
     >
       <div
         role="list"
-        aria-label="Each machine, the most loaded first"
+        aria-label={format(t`Each machine, the most loaded first`)}
         data-testid="fleet-cpu-hosts"
       >
         <div class="grid grid-cols-[1fr_4rem_4rem_3rem_4rem_1.25rem] gap-2 px-1.5 text-[10px] text-secondary">
-          <span>Machine</span>
-          <span class="text-right">Load</span>
+          <span>{format(t({ comment: "A table column: the machine's name" })`Machine`)}</span>
+          <span class="text-end">{format(t({ comment: 'A table column: CPU load' })`Load`)}</span>
           <span
-            class="text-right"
-            title="Demand the machine's cores could not serve (CPU pressure)"
+            class="text-end"
+            title={format(t`Demand the machine's cores could not serve (CPU pressure)`)}
           >
-            Pressure
+            {format(t({ comment: 'A table column: CPU pressure' })`Pressure`)}
           </span>
-          <span class="text-right">Cores</span>
-          <span class="text-right">Sessions</span>
+          <span class="text-end">{format(t({ comment: 'A table column: CPU cores' })`Cores`)}</span>
+          <span class="text-end">{format(t`Sessions`)}</span>
           <span />
         </div>
         <For each={rows()}>
@@ -3069,27 +3894,35 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
               <div role="listitem">
                 <button
                   type="button"
-                  class={`grid w-full grid-cols-[1fr_4rem_4rem_3rem_4rem_1.25rem] items-center gap-2 px-1.5 py-1 text-left text-xs ${nodeRowClass(open())}`}
+                  class={`grid w-full grid-cols-[1fr_4rem_4rem_3rem_4rem_1.25rem] items-center gap-2 px-1.5 py-1 text-start text-xs ${nodeRowClass(open())}`}
                   aria-expanded={open()}
                   onClick={() => vm.toggleNode(1, id)}
                   data-node={id}
                   data-testid={`fleet-node-${id}`}
                 >
                   <span class={r.e.online ? 'text-primary' : 'text-muted'}>
-                    {r.e.executor}
-                    {r.e.online ? '' : ' (offline)'}
+                    {(() => {
+                      const machine = r.e.executor;
+                      return r.e.online
+                        ? machine
+                        : format(
+                            t({
+                              comment: "{$machine} is a machine's host name",
+                            })`${machine} (offline)`,
+                          );
+                    })()}
                   </span>
                   <span
-                    class={`text-right tabular-nums ${(r.e.online && loadTone(r.d.demand, r.d.overloaded)) || 'text-primary'}`}
+                    class={`text-end tabular-nums ${(r.e.online && loadTone(r.d.demand, r.d.overloaded)) || 'text-primary'}`}
                     data-testid={`fleet-host-load-${r.e.executor}`}
                   >
                     {r.e.online ? fmtLoad(r.d.demand) : '–'}
                   </span>
-                  <span class="text-right tabular-nums text-secondary">
+                  <span class="text-end tabular-nums text-secondary">
                     {r.e.online ? fmtLoad(r.d.pressure) : '–'}
                   </span>
-                  <span class="text-right tabular-nums text-secondary">{r.e.cores}</span>
-                  <span class="text-right tabular-nums text-secondary">
+                  <span class="text-end tabular-nums text-secondary">{r.e.cores}</span>
+                  <span class="text-end tabular-nums text-secondary">
                     {sessionsOn(r.e.executor) ?? '–'}
                   </span>
                   <Chevron open={open()} />
@@ -3099,7 +3932,16 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
                     vm={vm}
                     level={1}
                     id={id}
-                    title={`${r.e.executor} over ${vm.indicatorRange()}`}
+                    title={(() => {
+                      const machine = r.e.executor;
+                      const range = vm.indicatorRange();
+                      return format(
+                        t({
+                          comment:
+                            '{$machine} is a machine\'s host name, {$range} a compact span ("1h", "24h")',
+                        })`${machine} over ${range}`,
+                      );
+                    })()}
                   >
                     <HostDetail vm={vm} executor={r.e.executor} />
                   </NodeArea>
@@ -3109,8 +3951,14 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
           }}
         </For>
         <p class="mt-1 px-1.5 text-[10px] text-muted">
-          Load: the busy share plus pressure (demand the cores could not serve); orange above the
-          ideal ({fmtLoad(CPU_TARGET)}), red when overloaded.
+          {(() => {
+            const ideal = fmtLoad(CPU_TARGET);
+            return format(
+              t({
+                comment: '{$ideal} is a CPU load percentage ("70%")',
+              })`Load: the busy share plus pressure (demand the cores could not serve); orange above the ideal (${ideal}), red when overloaded.`,
+            );
+          })()}
         </p>
       </div>
     </Show>
@@ -3143,17 +3991,50 @@ function HostDetail(props: { vm: FleetPulseVM; executor: string }): JSX.Element 
     <Show
       when={series()}
       fallback={
-        <Unavailable feed={props.vm.executorHistory()} what="This machine over time" height={40} />
+        <Unavailable
+          feed={props.vm.executorHistory()}
+          what={format(t`This machine over time`)}
+          height={40}
+        />
       }
     >
       {s => (
         <TimeSeriesChart
-          title={`${props.executor}: load (busy share plus pressure) and busy share`}
+          title={(() => {
+            const machine = props.executor;
+            return format(
+              t({
+                comment: "{$machine} is a machine's host name",
+              })`${machine}: load (busy share plus pressure) and busy share`,
+            );
+          })()}
           series={[
-            { id: 'load', label: 'Load', points: s().load, smooth: true, area: true },
-            { id: 'busy', label: 'Busy share', points: s().busy, smooth: true, dashed: true },
+            {
+              id: 'load',
+              label: format(t({ comment: 'A chart series: CPU load' })`Load`),
+              points: s().load,
+              smooth: true,
+              area: true,
+            },
+            {
+              id: 'busy',
+              label: format(t`Busy share`),
+              points: s().busy,
+              smooth: true,
+              dashed: true,
+            },
           ]}
-          reference={{ value: CPU_TARGET, label: `Ideal ${fmtLoad(CPU_TARGET)}` }}
+          reference={{
+            value: CPU_TARGET,
+            label: (() => {
+              const ideal = fmtLoad(CPU_TARGET);
+              return format(
+                t({
+                  comment: 'A chart legend entry; {$ideal} is a CPU load percentage',
+                })`Ideal ${ideal}`,
+              );
+            })(),
+          }}
           span={span()}
           domainFloor={s().top / 1.1}
           format={shareFmt}
@@ -3210,7 +4091,7 @@ function LanguageRows(props: {
         )}
       </For>
       <p class="px-1.5 text-[10px] text-muted">
-        Added (+, green) · edited (~, grey) · removed (−, red)
+        {format(t`Added (+, green) · edited (~, grey) · removed (−, red)`)}
       </p>
     </div>
   );
@@ -3229,10 +4110,14 @@ function CommitsDetail(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <Show
       when={repos()}
-      fallback={<Unavailable feed={vm.gitActivity()} what="Commits" height={40} />}
+      fallback={<Unavailable feed={vm.gitActivity()} what={format(t`Commits`)} height={40} />}
     >
       {list => (
-        <div role="list" aria-label="Commits per repository" data-testid="fleet-commits-repos">
+        <div
+          role="list"
+          aria-label={format(t`Commits per repository`)}
+          data-testid="fleet-commits-repos"
+        >
           <For each={list()}>
             {r => {
               const id = `repo:${r.repository}`;
@@ -3241,21 +4126,28 @@ function CommitsDetail(props: { vm: FleetPulseVM }): JSX.Element {
                 <div role="listitem">
                   <button
                     type="button"
-                    class={`${COMMITS_GRID} w-full py-1 text-left text-xs ${nodeRowClass(open())}`}
+                    class={`${COMMITS_GRID} w-full py-1 text-start text-xs ${nodeRowClass(open())}`}
                     aria-expanded={open()}
                     onClick={() => vm.toggleNode(1, id)}
                     data-node={id}
                     data-testid={`fleet-node-${id}`}
                   >
-                    <span class="truncate text-primary">{r.repository}</span>
+                    <span class="truncate text-primary" dir="ltr">
+                      {r.repository}
+                    </span>
                     <span class="h-2 rounded-sm bg-surface-hover" aria-hidden="true">
                       <span
                         class="block h-full rounded-sm bg-brand-primary"
                         style={{ width: `${(r.commits / max()) * 100}%` }}
                       />
                     </span>
-                    <span class="text-right tabular-nums text-heading">
-                      {fmtCount(r.commits)} commit{r.commits === 1 ? '' : 's'}
+                    <span class="text-end tabular-nums text-heading">
+                      {(() => {
+                        const count = r.commits;
+                        const shown = fmtCount(count);
+                        // The count selects the form; the compact figure ("1.2k") is shown.
+                        return format(tn('{$shown} commit', '{$shown} commits', { count, shown }));
+                      })()}
                     </span>
                     <Chevron open={open()} />
                   </button>
@@ -3264,7 +4156,14 @@ function CommitsDetail(props: { vm: FleetPulseVM }): JSX.Element {
                       vm={vm}
                       level={1}
                       id={id}
-                      title={`${r.repository}: lines per language`}
+                      title={(() => {
+                        const repository = r.repository;
+                        return format(
+                          t({
+                            comment: '{$repository} is a repository name',
+                          })`${repository}: lines per language`,
+                        );
+                      })()}
                     >
                       <div class="-mx-1.5">
                         <LanguageRows
@@ -3321,7 +4220,7 @@ function LinesDetail(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <Show
       when={rows()}
-      fallback={<Unavailable feed={vm.gitActivity()} what="Lines changed" height={40} />}
+      fallback={<Unavailable feed={vm.gitActivity()} what={format(t`Lines changed`)} height={40} />}
     >
       {r => <LanguageRows rows={r()} max={languageMax(vm)} testId="fleet-lines-languages" />}
     </Show>
@@ -3329,18 +4228,23 @@ function LinesDetail(props: { vm: FleetPulseVM }): JSX.Element {
 }
 
 /** What each "You" number's read needs, in a sentence after "they need". */
-const YOU_NEEDS: Partial<Record<FleetGap, string>> = {
-  'operator-history': 'the server to record your answers',
-  'response-times': 'the server to record your answers',
-  attention: 'your own daemon to record your active time',
-  'git-activity': 'the git activity collector to record your commits',
+const YOU_NEEDS: Partial<Record<FleetGap, Msg>> = {
+  'operator-history': t`the server to record your answers`,
+  'response-times': t`the server to record your answers`,
+  attention: t`your own daemon to record your active time`,
+  'git-activity': t`the git activity collector to record your commits`,
 };
 
 /** "a, b and c". */
 function listWords(items: readonly string[]): string {
-  return items.length <= 1
-    ? (items[0] ?? '')
-    : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+  if (items.length <= 1) return items[0] ?? '';
+  const first = items.slice(0, -1).join(', ');
+  const second = items[items.length - 1]!;
+  return format(
+    t({
+      comment: 'Joins the last two items of a list: "machines and inference"',
+    })`${first} and ${second}`,
+  );
 }
 
 const INDICATOR_NODES: readonly string[] = ['sessions', 'burn', 'cpu'];
@@ -3354,14 +4258,14 @@ const SUMMARY_NODES: readonly string[] = ['answers', 'without-you', 'active', 'c
  */
 function Summary(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
-  const t = useOperatorTotals(vm);
+  const totals = useOperatorTotals(vm);
   const git = () => {
     const f = vm.gitActivity();
     return f.state === 'ready' ? f.value : null;
   };
   const cells = createMemo(() => {
-    const a = t.attention(t.from());
-    const r = t.answers(t.from());
+    const a = totals.attention(totals.from());
+    const r = totals.answers(totals.from());
     const g = git();
     const lines = g
       ? g.repositories
@@ -3374,30 +4278,41 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
     return [
       {
         id: 'without-you',
-        label: 'Resolved without you',
+        label: format(t`Resolved without you`),
         value: withoutYou(r),
         sub: withoutYouShare(r),
         feed: vm.spanResponses(),
       },
       {
         id: 'answers',
-        label: 'Your answers',
+        label: format(t`Your answers`),
         value: r ? fmtCount(r.answers) : null,
-        sub: t.medianLine(),
+        sub: totals.medianLine(),
         feed: vm.spanResponses(),
       },
       {
         id: 'active',
-        label: 'Active time',
+        label: format(t`Active time`),
         value: a ? fmtDuration(a.activeSeconds) : null,
         sub: null,
         feed: vm.spanAttention(),
       },
       {
         id: 'commits',
-        label: 'Commits',
+        label: format(t`Commits`),
         value: g ? fmtCount(g.repositories.reduce((n, x) => n + x.commits, 0)) : null,
-        sub: lines ? `+${fmtCount(lines.added)} / −${fmtCount(lines.removed)} lines` : null,
+        sub: lines
+          ? (() => {
+              const added = fmtCount(lines.added);
+              const removed = fmtCount(lines.removed);
+              return format(
+                t({
+                  comment:
+                    'Lines added and removed; {$added} and {$removed} are compact numbers ("1.2k")',
+                })`+${added} / −${removed} lines`,
+              );
+            })()
+          : null,
         feed: vm.gitActivity(),
       },
     ];
@@ -3411,19 +4326,29 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
     const needs = [
       ...new Set(
         c
-          .map(x => (x.feed.state === 'unavailable' ? YOU_NEEDS[x.feed.gap] : null))
+          .map(x => {
+            const need = x.feed.state === 'unavailable' ? YOU_NEEDS[x.feed.gap] : undefined;
+            return need ? format(need) : null;
+          })
           .filter((n): n is string => !!n),
       ),
     ];
-    return needs.length > 0
-      ? `Your numbers aren't reported: they need ${listWords(needs)}.`
-      : "Your numbers aren't reported.";
+    if (needs.length === 0) return format(t`Your numbers aren't reported.`);
+    const what = listWords(needs);
+    return format(
+      t({
+        comment:
+          '{$what} lists what is missing: "the server to record your answers and your own daemon to record your active time"',
+      })`Your numbers aren't reported: they need ${what}.`,
+    );
   });
   return (
     <section class="@container/you" data-testid="fleet-operator-summary">
       <div class="mb-1 flex items-baseline justify-between">
-        <h3 class={LABEL}>You</h3>
-        <span class="text-[10px] text-muted">{SPAN_WORDS[vm.activitySpan()]}</span>
+        <h3 class={LABEL}>
+          {format(t({ comment: "A section heading: the operator's own numbers" })`You`)}
+        </h3>
+        <span class="text-[10px] text-muted">{format(SPAN_WORDS[vm.activitySpan()])}</span>
       </div>
       <Show when={missing()}>
         {text => (
@@ -3438,7 +4363,12 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
       <div
         class={`grid grid-cols-4 gap-gutter-grid @max-[420px]/you:grid-cols-2 ${missing() ? 'hidden' : ''}`}
         role="list"
-        aria-label={`Your numbers, ${SPAN_WORDS[vm.activitySpan()]}`}
+        aria-label={(() => {
+          const span = format(SPAN_WORDS[vm.activitySpan()]);
+          return format(
+            t({ comment: '{$span} is a span such as "the last 7 days"' })`Your numbers, ${span}`,
+          );
+        })()}
       >
         <For each={cells()}>
           {c => {
@@ -3455,7 +4385,7 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
                 </Show>
                 <Show when={c.value === null}>
                   <div class="truncate text-[10px] text-muted">
-                    {c.feed.state === 'loading' ? 'reading…' : 'not reported yet'}
+                    {c.feed.state === 'loading' ? format(t`reading…`) : format(t`not reported yet`)}
                   </div>
                 </Show>
               </>
@@ -3472,13 +4402,29 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class={`w-full rounded-md px-inset-card py-1.5 text-left focus-ring ${
+                  class={`w-full rounded-md px-inset-card py-1.5 text-start focus-ring ${
                     open() === c.id
                       ? 'bg-surface-inset ring-1 ring-brand-primary'
                       : 'bg-surface-inset/60 hover:bg-surface-hover'
                   }`}
                   aria-expanded={open() === c.id}
-                  aria-label={`${c.label}: ${c.value ?? 'not reported yet'}${c.sub && c.value !== null ? `, ${c.sub}` : ''}. Details`}
+                  aria-label={(() => {
+                    const label = c.label;
+                    const value = c.value ?? format(t`not reported yet`);
+                    const sub = c.sub;
+                    return sub && c.value !== null
+                      ? format(
+                          t({
+                            comment:
+                              "A number's button: {$label} names it, {$value} is its value, {$sub} a second figure",
+                          })`${label}: ${value}, ${sub}. Details`,
+                        )
+                      : format(
+                          t({
+                            comment: "A number's button: {$label} names it, {$value} is its value",
+                          })`${label}: ${value}. Details`,
+                        );
+                  })()}
                   onClick={() => vm.toggleNode(0, c.id)}
                   data-node={c.id}
                   data-testid={`fleet-node-${c.id}`}
@@ -3497,7 +4443,9 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
               <Switch>
                 <Match when={id() === 'commits'}>
                   <CommitsDetail vm={vm} />
-                  <h5 class={`${LABEL} px-1.5`}>Lines changed per language, every repository</h5>
+                  <h5 class={`${LABEL} px-1.5`}>
+                    {format(t`Lines changed per language, every repository`)}
+                  </h5>
                   <LinesDetail vm={vm} />
                 </Match>
                 <Match when={true}>
@@ -3534,7 +4482,7 @@ function RootNode(props: {
       {/* One boundary: the fill (the tiles' and the You numbers'), no hairline; the chevron at the right like every other node's. */}
       <button
         type="button"
-        class={`flex w-full items-center gap-2 px-inset-card py-2 text-left focus-ring ${
+        class={`flex w-full items-center gap-2 px-inset-card py-2 text-start focus-ring ${
           open() ? 'rounded-t-lg bg-surface-hover' : 'rounded-lg hover:bg-surface-hover'
         }`}
         aria-expanded={open()}
@@ -3544,7 +4492,7 @@ function RootNode(props: {
       >
         <span class="flex-none text-[13px] font-semibold text-heading">{nodeLabel(props.id)}</span>
         <span
-          class="ml-auto min-w-0 text-right text-[11px] text-secondary text-pretty"
+          class="ms-auto min-w-0 text-end text-[11px] text-secondary text-pretty"
           data-testid={`fleet-root-summary-${props.id}`}
         >
           {props.summary}
@@ -3572,7 +4520,13 @@ function bottleneckNames(state: string): string {
   return state
     .split('+')
     .map(f => BOTTLENECK_PHRASE[f as Factor] ?? f)
-    .join(' and ');
+    .reduce((first, second) =>
+      format(
+        t({
+          comment: 'Joins the last two items of a list: "machines and inference"',
+        })`${first} and ${second}`,
+      ),
+    );
 }
 
 /** "4h", "35m": how long ago, to the hour past the first. */
@@ -3594,9 +4548,10 @@ function agoWords(seconds: number): string {
  */
 function capacitySummary(vm: FleetPulseVM): string {
   const b = vm.balance();
-  if (b.state === 'loading') return 'reading…';
-  if (b.state === 'unavailable') return 'Not measured: the server does not measure capacity';
-  if (b.state === 'error') return 'The capacities could not be read';
+  if (b.state === 'loading') return format(t`reading…`);
+  if (b.state === 'unavailable')
+    return format(t`Not measured: the server does not measure capacity`);
+  if (b.state === 'error') return format(t`The capacities could not be read`);
   const r = vm.remedies();
   const released = new Set(
     (r.state === 'ready' ? r.value : [])
@@ -3611,7 +4566,9 @@ function capacitySummary(vm: FleetPulseVM): string {
   const all = wasteLines(b.value, vm.now());
   const rest = all.filter(l => l.executor === null || !released.has(l.executor));
   if (rest.length === 0)
-    return all.length > 0 ? 'Nothing else is going to waste' : 'Nothing is going to waste';
+    return all.length > 0
+      ? format(t`Nothing else is going to waste`)
+      : format(t`Nothing is going to waste`);
   return rest.map(l => l.text).join(' · ');
 }
 
@@ -3655,29 +4612,73 @@ function bottleneckRuns(
  */
 function changesSummary(vm: FleetPulseVM): string {
   const h = vm.history();
-  if (h.state === 'loading') return 'reading…';
-  if (h.state === 'unavailable') return 'Not recorded: the server keeps no capacity history';
-  if (h.state === 'error') return 'The history could not be read';
+  if (h.state === 'loading') return format(t`reading…`);
+  if (h.state === 'unavailable')
+    return format(t`Not recorded: the server keeps no capacity history`);
+  if (h.state === 'error') return format(t`The history could not be read`);
   const p = vm.pool();
-  if (!p || p.state === 'unknown') return 'Bottleneck not known';
+  if (!p || p.state === 'unknown') return format(t`Bottleneck not known`);
   const step = h.value.step_seconds * 1000;
   const hold = Math.max(1, Math.round(900_000 / Math.max(1, step)));
   const runs = bottleneckRuns(h.value.samples, hold);
   const now = vm.rangeSpan().to;
-  const at = (t: number) => `${clockTime(t)} (${agoWords((now - t) / 1000)} ago)`;
-  const words = (state: string) => (state === 'balanced' ? 'balanced' : bottleneckNames(state));
-  const name = (state: string) =>
-    state === 'balanced' ? 'Balanced' : `Bottleneck: ${bottleneckNames(state)}`;
+  /** "09:00 (2h ago)". */
+  const at = (time: number) => {
+    const clock = clockTime(time);
+    const ago = agoWords((now - time) / 1000);
+    return format(
+      t({
+        comment: '{$clock} is a 24-hour clock time ("09:00"), {$ago} a short duration ("2h")',
+      })`${clock} (${ago} ago)`,
+    );
+  };
+  const words = (state: string) =>
+    state === 'balanced'
+      ? format(t({ comment: 'The previous state: no bottleneck' })`balanced`)
+      : bottleneckNames(state);
+  /**
+   * A state and since when, a whole phrase: "Bottleneck: inference since
+   * 09:00 (2h ago)", "Balanced throughout the last 24 h"; `withAgo` false
+   * leaves out how long ago.
+   */
+  const stateSince = (state: string, r: { from: number }, i: number, withAgo: boolean): string => {
+    const throughout = i === 0 && r.from <= (h.value.samples[0]?.t ?? r.from);
+    const range = format(RANGE_WORDS[vm.range()]);
+    const when = withAgo ? at(r.from) : clockTime(r.from);
+    if (state === 'balanced')
+      return throughout
+        ? format(
+            t({
+              comment: '{$range} is a span such as "the last 24 h"',
+            })`Balanced throughout ${range}`,
+          )
+        : format(
+            t({
+              comment: '{$when} is a clock time, possibly with how long ago: "09:00 (2h ago)"',
+            })`Balanced since ${when}`,
+          );
+    const bottleneck = bottleneckNames(state);
+    return throughout
+      ? format(
+          t({
+            comment:
+              '{$bottleneck} names one or more capacities, {$range} a span such as "the last 24 h"',
+          })`Bottleneck: ${bottleneck} throughout ${range}`,
+        )
+      : format(
+          t({
+            comment:
+              '{$bottleneck} names one or more capacities, {$when} a clock time, possibly with how long ago: "09:00 (2h ago)"',
+          })`Bottleneck: ${bottleneck} since ${when}`,
+        );
+  };
   const factors = (state: string) => (state === 'balanced' ? [] : state.split('+'));
   // The snapshot's state, from when its run began (now, if the history has not caught up yet).
   const last = runs[runs.length - 1];
   const current = last && last.state === p.state ? last : { state: p.state, from: now };
   const before = runs[current === last ? runs.length - 2 : runs.length - 1];
-  const since = (r: { from: number }, i: number) =>
-    i === 0 && r.from <= (h.value.samples[0]?.t ?? r.from)
-      ? `throughout ${RANGE_WORDS[vm.range()]}`
-      : `since ${at(r.from)}`;
-  if (!before) return `${name(p.state)} ${since(current, 0)}`;
+  if (!before) return stateSince(p.state, current, 0, true);
+  const when = at(current.from);
   // A capacity joined the one that still binds: the first's own run, then who joined when.
   const joined = factors(current.state).filter(f => !factors(before.state).includes(f));
   if (
@@ -3685,10 +4686,29 @@ function changesSummary(vm: FleetPulseVM): string {
     joined.length > 0 &&
     factors(before.state).every(f => factors(current.state).includes(f))
   ) {
-    const i = runs.indexOf(before);
-    return `${name(before.state)} ${since(before, i).replace(/ \(.*\)$/, '')}; ${bottleneckNames(joined.join('+'))} joined at ${at(current.from)}`;
+    const first = stateSince(before.state, before, runs.indexOf(before), false);
+    const joiner = bottleneckNames(joined.join('+'));
+    return format(
+      t({
+        comment:
+          '{$first} is "Bottleneck: inference since 09:12"; {$joiner} names the capacity that joined it; {$when} is "13:40 (2m ago)"',
+      })`${first}; ${joiner} joined at ${when}`,
+    );
   }
-  return `${name(current.state)} since ${at(current.from)}, was ${words(before.state)}`;
+  const previous = words(before.state);
+  if (current.state === 'balanced')
+    return format(
+      t({
+        comment: '{$when} is "09:00 (2h ago)", {$previous} the bottleneck before ("your answers")',
+      })`Balanced since ${when}, was ${previous}`,
+    );
+  const bottleneck = bottleneckNames(current.state);
+  return format(
+    t({
+      comment:
+        '{$bottleneck} names one or more capacities, {$when} is "09:00 (2h ago)", {$previous} the state before ("balanced", "your answers")',
+    })`Bottleneck: ${bottleneck} since ${when}, was ${previous}`,
+  );
 }
 
 /**
@@ -3713,7 +4733,14 @@ function Overview(props: { vm: FleetPulseVM }): JSX.Element {
             vm={vm}
             level={0}
             id={id()}
-            title={`${nodeLabel(id())} in detail`}
+            title={(() => {
+              const indicator = nodeLabel(id());
+              return format(
+                t({
+                  comment: '{$indicator} names an indicator: Sessions, Token burn or Fleet CPU',
+                })`${indicator} in detail`,
+              );
+            })()}
             opener={() =>
               document.querySelector<HTMLElement>(`[data-testid="fleet-indicator-${id()}"]`)
             }
@@ -3782,7 +4809,7 @@ export function FleetDialog(props: { vm: FleetPulseVM }): JSX.Element {
   });
   return (
     <Modal
-      title="Fleet"
+      title={format(t({ comment: "The fleet dialog's title" })`Fleet`)}
       subtitle={<span data-testid="fleet-dialog-header">{vm.header()}</span>}
       onClose={() => vm.close()}
       closeOnEscape={false}

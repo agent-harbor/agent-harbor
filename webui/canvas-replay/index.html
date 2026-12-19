@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Harbor — Infinite-Canvas Session Replay (M2 WebGL2 + Layouts)</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #090d16;
+        color: #e2e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      #canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        cursor: grab;
+      }
+      #canvas.dragging {
+        cursor: grabbing;
+      }
+      #hud {
+        position: fixed;
+        bottom: 16px;
+        left: 16px;
+        right: 16px;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 10px 14px;
+        background: rgba(15, 23, 42, 0.88);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 10px;
+        backdrop-filter: blur(8px);
+        font-size: 12px;
+      }
+      #hud button {
+        background: #1e293b;
+        color: #f8fafc;
+        border: 1px solid #475569;
+        border-radius: 6px;
+        padding: 5px 10px;
+        cursor: pointer;
+        font: inherit;
+      }
+      #hud button:hover {
+        background: #334155;
+      }
+      #scrubber {
+        flex: 1;
+      }
+      #stats {
+        color: #94a3b8;
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas"></canvas>
+    <div id="hud">
+      <button id="play-btn" type="button">Pause</button>
+      <button id="fit-btn" type="button">Fit All</button>
+      <button id="layout-btn" type="button">Layout: milestone_cluster</button>
+      <button id="mode-btn" type="button">Ended: Fade</button>
+      <input id="scrubber" type="range" min="0" max="60000" value="0" step="16" />
+      <span id="stats">loading...</span>
+    </div>
+    <script type="module" src="/src/preview.ts"></script>
+  </body>
+</html>

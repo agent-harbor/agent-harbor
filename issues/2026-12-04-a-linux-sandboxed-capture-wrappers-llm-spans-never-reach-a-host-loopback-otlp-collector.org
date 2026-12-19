@@ -1,0 +1,92 @@
+#+TITLE: A Linux-sandboxed capture wrapper's LLM spans never reach an OTLP collector on the host's loopback
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-05
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor sbp 8e5fff743b plus the uncommitted SBP-M3 necessary-services change, ah-rest-server::verification, Linux workstation
+  :area: crates/ah-cli/src/agent/start.rs (Linux sandbox arm), llm-api-proxy OTLP export, crates/ah-rest-server/tests/verification.rs
+  :END:
+
+* Observed
+
+  Since decision B of SBP-M3 (2026-12-01) a REST task that names no sandbox
+  runs its agents in the =local= sandbox. With the session's upstream LLM and
+  the REST server reachable from the sandbox (the necessary services of
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= §7, decided 2026-12-04),
+  =e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector=
+  runs the whole campaign: the three sessions reach their scenario servers
+  through their capture routes, the Manager spawns both sub-sessions through
+  the session listener, and all three complete. It then fails at the trace:
+
+  #+begin_example
+  the trace never completed: ["ah.command_exec", "ah.command_exec", "ah.turn",
+  "ah.session", "ah.campaign", "ah.command_exec", "ah.turn", "ah.session",
+  "ah.command_exec", "ah.turn", "ah.session"] (expected 7 LLM spans)
+  #+end_example
+
+  Every span the recorders and the executor export (outside the sandbox)
+  arrives; none of the capture wrapper's (=chat …=, =responses …=,
+  =ah.proxy.rate_limit_wait=) does. The collector listens on the host's
+  =127.0.0.1=; the capture wrapper runs inside the sandbox, where that address
+  is the sandbox's own loopback, and the host's loopback is reachable only at
+  the ports a launch names. No telemetry status file of the wrapper was
+  written in the run's status directory, so the failure was not observed
+  inside the wrapper itself; the cause above is inferred from where each
+  process runs.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "Exporter Lifecycle" hands
+  the telemetry configuration explicitly to the request-capture wrapper, an
+  exporting process, and the M5 verification asserts its LLM spans at the
+  collector. Nothing in the Linux sandbox spec makes a collector reachable
+  from inside the sandbox: the necessary services are only the upstream LLM
+  and the REST server, and a remote collector is not on the egress allowlist
+  either.
+
+* Notes
+
+  Needs a decision, not a workaround: either the configured OTLP collector is
+  a further necessary service of a sandboxed session (named per port on the
+  host's loopback, on the allowlist elsewhere), or the in-sandbox wrapper
+  hands its spans to the recorder outside the sandbox (over the sink it
+  already connects to) and the recorder exports them. Running the test with
+  =sandbox.profile = "disabled"= would hide the gap rather than close it.
+
+* Resolution (2026-12-05)
+
+  The operator chose option (b) on 2026-12-04 (relayed by fm-mgr): the
+  in-sandbox capture wrapper hands its spans to the daemon outside the sandbox
+  through the session's authenticated session listener, and the daemon exports
+  them to the configured collector; the collector is never a sandbox service.
+  The spec amendments are pending approval (SBP-M3 =*** Spec Changes=).
+
+  Two gaps were closed, not one. The inferred cause above was only half of it:
+  the Linux sandbox arm's environment allowlist also dropped =AH_TELEMETRY_OTEL=
+  and =AH_TRACEPARENT=, so the sandboxed wrapper had no table and started no
+  exporter at all (which is why it wrote no status file).
+
+  - =ah agent start= (=agent::necessary_services::carry_session_telemetry=)
+    gives a sandbox that reaches the session listener =AH_TELEMETRY_RELAY=
+    (the listener's =…/api/v1/telemetry/otel/ingest=) together with the
+    session's table and trace context; without a listener it gives none.
+  - A process whose environment names a relay exports OTLP/HTTP protobuf
+    there with =authorization: AhSessionToken <AH_SESSION_TOKEN>=
+    (=ah_otel::relay::relayed_settings=); nothing else about its exporter
+    changes.
+  - The daemon's ingest (=handlers::telemetry_ingest=, session token only)
+    re-applies the session table's content policy and the recorder's shield,
+    stamps =ah.session_id=, and queues the requests on an exporter of the
+    session's own table, keeping their trace context and resource.
+
+  Tests: =crates/ah-cli/tests/sandbox_necessary_services.rs= (the wrapper's
+  exporter inside a real sandbox gets its LLM span to a host-loopback
+  collector through the listener; the ingest refuses an unauthenticated call;
+  the collector's port stays unreachable), =ah_otel::relay= unit tests. With
+  this change =verification= receives every LLM span and passes its trace,
+  cost and shielding assertions; it still fails earlier, on its sessions'
+  status, because upstream =1bef9bd18b= ends a supervised exit 0 without a
+  completion proof in =interrupted= rather than =completed=.
+

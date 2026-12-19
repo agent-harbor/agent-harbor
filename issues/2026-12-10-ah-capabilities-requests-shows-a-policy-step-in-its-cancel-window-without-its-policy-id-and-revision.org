@@ -1,0 +1,69 @@
+#+TITLE: =ah capabilities requests= shows a policy-settled step still in its cancel window as bare =policy=, without the =policy:<id>@<revision>= it shows for a grant's =grant:<id>=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/capabilities_cmd.rs= (=render_requests=)
+  :spec: =specs/CLI/capabilities.md= "ah capabilities requests"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =render_requests= (crates/ah-cli/src/capabilities_cmd.rs:426-438@0abed1535a):
+
+  #+begin_src rust
+  let settled = match (&request.settled_by, &request.pending_policy, &request.pending_grant) {
+      (Some(by), _, _) => by.clone(),
+      (None, Some(pending), _) => format!("policy (runs {}, cancellable)", pending.runs_at),
+      (None, None, Some(pending)) => format!(
+          "grant:{} (runs {}, cancellable)",
+          pending.grant_id, pending.runs_at
+      ),
+      (None, None, None) => "-".to_string(),
+  };
+  #+end_src
+
+  While a step waits out its cancel window the server has recorded no
+  decision, so =settledBy= is absent (it is derived from =document.decision=,
+  crates/ah-rest-server/src/handlers/approvals.rs:283) and the pending arm is
+  taken. The grant arm names the grant; the policy arm drops the policy id and
+  revision although =PendingPolicy= carries them (=policy_id=,
+  =settlement.revision=; crates/ah-rest-api-contract/src/approvals.rs:1525-1537
+  and :602-616).
+
+* Expected
+
+  specs/CLI/capabilities.md:72-75@0abed1535a ("ah capabilities requests"):
+  "One row per approval request: id, status, category, who settled it and the
+  step. Who settled it is =person=, =grant:<id>= or
+  =policy:<id>@<revision>=; a step settled by a grant or the policy and still
+  in its cancel window shows when it runs and that it can be cancelled."
+
+  So a cancel-window policy step should read like
+  =policy:<id>@<revision> (runs ..., cancellable)=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. The unit test
+  =requests_show_who_settled_each= (capabilities_cmd.rs:588-638) covers only
+  settled rows, not the pending arms.
+
+* Related
+
+  - specs/Interactive-Login-Requests.md APR-AREQ9 (cancel windows, who settled).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Extend =requests_show_who_settled_each= with a request whose =settled_by= is
+  =None= and =pending_policy= is =Some(PendingPolicy { policy_id: "4",
+  settlement: PolicySettlement { revision: 9, .. }, runs_at: "...", .. })=;
+  assert the row contains =policy:4@9= and =cancellable=. It fails today.

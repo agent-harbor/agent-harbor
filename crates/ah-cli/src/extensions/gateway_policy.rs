@@ -39,10 +39,10 @@
 //!   read-tier call is forwarded: nothing runs as `unattended` on an effect
 //!   the gateway does not hold. The next decision tries the read again.
 //!
-//! A gateway launched **without a session id** has no copy and reads none. It
-//! keeps the behaviour from before the policy layer: its read-tier calls are
-//! forwarded, and recorded with no session and no policy revision (whether
-//! it should be refused instead is an open question of the section).
+//! There is no gateway without a session (§ "Every connector call has a
+//! session"): the gateway refuses to start without one, so every copy is a
+//! session's and every call-log record names its session and the revision of
+//! the copy that decided.
 //!
 //! The clock is injectable ([`GatewayClock`]) so the 30-second rule is tested
 //! without waiting.
@@ -191,7 +191,7 @@ struct CacheState {
 /// The gateway's copy of its session's effective policy and when to read it
 /// again (module docs).
 pub struct PolicyCache {
-    session: Option<String>,
+    session: String,
     clock: Arc<dyn GatewayClock>,
     state: Mutex<CacheState>,
     /// Serializes reads, so concurrent decisions read the policy once.
@@ -199,10 +199,11 @@ pub struct PolicyCache {
 }
 
 impl PolicyCache {
-    /// A cache for session `session` (none, or a blank id: no copy ever).
-    pub fn new(session: Option<String>, clock: Arc<dyn GatewayClock>) -> Self {
+    /// A cache for session `session`, a non-blank id the gateway checked
+    /// before it built the cache ([`super::gateway::require_gateway_session`]).
+    pub fn new(session: String, clock: Arc<dyn GatewayClock>) -> Self {
         Self {
-            session: session.filter(|id| !id.trim().is_empty()),
+            session,
             clock,
             state: Mutex::new(CacheState::default()),
             reading: tokio::sync::Mutex::new(()),
@@ -248,17 +249,11 @@ impl PolicyCache {
     }
 
     /// A copy that may decide now, reading the policy from `source` when the
-    /// one held may not. `Err` says why there is none: no session, or the
-    /// read failed (the copy held is then discarded, so the gateway fails
-    /// closed until a read succeeds).
+    /// one held may not. `Err` says why there is none: the read failed (the
+    /// copy held is then discarded, so the gateway fails closed until a read
+    /// succeeds).
     pub async fn fresh(&self, source: &impl PolicySource) -> Result<Arc<PolicyCopy>, String> {
-        let Some(session) = self.session.as_deref() else {
-            return Err(
-                "this gateway runs without an Agent Harbor session (--session), so it \
-                 holds no copy of a session's capability policy"
-                    .to_string(),
-            );
-        };
+        let session = self.session.as_str();
         if let Some(copy) = self.usable() {
             return Ok(copy);
         }
@@ -322,9 +317,8 @@ pub enum CallOutcome {
 /// credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CallRecord {
-    /// The session; `null` for a gateway launched without a session id
-    /// (which forwards its read-tier calls as before the policy layer).
-    pub session: Option<String>,
+    /// The session the call was made in (a gateway always has one).
+    pub session: String,
     /// The connector Extension.
     pub extension: String,
     /// The tool.
@@ -338,9 +332,8 @@ pub struct CallRecord {
     pub context: String,
     /// The effect that let it run (`unattended`).
     pub effect: String,
-    /// The policy revision of the copy that decided; `null` when no copy
-    /// decided (a gateway without a session id holds none).
-    pub policy_revision: Option<u64>,
+    /// The policy revision of the copy that decided.
+    pub policy_revision: u64,
     /// When the outcome was known (RFC 3339, UTC).
     pub time: String,
     /// How the call ended.
@@ -428,14 +421,14 @@ impl CallLog {
         tracing::info!(
             target: "ah_audit",
             event = "connector_read_forwarded",
-            session = record.session.as_deref().unwrap_or("-"),
+            session = %record.session,
             extension = %record.extension,
             tool = %record.tool,
             capability = %record.capability,
             tier = %record.tier,
             context = %record.context,
             effect = %record.effect,
-            policy_revision = ?record.policy_revision,
+            policy_revision = record.policy_revision,
             time = %record.time,
             outcome = ?record.outcome,
             "a read-tier connector call ran inside the session"
@@ -553,7 +546,7 @@ mod tests {
     #[tokio::test]
     async fn a_newer_revision_noted_during_a_read_outlives_it() {
         let cache = Arc::new(PolicyCache::new(
-            Some("session-1".to_string()),
+            "session-1".to_string(),
             Arc::new(SystemClock),
         ));
         let source = RacingSource {
@@ -568,7 +561,7 @@ mod tests {
         assert_eq!(*source.reads.lock().unwrap(), 2);
 
         let other = Arc::new(PolicyCache::new(
-            Some("session-1".to_string()),
+            "session-1".to_string(),
             Arc::new(SystemClock),
         ));
         let caught_up = RacingSource {

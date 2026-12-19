@@ -1,0 +1,61 @@
+# Rendered by `ah cloud env render` from .agents/cloud-environments.toml; edit the declaration, not this file.
+# Environment reprobuild: bundle reprobuild (family devshell-reprobuild).
+name: Copilot Setup Steps
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+jobs:
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+      - name: Restore bundle reprobuild
+        shell: bash
+        env:
+          ARTIFACT_READER: ${{ secrets.ARTIFACT_READER }}
+        run: |
+          set -euo pipefail
+          # ah: access (CPAF github-release), family devshell-reprobuild
+          ah_gh_api=https://api.github.com
+          ah_repo=metacraft-labs/devshell-bundles
+          ah_tag=latest-devshell-reprobuild
+          ah_curl() {
+            if [ -n "${REPRO_BUNDLE_TOKEN:-}" ]; then
+              printf 'header = "Authorization: Bearer %s"\n' "$REPRO_BUNDLE_TOKEN" \
+                | curl --proto '=https' --proto-redir '=https' -fsSL --config - "$@"
+            else
+              curl --proto '=https' --proto-redir '=https' -fsSL "$@"
+            fi
+          }
+
+          # ah: credential. Tracing stays off while the credential is in a variable.
+          set +x
+          : "${ARTIFACT_READER:?the artifact-reader credential ARTIFACT_READER is not set}"
+          REPRO_BUNDLE_TOKEN="$ARTIFACT_READER"
+          unset ARTIFACT_READER
+          export REPRO_BUNDLE_TOKEN
+
+          # ah: restore reprobuild from the family's latest pointer (CENV-D3).
+          ah_restore=$(mktemp)
+          ah_asset=$(ah_curl -H 'Accept: application/vnd.github+json' "$ah_gh_api/repos/$ah_repo/releases/tags/$ah_tag" \
+            | tr -d '\n' | sed -n 's/.*"url": *"\([^"]*\/releases\/assets\/[0-9]*\)"[^{}]*"name": *"restore\.sh".*/\1/p')
+          [ -n "$ah_asset" ] || { echo "ah: no restore.sh in release $ah_tag of $ah_repo" >&2; exit 1; }
+          ah_curl -H 'Accept: application/octet-stream' -o "$ah_restore" "$ah_asset"
+          if ! REPRO_BUNDLE_STRICT=1 bash "$ah_restore" --activate "github-release:$ah_repo@$ah_tag"; then
+            unset REPRO_BUNDLE_TOKEN; rm -f "$ah_restore"
+            echo 'ah: bundle reprobuild was not restored; see /var/log/repro-bundle.log' >&2
+            exit 1
+          fi
+          unset REPRO_BUNDLE_TOKEN; rm -f "$ah_restore"
+      - name: On-start
+        shell: bash -leo pipefail {0}
+        run: |
+          repro hooks ensure --vcs

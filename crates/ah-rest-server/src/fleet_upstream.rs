@@ -238,6 +238,25 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// POST `body` to `path` of `server`'s captcha ledger
+    /// (`crate::captcha_ledger`, AQ13), over the daemon's connection with
+    /// the catalog entry's credential and this machine's device id
+    /// (`X-AH-Device-Id`), and return the answer. A daemon with no
+    /// connection to `server` answers [`FleetUpstreamError::Unavailable`]:
+    /// the caller refuses `cap_unavailable`, never reserves locally.
+    async fn captcha_ledger_post(
+        &self,
+        server: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (path, body);
+        Err(FleetUpstreamError::Unavailable {
+            server: server.to_string(),
+            detail: "this daemon has no connection to it".to_string(),
+        })
+    }
+
     /// `server`'s inbox (its `GET /api/v1/inbox`), read over the daemon's
     /// connection with the catalog entry's credential, for the merged inbox
     /// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
@@ -336,6 +355,19 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// Stop the Manager's activity on `server`'s inbox item `item_id`, for
+    /// the user (its `POST /api/v1/inbox/items/{itemId}/stop-manager`): the
+    /// stop is taken where the item's claims are held. A refusal is the
+    /// server's, relayed.
+    async fn stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        let _ = item_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
     /// Send `server` a Manager's decision about its session `session_id`
     /// (its `POST /api/v1/sessions/{id}/manager-decision`): only the decision
     /// crosses servers, and the owner checks the claim, the wait and the
@@ -365,6 +397,24 @@ pub trait FleetUpstream: Send + Sync {
         request: &SessionPromptRequest,
     ) -> Result<SessionPromptResponse, FleetUpstreamError> {
         let _ = (session_id, request);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Send `server` an answer to the question its session `session_id`
+    /// holds under `request_id` (its
+    /// `POST /api/v1/sessions/{id}/feedback/{request}/respond`), as the
+    /// daemon's own answer route does for a fleet session: the owner checks
+    /// that the question is still held and types the answer. Its body
+    /// (`accepted`, or `accepted: false` with a `reason`) is relayed as it
+    /// answered; an error status is a refusal, relayed.
+    async fn respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (session_id, request_id, request);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

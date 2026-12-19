@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Add an agentQuestion scenario event, translate it to each supported agent's concrete question mechanism, and build a third-party-agent TUI model that detects an on-screen question and drives it via simulated input — validated per agent. This is the test infrastructure that lets us exercise the Manager-reply flow (and the human Input-Required flow) end-to-end with real agent software. Building on that, treat the synchronous blocking agentQuestion as a first-class category (a contract SessionEvent::AgentQuestion + production park/release wiring), add the single --auto-answer knob (config→env→CLI→REST → resolved ConsentBoundary, engine-derived default) that governs automatic Manager answering with a human fallback (inline activity-feed card + inbox-on-stop), and verify it with a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
-  :related_specs: [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:Scenario-Format.status.md][Scenario Format Status]], [[file:../specs/Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:Agent-Request-Fixtures.milestones.org][Agent Request Fixtures Milestones]], [[file:../specs/Manager-Agent.md][Manager Agent]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:../specs/Session-Lifecycle.md][Session Lifecycle]], [[file:../specs/ah-agent-record.md][ah-agent-record]], [[file:../specs/Prevented-Halts-Metric.md][Prevented Halts Metric]]
+  :related_specs: [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:../docs/archive/milestone-status/Scenario-Format.md][Scenario Format Status]], [[file:../specs/Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:Agent-Request-Fixtures.milestones.org][Agent Request Fixtures Milestones]], [[file:../specs/Manager-Agent.md][Manager Agent]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:../specs/Session-Lifecycle.md][Session Lifecycle]], [[file:../specs/ah-agent-record.md][ah-agent-record]], [[file:../specs/Prevented-Halts-Metric.md][Prevented Halts Metric]]
   :END:
 
   Today the scenario format scripts tool calls, permission requests, and edits, but cannot
@@ -1055,6 +1055,29 @@
   native-TUI-DRIVEABLE via its own CLI cliclack elicitation (source-corrected — NOT
   off-TUI), gated only by wiring an eliciting MCP extension. The earlier
   "3 off-TUI-by-design" tally over-counted goose.
+
+** M15: Prompt parity — every terminal prompt whole in the browser, any option submittable
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M12, M13, M14
+   :END:
+   Delivers AQA-AREQ4 (specs/Agent-Question-Automation.md) and REST-Service/API.md
+   § "The held prompt", both approved 2026-12-06 by ZK. Where each agent stands:
+   specs/Agent-Prompt-Parity.md.
+
+   Built:
+   - The WebUI (2026-12-03, branch =ux-prompt-parity=): the shape in js-libs/rest-client
+     (=SessionAgentQuestionEvent=, =SessionAgentQuestionOption=, =AgentQuestionAnswer=),
+     the card (=AgentQuestionCard=), the stand-in of captured prompts and its stories.
+
+   Not built:
+   - The recorder filling the shape's optional fields (option ids, descriptions, previews,
+     keys, free-text flags, title, step, command, detail, danger, promptKind, autoAnswer).
+   - A parked safety prompt taking a person's answer, Yes included, and the card's
+     confirmation before a safety prompt's approving option.
+   - Each remaining gap is a line of the handover list (~/ah/ux-prompt-parity-handover.md,
+     items 1–18): the recorder and server lane has items 1–5, 11–14 and 16, the recognizer
+     lane items 6–10 and 17, and item 18 is the per-agent E2E.
 
 * Per-Agent Real Integration Verification (RA milestones)
   :PROPERTIES:

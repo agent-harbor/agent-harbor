@@ -193,6 +193,16 @@ pub enum ServerError {
     #[error("Session inspection in progress; retry after {retry_after_secs}s")]
     InspectionInProgress { retry_after_secs: u64 },
 
+    /// A message a session sends as itself, past its own or its target's
+    /// bound (ANC-AREQ7, `specs/REST-Service/API.md` § Send Prompt, "A session
+    /// as the sender"): `429` with `Retry-After` and
+    /// `code: "session_message_bound"`. Nothing was recorded.
+    #[error(
+        "too many messages from this session, or to that one, in the last minute; nothing was \
+         sent; retry after {retry_after_secs}s"
+    )]
+    SessionMessageBound { retry_after_secs: u64 },
+
     /// A usage post's item that is malformed (`POST /api/v1/llm-proxy/usage`,
     /// `specs/REST-Service/API.md`): `400` with `code:
     /// "llm_usage_item_invalid"` and `itemIndex`, the item's position in the
@@ -200,6 +210,28 @@ pub enum ServerError {
     /// content. The remote proxy splits a refused batch to isolate the item.
     #[error("usage item {index} is invalid: {reason}")]
     UsageItemInvalid { index: usize, reason: String },
+
+    /// A usage post the hub could not commit in time, or did not try because
+    /// its writers were saturated (`POST /api/v1/llm-proxy/usage`, "Stored
+    /// records"; LLM-Request-Capture.md LRC-AREQ7): `503`, or `429` when
+    /// `saturated`, with `Retry-After`. Both are transient to the proxy, which
+    /// keeps the items and posts them again; a busy hub never answers a final
+    /// `4xx`, which would make the proxy drop the batch.
+    #[error("the hub could not store the usage records now; retry after {retry_after_secs}s")]
+    UsageStoreBusy {
+        saturated: bool,
+        retry_after_secs: u64,
+    },
+
+    /// A task creation whose one-off LLM provider key cannot be held because
+    /// the vault is locked (Agent Session Supervision §3.1 rule 3;
+    /// `specs/REST-Service/API.md` § "Create Task / Session: a one-off
+    /// provider key"): `423 Locked`, problem type `…/errors/vault-locked`
+    /// and `code: "vault-locked"`, the detail the unlock message
+    /// ([`crate::session_credentials::locked_vault_refusal`], which holds no
+    /// secret). Nothing of the task was created.
+    #[error("{0}")]
+    VaultLocked(String),
 
     #[error("Rate limited")]
     RateLimited,
@@ -767,6 +799,29 @@ impl ServerError {
                 detail: message.clone(),
                 errors: Default::default(),
             },
+            ServerError::UsageStoreBusy { saturated, .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/usage-store-busy".to_string(),
+                title: if *saturated {
+                    "Too Many Requests"
+                } else {
+                    "Service Unavailable"
+                }
+                .to_string(),
+                status: Some(if *saturated {
+                    StatusCode::TOO_MANY_REQUESTS.as_u16()
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16()
+                }),
+                detail: self.to_string(),
+                errors: Default::default(),
+            },
+            ServerError::SessionMessageBound { .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/too-many-requests".to_string(),
+                title: "Too Many Requests".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: self.to_string(),
+                errors: Default::default(),
+            },
             ServerError::InspectionInProgress { .. } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/inspection-in-progress".to_string(),
                 title: "Inspection In Progress".to_string(),
@@ -779,6 +834,13 @@ impl ServerError {
                 title: "Internal Server Error".to_string(),
                 status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
                 detail: "Internal server error".to_string(),
+                errors: Default::default(),
+            },
+            ServerError::VaultLocked(detail) => ProblemDetails {
+                problem_type: VAULT_LOCKED_PROBLEM_TYPE.to_string(),
+                title: "Vault locked".to_string(),
+                status: Some(StatusCode::LOCKED.as_u16()),
+                detail: detail.clone(),
                 errors: Default::default(),
             },
             ServerError::RateLimited => ProblemDetails {
@@ -1054,6 +1116,67 @@ impl IntoResponse for ServerError {
             }
             return (StatusCode::BAD_REQUEST, Json(body)).into_response();
         }
+        if let ServerError::UsageStoreBusy {
+            saturated,
+            retry_after_secs,
+        } = &self
+        {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("retryAfterSeconds".to_string(), (*retry_after_secs).into());
+            }
+            let status = if *saturated {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return (
+                status,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(*retry_after_secs),
+                )],
+                Json(body),
+            )
+                .into_response();
+        }
+        if let ServerError::SessionMessageBound { retry_after_secs } = &self {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("code".to_string(), "session_message_bound".into());
+                fields.insert("retryAfterSeconds".to_string(), (*retry_after_secs).into());
+            }
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(*retry_after_secs),
+                )],
+                Json(body),
+            )
+                .into_response();
+        }
+        // The vault-locked refusal: the problem document with the stable
+        // code as an RFC 9457 extension member, served as
+        // `application/problem+json` (https://www.rfc-editor.org/rfc/rfc9457).
+        if let ServerError::VaultLocked(_) = &self {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("code".to_string(), VAULT_LOCKED_CODE.into());
+            }
+            return (
+                StatusCode::LOCKED,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/problem+json"),
+                )],
+                Json(body),
+            )
+                .into_response();
+        }
         if let ServerError::InspectionInProgress { retry_after_secs } = &self {
             let mut body =
                 serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
@@ -1075,6 +1198,19 @@ impl IntoResponse for ServerError {
         let status = StatusCode::from_u16(problem.status.unwrap_or(500))
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(problem)).into_response()
+    }
+}
+
+/// The problem type of [`ServerError::VaultLocked`], as
+/// `specs/REST-Service/API.md` § "Create Task / Session: a one-off provider
+/// key" gives it.
+pub const VAULT_LOCKED_PROBLEM_TYPE: &str = "https://docs.agent-harbor.com/errors/vault-locked";
+/// The stable code of [`ServerError::VaultLocked`].
+pub const VAULT_LOCKED_CODE: &str = "vault-locked";
+
+impl From<crate::session_credentials::VaultLocked> for ServerError {
+    fn from(refusal: crate::session_credentials::VaultLocked) -> Self {
+        ServerError::VaultLocked(refusal.to_string())
     }
 }
 

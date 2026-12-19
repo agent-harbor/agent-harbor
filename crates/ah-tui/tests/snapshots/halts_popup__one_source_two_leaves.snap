@@ -1,0 +1,10 @@
+---
+source: crates/ah-tui/tests/halts_popup.rs
+expression: boxed
+---
+┌ Halts prevented ─────────────────────────────────────────┐
+│ LLM provider                                             │
+│   3 × Rate limit waited out                              │
+│   1 × Switched to another account                        │
+│ Open analytics                                           │
+└──────────────────────────────────────────────────────────┘

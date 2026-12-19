@@ -2395,15 +2395,23 @@ pub struct AppState {
     pub tray_metrics: Option<Arc<TokenRateAggregator>>,
 
     /// The Fleet Balance snapshot source (`specs/Fleet-Balance/Balance-Model.md`,
-    /// Interfaces; skeleton ahead of FBAL-M1/M2).
+    /// Interfaces; milestone FBAL-M2).
     ///
-    /// When `Some`, `GET /api/v1/fleet/balance` serves its current snapshot
-    /// and `GET /api/v1/fleet/events` streams each published one. When
-    /// `None`, no balance is computed on this server and both answer `501`,
-    /// the gap the WebUI and the tray are designed for. Nothing installs a
-    /// source in production yet; tests publish scripted snapshots through
-    /// [`crate::fleet_balance::fleet_balance_channel`].
+    /// When `Some`, `GET /api/v1/fleet/balance` serves the caller's
+    /// organization's current snapshot and `GET /api/v1/fleet/events` streams
+    /// each one published for it. When `None`, no balance is computed on this
+    /// server and both answer `501`, the gap the WebUI and the tray are
+    /// designed for. The unified server of `ah daemon` and of the hub
+    /// (`ah server start`) installs a computed source
+    /// ([`crate::fleet_balance::FleetBalanceSource::computed`]), which the
+    /// server's aggregator samples; the standalone `ah-rest-server` binary
+    /// installs none and answers `501`. Tests may instead publish scripted
+    /// snapshots through [`crate::fleet_balance::fleet_balance_channel`].
     pub fleet_balance: Option<crate::fleet_balance::FleetBalanceSource>,
+    /// The stored changes of the Fleet Balance remedies, which the fleet
+    /// event stream sends as `remedy` events (Remedies.md § REST; FBAL-M4,
+    /// [`crate::fleet_remedies`]).
+    pub fleet_remedy_events: crate::fleet_remedies::RemedyEvents,
 
     /// Multi-server tray aggregator (Remote-Mode M4).
     ///
@@ -2467,6 +2475,16 @@ pub struct AppState {
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
 
+    /// SDS5: the session listener this server's launched sessions are told,
+    /// and the one it bound itself until `Server::bind` serves it
+    /// ([`crate::data_auth::SessionListenerSlot`]).
+    pub session_listener: crate::data_auth::SessionListenerSlot,
+
+    /// The exporters of the session telemetry ingest
+    /// ([`crate::handlers::telemetry_ingest`]): one per distinct session
+    /// `[telemetry.otel]` table, started on first use.
+    pub session_exporters: Arc<crate::session_otel::SessionTableExporters>,
+
     /// The daemon's UI credentials (WebUI login codes and sessions, the
     /// Electron GUI's token), minted only over the control socket and checked
     /// by `crate::data_auth` on data endpoints (SDS5).
@@ -2480,6 +2498,12 @@ pub struct AppState {
     /// one request and one UI credential (`crate::person_credential`,
     /// APR-AREQ6).
     pub person_credentials: Arc<crate::person_credential::PersonCredentials>,
+
+    /// The decision challenges this server issued to enrolled approval
+    /// front-ends and has not seen used
+    /// (`crate::handlers::approval_front_ends`, APR-AREQ12).
+    pub approval_front_end_challenges:
+        Arc<crate::handlers::approval_front_ends::DecisionChallenges>,
 
     /// The browsers hosting approval requests' surfaces, driven over their
     /// debugging pipes (`crate::approval_surface_hosts`, APR-AREQ6).
@@ -2556,6 +2580,10 @@ pub struct AppState {
     /// ends each (`crate::voice_rings`), and the bridge to the call engine
     /// that runs the answered ones (`crate::voice_engine`).
     pub voice_rings: Arc<crate::voice_engine::VoiceCalls>,
+
+    /// Waiting voice endpoint pairings and the signed requests' replay
+    /// window (`crate::voice_endpoints`); the registry itself is in `db`.
+    pub voice_endpoints: Arc<crate::voice_endpoints::VoiceEndpoints>,
 
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
@@ -3317,6 +3345,12 @@ pub struct AppState {
     /// started by an in-place hand-over opens it in the background
     /// ([`crate::deferred_capability`]); a request that needs it waits for it.
     pub sandbox_jobs: SandboxJobsSlot,
+
+    /// Live event capture of remote cloud sessions, one observer per remote
+    /// session (`specs/Cloud-Session-Event-Capture.md`, CACP-D3): the
+    /// installed capture drivers and the running capture loops behind
+    /// `POST /api/v1/cloud/sessions/attach`.
+    pub cloud_capture: std::sync::Arc<crate::cloud_capture::CloudCaptureRegistry>,
 
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///

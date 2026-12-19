@@ -85,7 +85,8 @@ mounted="${work}/mounted-install.sh"
 (
   cd "$root" &&
     PATH="${bin}:${PATH}" FAKE_DOCKER_ARGS="$args_file" FAKE_DOCKER_SCRIPT="$mounted" \
-      ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:1 --skip-webui debian:12
+      ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:1 --keys-dir "${root}/packaging/keys" \
+      --skip-webui debian:12
 ) >>"$log" 2>&1
 e2e_rc=$?
 if [ "$e2e_rc" -eq 0 ]; then pass; else fail "[e2e] the harness exited ${e2e_rc} with a docker that succeeds"; fi
@@ -100,6 +101,27 @@ container_cmd="$(cat "$args_file" 2>/dev/null)"
 expect_contains "e2e container command" "$container_cmd" "sh -s -- --yes < /install.sh"
 expect_lacks "e2e container command" "$container_cmd" "sh /install.sh"
 expect_contains "e2e debian:12 is known" "$container_cmd" "APT_REPO_URL="
+# The APT and YUM test repositories are signed (specs/Packaging.md § "The
+# release key and its keyring package"): no SKIP_GPG_CHECK for them, and the
+# bundle pins the keys it is given, so a run without --keys-dir is refused.
+expect_lacks "e2e debian:12 is signed" "$container_cmd" "SKIP_GPG_CHECK"
+if grep -q "ARCHIVE_KEYRING_FINGERPRINTS=$(find "${root}/packaging/keys" -name '*.asc' -exec basename {} .asc \; | head -n 1)" "$mounted" 2>/dev/null; then
+  pass
+else
+  fail "[e2e] the bundle does not pin the keys of --keys-dir"
+fi
+: >"$args_file"
+if (
+  cd "$root" &&
+    PATH="${bin}:${PATH}" FAKE_DOCKER_ARGS="$args_file" FAKE_DOCKER_SCRIPT="$mounted" \
+      ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:1 --skip-webui debian:12
+) >>"$log" 2>&1; then
+  fail "[e2e] debian:12 ran without --keys-dir"
+elif [ -s "$args_file" ]; then
+  fail "[e2e] docker ran for debian:12 without --keys-dir"
+else
+  pass
+fi
 
 # --- 3. the test repositories use the production layout ----------------------
 if grep -q -- '--repo-path' "${root}/scripts/build-test-repos.sh"; then
@@ -145,6 +167,18 @@ expect_contains "bundler" "$(cat "${root}/scripts/bundle-install-script.sh")" "/
 release_yml="$(cat "${root}/.github/workflows/release.yml")"
 nix_ci_yml="$(cat "${root}/.github/workflows/nix-ci.yml")"
 expect_contains "release deploy" "$release_yml" "pages deploy dist --project-name=agent-harbor-install"
+# The job has no dev shell (IS-M2), so nothing puts yarn on PATH, and
+# cloudflare/wrangler-action runs `yarn` because the repository has a
+# yarn.lock: the v0.6.18 release run 47553558733 failed its deploy with
+# "Unable to locate executable file: yarn". The job runs Wrangler from the
+# flake's pinned nixpkgs instead, as its bundle step runs PowerShell.
+# The deploy is its own job, after the repositories serve the script's keys
+# (specs/Packaging.md, Publishing the install script;
+# tests/install_script_publish_order_contract.py checks its dependencies).
+install_job="$(awk '/^  deploy-install-script:/{p=1;print;next} p&&/^  [a-z][a-z0-9-]*:$/{exit} p' "${root}/.github/workflows/release.yml")"
+expect_lacks "release deploy job" "$install_job" "cloudflare/wrangler-action"
+expect_contains "release deploy job" "$install_job" \
+  "nix shell --inputs-from . nixpkgs#wrangler -c wrangler pages deploy dist --project-name=agent-harbor-install --branch=main"
 expect_contains "release /windows gate" "$release_yml" "scripts/bundle-install-script.sh --without-windows dist"
 expect_contains "release /windows check" "$release_yml" "tests/install_script_windows_served_test.py --base-url https://install.agent-harbor.com"
 expect_contains "preview /windows check" "$nix_ci_yml" "tests/install_script_windows_served_test.py"

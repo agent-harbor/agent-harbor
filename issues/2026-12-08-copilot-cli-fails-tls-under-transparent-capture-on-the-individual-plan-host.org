@@ -1,0 +1,98 @@
+#+TITLE: Copilot CLI fails TLS under transparent request capture: api.individual.githubcopilot.com shares the captured origin but gets the api.githubcopilot.com certificate
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-08
+  :resolved: 2026-12-08
+  :observed_in: arch (x86-64 Linux), =ah= built from the =sac= branch (agent-harbor 6b36e807faf0 plus SAC-M8), GitHub Copilot CLI 1.0.105, logged in through the GitHub CLI's token (=GH_TOKEN=)
+  :area: crates/ah-domain-types/src/agent.rs (Copilot's provider model, the production hosts the capture routes cover), crates/llm-api-proxy (raw-tls-mitm-launch's certificate for a redirected origin)
+  :END:
+
+  =ah copilot --non-interactive --no-sandbox --working-copy in-place
+  --fs-snapshots disable --model gpt-5-mini "/review src/lib.rs"= with
+  transparent request capture on (the default; =AH_REQUEST_CAPTURE=required=
+  in the SAC-M8 run) failed before any model request:
+
+  #+begin_example
+  Error: Failed to load models
+
+  Error: error sending request for url (https://api.individual.githubcopilot.com/models): client error (Connect): error:0A000086:SSL routines:tls_post_process_server_certificate:certificate verify failed:[…] (hostname mismatch)
+  #+end_example
+
+  The capture wrapper's =launcher.json= shows one route, for
+  =api.githubcopilot.com=, redirected by origin address
+  (=140.82.114.21:443=127.0.0.1:<mitm>=). A Copilot Individual login talks
+  to =api.individual.githubcopilot.com=, which resolves to the same address,
+  so its connection reaches the MITM listener too, and the listener answers
+  with the certificate it minted for =api.githubcopilot.com=. Copilot CLI
+  rejects it (hostname mismatch) and the launch ends with exit status 1.
+
+  Found by the SAC-M8 matrix (=just test-agent-config-e2e=, test
+  =sac_m8_command_expands_in_real_agent= and
+  =sac_m8_launch_report_matches_effect=), where Copilot CLI is reported
+  failed for this reason.
+
+* Expected
+
+  [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § "When capture runs: the default and the
+  opt-outs": capture is on by default for every monitored launch and observes
+  the agent's provider traffic. A capture-wrapped launch must not break the
+  agent's own provider connection: either Copilot's provider model lists the
+  plan-specific inference hosts (=api.individual.githubcopilot.com=,
+  =api.business.githubcopilot.com=, =api.enterprise.githubcopilot.com=) so
+  each is routed with its own certificate, or the MITM mints the certificate
+  for the name the client asked for (SNI) on a redirected origin.
+
+* Why it matters
+
+  Every =ah copilot= launch of a Copilot Individual user fails at start while
+  capture is on, which is the default; the only way to run is
+  =AH_REQUEST_CAPTURE=0= or =--no-monitoring=, which loses the session's
+  request record. The SAC-M8 matrix cannot check Shared Agent Configuration
+  in Copilot CLI until it is fixed.
+
+* Resolution (2026-12-08, SAC-M8)
+
+  Fixed where it lived, in two parts.
+
+  1. The local capture listener routes a redirected connection by its TLS
+     SNI, not by the address it was made to
+     (=crates/llm-api-proxy/src/mitm.rs=, =handle_tcp_mitm_connection=). It
+     peeks the ClientHello without consuming it (=peek_client_hello_sni=,
+     =parse_client_hello_sni=). An SNI naming a routed host is intercepted as
+     before. An SNI naming a host with no route is relayed unopened to that
+     host's port 443, the way a =CONNECT= to an unrouted host is tunnelled
+     (=ConnectPolicy::TunnelUnrouted=), so the client completes TLS with the
+     host's own certificate. Collection mode refuses it instead. This fixes the
+     whole class: any name that shares a routed host's address.
+  2. Copilot's provider model routes the three plan API hosts GitHub lists
+     (=api.individual.githubcopilot.com=, =api.business.githubcopilot.com=,
+     =api.enterprise.githubcopilot.com=; =crates/ah-domain-types/src/agent.rs=).
+     The listener's certificate names them and their requests are captured.
+     They are forward-only: no scripted backend emulates them, and the remote
+     proxy's credential injection and fleet-CA name constraints, which cover
+     only backend-serviced hosts, are unchanged.
+
+  [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § "Transparent interpose/MITM path", step 4,
+  now states the SNI routing (SAC-M8 Spec Changes, approval pending).
+
+  Regression tests:
+  - =raw_tls_mitm_gives_each_sni_on_a_shared_address_its_own_certificate=
+    (=crates/llm-api-proxy/tests/raw_tls_mitm.rs=): two host names reach one
+    listener address. The routed one verifies against the capture CA. The
+    other verifies against its own server's CA and presents that server's
+    leaf. A negative control shows the capture CA never signs for it.
+    Mutation: with the SNI routing disabled, the test fails with
+    =InvalidCertificate(UnknownIssuer)=.
+  - =mitm::tests::client_hello_sni_is_read_from_a_real_client_hello= covers
+    the parser against a real rustls ClientHello, every truncation, a non-TLS
+    prefix, a non-ClientHello handshake and a ClientHello without extensions.
+  - =provider_model_hosted_subscription_host_sets= in =ah-domain-types= now
+    lists the plan hosts.
+
+  Verified with the real agent (2026-12-08, arch): =AH_SAC_M8_AGENTS=copilot
+  just test-agent-config-e2e=, Copilot CLI 1.0.105 on its default model
+  =gpt-6-luna=, with every request on =api.individual.githubcopilot.com=
+  captured: 9 passed, exit 0 (=.result/sac-m8/copilot-run-4.log=). The full
+  matrix passed it as well (=.result/sac-m8/final-run-2026-12-08-b.log=).

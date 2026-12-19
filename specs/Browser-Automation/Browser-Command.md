@@ -78,7 +78,7 @@ whose terms forbid agents should be set `operator-only`.
 
 ### Non-Goals (v1)
 
-- No process-survival across reboots. Idle-bounded instances (see [Instance Lifecycle](#instance-lifecycle)) live only for the duration of the user's login session and are reaped after 30 min of inactivity. Long-lived session machinery that survives reboots remains a v2 concern; the Rust crate `cloud-automation-core` covers that use case for production integrations.
+- No process-survival across reboots. Idle-bounded instances (see [Instance Lifecycle](#instance-lifecycle)) live only for the duration of the user's login session and are reaped after 30 min of inactivity. Long-lived session machinery that survives reboots remains a v2 concern.
 - No multi-tab automation inside a single instance. v1 binds one open page per instance; spawn a second instance against a different profile if you need parallelism.
 - No video recording. Use `ah desktop` or the per-service automations when recording is required.
 - No OCR or screenshot diffing. Screenshots are produced verbatim.
@@ -349,7 +349,10 @@ declare const browser: {
     init?: RequestInit,
   ): Promise<{ status: number; headers: Record<string, string>; body: string }>;
 
-  /** Snapshot of network activity since the last `clearNetwork()` (or page load). */
+  /**
+   * Snapshot of network activity since the last `clearNetwork()` (or page
+   * load). Credential headers are withheld (see "What the methods still give").
+   */
   network(): Promise<NetworkEntry[]>;
   clearNetwork(): void;
 
@@ -376,7 +379,10 @@ declare const browser: {
     opts?: { timeout?: number; state?: 'attached' | 'visible' | 'hidden' },
   ): Promise<void>;
 
-  /** Read-only cookie listing for the current profile. */
+  /**
+   * Read-only cookie listing for the current profile. An `httpOnly` cookie is
+   * listed without its value.
+   */
   cookies(domain?: string): Promise<Cookie[]>;
 
   /** Stamp a structured artifact onto the run's manifest. Bodies are written to `--output-dir`. */
@@ -424,7 +430,8 @@ interface NetworkEntry {
 }
 interface Cookie {
   name: string;
-  value: string;
+  /** Absent for an `httpOnly` cookie. */
+  value?: string;
   domain: string;
   path: string;
   expires?: number;
@@ -846,7 +853,7 @@ for such an agent and for the script:
 | Driving a browser profile it is not granted                            | `403` unless the configuration offers `browser-profile:<name>` and the launch granted it; no browser starts                                                                          |
 | Another session's browser instance or handoffs                         | Unreachable: instances are named by a digest of the session, the listing filters by the raising session                                                                              |
 | The live page through the daemon's proxy                               | Needs the person's UI credential; a session or SDK token, the cookie on a cross-site request, a foreign `Host` or `Origin` are refused                                               |
-| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless the profile's site modes name the site; the daemon's ports, DevTools and the views never                                        |
+| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless an operator entry names that exact host; the daemon's ports, DevTools and the views never                                       |
 | A session without the network asking the daemon to browse              | `403`: a session whose sandbox has no network drives no browser                                                                                                                      |
 | A page of its own put in front of the person through the daemon        | Not proxied: only a handoff a running daemon helper attested is served, and in an opaque origin (CSP `sandbox`)                                                                      |
 | Keeping a browser instance past the session's end                      | Stopped when the session ends; a run is stopped as soon as its session ends                                                                                                          |
@@ -919,7 +926,7 @@ in this order, and the first check that fails sends the page to the person
    outward step taken to act on the site.
 2. **An agent session** (`no_session`). A person's `ah browser` at the
    terminal has no session and so no grant: the person solves it.
-3. **A provider** (`no_provider`, `provider_unavailable`). `[captcha-solver]`
+3. **A provider** (`no_provider`, `provider_unavailable`, `provider_suspended`). `[captcha-solver]`
    of the user's or organization's configuration
    ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section));
    none is configured by default. Its secret is a vault service credential
@@ -940,14 +947,101 @@ in this order, and the first check that fails sends the page to the person
    grant with amount caps does not cover a solve either: a captcha states no
    amount before the provider answers; the provider's monthly cap bounds the
    spend.
-5. **The monthly cap** (`cap_reached`). The provider's spend this calendar
-   month (UTC) plus `max-cost-per-solve-minor` must not pass
-   `monthly-cap-minor`. The check and the reservation of that amount are one
-   step under an exclusive lock on the spend ledger beside the daemon's
-   database (`browser-captcha-spend.json`, owner-only, per provider and
-   currency, per month), so concurrent runs cannot overshoot; a ledger that
-   cannot be read refuses rather than starts empty. A refusal is audited as
-   `captcha_spend_cap_reached`.
+5. **The monthly caps** (`cap_reached`, `cap_unavailable`). An
+   organization may set a monthly cap for itself and one for each of its
+   members, and a user may set one for themselves
+   ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section)),
+   and a provider has at least one. The requesting user's cap is the lower of
+   their own cap and the organization's per-member cap, whichever of them are
+   set. For each cap, the provider's spend this calendar month (UTC) under
+   that cap, plus `max-cost-per-solve-minor`, must not pass it. The check and the reservation are one transaction on the
+   captcha ledger on the server that holds the session's grant (per provider,
+   currency and month, for the organization and for each of its users), which
+   every daemon of the organization spends through. A solve is reserved only
+   when it fits both the organization's cap and the requesting user's cap,
+   whichever of them are set, so concurrent runs on any number of machines
+   cannot overshoot either. A daemon that cannot reach the server refuses
+   (`cap_unavailable`) rather than spend unreserved, and a ledger that cannot
+   be read refuses rather than starts empty. A refusal is audited as
+   `captcha_spend_cap_reached`, naming the cap it would pass
+   (`organization` or `user`).
+
+   **How it is built** (AQ12). Steps 3 to 5 are one call from the helper to
+   the daemon that started it, which holds the session's grant: `POST
+/api/v1/browser-helpers/captcha-reservations` with `{ site, attemptId }`
+   (`ah_rest_server::captcha_ledger`). The call names no organization,
+   session, user, provider or cap: the daemon registered the helper with a
+   random id and 256-bit key bound to the organization and session it serves
+   (the handoff attestation of [Handing the page to a person](#handing-the-page-to-a-person)),
+   and the helper sends the id (`X-Ah-Helper-Id`) and the key's HMAC over the
+   route and the body's SHA-256 (`X-Ah-Helper-Mac`). The daemon resolves the
+   provider and its caps from its own layers: the organization's layer in its
+   database (`monthly-cap-minor`, `monthly-cap-per-user-minor`) and its own
+   file layers (the user's `monthly-cap-minor`); the requesting user is the
+   session's owner as its database records it (`local-owner` for a session no
+   user created). It answers `reserved` with the reservation's id, the grant
+   that covers it and the provider to call (its URL, credential name,
+   currency, `max-cost-per-solve-minor` and timeout), or `refused` with the
+   reason. The ledger is three tables of the daemon's database
+   (`captcha_ledger_spend`, `captcha_ledger_reservations`,
+   `captcha_ledger_suspensions`); the reservation's transaction inserts the
+   reservation first (on SQLite that takes the write lock before the spend is
+   read; on PostgreSQL an advisory lock per organization, provider, currency
+   and month serializes it), checks the suspension and each cap, and adds the
+   reservation to the organization's row and the user's. A helper the
+   daemon gave no ledger URL, or one whose call fails, refuses
+   `cap_unavailable` and calls no provider.
+
+   **Where the organization's ledger is.** Those tables are the ledger only
+   of the servers that use that database: one daemon, or the replicas of
+   one hub. A workstation daemon has a database of its own, so it is not
+   how the daemons of an organization on several machines share a ledger.
+   What each of them holds (2026-12-13):
+   - A session started on a workstation daemon, its capability grants
+     (`capability_grant` rows of `login_requests`) and that daemon's copy of
+     the organization's configuration layer (`Scope::DbOrg` fragments) are
+     in that daemon's database only; no grant or organization fragment is
+     synchronized with a hub. The hub the daemon catalogs receives a mirror
+     of the session (`PUT /api/v1/sessions/{id}/direct`, a `direct_sessions`
+     row naming the origin device, `X-AH-Device-Id`, and the user the
+     daemon's credential authenticates), not its grants.
+   - A session a hub places on a fleet executor has its row on the hub,
+     none on the executor's daemon, so that daemon's browser host does not
+     serve it; solving a captcha for such a session is not supported.
+   - No single configuration key names "the organization's server": each
+     feature names a `[servers.<name>]` entry of its own (`remote-server`,
+     the control plane the daemon enrolls with;
+     `credentials.account-limits.sync-server`, the hub that collects account
+     limits).
+
+   **The organization's server ledger** ([AQ13](../../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org)).
+   A daemon whose organization keeps its ledger on another server
+   (`captcha-solver.ledger-server`, a `[servers.<name>]` entry;
+   [Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section))
+   answers its helper's reservation this way:
+   1. It checks the session's grant itself, in its own database (step 4):
+      grants stay on the daemon that holds the session.
+   2. It forwards the reservation to that server, `POST
+/api/v1/captcha-ledger/reservations` with `{ sessionId, site,
+attemptId, userOwnCapMinor? }`, authenticated with its own credential
+      for that catalog entry and its device id (`X-AH-Device-Id`).
+   3. That server reserves only for a session whose mirror it holds from
+      that device (the `direct_sessions` row the daemon's session mirror
+      wrote); a session it does not mirror, or mirrors from another device,
+      is refused. It counts the reservation under the user that mirror
+      records, reads the provider, its suspension, the organization's cap
+      and the per-member cap from its own organization layer, takes
+      `userOwnCapMinor` as the user's own cap (which can only lower the
+      user's cap), and reserves in one transaction on its ledger.
+   4. The settlement is forwarded the same way (`POST
+/api/v1/captcha-ledger/settlements` with `{ sessionId, reservationId,
+costMinor?, attemptId }`); that server settles only a reservation it
+      made for that device's mirrored session, once.
+
+   A daemon that cannot reach that server, or gets no answer it can read,
+   refuses `cap_unavailable` and never reserves in its own tables. A user's
+   layer cannot unset or redirect a `ledger-server` the organization's layer
+   names.
 
 **What goes to the provider is the page's.** The Electron host, not the
 script, gives the page URL (the top-level page's). A token captcha's
@@ -975,8 +1069,33 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. The secret and the solution are never logged; the script
+of spending less. A settlement names the reservation it settles (`POST
+/api/v1/browser-helpers/captcha-settlements` with `{ reservationId,
+costMinor?, attemptId }`, attested like the reservation), and the ledger
+settles each reservation once, so a settlement sent again (a retry after a
+lost answer) changes nothing (`already_settled`). Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
+of a solve or of a failure, is counted as charged, audited as
+`captcha_overcharged`, and suspends the provider for the organization: every
+later captcha of the month goes to the person (`provider_suspended`) until an
+administrator of the organization re-enables it, which is audited too. The secret and the solution are never logged; the script
 receives the solution, nothing else does.
+
+**Re-enabling a suspended provider.** `POST
+/api/v1/captcha-solvers/{provider}/reenable` with an optional
+`{ "month": "YYYY-MM" }` (this month when absent) lifts the provider's
+suspension for the caller's organization in that month. Only a person
+holding `org.change` may, with the person credential (an agent's
+credential and an API key are refused), as for a change of the capability
+policy. It answers `404` when the provider is not suspended that month, and
+is audited as `captcha_provider_reenabled` with the person. The CLI is
+
+```bash
+ah browser captcha-solver reenable <provider> [--month YYYY-MM] [--json]
+```
+
+which asks the local daemon with the person's credential the daemon mints for
+the command on its control socket. A later overcharge suspends the provider
+again.
 
 **The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
 Harbor ships; a service with another API sits behind a small bridge that
@@ -997,9 +1116,10 @@ A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 `{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
 1 MiB, or without both fields, is a failure. `cost_minor` is a non-negative
 integer; a value that is not one counts as no report, so the whole
-reservation stays counted. The code is
+reservation stays counted, and a value above `max-cost-per-solve-minor` is
+an overcharge (above). The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
-`CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
+`CaptchaSolverProvider`, `HttpCaptchaProvider` and the decision; the ledger is the server's).
 
 ### The real-site suite
 
@@ -1341,14 +1461,21 @@ no pack check, `--pack` alone none of the file's sites.
   version no person approved is not run: it is reported `error` /
   `unapproved` with the approval request the gate raised or found, and the
   site gets no request.
-- **One attempt** is three `ah browser run-script` children on one fresh
+- **One attempt** is two `ah browser run-script` children on one fresh
   durable instance: the suite's flow loads `health_check.url` and judges it
   as a start page (`browser_real_sites_flow.js`, `CFG.health = "start"`); the
   pack's script runs on it (`run-script --pack <pack> <script> --instance
-<id>`, gate and confinement as in [Site packs](#site-packs)); when the
-  script failed or returned `healthy: false`, the flow judges the page it
-  left without loading anything (`CFG.health = "after"`). The instance is
-  stopped after the attempt, as a site's is.
+<id>`, gate and confinement as in [Site packs](#site-packs)). The page the
+  script leaves is judged in that same run, because the run's end sends it
+  to `about:blank`: the suite passes the flow with `CFG.health = "after"` as
+  `--pack-after <file>` (hidden, refused inside an agent session), and the
+  host runs it on the page once the pack's script has ended, however it
+  ended, unless the run timed out: in a sandbox of its own, still confined to
+  the pack's domains and before the run's teardown. It loads nothing. Its
+  result comes back as the run's `site_pack_after` event (`result`, or
+  `error`), which the suite reads when the script failed or returned
+  `healthy: false`. The instance is stopped after the attempt, as a site's
+  is.
 - **Outcomes.** `pass`, `challenge`, `block` and `error` as in the table
   above, plus **`broken`**: the site answered with ordinary pages and the
   pack's script failed on them, or the check's page answered `404` or `410`.
@@ -1526,6 +1653,21 @@ error, a promise or its value, `this` in a callback).
   Inside an agent session the host is the daemon's, outside the session's
   sandbox, so it refuses `browser.setInputFiles` (`FILE_INPUT_REFUSED`)
   ([From inside a sandbox](#handing-the-page-to-a-person)).
+- **Using the profile's login is not exporting it.** A script gets no more
+  of the profile's credentials than the page's own JavaScript can read, so a
+  grant to use a profile is not a grant to carry its login elsewhere.
+  `browser.cookies` lists an `httpOnly` cookie without its value.
+  `browser.network` withholds the values of the request headers `Cookie`,
+  `Authorization` and `Proxy-Authorization` and of the response header
+  `Set-Cookie` (each is listed with the value `"[withheld]"`). `browser.fetch`
+  answers with the headers a page's `fetch` sees, which never include
+  `Set-Cookie`. What the page itself can read (a cookie without `httpOnly`, a
+  token in its storage or in a response body) the script can read through
+  `browser.evaluate` and return, so a profile for a site that keeps its
+  login in page storage grants that login. A site pack's confinement to its
+  domains applies on top of this rule. An agent that may use a login but must
+  not script the page gets a restricted session instead
+  ([Restricted-Sessions-and-Credential-Isolation.md](../Restricted-Sessions-and-Credential-Isolation.md)).
 - **Why a separate process.** Node.js documents that `node:vm` "is not a
   security mechanism" (<https://nodejs.org/api/vm.html>); a script that ran in
   `node:vm` beside host objects reached the host's `process` through any
@@ -1737,8 +1879,13 @@ script }` and an empty `script`).
   running: every page and popup of the session is sent to `about:blank`
   (popups are closed), which stops the page's timers, workers and pending
   requests, and every service worker registered during the run is
-  unregistered. Only then is the policy cleared. The run's timeout covers its
-  setup and this teardown, so a hung page cannot keep the profile held.
+  unregistered (Electron cannot unregister one registration, so the service
+  workers of each origin inside the pack's domains that the run reached are
+  cleared). Only then is the policy cleared. The run's timeout covers its
+  setup and this teardown, so a hung page cannot keep the profile held: a
+  page that has not reached `about:blank` within 1.5 s has its window
+  destroyed instead (a durable instance reopens it blank on the next
+  command), and no unload handler of the page can keep it.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and

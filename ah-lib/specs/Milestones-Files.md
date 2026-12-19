@@ -33,6 +33,22 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
   either an index `.milestones.org` file or a directory of split milestone pages
   such as `milestones/<initiative>/`.
 
+### Authoritative requirements
+
+<!-- cspell:ignore MILEORG -->
+
+#### MILEORG-AREQ1 Keep active milestone tracking in Org
+
+Active Agent Harbor milestone work has a canonical Org plan. Open work from a legacy tracker goes into its existing Org plan or a new one. Historical records remain available outside the active milestone directory, with a pointer to their Org successor where one exists. This gives operators and agents one place to update work while preserving implementation and verification evidence. The repository's milestone directory contains zero Markdown status trackers, and the migration inventory accounts for every legacy tracker and its open work.
+
+#### MILEORG-AREQ2 Enforce the milestone tracker format
+
+The Agent Harbor repository check rejects tracked `*.status.md` files at any depth under `milestones/`. This prevents a second tracker from appearing in the active milestone directory. A staged legacy tracker fails the check with its path and the Org format to use. Org plans and historical Markdown outside the milestone directory pass the check.
+
+#### MILEORG-AREQ3 Verify claims when migrating status records
+
+The remaining legacy status files have canonical Org plans for unresolved milestone work. Preserve the intent and acceptance criteria of each carried item. Retain dated verification results and design evidence in reference documents. A migrated plan claims a current implementation or passing result only when supported by current code, verification, or evidence cited by the governing Org plan. This keeps past observations available while making current claims auditable. The migration inventory accounts for every source and records the evidence or remaining uncertainty for its disposition.
+
 ## Property Syntax
 
 **IMPORTANT:** All properties MUST use the `:PROPERTIES:` drawer block syntax, not the single-line `#+PROPERTY:` syntax. This ensures consistent, machine-parseable structure and improves readability.
@@ -285,7 +301,8 @@ algorithm:
    `:milestone_order:` for split-only directories. The first executable entry is
    execution position 1, the second is position 2, and so on.
 5. For each entry, build a normalized record:
-   - `id`: milestone ID, such as `M0`, `M17B`, or `IP-M1`.
+   - `id`: milestone ID, such as `M0`, `M17B`, `IP-M1`, or `DEL-9` (see
+     "Milestone ID Format").
    - `title`: optional human-readable milestone title. If omitted, tools MAY
      derive it from the `Page` link label or from the detail page heading.
    - `status`: optional milestone status. If omitted, the detail page status is
@@ -312,12 +329,19 @@ Milestone selectors operate on the extracted ordered list:
 - Omitting a selector selects every extracted entry whose status is `planned`,
   `in_progress`, `partially_completed`, or empty, after dependency gating.
 
-Dependency gating uses the extracted list plus `:depends_on:`. A milestone can
-start only when every dependency that names another extracted milestone is
-`completed` or `done`. Non-ID dependency expressions such as
+Dependency gating uses the extracted list, `:depends_on:` and
+`:external_prereqs:`. A milestone can start only when every dependency that
+names another extracted milestone is `completed` or `done`, and every
+`:external_prereqs:` entry (`<file>#<ID>`, the file resolved relative to the
+directory of the plan that names it) names a milestone whose status is
+`completed` or `done`. An entry that does not resolve blocks admission and is
+reported by `ah milestone check`. Non-ID dependency expressions such as
 `MilestoneCoverage(...)` or `computeProfileClosure(...)` are allowed only when
-the plan documents them in `:external_prereqs:` or in a generated dependency
-closure section; otherwise they are treated as unresolved dependencies.
+the plan names the milestones they stand for in `:external_prereqs:` or
+documents them in a generated dependency closure section; otherwise they are
+treated as unresolved dependencies.
+☐ Not implemented:
+[M45](../../milestones/ah-workflow-commands.milestones.org).
 
 ### Detail Pages
 
@@ -389,7 +413,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`, `superseded` (the alias `done` ≡ `completed` is also accepted). See [Terminal statuses](#terminal-statuses-completed-blocked-superseded) |
 | `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                                                            |
 | `:prior_milestones:` | No       | Space- or comma-separated references to prior milestone campaigns or IDs that established relevant groundwork (orients cold-start agents)                                                                                 |
-| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                                                    |
+| `:external_prereqs:` | No       | Space- or comma-separated `<file>#<ID>` milestone references into other plan files; each gates admission (see [Ordered Milestone Extraction](#ordered-milestone-extraction))                                              |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below)                                 |
 | `:review:`           | No       | `passed <YYYY-MM-DD> by <who>`, written only by a passing `ah review milestone`. See [Review Record](#review-record)                                                                                                      |
 | `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                                                   |
@@ -531,17 +555,47 @@ derived from passing verification tests, never from an estimate.
 #### Dependency Validation Rules
 
 1. Every ID in `:depends_on:` MUST refer to an earlier milestone in the same file.
-2. A milestone MUST NOT be marked `in_progress` until all `:depends_on:` milestones are `completed`.
+2. A milestone MUST NOT be marked `in_progress` until all `:depends_on:` milestones and every `:external_prereqs:` milestone are `completed`.
 3. `:external_prereqs:` entries MUST be mentioned in the `Introduction/:related_specs:` property.
 4. These constraints are authoring requirements; cross-milestone dependency validation is not yet enforced by the linter (planned follow-up).
 
 ### Milestone ID Format
 
-Milestone headings and the `:current_milestone:` property use a phase-letter ID:
-one or more uppercase letters, an optional `.`, digits, and an optional lowercase
-suffix — e.g. `M0`, `M0b`, `F.13`, `S.2`, `A.1`, `E.4`. An optional workflow prefix
-such as `IP-` is also accepted (e.g. `IP-M1`). The `:current_milestone:` value may
-carry a trailing annotation after the ID (e.g. `M7 (completed)`).
+Milestone headings and the `:current_milestone:` property use one milestone ID
+grammar. An ID is zero or more **prefixes**, each followed by `-`, and then a
+**core**:
+
+- A **prefix** is an uppercase letter followed by uppercase letters and digits:
+  `IP`, `DEL`, `CXP`, `EVM`, `M`, `S0L`, `P0`.
+- A **phase-letter core** starts with an uppercase letter and contains at least
+  one digit. Typically it is uppercase letters, an optional `.`, digits, and an
+  optional suffix: `M0`, `M0b`, `M17B`, `F.13`, `S.2`, `A.1`. It may follow any
+  number of prefixes: `IP-M1`, `P0-M1`.
+- A **numeric core** is digits and an optional suffix: `9`, `3a`, `12`. It is
+  valid only after at least one prefix: `DEL-9`, `CS-5`, `ID-1`, `CXP-EVM-6`,
+  `YH-3a`, `SB-2b`, `M-S0L-12`.
+
+The suffix is letters, digits, `.` and `_`. An ID contains no other characters.
+These stay invalid: a bare number (`9`), prose or a name with no digit
+(`Base`, `initiative`), and completion words (`COMPLETE`, `CS-Complete`,
+`done`, `none`). A prefix-and-suffix form such as `M4-perf` is invalid too,
+because its last segment is neither core.
+
+The `:current_milestone:` value may carry a trailing annotation after the ID,
+separated by whitespace (e.g. `M7 (completed)`); only the leading token is
+checked. In `ah-lib/specs/milestones-file.schema.toml` the grammar is the
+regular expression
+
+```text
+(([A-Z][A-Z0-9]*-)*[A-Z][A-Za-z0-9_.]*[0-9]|([A-Z][A-Z0-9]*-)+[0-9])[A-Za-z0-9_.]*
+```
+
+which the `document.current-milestone` and `milestone.recommended` rules share.
+Parsers that locate milestone headings for other purposes (`ah milestone`, the
+`js-libs/milestones-file` reader, and the lint rules that check a milestone's
+Spec Changes and `addressed:` lines) accept the same shape with lowercase letters
+also allowed, so that a heading the strict rule only warns about is still read
+as a milestone.
 
 ### Deliverable Rows
 
@@ -881,13 +935,13 @@ Each of the four is one milestone subsection:
       approval: approved 2026-10-21 by operator (feedback fb-81c2)
 ```
 
-| Field      | Required | Meaning                                                                                                                                                                                                    |
-| ---------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                    |
-| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                  |
-| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                          |
-| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                              |
-| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)` or `approved <date> by <who> (relayed by <relay>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
+| Field      | Required | Meaning                                                                                                                                                                                                                                                                                                                 |
+| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                                                                                                                                 |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                                                                                                                               |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                                                                                                                                       |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                                                                                                                                           |
+| `approval` | Yes      | `pending`; `approved <date> by <who>`, optionally followed by one space and a parenthesised note `(<note>)` of free text that is not checked (for example the decision's id, `relayed by <relay>` or `feedback <id>`); or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
 
 The value grammar is the Verification entries' (raw to end-of-line). Keep brackets,
 Org markup, embedded colons and quotes in the stored values. For approval
@@ -898,13 +952,18 @@ spec changed by two milestones has an entry in each.
 
 **Approval.** A spec change the operator has not approved is not done.
 `approval: pending` records this state; it is valid during planning and active
-implementation and is not a structural lint failure. An async feedback request
-names the entry and its response supplies `(feedback <id>)`. An approval given
-outside that channel records its genuine relay as `(relayed by <relay>)`; do not
-invent a feedback id. The date is exactly ten ASCII characters in `YYYY-MM-DD`
-form — a four-digit unsigned year, two-digit month and day — naming a real
-calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are malformed);
-`who`, `id` and `relay` are non-empty. For example, a relayed operator decision can read
+implementation and is not a structural lint failure. An approved value reads
+`approved <date> by <who>` or `approved <date> by <who> (<note>)`: the word
+`approved`, a space, the date, a space, the word `by`, a space, then either
+`<who>` alone or `<who>` followed by a space and `(` and ending in `)`. `<who>`
+is the text before the first space followed by `(`; it is non-empty after
+trimming and contains no `(` or `)`. The parenthesised note is free text that
+is never interpreted: it can name the decision, the feedback request
+(`feedback <id>`), the relay (`relayed by <relay>`) or anything else that helps
+a reader find the approval. The date is exactly ten ASCII characters in
+`YYYY-MM-DD` form — a four-digit unsigned year, two-digit month and day —
+naming a real calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are
+malformed). For example, a relayed operator decision can read
 `approved 2026-11-04 by operator (relayed by fm-mgr)`.
 
 An approval covers the change the operator was shown: the commits the entry lists

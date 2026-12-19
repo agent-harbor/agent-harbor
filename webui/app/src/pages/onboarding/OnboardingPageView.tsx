@@ -12,18 +12,29 @@
 
 import type { JSX } from 'solid-js';
 import { OnboardingWizard } from '@agent-harbor/platform-contract/onboarding';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
+import {
+  AdvancedSettingsButton,
+  AdvancedSettingsDialog,
+} from '../../components/onboarding/AdvancedSettingsDialog';
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { OnboardingPageVM } from './onboarding-page-vm';
 
 export function OnboardingPageView(props: { vm: OnboardingPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="auth" featureLabel="Onboarding">
-      <OnboardingWizard
-        api={props.vm.api}
-        navigate={props.vm.navigate}
-        successPath={props.vm.successPath}
-      />
+    <PlatformOnly feature="auth" featureLabel={format(t`Onboarding`)}>
+      <div class="relative min-h-screen" data-testid="onboarding-wizard-shell">
+        <div class="fixed top-4 right-4 z-40">
+          <AdvancedSettingsButton vm={props.vm.advancedSettings} />
+        </div>
+        <OnboardingWizard
+          api={props.vm.api}
+          navigate={props.vm.navigate}
+          successPath={props.vm.successPath}
+        />
+        <AdvancedSettingsDialog vm={props.vm.advancedSettings} />
+      </div>
     </PlatformOnly>
   );
 }

@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah agent monitor` — the **stream reader** of the per-session agent
+//! `ah agent notifications` — the **stream reader** of the per-session agent
 //! notification queue (`specs/Agent-Notification-Channel.md` § "The
 //! command", milestone M2).
 //!
 //! ```text
-//! ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--format json]
+//! ah agent notifications [--session <id>] [--database <path>] [--since <event-id>] [--format json]
 //! ```
 //!
 //! One JSON object per line on stdout, for an agent that can consume a
@@ -164,7 +164,7 @@ pub enum MonitorFormat {
     Json,
 }
 
-/// Arguments for `ah agent monitor`.
+/// Arguments for `ah agent notifications`.
 #[derive(Args, Clone, Debug)]
 pub struct AgentMonitorArgs {
     /// Session whose notification queue to stream.
@@ -585,7 +585,7 @@ pub(crate) fn database_hidden_here(database: &Path) -> Option<HiddenDatabase> {
     }
 }
 
-/// The error `ah agent monitor` answers with when the daemon database is
+/// The error `ah agent notifications` answers with when the daemon database is
 /// hidden here and no monitor endpoint serves the session, instead of the
 /// SQLite I/O error opening it would give
 /// (`specs/Agent-Notification-Channel.md` § "The command").
@@ -632,14 +632,14 @@ pub(crate) fn refusal_for_hidden_database(
              daemon database ({} — {how}), and a monitor inside a sandbox reads only its own \
              session's queue, through the monitor endpoint its launch binds. The sessions this \
              agent launched publish their progress (session.finished, session.slow, \
-             issue.confirmed) to this agent's own queue: stream it with `ah agent monitor` and \
+             issue.confirmed) to this agent's own queue: stream it with `ah agent notifications` and \
              no --session, or follow the session from outside the sandbox",
             database.display(),
         ),
     }
 }
 
-/// The error `ah agent monitor` answers with inside an agent's sandbox when
+/// The error `ah agent notifications` answers with inside an agent's sandbox when
 /// no route serves the session: its launch's monitor endpoint did not answer
 /// (or none was handed) and the daemon's session-queue route is not
 /// available. A process in an agent's sandbox never opens the daemon
@@ -668,7 +668,7 @@ pub(crate) fn refusal_in_sandbox(session_id: &str, reader: MonitorReader<'_>) ->
              or the daemon's session-queue route, and never opens the daemon database. The \
              sessions this agent launched publish their progress (session.finished, \
              session.slow, issue.confirmed) to this agent's own queue: stream it with `ah \
-             agent monitor` and no --session, or follow the session from outside the sandbox"
+             agent notifications` and no --session, or follow the session from outside the sandbox"
         ),
     }
 }
@@ -1054,7 +1054,7 @@ pub(crate) struct SessionLocation {
 }
 
 /// Resolve the session and its database **as a pair**, from the first source
-/// that names a session. Shared by `ah agent monitor` and `ah agent
+/// that names a session. Shared by `ah agent notifications` and `ah agent
 /// notification-hook`, so the two readers of one queue always look in the
 /// same place:
 ///
@@ -2214,7 +2214,7 @@ mod tests {
     }
 
     /// Agent Notification Channel M5: the session's Active Proxy note and its
-    /// own `ah agent monitor` deliver into the same agent, so **no event may
+    /// own `ah agent notifications` deliver into the same agent, so **no event may
     /// reach it through both**, under real concurrency: one SQLite file, an
     /// appender, two note claimants and a stream of own-monitor runs, each on
     /// its own connection pool (as the proxy, the endpoint and the monitor are

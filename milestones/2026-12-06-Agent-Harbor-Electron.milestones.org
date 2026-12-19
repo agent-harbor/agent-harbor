@@ -1,0 +1,201 @@
+#+TITLE: Agent Harbor Electron: Build Our Own Electron Milestones
+
+# cspell:words AHE
+
+* Document
+  :PROPERTIES:
+  :next_steps: AHE-S1: the operator approved the spec and this plan on 2026-12-06 (ZK, BPP AHE), the Browsing part as written. On 2026-12-16 the operator replaced the 2026-12-06 "macOS releases wait for AHE-M3, no interim runtime" with AHE-AREQ4: ah-node is required in the long term but blocks no release (until AHE-M3 the macOS app's Node.js programs run on node on PATH with RunAsNode off, as on Linux and Windows until AHE-M4), and the build starts now as a cached artifact consumed by hash. The Sensitive-Data-Sources owner (subs-mgr) agreed with the macOS gate on 2026-12-06; its custody-refusal test and the NODE_OPTIONS fuse are folded into the spec. The build executors are recorded in the operator's dotfiles (b38d980). The operator approved the 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows too) the same day (ZK, BPP AHE). He approved the second 2026-12-07 amendment too (ZK, BPP ah-node shared runtime): ah-node is a small executable under 100 KiB linking the one shared Electron runtime on every platform (the shared-library split on Linux and Windows), specified in specs/Agent-Harbor-Electron.md § The ah-node gate; the Sensitive-Data-Sources owner agreed with its Linux and Windows parts, and its key-custody change landed on agents as 5033771d3a (approved by the operator, 2026-12-07). The unpatched release was proven to build on the Linux build executor (2026-12-07; this plan's .data/linux-proof-build-2026-12-07). AHE-S1 is complete: the approved text landed on agents (b96a4759e52). Next, AHE-M1 test-first (driver ahe-electron, from 2026-12-16): electron_build_contract red before the workflow exists, then the unpatched build of Electron 44.12.1 on the darwin-arm64 build executor, started from a GUI session's tmux server or launchd through heavy-slot, after checking its free disk; Electron's build tools accept the executor's installed Xcode (> 14) and download the macOS SDK Chromium names, which a preflight confirms.
+  :last_updated: 2026-12-16
+  :current_milestone: AHE-M1
+  :manager: @agent-upgrades
+  :executive_summary: Agent Harbor builds its own Electron from source (operator, 2026-12-06; spec and plan approved the same day): upstream's pinned release plus a small patch set, built on persistent build executors and consumed by the release through electronDist. It serves three goals: an ah-node gate so only one small executable, which links the one shared Electron runtime and which key custody does not accept, can start the framework's Node.js while RunAsNode stays off; anti-detection fixes for measured binary-level tells; and real browser chrome in sessions handed to the user. Nothing is built yet. No release waits for ah-node (operator, 2026-12-16, AHE-AREQ4): the build is a cached artifact the release and the Nix app consume by hash, and until AHE-M3 the macOS app's Node.js programs run on node on PATH with RunAsNode off.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every shipped Electron app runs Agent Harbor's own build of the pinned Electron release. On macOS only ah-node can start the framework's Node.js, so claude-code-acp, the workflows and Appium need no second runtime and the app's trusted identities never run JavaScript they did not ship. Browsing differences from stock Chrome are measured and removed, and sessions handed to the user show real browser chrome.
+  :related_specs: [[file:../specs/Agent-Harbor-Electron.md][Agent-Harbor-Electron.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]], [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]], [[file:../specs/Credential-Automation.md][Credential-Automation.md]], [[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]]
+  :END:
+
+  The operator decided on 2026-12-06 (ZK, relayed by voice-mgr) to build Agent
+  Harbor's own Electron, option (E) of BPP's K1 (b) note
+  (=~/.local/state/voice-mgr/bpp-to-voice-mgr-2026-12-06-k1b-shared-runtime.md=),
+  and widened it to his two browsing goals: looking like a normal browser to
+  sites that detect automation, and real browser chrome in sessions handed to
+  the user. The operator approved the spec and this plan on 2026-12-06:
+  _Approved 2026-12-06 by ZK (BPP AHE)._ He then chose no interim runtime,
+  with macOS releases waiting for AHE-M3. On 2026-12-16 he replaced that
+  (AHE-AREQ4, relayed by agent-upgrades): ah-node is required in the long
+  term but does not block releases. Until AHE-M3 the macOS app's Node.js
+  programs run on =node= on =PATH= with =RunAsNode= still off, as on Linux and
+  Windows until AHE-M4 (that runtime is the light-gate lane's work, not this
+  plan's). Work on the build starts at once, and its output is a cached build
+  artifact the release and the Nix app consume by hash, as they consume
+  upstream's prebuilt Electron today.
+
+  Reviewers: the operator for the whole plan and directly for the Browsing
+  part (the browser automation specs have no active owner); the
+  Sensitive-Data-Sources owner (subs-mgr) for the ah-node gate. Driver:
+  bg-packaging@voice-mgr; from 2026-12-16 ahe-electron@agent-upgrades for
+  AHE-M1 and AHE-M2. The build executors are fleet specifics, recorded in
+  the operator's dotfiles (docs/home-fleet.md), not in this plan.
+
+* Milestones
+
+** AHE-S1: Approve the spec and this plan
+   :PROPERTIES:
+   :status: completed
+   :depends_on: the operator's approval; the Sensitive-Data-Sources owner's review of the ah-node gate
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] specs/Agent-Harbor-Electron.md and this plan approved by the operator, its Browsing part reviewed by him directly (2026-12-06, ZK, BPP AHE)
+    - [X] The ah-node gate design reviewed by the Sensitive-Data-Sources owner (subs-mgr), with any change folded in (2026-12-06: agreed; the custody-refusal test and the NODE_OPTIONS fuse folded in)
+    - [X] The build executors recorded in the operator's dotfiles (docs/home-fleet.md), through a dotfiles worktree (b38d980)
+    - [X] The 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows) approved by the operator (2026-12-07, ZK, BPP AHE)
+    - [X] The second 2026-12-07 amendment (AHE-AREQ2: one shared Electron runtime; § The ah-node gate specified for every platform; ah-node under 100 KiB) approved by the operator (2026-12-07, ZK, BPP ah-node shared runtime)
+
+*** Verification
+    - test_name: ahe_s1_spec_text_matches_approval
+      description: The landed spec is the approved text and carries its approval line
+      status: passed (2026-12-08: agents b96a4759e52 carries the approved text and both 2026-12-07 approval lines)
+
+** AHE-M1: An unpatched Electron built from source on darwin-arm64
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AHE-S1
+   :complexity: large
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] =electron/build.toml= (the upstream tag of the pinned Electron 44 release, the build arguments) and an empty =electron/patches/= series
+    - [ ] =.github/workflows/electron-build.yml=, dispatched with a version and a patch-set revision, on the persistent darwin-arm64 build executor; the archive, its SHA-256 and the symbols stored in the organisation's S3 store (Garage bucket =agent-harbor-fleet=) under =electron/<version>-ah.<n>/=, once agent-upgrades obtains the write key (nothing is uploaded before). The workflow's cache step (=electron/build.py cache=, after publish) adds the archive to the Nix store as a fixed-output path, checks it against =nix-store --print-fixed-path=, and pushes it to the Attic cache named by =vars.ELECTRON_ATTIC_CACHE=, a cache with no retention period, using =secrets.ELECTRON_ATTIC_TOKEN=. The same step restores a lost path from S3. The workflow builds only revisions already on agents or dev
+    - [ ] The full and the incremental build time, peak disk and peak memory, measured and recorded in this plan
+    - [ ] The executor's checkout and build cache persist between builds; its free-disk floor is checked before a build starts
+
+*** Verification
+    - test_name: electron_build_contract
+      file: tests/electron_build_contract.py
+      description: The workflow builds exactly the tag build.toml names, applies every patch or fails, never runs inside release.yml, and records each archive's hash. It publishes archives before SHA256SUMS and never over a published id, and puts the archive in Nix and Attic as its fixed-output path. Mutations of each must be rejected.
+      status: passing 2026-12-16; 11 checks, 33 mutations rejected (just test-electron-build-contract, in CI's lint job). Red before electron/build.toml, electron/build.py and the workflow existed. The publish, cache and applied-series checks were added after the first review.
+      vacuity_guard: The patch check asserts both patches of a clean series were applied (two commits on the upstream commit, the series' result in the file) and that the conflicting fixture really differs; the hash check asserts four files are listed and each recorded hash equals the file's SHA-256; release.yml must exist for the "never builds" scan. The publish check asserts SHA256SUMS lists four files; the two-commit patch fixture holds two Subject lines; the amended-series fixture keeps the commit count, so only the head check can catch it.
+      negative_control: The unmutated copy of every file passes before any mutation runs; a clean series applies, the commit build.toml names verifies, a zero disk floor passes, and recording the same build twice is idempotent. rclone's not-found exit 4 is accepted as unpublished, and publishing an identical id again succeeds without uploading.
+      falsifying_mutation: 33 mutations, each rejected with its own message. Added after the review: unchecked patch count, package reading electron/patches/ instead of the applied series, an unchecked series head, publish overwriting a published id, any rclone failure taken as "absent", dropped SHA256SUMS, SHA256SUMS uploaded first, re-uploading an identical id, the cache step skipping the hash check, skipping the Attic push or putting the token on argv, the workflow without the agents/dev guard or the cache step. Earlier: tag drift, lowered disk floor, workflow_call trigger, branch-push trigger, ephemeral or shared runner label, skipped disk check, dropped --expect-version, continue-on-error, release.yml calling the workflow; in the driver: ignored expected version, syncing a branch instead of the commit, skipped source check, skipped failed patch, ignored misnamed patch, unchecked patch set, hashing the wrong file, a record overwriting another hash, skipped dist version check, inverted disk check).
+      allowed_mocks: The symbol zipper (Electron's script/zip-symbols.py) is a small script writing the same four files, because the real one needs a finished multi-hour build. rclone is a fake over a scratch bucket directory, because the S3 store needs the write key; it logs uploads in order and fails cat with chosen exit codes. attic is a fake logging its arguments and config, because the cache needs a server and a push token. git, the patches, the zip files, the filesystem's free space, the driver process and Nix (add-file, print-fixed-path) are real.
+    - test_name: electron_build_matches_upstream
+      description: Our unpatched darwin-arm64 build runs the app's Electron smoke tests as upstream's prebuilt does, and two builds of the same build.toml produce matching framework binaries apart from documented nondeterminism
+      status: pending
+
+** AHE-M2: The macOS release ships our Electron through electronDist
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AHE-M1
+   :complexity: medium
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] The app moves from Electron 41 to 44 (electron-app/package.json and its lockfile at the version electron/build.toml names), as PKG-AREQ7 item 4 asks (specs/Packaging.md); a prerequisite, since electronDist must match the app's electron version
+    - [ ] release.yml and the fleet signing job fetch the recorded archive, check its hash and pass it to electron-builder as electronDist
+    - [ ] nix/macos-app.nix takes the same archive as a fixed-output path by its recorded hash, substituted from the Attic cache, with no S3 read key for Nix (specs/Agent-Harbor-Electron.md § Build and Release)
+    - [ ] The release checks read the framework's AgentHarborElectronBuild marker and fail without it
+    - [ ] A release dry run builds, signs and notarizes the DMG from our build
+
+*** Verification
+    - test_name: release_uses_own_electron_contract
+      file: tests/release_own_electron_contract.py
+      description: The macOS release and fleet jobs pass electronDist from the recorded archive and refuse an archive with another hash or no marker
+      status: pending
+    - test_name: Release dry run, macOS app
+      file: .github/workflows/release.yml
+      description: The DMG is built from our Electron and passes the existing app checks
+      status: pending
+
+** AHE-M3: The ah-node gate, and the separate runtime removed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AHE-M2; the Sensitive-Data-Sources owner's review (AHE-S1)
+   :complexity: large
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] The gate patch in electron/patches/ for macOS (specs/Agent-Harbor-Electron.md § The ah-node gate, "What ah-node is" and "How the gate checks the caller", macOS)
+    - [ ] ah-node on macOS, with its entitlements, its place in the bundle and its signing in release.yml and the fleet job (specs/Agent-Harbor-Electron.md § The ah-node gate, "What ah-node is" and "Entitlements and permissions")
+    - [ ] claude-code-acp's launcher, the automatic Node.js choice and Appium use ah-node (specs/Agent-Harbor-Electron.md § The ah-node gate, "Command line"; Packaging.md PKG-AREQ11)
+    - [ ] Packaging.md PKG-AREQ11 (the macOS app's Node.js programs on ah-node) implemented, completing BPP-M5
+
+*** Verification
+    - test_name: ah_node_test (macOS)
+      file: tests/ah_node_test.py
+      description: The ah-node tests of specs/Agent-Harbor-Electron.md § Testing, on the signed macOS app
+      status: pending
+    - test_name: Check bundled claude-code-acp (app)
+      file: .github/workflows/release.yml
+      description: The check passes with claude-code-acp on ah-node
+      status: pending
+
+** AHE-M4: Linux and Windows releases ship our Electron and ah-node
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AHE-M2; for ah-node, AHE-M3, the Sensitive-Data-Sources owner's key-custody change (met: landed as 5033771d3a, 2026-12-07), and (Windows) Agent Harbor's signing certificate
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] electron-build.yml jobs for Linux x64 and arm64 and Windows x64 on persistent build executors
+    - [ ] The shared-library split implemented in electron/patches/ (specs/Agent-Harbor-Electron.md § The ah-node gate, "The shared-library split (Linux and Windows)"), with its patch size, rebase time, build time and bytes shipped measured and recorded in this plan
+    - [ ] The Linux packages, the AppImage and the MSI built from our archives through electronDist
+    - [ ] The gate on Linux and Windows and ah-node there (specs/Agent-Harbor-Electron.md § The ah-node gate, "What ah-node is", "How the gate checks the caller", "Entitlements and permissions", "Command line")
+    - [X] Sensitive-Store-Key-Custody.md's Linux and Windows peer verification accepting only the app's named executables (written by its owner, approved by the operator and landed as 5033771d3a, 2026-12-07) (specs/Agent-Harbor-Electron.md § The ah-node gate, "Key custody refuses ah-node")
+    - [ ] claude-code-acp, the automatic Node.js choice and Appium use ah-node on Linux and Windows (Packaging.md PKG-AREQ11; Computer-Use.md § Electron Node.js Runtime)
+
+*** Verification
+    - test_name: release_uses_own_electron_contract (Linux, Windows)
+      file: tests/release_own_electron_contract.py
+      description: Extended to the Linux and Windows jobs
+      status: pending
+    - test_name: ah_node_test (Linux, Windows)
+      file: tests/ah_node_test.py
+      description: The ah-node tests of specs/Agent-Harbor-Electron.md § Testing, on the installed Linux package and the Windows MSI
+      status: pending
+    - test_name: shared_library_split
+      description: The shared-library split tests of specs/Agent-Harbor-Electron.md § Testing
+      status: pending
+
+** AHE-M5: Anti-detection, measured against stock Chrome (Browsing; reviewed by the operator)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AHE-M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] A measurement of the Electron automation host, as ah browser launches it, against the installed stock Chrome on public fingerprint pages and the sites the operator names, recorded as a report
+    - [ ] Each difference fixed in application code where possible; a patch under AHE-AREQ3 only for a difference inside the binaries
+    - [ ] issues/2026-11-18-sites-detect-and-block-the-electron-automation-browser-under-playwright.org resolved or narrowed to what remains
+
+*** Verification
+    - test_name: browsing_fingerprint_parity
+      description: For each fixed difference, the measured signal on our build equals the stock Chrome control
+      status: pending
+
+** AHE-M6: Real browser chrome in sessions handed to the user (Browsing; reviewed by the operator)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AHE-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] An address bar with the page's origin, back, forward and reload, in a top-level window when the user is at the machine and in the remote view when the session is remote
+    - [ ] issues/2026-11-18-the-remote-browser-view-has-no-browser-chrome-for-the-person-who-steers-an-ah-browser-session.org resolved
+    - [ ] Browser-Automation/README.md and Credential-Automation.md updated to the engine split of Agent-Harbor-Electron.md § Browsing, after the operator's review
+
+*** Verification
+    - test_name: handed_session_browser_chrome
+      description: A session handed to the user shows the origin and navigates back and forward, locally and in the remote view
+      status: pending

@@ -1,0 +1,40 @@
+#+TITLE: History chat rows in the left sidebar use a 9 px provider tag and 10 px account and snippet lines, with filter buttons under 24 px tall
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=HistoryEntryRow=)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-22, LSB-42, § 2.3 Rows
+  :severity: medium -- sizes the spec names explicitly as failing ("today 9 px") are unchanged; sub-10 px text breaks "Nothing below 10 px"
+  :END:
+
+* Observed
+
+  =HistoryEntryRow= (WorkspaceSidebar.tsx:769-849@0abed1535a):
+  - provider tag (line 801): =px-1.5 py-0.5 text-[9px] font-medium tracking-wide text-muted uppercase= -- 9 px, about 15 px tall;
+  - account line button (line 823): =truncate text-left font-mono text-[10px] text-muted= -- 10 px, no min height;
+  - snippet (line 842): =line-clamp-2 text-[10px] text-muted=.
+
+* Expected
+
+  left-sidebar.md:244-247@0abed1535a, LSB-22: "A chat row's provider tag is ≥ 10 px (today 9 px) and its
+  account line is a second 11 px line indented under the title; tags and account are buttons that add a
+  filter (≥ 24 px hit height, hover in brand)." LSB-42 table (left-sidebar.md:357,360@0abed1535a):
+  "History account line, snippet | 11 px | muted ≥ 4.5:1" and "Nothing below 10 px."
+
+* Evidence
+
+  Read of =HistoryEntryRow=. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Add the missing story =components-workspacesidebar--history-chat-rows= (left-sidebar.md:522-524) with a chat
+  entry carrying provider, account and snippet; play: computed =font-size= of
+  =[data-testid^=chat-history-sidebar-provider-]= >= 10 px, of the account button and snippet = 11 px,
+  each button's bounding height >= 24 (via padding / negative margin).
+
+* Related
+
+  LSB-45; HOME-38 (no text below 11 px on the home page, see the HOME-38/LSB-42 contradiction draft).

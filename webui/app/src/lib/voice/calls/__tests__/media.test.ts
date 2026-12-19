@@ -52,7 +52,7 @@ class FakeSocket implements CallMediaSocket {
   }
 }
 
-function harness(options: { microphoneFails?: boolean } = {}) {
+function harness(options: { microphoneFails?: boolean; microphone?: MediaStream } = {}) {
   let socket: FakeSocket | undefined;
   let feed: ((samples: Float32Array, rate: number) => void) | undefined;
   const captureStop = vi.fn();
@@ -71,7 +71,11 @@ function harness(options: { microphoneFails?: boolean } = {}) {
   let dispose = () => {};
   const media = createRoot(d => {
     dispose = d;
-    return startCallMedia(deps, { url: 'wss://hub.test/media', onClosed });
+    return startCallMedia(deps, {
+      url: 'wss://hub.test/media',
+      onClosed,
+      ...(options.microphone ? { microphone: options.microphone } : {}),
+    });
   });
   return {
     media,
@@ -98,6 +102,15 @@ describe('startCallMedia', () => {
     await settle();
     expect(h.startCapture).toHaveBeenCalledTimes(1);
     expect(h.media.microphone()).toBe('live');
+    h.dispose();
+  });
+
+  it('captures from the microphone the answer opened, not a new one', async () => {
+    const microphone = { getTracks: () => [] } as unknown as MediaStream;
+    const h = harness({ microphone });
+    h.socket().open();
+    await settle();
+    expect(h.startCapture).toHaveBeenCalledWith(expect.any(Function), microphone);
     h.dispose();
   });
 

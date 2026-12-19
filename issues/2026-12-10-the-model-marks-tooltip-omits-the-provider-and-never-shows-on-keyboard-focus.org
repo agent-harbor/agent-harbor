@@ -1,0 +1,58 @@
+#+TITLE: The model mark's tooltip omits the provider and never shows on keyboard focus
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/marks.tsx= (=ModelMark=), =webui/shared/src/lib/activity-feed/feed-items.ts= (=modelTooltip=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-12, § 2.2 The model mark
+  :severity: medium -- keyboard users cannot read which model spoke; the provider is not stated anywhere in the mark
+  :END:
+
+* Observed
+
+  =ModelMark= (=webui/shared/src/components/activity-feed/marks.tsx:193-209@0abed1535a=)
+  is a =<span role="img" aria-label={friendly} title={modelTooltip(…)}>=
+  with no =tabindex=; its tooltip is the native =title= only, which
+  browsers show after their own hover delay and never on focus.
+
+  =modelTooltip= (=webui/shared/src/lib/activity-feed/feed-items.ts:1406-1416@0abed1535a=)
+  returns the friendly name (prefixed by the sub-agent's name) and the raw
+  id; the provider (=item.model.provider=) is not in it:
+
+  #+begin_src ts
+  return item.model.id && item.model.id !== item.model.friendly
+    ? `${friendly}\n${item.model.id}`
+    : friendly;
+  #+end_src
+
+* Expected
+
+  =specs/Design-System/WebUI/activity-feed.md:168-172@0abed1535a= (FEED-12):
+  "The mark's tooltip (on hover and on keyboard focus, within 500 ms) gives
+  the friendly name from the shared mapping ("GPT 5.1 Codex", "Opus 4.7"),
+  the provider, the full model id, and, for a sub-agent, its name ("Explore ·
+  Haiku 4.5")."
+
+  =specs/Design-System/WebUI/activity-feed-gui.md:115-118@0abed1535a= (FST-8)
+  lists only "friendly name … then the raw model id" and allows "the native
+  =title= in the prototype", so the two specs disagree on the provider and on
+  the mechanism; FST-8 still says "hover and focus".
+
+* Evidence
+
+  Inferred from code reading of =ModelMark= and =modelTooltip=; =grep -n tabindex webui/shared/src/components/activity-feed/marks.tsx= finds nothing.
+
+* Reproduction / test idea
+
+  vitest + Testing Library: render a feed with an Anthropic agent message;
+  Tab until the mark (or its row) has focus and assert a tooltip with
+  "Anthropic" and the raw id is visible within 500 ms; and assert
+  =modelTooltip({author: agent, model: feedModel('claude-sonnet-4-5')})=
+  contains "Anthropic".
+
+* Related
+
+  - FEED-11 draft (provider glyphs) in this audit.
+  - spec-audit.md:463-474 (FEED-10..14 proposal text includes "friendly name, provider and full id").

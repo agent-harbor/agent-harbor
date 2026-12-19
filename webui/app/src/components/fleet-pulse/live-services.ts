@@ -50,6 +50,8 @@ import {
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { useInbox } from '../../contexts/InboxContext';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
@@ -84,8 +86,18 @@ async function readJson<T>(
     if (notServed(response.status) || response.status === 401 || response.status === 403) {
       return { state: 'unavailable', gap };
     }
-    if (!response.ok)
-      return { state: 'error', message: `GET ${path} failed with ${response.status}` };
+    if (!response.ok) {
+      // Shown under the read's "could not be read" state (FleetDialog's Unavailable).
+      const status = response.status;
+      return {
+        state: 'error',
+        message: format(
+          t({
+            comment: '{$path} is an API path, {$status} an HTTP status code',
+          })`GET ${path} failed with ${status}`,
+        ),
+      };
+    }
     const value = accept(await response.json());
     // A body without the specified shape is a server that does not serve it yet.
     return value === null
@@ -180,6 +192,8 @@ export function waitingFromInbox(items: readonly InboxItem[]): WaitingNow {
   const sessions = new Set<string>();
   let oldest: number | null = null;
   for (const item of items) {
+    // An item no session raised (a rough note) is no session waiting for input.
+    if (!item.session) continue;
     sessions.add(item.session.id);
     const t = Date.parse(item.enteredAt);
     if (Number.isFinite(t) && (oldest === null || t < oldest)) oldest = t;
@@ -410,7 +424,7 @@ export function acceptRemedies(body: unknown): RemedySummary[] | null {
       pool: String(r['pool'] ?? 'any'),
       summary: String(r['summary']),
       runs_inline: r['runs_inline'] === true,
-      href: typeof r['href'] === 'string' ? r['href'] : '',
+      href: typeof r['href'] === 'string' && r['href'] !== '' ? r['href'] : null,
     }));
 }
 
@@ -650,7 +664,7 @@ export function createLiveFleetPulseServices(
         if (!response.ok)
           return { state: 'error', message: `POST ${path} failed with ${response.status}` };
         const body: unknown = await response.json();
-        const href =
+        const href: string | null =
           isObject(body) && typeof body['href'] === 'string' ? body['href'] : remedy.href;
         return { state: 'ready', value: { href }, asOf: Date.now() };
       } catch (error) {

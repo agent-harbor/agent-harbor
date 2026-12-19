@@ -1,3 +1,5 @@
+<!-- cspell:words claudeMdExcludes keybindings opusplan Elicitation outputStyle -->
+
 # Claude Code — Integration Notes
 
 ## Overview
@@ -313,14 +315,9 @@ The most relevant hook event for Agent Time Travel is `PostToolUse`:
 
 #### Available Hook Events
 
-- **PreToolUse**: Runs before tool execution
-- **PostToolUse**: Runs after tool execution (perfect for Agent Time Travel)
-- **UserPromptSubmit**: Runs when user submits a prompt
-- **Stop**: Runs when agent stops
-- **SubagentStop**: Runs when subagent stops
-- **SessionStart**: Runs when session starts
-- **SessionEnd**: Runs when session ends
-- **Notification**: Runs on notifications
+The hooks reference lists 34 events (<https://code.claude.com/docs/en/hooks>, checked 2026-12-04 against Claude Code 2.1.322). They include `SessionStart`, `SessionEnd`, `Setup`, `UserPromptSubmit`, `UserPromptExpansion`, `Stop`, `StopFailure`, `PreToolUse`, `PermissionRequest`, `PermissionDenied`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `SubagentStart`, `SubagentStop`, the `Task*` events, `Notification`, `InstructionsLoaded`, `ConfigChange`, `CwdChanged`, `FileChanged`, the `Worktree*` events, `PreCompact`, `PostCompact`, `PreModelSwitch`, `PostModelSwitch` and the `Elicitation*` events; the reference page is the authoritative list. `PostToolUse` is the one Agent Time Travel uses.
+
+Hooks are configured under `hooks` in user, project, local or managed settings, in a plugin's `hooks/hooks.json`, and in skill and subagent frontmatter. Handler types are `command` (with an `args` exec form), `http`, `prompt`, `agent` and `mcp_tool`; an `if` field takes a permission rule. A JSON answer can carry `decision` or `hookSpecificOutput.permissionDecision` (`allow`/`deny`/`ask`/`defer`), `updatedInput` and `additionalContext`. `onFailure: "block"`, `disableAllHooks` and `allowManagedHooksOnly` control failure and scope.
 
 #### Hook Input/Output
 
@@ -564,6 +561,24 @@ In this mode, Claude Code:
 | non-interactive | stream-json   | native        | ✓         | `--print --output-format stream-json` |
 | \*              | \*            | ah            | ✓         | Normalized by Agent Harbor            |
 
+**Standard input in print mode (measured).** These records serve the rules in
+[direct-launchers.md § One-shot launches fail fast](../CLI/direct-launchers.md#one-shot-launches-fail-fast),
+which speak of an agent's one-shot mode in general:
+
+- **It refuses a terminal on stdin.** Claude Code 2.1.322, measured 2026-12-10:
+  `claude -p --input-format stream-json --output-format stream-json` with its
+  stdin a pseudo-terminal, in raw or canonical mode, exits at once with status 1
+  and `Error: Input must be provided either through stdin or as a prompt argument
+when using --print`, before any request. With stdin a pipe, the same session
+  answered three questions, one of them 20,000 characters, and ended cleanly when
+  the pipe was closed. Measured against a local stub of the Messages API.
+- **It reads its prompt from stdin.** Agent Harbor's adapter gives a
+  `--non-interactive` launch its prompt as a file on stdin
+  (`write_prompt_stdin_file`, crates/ah-agents/src/claude.rs), observed by the
+  end-to-end test `recorded_launch_gives_the_agent_its_piped_stdin` on 2026-12-11.
+
+_Approved 2026-12-11 by ZK (stdin by capability; Claude Code measured records)._
+
 Notes:
 
 - Claude Code supports all output format combinations
@@ -680,6 +695,18 @@ Claude Code discovers skill files from `.claude/skills/<skill-name>/SKILL.md` in
 
 Agent Harbor's `supports_skills()` returns `true` for Claude Code. When `--use-desktop-skill` is set, the desktop automation skill is written to `.claude/skills/desktop-automation/SKILL.md` in the agent's home directory.
 
+### Instruction files, rules, output styles and themes
+
+Sources: <https://code.claude.com/docs/en/memory>, <https://code.claude.com/docs/en/settings>, <https://code.claude.com/docs/en/claude-directory>, checked 2026-12-04 (Claude Code 2.1.322).
+
+- **Instruction files:** managed `CLAUDE.md` (`/Library/Application Support/ClaudeCode/`, `/etc/claude-code/`, `C:\Program Files\ClaudeCode\`); user `~/.claude/CLAUDE.md`; project `./CLAUDE.md` or `./.claude/CLAUDE.md` in the cwd and every ancestor, concatenated root to cwd; `CLAUDE.local.md` (personal) after them; subdirectory files load on demand. `@path` imports recurse up to 4 hops; `claudeMdExcludes` takes globs to skip.
+- **AGENTS.md fallback:** from v2.1.277, Claude Code reads `AGENTS.md` only when no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` exists in the cwd or above. A repository with both must import `AGENTS.md` from `CLAUDE.md` (`@AGENTS.md`) for Claude Code to see it.
+- **Rules:** `~/.claude/rules/**/*.md` (user) and `.claude/rules/**/*.md` (project). A rule with `paths:` frontmatter globs loads only when a matching file is in play; one without loads always.
+- **Output styles:** `output-styles/*.md` under `~/.claude/` or `.claude/` (frontmatter `name`, `description`, `keep-coding-instructions`), selected with the `outputStyle` setting.
+- **Themes and keys:** custom themes in `~/.claude/themes/*.json`; key bindings in `~/.claude/keybindings.json`.
+- **Commands:** `.claude/commands/<name>.md` and `~/.claude/commands/<name>.md` still work, but a skill (`skills/<name>/SKILL.md`) is the preferred form and wins over a command of the same name (<https://code.claude.com/docs/en/slash-commands>).
+- **Workflows:** `.claude/workflows/*.js` (project) and `~/.claude/workflows/*.js` (user; a project workflow of the same name wins) hold dynamic workflow scripts that the runtime executes to spawn and coordinate subagents. They load at startup when workflows are on, and each saved workflow runs as a `/<name>` command; they are written by Claude and saved from `/workflows` (<https://code.claude.com/docs/en/claude-directory>, <https://code.claude.com/docs/en/workflows>, checked 2026-12-04). Agent Harbor delivers none; a workflow is code for Claude Code's own runtime, with no counterpart in the other agents, so it is not an `agent-config` concept.
+
 ## Findings — Session File Experiments (2025-09-10)
 
 - Tooling: `docs/research/Tools/SessionFileExperiments/claude.py` runs a minimal session (pexpect‑only) and sets up a temporary `PostToolUse` hook. It also includes a filesystem fallback to discover transcripts without relying on hooks.
@@ -725,3 +752,16 @@ records for each version range.
 | `draft`            | assumption: read from the input box on screen; a long paste is collapsed into a placeholder and counts as not readable; no draft store known.                                                                                                                                                                                                                                                                                                                                                                                         |
 | `quirks`           | the agent reported an auto-backgrounded task as ended (exit 130) while its relay keeper kept the process running for 8 minutes (verified): a `session.activity.discrepancy`.                                                                                                                                                                                                                                                                                                                                                          |
 | `tested_versions`  | 2.1.312 (observations above and the lab measurements of resume_behavior); native resume by `test_session_supervision_native_resume_history_matrix` on 2.1.312 and 2.1.322, whose entry declares none of the 2.1.312 observations.                                                                                                                                                                                                                                                                                                     |
+
+## Composer paste limit
+
+The largest paste Claude Code's composer takes whole, as one draft that a single
+Enter submits. Agent-Notification-Channel.md ANC-AREQ7's idle backstop types
+a message with the events queued before it in one paste and relies on this
+limit; each record names the version range, the date and the method.
+
+_Approved 2026-12-11 by ZK (notif-routing q16)._
+
+| Versions | Limit        | Measured | Method                                                                                                                                                         |
+| -------- | ------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| none     | not measured | —        | pending: a bracketed paste of 10, 20 and 40 KB typed by TUI injection into the real agent under the recorder, checking that the submitted prompt arrives whole |

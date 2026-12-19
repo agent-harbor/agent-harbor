@@ -83,6 +83,12 @@ impl Category {
 struct LevelText {
     level: u8,
     name: String,
+    /// A command's output lines at rest; `null`: all (AFP-AREQ4).
+    #[serde(default, rename = "outputLines")]
+    output_lines: Option<usize>,
+    /// A message's lines at rest; `null`: all.
+    #[serde(default, rename = "thoughtLines")]
+    thought_lines: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -147,6 +153,8 @@ struct TableText {
 struct Table {
     default_verbosity: u8,
     level_names: Vec<String>,
+    /// Each level's rest clamps: (output lines, message lines).
+    level_clamps: Vec<(Option<usize>, Option<usize>)>,
     tools: HashMap<String, String>,
     commands: Vec<(Category, Regex)>,
     verbs: HashMap<String, String>,
@@ -169,6 +177,10 @@ static TABLE_DATA: LazyLock<Table> = LazyLock::new(|| {
     levels.sort_by_key(|level| level.level);
     Table {
         default_verbosity: text.default_verbosity,
+        level_clamps: levels
+            .iter()
+            .map(|level| (level.output_lines, level.thought_lines))
+            .collect(),
         level_names: levels.into_iter().map(|level| level.name).collect(),
         tools,
         commands: text
@@ -201,6 +213,18 @@ pub fn level_count() -> u8 {
 /// A level's name.
 pub fn level_name(level: u8) -> &'static str {
     TABLE_DATA.level_names.get(level as usize).map(String::as_str).unwrap_or("")
+}
+
+/// How many lines of a command's output a card shows at rest at `level`
+/// (AFP-AREQ4); `None`: all of them.
+pub fn output_lines_at_rest(level: u8) -> Option<usize> {
+    TABLE_DATA.level_clamps.get(level as usize).and_then(|(output, _)| *output)
+}
+
+/// How many lines of a message (a thought, a prompt, a plan) a card shows
+/// at rest at `level`; `None`: all of them.
+pub fn message_lines_at_rest(level: u8) -> Option<usize> {
+    TABLE_DATA.level_clamps.get(level as usize).and_then(|(_, message)| *message)
 }
 
 /// A row's category.

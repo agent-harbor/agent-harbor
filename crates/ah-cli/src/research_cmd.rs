@@ -610,6 +610,7 @@ impl DiscoverArgs {
             agent: None,
             json: self.json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
@@ -716,6 +717,7 @@ impl DiscoverArgs {
             // `ah research` always starts fresh conversations.
             continue_session: false,
             session: None,
+            attach: None,
             timeout: self.timeout,
             stream: self.stream,
             no_stream: self.no_stream,

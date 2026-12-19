@@ -119,6 +119,65 @@ pub enum CloudCommands {
     /// auto` lets the depletion policy choose. The session is recorded in the
     /// registry with its batch, task, repository, revision, account and host.
     Launch(super::launch::LaunchArgs),
+    /// Claude's banked resets: read, claim (CLD-AREQ17), log and clear
+    ///
+    /// A claim is made only while cloud work is queued, the account can
+    /// launch, a window is at its limit and would not reset by itself within
+    /// 4 hours, and a grant usable now clears it; every attempt is in the
+    /// claim log. Exit 15 when a claim was not made, 16 when its outcome is
+    /// unknown (the account is then frozen until `clear`).
+    Resets {
+        #[command(subcommand)]
+        command: super::resets::ResetsCommands,
+    },
+    /// The AWS account contract's tools: `doctor`, `audit` and `reap`
+    ///
+    /// `doctor` checks the account against the contract and stores the
+    /// result for the launch gate; `audit` lists every `ah:managed` resource
+    /// in the allowed regions and what the local run ledgers hold open;
+    /// `reap` deletes the expired ones (`--all-expired`) or one run's
+    /// (`--run`). `specs/CLI/cloud-aws.md` is the reference, including the
+    /// JSON documents and exit codes.
+    Aws {
+        #[command(subcommand)]
+        command: super::aws::AwsCommands,
+    },
+    /// Codex Cloud: environment configurations (`env list|show|create|update`)
+    ///
+    /// Reads the Codex CLI's ChatGPT login and never refreshes it.
+    /// `specs/Browser-Automation/Codex.md` § Environment operations is the
+    /// reference.
+    Codex {
+        #[command(subcommand)]
+        command: super::codex::CodexCommands,
+    },
+    /// Cloud environments declared in `.agents/cloud-environments.toml`:
+    /// `render` (one service's artifacts, nothing written remote)
+    ///
+    /// `specs/Cloud-Environments.md` § Commands is the reference.
+    Env {
+        #[command(subcommand)]
+        command: super::env::EnvCommands,
+    },
+    /// Whether an environment's bundle selection (or a selector) fits each
+    /// service's plan tier: the verdict and the measured and tier figures
+    ///
+    /// Reads Track B's fit baseline (`--baseline`, `$AH_CLOUD_FIT_BASELINE`,
+    /// or reprobuild-pm's `Measurements/` beside the workspace). With
+    /// `--service`, that service only; with `--tier`, that tier's service.
+    /// `specs/Cloud-Environments.md` § Fit (CENV-AREQ5).
+    Fit(super::fit::FitArgs),
+    /// Capture an existing remote session's activity live on an Agent Harbor
+    /// server, by its id or web URL
+    ///
+    /// The server answers the Agent Harbor session whose event stream
+    /// carries the capture (history first, then live); attaching again joins
+    /// the running capture. Runs on every `--service`.
+    /// `specs/Cloud-Session-Event-Capture.md` (CACP-AREQ2).
+    Attach(super::attach::AttachArgs),
+    /// Stop the server's live capture of a remote session; the remote
+    /// session keeps running
+    Detach(super::attach::AttachArgs),
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -227,6 +286,16 @@ pub struct SendArgs {
     pub id: String,
     /// The message, or `-` to read it from stdin
     pub text: String,
+    /// Send even while the session waits on an approval (a message
+    /// supersedes the pending request, and the session may ask again); by
+    /// default such a send is refused (exit 17) so the approval is answered
+    /// first with `ah cloud approve`
+    #[arg(long)]
+    pub supersede_approval: bool,
+    /// Seconds to follow a session that was not running after the message,
+    /// until its sandbox is provisioned or refused (0: do not follow)
+    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    pub provision_wait: u64,
 }
 
 fn parse_state(value: &str) -> Result<CloudSessionState, String> {
@@ -276,12 +345,21 @@ impl CloudCommandFailed {
     /// `invalid_base_url`), 3 `login_missing` / `login_expired`, 4
     /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
     /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, 11
-    /// `trusted_device_required`, 12 `preflight_failed`, 13 `launch_refused`,
-    /// and 5
+    /// `trusted_device_required`, 12 `preflight_failed`, 13 `launch_refused`
+    /// (and Copilot's `copilot_agent_disabled`),
+    /// 15 `reset_not_claimed` and 16 `reset_claim_unknown` (`ah cloud resets`,
+    /// CLD-M11), 17 `approval_pending` (`send` to a session waiting on an
+    /// approval), 14 `aws_incomplete` and 1 `aws_doctor_failed` (`ah cloud aws`,
+    /// `specs/CLI/cloud-aws.md`), 18 `unsupported`, 19 `unfit` (a selection
+    /// the fit gate refuses, CENV-AREQ5), 2 `invalid_baseline`, and 5
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
-            "usage" | "invalid_session_id" | "invalid_base_url" => 2,
+            "usage"
+            | "invalid_session_id"
+            | "invalid_base_url"
+            | "invalid_declaration"
+            | super::fit::INVALID_BASELINE => 2,
             "login_missing" | "login_expired" => 3,
             "not_found" => 4,
             "device_bound_session" => 6,
@@ -291,7 +369,14 @@ impl CloudCommandFailed {
             "land_refused" => 10,
             "trusted_device_required" => 11,
             "preflight_failed" => 12,
-            "launch_refused" => 13,
+            "launch_refused" | "capacity_refused" | "copilot_agent_disabled" => 13,
+            "reset_not_claimed" => 15,
+            "reset_claim_unknown" => 16,
+            "aws_incomplete" => 14,
+            "aws_doctor_failed" => 1,
+            "approval_pending" => 17,
+            UNSUPPORTED => 18,
+            super::fit::UNFIT => 19,
             _ => 5,
         }
     }
@@ -307,6 +392,11 @@ pub(super) type CmdResult<T> = Result<T, CloudCommandFailed>;
 /// What every command runs with.
 pub(super) struct Ctx {
     pub(super) json: bool,
+    /// The global `--service` of `ah cloud` (`None`: not given, which is
+    /// Claude Code); `list --registry` and `env` read it, Cursor's commands
+    /// run through [`super::cursor`] (CENV-M5), and every other service's
+    /// session commands are refused until their milestone.
+    pub(super) service: Option<ah_cloud_sessions::ServiceId>,
     pub(super) env: CloudEnv,
     pub(super) access: ServerAccessContext,
 }
@@ -399,17 +489,164 @@ pub(super) fn warn_unshared(sharing: &Sharing) {
     }
 }
 
-/// Run `ah cloud <subcommand>`. `json` is the global `--json`.
+/// Run `ah cloud <subcommand>` on Claude Code. `json` is the global `--json`.
 pub async fn handle_cloud_command(
     command: CloudCommands,
     config: &Config,
     json: bool,
 ) -> Result<(), CloudCommandFailed> {
+    handle_cloud_command_on(command, None, config, json).await
+}
+
+/// The name a refusal gives a subcommand.
+pub(super) fn command_name(command: &CloudCommands) -> &'static str {
+    match command {
+        CloudCommands::List(_) => "list",
+        CloudCommands::Status(_) => "status",
+        CloudCommands::Log(_) => "log",
+        CloudCommands::Send(_) => "send",
+        CloudCommands::Land(_) => "land",
+        CloudCommands::Watch(_) => "watch",
+        CloudCommands::Approve(_) => "approve",
+        CloudCommands::Preflight(_) => "preflight",
+        CloudCommands::Launch(_) => "launch",
+        CloudCommands::Resets { .. } => "resets",
+        CloudCommands::Aws { .. } => "aws",
+        CloudCommands::Codex { .. } => "codex",
+        CloudCommands::Env { .. } => "env",
+        CloudCommands::Fit(_) => "fit",
+        CloudCommands::Attach(_) => "attach",
+        CloudCommands::Detach(_) => "detach",
+    }
+}
+
+/// Whether `command` runs on `service` (spec Cloud-Environments.md §
+/// Commands: every command takes `--service`, default `claude`). `None`
+/// when it does; otherwise the refusal.
+fn refuse_service(
+    command: &CloudCommands,
+    service: Option<ah_cloud_sessions::ServiceId>,
+    json: bool,
+) -> Option<CloudCommandFailed> {
+    use ah_cloud_sessions::ServiceId;
+    let service = service?;
+    let name = command_name(command);
+    match command {
+        // The registry is service-neutral, and env renders every service.
+        CloudCommands::Env { .. } | CloudCommands::Fit(_) => None,
+        // The server's capture runs every service (its driver decides).
+        CloudCommands::Attach(_) | CloudCommands::Detach(_) => None,
+        CloudCommands::List(args) if args.registry => None,
+        // Not a cloud coding service: the flag has no meaning there.
+        CloudCommands::Aws { .. } => Some(CloudCommandFailed::new(
+            "usage",
+            "`--service` does not apply to `ah cloud aws`",
+            json,
+        )),
+        CloudCommands::Codex { .. } if service == ServiceId::Codex => None,
+        CloudCommands::Codex { .. } => Some(CloudCommandFailed::new(
+            "usage",
+            format!("`ah cloud codex` is Codex's; `--service {service}` does not apply"),
+            json,
+        )),
+        _ if service == ServiceId::Claude => None,
+        // Codex Cloud (CENV-M7): status, send and land run on it; a launch
+        // needs a bound environment (`ah cloud codex launch <env>`); the
+        // rest have no Codex route.
+        CloudCommands::Status(_) | CloudCommands::Send(_) | CloudCommands::Land(_)
+            if service == ServiceId::Codex =>
+        {
+            None
+        }
+        _ if service == ServiceId::Codex => Some(CloudCommandFailed::new(
+            UNSUPPORTED,
+            super::codex::unsupported_command(name),
+            json,
+        )),
+        // Cursor's own commands (CENV-M5); the ones it has no route for are
+        // refused here, naming why.
+        _ if service == ServiceId::Cursor => super::cursor::refusal(command, json),
+        // Copilot's own routes (`super::copilot`, CENV-M6).
+        CloudCommands::Launch(_) | CloudCommands::Status(_) | CloudCommands::Land(_)
+            if service == ServiceId::Copilot =>
+        {
+            None
+        }
+        _ if service == ServiceId::Copilot => Some(CloudCommandFailed::new(
+            UNSUPPORTED,
+            format!(
+                "`ah cloud {name}` has no Copilot route; on copilot, `ah cloud` runs launch, \
+                 status and land"
+            ),
+            json,
+        )),
+        // Antigravity's own routes (`super::antigravity`, CENV-M8).
+        _ if service == ServiceId::Antigravity => super::antigravity::refusal(command, json),
+        _ => Some(CloudCommandFailed::new(
+            UNSUPPORTED,
+            format!(
+                "`ah cloud {name}` cannot run on {service} yet: its CloudService is milestone {}",
+                ah_cloud_sessions::cloud_service::implementing_milestone(service)
+            ),
+            json,
+        )),
+    }
+}
+
+/// The stable code of a command a service cannot run (yet): exit 18.
+pub const UNSUPPORTED: &str = "unsupported";
+
+/// Run `ah cloud <subcommand>` with the global `--service` (`None`: not
+/// given). A command a service cannot run is refused before anything is
+/// read ([`UNSUPPORTED`], exit 18).
+pub async fn handle_cloud_command_on(
+    command: CloudCommands,
+    service: Option<ah_cloud_sessions::ServiceId>,
+    config: &Config,
+    json: bool,
+) -> Result<(), CloudCommandFailed> {
+    if let Some(refusal) = refuse_service(&command, service, json) {
+        return Err(refusal);
+    }
     let ctx = Ctx {
         json,
+        service,
         env: CloudEnv::from_process(),
         access: ServerAccessContext::for_config(config),
     };
+    // Attach and detach are the server's, for every service.
+    match &command {
+        CloudCommands::Attach(args) => return super::attach::attach(&ctx, args).await,
+        CloudCommands::Detach(args) => return super::attach::detach(&ctx, args).await,
+        _ => {}
+    }
+    // The session commands `refuse_service` lets through for Codex Cloud
+    // (CENV-M7); `env`, `list --registry` and `codex` are service-neutral
+    // or Codex's own and run below.
+    if service == Some(ah_cloud_sessions::ServiceId::Codex) {
+        match &command {
+            CloudCommands::Status(args) => return super::codex::status(&ctx, args).await,
+            CloudCommands::Send(args) => return super::codex::send(&ctx, args).await,
+            CloudCommands::Land(args) => return super::codex::land(&ctx, args).await,
+            _ => {}
+        }
+    }
+    if service == Some(ah_cloud_sessions::ServiceId::Cursor) && super::cursor::routes(&command) {
+        return super::cursor::run(&ctx, command).await;
+    }
+    if service == Some(ah_cloud_sessions::ServiceId::Copilot)
+        && matches!(
+            command,
+            CloudCommands::Launch(_) | CloudCommands::Status(_) | CloudCommands::Land(_)
+        )
+    {
+        return super::copilot::run(&ctx, command).await;
+    }
+    if service == Some(ah_cloud_sessions::ServiceId::Antigravity)
+        && super::antigravity::routes(&command)
+    {
+        return super::antigravity::run(&ctx, command).await;
+    }
     match command {
         CloudCommands::List(args) => list(&ctx, &args).await,
         CloudCommands::Status(args) => status(&ctx, &args).await,
@@ -420,6 +657,13 @@ pub async fn handle_cloud_command(
         CloudCommands::Approve(args) => super::watch::approve(&ctx, &args).await,
         CloudCommands::Preflight(args) => super::launch::preflight(&ctx, &args).await,
         CloudCommands::Launch(args) => super::launch::launch(&ctx, &args).await,
+        CloudCommands::Resets { command } => super::resets::run(&ctx, &command).await,
+        CloudCommands::Aws { command } => super::aws::run(command, json).await,
+        CloudCommands::Codex { command } => super::codex::run(&ctx, command).await,
+        CloudCommands::Env { command } => super::env::run(command, service, json).await,
+        CloudCommands::Fit(args) => super::fit::run(&args, service, json),
+        CloudCommands::Attach(args) => super::attach::attach(&ctx, &args).await,
+        CloudCommands::Detach(args) => super::attach::detach(&ctx, &args).await,
     }
 }
 
@@ -636,6 +880,7 @@ async fn list_registry(ctx: &Ctx, args: &ListArgs) -> CmdResult<()> {
         account: args.common.account.clone(),
         batch_id: None,
         state: args.state,
+        service: ctx.service.map(|s| s.as_str().to_owned()),
     };
     let mut listing = registry.list_registry(&filter).await.map_err(|e| ctx.fail_registry(&e))?;
     if args.state.is_none() && !args.all {
@@ -1055,10 +1300,71 @@ async fn send(ctx: &Ctx, args: &SendArgs) -> CmdResult<()> {
             session_id: args.id.clone(),
         }));
     }
+    // A pending approval wins (spec § Commands, `send`): a message posted
+    // while a request waits supersedes it, and the session may ask again.
+    if !args.supersede_approval
+        && matches!(
+            derived.state,
+            ah_claude_cloud::CloudState::WaitingApproval
+                | ah_claude_cloud::CloudState::WaitingGithub
+        )
+    {
+        let pending = state_detail(&derived);
+        return Err(CloudCommandFailed::new(
+            "approval_pending",
+            format!(
+                "session {} waits on an approval{}; answer it with `ah cloud approve` first, or pass --supersede-approval",
+                args.id,
+                if pending.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({pending})")
+                }
+            ),
+            ctx.json,
+        ));
+    }
     let outcome = client
         .post_user_message(&args.id, &text)
         .await
         .map_err(|e| ctx.fail_cloud(&e))?;
+    // A message to a session that is not running needs a new sandbox, which
+    // the organization's container limit can refuse while the message is
+    // accepted (spec § "Provisioning and the container limit").
+    let was_running = derived.state == ah_claude_cloud::CloudState::Running;
+    if !was_running && args.provision_wait > 0 {
+        if let Some(ah_claude_cloud::provision::ProvisionOutcome::Failed {
+            capacity,
+            category,
+            detail,
+        }) = super::launch::await_provision(
+            &client,
+            &args.id,
+            outcome.sequence_num,
+            std::time::Duration::from_secs(args.provision_wait),
+        )
+        .await
+        {
+            let message = format!(
+                "the message reached {} but its sandbox was not provisioned ({}): {detail}",
+                args.id,
+                category.as_deref().unwrap_or("?")
+            );
+            let failed = if capacity {
+                CloudCommandFailed::new(
+                    "capacity_refused",
+                    format!(
+                        "{message}; the account is at its organization's container limit, so \
+                         send it again when one of its sessions ends"
+                    ),
+                    ctx.json,
+                )
+            } else {
+                CloudCommandFailed::new("provision_failed", message, ctx.json)
+            };
+            return Err(failed);
+        }
+    }
     if ctx.json {
         return ctx.print_json(&json!({
             "session_id": args.id,
@@ -1095,6 +1401,9 @@ const LANDABLE_STATES: [CloudSessionState; 3] = [
 struct RegistryLandRecorder<'a> {
     registry: &'a Registry,
     session_id: String,
+    /// The session's service as the registry names it (empty: Claude
+    /// Code); the record's id is validated against it.
+    service: String,
     sharing: Option<Sharing>,
 }
 
@@ -1103,6 +1412,7 @@ impl super::land::LandRecorder for RegistryLandRecorder<'_> {
     async fn record(&mut self, land: &CloudSessionLand) -> Result<(), String> {
         let record = CloudSessionRecord {
             session_id: self.session_id.clone(),
+            service: self.service.clone(),
             lands: vec![land.clone()],
             ..CloudSessionRecord::default()
         };
@@ -1112,16 +1422,18 @@ impl super::land::LandRecorder for RegistryLandRecorder<'_> {
     }
 }
 
-async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
-    use super::land::{LandRequest, LandSource, LandStatus};
+/// The landing `args` ask for, checked before anything is read: what is
+/// landed, where, and from which checkout. The session's repository and
+/// branches are filled in by the service's read.
+pub(super) fn land_request(ctx: &Ctx, args: &LandArgs) -> CmdResult<super::land::LandRequest> {
+    use super::land::{LandRequest, LandSource};
 
-    validate_id(ctx, &args.id)?;
     let source = match (&args.bundle, &args.bundle_from_session) {
         (Some(file), _) => LandSource::BundleFile(file.clone()),
         (None, Some(path)) => LandSource::BundleInSession(path.clone()),
         (None, None) => LandSource::Branch(args.branch.clone()),
     };
-    let mut request = LandRequest {
+    let request = LandRequest {
         session_id: args.id.clone(),
         checkout: args.checkout.clone(),
         remote: args.remote.clone(),
@@ -1134,6 +1446,45 @@ async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
     };
     super::land::validate_request(&request)
         .map_err(|e| CloudCommandFailed::new("usage", e.to_string(), ctx.json))?;
+    Ok(request)
+}
+
+/// The refusal of a session that has not stopped (it is printed as the
+/// command's answer under `--json`).
+pub(super) fn refuse_unstopped(
+    ctx: &Ctx,
+    id: &str,
+    state: CloudSessionState,
+    sharing: &Sharing,
+) -> CmdResult<()> {
+    if LANDABLE_STATES.contains(&state) {
+        return Ok(());
+    }
+    let message = format!(
+        "session_not_stopped: session {id} is {state}; only a finished, idle or archived \
+         session is landed"
+    );
+    if ctx.json {
+        ctx.print_json(&json!({
+            "session_id": id,
+            "status": "refused",
+            "refusal": "session_not_stopped",
+            "state": state,
+            "steps": [],
+            "registry": sharing,
+        }))?;
+    }
+    Err(CloudCommandFailed {
+        answered: true,
+        ..CloudCommandFailed::new("land_refused", message, ctx.json)
+    })
+}
+
+async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
+    use super::land::LandSource;
+
+    validate_id(ctx, &args.id)?;
+    let mut request = land_request(ctx, args)?;
 
     // Read the session (and record the read, as `status` does).
     let client = ctx.client(&args.common)?;
@@ -1148,28 +1499,7 @@ async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
     let newest_seq = page.data.iter().filter_map(|e| e.sequence_num).max();
     let registry = ctx.registry().await?;
     let sharing = write_record(ctx, &registry, &session, &derived, &account, newest_seq).await?;
-    let state = registry_state(&derived);
-    if !LANDABLE_STATES.contains(&state) {
-        let message = format!(
-            "session_not_stopped: session {} is {state}; only a finished, idle or archived \
-             session is landed",
-            args.id
-        );
-        if ctx.json {
-            ctx.print_json(&json!({
-                "session_id": args.id,
-                "status": "refused",
-                "refusal": "session_not_stopped",
-                "state": state,
-                "steps": [],
-                "registry": sharing,
-            }))?;
-        }
-        return Err(CloudCommandFailed {
-            answered: true,
-            ..CloudCommandFailed::new("land_refused", message, ctx.json)
-        });
-    }
+    refuse_unstopped(ctx, &args.id, registry_state(&derived), &sharing)?;
     request.session_repo = repository(&session);
     request.session_branches = session.external_metadata.branches();
     if let Some(branch) = &args.branch {
@@ -1178,22 +1508,45 @@ async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
             request.session_branches = vec![branch.clone()];
         }
     }
+    run_land(ctx, &request, &registry, "").await
+}
 
+/// Runs `request` in its checkout, recording each step on the session's
+/// registry record, and prints the report (any service: the landing is
+/// git's, the session only names what is landed). `service` is the
+/// registry's name of the session's service (empty for Claude Code).
+pub(super) async fn run_land(
+    ctx: &Ctx,
+    request: &super::land::LandRequest,
+    registry: &Registry,
+    service: &str,
+) -> CmdResult<()> {
     let mut recorder = RegistryLandRecorder {
-        registry: &registry,
-        session_id: args.id.clone(),
+        registry,
+        session_id: request.session_id.clone(),
+        service: service.to_owned(),
         sharing: None,
     };
-    let report = super::land::land(&request, &mut recorder)
+    let report = super::land::land(request, &mut recorder)
         .await
         .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), ctx.json))?;
     let sharing = recorder.sharing.clone().unwrap_or(Sharing::LocalOnly);
+    print_land_report(ctx, &report, &sharing)
+}
 
+/// Prints `land`'s report (JSON or lines) and answers its exit: `Ok` when
+/// landed, else `land_refused` or `git_failed`, already answered.
+pub(super) fn print_land_report(
+    ctx: &Ctx,
+    report: &super::land::LandReport,
+    sharing: &Sharing,
+) -> CmdResult<()> {
+    use super::land::LandStatus;
     if ctx.json {
         let mut answer =
-            serde_json::to_value(&report).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+            serde_json::to_value(report).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
         answer["registry"] =
-            serde_json::to_value(&sharing).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+            serde_json::to_value(sharing).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
         ctx.print_json(&answer)?;
     } else {
         ctx.print_line(format!(
@@ -1255,6 +1608,11 @@ mod tests {
         assert_eq!(status("trusted_device_required"), 11);
         assert_eq!(status("preflight_failed"), 12);
         assert_eq!(status("launch_refused"), 13);
+        assert_eq!(status("aws_incomplete"), 14);
+        assert_eq!(status("aws_doctor_failed"), 1);
+        assert_eq!(status("aws"), 5);
+        assert_eq!(status("unfit"), 19);
+        assert_eq!(status("invalid_baseline"), 2);
     }
 
     #[test]

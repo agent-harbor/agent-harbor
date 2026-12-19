@@ -26,8 +26,10 @@ use std::sync::Arc;
 
 use ah_config_types::sudo::SudoConfig;
 use ah_sudo_broker::{
-    ApprovalDecider, ApprovalOutcome, Broker, BrokerConfig, Decision, DomainApprovalRequest,
-    EgressGrantSink, PendingRegistry, PolicyScope, SESSION_ACTIVE_ENV, SOCKET_ENV, Shim,
+    ApprovalDecider, ApprovalOutcome, ApprovalRequest, Broker, BrokerConfig, BrokerContext,
+    Decision, DomainApprovalRequest, EgressGrantSink, GateOutcome, GateReporter, PendingRegistry,
+    PolicyScope, ReportingDecider, SESSION_ACTIVE_ENV, SOCKET_ENV, Shim, SudoApprovalRequest,
+    UserStore,
 };
 
 use crate::agent::network::{DomainSettings, LateBoundGrantSink, resolve_grant_sink};
@@ -249,6 +251,157 @@ fn spawn_domain_auto_approver(
     })
 }
 
+/// The longest raw summary the launcher sends, in bytes: well under a link
+/// frame's bound (`ah_recorder::ipc::MAX_REQUEST_BYTES`), and more than the
+/// recorder shows (`ah_recorder::ipc::GATE_SUMMARY_MAX_BYTES`), which cuts
+/// it again and counts what it does not show. The recorder alone escapes it.
+const RAW_SUMMARY_MAX_BYTES: usize = 16 * 1024;
+const _: () = assert!(RAW_SUMMARY_MAX_BYTES + 64 < ah_recorder::ipc::MAX_REQUEST_BYTES);
+
+/// `summary` cut on a character boundary to [`RAW_SUMMARY_MAX_BYTES`].
+fn raw_summary(mut summary: String) -> String {
+    if summary.len() > RAW_SUMMARY_MAX_BYTES {
+        let mut end = RAW_SUMMARY_MAX_BYTES;
+        while !summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        summary.truncate(end);
+    }
+    summary
+}
+
+/// The launcher's link to the recorder that owns its session
+/// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport): the gate link
+/// its `main` took ([`ah_recorder::gate_link`]), which carries every gate
+/// report. Each request the broker escalates is reported on it, parked and
+/// then ended, and the recorder records it as a session event, which travels
+/// to every server that holds the session.
+pub struct RecorderGateLink {
+    link: ah_recorder::gate_link::GateLinkWriter,
+}
+
+impl RecorderGateLink {
+    /// The gate link this launch was handed, once. `Ok(None)` when it was
+    /// handed none (no recorder, a recorder that runs no launcher, a nested
+    /// launch, a limit rollover's re-made launch); an error when it was
+    /// handed one it could not connect to: the launch must not start its
+    /// agent with the link left open for another to take.
+    pub fn taken() -> anyhow::Result<Option<Arc<Self>>> {
+        match ah_recorder::gate_link::take_link() {
+            Ok(link) => Ok(link.map(|link| Arc::new(Self { link }))),
+            Err(reason) => Err(anyhow::anyhow!(
+                "the recorder's gate link could not be taken before the agent starts \
+                 (specs/Sandboxing/Sudo-Broker.md § Approval transport): {reason}"
+            )),
+        }
+    }
+
+    /// A link over `link`, for a test that serves the recorder's end itself.
+    #[cfg(test)]
+    pub(crate) fn over(link: ah_recorder::gate_link::GateLinkWriter) -> Arc<Self> {
+        Arc::new(Self { link })
+    }
+
+    /// The reporter of the sudo vertical's escalations.
+    pub fn sudo_reporter(self: &Arc<Self>) -> Arc<dyn GateReporter<SudoApprovalRequest>> {
+        Arc::new(LinkedReporter {
+            link: Arc::clone(self),
+            gate: "sudo",
+            summary: |request: &SudoApprovalRequest| {
+                format!("as {}: {}", request.run_as, request.command)
+            },
+        })
+    }
+
+    /// The reporter of the domain (egress) vertical's escalations.
+    pub fn domain_reporter(self: &Arc<Self>) -> Arc<dyn GateReporter<DomainApprovalRequest>> {
+        Arc::new(LinkedReporter {
+            link: Arc::clone(self),
+            gate: "egress",
+            summary: |request: &DomainApprovalRequest| request.host.clone(),
+        })
+    }
+
+    /// Write `report` on the link; a failure is logged and closes it (the
+    /// request still waits for a person on this host's surfaces).
+    fn report(&self, report: ah_recorder::ipc::GateReport) {
+        self.link.report(report);
+    }
+
+    /// Resolve each decision the recorder sends down the link on the
+    /// registry of its gate (`sudo` or `egress`), as a person deciding on
+    /// this host would: the parked request runs or is refused. A decision for
+    /// a request no longer parked, or for a vertical not armed, changes
+    /// nothing. Never logs the credential.
+    pub fn resolve_decisions(
+        &self,
+        sudo: Option<PendingRegistry<SudoApprovalRequest>>,
+        domain: Option<PendingRegistry<DomainApprovalRequest>>,
+    ) -> std::io::Result<()> {
+        self.link.on_decisions(move |decision| {
+            let outcome = ApprovalOutcome {
+                decision: broker_decision(decision.verdict),
+                credential: decision.credential,
+            };
+            let resolved = match (decision.gate.as_str(), &sudo, &domain) {
+                ("sudo", Some(registry), _) => registry.resolve(decision.request_id, outcome),
+                ("egress", _, Some(registry)) => registry.resolve(decision.request_id, outcome),
+                _ => false,
+            };
+            if !resolved {
+                tracing::info!(
+                    gate = %decision.gate,
+                    request_id = decision.request_id,
+                    "a decision for a request no longer parked here changes nothing"
+                );
+            }
+        })
+    }
+}
+
+/// The broker's decision for a [`ah_recorder::gate_link::GateVerdict`].
+fn broker_decision(verdict: ah_recorder::gate_link::GateVerdict) -> Decision {
+    use ah_recorder::gate_link::{GateScope, GateVerdict};
+    let scope = |scope| match scope {
+        GateScope::Session => PolicyScope::Session,
+        GateScope::User => PolicyScope::User,
+        GateScope::Project => PolicyScope::Project,
+        GateScope::Organization => PolicyScope::Organization,
+    };
+    match verdict {
+        GateVerdict::Allow => Decision::Allow,
+        GateVerdict::Deny => Decision::Deny,
+        GateVerdict::AllowPersist(s) => Decision::AllowPersist { scope: scope(s) },
+        GateVerdict::DenyPersist(s) => Decision::DenyPersist { scope: scope(s) },
+    }
+}
+
+/// A [`GateReporter`] over a [`RecorderGateLink`] for one vertical: its gate
+/// name and what a person approves of its requests.
+struct LinkedReporter<R> {
+    link: Arc<RecorderGateLink>,
+    gate: &'static str,
+    summary: fn(&R) -> String,
+}
+
+impl<R: ApprovalRequest> GateReporter<R> for LinkedReporter<R> {
+    fn parked(&self, request: &R) {
+        self.link.report(ah_recorder::ipc::GateReport::Parked {
+            gate: self.gate.to_string(),
+            request_id: request.id(),
+            summary: raw_summary((self.summary)(request)),
+        });
+    }
+
+    fn decided(&self, request: &R, outcome: GateOutcome) {
+        self.link.report(ah_recorder::ipc::GateReport::Decided {
+            gate: self.gate.to_string(),
+            request_id: request.id(),
+            outcome: outcome.as_str().to_string(),
+        });
+    }
+}
+
 /// A live, armed **request broker** for an agent session — the ONE guest↔host
 /// request channel (EG2a consolidation). Holds the running [`Broker`] and the
 /// [`Shim`] (the 0700 runtime dir + 0600 socket + the `sudo` PATH stand-in).
@@ -287,6 +440,9 @@ pub struct ArmedBroker {
     /// The domain approval-bus registry an out-of-process surface resolves
     /// against (EG1). `None` when the domain knob is off.
     domain_registry: Option<PendingRegistry<DomainApprovalRequest>>,
+    /// The sudo vertical's registry, which a decision from another host
+    /// resolves. `None` when dynamic sudo requests are off.
+    sudo_registry: Option<PendingRegistry<SudoApprovalRequest>>,
     /// The lazily-bound grant sink shared with the broker (fail-closed until the
     /// resolver control channel is wired). `None` when the domain knob is off.
     grant_sink: Option<Arc<LateBoundGrantSink>>,
@@ -297,7 +453,23 @@ impl ArmedBroker {
     /// shim, bind + serve the broker, and prepare the env. Returns `Ok(None)`
     /// when NEITHER vertical is armed (no behavior change). Fails closed if the
     /// broker cannot bind/arm.
+    ///
+    /// Every launch arms here, before its agent starts, so this is where it
+    /// takes the gate link its `main` connected to ([`RecorderGateLink::taken`]):
+    /// a link it was handed but not admitted to stops the launch.
     pub fn arm(sudo: SudoSettings, domain: DomainSettings) -> anyhow::Result<Option<Self>> {
+        let link = RecorderGateLink::taken()?;
+        Self::arm_reporting(sudo, domain, link)
+    }
+
+    /// [`Self::arm`], reporting each escalated request of either vertical to
+    /// the session's recorder over `link` ([`RecorderGateLink`]), so its
+    /// surfaces on other hosts list and decide it.
+    pub fn arm_reporting(
+        sudo: SudoSettings,
+        domain: DomainSettings,
+        link: Option<Arc<RecorderGateLink>>,
+    ) -> anyhow::Result<Option<Self>> {
         let sudo_armed = sudo.is_armed();
         let domain_armed = domain.is_armed();
         if !sudo_armed && !domain_armed {
@@ -322,15 +494,53 @@ impl ArmedBroker {
         let (domain_registry, grant_sink, domain_wiring) = if domain_armed {
             let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
             let sink = resolve_grant_sink();
-            let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
-                Arc::new(registry.clone());
+            let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> = match &link {
+                Some(link) => Arc::new(ReportingDecider::new(
+                    registry.clone(),
+                    link.domain_reporter(),
+                )),
+                None => Arc::new(registry.clone()),
+            };
             let sink_dyn: Arc<dyn EgressGrantSink> = sink.clone();
             (Some(registry), Some(sink), Some((decider, sink_dyn)))
         } else {
             (None, None, None)
         };
 
-        let broker = Arc::new(Broker::bind_with_domain(config, domain_wiring)?);
+        // The sudo vertical's decider, as `Broker::bind_with_domain` builds it
+        // (a pending registry when dynamic requests are on), kept here so a
+        // decision from another host can resolve it, and reporting to the
+        // recorder when linked.
+        let sudo_registry = config.allow_dynamic.then(PendingRegistry::<SudoApprovalRequest>::new);
+        let sudo_decider: Option<Arc<dyn ApprovalDecider>> =
+            sudo_registry.as_ref().map(|registry| -> Arc<dyn ApprovalDecider> {
+                match &link {
+                    Some(link) => Arc::new(ReportingDecider::new(
+                        registry.clone(),
+                        link.sudo_reporter(),
+                    )),
+                    None => Arc::new(registry.clone()),
+                }
+            });
+        let user_store = if config.allow_dynamic {
+            UserStore::open_default().ok()
+        } else {
+            None
+        };
+        let mut context = BrokerContext::new(&config, sudo_decider, user_store)?;
+        if let Some((domain_decider, grant_sink)) = domain_wiring {
+            context = context.with_domain_support(domain_decider, grant_sink);
+        }
+        let broker = Arc::new(Broker::bind_with(config, context)?);
+        // A person's decision from another host resolves the parked request.
+        if let Some(link) = &link {
+            if let Err(error) =
+                link.resolve_decisions(sudo_registry.clone(), domain_registry.clone())
+            {
+                tracing::warn!(%error, "the gate link takes no decisions; requests are decided here only");
+            }
+        }
+
         let stop = broker.stop_flag();
         let serve_broker = Arc::clone(&broker);
         let serve_handle = std::thread::spawn(move || {
@@ -369,6 +579,7 @@ impl ArmedBroker {
             stop,
             _broker: broker,
             domain_registry,
+            sudo_registry,
             grant_sink,
         }))
     }
@@ -442,6 +653,12 @@ impl ArmedBroker {
         self.domain_registry.as_ref()
     }
 
+    /// The sudo vertical's registry, for a surface that resolves pending
+    /// sudo requests. `None` when dynamic sudo requests are off.
+    pub fn sudo_registry(&self) -> Option<&PendingRegistry<SudoApprovalRequest>> {
+        self.sudo_registry.as_ref()
+    }
+
     /// Wire the resolver control channel for the CLI self-launch path (EG1).
     ///
     /// When the domain knob is armed and the grant sink is not already bound
@@ -486,6 +703,219 @@ impl Drop for ArmedBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launcher links its recorder before the agent starts, and each
+    /// request its broker escalates reaches the recorder as a park, then as
+    /// its end: the command (or the domain) a person approves, never the
+    /// credential (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+    ///
+    /// The recorder's end is the real gate link on a real private socket; the
+    /// broker's decider is the real pending registry behind the reporting
+    /// decider.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_launcher_reports_each_escalation_to_its_recorder() {
+        use ah_recorder::ipc::{GateReport, IpcCommand};
+        use ah_sudo_broker::{PeerIdentity, ReportingDecider, SudoApprovalRequest};
+
+        let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (address, _) = ah_recorder::gate_link::serve(
+            "s-1",
+            commands_tx,
+            Arc::new(std::sync::atomic::AtomicU32::new(std::process::id())),
+            ah_recorder::gate_link::LauncherDepth::PtyChild,
+        )
+        .expect("serve the link");
+        let recorder = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while got.len() < 4 {
+                match commands.recv().await {
+                    Some(IpcCommand::Gate { report, .. }) => got.push(report),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            got
+        });
+
+        let link = RecorderGateLink::over(
+            ah_recorder::gate_link::GateLinkWriter::connect(&address).expect("connect"),
+        );
+        let registry = PendingRegistry::<SudoApprovalRequest>::new();
+        let decider = ReportingDecider::new(registry.clone(), link.sudo_reporter());
+        let request = SudoApprovalRequest {
+            id: 7,
+            session_id: "s-1".to_string(),
+            requester: PeerIdentity {
+                uid: Some(1000),
+                gid: Some(1000),
+                sid: None,
+            },
+            command: "systemctl restart docker".to_string(),
+            reason: None,
+            cwd: "/work".to_string(),
+            run_as: "root".to_string(),
+            armed: false,
+        };
+        let parked = std::thread::spawn(move || decider.decide(&request));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while registry.list_pending().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the request parks");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(registry.resolve(
+            7,
+            ApprovalOutcome {
+                decision: Decision::Allow,
+                credential: Some("hunter2".to_string()),
+            }
+        ));
+        tokio::task::spawn_blocking(move || parked.join())
+            .await
+            .expect("join")
+            .expect("decide")
+            .expect("allowed");
+
+        let domains = PendingRegistry::<DomainApprovalRequest>::with_timeout(
+            std::time::Duration::from_millis(20),
+        );
+        let domain_decider = ReportingDecider::new(domains, link.domain_reporter());
+        let domain = DomainApprovalRequest {
+            id: 2,
+            session_id: "s-1".to_string(),
+            requester: PeerIdentity {
+                uid: Some(1000),
+                gid: Some(1000),
+                sid: None,
+            },
+            host: "registry.npmjs.org".to_string(),
+            reason: None,
+            cwd: "/work".to_string(),
+        };
+        tokio::task::spawn_blocking(move || domain_decider.decide(&domain))
+            .await
+            .expect("join")
+            .expect_err("nobody decides: it expires");
+
+        let got = recorder.await.expect("recorder");
+        assert_eq!(
+            got,
+            vec![
+                GateReport::Parked {
+                    gate: "sudo".to_string(),
+                    request_id: 7,
+                    summary: "as root: systemctl restart docker".to_string(),
+                },
+                GateReport::Decided {
+                    gate: "sudo".to_string(),
+                    request_id: 7,
+                    outcome: "approved".to_string(),
+                },
+                GateReport::Parked {
+                    gate: "egress".to_string(),
+                    request_id: 2,
+                    summary: "registry.npmjs.org".to_string(),
+                },
+                GateReport::Decided {
+                    gate: "egress".to_string(),
+                    request_id: 2,
+                    outcome: "expired".to_string(),
+                },
+            ]
+        );
+    }
+
+    /// A person's decision from another host, sent down the gate link,
+    /// resolves the request the broker parked, credential included, as the
+    /// request's own gate; a decision for an unknown request changes nothing
+    /// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+    #[test]
+    fn a_decision_down_the_link_resolves_the_parked_request() {
+        use ah_recorder::gate_link::{GateDecision, GateScope, GateVerdict};
+        use ah_sudo_broker::{PeerIdentity, SudoApprovalRequest};
+
+        let (commands_tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (address, sender) = ah_recorder::gate_link::serve(
+            "s-1",
+            commands_tx,
+            Arc::new(std::sync::atomic::AtomicU32::new(std::process::id())),
+            ah_recorder::gate_link::LauncherDepth::PtyChild,
+        )
+        .expect("serve the link");
+        let link = RecorderGateLink::over(
+            ah_recorder::gate_link::GateLinkWriter::connect(&address).expect("connect"),
+        );
+        let sudo = PendingRegistry::<SudoApprovalRequest>::new();
+        let domains = PendingRegistry::<DomainApprovalRequest>::new();
+        link.resolve_decisions(Some(sudo.clone()), Some(domains.clone()))
+            .expect("reader");
+
+        let request = SudoApprovalRequest {
+            id: 7,
+            session_id: "s-1".to_string(),
+            requester: PeerIdentity {
+                uid: Some(1000),
+                gid: Some(1000),
+                sid: None,
+            },
+            command: "systemctl restart docker".to_string(),
+            reason: None,
+            cwd: "/work".to_string(),
+            run_as: "root".to_string(),
+            armed: false,
+        };
+        let parking = sudo.clone();
+        let parked = std::thread::spawn(move || parking.decide(&request));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sudo.list_pending().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the request parks");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let decide = |request_id, verdict, credential: Option<&str>| GateDecision {
+            gate: "sudo".to_string(),
+            request_id,
+            verdict,
+            credential: credential.map(str::to_string),
+        };
+        // Unknown first: it changes nothing, and the real one still lands.
+        while sender.send(&decide(99, GateVerdict::Deny, None)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the recorder holds the link"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        sender
+            .send(&decide(
+                7,
+                GateVerdict::AllowPersist(GateScope::User),
+                Some("hunter2"),
+            ))
+            .expect("send");
+        let outcome = parked.join().expect("join").expect("decided");
+        assert_eq!(
+            outcome.decision,
+            Decision::AllowPersist {
+                scope: PolicyScope::User
+            }
+        );
+        // Compared without printing it on failure.
+        assert!(
+            outcome.credential.as_deref() == Some("hunter2"),
+            "the credential"
+        );
+        assert!(domains.list_pending().is_empty());
+    }
+
+    /// A launch handed no gate link has none, and the launcher sends a
+    /// summary raw (the recorder alone escapes it), cut on a character
+    /// boundary only past what a frame may carry.
+    #[test]
+    fn a_launch_handed_no_link_has_none_and_summaries_go_raw() {
+        assert!(RecorderGateLink::taken().expect("no error").is_none());
+        assert_eq!(raw_summary("echo a\\b\n".to_string()), "echo a\\b\n");
+        let long = "é".repeat(RAW_SUMMARY_MAX_BYTES);
+        let cut = raw_summary(long);
+        assert!(cut.len() <= RAW_SUMMARY_MAX_BYTES && cut.len() > RAW_SUMMARY_MAX_BYTES - 2);
+    }
 
     /// Serializes tests that mutate the process-global `AH_SUDO_*` env vars.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

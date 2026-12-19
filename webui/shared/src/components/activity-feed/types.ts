@@ -60,6 +60,16 @@ export interface ActivityFeedViewProps {
   /** A file-path link was clicked. */
   onOpenFileLink?: OpenFileLinkHandler | undefined;
   /**
+   * Optional embedded live interactive subprocess terminal (`<TerminalPanel>`)
+   * mounted inside an expanded interactive `anti-halting` row.
+   */
+  renderSubprocessTerminal?: ((item: FeedItem) => JSX.Element | undefined) | undefined;
+  /**
+   * Optional trigger to inspect substantial anti-halting evidence or open the
+   * subprocess terminal in the right sidebar.
+   */
+  onInspectAntiHalting?: ((item: FeedItem) => void) | undefined;
+  /**
    * The scroll container. With it, a long session is a virtual list (only
    * the rows near the viewport render, FST-B-55) and `seek` scrolls.
    */

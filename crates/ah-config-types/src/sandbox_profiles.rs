@@ -935,6 +935,12 @@ pub const BUILTIN_PROFILES: &[&str] = &[
 /// The default profile when nothing selects one.
 pub const DEFAULT_PROFILE: &str = "local";
 
+/// The default profile of the remote-session commands (`ah ssh`, `ah winrm`)
+/// when nothing selects one: a remote session runs in place with no sandbox
+/// by default (`specs/SSH-Remote-Sessions.md` §1.3; `specs/CLI/sandbox.md`
+/// § Sandbox Profile Selection and Shared Flags).
+pub const REMOTE_SESSION_DEFAULT_PROFILE: &str = "disabled";
+
 /// A built-in's definition, as profile fields
 /// (`Sandbox-Profile-Catalog.md` § Built-in profiles).
 fn builtin_definition(name: &str) -> Option<Value> {
@@ -1766,6 +1772,10 @@ pub struct FlagOverride {
 pub struct SandboxRequest {
     /// `--sandbox-profile` / `--sandbox=NAME` / `--no-sandbox` (≡ `disabled`).
     pub profile: Option<FlagValue>,
+    /// The profile used when neither `profile` nor a configuration layer's
+    /// `sandbox.profile` selects one: [`DEFAULT_PROFILE`] for every command
+    /// but the remote-session ones ([`REMOTE_SESSION_DEFAULT_PROFILE`]).
+    pub default_profile: String,
     /// Override flags, in the order given.
     pub overrides: Vec<FlagOverride>,
     /// The session policy the floor applies.
@@ -1790,6 +1800,7 @@ impl Default for SandboxRequest {
     fn default() -> Self {
         Self {
             profile: None,
+            default_profile: DEFAULT_PROFILE.to_string(),
             overrides: Vec::new(),
             session: SessionPolicy::UNRESTRICTED,
             host: SandboxHostCapacity::UNKNOWN,
@@ -1947,7 +1958,7 @@ pub fn resolve_sandbox_spec(
             return Err(SandboxResolutionErrors { errors });
         }
         (_, Some(SecurityValue::Text(name))) => name.clone(),
-        _ => DEFAULT_PROFILE.to_string(),
+        _ => request.default_profile.clone(),
     };
 
     // 2. Look up.

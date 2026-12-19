@@ -31,6 +31,7 @@ import {
   requestSitePolicy,
   siteModeForUrl,
   siteModePermitsMethod,
+  siteModesAdmitLocalHost,
   SCRIPT_TIMEOUT_LIMIT_ENV,
   siteModeRefusal,
   SitePolicyError,
@@ -252,6 +253,56 @@ test.describe('site modes: host behaviour', () => {
     }
     expect(siteModePermitsMethod('operator-only', 'GET')).toBe(false);
     expect(siteModePermitsMethod('agent', 'DELETE')).toBe(true);
+  });
+
+  test('only an operator entry naming the host itself reaches local addresses', () => {
+    // Browser-Command.md § "From inside a sandbox": a mode is a permission to
+    // act on a site, not to reach this host's networks.
+    const modes = parseSiteModesConfig({
+      default: 'agent',
+      sites: [
+        { site: 'Corp.Example.', mode: 'agent' },
+        { site: 'docs.example', mode: 'read-only' },
+        { site: 'vault.corp.example', mode: 'operator-only' },
+        { site: 'supplier.example', mode: 'agent', source: 'site-pack:example-extension/supplier' },
+        { site: '10.0.0.5', mode: 'agent' },
+        { site: '[fd00::5]', mode: 'read-only' },
+      ],
+    });
+    const admits = (host: string): boolean => siteModesAdmitLocalHost(modes, host);
+    // The host itself, spelled as a request may spell it.
+    for (const host of ['corp.example', 'CORP.example', 'corp.example.', 'docs.example']) {
+      expect(admits(host), host).toBe(true);
+    }
+    expect(admits('10.0.0.5')).toBe(true);
+    expect(admits('::ffff:10.0.0.5')).toBe(true);
+    expect(admits('fd00::5')).toBe(true);
+    expect(admits('[fd00::5]')).toBe(true);
+    // A subdomain keeps the entry's mode but not the exception.
+    expect(siteModeForUrl(modes, 'https://a.corp.example/')?.mode).toBe('agent');
+    for (const host of ['a.corp.example', 'b.a.corp.example', 'www.docs.example']) {
+      expect(admits(host), host).toBe(false);
+    }
+    // An entry a site pack wrote keeps its mode but not the exception.
+    expect(siteModeForUrl(modes, 'https://supplier.example/')?.mode).toBe('agent');
+    expect(admits('supplier.example')).toBe(false);
+    expect(admits('a.supplier.example')).toBe(false);
+    // operator-only, the default, another address and a malformed host: none.
+    for (const host of [
+      'vault.corp.example',
+      'other.example',
+      '10.0.0.6',
+      'fd00::6',
+      '',
+      'corp..example',
+      'evil.example/@corp.example',
+      'corp.example:80',
+      'corp.example#x',
+    ]) {
+      expect(admits(host), host).toBe(false);
+    }
+    // No site modes at all admit nothing.
+    expect(siteModesAdmitLocalHost(undefined, 'corp.example')).toBe(false);
   });
 
   test('unrestricted only when every mode is agent', () => {

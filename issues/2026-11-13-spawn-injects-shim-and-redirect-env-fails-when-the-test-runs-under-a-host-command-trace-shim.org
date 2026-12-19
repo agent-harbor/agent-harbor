@@ -31,6 +31,17 @@
   in a clean worktree of =origin/agents= (a7e8e49fab), 2026-11-13; the same failure in
   the full =just test-rust-package ah-agents= of the M2 P3 tree.
 
+  2026-12-05, nixos-ci-bare-003: the SAC-M0 implementer saw the same failure
+  on 2026-12-04 on the SAC-M0 branch and on a clean worktree of =origin/agents=
+  =8cbe212c23= when the test inherited its =ah= session's own
+  =LD_PRELOAD= command-trace shim (=agent-harbor-cli= 0.6.20 here), and saw it
+  pass on both trees in a clean environment or under a RunQuota lease. A
+  reviewer's run on a clean worktree of =0d0a59c40a1= through
+  =sg runquota -c '~/dotfiles/bin/heavy-slot -- nix develop --command just test-rust-package-focused ah-agents ...'=
+  passed it (=test pty_running_agent::tests::spawn_injects_shim_and_redirect_env ... ok=),
+  so the failure depends on whether the session's preload reaches the test
+  process. Which step of that chain drops it was not measured.
+
 * Related
 
   [[file:2026-11-13-test-sandboxed-terminal-with-network-enabled-fails-on-this-host.org]]

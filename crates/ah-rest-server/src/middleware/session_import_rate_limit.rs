@@ -6,10 +6,18 @@
 //! routes"; decided by agent-upgrades on 2026-12-03 and 2026-12-04, the
 //! operator may overrule):
 //!
-//! | Route                                | Per device or token | Backstop per tenant |
-//! | ------------------------------------ | ------------------- | ------------------- |
-//! | `POST /api/v1/sessions/import/held`  | 12 a minute         | 60 a minute         |
-//! | `POST /api/v1/sessions/import`       | 120 a minute        | 600 a minute        |
+//! | Route                                | Per device or token | Unknown device | Backstop per tenant |
+//! | ------------------------------------ | ------------------- | -------------- | ------------------- |
+//! | `POST /api/v1/sessions/import/held`  | 12 a minute         | 60 a minute    | 60 a minute         |
+//! | `POST /api/v1/sessions/import`       | 120 a minute        | 600 a minute   | 600 a minute        |
+//!
+//! The hub's chat-history ingestion route, `POST /api/v1/chat-history/import`
+//! (HSS6), is limited the same way, per device or token, in buckets of its
+//! own, at the registration route's numbers: 120 a minute per device or
+//! token, 600 for the unknown device and the backstop
+//! (`specs/Hub-Synced-Session-Search.md` § "The ingestion route", "The
+//! request limit"). One request is one bundle of up to 80 MiB, as one
+//! registration is one session.
 //!
 //! A request over a limit is answered `429` with `Retry-After` (whole seconds
 //! until a slot frees) before its body is read or the database is touched.
@@ -33,19 +41,27 @@
 //!   and counting them there would make the backstop a fleet-wide limit again
 //!   once the hosts import with their enrollments' tokens.
 //! * Any other credential (an API key, a user's JWT, a WebUI session, an SDK
-//!   token, or none on a server with no authentication), which only a
-//!   single-user server accepts on these routes: the device its
+//!   token, or none on a server with no authentication), an owner credential,
+//!   which only a single-user server accepts on these routes: the device its
 //!   `X-AH-Device-Id` header names ([`SESSION_IMPORT_DEVICE_ID_HEADER`]),
 //!   `device:<org_id>:<device_id>`, at the per-device limit, and the tenant's
 //!   backstop, `backstop:<org_id>`. Without the header, the tenant's unknown
-//!   device, `device:<org_id>:-`, at the per-device limit, and the backstop.
-//!   A header that is not a device id is refused with `400` before any
-//!   bucket counts it ([`device_bucket`]). The fleet hosts import with one
-//!   shared owner key, so a tenant bucket would have been one limit for the
-//!   whole fleet. The header is trusted: it protects the hub from one host's
-//!   buggy loop, not from a hostile host, which the backstop still bounds; a
-//!   single-user server's hosts are the operator's own. A multi-tenant server
-//!   refuses these credentials (`403`, after this check).
+//!   device, `device:<org_id>:-`, at the backstop's size (600 registrations
+//!   and 60 held lookups a minute), and the backstop: the hosts on an `ah`
+//!   that sends no header and does not wait out a `429` share it while the
+//!   fleet upgrades, so they must not be held to one device's limit. A header
+//!   that is not a device id is refused with `400` before any bucket counts
+//!   it ([`device_bucket`]). The fleet hosts import with one shared owner
+//!   key, so a tenant bucket would have been one limit for the whole fleet.
+//!   The header is trusted: it protects the hub from one host's buggy loop,
+//!   not from a hostile host, which the backstop still bounds; a single-user
+//!   server's hosts are the operator's own.
+//!
+//! A multi-tenant server refuses an owner credential with `403` first, before
+//! the device header is read and before any bucket counts the request
+//! ([`request_caller`]), so a caller without the right learns nothing about
+//! the header's validation; the answer is the handlers' own
+//! ([`crate::handlers::session_import::multi_tenant_owner_credential_refusal`]).
 //!
 //! A request is admitted only when all its buckets admit it, and is then
 //! counted in all of them; a refused one is counted in none
@@ -66,8 +82,9 @@ use axum::{
 };
 
 use super::rate_limit::SlidingWindowLimiter;
-use crate::config::SessionImportRateLimitConfig;
+use crate::config::{DeploymentMode, SessionImportRateLimitConfig};
 use crate::error::ServerError;
+use crate::handlers::session_import::multi_tenant_owner_credential_refusal;
 use crate::recording_upload_auth::RecordingUploadAuthorization;
 
 /// The most buckets (over both routes, backstops included) the limiter
@@ -79,13 +96,16 @@ pub const SESSION_IMPORT_RATE_LIMIT_MAX_KEYS: usize = 4096;
 /// The device part of the bucket of a request without the device header.
 const UNKNOWN_DEVICE: &str = "-";
 
-/// One of the two limited routes.
+/// One of the limited routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionImportRoute {
     /// `POST /api/v1/sessions/import/held`.
     Held,
     /// `POST /api/v1/sessions/import`.
     Register,
+    /// `POST /api/v1/chat-history/import` (HSS6), at the registration
+    /// route's limits, in buckets of its own.
+    ChatImport,
 }
 
 impl SessionImportRoute {
@@ -94,6 +114,7 @@ impl SessionImportRoute {
         match self {
             Self::Held => "held-lookup",
             Self::Register => "registration",
+            Self::ChatImport => "chat-import",
         }
     }
 }
@@ -132,7 +153,9 @@ impl SessionImportRateLimiter {
     pub fn limit(&self, route: SessionImportRoute) -> u32 {
         match route {
             SessionImportRoute::Held => self.config.held_per_window,
-            SessionImportRoute::Register => self.config.register_per_window,
+            SessionImportRoute::Register | SessionImportRoute::ChatImport => {
+                self.config.register_per_window
+            }
         }
     }
 
@@ -141,7 +164,28 @@ impl SessionImportRateLimiter {
     pub fn backstop(&self, route: SessionImportRoute) -> u32 {
         match route {
             SessionImportRoute::Held => self.config.held_backstop_per_window,
-            SessionImportRoute::Register => self.config.register_backstop_per_window,
+            SessionImportRoute::Register | SessionImportRoute::ChatImport => {
+                self.config.register_backstop_per_window
+            }
+        }
+    }
+
+    /// The requests per window a tenant's unknown device (every owner
+    /// credential request without the device header) may make on `route`:
+    /// the backstop's size, so the hosts on an older `ah` together are held
+    /// only to what all devices together are (module documentation).
+    pub fn unknown_device_limit(&self, route: SessionImportRoute) -> u32 {
+        self.backstop(route)
+    }
+
+    /// The limit of the bucket `caller` itself counts in on `route` (its
+    /// token's, its device's or the unknown device's), backstop aside.
+    pub fn caller_limit(&self, route: SessionImportRoute, caller: &ImportCaller) -> u32 {
+        match caller {
+            ImportCaller::Device {
+                device_id: None, ..
+            } => self.unknown_device_limit(route),
+            ImportCaller::Token { .. } | ImportCaller::Device { .. } => self.limit(route),
         }
     }
 
@@ -166,7 +210,7 @@ impl SessionImportRateLimiter {
                 vec![
                     (
                         format!("{prefix}:device:{org_id}:{device}"),
-                        self.limit(route),
+                        self.caller_limit(route, caller),
                     ),
                     (format!("{prefix}:backstop:{org_id}"), self.backstop(route)),
                 ]
@@ -194,6 +238,9 @@ impl SessionImportRateLimiter {
 pub struct SessionImportRouteLimit {
     pub limiter: Arc<SessionImportRateLimiter>,
     pub route: SessionImportRoute,
+    /// The server's deployment mode: a multi-tenant server refuses owner
+    /// credentials before counting them ([`request_caller`]).
+    pub deployment_mode: DeploymentMode,
 }
 
 /// The device a request names in [`SESSION_IMPORT_DEVICE_ID_HEADER`]:
@@ -222,8 +269,13 @@ pub fn device_bucket(headers: &HeaderMap) -> Result<Option<String>, ServerError>
 
 /// Who `request` is counted for (module documentation). Read from the
 /// extensions the tenant middleware set and the device header, so it runs
-/// after authentication and never reads the body.
-pub fn request_caller(request: &Request) -> Result<ImportCaller, ServerError> {
+/// after authentication and never reads the body. On a multi-tenant server
+/// (`deployment_mode`) an owner credential is refused with the handlers'
+/// `403` before its device header is read, so it is counted nowhere.
+pub fn request_caller(
+    request: &Request,
+    deployment_mode: DeploymentMode,
+) -> Result<ImportCaller, ServerError> {
     if let Some(RecordingUploadAuthorization(claims)) =
         request.extensions().get::<RecordingUploadAuthorization>()
     {
@@ -231,6 +283,9 @@ pub fn request_caller(request: &Request) -> Result<ImportCaller, ServerError> {
             org_id: claims.org_id.clone(),
             executor_id: claims.executor_id.clone(),
         });
+    }
+    if deployment_mode == DeploymentMode::MultiTenant {
+        return Err(multi_tenant_owner_credential_refusal());
     }
     let org_id = match request.extensions().get::<TenantContext>() {
         Some(tenant) => tenant.org_id().as_str().to_string(),
@@ -252,14 +307,15 @@ fn retry_after_secs(wait: Duration) -> u64 {
 }
 
 /// The route layer: count the request in its buckets and answer `429` with
-/// `Retry-After` when one is over its limit (or `400` for a malformed device
-/// header), before the handler reads the body or the database.
+/// `Retry-After` when one is over its limit (or `403` for an owner credential
+/// on a multi-tenant server, then `400` for a malformed device header, both
+/// counted nowhere), before the handler reads the body or the database.
 pub async fn session_import_rate_limit(
     State(limit): State<SessionImportRouteLimit>,
     request: Request,
     next: Next,
 ) -> Response {
-    let caller = match request_caller(&request) {
+    let caller = match request_caller(&request, limit.deployment_mode) {
         Ok(caller) => caller,
         Err(error) => return error.into_response(),
     };
@@ -270,7 +326,7 @@ pub async fn session_import_rate_limit(
     let route = limit.route;
     let secs = retry_after_secs(wait);
     let per = limiter.config.window.as_secs();
-    let allowed = limiter.limit(route);
+    let allowed = limiter.caller_limit(route, &caller);
     let (whose, buckets) = match &caller {
         ImportCaller::Token { .. } => ("token".to_string(), String::new()),
         ImportCaller::Device { device_id, .. } => (
@@ -346,6 +402,43 @@ mod tests {
             Ok(())
         );
         assert_eq!(limiter.key_count(), 4, "a device and its backstop");
+        // HSS6: the chat import's buckets are its own, at the registration
+        // limits: the token's spent registration does not limit it.
+        assert_eq!(
+            limiter.check(SessionImportRoute::ChatImport, &token),
+            Ok(())
+        );
+        assert!(limiter.check(SessionImportRoute::ChatImport, &token).is_err());
+        assert_eq!(limiter.key_count(), 5);
+    }
+
+    #[test]
+    fn the_unknown_device_is_as_large_as_the_backstop() {
+        let limiter = SessionImportRateLimiter::new(SessionImportRateLimitConfig {
+            held_backstop_per_window: 7,
+            register_backstop_per_window: 9,
+            ..SessionImportRateLimitConfig::default()
+        });
+        for (route, backstop, per_device) in [
+            (SessionImportRoute::Held, 7, 12),
+            (SessionImportRoute::Register, 9, 120),
+        ] {
+            assert_eq!(limiter.unknown_device_limit(route), backstop);
+            assert_eq!(
+                limiter.request_buckets(route, &device(None)),
+                vec![
+                    (format!("{}:device:o:-", route.name()), backstop),
+                    (format!("{}:backstop:o", route.name()), backstop),
+                ],
+                "the unknown device also counts in the backstop"
+            );
+            let named = "a".repeat(64);
+            assert_eq!(
+                limiter.request_buckets(route, &device(Some(&named)))[0].1,
+                per_device,
+                "a named device keeps the per-device limit"
+            );
+        }
     }
 
     #[test]

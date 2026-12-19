@@ -31,6 +31,9 @@ pub enum ErrorCode {
     RegexUnsupported,
     /// A `prefix*` of fewer than [`crate::MIN_PREFIX_CHARS`] letters or digits.
     PrefixTooShort,
+    /// An exclusion (`-word`) in a query with no term that selects: no
+    /// positive text term, scope or filter.
+    ExclusionOnly,
 }
 
 impl ErrorCode {
@@ -45,6 +48,7 @@ impl ErrorCode {
             Self::SingleValueKey => "single_value_key",
             Self::RegexUnsupported => "regex_unsupported",
             Self::PrefixTooShort => "prefix_too_short",
+            Self::ExclusionOnly => "exclusion_only",
         }
     }
 }

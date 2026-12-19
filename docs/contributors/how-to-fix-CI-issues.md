@@ -120,16 +120,23 @@ nix build    # Build the package
 - "Unable to find current revision in submodule path"
 - Timeouts or network errors that don't reproduce locally
 
-**Solution**: These are infrastructure issues, not code problems. Retry by pushing an empty commit:
+**Solution**: These are infrastructure issues, not code problems. Start the
+failed run again instead of pushing a commit. No CI runs on a push to
+`agents`, and `dev`, `stable` and `main` take no pushes (see
+[Publishing Confirmed Improvements](how-to-run-all-test-suites-to-fix-issues.md#publishing-confirmed-improvements)).
 
-```bash
-git commit --allow-empty -m "ci(workflow): Retry CI due to infrastructure issue
+- A pull request run: re-run its failed jobs.
 
-Previous run failed due to [describe the issue].
-This is an infrastructure issue, not a code problem."
+  ```bash
+  gh run rerun <run-id> --failed -R agent-harbor/agent-harbor
+  ```
 
-git push
-```
+- A merge-queue run: add the pull request to the queue again.
+- A run dispatched by hand (`workflow_dispatch`, for example `ci.yml` on
+  `agents`): dispatch it again. To replay it at the same
+  metacraft-github-actions revision, pass the `mga-ref` its log reports, as
+  [Replaying a failed CI run](how-to-run-all-test-suites-to-fix-issues.md#replaying-a-failed-ci-run-at-the-same-metacraft-github-actions-revision)
+  describes.
 
 **Key insight**: If the same code passed in a previous run and fails with infrastructure-related errors, it's likely a transient issue. Check the logs carefully to distinguish between code issues and infrastructure flakiness.
 
@@ -220,4 +227,4 @@ gh auth login
 | Test failure         | `just test-rust-single NAME` | Test assertions, timeouts     |
 | Build failure        | `cargo build`                | Compilation errors            |
 | Permission error     | Check workflow YAML          | `permissions:` block          |
-| Infrastructure/flaky | Push empty commit to retry   | Runner issues, network errors |
+| Infrastructure/flaky | `gh run rerun <id> --failed` | Runner issues, network errors |

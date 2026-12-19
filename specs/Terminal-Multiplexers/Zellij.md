@@ -4,7 +4,7 @@ Automate Zellij workspaces for agent-harbor tasks using its CLI and KDL-based co
 
 ## Overview
 
-- **Product and version(s)**: Zellij 0.43.1 (`zellij --version`) — terminal workspace / multiplexer.
+- **Product and version(s)**: Zellij 0.44 or later (`zellij --version`; validated on 0.44.1) — terminal workspace / multiplexer.
 - **Platforms**: Linux, macOS, BSD (Windows usually via WSL).
 - **Install/config**: Open source (MIT); discovered on `PATH`. Per-user config under `~/.config/zellij` (KDL `config.kdl` plus `layouts/`).
 - **Interfaces used**: `zellij` CLI (`--session`, `--layout`, `list-sessions`, `attach`), `zellij run`, and `zellij action` for pane/tab control.
@@ -143,8 +143,13 @@ This is sufficient for agent-harbor; advanced features like `zellij pipe`, plugi
 ## Detection and Version Compatibility
 
 - **Detection**: Run `zellij --version`; optionally `zellij list-sessions` to confirm it works.
-- **Minimum version**: Target Zellij 0.43.x (validated on 0.43.1). Required features:
+- **Minimum version**: Zellij 0.44 (validated on 0.44.1). 0.44 is the first release with
+  `zellij action list-panes`, which marking and finding the panes Agent Harbor opens needs; below
+  0.44 the split routine treats zellij as a multiplexer that cannot split and opens views inside the
+  viewer ([Clickable-Identifiers.md § Split routine](../Clickable-Identifiers.md); operator,
+  2026-12-03). Required features:
   - KDL config/layouts.
+  - `zellij action list-panes`.
   - `zellij run` with `--cwd` / `--direction`.
   - `zellij action` with `write`, `write-chars`, `new-tab`, `new-pane`, `go-to-tab-name`.
 - **If unsupported**: Disable Zellij integration and show a message indicating the required minimum version.

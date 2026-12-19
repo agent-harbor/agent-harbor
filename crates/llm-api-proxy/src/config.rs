@@ -526,6 +526,16 @@ pub struct ScenarioConfig {
     /// to translate between the agent's format and the backend format.
     /// Valid values: "openai", "anthropic"
     pub backend_style: Option<String>,
+
+    /// The variables file `${var:NAME}` placeholders read (Scenario-Format.md
+    /// "Runtime Placeholders"): one JSON object, read each time a response
+    /// that uses it is served. `llm-api-proxy test-server --scenario-vars`.
+    pub vars_file: Option<PathBuf>,
+
+    /// Model ids the scenario server's model catalog (`GET /models`,
+    /// `/v1/models`) lists after its default model (Scenario-Format.md
+    /// "Model catalog"). `llm-api-proxy test-server --catalog-model`.
+    pub catalog_models: Vec<String>,
 }
 
 impl ProxyConfig {

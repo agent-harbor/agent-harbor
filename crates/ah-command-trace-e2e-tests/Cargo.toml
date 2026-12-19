@@ -78,6 +78,10 @@ path = "src/bin/https_origin_client.rs"
 name = "http_canned_backend"
 path = "src/bin/http_canned_backend.rs"
 
+[[bin]]
+name = "proxied_http_client"
+path = "src/bin/proxied_http_client.rs"
+
 [dependencies]
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
@@ -86,6 +90,8 @@ anyhow = "1.0"
 futures = "0.3"
 libc = "0.2"
 portable-pty = "0.8"
+# `proxied_http_client`: an environment-proxied client, as Codex's.
+reqwest = { workspace = true }
 rustls-pemfile = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -114,6 +120,9 @@ ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
+# Halt-Discovery H7: the class-1 line of an exhausted overload resume, read
+# back from the run's notification queue.
+ah-notification-routing = { workspace = true }
 ah-process-output = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }

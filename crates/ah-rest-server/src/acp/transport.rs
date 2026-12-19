@@ -2926,7 +2926,8 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::NativeFilesChanged(_)
         | TaskManagerMessage::EventsAcknowledged(_)
         | TaskManagerMessage::InterruptTurn(_)
-        | TaskManagerMessage::RegisterTurnControl(_) => false,
+        | TaskManagerMessage::RegisterTurnControl(_)
+        | TaskManagerMessage::GateDecision(_) => false,
     }
 }
 
@@ -3000,7 +3001,8 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::NativeFilesChanged(_)
         | TaskManagerMessage::EventsAcknowledged(_)
         | TaskManagerMessage::InterruptTurn(_)
-        | TaskManagerMessage::RegisterTurnControl(_) => json!({}),
+        | TaskManagerMessage::RegisterTurnControl(_)
+        | TaskManagerMessage::GateDecision(_) => json!({}),
     }
 }
 
@@ -3289,6 +3291,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 

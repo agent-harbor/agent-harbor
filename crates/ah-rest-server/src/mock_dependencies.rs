@@ -325,6 +325,7 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -360,6 +361,7 @@ impl MockServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -371,9 +373,12 @@ impl MockServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
+            session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
@@ -577,6 +582,7 @@ impl MockServerDependencies {
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -591,6 +597,9 @@ impl MockServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+        // The inbox follows the store's events, as a server's does, so its
+        // feed moves when a scenario parks or releases a session.
+        state.inbox.watch_store(&state.session_store);
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
         crate::recording_summaries::start(&state);
@@ -742,6 +751,11 @@ struct ScenarioSessionStoreInner {
     /// (`GET /api/v1/session-lifecycle/events`), so a front-end following a
     /// scenario-backed mock sees sessions appear, change and go (FES-M1).
     lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
+    /// Who sees every event this store plays, as a server's session store
+    /// reports them ([`SessionStore::add_event_observer`]): the inbox tracker,
+    /// so the inbox feed (`GET /api/v1/inbox/events`) of a scenario-backed
+    /// mock moves as a server's does.
+    observers: std::sync::Mutex<Vec<Arc<dyn crate::models::SessionEventObserver>>>,
     speed_multiplier: f64,
     linger_after_timeline_secs: Option<f64>,
     /// Bridge to the surrounding `AppState`'s database, giving this store the
@@ -792,6 +806,15 @@ impl ah_local_db::session_git_state::Store for ScenarioSessionStore {
 
 #[async_trait]
 impl SessionStore for ScenarioSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn crate::models::SessionEventObserver>) -> bool {
+        if let Ok(mut observers) = self.inner.observers.lock() {
+            observers.push(observer);
+            true
+        } else {
+            false
+        }
+    }
+
     async fn publish_recorder_terminal_status(
         &self,
         id: &str,
@@ -881,6 +904,11 @@ impl SessionStore for ScenarioSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots("git"),
+                        ),
+                        transport: None,
                         snapshot_provider: "git".to_string(),
                         snapshot_preference: request
                             .workspace
@@ -940,6 +968,7 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extensions.as_ref(),
                     ),
@@ -951,6 +980,7 @@ impl SessionStore for ScenarioSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    completion_criteria: None,
                 };
 
                 let (tx, _) = broadcast::channel(128);
@@ -1120,7 +1150,9 @@ impl SessionStore for ScenarioSessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                match auto_snapshot::create_snapshot(&session.session, session.creator(), &event)
+                    .await
+                {
                     Ok(Some(diff_event)) => {
                         self.push_event(session_id, diff_event)?;
                     }
@@ -1227,6 +1259,7 @@ impl ScenarioSessionStore {
                 scenarios,
                 fleets,
                 lifecycle: Default::default(),
+                observers: Default::default(),
                 speed_multiplier,
                 linger_after_timeline_secs,
                 durable: DurableSessionStatusMirror::new(db, "scenario playback store"),
@@ -1351,6 +1384,7 @@ impl ScenarioSessionStore {
             ScenarioSessionWithBroadcaster {
                 session: ScenarioSession {
                     internal: InternalSession {
+                        created_from_request: false,
                         extensions_request: None,
                         manager_request: None,
                         provisioned_workspace_cleanup: None,
@@ -1360,6 +1394,7 @@ impl ScenarioSessionStore {
                         observed_timeline: None,
                         output: None,
                         fleet_assignment: None,
+                        completion_criteria: None,
                     },
                     events: vec![],
                     logs: vec![],
@@ -1432,7 +1467,22 @@ impl ScenarioSessionStore {
                     ),
                 )
             }
+            // The answer reaches the session as a person's answer does: as its
+            // input, which ends the question's wait (a question outlives its
+            // agent's run, so a status alone ends none: `inbox::status_ends_wait`),
+            // and the agent runs on. Issue
+            // 2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox.
             FleetEvent::InboxItemAnswered { session } => {
+                self.push_event(
+                    session,
+                    SessionEvent::user_input(
+                        "(answered by the fleet scenario)".to_string(),
+                        "text",
+                        None,
+                        None,
+                        now_ms,
+                    ),
+                )?;
                 self.update_status(session, SessionStatus::Running, now_ms).await
             }
         }
@@ -1896,7 +1946,20 @@ impl ScenarioSessionStore {
                 }
             }
             // Broadcast the event (co-located broadcaster)
-            let _ = entry.broadcaster.send(event);
+            let _ = entry.broadcaster.send(event.clone());
+        } else {
+            return Ok(());
+        }
+        // Report it as a server's store does, once the session's entry is
+        // released.
+        let observers = self
+            .inner
+            .observers
+            .lock()
+            .map(|observers| observers.clone())
+            .unwrap_or_default();
+        for observer in observers {
+            observer.observe(session_id, &event);
         }
         Ok(())
     }
@@ -2319,6 +2382,19 @@ impl SessionStore for AcpBridgeSessionStore {
         self.create_and_spawn(request, team, Some(task_id)).await
     }
 
+    // The underlying store creates the sessions, so it holds their one-off
+    // credentials: it answers whether one can be held, and forgets it.
+    async fn check_one_off_key_can_be_held(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<(), crate::session_credentials::VaultLocked> {
+        self.inner.store.check_one_off_key_can_be_held(request).await
+    }
+
+    async fn forget_session_llm_credential(&self, session_id: &str) {
+        self.inner.store.forget_session_llm_credential(session_id).await
+    }
+
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
         self.inner.store.get_session(session_id).await
     }
@@ -2504,6 +2580,7 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2539,6 +2616,7 @@ impl RealAgentDependencies {
             ahr_event_writers: None,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -2550,9 +2628,12 @@ impl RealAgentDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
+            session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
@@ -2737,6 +2818,7 @@ impl RealAgentDependencies {
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -2751,6 +2833,9 @@ impl RealAgentDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+        // The inbox follows the store's events, as a server's does, so its
+        // feed moves when a scenario parks or releases a session.
+        state.inbox.watch_store(&state.session_store);
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
         crate::recording_summaries::start(&state);

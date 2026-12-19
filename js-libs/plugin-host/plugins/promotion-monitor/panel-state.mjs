@@ -102,23 +102,28 @@ export const PHASE_SHORT = Object.freeze({
 });
 
 /**
- * The tone each phase is drawn in. The web renderer maps a tone to a WebUI
- * design token, the TUI renderer to a standard ANSI colour, so both surfaces
- * agree on what is urgent. Ordered as {@link PHASE_KEYS}.
+ * The tone each phase is drawn in: one of the UI kit's nine states
+ * (specs/Design-System/UI-Kit.md § Tones), which the web renderer writes as
+ * `ah-tone-<state>` and the TUI renderer as the same `ah-tui-kit` tone, so both
+ * surfaces agree on what is urgent and follow the theme. `waiting` is a
+ * phase that waits for someone's decision (a pull request closed without
+ * merging); `active` is work under way (checks running), `queued` work open
+ * but not yet a pull request, `paused` commits held on agents until someone
+ * promotes them, `neutral` nothing to do. Ordered as {@link PHASE_KEYS}.
  */
 export const PHASE_TONE = Object.freeze({
   'anomaly-several-open': 'error',
   'pr-red': 'error',
-  'pr-closed-unmerged': 'attention',
+  'pr-closed-unmerged': 'waiting',
   'step5-owed': 'warning',
   'stale-stabilising': 'warning',
   'pr-pending': 'active',
-  stabilising: 'progress',
+  stabilising: 'queued',
   'pr-green': 'success',
-  'to-promote': 'plain',
-  'in-sync': 'quiet',
-  'no-agents-branch': 'quiet',
-  unknown: 'quiet',
+  'to-promote': 'paused',
+  'in-sync': 'neutral',
+  'no-agents-branch': 'neutral',
+  unknown: 'neutral',
 });
 
 /**
@@ -161,7 +166,7 @@ export function awaitsInput(row) {
 }
 
 /**
- * The repositories that need someone now: a phase in the error or attention
+ * The repositories that need someone now: a phase in the error or waiting
  * tone (several open branches, a red or closed pull request), or an owning
  * session that waits for input.
  *
@@ -171,7 +176,7 @@ export function awaitsInput(row) {
 export function needsSomeone(rows) {
   return rows.filter(r => {
     const tone = toneOf(phaseKey(r));
-    return tone === 'error' || tone === 'attention' || awaitsInput(r);
+    return tone === 'error' || tone === 'waiting' || awaitsInput(r);
   }).length;
 }
 
@@ -187,14 +192,14 @@ export function phaseKey(row) {
 
 /**
  * The tone of a phase key (see {@link PHASE_TONE}); a key that is not one of
- * {@link PHASE_KEYS} (a row built by hand with a bad phase) is quiet. Own
+ * {@link PHASE_KEYS} (a row built by hand with a bad phase) is neutral. Own
  * properties only, so a key such as `constructor` cannot reach the prototype.
  *
  * @param {string} key
  * @returns {string}
  */
 export function toneOf(key) {
-  return Object.hasOwn(PHASE_TONE, key) ? PHASE_TONE[/** @type {keyof typeof PHASE_TONE} */ (key)] : 'quiet';
+  return Object.hasOwn(PHASE_TONE, key) ? PHASE_TONE[/** @type {keyof typeof PHASE_TONE} */ (key)] : 'neutral';
 }
 
 /**
@@ -478,7 +483,7 @@ export function formatUtc(iso) {
 /**
  * What a check rollup state means for the reader: SUCCESS passes, FAILURE and
  * ERROR fail (as `classify` reads them), anything else is still running, and
- * null means the head commit has no checks.
+ * null means the head commit has no checks. The tone is a UI kit state.
  *
  * @param {string | null | undefined} checks
  * @returns {{ label: string, tone: string }}
@@ -486,7 +491,7 @@ export function formatUtc(iso) {
 export function checksVerdict(checks) {
   if (checks === 'SUCCESS') return { label: 'passing', tone: 'success' };
   if (checks === 'FAILURE' || checks === 'ERROR') return { label: 'failing', tone: 'error' };
-  if (checks === null || checks === undefined) return { label: 'no checks', tone: 'quiet' };
+  if (checks === null || checks === undefined) return { label: 'no checks', tone: 'neutral' };
   return { label: 'running', tone: 'active' };
 }
 

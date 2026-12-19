@@ -263,6 +263,40 @@ else
      not 404; the 200 above is not attributable"
 fi
 
+# ── M32: an EXTERNAL process starts a flow ─────────────────────────────
+#
+# Every check above is a status code, and none of them answers the question M32
+# was opened for: can a caller that is NOT this lane begin a flow at all? Until
+# M32 the answer was no, and not for want of a route -- the only key a
+# redemption could be bound to was the lane's own `Demonstrator`, whose private
+# half has no accessor ("usable by this process and unexportable from it"). So
+# every in-process test was green and both consumers of this surface are
+# separate processes.
+#
+# The driver is Python because the registration is an ES256 JWS over a canonical
+# payload: doing that in `sh` means DER-to-`r||s` conversion by hand, and a
+# wrong byte is a refusal that says nothing about why. It carries its own two
+# controls, so this arm reports a measurement rather than a 200.
+#
+# It is SKIPPED rather than failed when `cryptography` is absent: that is a
+# missing dependency in the caller's environment, not a statement about the
+# lane, and conflating the two is how a check gets disabled.
+if python3 -c "import cryptography" >/dev/null 2>&1; then
+  if mint_out="$(python3 "$(dirname "$0")/tpwi-local-lane-external-mint.py" \
+    --canonical "$CANONICAL" --relay "$RELAY" --client "$EMBED_CLIENT" 2>&1)"; then
+    ok "an external process registered its OWN key and minted a transaction against it,
+     and both controls were refused"
+  else
+    no "the external mint failed; a caller that is not this lane cannot start a flow:
+     $(printf '%s' "$mint_out" | tail -3)"
+  fi
+else
+  # Deliberately NOT `ok`: a skip is not a pass, and this script's `ok` is what
+  # the verdict counts.
+  printf '  SKIP %s\n' "the external-mint arm: python3 has no cryptography, which is this
+     environment's gap and not the lane's. Remedy: run it from the dev shell."
+fi
+
 # ── the fourth condition on the verdict ────────────────────────────────
 #
 # Checks 1-3 are each true statements about what they measure, and their
