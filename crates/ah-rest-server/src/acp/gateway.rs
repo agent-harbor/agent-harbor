@@ -125,9 +125,15 @@ impl AcpGateway {
             if let Some(listener) = self.listener {
                 let state = transport_state.clone();
                 // The gateway's listener refuses a host it does not answer
-                // to, as every listener of a single-user server does
-                // (crate::host_guard).
-                let app = crate::host_guard::guard(transport::router(state), &self.state.config);
+                // to and a browser request from another origin, as every
+                // listener does (crate::host_guard). It is a plain listener,
+                // so it first drops a client-supplied TLS marker, which the
+                // Host check reads (crate::tls_serve::TLS_MARKER_HEADER): the
+                // layer added last runs first.
+                let app = crate::host_guard::guard(transport::router(state), &self.state.config)
+                    .layer(axum::middleware::from_fn(
+                        crate::tls_serve::strip_tls_marker,
+                    ));
                 tasks.spawn(async move {
                     // Small ACP frames go out without waiting for the
                     // previous one's acknowledgement, as on the REST
