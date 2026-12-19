@@ -2864,4 +2864,30 @@ mod tests {
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].reason.reason_tag(), "transport_error");
     }
+
+    /// The transport is scoped to the tenant it was built for: it reports
+    /// that tenant and resolves every install within it.
+    #[tokio::test]
+    async fn production_transport_resolves_installs_in_its_own_tenant() {
+        let sender = Arc::new(StubProductionApiNativeSender::new());
+        let resolver = Arc::new(TestInstallResolver::with_endpoint(
+            sample_api_native_endpoint(sender),
+        ));
+        let transport = ProductionOutboundTransport::new(resolver.clone(), "tenant-A");
+        assert_eq!(transport.org_id(), "tenant-A");
+
+        let install: ChatOrgInstallId = "install-tg".into();
+        let outbound = sample_outbound(OutboundKind::Post, "install-tg", "x");
+        let _ = transport.send(&install, &outbound).await;
+        assert_eq!(resolver.calls(), vec![(install, "tenant-A".to_string())]);
+    }
+
+    #[test]
+    fn draft_enqueuer_error_displays_the_enqueuer_diagnostic() {
+        let err = DraftEnqueuerError("pending_drafts insert failed: database is locked".into());
+        assert_eq!(
+            err.to_string(),
+            "pending_drafts insert failed: database is locked"
+        );
+    }
 }

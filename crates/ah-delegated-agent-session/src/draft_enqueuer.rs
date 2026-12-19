@@ -249,3 +249,128 @@ fn map_content_format(f: DomainContentFormat) -> NotifContentFormat {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::sample_agent_with_scope;
+    use ah_domain_types::delegated_agent::{SessionScope, SessionState};
+
+    fn session() -> DelegatedAgentSession {
+        let now = Utc::now();
+        DelegatedAgentSession {
+            id: "session-7".into(),
+            delegated_agent_id: "agent-1".into(),
+            scope_key: "thread:mastodon:install-1:th-7".into(),
+            sandbox_handle: Vec::new(),
+            workspace_path: "/srv/sessions/session-7".into(),
+            executor_id: "executor-1".into(),
+            started_at: now,
+            last_activity_at: now,
+            expires_at: now + chrono::Duration::seconds(3600),
+            message_count: 1,
+            state: SessionState::Active,
+        }
+    }
+
+    fn outbound(kind: OutboundKind, body_format: DomainContentFormat) -> PendingOutbound {
+        PendingOutbound {
+            session_id: "session-7".into(),
+            kind,
+            target_install_id: "install-1".into(),
+            target_reference: serde_json::json!({"thread_id": "th-7"}),
+            body: "a reply worth approving".into(),
+            body_format,
+            rendering_hints: serde_json::json!({}),
+            attachments: vec![],
+            correlation_id: None,
+        }
+    }
+
+    fn notification(kind: OutboundKind, body_format: DomainContentFormat) -> NewNotification {
+        let agent = sample_agent_with_scope(SessionScope::Thread);
+        let expires_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("timestamp");
+        build_draft_approval_notification(
+            &agent,
+            &session(),
+            &outbound(kind, body_format),
+            "draft-7",
+            "corr-7",
+            "approver-1",
+            expires_at,
+        )
+    }
+
+    /// The DraftApproval notification an approver receives names the
+    /// draft, the agent, the session and the target, carries the body
+    /// as the preview, and is correlated with the draft row and expires
+    /// with it (spec § "Outbound policy and draft approval workflow").
+    #[test]
+    fn draft_approval_notification_describes_the_draft_for_its_approver() {
+        let agent = sample_agent_with_scope(SessionScope::Thread);
+        let n = notification(OutboundKind::Reply, DomainContentFormat::Markdown);
+
+        assert_eq!(
+            n.recipient,
+            NotificationRecipient::User("approver-1".into())
+        );
+        assert_eq!(n.kind, NotificationKind::DraftApproval);
+        assert_eq!(
+            n.source,
+            NotificationSource::DelegatedAgent {
+                delegated_agent_id: agent.id.clone(),
+                session_id: Some("session-7".into()),
+            }
+        );
+        assert_eq!(n.trust, Trust::External, "the body quotes external content");
+        assert_eq!(
+            n.expires_at,
+            chrono::DateTime::from_timestamp(1_800_000_000, 0)
+        );
+        assert_eq!(n.correlation_id.as_deref(), Some("corr-7"));
+        assert_eq!(n.payload.body.as_deref(), Some("a reply worth approving"));
+        assert_eq!(n.payload.body_format, NotifContentFormat::Markdown);
+        assert!(
+            n.payload.title.contains(&agent.display_name) && n.payload.title.contains("install-1"),
+            "title names the agent and the install: {:?}",
+            n.payload.title
+        );
+        assert_eq!(
+            n.payload.extras,
+            serde_json::json!({
+                "draft_id": "draft-7",
+                "delegated_agent_id": agent.id,
+                "session_id": "session-7",
+                "outbound_kind": "reply",
+                "target_install_id": "install-1",
+                "target_reference": {"thread_id": "th-7"},
+            })
+        );
+    }
+
+    /// `outbound_kind` in the notification extras is the outbound's
+    /// kind, for every kind an agent can draft.
+    #[test]
+    fn draft_approval_notification_tags_every_outbound_kind() {
+        let cases = [
+            (OutboundKind::Post, "post"),
+            (OutboundKind::Reply, "reply"),
+            (OutboundKind::Mention, "mention"),
+            (OutboundKind::Reaction, "reaction"),
+            (OutboundKind::Boost, "boost"),
+            (OutboundKind::Like, "like"),
+            (OutboundKind::Follow, "follow"),
+            (OutboundKind::Vote, "vote"),
+            (OutboundKind::Edit, "edit"),
+            (OutboundKind::Delete, "delete"),
+        ];
+        for (kind, tag) in cases {
+            let n = notification(kind, DomainContentFormat::PlainText);
+            assert_eq!(
+                n.payload.extras.get("outbound_kind").and_then(|v| v.as_str()),
+                Some(tag),
+                "{kind:?}"
+            );
+        }
+    }
+}

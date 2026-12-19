@@ -2353,3 +2353,16 @@ async fn session_terminated_during_reuse_is_not_resurrected() {
         "the re-admitted handle must be released again"
     );
 }
+
+/// `StoreBackedDraftEnqueuer::org_id` reports the tenant the enqueuer was
+/// built for, i.e. the tenant scope its drafts inherit.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_backed_draft_enqueuer_reports_its_tenant() {
+    let h = build_harness().await;
+    let enqueuer = StoreBackedDraftEnqueuer::new(
+        Arc::new(h.pool.clone()),
+        Arc::new(MockNotificationRouter::default()),
+        TENANT.to_string(),
+    );
+    assert_eq!(enqueuer.org_id(), TENANT);
+}
