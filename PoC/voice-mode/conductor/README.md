@@ -379,12 +379,13 @@ headphones: there is no echo cancellation (`--half-duplex` mutes the mic
 while the talker plays).
 
 ```bash
-./run.sh                                         # mic/speaker; talker ws://127.0.0.1:8770, STT auto, brain :8787
+./run.sh                                         # mic/speaker; the cascade (STT auto, --llm, --tts), brain :8787
 ./run.sh --list-devices                          # then --input-device N --output-device M
-./run.sh --config conductor.example.toml         # gpu-server-002 talker + STT (keys = flags)
+./run.sh --config conductor.example.toml         # the cascade with gpu-server-002's STT (keys = flags)
 
-# Talker backends
-./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac
+# Talker backends: the cascade by default (as for calls); the others are experimental
+./run.sh --llm URL --tts URL                     # the cascade's chat model and Kokoro ($VOICE_LLM_URL, $VOICE_TTS_URL)
+./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac (speech-to-speech)
 ./run.sh --talker ws://gpu-server-002.home.arpa:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
 ./run.sh --talker openai                         # OpenAI Realtime, OPENAI_API_KEY (--talker-model, --voice)
 ./run.sh --talker gemini                         # Gemini Live, the dev-credentials key file (../keys/README.md)
