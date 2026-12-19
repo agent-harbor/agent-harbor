@@ -98,7 +98,8 @@ The adapter keeps one open record per FSKit open of a regular file. The caller o
   - one whose removal leaves the item's remaining records with the kept modes as the union of their modes; when the closing caller holds such a record, the retired record is one of the closing caller's;
   - when no record qualifies, one of the closing caller's records, else any record of the item.
 - Retiring a record closes its handle in the core under the registered PID that opened it.
-- The open records are the only store of open handles; `FSItem.userData` holds none. Reclaiming or removing an item retires all its records.
+- The open records are the only store of open handles; `FSItem.userData` holds none. Reclaiming an item retires all its records.
+- Removing or renaming over an item retires none of its records: an item removed while open stays open for the identities that hold it, as POSIX requires for an unlinked open file, and their closes retire their records.
 
 ### Branch Directory Model
 
