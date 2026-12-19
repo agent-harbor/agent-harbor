@@ -13,6 +13,7 @@
 //! - [`dir_ops`] - Directory operations (opendir, readdir, closedir)
 //! - [`attr_ops`] - Attribute and metadata operations (stat, chmod, truncate, etc.)
 //! - [`special`] - Namespace mutations and platform-specific tests
+//! - [`shared_open_ops`] - One file held open several times, by one process or two
 //!
 //! # Usage
 //!
@@ -34,6 +35,8 @@ pub mod file_ops;
 pub mod gap_ops;
 #[cfg(unix)]
 pub mod overlay_ops;
+#[cfg(unix)]
+pub mod shared_open_ops;
 #[cfg(unix)]
 pub mod special;
 

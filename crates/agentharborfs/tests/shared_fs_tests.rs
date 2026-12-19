@@ -1165,6 +1165,22 @@ fs_test!(test_open_path_edge_ops, "open-path-edge-ops");
 fs_test!(test_dir_perm_enforce_ops, "dir-perm-enforce-ops");
 fs_test!(test_pwrite_pread_ops, "pwrite-pread-ops");
 fs_test!(test_open_excl_ops, "open-excl-ops");
+// One file held open several times with different access modes: closing one
+// descriptor never changes what another descriptor may do, in the same
+// process or in another one. The two-process commands start a second helper
+// process (see `agentharborfs_test_helper::shared_open_ops`).
+fs_test!(
+    test_reader_close_keeps_other_process_writer_ops,
+    "reader-close-keeps-other-process-writer-ops"
+);
+fs_test!(
+    test_reader_close_keeps_same_process_writer_ops,
+    "reader-close-keeps-same-process-writer-ops"
+);
+fs_test!(
+    test_close_during_other_process_dirty_mapping_ops,
+    "close-during-other-process-dirty-mapping-ops"
+);
 fs_test!(test_ctime_update_ops, "ctime-update-ops");
 fs_test!(test_rename_open_fd_ops, "rename-open-fd-ops");
 fs_test!(test_nlink_rename_ops, "nlink-rename-ops");

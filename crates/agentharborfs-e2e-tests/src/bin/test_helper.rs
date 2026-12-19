@@ -16,6 +16,8 @@ use agentharborfs_e2e_tests::macos;
 use agentharborfs_e2e_tests::dirfd_tests;
 
 // Use filesystem-agnostic test commands from agentharborfs-test-helper (all platforms)
+#[cfg(unix)]
+use agentharborfs_test_helper::shared_open_ops;
 use agentharborfs_test_helper::{attr_ops, dir_ops, file_ops, overlay_ops, special};
 
 fn main() {
@@ -226,6 +228,16 @@ fn handle_unix_command(command: &str, test_args: &[String]) -> bool {
         "dir-perm-enforce-ops" => special::test_dir_perm_enforce_ops(test_args),
         "pwrite-pread-ops" => special::test_pwrite_pread_ops(test_args),
         "open-excl-ops" => special::test_open_excl_ops(test_args),
+        "reader-close-keeps-other-process-writer-ops" => {
+            shared_open_ops::test_reader_close_keeps_other_process_writer_ops(test_args)
+        }
+        "reader-close-keeps-same-process-writer-ops" => {
+            shared_open_ops::test_reader_close_keeps_same_process_writer_ops(test_args)
+        }
+        "close-during-other-process-dirty-mapping-ops" => {
+            shared_open_ops::test_close_during_other_process_dirty_mapping_ops(test_args)
+        }
+        shared_open_ops::PEER_COMMAND => shared_open_ops::run_peer(test_args),
         "ctime-update-ops" => special::test_ctime_update_ops(test_args),
         "rename-open-fd-ops" => special::test_rename_open_fd_ops(test_args),
         "nlink-rename-ops" => special::test_nlink_rename_ops(test_args),
@@ -365,6 +377,15 @@ fn print_usage(program: &str) {
     eprintln!("  append-ops      - Test O_APPEND write semantics");
     eprintln!("  readlink-ops    - Test readlink and symlink target verification");
     eprintln!("  unlink-open-fd-ops - Test open-unlink-read pattern (fd survives unlink)");
+    eprintln!(
+        "  reader-close-keeps-other-process-writer-ops - A reader's close leaves another process's read-write descriptor writable"
+    );
+    eprintln!(
+        "  reader-close-keeps-same-process-writer-ops - Closing one read-only descriptor leaves the same process's read-write one writable"
+    );
+    eprintln!(
+        "  close-during-other-process-dirty-mapping-ops - A close succeeds while another process holds a dirty shared mapping"
+    );
     eprintln!("  error-path-ops     - Test POSIX error conditions for path operations");
     eprintln!("  fd-lifecycle-ops   - Test fd lifecycle edge cases (dup2, shared positions)");
     eprintln!("  sparse-file-ops    - Test sparse file and truncation edge cases");
