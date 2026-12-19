@@ -18,7 +18,7 @@ ah agent follow-cloud-task  # Follow task with polling
 ah task cloud submit --agent <AGENT> --repo <REPO> "<PROMPT>"
 
 # Required:
-#   --agent    jules-cloud | cursor-cloud
+#   --agent    cursor-cloud
 #   --repo     owner/repo (e.g., zah/dotfiles)
 #   PROMPT     Task description
 
@@ -26,7 +26,6 @@ ah task cloud submit --agent <AGENT> --repo <REPO> "<PROMPT>"
 #   --branch <NAME>      Custom branch name
 #   --headless           Cursor: headless mode (default: true)
 #   --show               Cursor: show browser
-#   --parallel <N>       Jules: N sessions (max 5), one Session ID each
 ```
 
 ## Check Status
@@ -35,7 +34,7 @@ ah task cloud submit --agent <AGENT> --repo <REPO> "<PROMPT>"
 ah task cloud status --agent <AGENT> <SESSION_ID>
 
 # Required:
-#   --agent       jules-cloud | cursor-cloud
+#   --agent       cursor-cloud
 #   SESSION_ID    Task session ID
 ```
 
@@ -45,7 +44,7 @@ ah task cloud status --agent <AGENT> <SESSION_ID>
 ah task cloud list --agent <AGENT>
 
 # Required:
-#   --agent    jules-cloud | cursor-cloud
+#   --agent    cursor-cloud
 ```
 
 ## Pull Results
@@ -54,7 +53,7 @@ ah task cloud list --agent <AGENT>
 ah task cloud pull --agent <AGENT> <SESSION_ID>
 
 # Required:
-#   --agent       jules-cloud | cursor-cloud
+#   --agent       cursor-cloud
 #   SESSION_ID    Task session ID
 ```
 
@@ -67,7 +66,7 @@ ah agent follow-cloud-task <SESSION_ID> [OPTIONS]
 #   SESSION_ID    Task session ID to follow
 
 # Optional:
-#   --agent <AGENT>            Specify agent (auto-detected)
+#   --agent <AGENT>            Specify agent (default: cursor-cloud)
 #   --poll-interval <SECONDS>  Poll interval (default: 5)
 ```
 
@@ -77,30 +76,26 @@ ah agent follow-cloud-task <SESSION_ID> [OPTIONS]
 
 ```bash
 # Submit task
-ah task cloud submit --agent jules-cloud --repo zah/dotfiles "Add vim-plug"
-# Output: Session ID: ses_abc123
+ah task cloud submit --agent cursor-cloud --repo zah/dotfiles "Add vim-plug"
+# Output: Session ID: abc123
 
 # Follow progress
-ah agent follow-cloud-task ses_abc123
+ah agent follow-cloud-task abc123
 ```
 
 ### Check and Pull
 
 ```bash
 # Check status
-ah task cloud status --agent jules-cloud ses_abc123
+ah task cloud status --agent cursor-cloud abc123
 
 # Pull when complete
-ah task cloud pull --agent jules-cloud ses_abc123
+ah task cloud pull --agent cursor-cloud abc123
 ```
 
 ### List All Tasks
 
 ```bash
-# Jules tasks
-ah task cloud list --agent jules-cloud
-
-# Cursor tasks
 ah task cloud list --agent cursor-cloud
 ```
 
@@ -116,14 +111,12 @@ ah task cloud submit --agent cursor-cloud --repo user/repo "task"
 
 ## Agent Names
 
-Short and long forms are supported:
+Cursor Cloud is the only supported cloud coding agent. Short and long forms are accepted:
 
-- `jules-cloud` or `jules`
 - `cursor-cloud` or `cursor`
 
 ## Session ID Formats
 
-- **Jules Cloud**: `ses_abc123` (starts with `ses_`)
 - **Cursor Cloud**: Various formats (e.g., alphanumeric IDs)
 
 ## Status Values
@@ -138,7 +131,7 @@ Short and long forms are supported:
 
 ### "Invalid agent name"
 
-Use: `jules-cloud` or `cursor-cloud`
+Use: `cursor-cloud` (or `cursor`)
 
 ### "Invalid repository format"
 
@@ -146,8 +139,7 @@ Use: `owner/repo` (e.g., `zah/dotfiles`)
 
 ### "Not authenticated"
 
-- **Jules**: Run `jules auth login`
-- **Cursor**: Run with `--show` and log in manually
+Run with `--show` and log in to cursor.com/agents manually
 
 ### "CLI wrapper script not found"
 
@@ -163,10 +155,7 @@ Location: `ah.toml`
 
 ```toml
 [cloud_automation]
-default_agent = "jules-cloud"
-
-[cloud_automation.jules]
-timeout = 60000
+default_agent = "cursor-cloud"
 
 [cloud_automation.cursor]
 headless = true
@@ -176,5 +165,4 @@ browser_profile = "~/.local/share/agent-browser-profiles/cursor/"
 ## See Also
 
 - [Full Documentation](./Cloud-Coding-CLI.md)
-- [Jules Cloud Spec](../specs/3rd-Party-Agents/Jules-Cloud.md)
 - [Cursor Cloud Spec](../specs/3rd-Party-Agents/Cursor-Cloud.md)

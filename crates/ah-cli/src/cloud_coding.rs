@@ -167,13 +167,13 @@ impl StreamFormatter {
 ///
 /// NOTE: These commands were previously exposed as `ah task cloud submit/status/list/pull`
 /// but that interface is deprecated. The user-facing commands are now:
-/// - `ah task --agent cloud-codex|cloud-copilot|cloud-cursor|cloud-jules`
+/// - `ah task --agent cloud-codex|cloud-copilot|cloud-cursor`
 /// - `ah agent follow-cloud-task <TASK_ID>`
 /// - `ah agent ask-expert`
 ///
-/// This enum is kept for backward compatibility with TypeScript adapters
-/// (jules-cloud-adapter.ts, cursor-cloud-adapter.ts) which still use these
-/// internal operations via the CLI wrapper.
+/// This enum is kept for backward compatibility with the TypeScript adapter
+/// (cursor-cloud-adapter.ts) which still uses these internal operations via
+/// the CLI wrapper.
 #[derive(Subcommand, Clone)]
 pub enum CloudCodingCommands {
     /// Submit a new task to a cloud coding agent
@@ -189,7 +189,7 @@ pub enum CloudCodingCommands {
 /// Arguments for submitting a cloud coding task
 #[derive(Args, Clone)]
 pub struct CloudTaskSubmitArgs {
-    /// Cloud coding agent to use (jules-cloud, cursor-cloud)
+    /// Cloud coding agent to use (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -212,16 +212,12 @@ pub struct CloudTaskSubmitArgs {
     /// For cursor-cloud: show browser window (opposite of headless)
     #[arg(long, conflicts_with = "headless")]
     pub show: bool,
-
-    /// For jules-cloud: number of parallel attempts
-    #[arg(long, value_name = "N")]
-    pub parallel: Option<u32>,
 }
 
 /// Arguments for getting cloud task status
 #[derive(Args, Clone)]
 pub struct CloudTaskStatusArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -233,7 +229,7 @@ pub struct CloudTaskStatusArgs {
 /// Arguments for listing cloud tasks
 #[derive(Args, Clone)]
 pub struct CloudTaskListArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 }
@@ -241,7 +237,7 @@ pub struct CloudTaskListArgs {
 /// Arguments for pulling cloud task results
 #[derive(Args, Clone)]
 pub struct CloudTaskPullArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -257,7 +253,7 @@ pub struct FollowCloudTaskArgs {
     #[arg(value_name = "SESSION_ID")]
     pub session_id: String,
 
-    /// Cloud coding agent (optional, will try to detect)
+    /// Cloud coding agent (optional; defaults to cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
 
@@ -2386,6 +2382,13 @@ impl AutomationHostCommand {
     }
 }
 
+/// The params of an `observeSessionEvents` notification line, if `line` is
+/// one.
+fn observed_session_event(line: &str) -> Option<serde_json::Value> {
+    let notification = serde_json::from_str::<JsonRpcNotification>(line).ok()?;
+    (notification.method == "observeSessionEvents").then_some(notification.params?)
+}
+
 impl ElectronRpcClient {
     /// Spawn Electron in automation mode and create an RPC client.
     ///
@@ -2950,6 +2953,104 @@ impl ElectronRpcClient {
             timeout,
             "Timed out waiting for getThread response",
         )
+    }
+
+    /// Attach to an existing provider conversation (`attachSession`,
+    /// `specs/Cloud-Session-Event-Capture.md` § Electron/CDP Attach & Live
+    /// Observation Protocol): the host opens (or reuses) a hidden page bound
+    /// to the profile, verifies its login, and answers the conversation's
+    /// rendered history; it then streams `observeSessionEvents`
+    /// notifications. A notification that arrives before the answer is kept
+    /// and returned with it, so nothing between the history and the live
+    /// stream is lost.
+    ///
+    /// A signed-out profile is the host's `-32003` error whose `data` carries
+    /// `code: "login_required"` and the CDP handoff metadata; it is returned
+    /// as an [`AutomationRpcError`] like every other host error.
+    pub(crate) fn call_attach_session(
+        &mut self,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+        let id = self.send_rpc_request("attachSession", params)?;
+        let deadline = Instant::now() + timeout;
+        let mut early = Vec::new();
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timed out waiting for the attachSession response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited before answering attachSession");
+            };
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return Ok((result, early));
+            }
+            if let Some(params) = observed_session_event(&line) {
+                early.push(params);
+            }
+        }
+    }
+
+    /// The next `observeSessionEvents` notification's params, waiting at
+    /// most `tick`; `Ok(None)` when none arrived in that time. An exited host
+    /// is an error.
+    pub(crate) fn next_observed_session_event(
+        &mut self,
+        tick: Duration,
+    ) -> Result<Option<serde_json::Value>> {
+        let deadline = Instant::now() + tick;
+        loop {
+            match self.stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(line)) => {
+                    if let Some(params) = observed_session_event(&line) {
+                        return Ok(Some(params));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                Ok(Err(error)) => anyhow::bail!(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("Electron process exited while observing the session")
+                }
+            }
+        }
+    }
+
+    /// Stop observing an attached conversation (`detachSession`). The host
+    /// closes its hidden page when `close_page` is set; it never closes,
+    /// deletes or cancels the remote conversation. Late
+    /// `observeSessionEvents` notifications before the answer are dropped.
+    pub(crate) fn call_detach_session(
+        &mut self,
+        automation_session_id: &str,
+        close_page: bool,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let id = self.send_rpc_request(
+            "detachSession",
+            serde_json::json!({
+                "automationSessionId": automation_session_id,
+                "closePage": close_page,
+            }),
+        )?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timed out waiting for the detachSession response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited before answering detachSession");
+            };
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return Ok(result);
+            }
+        }
     }
 
     /// Fail closed unless the `sessionOpen` result confirms that the host
@@ -4498,11 +4599,6 @@ impl CloudTaskSubmitArgs {
             args.push(branch.clone());
         }
 
-        if let Some(parallel) = self.parallel {
-            args.push("--parallel".to_string());
-            args.push(parallel.to_string());
-        }
-
         // For cursor-cloud, add headless flag
         if self.agent.to_lowercase().contains("cursor") {
             if self.show {
@@ -4669,15 +4765,9 @@ impl FollowCloudTaskArgs {
             validate_agent_name(&agent)?;
             agent
         } else {
-            // Try to detect agent from session ID format
-            // Jules uses "ses_" prefix, Cursor uses other formats
-            if self.session_id.starts_with("ses_") {
-                "jules-cloud".to_string()
-            } else {
-                // Default to asking user or use cursor-cloud
-                println!("⚠️  Agent not specified, defaulting to cursor-cloud");
-                "cursor-cloud".to_string()
-            }
+            // Cursor is the only agent these internal commands drive.
+            println!("⚠️  Agent not specified, defaulting to cursor-cloud");
+            "cursor-cloud".to_string()
         };
 
         println!();
@@ -4757,15 +4847,13 @@ impl FollowCloudTaskArgs {
 // Helper Functions
 // =============================================================================
 
-/// Validate agent name
-fn validate_agent_name(agent: &str) -> Result<()> {
+/// Validate the agent name of the internal cloud coding commands
+/// (case-insensitive `cursor-cloud` or `cursor`).
+pub fn validate_agent_name(agent: &str) -> Result<()> {
     let normalized = agent.to_lowercase();
-    if !matches!(
-        normalized.as_str(),
-        "jules-cloud" | "jules" | "cursor-cloud" | "cursor"
-    ) {
+    if !matches!(normalized.as_str(), "cursor-cloud" | "cursor") {
         anyhow::bail!(
-            "Invalid agent name: {}. Supported agents: jules-cloud, cursor-cloud",
+            "Invalid agent name: {}. Supported agents: cursor-cloud",
             agent
         );
     }

@@ -1,0 +1,945 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The UI kit's shared foundation (specs/Design-System/UI-Kit.md § The shared
+ * foundation): classless controls and the kit's classes, one source for the
+ * Question Kit and the Extension Page Kit.
+ *
+ * This is the SOURCE. Pages never link it: webui/app/scripts/build-ui-kit.ts
+ * writes assets/ui-kit/built/ah-ui-kit.css (the document build, with the
+ * generated Dark and Light defaults) and ah-ui-kit.scoped.css (the scoped
+ * build: the bridge rule and every rule confined to .ah-kit, in
+ * @layer ah-kit). Run `just ui-kit-build` after editing.
+ *
+ * Rules of this file (checked by webui/app/src/__tests__/ui-kit-foundation.test.ts):
+ * - it reads kit tokens (--ah-*) only: no WebUI token, no colour literal
+ *   (transparent and currentColor aside);
+ * - `:root` and `html` name the kit root (the document, or the .ah-kit
+ *   element); `@ah-document { }` holds rules for the document build only;
+ * - no nested rules, no @import;
+ * - it follows Design-System.md: one boundary per separation, hairline
+ *   cards, the control edge only on controls, no left-edge accent bars, the
+ *   focus ring token, the motion tokens.
+ */
+
+/* --------------------------------------------------------- constants ----- */
+
+/* Not theme-dependent, so not bridged: the type scale (Tailwind's text-xs,
+   -sm, -lg, -xl, -2xl), radii (rounded, -lg, -xl) and spacing (the gap,
+   inset-card and gutter-grid of Design-System.md → Insets and gutters). */
+:root {
+  --ah-text-xs: 12px;
+  --ah-text-sm: 14px;
+  --ah-text-lg: 18px;
+  --ah-text-xl: 20px;
+  --ah-text-2xl: 24px;
+  --ah-radius-sm: 4px;
+  --ah-radius: 8px;
+  --ah-radius-lg: 12px;
+  --ah-gap: 12px;
+  --ah-inset-card: 10px;
+  --ah-gutter: 8px;
+  --ah-control-height: 32px;
+  /* A tone's tint (badge, tinted callout): the tone mixed into transparent.
+     The strongest share at which every tone's word still meets 4.5:1 on its
+     tint over every kit surface in every theme (the "ui-kit tone contrast"
+     test reads this value). */
+  --ah-tint: 9%;
+  color: var(--ah-text);
+  font-family: var(--ah-font);
+  font-size: var(--ah-text-sm);
+  line-height: 1.5;
+}
+
+@ah-document {
+  html {
+    background: var(--ah-page);
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    margin: 0;
+    padding: 16px;
+  }
+}
+
+/* ------------------------------------------------------------- tones ----- */
+
+/* A tone class sets the tone that a badge, dot, callout, stacked-bar part
+   or figure reads: --ah-tone for the dot or the fill, --ah-tone-ink for the
+   word (the status text colour, >= 4.5:1 on its tint). */
+.ah-tone-active {
+  --ah-tone: var(--ah-tone-active);
+  --ah-tone-ink: var(--ah-tone-active-text);
+}
+.ah-tone-queued {
+  --ah-tone: var(--ah-tone-queued);
+  --ah-tone-ink: var(--ah-tone-queued-text);
+}
+.ah-tone-waiting {
+  --ah-tone: var(--ah-tone-waiting);
+  --ah-tone-ink: var(--ah-tone-waiting-text);
+}
+.ah-tone-warning {
+  --ah-tone: var(--ah-tone-warning);
+  --ah-tone-ink: var(--ah-tone-warning-text);
+}
+.ah-tone-error {
+  --ah-tone: var(--ah-tone-error);
+  --ah-tone-ink: var(--ah-tone-error-text);
+}
+.ah-tone-success {
+  --ah-tone: var(--ah-tone-success);
+  --ah-tone-ink: var(--ah-tone-success-text);
+}
+.ah-tone-paused {
+  --ah-tone: var(--ah-tone-paused);
+  --ah-tone-ink: var(--ah-tone-paused-text);
+}
+.ah-tone-skipped {
+  --ah-tone: var(--ah-tone-skipped);
+  --ah-tone-ink: var(--ah-tone-skipped-text);
+}
+.ah-tone-neutral {
+  --ah-tone: var(--ah-tone-neutral);
+  --ah-tone-ink: var(--ah-tone-neutral-text);
+}
+
+/* ------------------------------------------------------------- text ------ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin: 0 0 0.4em;
+  color: var(--ah-heading);
+  line-height: 1.25;
+  font-weight: 600;
+}
+h1 {
+  font-size: var(--ah-text-xl);
+}
+h2 {
+  font-size: 17px;
+}
+h3 {
+  font-size: 15px;
+}
+h4 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ah-text-muted);
+}
+
+p,
+ul,
+ol,
+dl,
+figure,
+table,
+pre,
+blockquote,
+details {
+  margin: 0 0 var(--ah-gap);
+}
+p:last-child,
+ul:last-child,
+ol:last-child,
+dl:last-child {
+  margin-bottom: 0;
+}
+/* Prose keeps a readable measure however wide the box is. */
+p,
+li,
+blockquote,
+figcaption {
+  max-width: 72ch;
+}
+small,
+.ah-muted {
+  color: var(--ah-text-muted);
+  font-size: var(--ah-text-xs);
+}
+.ah-mono {
+  font-family: var(--ah-font-mono);
+}
+.ah-nowrap {
+  white-space: nowrap;
+}
+a {
+  color: var(--ah-brand);
+}
+a:hover {
+  color: var(--ah-brand-hover);
+}
+hr {
+  margin: var(--ah-gap) 0;
+  border: 0;
+  border-top: 1px solid var(--ah-border-subtle);
+}
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--ah-font-mono);
+  font-size: 12.5px;
+}
+code {
+  padding: 1px 4px;
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-inset);
+}
+/* A key cap: a fill without an edge (Design-System.md, border rule 4). */
+kbd {
+  padding: 1px 5px;
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-hover);
+  color: var(--ah-text-secondary);
+  font-size: var(--ah-text-xs);
+}
+pre {
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--ah-radius);
+  background: var(--ah-inset);
+}
+pre code {
+  padding: 0;
+  background: none;
+}
+/* A genuine quote keeps its neutral rule (border rule 7 allows it). */
+blockquote {
+  padding: 4px 12px;
+  border-left: 3px solid var(--ah-border-subtle);
+  color: var(--ah-text-secondary);
+}
+img,
+svg,
+video,
+iframe {
+  max-width: 100%;
+}
+img,
+video {
+  height: auto;
+  border-radius: var(--ah-radius-sm);
+}
+iframe {
+  border: 1px solid var(--ah-border-subtle);
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-page);
+}
+figure {
+  margin-left: 0;
+  margin-right: 0;
+}
+figcaption {
+  margin-top: 4px;
+  color: var(--ah-text-muted);
+  font-size: var(--ah-text-xs);
+}
+dt {
+  color: var(--ah-text-secondary);
+}
+dd {
+  margin: 0 0 6px;
+}
+
+details > summary {
+  color: var(--ah-text-secondary);
+  font-weight: 500;
+  cursor: pointer;
+}
+details[open] > summary {
+  margin-bottom: 6px;
+  color: var(--ah-heading);
+}
+
+/* ------------------------------------------------------------ tables ----- */
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th,
+td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--ah-border-quiet);
+  text-align: left;
+  vertical-align: top;
+}
+th {
+  color: var(--ah-text-secondary);
+  font-weight: 600;
+  background: var(--ah-elevated);
+}
+td.num,
+th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The data table: the header stays in view, rows are hairline-ruled, and a
+   hovered row takes the hover fill. */
+.ah-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-bottom: 1px solid var(--ah-border-subtle);
+  background: var(--ah-page);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ah-table td {
+  vertical-align: baseline;
+}
+.ah-table tbody tr:hover > td {
+  background: var(--ah-hover);
+}
+/* A sortable header: a button inside th[aria-sort]; the arrow follows the
+   state the plugin renders (the kit never changes it). */
+.ah-table th[aria-sort] > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.ah-table th[aria-sort] > button:hover {
+  background: none;
+  color: var(--ah-heading);
+}
+.ah-table th[aria-sort] > button::after {
+  content: '↕';
+  color: var(--ah-text-muted);
+  font-size: 11px;
+}
+.ah-table th[aria-sort='ascending'] > button::after {
+  content: '↑';
+  color: var(--ah-heading);
+}
+.ah-table th[aria-sort='descending'] > button::after {
+  content: '↓';
+  color: var(--ah-heading);
+}
+.ah-table th[aria-sort='ascending'],
+.ah-table th[aria-sort='descending'] {
+  color: var(--ah-heading);
+}
+/* An expandable row (tr[aria-expanded], its toggle a button in the first
+   cell) and the detail row after it (tr.ah-detail). */
+.ah-table tr[aria-expanded] > :first-child > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ah-table tr[aria-expanded] > :first-child > button:hover {
+  background: none;
+  color: var(--ah-brand);
+}
+.ah-table tr[aria-expanded] > :first-child > button::before {
+  content: '▸';
+  display: inline-block;
+  width: 1ch;
+  color: var(--ah-text-muted);
+  transition: transform var(--ah-motion-fast);
+}
+.ah-table tr[aria-expanded='true'] > :first-child > button::before {
+  transform: rotate(90deg);
+}
+.ah-table tr.ah-detail > td {
+  padding: var(--ah-inset-card) 10px var(--ah-gap);
+  background: var(--ah-inset);
+  white-space: normal;
+}
+.ah-table tbody tr.ah-detail:hover > td {
+  background: var(--ah-inset);
+}
+
+/* A wide table scrolls sideways inside its box; its first column stays. */
+.ah-scroll-x {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.ah-scroll-x > table th:first-child,
+.ah-scroll-x > table td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--ah-page);
+}
+.ah-scroll-x > table th:first-child {
+  z-index: 2;
+}
+
+/* ------------------------------------------------------------- forms ----- */
+
+/* A fieldset groups by its legend and spacing, without a box (one boundary
+   per separation). */
+fieldset {
+  margin: 0 0 var(--ah-gap);
+  padding: 0;
+  border: 0;
+}
+legend {
+  margin-bottom: 6px;
+  padding: 0;
+  color: var(--ah-text-secondary);
+  font-weight: 600;
+  font-size: 13px;
+}
+label {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--ah-text-secondary);
+  font-size: 13px;
+}
+label:has(> input[type='checkbox']),
+label:has(> input[type='radio']) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  color: var(--ah-text);
+  font-size: var(--ah-text-sm);
+  cursor: pointer;
+}
+/* The WebUI's field: 32 px, the control edge, the input surface. */
+input:not([type='checkbox'], [type='radio'], [type='range'], [type='color']),
+select,
+textarea {
+  display: block;
+  width: 100%;
+  height: var(--ah-control-height);
+  margin-top: 4px;
+  padding: 0 10px;
+  border: 1px solid var(--ah-border);
+  border-radius: 6px;
+  background-color: var(--ah-input);
+  color: var(--ah-text);
+  font: inherit;
+  font-size: 13px;
+}
+/* The one select chevron, in the secondary text colour (border rule 6),
+   drawn from two gradients so it follows the theme. */
+select {
+  appearance: none;
+  padding-right: 28px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--ah-text-secondary) 50%),
+    linear-gradient(135deg, var(--ah-text-secondary) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) 50%,
+    calc(100% - 10px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+select[multiple] {
+  height: auto;
+  padding: 4px 6px;
+  background-image: none;
+}
+textarea {
+  height: auto;
+  min-height: 72px;
+  padding: 6px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--ah-text-muted);
+}
+input[type='range'] {
+  width: 100%;
+  margin: 6px 0;
+  accent-color: var(--ah-brand);
+}
+progress,
+meter {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--ah-brand);
+}
+/* The WebUI's drawn checkbox and radio: the input fill inside the control
+   edge; checked is the brand fill with an inverse check or dot. */
+input[type='checkbox'],
+input[type='radio'] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  border: 1px solid var(--ah-border);
+  border-radius: 4px;
+  background: var(--ah-input);
+  color: var(--ah-inverse);
+  cursor: pointer;
+}
+input[type='radio'] {
+  border-radius: 50%;
+}
+input[type='checkbox']::before,
+input[type='radio']::before {
+  content: '';
+  width: 10px;
+  height: 10px;
+  background: currentColor;
+  transform: scale(0);
+  transition: transform var(--ah-motion-fast);
+}
+input[type='checkbox']::before {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8.5l3.25 3.25L13 4.75'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+input[type='radio']::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+input:is([type='checkbox'], [type='radio']):checked {
+  border-color: var(--ah-brand);
+  background: var(--ah-brand);
+}
+input:is([type='checkbox'], [type='radio']):checked::before {
+  transform: scale(1);
+}
+input:is([type='checkbox'], [type='radio']):disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+output {
+  color: var(--ah-heading);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+[aria-invalid='true'] {
+  border-color: var(--ah-tone-error);
+}
+
+/* The keyboard focus ring: one token, shown on :focus-visible only. */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: var(--ah-focus-width) solid var(--ah-focus);
+  outline-offset: 0;
+}
+
+/* ----------------------------------------------------------- buttons ----- */
+
+/* A plain button is the secondary one: no fill, so the control edge is its
+   affordance (Design-System.md → Buttons). */
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--ah-control-height);
+  padding: 0 12px;
+  border: 1px solid var(--ah-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ah-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--ah-motion-fast),
+    border-color var(--ah-motion-fast);
+}
+button:not(:disabled):hover {
+  background: var(--ah-hover);
+}
+/* The main action: the theme's action fill, no separate edge. */
+.ah-btn-primary {
+  border-color: var(--ah-action);
+  background: var(--ah-action);
+  color: var(--ah-action-text);
+  font-weight: 600;
+}
+.ah-btn-primary:not(:disabled):hover {
+  border-color: var(--ah-action-hover);
+  background: var(--ah-action-hover);
+}
+/* No edge, a hover fill: for dense rows and actions inside a framed field. */
+.ah-btn-ghost {
+  border-color: transparent;
+  color: var(--ah-text-secondary);
+}
+.ah-btn-ghost:not(:disabled):hover {
+  color: var(--ah-heading);
+}
+/* The error tone as edge and text. */
+.ah-btn-danger {
+  border-color: var(--ah-tone-error);
+  color: var(--ah-tone-error-text);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ------------------------------------------------------------ layout ----- */
+
+/* Children one under the other. */
+.ah-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ah-gap);
+}
+.ah-stack > * {
+  margin: 0;
+}
+/* Children side by side, wrapping; .ah-grow takes the room left. */
+.ah-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ah-gap);
+}
+.ah-row > * {
+  margin: 0;
+}
+.ah-row > .ah-grow {
+  flex: 1 1 200px;
+}
+/* A grid of cards: as many columns of at least 220px as fit. */
+.ah-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--ah-grid-min, 220px)), 1fr));
+  gap: var(--ah-gutter);
+}
+/* Main and side: two columns that become one when the box is narrow. */
+.ah-split {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ah-gap);
+  align-items: flex-start;
+}
+.ah-split > * {
+  margin: 0;
+  min-width: 0;
+}
+.ah-split > :first-child {
+  flex: 2 1 40ch;
+}
+.ah-split > :not(:first-child) {
+  flex: 1 1 24ch;
+}
+/* A card: the structural hairline, never the control edge. */
+.ah-card {
+  padding: var(--ah-gap) 14px;
+  border: 1px solid var(--ah-border-subtle);
+  border-radius: var(--ah-radius);
+  background: var(--ah-card);
+}
+.ah-card > :last-child {
+  margin-bottom: 0;
+}
+/* A card that is a choice: <label class="ah-card"> around a radio or
+   checkbox; the chosen one is edged all round by the brand. */
+label.ah-card {
+  display: block;
+  color: var(--ah-text);
+  cursor: pointer;
+}
+label.ah-card:has(input:checked) {
+  border-color: var(--ah-brand);
+  box-shadow: 0 0 0 1px var(--ah-brand);
+  background: var(--ah-brand-light);
+}
+/* Two or three candidates side by side at equal scale. */
+.ah-compare {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: var(--ah-gap);
+  align-items: start;
+}
+.ah-compare > * {
+  min-width: 0;
+  margin: 0;
+}
+.ah-compare iframe,
+.ah-compare img,
+.ah-compare video {
+  display: block;
+  width: 100%;
+  aspect-ratio: var(--ah-aspect, 16 / 10);
+  height: auto;
+}
+@media (max-width: 560px) {
+  .ah-compare {
+    grid-auto-flow: row;
+  }
+}
+/* A note: a tinted fill, its words in the tone's text colour; brand by
+   default, or a tone class. Never an edge bar (border rule 7). */
+.ah-callout {
+  margin: 0 0 var(--ah-gap);
+  padding: 10px 12px;
+  border-radius: var(--ah-radius);
+  background: var(--ah-brand-light);
+  color: var(--ah-text);
+}
+.ah-callout[class*='ah-tone-'] {
+  background: color-mix(in oklab, var(--ah-tone) var(--ah-tint), transparent);
+  color: var(--ah-tone-ink);
+}
+.ah-callout > :last-child {
+  margin-bottom: 0;
+}
+/* A row of controls and filters, 8 px apart. */
+.ah-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ah-gutter);
+  margin: 0 0 var(--ah-gap);
+}
+.ah-toolbar > * {
+  margin: 0;
+}
+.ah-toolbar input:not([type='checkbox'], [type='radio'], [type='range']),
+.ah-toolbar select {
+  width: auto;
+  min-width: 12ch;
+  margin-top: 0;
+}
+/* An empty or loading state. */
+.ah-empty {
+  padding: 24px 12px;
+  color: var(--ah-text-muted);
+  text-align: center;
+}
+.ah-empty > * {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* --------------------------------------------------- tabs and chips ----- */
+
+/* A tab row: role="tablist" holding buttons with aria-selected. */
+.ah-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 0 0 var(--ah-gap);
+  border-bottom: 1px solid var(--ah-border-subtle);
+}
+.ah-tabs > button,
+.ah-tabs > a {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--ah-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.ah-tabs > :first-child {
+  padding-left: 0;
+}
+.ah-tabs > button:not(:disabled):hover,
+.ah-tabs > a:hover {
+  background: none;
+  color: var(--ah-heading);
+}
+.ah-tabs > [aria-selected='true'] {
+  box-shadow: inset 0 -2px 0 var(--ah-brand);
+  color: var(--ah-heading);
+  font-weight: 600;
+}
+/* The segmented control: an edgeless track, the selected segment a brand
+   tint edged by a brand hairline (border rule 4). */
+.ah-segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ah-radius);
+  background: color-mix(in oklab, var(--ah-text) 12%, transparent);
+}
+.ah-segmented > button {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--ah-text-secondary);
+}
+.ah-segmented > button:not(:disabled):hover {
+  background: none;
+  color: var(--ah-heading);
+}
+.ah-segmented > [aria-pressed='true'],
+.ah-segmented > [aria-selected='true'] {
+  border-color: var(--ah-brand);
+  background: var(--ah-brand-light);
+  color: var(--ah-heading);
+  font-weight: 600;
+}
+/* A filter or tag: a fill without an edge; aria-pressed is selected. */
+.ah-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--ah-radius);
+  background: color-mix(in oklab, var(--ah-text) 8%, transparent);
+  color: var(--ah-text-secondary);
+  font-size: var(--ah-text-xs);
+  font-weight: 500;
+}
+button.ah-chip:not(:disabled):hover {
+  background: var(--ah-hover);
+  color: var(--ah-heading);
+}
+.ah-chip[aria-pressed='true'] {
+  border-color: var(--ah-brand);
+  background: var(--ah-brand-light);
+  color: var(--ah-heading);
+}
+
+/* ------------------------------------------------------ status marks ----- */
+
+/* A status word on its tone's tint, as the WebUI's status chip. */
+.ah-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(
+    in oklab,
+    var(--ah-tone, var(--ah-tone-neutral)) var(--ah-tint),
+    transparent
+  );
+  color: var(--ah-tone-ink, var(--ah-tone-neutral-text));
+  font-size: var(--ah-text-xs);
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+/* A status dot. */
+.ah-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ah-tone, var(--ah-tone-neutral));
+  vertical-align: middle;
+}
+
+/* -------------------------------------------------------- data display -- */
+
+/* Headline figures: <dl class="ah-kpi-strip"><div><dt>label</dt><dd>value</dd></div>… */
+.ah-kpi-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ah-gap) 24px;
+  margin: 0 0 var(--ah-gap);
+}
+.ah-kpi-strip > div {
+  display: flex;
+  flex-direction: column-reverse;
+  min-width: 10ch;
+}
+.ah-kpi-strip dt {
+  color: var(--ah-text-muted);
+  font-size: var(--ah-text-xs);
+}
+.ah-kpi-strip dd {
+  margin: 0;
+  color: var(--ah-heading);
+  font-size: var(--ah-text-2xl);
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+.ah-kpi-strip [class*='ah-tone-'] dd,
+.ah-kpi-strip dd[class*='ah-tone-'] {
+  color: var(--ah-tone-ink);
+}
+/* A proportional bar: <div class="ah-stacked-bar" role="img" aria-label=…>
+   of <span class="ah-tone-…" style="flex-grow: N">. */
+.ah-stacked-bar {
+  display: flex;
+  gap: 2px;
+  height: 8px;
+  margin: 0 0 var(--ah-gap);
+  overflow: hidden;
+  border-radius: var(--ah-radius-sm);
+  background: color-mix(in oklab, var(--ah-text) 6%, transparent);
+}
+.ah-stacked-bar > span {
+  flex: 1 1 0;
+  min-width: 2px;
+  background: var(--ah-tone, var(--ah-tone-neutral));
+}
+
+/* A chart: <figure data-ah-chart='…'> (drawn by ah-chart.js) or the box
+   AhFeedback.chart draws into. */
+.ah-chart,
+figure[data-ah-chart] {
+  width: 100%;
+}
+.ah-chart svg,
+figure[data-ah-chart] svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.ah-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 4px;
+  color: var(--ah-text-secondary);
+  font-size: var(--ah-text-xs);
+}
+.ah-chart-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 5px;
+  border-radius: 2px;
+  vertical-align: -1px;
+}

@@ -1654,5 +1654,5 @@ ViewModel tests verify _state enum values_. View/Storybook tests verify _visual 
 - [E2E Test Migration Report](E2E-Test-Migration-Report.md) - Migration analysis
 - [Playwright Documentation](https://playwright.dev/docs/intro) - E2E testing framework
 - [Vitest Documentation](https://vitest.dev/) - Unit testing framework
-- [Storybook for SolidJS](https://storybook.js.org/docs/get-started/frameworks/solidjs) - Component story framework
+- [Storybook for SolidJS](https://github.com/solidjs-community/storybook) - Component story framework
 - [Storybook Test Runner](https://storybook.js.org/docs/writing-tests/test-runner) - Visual snapshot testing

@@ -420,6 +420,8 @@ fn item(
         note: None,
         last_message: None,
         manager_disposition: None,
+        blocking_live: false,
+        question_payload: None,
         rotation: None,
     }
 }

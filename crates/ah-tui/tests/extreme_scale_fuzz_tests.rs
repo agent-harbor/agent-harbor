@@ -164,7 +164,6 @@ proptest! {
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ];
         let theme = Theme::default();
         let mut vm = common::build_view_model();

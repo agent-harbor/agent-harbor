@@ -16,7 +16,13 @@ import type { ComposerAutocompleteService } from '@agent-harbor/webui-shared/vie
 import type { SessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
-import type { CreateTaskRequest, FeedbackResponseItem } from '@agent-harbor/rest-client';
+import type {
+  AccountLimitsEvent,
+  AccountLimitsList,
+  CreateTaskRequest,
+  FeedbackResponseItem,
+  FleetServer,
+} from '@agent-harbor/rest-client';
 import type {
   LaunchCodingTaskSource,
   LaunchFleetSource,
@@ -80,6 +86,27 @@ export interface HomeLaunchServices {
   createScheduledTask: (body: CreateScheduledTaskBody) => Promise<Record<string, unknown>>;
 }
 
+/**
+ * Live fleet inventory & account-pool headroom reads for the new-conversation
+ * page's right-hand Fleet sidebar (`HomeFleetSidebar`). Live activity, balance,
+ * CPU load, and remedies are shared with the left sidebar's `FleetPulseVM` so
+ * there is no duplicate SSE stream or poll.
+ */
+export interface HomeFleetServices {
+  /** Connected fleet servers (`GET /api/v1/fleet/servers`). */
+  listServers(): Promise<FleetServer[]>;
+  /** Live subscription / account pool limits (`GET /api/v1/account-limits`). */
+  listAccountLimits(): Promise<AccountLimitsList>;
+  /** Optional SSE stream for live account limit updates (`GET /api/v1/account-limits/events`). */
+  subscribeAccountLimits?: (
+    onEvent: (event: AccountLimitsEvent) => void,
+  ) => { close(): void } | undefined;
+  /** How often connected servers and account limits refresh while visible (ms); 0 never. */
+  pollMs: number;
+  /** The clock; default `Date.now`. */
+  now?: () => number;
+}
+
 /** The changes sidebar's scope on this page (RS-AREQ10). */
 export interface ChangesSidebarScope {
   kind: 'manager';
@@ -107,6 +134,12 @@ export interface HomeServices {
    * branches, the milestones they change); absent: the sidebar's placeholder.
    */
   changes?: ChangesApi;
+  /**
+   * Live fleet servers and account-pool headroom for the new-conversation page's
+   * right-hand Fleet sidebar; absent: the sidebar still renders live FleetPulse
+   * activity, CPU, balance and remedies from `sidebar.fleet`.
+   */
+  fleet?: HomeFleetServices;
   /**
    * A note the deployment puts on the page, e.g. that its ledger is a demo's
    * (`VITE_HOME_DEMO_NOTE`); absent: none.

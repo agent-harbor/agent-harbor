@@ -4,8 +4,12 @@
 # Example configuration: ./run.sh --config conductor.example.toml
 # Keys are the command-line options (dashes or underscores); flags win.
 
-# The talker on gpu-server-002 (MiniCPM-o 4.5); "openai" or "gemini" for the cloud ones.
-talker = "ws://gpu-server-002.home.arpa:8770"
+# The cascade (the default): --stt, then the chat model at llm ($VOICE_LLM_URL, else this
+# host's port 8080) and Kokoro at tts ($VOICE_TTS_URL, else this host's port 8772).
+talker = "cascade"
+# Experimental: MiniCPM-o 4.5's speech-to-speech talker on gpu-server-002, or "openai" or
+# "gemini" for the cloud ones.
+# talker = "ws://gpu-server-002.home.arpa:8770"
 # faster-whisper large-v3-turbo on gpu-server-002 (the speech service).
 stt = "http://gpu-server-002.home.arpa:8771"
 stt-model = "deepdml/faster-whisper-large-v3-turbo-ct2"

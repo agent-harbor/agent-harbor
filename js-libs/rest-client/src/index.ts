@@ -178,6 +178,11 @@ export type {
   RecordingFinalizeResponse,
   // Event types
   SessionEvent,
+  SessionAntiHaltingEvent,
+  SessionCommandHandedToPersonEvent,
+  SessionCommandReturnedEvent,
+  SessionSubprocessInfo,
+  SessionSubprocessesResponse,
   SessionPreventedHaltsEvent,
   SessionPreventedHaltLeafCount,
   StatusEvent,
@@ -1143,6 +1148,7 @@ export type {
   VoiceUrgentMark,
 } from './voice-call-records.js';
 export type {
+  VoiceInboxModeStart,
   VoiceKnownSurface,
   VoiceRing,
   VoiceRingEvent,

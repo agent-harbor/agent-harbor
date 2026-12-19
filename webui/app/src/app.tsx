@@ -35,6 +35,13 @@ import { ToastProvider } from './contexts/ToastContext';
 import { BreadcrumbProvider } from './contexts/BreadcrumbContext';
 import { TokenUsageProvider } from './contexts/TokenUsageContext';
 import './app.css';
+// The UI kit for extension pages (specs/Design-System/UI-Kit.md § The Extension
+// Page Kit): the foundation's scoped build and the extension layer, loaded once
+// after app.css. Every rule sits in `@layer ah-kit` under `:where(.ah-kit)`, so
+// only a plugin fragment whose root carries `ah-kit` is styled, and the WebUI's
+// own screens are unchanged (the leak check of `just test-ui-kit-visual`).
+import '../../../assets/ui-kit/built/ah-ui-kit.scoped.css';
+import '../../../assets/ui-kit/built/extension-kit.css';
 
 export default function App() {
   let initialUrl: string | undefined;

@@ -362,6 +362,16 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_prompt_session(server, session_id, request).await
     }
 
+    async fn respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        self.fleet_respond_to_question(server, session_id, request_id, request).await
+    }
+
     fn session_pty(
         &self,
         server: &str,

@@ -119,7 +119,10 @@ fn run_via_daemon(
         ));
     }
 
-    let (uid, gid) = target_identity(&inv.run_as);
+    // SECURITY: an unresolvable run-as user is refused here, before the
+    // daemon is contacted. It used to fall back to uid 0, so `sudo -u <typo>`
+    // ran the approved command as root (root-test-daemon item 4).
+    let (uid, gid) = target_identity(&inv.run_as).map_err(std::io::Error::other)?;
     let canonical = inv.canonical_command().into_bytes();
     let token = mint_token();
 
@@ -183,30 +186,44 @@ fn daemon_argv(inv: &SudoInvocation) -> Vec<Vec<u8>> {
     argv.into_iter().map(|s| s.into_bytes()).collect()
 }
 
-/// Map a [`RunAsIdentity`] to the (uid, gid) the daemon should run as. `Root`
-/// targets uid/gid 0; a named user is resolved via the password database.
-fn target_identity(run_as: &RunAsIdentity) -> (u32, u32) {
+/// The uid and gid a run-as identity names. A named user must resolve
+/// through the password database, and sudo's numeric form `#<uid>` (decimal
+/// digits only) through the uid lookup; anything else is refused with sudo's
+/// "unknown user" wording, never mapped to root, so a user the database does
+/// not know cannot become uid 0.
+fn target_identity(run_as: &RunAsIdentity) -> Result<(u32, u32), String> {
     match run_as {
-        RunAsIdentity::Root => (0, 0),
-        RunAsIdentity::User(name) => resolve_user(name).unwrap_or((0, 0)),
+        RunAsIdentity::Root => Ok((0, 0)),
+        RunAsIdentity::User(name) => resolve_user(name).ok_or_else(|| {
+            format!(
+                "sudo: unknown user {name}: the run-as user does not resolve, so the command \
+                 is refused (it is never run as root instead)"
+            )
+        }),
     }
 }
 
-/// Resolve a username to (uid, gid) via `getpwnam`.
+/// Resolve a run-as user to (uid, gid): a name through `getpwnam_r`, or
+/// sudo's `#<uid>` through `getpwuid_r` (`nix::unistd::User`, the reentrant
+/// calls: the broker serves each connection on its own thread, and the
+/// non-reentrant `getpwnam` would share one static buffer between them).
+/// `None` when the database has no such entry, the lookup fails, or the
+/// `#` form is not plain decimal digits (`#+0` and `#-1` are refused).
 fn resolve_user(name: &str) -> Option<(u32, u32)> {
-    let c_name = std::ffi::CString::new(name).ok()?;
-    // SAFETY: getpwnam takes a valid NUL-terminated string and returns a
-    // pointer into a static buffer (or null). We read the struct fields only
-    // when the pointer is non-null and copy the scalar uid/gid out immediately.
-    #[allow(unsafe_code)]
-    unsafe {
-        let pw = libc::getpwnam(c_name.as_ptr());
-        if pw.is_null() {
-            None
-        } else {
-            Some(((*pw).pw_uid, (*pw).pw_gid))
+    use nix::unistd::{Uid, User};
+    let user = if let Some(number) = name.strip_prefix('#') {
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-    }
+        let uid: u32 = number.parse().ok()?;
+        User::from_uid(Uid::from_raw(uid)).ok()??
+    } else {
+        if name.is_empty() || name.contains('\0') {
+            return None;
+        }
+        User::from_name(name).ok()??
+    };
+    Some((user.uid.as_raw(), user.gid.as_raw()))
 }
 
 /// Mint a random single-use decision token (32 bytes of OS randomness, hex).
@@ -324,6 +341,96 @@ fn read_exit_status(stream: &mut UnixStream) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// root-test-daemon item 4: a `sudo -u` user the password database does
+    /// not know was mapped to uid 0, so the daemon backend registered a token
+    /// for root and ran the approved command as root. The broker must refuse
+    /// before it contacts the daemon at all: a stand-in daemon socket here
+    /// records any connection. Red before: the broker connected and sent a
+    /// registration for uid 0.
+    #[test]
+    fn an_unresolved_run_as_user_is_refused_before_the_daemon_is_contacted() {
+        use std::os::unix::io::AsRawFd;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let socket = temp.path().join("daemon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let contacted = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&contacted);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    // Answer nothing: the client gets an error at once.
+                    Ok((stream, _)) => {
+                        seen.store(true, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            // A connection still queued, unaccepted, when the client returned
+            // counts too.
+            if listener.accept().is_ok() {
+                seen.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let null = std::fs::File::open("/dev/null").expect("/dev/null");
+        let fds = [null.as_raw_fd(), null.as_raw_fd(), null.as_raw_fd()];
+        let inv = SudoInvocation {
+            front_end: crate::ElevationKind::Sudo,
+            program: std::path::PathBuf::from("/usr/bin/id"),
+            argv: vec!["id".to_string()],
+            run_as: RunAsIdentity::User("ahfix-no-such-user-7c1d".to_string()),
+            cwd: std::path::PathBuf::from("/"),
+            peer: crate::PeerIdentity {
+                uid: Some(1000),
+                gid: Some(1000),
+                sid: None,
+            },
+        };
+        let result = run_via_daemon(&socket, &inv, "/", &fds, &[]);
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("server thread");
+
+        assert!(result.is_err(), "an unresolved run-as user must be refused");
+        assert!(
+            !contacted.load(Ordering::SeqCst),
+            "the broker contacted the daemon for an unresolved run-as user \
+             (it would have registered a token for uid 0): {result:?}"
+        );
+    }
+
+    #[test]
+    fn run_as_identities_resolve_or_are_refused() {
+        assert_eq!(target_identity(&RunAsIdentity::Root), Ok((0, 0)));
+        assert!(target_identity(&RunAsIdentity::User("ahfix-no-such-user-7c1d".into())).is_err());
+        assert!(target_identity(&RunAsIdentity::User("#not-a-number".into())).is_err());
+        assert!(target_identity(&RunAsIdentity::User("nul\0byte".into())).is_err());
+        // The `#` form takes plain decimal digits only: these would otherwise
+        // parse to uid 0 (or wrap) and show the approver no "root".
+        for odd in ["#", "#+0", "#-1", "#4294967296", "# 0", "#0x0"] {
+            assert!(
+                target_identity(&RunAsIdentity::User(odd.into())).is_err(),
+                "{odd:?}"
+            );
+        }
+        assert!(target_identity(&RunAsIdentity::User("#4294967295".into())).is_err());
+        // `root` and `#0` name uid 0 explicitly, through the database.
+        assert_eq!(
+            target_identity(&RunAsIdentity::User("#0".into())).map(|(u, _)| u),
+            Ok(0)
+        );
+        assert_eq!(
+            target_identity(&RunAsIdentity::User("root".into())).map(|(u, _)| u),
+            Ok(0)
+        );
+    }
 
     #[test]
     fn select_falls_back_to_sudo_when_disabled() {

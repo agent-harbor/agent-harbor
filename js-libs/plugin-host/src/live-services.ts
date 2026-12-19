@@ -48,6 +48,7 @@ import type {
   RepositoryState,
   SessionsErrorCode,
   SessionsQuery,
+  StoreErrorCode,
   WorkerToHost,
 } from './plugin-api.js';
 import {
@@ -57,6 +58,8 @@ import {
   recordedCoreServicesFromEnv,
 } from './core-services.js';
 import { isViewerId } from './viewer-opens.js';
+import { ensureStorageDir } from './plugin-storage.js';
+import { TimeseriesStore, validateAppend, validateQuery } from './timeseries-store.js';
 import { type PanelSpan, PanelSpans } from './panel-span.js';
 import {
   type PluginOptionDecl,
@@ -305,6 +308,17 @@ export interface LiveServiceHostOptions {
    * Without it every intent is refused as `unavailable`.
    */
   intentsSource?: (request: IntentRequest) => Promise<IntentAnswer>;
+  /**
+   * The host's state root (PF-AREQ6, PF-AREQ7; `plugin-storage.ts`
+   * `resolveStateRoot`): where a granted plugin's `storage` directory and its
+   * time series live. Without it both capabilities answer `unavailable`.
+   */
+  stateRoot?: string | null;
+  /**
+   * The time-series store over {@link stateRoot} (default: one with the
+   * specified retention). Tests inject one with a small cap or a clock.
+   */
+  timeseriesStore?: TimeseriesStore;
 }
 
 /**
@@ -538,6 +552,8 @@ export class LiveServiceHost {
   private readonly coreProviders: CoreProviderDecl[];
   private readonly coreServiceSource: CoreServiceSource | undefined;
   private readonly intentsSource: ((request: IntentRequest) => Promise<IntentAnswer>) | undefined;
+  private readonly stateRoot: string | null;
+  private readonly timeseriesStore: TimeseriesStore | null;
   /**
    * The configured option values per `(tenant, plugin)`: the tenant's
    * `extensions.<name>.options` object, unresolved (protocol 1.2).
@@ -586,6 +602,10 @@ export class LiveServiceHost {
     this.coreProviders = opts.coreProviders ?? recorded?.providers ?? coreProvidersFromEnv();
     this.coreServiceSource = opts.coreServiceSource ?? recorded?.source;
     this.intentsSource = opts.intentsSource;
+    this.stateRoot = opts.stateRoot ?? null;
+    this.timeseriesStore =
+      opts.timeseriesStore ??
+      (this.stateRoot !== null ? new TimeseriesStore(this.stateRoot) : null);
   }
 
   /**
@@ -1010,6 +1030,12 @@ export class LiveServiceHost {
       case 'repositoriesCompare':
         void this.answerRepositoryCompare(rec, m);
         break;
+      // --- PF-AREQ6 / PF-AREQ7: the host's stores ---
+      case 'timeseriesAppend':
+      case 'timeseriesQuery':
+      case 'storageDir':
+        void this.answerStore(rec, m);
+        break;
       // --- Protocol 1.5: the intents layer ---
       case 'intentRun':
         void this.answerIntent(rec, m.reqId, m.url, m.viewer);
@@ -1090,6 +1116,83 @@ export class LiveServiceHost {
     this.subscriptions.set(subId, { consumer, provider, tenant });
     this.post(provider, { type: 'providerSubscribe', subId, repo });
     this.post(consumer, { type: 'subscribeResponse', reqId, subId, ok: true });
+  }
+
+  /**
+   * Answer a worker's `ctx.timeseries.append` / `.query` (PF-AREQ6) or
+   * `ctx.storage.dir` (PF-AREQ7). The broker authorizes the capability for the
+   * worker's context first (a shared-tier worker is refused before any grant
+   * is read, a plugin without the declaration is not granted); the arguments
+   * are checked before anything is stored or read; and the store is keyed by
+   * the worker's own tenant and plugin, never by anything the plugin sends.
+   * Every outcome answers the worker exactly once.
+   */
+  private async answerStore(
+    rec: WorkerRec,
+    m: Extract<
+      WorkerToHost,
+      { type: 'timeseriesAppend' } | { type: 'timeseriesQuery' } | { type: 'storageDir' }
+    >,
+  ): Promise<void> {
+    const refuse = (code: StoreErrorCode, error: string) =>
+      this.post(rec, { type: 'storeResult', reqId: m.reqId, ok: false, code, error });
+    const isStorage = m.type === 'storageDir';
+    const auth = this.caps.authorize(
+      rec.ctx,
+      isStorage ? { kind: 'storage.dir' } : { kind: 'timeseries' },
+    );
+    if (!auth.ok) {
+      const declaration = isStorage ? '"storage": ["dir"]' : '"timeseries": true';
+      return refuse(
+        auth.reason === 'shared-denied-tenant-resource' ? 'shared-tier' : 'not-granted',
+        auth.reason === 'not-granted'
+          ? `${auth.detail} (its manifest must declare "capabilities": { ${declaration} })`
+          : auth.detail,
+      );
+    }
+    const tenant = rec.ctx.tenant;
+    if (tenant === undefined) {
+      // `authorize` already refuses a shared context; kept so the tenant below is typed.
+      return refuse('shared-tier', `shared-tier plugin ${rec.pluginId} has no tenant`);
+    }
+    if (this.stateRoot === null || this.timeseriesStore === null) {
+      return refuse('unavailable', 'this plugin host has no state directory');
+    }
+    try {
+      if (m.type === 'storageDir') {
+        const dir = ensureStorageDir(this.stateRoot, tenant, rec.pluginId);
+        this.post(rec, { type: 'storeResult', reqId: m.reqId, ok: true, value: dir });
+      } else if (m.type === 'timeseriesAppend') {
+        const checked = validateAppend(m.series, m.points);
+        if (!checked.ok) return refuse('invalid', checked.error);
+        const appended = await this.timeseriesStore.append(
+          tenant,
+          rec.pluginId,
+          m.series as string,
+          checked.value,
+        );
+        this.post(rec, { type: 'storeResult', reqId: m.reqId, ok: true, value: { appended } });
+      } else {
+        const checked = validateQuery(m.series, m.query);
+        if (!checked.ok) return refuse('invalid', checked.error);
+        const result = await this.timeseriesStore.query(
+          tenant,
+          rec.pluginId,
+          m.series as string,
+          checked.value,
+        );
+        this.post(rec, { type: 'storeResult', reqId: m.reqId, ok: true, value: result });
+      }
+    } catch (err) {
+      // The reason stays in the host's log; the plugin learns only the code.
+      process.stderr.write(
+        `plugin_store_failed plugin=${rec.pluginId} tenant=${tenant} op=${m.type}: ${String(err)}\n`,
+      );
+      refuse(
+        'failed',
+        `the host could not ${isStorage ? 'create the directory' : 'read or write the series'}`,
+      );
+    }
   }
 
   /**

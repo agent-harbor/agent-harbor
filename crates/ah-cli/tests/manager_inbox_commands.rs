@@ -172,6 +172,8 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         note: None,
         last_message: None,
         manager_disposition: None,
+        blocking_live: false,
+        question_payload: None,
         rotation: None,
     }
 }

@@ -1231,6 +1231,8 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         note: None,
         last_message: None,
         manager_disposition: None,
+        blocking_live: false,
+        question_payload: None,
         rotation: None,
     }
 }
@@ -3387,6 +3389,7 @@ fn listed_wait(
         priority: SessionPriority::Normal,
         entered_at: since,
         warmth: None,
+        live_blocking: false,
     };
     let context = ItemContext {
         session: Some(summary(session)),
@@ -3405,6 +3408,7 @@ fn listed_wait(
         call: None,
         task: None,
         rotation: None,
+        question_payload: None,
     };
     (candidate, context)
 }
@@ -3553,4 +3557,158 @@ fn a_request_with_no_session_is_a_feedback_item_with_its_task() {
         sessionless_name(context).as_deref(),
         Some("Feedback · Ship the release")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Native questions (operator, 2026-12-18, R94)
+
+/// The three events a recorder's native-TUI park emits for `request`.
+fn native_park(offset: u64, request: &str, prompt: &str) -> [SessionEvent; 3] {
+    [
+        SessionEvent::session_awaiting_input(request, at(offset)),
+        SessionEvent::agent_question(
+            request,
+            SessionAgentQuestionKind::SingleChoice,
+            prompt,
+            &[
+                ah_rest_api_contract::SessionAgentQuestionOption {
+                    id: Some("opt-1".into()),
+                    label: "Rebase".into(),
+                    ..Default::default()
+                },
+                ah_rest_api_contract::SessionAgentQuestionOption {
+                    id: Some("opt-2".into()),
+                    label: "Merge".into(),
+                    ..Default::default()
+                },
+            ],
+            at(offset),
+        ),
+        SessionEvent::session_awaiting_input_kind(
+            request,
+            AwaitingInputKind::QuestionPending,
+            at(offset),
+        ),
+    ]
+}
+
+/// A native park whose question is a terminal transcript row (a recorder
+/// that predates the picker recognizer's positive-proof rule parked a
+/// finished turn's footer, a usage-limit notice, a background-task notice)
+/// is undone: the session keeps the wait it had, an ended turn, and no
+/// blocked question is listed, even after the agent exits.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#native-questions-need-positive-proof
+#[test]
+fn test_r94_a_transcript_row_parked_as_a_native_question_is_undone() {
+    for footer in [
+        "✻ Worked for 4s · done Monday 4:36 AM",
+        "⎿  You've hit your weekly limit · resets Dec 18 at 8pm (UTC)",
+        "✻ Sautéed for 0s · done 12:54 AM",
+        "⏺ 6 background shell command tasks didn't finish before the previous session ended.",
+    ] {
+        let mut events = vec![parked(1)];
+        events.extend(native_park(5, "s:native-question:3", footer));
+        events.push(status(9, SessionStatus::Interrupted));
+        let fold = WaitFold::of(&events);
+        let waiting = fold.waiting().expect("the turn end stays");
+        assert_eq!(waiting.kind, Kind::EndedTurn, "{footer}");
+        assert_eq!(waiting.request_id.as_deref(), Some("claude-stop-hook"));
+        assert_eq!(waiting.since, time(1));
+        // Without an earlier wait, the park leaves none.
+        let fold = WaitFold::of(&native_park(5, "s:native-question:4", footer));
+        assert!(fold.waiting().is_none(), "{footer}");
+    }
+    // A genuine question parks as before, and outlives its agent.
+    let mut events = vec![parked(1)];
+    events.extend(native_park(5, "s:native-question:5", "Rebase or merge?"));
+    events.push(status(9, SessionStatus::Interrupted));
+    let waiting = WaitFold::of(&events).waiting().cloned().expect("question");
+    assert_eq!(waiting.kind, Kind::BlockedQuestion);
+    assert_eq!(waiting.question.as_deref(), Some("Rebase or merge?"));
+    assert_eq!(waiting.request_id.as_deref(), Some("s:native-question:5"));
+}
+
+/// A turn that ended after a native question says the agent moved on: the
+/// wait becomes that ended turn, so a question no longer on screen does not
+/// stay listed. A question asked over a control protocol is left alone.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#native-questions-need-positive-proof
+#[test]
+fn test_r94_a_later_turn_end_retires_a_native_question() {
+    let mut events = native_park(5, "s:native-question:1", "Rebase or merge?").to_vec();
+    events.push(parked(20));
+    let waiting = WaitFold::of(&events).waiting().cloned().expect("turn end");
+    assert_eq!(waiting.kind, Kind::EndedTurn);
+    assert_eq!(waiting.request_id.as_deref(), Some("claude-stop-hook"));
+    assert_eq!(waiting.question, None);
+    assert_eq!(waiting.since, time(20));
+    // A protocol question (`q-1`) keeps its wait through a turn end.
+    let fold = WaitFold::of([&question(5, "Which one?"), &parked(20)]);
+    assert_eq!(fold.waiting().map(|w| w.kind), Some(Kind::BlockedQuestion));
+}
+
+/// `blockingLive` is a blocked question of a running agent only, and the
+/// payload carries the agent's own options and whether it was native.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#live-blocking-questions
+#[test]
+fn test_r94_blocking_live_and_question_payload() {
+    assert!(blocks_live(Kind::BlockedQuestion, &SessionStatus::Running));
+    for status in [
+        SessionStatus::Stopped,
+        SessionStatus::Interrupted,
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Cancelled,
+        SessionStatus::Paused,
+    ] {
+        assert!(!blocks_live(Kind::BlockedQuestion, &status), "{status:?}");
+    }
+    assert!(!blocks_live(Kind::EndedTurn, &SessionStatus::Running));
+    assert!(!blocks_live(Kind::AsyncFeedback, &SessionStatus::Running));
+
+    let [_, asked, _] = native_park(5, "s:native-question:7", "Rebase or merge?");
+    let SessionEvent::AgentQuestion(asked) = asked else {
+        panic!("a question event");
+    };
+    let payload = question_payload_of(&asked);
+    assert_eq!(payload.prompt, "Rebase or merge?");
+    assert_eq!(payload.kind, SessionAgentQuestionKind::SingleChoice);
+    assert!(!payload.multi_select);
+    assert!(payload.native);
+    let ids: Vec<_> = payload.options.iter().map(|o| o.id.as_deref()).collect();
+    assert_eq!(ids, [Some("opt-1"), Some("opt-2")]);
+    let json = serde_json::to_value(&payload).expect("json");
+    assert_eq!(json["multiSelect"], false);
+    assert_eq!(json["options"][1]["label"], "Merge");
+}
+
+/// The fleet merge puts a live blocking question first, whichever server it
+/// is on and whatever its level.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#live-blocking-questions
+#[test]
+fn test_r94_fleet_merge_puts_a_live_blocking_question_first() {
+    let local = served(
+        vec![wire("l-urgent", SessionPriority::Urgent, None, 50)],
+        None,
+    );
+    let mut live = wire("h-live", SessionPriority::Low, None, 1);
+    live.kind = InboxItemKind::BlockedQuestion;
+    live.blocking_live = true;
+    let hub = served(
+        vec![live, wire("h-high", SessionPriority::High, None, 20)],
+        None,
+    );
+    let inbox = merge_fleet_inboxes(local, vec![("hub".to_string(), Ok(hub))]);
+    assert_eq!(merged_ids(&inbox), ["hub:h-live", "l-urgent", "hub:h-high"]);
 }

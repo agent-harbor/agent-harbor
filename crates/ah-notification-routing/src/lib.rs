@@ -38,6 +38,7 @@ pub mod agent_session_completion;
 pub mod agent_session_duties;
 pub mod agent_session_handover;
 pub mod agent_session_inbound;
+pub mod agent_session_operator_tool;
 pub mod agent_session_overload_resume;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
@@ -127,6 +128,12 @@ pub use agent_session_inbound::{
     notification_responded_event, notification_responded_kind, publish_response_to_raising_session,
     raising_session, register_inbound_message_producers, session_delivery_command,
     session_messaged_event, session_messaged_kind,
+};
+pub use agent_session_operator_tool::{
+    CheckedOperatorToolNotification, FLEET_ASK_ANSWERED, FLEET_ASK_COMMENTED, FLEET_ASK_TRIAGE,
+    OPERATOR_TOOL_KINDS, OPERATOR_TOOL_SOURCE, OperatorToolNotification, OperatorToolRefusal,
+    PublishedOperatorToolNotification, check_operator_tool_notification, operator_tool_queue,
+    publish_operator_tool_notification, register_operator_tool_producers,
 };
 pub use agent_session_overload_resume::{
     OVERLOAD_RESUME_EXHAUSTED, OverloadResumeExhausted, overload_resume_exhausted_correlation_id,

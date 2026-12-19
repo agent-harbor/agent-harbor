@@ -473,6 +473,17 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 ///   transaction. Nothing deletes a front-end (a revoked one stays on record),
 ///   so the request role gets no DELETE. Its text key has no sequence.
 ///
+/// * `fleet_balance_samples`, `fleet_balance_rollups`, `fleet_balance_waste`:
+///   the fleet balance history (Fleet-Balance/Balance-Model.md, Balance
+///   history; migration `20261214090000_fleet_balance_history`). The balance
+///   aggregator records samples and waste events, rolls samples up into hours
+///   and prunes what is past the retention, and the history route reads them,
+///   each in the organization's signed tenant transaction. Samples are
+///   inserted, read and deleted once rolled up (SELECT, INSERT, DELETE); an
+///   hour rolled up again is replaced, and one past the retention deleted
+///   (all four); waste is recorded once, read and pruned (SELECT, INSERT,
+///   DELETE). No text key has a sequence.
+///
 /// * `fleet_remedies`, `fleet_remedy_snoozes`, `fleet_remedy_rules`: the
 ///   Fleet Balance remedies of an organization, the snoozes its dismissals
 ///   start and its standing "Don't suggest this again" rules
@@ -543,7 +554,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 38] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 41] = [
     ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -568,6 +579,9 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 38] = [
     ("execution_profile_binding_revisions", "SELECT, INSERT"),
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
+    ("fleet_balance_rollups", "SELECT, INSERT, UPDATE, DELETE"),
+    ("fleet_balance_samples", "SELECT, INSERT, DELETE"),
+    ("fleet_balance_waste", "SELECT, INSERT, DELETE"),
     ("fleet_remedies", "SELECT, INSERT, UPDATE"),
     ("fleet_remedy_rules", "SELECT, INSERT, DELETE"),
     ("fleet_remedy_snoozes", "SELECT, INSERT, UPDATE"),
@@ -913,6 +927,21 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `voice_endpoints`: each paired endpoint's pinned key, name, surface and
 ///   room.
 ///
+/// Extension setup (Extensions.md § "The setup plan and its operations";
+/// migration `20261216130000_extension_setup`), a single-operator hub's: a
+/// multi-tenant server answers `404` on every setup route:
+///
+/// * `extension_setup_plans`: each submitted plan, its hash, approval and state;
+/// * `extension_setup_records`: each applied operation's before- and
+///   after-values, and its revert or why it was left.
+///
+/// Inbound agent policies (Inbound-Agent-Policies.md § "Data Model"; migration
+/// `20261217100000_inbound_agent_policies`): no hosted route reads or writes
+/// them yet, the policy routes coming with the configuration surface:
+///
+/// * `inbound_agent_policies`: each policy's match, template and version;
+/// * `inbound_session_audit`: each inbound event's resolution and session.
+///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
 /// `20261114000100_email_correspondence`), kept by the same server and no
@@ -993,7 +1022,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 65] = [
+const UNSERVED_TENANT_TABLES: [&str; 69] = [
     "agents",
     "runtimes",
     "operations",
@@ -1046,6 +1075,10 @@ const UNSERVED_TENANT_TABLES: [&str; 65] = [
     "session_connector_records",
     "session_registration_tokens",
     "voice_endpoints",
+    "extension_setup_plans",
+    "extension_setup_records",
+    "inbound_agent_policies",
+    "inbound_session_audit",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
@@ -3457,6 +3490,24 @@ async fn converge_session_delivery_policy(
                 ))
                 .execute(transaction.as_mut())
                 .await?;
+
+                // The hub HA relations (SEC-890; class N of
+                // `specs/Hosted-Tenant-Isolation.md`): multi-replica mode
+                // runs only on a single-owner hub, so no hosted serving path
+                // reads or writes them. Remove every request-role privilege
+                // and any PUBLIC one, exactly as for `start_token_uses`; a
+                // table-level REVOKE also removes the column privileges. RLS
+                // stays off (class N is not forced), and the platform's
+                // read-only maintenance SELECT is left as it is.
+                for hub_table in ah_local_db::HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES {
+                    let hub_table = format!("{schema}.\"{hub_table}\"");
+                    sqlx::raw_sql(&format!(
+                        "REVOKE ALL ON TABLE {hub_table} FROM PUBLIC; \
+                         REVOKE ALL ON TABLE {hub_table} FROM {request}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
 
                 sqlx::query(&format!("SET LOCAL ROLE {owner}"))
                     .execute(transaction.as_mut())

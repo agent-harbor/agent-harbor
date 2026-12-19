@@ -194,6 +194,18 @@ function createCardConfig(
     // per-card VM's content union; a thought-shaped placeholder satisfies the
     // exhaustive record here.
     'agent-question': createThoughtContent(),
+    'anti-halting': {
+      eventKind: 'stall_concluded',
+      classification: 'deadlock',
+      confidencePct: 94,
+      diagnosticLevel: 'L2',
+      command: 'cargo test --workspace',
+      commandId: 'cmd-1',
+      pid: 4242,
+      summary: 'Concluded deadlock stall after 45s (L2)',
+      recoveryAction: 'process_terminated',
+      ptyAttachable: false,
+    },
   };
 
   return {

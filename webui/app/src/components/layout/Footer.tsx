@@ -201,8 +201,18 @@ export const Footer = (props: FooterProps = {}) => {
     };
 
     // The hints' target follows the focus outside the bar; it is dropped when
-    // the focus leaves for nowhere (a click on the page's background).
+    // the focus leaves for nowhere (a click on the page's background). Seed it
+    // from `document.activeElement` on mount so an auto-focused composer (such
+    // as the new-conversation page's input) shows its contextual hints at once.
     const inBar = (node: EventTarget | null) => node instanceof Node && !!footer?.contains(node);
+    const syncActiveFocus = () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active !== document.body && !inBar(active)) {
+        setFocusTarget(active);
+      }
+    };
+    syncActiveFocus();
+    queueMicrotask(syncActiveFocus);
     const onFocusIn = (event: FocusEvent) => {
       if (event.target instanceof HTMLElement && !inBar(event.target)) {
         setFocusTarget(event.target);
@@ -339,7 +349,22 @@ export const Footer = (props: FooterProps = {}) => {
       pressKey(document.body, { key: 'm', code: 'KeyM', ctrlKey: !isMac(), metaKey: isMac() }),
   };
 
-  // Ctrl+Enter / ⌘+Enter on the new-conversation page: send and stay (WHOME-AREQ10).
+  const sendAndStayComposer = (): HTMLElement | null => {
+    const focused = focusTarget();
+    if (focused?.isConnected) {
+      if (focused.closest('[data-composer-field]')) {
+        return focused.closest<HTMLElement>('[data-send-and-stay]');
+      }
+      const own = focused.closest<HTMLElement>('[data-send-and-stay]');
+      if (own) return own;
+    }
+    // Re-evaluate on route transitions (e.g. `/` ↔ `/c/:id`).
+    void location.pathname;
+    if (typeof document === 'undefined') return null;
+    return document.querySelector<HTMLElement>('[data-send-and-stay]');
+  };
+
+  // Ctrl+Enter / ⌘+Enter on the new-conversation page: send in background (WHOME-AREQ10).
   const sendAndStay: StatusBarShortcut = {
     id: 'send-and-stay',
     get keys() {
@@ -349,10 +374,19 @@ export const Footer = (props: FooterProps = {}) => {
       return `${modAria()}+Enter`;
     },
     get label() {
-      return format(t`Send and stay`);
+      return format(t`Send in background`);
     },
-    run: () => press({ key: 'Enter', code: 'Enter', ctrlKey: !isMac(), metaKey: isMac() })(),
-    enabled: () => !!focusTarget()?.closest('[data-send-and-stay]'),
+    run: () => {
+      const focused = focusTarget();
+      const composer = sendAndStayComposer();
+      const target = focused?.closest('[data-send-and-stay]')
+        ? focused
+        : (composer?.querySelector<HTMLElement>('textarea, [contenteditable="true"]') ?? composer);
+      if (target?.isConnected) {
+        pressKey(target, { key: 'Enter', code: 'Enter', ctrlKey: !isMac(), metaKey: isMac() });
+      }
+    },
+    enabled: () => !!sendAndStayComposer(),
     keepsFocus: true,
   };
 
@@ -369,7 +403,12 @@ export const Footer = (props: FooterProps = {}) => {
       case 'draft-task':
         return [enter(context), newline, nextField];
       default:
-        return [navigate, enter(context), ...(isTaskDetailsRoute() ? [messageManager] : [])];
+        return [
+          navigate,
+          enter(context),
+          ...(isTaskDetailsRoute() ? [messageManager] : []),
+          ...(sendAndStayComposer() ? [sendAndStay] : []),
+        ];
     }
   };
   const hints = createMemo(() => contextHints(footerContext()));
@@ -403,7 +442,7 @@ export const Footer = (props: FooterProps = {}) => {
       title: format(t`Composer`),
       rows: [
         { keys: 'Enter', label: format(t`Send (with a completion menu open: insert the row)`) },
-        { keys: sendAndStay.keys, label: format(t`Send and stay (new conversation page)`) },
+        { keys: sendAndStay.keys, label: format(t`Send in background (new conversation page)`) },
         { keys: 'Shift+Enter', label: format(t`Insert newline`) },
         {
           keys: '↑ ↓',

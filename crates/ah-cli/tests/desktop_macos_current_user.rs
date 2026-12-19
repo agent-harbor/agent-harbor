@@ -903,6 +903,16 @@ fn e2e_macos_current_user_driver_restart_recovers_cleanly() {
     }))
     .expect("the Appium server record is valid JSON");
     let original_pid = record["pid"].as_u64().expect("the record carries a pid") as u32;
+    // SEC-498: the endpoint carries the server's secret base path; without it the
+    // server answers nothing a client could drive.
+    let original_endpoint =
+        record["endpoint"].as_str().expect("the record carries an endpoint").to_string();
+    let base_path = url::Url::parse(&original_endpoint).expect("endpoint URL").path().to_string();
+    assert!(
+        base_path.starts_with("/ah-") && base_path.len() == 4 + 64,
+        "the session's Appium endpoint must carry a secret base path, got {base_path:?}; {}",
+        harness.failure_context()
+    );
     assert_eq!(
         record["restartCount"].as_u64(),
         Some(0),
@@ -984,13 +994,16 @@ fn e2e_macos_current_user_driver_restart_recovers_cleanly() {
         harness.failure_context()
     );
     assert_eq!(
-        restart["endpoint"].as_str(),
-        Some(
-            serde_json::from_slice::<Value>(&fs::read(&record_path).unwrap()).unwrap()["endpoint"]
-                .as_str()
-                .unwrap()
-        ),
-        "recovery must re-use the session's endpoint; {}",
+        serde_json::from_slice::<Value>(&fs::read(&record_path).unwrap()).unwrap()["endpoint"]
+            .as_str(),
+        Some(original_endpoint.as_str()),
+        "recovery must re-use the session's endpoint, base path included; {}",
+        harness.failure_context()
+    );
+    let shown = restart["endpoint"].as_str().expect("the restart reports its endpoint");
+    assert!(
+        !shown.contains(&base_path[4..]),
+        "restart-appium printed the secret base path: {shown}; {}",
         harness.failure_context()
     );
 

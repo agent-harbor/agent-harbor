@@ -155,8 +155,7 @@ impl RefreshTokenSemantics {
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => RefreshTokenSemantics::Rotating,
+            | AgentSoftware::CloudCursor => RefreshTokenSemantics::Rotating,
         }
     }
 }

@@ -221,6 +221,24 @@ pub enum ControlOp {
         /// The command id, or a unique prefix of it.
         id: String,
     },
+    /// Write raw terminal input bytes to a taken-over command's interactive
+    /// terminal (the WebUI subprocess terminal WebSocket). Uses secret-redacting
+    /// [`PersonKeys`] so typed passwords are never logged.
+    TerminalInput {
+        /// The command id, PID, or unique prefix.
+        id: String,
+        /// Raw bytes to write to the terminal master.
+        keys: PersonKeys,
+    },
+    /// Resize a taken-over command's interactive pseudo-terminal.
+    ResizeTerminal {
+        /// The command id, PID, or unique prefix.
+        id: String,
+        /// Terminal columns.
+        cols: u16,
+        /// Terminal rows.
+        rows: u16,
+    },
 }
 
 /// A request: the version and one operation, and nothing else.
@@ -269,7 +287,9 @@ impl ControlOp {
             | ControlOp::AskUser { .. }
             | ControlOp::HandBack { .. }
             | ControlOp::PersonKeys { .. }
-            | ControlOp::PersonKill { .. } => true,
+            | ControlOp::PersonKill { .. }
+            | ControlOp::TerminalInput { .. }
+            | ControlOp::ResizeTerminal { .. } => true,
             // Following a terminal reads it, as a snapshot does.
             ControlOp::ListBackground {}
             | ControlOp::PtySnapshot { .. }
@@ -290,6 +310,8 @@ impl ControlOp {
             ControlOp::PersonKeys { .. } => "type into",
             ControlOp::PersonKill { .. } => "kill",
             ControlOp::WatchTerminal { .. } => "watch",
+            ControlOp::TerminalInput { .. } => "terminal-input",
+            ControlOp::ResizeTerminal { .. } => "resize-terminal",
         }
     }
 }
@@ -415,6 +437,15 @@ pub enum ControlAnswer {
         /// The escape sequences that repaint its screen as the watch began,
         /// base64.
         screen: String,
+    },
+    /// A taken-over command's terminal was resized.
+    Resized {
+        /// The id resolved from the request's.
+        id: String,
+        /// Applied width.
+        cols: u16,
+        /// Applied height.
+        rows: u16,
     },
 }
 
@@ -1342,6 +1373,13 @@ mod tests {
                 ControlOp::WatchTerminal { id } => ControlAnswer::Refused {
                     message: format!("{id} is watched on a connection of its own"),
                 },
+                ControlOp::TerminalInput { id, keys } => ControlAnswer::KeysSent {
+                    id,
+                    bytes: keys.len(),
+                },
+                ControlOp::ResizeTerminal { id, cols, rows } => {
+                    ControlAnswer::Resized { id, cols, rows }
+                }
             }
         }
     }

@@ -1150,7 +1150,7 @@ mod tests {
         assert!(unrelated_credential_env_vars("claude").contains(&"MCODE_PROVIDER_API_KEY"));
         // An agent with no known credential table keeps none.
         assert_eq!(
-            unrelated_credential_env_vars("cloud-jules").len(),
+            unrelated_credential_env_vars("cloud-cursor").len(),
             AGENT_CREDENTIAL_ENV_VARS.len()
         );
     }

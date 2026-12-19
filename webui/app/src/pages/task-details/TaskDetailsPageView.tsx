@@ -32,6 +32,7 @@ import {
   agentHarborFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
+import { AntiHaltingInspectorPanel } from '../../components/task-details/AntiHaltingInspectorPanel';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityFeed, type ForkSlot } from '../../components/task-details/ActivityFeed';
@@ -402,6 +403,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     modifiedFilesEmptyState,
     navigate,
     openedReadonlyFile,
+    inspectedAntiHalting,
+    setInspectedAntiHalting,
+    inspectAntiHalting,
+    subprocessActions,
     pendingBranchPoint,
     promptSubmissionState,
     recordedChanges,
@@ -505,6 +510,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <Present when={openedReadonlyFile()}>
             {opened => (
               <OpenedFileReadonly opened={opened()} onClose={() => setOpenedReadonlyFile(null)} />
+            )}
+          </Present>
+          <Present when={inspectedAntiHalting()}>
+            {inspected => (
+              <AntiHaltingInspectorPanel
+                inspected={inspected()}
+                subprocessActions={subprocessActions}
+                onClose={() => setInspectedAntiHalting(null)}
+              />
             )}
           </Present>
           {/* The right sidebar IS the changes sidebar in the branch scope
@@ -1815,6 +1829,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 onForkSlot={setForkSlot}
                                 onOpenFileLink={handleOpenFileLink}
                                 onOpenInRawLlm={openInRawLlm}
+                                subprocessActions={subprocessActions}
+                                onInspectAntiHalting={inspectAntiHalting}
                                 verbosity={verbosity()}
                                 focusTimestampMs={reframedState.viewerMoment() ?? viewMoment()}
                               />

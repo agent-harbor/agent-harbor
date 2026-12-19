@@ -1086,8 +1086,9 @@ impl std::str::FromStr for StaticSyscallInterceptionMethod {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum NodejsInterpreter {
-    /// Automatically detect the best available interpreter.
-    /// Prefers Electron when available, falls back to system node.
+    /// Automatically detect the interpreter: the `node` on PATH. The GUI
+    /// app's Electron is never chosen automatically, because its RunAsNode
+    /// fuse is off (specs/Packaging.md PKG-AREQ11, amended 2026-12-16).
     #[default]
     Auto,
     /// Use the Electron binary bundled with the GUI application.

@@ -31,6 +31,7 @@ files:
      }
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   disabled-tools web-fetch | partial | offered, refused: a bare `deny` rule web-fetch: webfetch: *
   subagent-delegation | partial | offered, refused: a bare `deny` rule subagent: task: *
   web-search | partial | offered, refused: a bare `deny` rule web-search: websearch: *

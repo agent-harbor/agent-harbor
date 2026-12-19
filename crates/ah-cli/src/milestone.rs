@@ -1248,8 +1248,12 @@ fn classify_spec_approval(raw: &str) -> anyhow::Result<SpecApproval> {
     }
 }
 
-/// Whether `value` is exactly `approved <date> by <who> (feedback <id>)` or
-/// `approved <date> by <who> (relayed by <relay>)` with a strict date.
+/// Whether `value` is `approved <date> by <who>`, optionally followed by a
+/// parenthesised note: `approved `, a strict date, ` by `, then `<who>` alone
+/// or `<who>` followed by ` (` and ending in `)` (Milestones-Files.md
+/// § "Approval."). `<who>` is the text before the first ` (`; it must be
+/// non-blank and hold no bracket. The note is free text and never interpreted,
+/// and no approver name is required.
 fn is_valid_approved_record(value: &str) -> bool {
     let Some((date, record)) =
         value.strip_prefix("approved ").and_then(|rest| rest.split_once(" by "))
@@ -1259,14 +1263,12 @@ fn is_valid_approved_record(value: &str) -> bool {
     if !is_strict_calendar_date(date) {
         return false;
     }
-    let Some((who, reference)) = record.strip_suffix(')').and_then(|record| {
-        record
-            .rsplit_once(" (feedback ")
-            .or_else(|| record.rsplit_once(" (relayed by "))
-    }) else {
-        return false;
+    let who = match record.split_once(" (") {
+        Some((who, note)) if note.ends_with(')') => who,
+        Some(_) => return false,
+        None => record,
     };
-    !who.trim().is_empty() && !reference.trim().is_empty()
+    !who.trim().is_empty() && !who.contains(['(', ')'])
 }
 
 /// Exactly ten ASCII bytes in `YYYY-MM-DD` form naming a real calendar day.
@@ -1982,39 +1984,48 @@ fn split_milestone_heading(title: &str) -> Option<(String, String)> {
 /// shared limitation: the same file was a plan to one tool and empty to the
 /// other.
 ///
-/// The accepted shape is now exactly `MILESTONE_HEADLINE_RE` in
-/// `js-libs/milestones-file/src/parser.ts`:
+/// The accepted shape is exactly `MILESTONE_HEADLINE_RE` in
+/// `js-libs/milestones-file/src/parser.ts`, which is the grammar of
+/// `ah-lib/specs/Milestones-Files.md` § "Milestone ID Format" with lowercase
+/// letters also allowed:
 ///
 /// ```text
-/// (?:[A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*
+/// (?:(?:[A-Za-z][A-Za-z0-9]*-)*[A-Za-z][A-Za-z0-9_.]*\d|(?:[A-Za-z][A-Za-z0-9]*-)+\d)[A-Za-z0-9_.]*
 /// ```
 ///
-/// an optional all-alphabetic `PREFIX-`, then a letter, then letters, digits,
-/// `_` and `.` — with at least one digit somewhere after the first letter, so
-/// that ordinary prose headings (`Deliverables`, `Verification`) are not
-/// mistaken for milestones.
+/// Zero or more `PREFIX-` segments (a letter, then letters and digits), then a
+/// core with no `-`: either a letter followed by letters, digits, `_` and `.`
+/// with at least one digit (`M0`, `F.13`, `IP-M1`), so that ordinary prose
+/// headings (`Deliverables`, `Verification`) are not mistaken for milestones;
+/// or, only after at least one prefix, a digit followed by the same characters
+/// (`DEL-9`, `CXP-EVM-6`, `YH-3a`, `M-S0L-12`). A bare `9` is not an id.
 ///
 /// `milestone_parser_conformance` holds the two implementations to this shape
 /// on every `.milestones.org` in `specs/`.
 fn is_milestone_id(value: &str) -> bool {
-    // Optional `PREFIX-`, where PREFIX is non-empty and all alphabetic.
-    // `-` is not in the body character class, so only a leading prefix can
-    // carry one — `M0-a` and `AB-CD-M1` are rejected under both rules.
-    let core = match value.split_once('-') {
-        Some((prefix, rest))
-            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_alphabetic()) =>
+    // `-` is in neither core's character class, so every `-`-separated
+    // segment but the last is a prefix and the last is the core. No
+    // backtracking is needed: `M0-a` is rejected because `a` is no core.
+    let mut segments = value.split('-');
+    let core = segments.next_back().unwrap_or_default();
+    let mut prefixes = 0usize;
+    for prefix in segments {
+        let mut chars = prefix.chars();
+        if !(chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric()))
         {
-            rest
+            return false;
         }
-        _ => value,
-    };
-
-    let mut chars = core.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
-        return false;
+        prefixes += 1;
     }
 
-    let mut saw_digit = false;
+    let mut chars = core.chars();
+    let mut saw_digit = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => false,
+        // A numeric core (`DEL-9`) needs a prefix; a bare number is no id.
+        Some(c) if c.is_ascii_digit() && prefixes > 0 => true,
+        _ => return false,
+    };
     for c in chars {
         if !(c.is_ascii_alphanumeric() || c == '_' || c == '.') {
             return false;
@@ -2432,6 +2443,56 @@ fn parse_verification_entry(text: &str) -> Option<Verification> {
 mod tests {
     use super::*;
 
+    /// `Milestones-Files.md` § "Milestone ID Format", lenient (lowercase) form.
+    #[test]
+    fn milestone_id_grammar_accepts_prefix_numeric_ids() {
+        for id in [
+            "M0",
+            "M0b",
+            "M17B",
+            "F.13",
+            "IP-M1",
+            "P0-M1",
+            "AB-CD-M1",
+            "DEL-9",
+            "CS-5",
+            "ID-1",
+            "CXP-EVM-6",
+            "YH-3a",
+            "SB-2b",
+            "M-S0L-12",
+            "LI0-2",
+            "m1",
+        ] {
+            assert!(is_milestone_id(id), "{id} should be a milestone id");
+        }
+        for id in [
+            "",
+            "9",
+            "12a",
+            "-9",
+            "DEL-",
+            "DEL--9",
+            "Solana",
+            "COMPLETE",
+            "CS-Complete",
+            "none",
+            "[2026-07-16:",
+            "M4-perf",
+            "MR-M3:",
+            "M8/M11",
+            "M0-a",
+            "MW92-EMU-MILESTONES",
+        ] {
+            assert!(!is_milestone_id(id), "{id:?} should not be a milestone id");
+        }
+        assert_eq!(
+            split_milestone_heading("DEL-4: Ship the chain"),
+            Some(("DEL-4".to_string(), "Ship the chain".to_string()))
+        );
+        assert_eq!(split_milestone_heading("9: Not a milestone"), None);
+    }
+
     // No mocks: the domain test parses the same valid Org fixture as the real
     // compiled CLI integration test and executes the production semantic gate.
     #[test]
@@ -2537,9 +2598,8 @@ mod tests {
             "approved \u{ff12}\u{ff10}\u{ff12}\u{ff16}-11-04 by operator (feedback abc)",
             "approved  2026-11-04 by operator (feedback abc)",
             "approved 2026-11-04 by  (feedback abc)",
-            "approved 2026-11-04 by operator (feedback )",
-            "approved 2026-11-04 by operator (relayed by )",
-            "approved 2026-11-04 by operator",
+            "approved 2026-11-04 by operator) (feedback abc)",
+            "approved 2026-11-04 by operator (feedback abc",
             "APPROVED 2026-11-04 by operator (feedback abc)",
             "=editorial=",
             "[editorial]",
@@ -2573,6 +2633,10 @@ mod tests {
             "approved 2026-11-04 by Alice (operator) (feedback fb-1)",
             "approved 2026-11-04 by operator (relayed by Morgan (manager))",
             "'approved 2026-11-04 by operator (relayed by fm-mgr)'",
+            // The note is free text: blank, or absent altogether.
+            "approved 2026-11-04 by operator (feedback )",
+            "approved 2026-11-04 by operator (relayed by )",
+            "approved 2026-11-04 by operator",
         ] {
             let result = classify_spec_approval(raw);
             writeln!(log, "valid {raw:?}: {result:?}").unwrap();
@@ -3368,6 +3432,76 @@ mod tests {
         );
     }
 
+    /// Approval records the Review Record grammar accepts: `approved <date> by
+    /// <who>`, optionally followed by ` (<note>)` whose text is never checked
+    /// (Milestones-Files.md § "Approval."). No approver name is special.
+    const FREE_NOTE_APPROVALS: &[&str] = &[
+        "approved 2026-12-12 by ZK",
+        "approved 2026-12-12 by Ana Ruiz (RM-1)",
+        "approved 2026-12-12 by operator (relayed by the operator's manager)",
+        "approved 2026-12-12 by operator (feedback fb-1)",
+        "approved 2026-12-12 by x (anything: at all, even (nested))",
+        "approved 2026-12-12 by operator ()",
+        "approved 2026-12-12 by a by b (c)",
+        "'approved 2026-12-12 by Ana Ruiz (RM-1)'",
+        "\"approved 2026-12-12 by ZK\"",
+    ];
+
+    /// Approval records the grammar refuses even though the note is free text:
+    /// a malformed date, a blank `<who>`, a bracket in `<who>`, an unclosed
+    /// note, a misspelt keyword or no `by <who>` at all.
+    const MALFORMED_FREE_NOTE_APPROVALS: &[&str] = &[
+        "approved 2026-02-30 by ZK (RM-1)",
+        "approved +2026-11-04 by ZK (RM-1)",
+        "approved 2026-12-12 by ",
+        "approved 2026-12-12 by  (RM-1)",
+        "approved 2026-12-12 by ZK)",
+        "approved 2026-12-12 by Z(K) (RM-1)",
+        "approved 2026-12-12 by ZK(RM-1)",
+        "approved 2026-12-12 by ZK (RM-1",
+        "approved 2026-12-12 by ZK (RM-1) later",
+        "approvedx 2026-12-12 by ZK",
+        "approved 2026-12-12",
+        "'approved 2026-12-12 by ZK (RM-1",
+    ];
+
+    /// Operator ruling 2026-12-12: the parenthesised note after `<who>` is free
+    /// text and optional; nothing inside it is enforced and no approver name is
+    /// required. Drives the production classifier the gate uses.
+    #[test]
+    fn test_spec_approval_note_is_free_text() {
+        use std::io::Write;
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.result/fm1-tests");
+        std::fs::create_dir_all(&directory).unwrap();
+        let (mut log, path) = tempfile::Builder::new()
+            .prefix("spec-approval-note-")
+            .suffix(".log")
+            .tempfile_in(directory)
+            .unwrap()
+            .keep()
+            .unwrap();
+        let mut failures = Vec::new();
+        for (values, expect_approved) in [
+            (FREE_NOTE_APPROVALS, true),
+            (MALFORMED_FREE_NOTE_APPROVALS, false),
+        ] {
+            for raw in values {
+                let result = classify_spec_approval(raw);
+                writeln!(log, "{raw:?}: {result:?}").unwrap();
+                let approved = matches!(result, Ok(SpecApproval::Approved));
+                if approved != expect_approved || (!expect_approved && result.is_ok()) {
+                    failures.push(format!("{raw:?}: {result:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "misclassified approvals {failures:?}; log {} ({} bytes)",
+            path.display(),
+            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        );
+    }
+
     /// FM1: the schema's `spec-changes.record` rule mirrors the per-entry
     /// approval gate. Differential, no mocks: every variant of M1's first
     /// record is judged by the production gate (`spec_approval_gate`, advisory
@@ -3421,6 +3555,8 @@ mod tests {
             "",
         ]
         .iter()
+        .chain(FREE_NOTE_APPROVALS)
+        .chain(MALFORMED_FREE_NOTE_APPROVALS)
         .map(|value| approved.replacen(approval, &format!("approval: {value}"), 1))
         .collect();
         for (from, to) in [
@@ -3471,7 +3607,7 @@ mod tests {
             variants.push(approved.replacen(from, to, 1));
         }
         // Vacuity guard: both verdicts are exercised many times.
-        assert_eq!(spec_changes_rule_agrees_with_the_gate(&variants), (16, 33));
+        assert_eq!(spec_changes_rule_agrees_with_the_gate(&variants), (28, 42));
     }
 
     /// Judge each source's M1 with the production gate (advisory mode, so

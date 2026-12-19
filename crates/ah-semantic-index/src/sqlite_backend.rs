@@ -19,7 +19,7 @@ use crate::{
     RefreshReport, Result, SearchMode, SemanticIndex, SemanticIndexError, VectorCoverage,
     embedding::EmbeddingProvider,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -326,11 +326,28 @@ impl SqliteSemanticIndex {
     /// The database cannot be opened, or it was written by a newer schema
     /// than [`SCHEMA_VERSION`].
     pub async fn open(db_path: &Path) -> Result<Self> {
+        Self::open_with_flags(db_path, OpenFlags::default()).await
+    }
+
+    /// [`SqliteSemanticIndex::open`], refusing a name with a symbolic link
+    /// anywhere in it (`SQLITE_OPEN_NOFOLLOW`: SQLite checks each component
+    /// as it makes the name absolute; <https://www.sqlite.org/c3ref/open.html>),
+    /// and without URI names. For a database inside a repository's state
+    /// directory ([`crate::index_db`]), where a link could lead anywhere.
+    pub(crate) async fn open_no_follow(db_path: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        Self::open_with_flags(db_path, flags).await
+    }
+
+    async fn open_with_flags(db_path: &Path, flags: OpenFlags) -> Result<Self> {
         let db_path = db_path.to_path_buf();
         let path = db_path.clone();
         let chunking = ChunkConfig::default();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
-            let conn = Connection::open(&path)?;
+            let conn = Connection::open_with_flags(&path, flags)?;
             // journal_mode pragma always returns a result row; scope the statement
             // so it's dropped before we return conn.
             {

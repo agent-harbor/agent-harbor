@@ -59,6 +59,8 @@ export type FeedKind =
   | 'technical'
   /** The completion summary: the agent's last message of the session. */
   | 'completed'
+  /** An anti-halting diagnostic, recovery, or interactive PTY intervention. */
+  | 'anti-halting'
   | 'other';
 
 export type AuthorRole = 'self' | 'operator' | 'agent' | 'subagent' | 'system';
@@ -166,6 +168,50 @@ export interface FeedPipelineStage {
   durationMs?: number;
 }
 
+/** Structured evidence carried by an anti-halting feed item. */
+export interface FeedAntiHaltingEvidence {
+  stdoutTail?: string[];
+  blockedState?: string;
+  processTree?: string[];
+  levels?: string[];
+  bundlePath?: string;
+  diagnosisId?: string;
+  stalledForSecs?: number;
+  extensionCount?: number;
+  degraded?: boolean;
+  signal?: number;
+  repetitionCount?: number;
+  linesDropped?: number;
+  totalBytes?: number;
+  redirectPath?: string;
+}
+
+/** Semantic severity tone for an anti-halting row. */
+export type FeedAntiHaltingSeverity = 'info' | 'warning' | 'danger' | 'success';
+
+/** Structured metadata for an `anti-halting` feed item. */
+export interface FeedAntiHalting {
+  eventKind: string;
+  classification: string;
+  confidencePct?: number;
+  diagnosticLevel?: string;
+  command?: string;
+  commandId?: string;
+  pid?: number;
+  summary: string;
+  recoveryAction?: string;
+  feedback?: string;
+  evidence?: FeedAntiHaltingEvidence;
+  /** True when a live interactive subprocess PTY is attachable (not yet returned/ended). */
+  ptyAttachable: boolean;
+  /** Non-empty when a matching `command_returned` closed this command's interactive wait. */
+  returnedOutcome?: 'handed_back' | 'exited' | 'killed';
+  /** Exit status when returned with outcome `exited`. */
+  returnedExitStatus?: number;
+  /** Semantic status tone for the View layer. */
+  severity: FeedAntiHaltingSeverity;
+}
+
 /** A shell pipeline or command chain (FST-27/28). */
 export interface FeedPipeline {
   stages: FeedPipelineStage[];
@@ -224,6 +270,8 @@ export interface FeedItem {
   /** The full prose (markdown) of a message, thought, user input, question, report, or a call's output. */
   text: string;
   question?: FeedQuestion;
+  /** Structured anti-halting metadata for `anti-halting` feed rows. */
+  antiHalting?: FeedAntiHalting;
   /** `endMs - startMs`. */
   durationMs: number;
   startMs: number;
@@ -1209,6 +1257,8 @@ function kindOf(row: ActivityRow): FeedKind {
       return 'question';
     case 'subagent':
       return 'subagent';
+    case 'anti_halting':
+      return 'anti-halting';
     case 'technical':
       return 'technical';
     default:
@@ -1304,6 +1354,225 @@ function modelOf(row: ActivityRow, author: FeedAuthor, ctx: Context): FeedModel 
   return id ? feedModel(id) : undefined;
 }
 
+function parseAntiHaltingEvidence(raw: unknown): FeedAntiHaltingEvidence | undefined {
+  let obj: Record<string, unknown> | null = null;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  } else if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  if (!obj) return undefined;
+  const ev: FeedAntiHaltingEvidence = {};
+  if (Array.isArray(obj['stdoutTail'])) {
+    const tail = (obj['stdoutTail'] as unknown[]).map(String).filter(line => line.length > 0);
+    if (tail.length > 0) ev.stdoutTail = tail;
+  }
+  if (typeof obj['blockedState'] === 'string' && obj['blockedState'].trim()) {
+    ev.blockedState = obj['blockedState'].trim();
+  }
+  if (Array.isArray(obj['processTree'])) {
+    const tree = (obj['processTree'] as unknown[]).map(String).filter(line => line.length > 0);
+    if (tree.length > 0) ev.processTree = tree;
+  }
+  if (Array.isArray(obj['levels'])) {
+    const levels = (obj['levels'] as unknown[]).map(String).filter(line => line.length > 0);
+    if (levels.length > 0) ev.levels = levels;
+  }
+  if (typeof obj['bundlePath'] === 'string' && obj['bundlePath']) ev.bundlePath = obj['bundlePath'];
+  if (typeof obj['diagnosisId'] === 'string' && obj['diagnosisId']) {
+    ev.diagnosisId = obj['diagnosisId'];
+  }
+  if (typeof obj['stalledForSecs'] === 'number') ev.stalledForSecs = obj['stalledForSecs'];
+  if (typeof obj['extensionCount'] === 'number') ev.extensionCount = obj['extensionCount'];
+  if (typeof obj['degraded'] === 'boolean') ev.degraded = obj['degraded'];
+  if (typeof obj['signal'] === 'number') ev.signal = obj['signal'];
+  if (typeof obj['repetitionCount'] === 'number') ev.repetitionCount = obj['repetitionCount'];
+  if (typeof obj['linesDropped'] === 'number') ev.linesDropped = obj['linesDropped'];
+  if (typeof obj['totalBytes'] === 'number') ev.totalBytes = obj['totalBytes'];
+  if (typeof obj['redirectPath'] === 'string' && obj['redirectPath']) {
+    ev.redirectPath = obj['redirectPath'];
+  }
+  return Object.keys(ev).length > 0 ? ev : undefined;
+}
+
+function antiHaltingSeverity(
+  eventKind: string,
+  classification: string,
+  recoveryAction: string,
+  ptyAttachable: boolean,
+  returnedOutcome?: string,
+  returnedExitStatus?: number,
+): FeedAntiHaltingSeverity {
+  if (
+    eventKind === 'resume_confirmed' ||
+    eventKind === 'loop_cleared' ||
+    eventKind === 'stall_cleared'
+  ) {
+    return 'success';
+  }
+  if (returnedOutcome) {
+    if (returnedOutcome === 'killed') return 'danger';
+    if (
+      returnedOutcome === 'exited' &&
+      returnedExitStatus !== undefined &&
+      returnedExitStatus !== 0
+    ) {
+      return 'danger';
+    }
+    return 'success';
+  }
+  if (
+    eventKind === 'process_terminated' ||
+    recoveryAction === 'process_terminated' ||
+    classification === 'deadlock' ||
+    classification === 'busy_loop'
+  ) {
+    return 'danger';
+  }
+  if (eventKind === 'timeout_extended' || classification === 'legitimate_progress') return 'info';
+  if (
+    ptyAttachable ||
+    eventKind === 'command_handed_to_person' ||
+    eventKind === 'interactive_backgrounded' ||
+    eventKind === 'stall_concluded' ||
+    eventKind === 'stall_reminded' ||
+    eventKind === 'loop_detected' ||
+    eventKind === 'stall_detected'
+  ) {
+    return 'warning';
+  }
+  return 'info';
+}
+
+function antiHaltingOf(row: ActivityRow, ctx: Context): FeedAntiHalting {
+  const event = ctx.events[row.primary]!;
+  const type = str(event['type']);
+
+  let commandId = '';
+  let pid: number | undefined;
+  let command = '';
+  let eventKind = type;
+  let classification = '';
+  let confidencePct: number | undefined;
+  let diagnosticLevel = '';
+  let summary = '';
+  let recoveryAction = '';
+  let feedback = '';
+  let evidence: FeedAntiHaltingEvidence | undefined;
+  let ptyAttachable = false;
+  let returnedOutcome: 'handed_back' | 'exited' | 'killed' | undefined;
+  let returnedExitStatus: number | undefined;
+
+  if (type === 'anti_halting_resume_confirmed') {
+    eventKind = 'resume_confirmed';
+    commandId = str(event['commandId'] ?? event['interventionId']);
+    command = str(event['command']);
+    classification = str(event['stallType'] ?? event['stall_type'] ?? event['classification']);
+    recoveryAction = 'resume_confirmed';
+    summary = classification
+      ? `Agent resumed cleanly after ${classification} recovery`
+      : 'Agent resumed execution cleanly';
+  } else if (type === 'command_handed_to_person') {
+    const cmd = (event['command'] ?? {}) as Record<string, unknown>;
+    commandId = str(cmd['id']);
+    command = str(cmd['commandLine']);
+    classification = str(cmd['classification']) || 'interactive';
+    summary = str(cmd['reason']) || format(t`Handed to operator for interactive input`);
+    recoveryAction = 'backgrounded_interactive_pty';
+    ptyAttachable = Boolean(commandId);
+    const lastOutput = Array.isArray(cmd['lastOutput'])
+      ? (cmd['lastOutput'] as unknown[]).map(String).filter(Boolean)
+      : [];
+    if (lastOutput.length > 0) evidence = { stdoutTail: lastOutput };
+  } else if (type === 'command_returned') {
+    commandId = str(event['commandId']);
+    const out = str(event['outcome']);
+    if (out === 'handed_back' || out === 'exited' || out === 'killed') returnedOutcome = out;
+    if (typeof event['exitStatus'] === 'number') returnedExitStatus = event['exitStatus'];
+    classification = 'interactive';
+    recoveryAction = out || 'returned';
+    summary = row.detail;
+    const lastOutput = Array.isArray(event['lastOutput'])
+      ? (event['lastOutput'] as unknown[]).map(String).filter(Boolean)
+      : [];
+    if (lastOutput.length > 0) evidence = { stdoutTail: lastOutput };
+  } else {
+    eventKind = str(event['kind']) || 'anti_halting';
+    commandId = str(event['commandId']);
+    if (typeof event['pid'] === 'number' && event['pid'] > 0) pid = event['pid'];
+    command = str(event['command']);
+    classification = str(event['classification']);
+    if (typeof event['confidenceBps'] === 'number' && event['confidenceBps'] > 0) {
+      confidencePct = Math.round(event['confidenceBps'] / 100);
+    }
+    diagnosticLevel = str(event['diagnosticLevel']);
+    summary = str(event['summary']) || row.detail;
+    recoveryAction = str(event['recoveryAction']);
+    feedback = str(event['feedback']);
+    ptyAttachable = event['ptyAttachable'] === true && Boolean(commandId);
+    evidence = parseAntiHaltingEvidence(event['evidenceJson']);
+  }
+
+  // If this interactive subprocess later returned/ended, reflect its outcome
+  // and mark the live PTY as no longer attachable.
+  if (ptyAttachable && commandId) {
+    for (let i = row.primary + 1; i < ctx.events.length; i++) {
+      const later = ctx.events[i]!;
+      const laterType = str(later['type']);
+      if (laterType === 'command_returned' && str(later['commandId']) === commandId) {
+        const out = str(later['outcome']);
+        if (out === 'handed_back' || out === 'exited' || out === 'killed') {
+          returnedOutcome = out;
+        }
+        if (typeof later['exitStatus'] === 'number') returnedExitStatus = later['exitStatus'];
+        ptyAttachable = false;
+        break;
+      }
+      if (
+        laterType === 'anti_halting' &&
+        str(later['commandId']) === commandId &&
+        (str(later['kind']) === 'process_terminated' || str(later['kind']) === 'resume_confirmed')
+      ) {
+        ptyAttachable = false;
+        break;
+      }
+    }
+  }
+
+  const info: FeedAntiHalting = {
+    eventKind,
+    classification,
+    summary,
+    ptyAttachable,
+    severity: antiHaltingSeverity(
+      eventKind,
+      classification,
+      recoveryAction,
+      ptyAttachable,
+      returnedOutcome,
+      returnedExitStatus,
+    ),
+  };
+  if (confidencePct !== undefined) info.confidencePct = confidencePct;
+  if (diagnosticLevel) info.diagnosticLevel = diagnosticLevel;
+  if (command) info.command = command;
+  if (commandId) info.commandId = commandId;
+  if (pid !== undefined) info.pid = pid;
+  if (recoveryAction) info.recoveryAction = recoveryAction;
+  if (feedback) info.feedback = feedback;
+  if (evidence) info.evidence = evidence;
+  if (returnedOutcome) info.returnedOutcome = returnedOutcome;
+  if (returnedExitStatus !== undefined) info.returnedExitStatus = returnedExitStatus;
+  return info;
+}
+
 function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
   const children = row.members.map(member => buildItem(member, ctx, depth + 1));
   const author = authorOf(row, ctx, children);
@@ -1372,6 +1641,7 @@ function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
     if (diff) item.diff = diff;
   }
   if (kind === 'question') item.question = questionOf(row, ctx);
+  if (kind === 'anti-halting') item.antiHalting = antiHaltingOf(row, ctx);
   if ((kind === 'message' || kind === 'user') && events[0]?.['citations'] != null) {
     item.citations = events[0]['citations'];
   }

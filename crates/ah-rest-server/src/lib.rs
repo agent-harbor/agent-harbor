@@ -61,6 +61,7 @@ pub mod changes_source;
 pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
+pub mod cloud_capture;
 pub mod cloud_vm_image_launcher;
 pub(crate) mod coalesce;
 pub mod coding_history;
@@ -118,6 +119,7 @@ pub mod handlers;
 pub mod handoff_hosts;
 pub mod handoff_view_proxy;
 pub mod history_sync;
+pub mod host_guard;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
 pub mod hosted_task_state_sync;
@@ -131,6 +133,7 @@ pub mod inbox_upkeep;
 pub mod ingest_facts;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
+pub mod json_body_guard;
 pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
@@ -177,6 +180,8 @@ pub use ah_outbound_address as outbound_address;
 /// its unchanged safe-checkpoint report, held in memory instead of recorded.
 pub mod checkpoint_liveness;
 pub mod extension_install;
+/// An Extension's setup plan: applying and reverting its operations (VA-I4).
+pub mod extension_setup;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod perf;
@@ -310,6 +315,7 @@ pub mod vm_session_launcher;
 /// Voice endpoint pairing and the endpoint registry (VA-I1).
 pub mod voice_endpoints;
 pub mod voice_engine;
+pub mod voice_inbox_mode;
 pub mod voice_notes;
 pub mod voice_rings;
 pub mod voice_surfaces;

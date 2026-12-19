@@ -7,6 +7,7 @@ environment:
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   checkpointing | unsupported | MiniMax Code's /rewind restores files with no switch: `true` holds, `false` has no form
   compaction.threshold | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
   compaction.auto | unsupported | MiniMax Code has no automatic-compaction switch

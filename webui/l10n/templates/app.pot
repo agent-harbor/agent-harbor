@@ -26,6 +26,10 @@ msgstr ""
 msgid "Too many attempts. Try again in {$seconds} s."
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:284
+msgid "Supported third-party agents"
+msgstr ""
+
 #: webui/app/src/components/settings/CallsSettings.tsx:148
 #: webui/app/src/components/settings/CapabilityPolicySettings.tsx:407
 msgctxt "verb"
@@ -149,7 +153,7 @@ msgid "The bottleneck: machines"
 msgstr ""
 
 #. reason is the error the server or the browser reported
-#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:711
+#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:770
 msgid "Cancel failed: {$reason}"
 msgstr ""
 
@@ -825,6 +829,10 @@ msgstr ""
 msgid "Paid by"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:267
+msgid "Show or hide individual third-party agents"
+msgstr ""
+
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3238
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3304
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:4281
@@ -1278,6 +1286,10 @@ msgstr ""
 msgid "API parameters (run exactly on approval)"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:188
+msgid "Reset to Import all"
+msgstr ""
+
 #: webui/app/src/viewmodel/connector-proposal-card-vm.ts:500
 msgid "Not allowed to decide this proposal"
 msgstr ""
@@ -1327,6 +1339,10 @@ msgstr ""
 msgid "microphone capture failed"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:166
+msgid "Optional preferences applied when onboarding finishes."
+msgstr ""
+
 #: webui/app/src/lib/session-status-label.ts:21
 msgctxt "session status"
 msgid "Resuming"
@@ -1340,12 +1356,21 @@ msgstr ""
 msgid "Filter issues… Type ? for help"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:228
+msgid "Collapse third-party agents"
+msgstr ""
+
 #: webui/app/src/lib/push/push-devices.ts:356
 msgid "That device no longer accepts notifications; it was removed."
 msgstr ""
 
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1096
 msgid "Next Field"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:105
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:165
+msgid "Advanced settings"
 msgstr ""
 
 #. Placeholders: the workspace name, its id, the template id, then a summary of what applying it did.
@@ -2075,7 +2100,7 @@ msgstr ""
 msgid "Capability policy"
 msgstr ""
 
-#: webui/app/src/app.tsx:82
+#: webui/app/src/app.tsx:89
 msgid "Create and manage AI agent coding sessions"
 msgstr ""
 
@@ -2187,6 +2212,10 @@ msgstr ""
 #. A table column: CPU cores
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3885
 msgid "Cores"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:275
+msgid "Bring prior conversations from local coding agents into your workspace sidebar."
 msgstr ""
 
 #: webui/app/src/hooks/useManagerFollowup.ts:93
@@ -2547,6 +2576,10 @@ msgstr ""
 #. An Arena vote: the answer of anonymous model B is better.
 #: webui/app/src/pages/arena/ArenaPageView.tsx:70
 msgid "B is better"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:140
+msgid "Import all"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2030
@@ -2953,6 +2986,10 @@ msgstr ""
 msgid "{$first} and {$second}"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:205
+msgid "Session history"
+msgstr ""
+
 #. A history read that showed its secrets unmasked.
 #: webui/app/src/pages/data-source-audit/data-source-audit-page-vm.ts:61
 msgid "unmasked"
@@ -3020,6 +3057,10 @@ msgstr ""
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1023
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1030
 msgid "Motion"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:210
+msgid "Third-party session import settings"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1125
@@ -3176,7 +3217,7 @@ msgstr ""
 msgid "Confirm Approve & Execute"
 msgstr ""
 
-#: webui/app/src/pages/onboarding/OnboardingPageView.tsx:22
+#: webui/app/src/pages/onboarding/OnboardingPageView.tsx:26
 msgid "Onboarding"
 msgstr ""
 
@@ -3264,6 +3305,10 @@ msgstr ""
 msgid "Failed to stop session. Please try again."
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:146
+msgid "Off"
+msgstr ""
+
 #. j and k are keyboard keys and stay as they are
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:306
 msgid "Select an AREQ, or move with j and k."
@@ -3271,6 +3316,10 @@ msgstr ""
 
 #: webui/app/src/components/settings/CapabilityPolicySettings.tsx:326
 msgid "Set entry"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:229
+msgid "Expand third-party agents"
 msgstr ""
 
 #. {$saved} is a dollar amount ("$412"), {$span} a span such as "the last 7 days"
@@ -3346,6 +3395,7 @@ msgstr ""
 msgid "not reported yet"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:199
 #: webui/app/src/pages/credentials/CredentialsPageView.tsx:482
 #: webui/app/src/pages/credentials/CredentialsPageView.tsx:557
 msgid "Done"
@@ -3514,7 +3564,7 @@ msgid "finalize failed"
 msgstr ""
 
 #. reason is the error the server or the browser reported
-#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:698
+#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:757
 msgid "Stop failed: {$reason}"
 msgstr ""
 
@@ -4856,6 +4906,10 @@ msgstr ""
 msgid "Cancel session?"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:177
+msgid "Default: import sessions from all supported agents."
+msgstr ""
+
 #: webui/app/src/components/org-chart/HeartbeatTimeline.tsx:240
 msgid "Running…"
 msgstr ""
@@ -5051,6 +5105,10 @@ msgstr ""
 
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1001
 msgid "Configure your Agent Harbor preferences."
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:256
+msgid "Import existing third-party agent sessions"
 msgstr ""
 
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1521
@@ -5396,6 +5454,11 @@ msgstr ""
 
 #: webui/app/src/components/marketplace/DepartmentConnectors.tsx:160
 msgid "No credentials needed"
+msgstr ""
+
+#. Selected count out of total supported third-party agents.
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:154
+msgid "{$count} of {$total}"
 msgstr ""
 
 #: webui/app/src/pages/credentials/credentials-page-vm.ts:96

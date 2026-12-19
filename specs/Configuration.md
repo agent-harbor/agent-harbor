@@ -1227,7 +1227,9 @@ _Approved 2026-12-06 by ZK (CKS open question 1, option C: organization-scoped v
 The `org-scoped` keys (approval: pending): `repository-fetcher.enabled`,
 `repository-fetcher.exclude`, `credentials.account-limits.probe.enabled` and
 `credentials.account-limits.probe.exclude-accounts`, the daemon-wide keys
-whose work is done for one organization's repositories or accounts. Every
+whose work is done for one organization's repositories or accounts; and
+`supervision.retain-one-off-keys`, whose permit is applied to one
+organization's launch (operator decision 2026-12-18). Every
 other `host` key sets the daemon's own behaviour for the whole host (its
 pacing, its enrollment, its startup, its inbox ordering) and is not
 `org-scoped`.
@@ -2815,7 +2817,7 @@ Each key declares its scope, as the per-key scopes require (CKS-AREQ2; the
 
 ```toml
 [supervision]
-launch = false                    # ah <agent> --supervised
+launch = false                    # ah <agent> --supervised / --unsupervised; target default on Linux: true
 report-spool = false
 report-spool-max-bytes = 65536
 report-spool-dir = "/run/user/1000/ah/spool"   # default: beside the runner manifest
@@ -2829,20 +2831,20 @@ reconcile-interval = "30s"
 retain-one-off-keys = true        # hold a one-off provider key in the vault for recovery
 ```
 
-| Key                                    | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                                          |
-| -------------------------------------- | ------------------------- | ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `supervision.launch`                   | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                                |
-| `supervision.report-spool`             | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                                               |
-| `supervision.report-spool-max-bytes`   | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                                   |
-| `supervision.report-spool-dir`         | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                                |
-| `supervision.heartbeat-interval`       | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                                     |
-| `supervision.stale-after`              | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                                             |
-| `supervision.report-spool-retention`   | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                                   |
-| `supervision.recovery-max-attempts`    | integer, `3`              | `host` | none                               | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                        |
-| `supervision.recovery-backoff-initial` | duration, `5s`            | `host` | none                               | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                                         |
-| `supervision.recovery-backoff-max`     | duration, `5m`            | `host` | none                               | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                 |
-| `supervision.reconcile-interval`       | duration, `30s`           | `host` | none                               | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                                        |
-| `supervision.retain-one-off-keys`      | boolean, `true`           | `host` | none                               | The permit to hold a launch's one-off provider key in the vault for the session's recovery (Agent-Session-Supervision.md §3.1 rule 3; operator decision 2026-12-10). Off, or on a device with no vault, the launch keeps no key and warns that the session cannot recover unattended. |
+| Key                                    | Type, default                              | Scope  | Flag                                            | What it does                                                                                                                                                                                                                                                                                                                 |
+| -------------------------------------- | ------------------------------------------ | ------ | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                   | boolean, `false` (target: `true` on Linux) | `task` | `--supervised`, `--unsupervised` (`ah <agent>`) | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere. The default becomes `true` on Linux once the supervised launch carries every launcher option (below). |
+| `supervision.report-spool`             | boolean, `false`                           | `host` | runner: `--report-spool`                        | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                                                                                      |
+| `supervision.report-spool-max-bytes`   | integer, `65536`                           | `host` | runner: `--report-spool-max-bytes`              | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                                                                          |
+| `supervision.report-spool-dir`         | absolute path, unset                       | `host` | runner: `--report-spool-dir`                    | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                                                                       |
+| `supervision.heartbeat-interval`       | duration, `5s`                             | `host` | runner: `--heartbeat-interval`                  | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                                                                            |
+| `supervision.stale-after`              | duration, three intervals                  | `host` | none                                            | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                                                                                    |
+| `supervision.report-spool-retention`   | duration, `7d`                             | `host` | none                                            | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                                                                          |
+| `supervision.recovery-max-attempts`    | integer, `3`                               | `host` | none                                            | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                               |
+| `supervision.recovery-backoff-initial` | duration, `5s`                             | `host` | none                                            | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                                                                                |
+| `supervision.recovery-backoff-max`     | duration, `5m`                             | `host` | none                                            | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                        |
+| `supervision.reconcile-interval`       | duration, `30s`                            | `host` | none                                            | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                                                                               |
+| `supervision.retain-one-off-keys`      | boolean, `true`                            | `host` | none                                            | The permit to hold a launch's one-off provider key in the vault for the session's recovery (Agent-Session-Supervision.md §3.1 rule 3; operator decision 2026-12-10). Off, or on a device with no vault, the launch keeps no key and warns that the session cannot recover unattended.                                        |
 
 The `host` keys are read by the daemon, once, when it starts, from the host's
 own layers (system, managed and user files), never a workspace, repository or
@@ -2865,13 +2867,34 @@ launch that carries a one-off key. An administrator switches retention off
 for the host by pinning the key `false` in the system or managed file
 (`enforced = ["supervision.retain-one-off-keys"]`,
 [Non-overridable pins](#non-overridable-pins-generalized)); a user value
-cannot then turn it back on. _Operator decision 2026-12-10 (boolean, default
-on, admin-pinnable); the `host` scope, no flag and no environment variable
-follow this section's rule for `host` keys (pending the operator's review)._
+cannot then turn it back on. The key is `org-scoped`
+([Organization-scoped values](#organization-scoped-values)): a launch uses
+the value of its task's organization (and team), so an organization can
+switch retention off for its own launches on a shared daemon or a hosted
+server, and its scoped value never relaxes the host's pin. _Operator decision
+2026-12-10 (boolean, default on, admin-pinnable); the `host` scope, no flag
+and no environment variable follow this section's rule for `host` keys
+(pending the operator's review). Operator decision 2026-12-18:
+`org-scoped`._
 
 `supervision.launch` is `task`-scoped: a workspace may turn it on for its
 own launches. It changes how a launch is started, not what it may do: the
 supervised launch runs under the same admission as `POST /api/v1/tasks`.
+
+_Operator decisions 2026-12-10._ The target default of `supervision.launch`
+is `true` on Linux, so `ah <agent>` is supervised unless the launch opts out.
+The default stays `false` until the supervised launch carries every launcher
+option and runs the session as an interactive PTY session; until an option is
+carried, a supervised launch that sets it is refused, never run unmanaged
+([Agent-Session-Supervision.md § 3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+"Supervised by default"). Off Linux, a launch the key turns on stays refused
+until M4m and M4w.
+_Operator decision 2026-12-19 (a manager decision of 2026-12-10, now
+operator-approved):_ `--unsupervised` turns the key off for one launch, as
+`--supervised` turns it on; `--no-record` and the passthrough modes are never
+supervised, whatever the key says. _Operator decision 2026-12-19:_ a launch
+that gives `--supervised` with `--unsupervised`, or with an explicit unmanaged
+mode, is refused before anything starts, naming both flags.
 
 The section is not in the configuration schema's root (like `[daemon]` and
 `[network]`), so its readers validate it: `ah_session_supervision::runner_settings`
@@ -3869,16 +3892,31 @@ per organization, not per workspace. It is a top-level table, and not `[fleet.ba
 `fleet` is the `[[fleet]]` array of tables
 (decided 2026-11-27, agent-upgrades).
 
-| Key                                  | Type   | Default | Purpose                                                                                    |
-| ------------------------------------ | ------ | ------- | ------------------------------------------------------------------------------------------ |
-| `fleet-balance.burn-prior.five-hour` | number | `0.10`  | Prior window fraction one session uses per hour of a 5-hour window, until burn is measured |
-| `fleet-balance.burn-prior.weekly`    | number | `0.02`  | The same for a weekly window                                                               |
+| Key                                                 | Type   | Default              | Purpose                                                                                    |
+| --------------------------------------------------- | ------ | -------------------- | ------------------------------------------------------------------------------------------ |
+| `fleet-balance.burn-prior.five-hour`                | number | `0.10`               | Prior window fraction one session uses per hour of a 5-hour window, until burn is measured |
+| `fleet-balance.burn-prior.weekly`                   | number | `0.02`               | The same for a weekly window                                                               |
+| `fleet-balance.remedies.<category>.<name>.autonomy` | string | the action's default | `recommend`, `prepare` or `execute`, at most the action's highest level                    |
 
 A value that is not a positive number is reported, naming its key, and the
 default applies. Other window kinds have no prior, and an account whose only
 windows are of those kinds counts as `unknown`. The other `fleet.balance.*` keys
 the Fleet Balance specs name move here as they are wired
 (`issues/2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org`).
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ `fleet-balance.remedies.<category>.<name>.autonomy` is the
+spec's `fleet.balance.remedies.<action>.autonomy`
+([Fleet-Balance/Remedies.md → Autonomy](Fleet-Balance/Remedies.md#autonomy)),
+for example `[fleet-balance.remedies.backlog.hunt] autonomy = "execute"`.
+An action runs at its configured level, else its default level, else its
+highest. A level above the action's highest is reported as an error, naming
+its key, when the configuration is loaded and by
+[`ah health`](CLI/repo.md#ah-health); the action's default level applies and
+the rest of the configuration loads, as for the burn priors. An action name
+that matches no action is an unknown key of the section: like any other
+unknown key there, it fails the schema validation of the whole
+configuration load.
 
 ### `[remote]` Section
 
@@ -4520,6 +4558,14 @@ behaviour is
 daemon from the host's own layers. The generic loader does not apply the
 floor; `ah_config_types::semantic_index::resolve_semantic_index` does, and is
 the section's only reader.
+
+`db-path` from a repository's own layers (the untrusted tier) must name a file
+inside the repository's state directory `.ah/`, by a relative path that stays
+there once `.` and `..` are resolved and whose names hold no `:` (a drive or a
+stream on Windows); any other value is ignored and reported,
+and a lower layer's value or the default stands. A trusted scope's value is
+used as written. See
+[Semantic-Index.md § Configuration](Semantic-Index.md#configuration).
 
 ### `[telemetry]` Section
 

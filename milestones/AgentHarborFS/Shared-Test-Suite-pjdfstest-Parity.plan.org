@@ -451,6 +451,20 @@
 *** Key Source Files
     - crates/agentharborfs-test-helper/src/special.rs - Test implementations
 
+** LEGACY-M8: FUSE integration legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../../docs/archive/milestone-status/AgentHarborFS/FUSE.md][FUSE integration historical record]].
+
+*** Deliverables
+    - [ ] The November 2025 harness rerun is historical evidence for F1–F5 and F7–F10. Retain F6 performance, unresolved FUSE packaging, mount/control-plane and integration acceptance, and the residual F8 copy-file-range item. The shared suite owns overlapping conformance testing.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * References
 
   - [[https://github.com/pjd/pjdfstest][pjdfstest GitHub repository]] — 237 test files across 17 categories

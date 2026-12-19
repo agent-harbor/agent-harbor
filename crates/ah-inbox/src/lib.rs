@@ -15,6 +15,10 @@
 //!
 //! The order:
 //!
+//! 0. **Live blocking questions first.** A question a running agent is
+//!    blocked on now ([`InboxCandidate::live_blocking`]) comes before every
+//!    other item, whatever its level: answering it unblocks a running agent,
+//!    and with it the notifications that agent would deliver.
 //! 1. **Effective priority.** The session's level, raised one step (never to
 //!    `urgent`) for an item whose agent is stopped while it is **boosted**:
 //!    its cache is warm with a stake at or above the threshold

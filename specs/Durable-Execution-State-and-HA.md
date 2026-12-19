@@ -465,7 +465,7 @@ a lease for it, in any state**, decided afresh each pass: a lease a launch
 writes after startup brings it in on the next pass, and it stays in from then
 on. Until then the reconciler skips it quietly instead of polling an endpoint
 nobody configured and warning every pass on a host that runs no Nomad (issue
-[2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
+`2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled`, closed by c99775cef9 after the fix 7eaaf1a4f7).
 Terminal leases count because a terminal lease does not prove its resource is
 gone: a provider can bring a job up after its create was settled `failed`,
 and only the inventory finds it. What the gate
@@ -1134,6 +1134,25 @@ generation, lease_deadline)`: written when the stream opens, replacing the
   the presence row over: a daemon's at once, by its newer generation; an
   executor's when the dead replica's gateway lease expires (axis 2). A
   request in flight on the dead replica fails, and its client retries it.
+- **Who reaches the presence, route and pre-warm rows.** On a hosted
+  database, `daemon_channels`, `executor_session_routes` and
+  `prewarm_claims` (the predictive pre-warmer's claims) are class N
+  relations of
+  [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#classes): the
+  request login has no access to them. Multi-replica mode runs only on a
+  single-owner hub (its PostgreSQL in single-owner mode), whose one owner
+  reaches them, so no hosted serving path uses them. Accordingly the
+  session's end deletes its route row in the same transaction only on a
+  single-owner hub (or its SQLite file). _Decided 2026-12-18 (audit-mgr,
+  SEC-890)._
+- **☐ Requirement: hosted multi-replica HA needs its own login.**
+  Multi-replica HA must not ship on a hosted database without a dedicated,
+  least-privilege coordination login, separate from the request login and
+  holding only what the presence, route, pre-warm and replica-registry
+  stores need. Route cleanup must go through that login too: the session's
+  end deletes its route row through it in the same transaction, or a
+  reconciler sweep removes the rows of ended sessions. The design is open.
+  _Decided 2026-12-18 (audit-mgr, SEC-890)._
 
 ```sql
 CREATE TABLE server_nodes (             -- replica registry + liveness

@@ -1186,6 +1186,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
         SessionEvent::SessionSupervision(_) => "session_supervision",
+        SessionEvent::AntiHalting(_) => "anti_halting",
     }
 }
 
@@ -2134,8 +2135,7 @@ fn rest_provider_credential_transport(
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => RestProviderCredentialTransport::CompatibilityArgv,
+        | AgentSoftware::CloudCursor => RestProviderCredentialTransport::CompatibilityArgv,
     }
 }
 

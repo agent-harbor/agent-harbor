@@ -276,8 +276,7 @@ pub fn native_tool(agent: AgentSoftware, tool: &str) -> ToolMapping {
         AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => {
+        | AgentSoftware::CloudCursor => {
             Unnamed("this launcher does not run a local agent whose tools Agent Harbor configures")
         }
     }

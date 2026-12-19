@@ -162,7 +162,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)",
+    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|hub_ha_tables_request_login_pg|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)",
 ];
 /// Platform selectors that must appear in the ROOT config as well as the
 /// platform one, because the package is reachable from the parent's cargo graph
@@ -336,6 +336,14 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-rest-server",
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
+    PgcryptoMutationTarget {
+        // SEC-890: the hub HA tables under the request login. Its one fixture
+        // prepares a database with `run_migration`.
+        source: "crates/ah-rest-server/tests/hub_ha_tables_request_login_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hub_ha_tables_request_login_pg"],
+        nextest_target: "ah-rest-server::hub_ha_tables_request_login_pg",
     },
     // The Manager's PostgreSQL hub (`#[path]`-included, so it has no target of
     // its own) prepares its database with `PgNames::with_suffix` and the

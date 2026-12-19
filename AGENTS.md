@@ -227,7 +227,40 @@ and no workspace lint).
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it
   is gated like any unregistered push).
 
-  **Reviewed sha** (☐ Proposed (2026-12-11; audit-mgr #491/#492/#493);
+  **Bind before register** (the unbound landing of 2026-12-12: a pushed, unbound
+  tip registered in the transition landed unreviewed at once). `register`
+  reads the branch's tip on the remote (`--checkout <dir>`, default the
+  current directory; `--remote <name>`, default `origin`) and refuses it,
+  whatever the queue's review mode, unless a review binds exactly that tip
+  (and its reviewer is none of the new session, manager and registrant); a
+  branch not on the remote is refused too. So: push work in progress to an
+  unregistered `<b>-wip`; push `<b>` when it is ready; have it reviewed with
+  `python3 scripts/land_queue.py review --branch <b> --sha <tip> --reviewer <handle>`,
+  which for an unregistered branch writes a "pending" record (bound, not
+  registered; never landed); then `register`, which keeps that binding.
+  `register --allow-unbound` registers anyway: it is logged and recorded
+  (`registered_unbound_by`/`_at`/`_tip`), and `land-status` shows it. A
+  binding by the new session, manager or registrant binds nothing, even
+  then; it stays only as a kept guard.
+  A review of a closed or expired branch by its own session, manager or
+  registrant is refused, and a review never erases an earlier binding (it
+  becomes the kept guard). The queue enforces this too, from a cutoff the
+  operator chooses (a deploy choice): with
+  `run --enforce-unbound-since <UTC time>` (or `all`), an unbound
+  registration written since then lands
+  only when registered with `--allow-unbound`, and only at the recorded tip;
+  any other tip waits for a review (`land-status` shows the cutoff). Older
+  registrations land as before; without the flag nothing is enforced by the
+  queue. A binding by the registration's own principals counts as none
+  there. Rollout: deploy on bare-004 together with this landing;
+  `scripts/land-queue.service` passes
+  `--enforce-unbound-since 2026-12-15T05:00:00Z`, and the template unit
+  (`land-queue@.service`) takes it in `LAND_QUEUE_FLAGS`. Existing unbound
+  registrations that must stop are bound or expired first. When
+  `--no-require-review` is removed from the unit (due 2027-01-08),
+  everything is enforced; `run` warns if it is still given then.
+
+  **Reviewed sha** (☐ Proposed (2026-12-11; SEC-491, SEC-492, SEC-493);
   [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md), "The landing
   queue's trust boundary"). The queue lands a registered branch only at the
   commit a reviewer bound, before the review expires (24 h by default, 72 h
@@ -390,7 +423,7 @@ When you are facing issues with a dependency, make sure to study its implementat
 - On failure: the test runner prints the path and file size of the relevant log(s) so developers (or agents) can open them directly without flooding the console or context.
 - Rationale: preserves context-budget for AI tools by avoiding large inline logs, while retaining full fidelity in files.
 - Every bug/regression/issue fix MUST ship with at least one automated regression test in the same change.
-- NEVER cheat with the tested assertions in order to satisfy a specified Verification requirement (e.g. one from a .status.md file)
+- NEVER cheat with the tested assertions in order to satisfy a specified Verification requirement (e.g. one from an Org milestone plan)
 - ALWAYS prefer creating automated tests instead of managing multiple client and server processes interactively.
 
 ## Writing git commit messages

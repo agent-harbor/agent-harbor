@@ -2587,6 +2587,18 @@ impl RestClient {
         self.patch(&url, &request).await
     }
 
+    /// Append one notification to a session's channel, without a turn
+    /// (`POST /api/v1/sessions/{id}/notifications`,
+    /// `specs/Agent-Notification-Channel.md` ANC-AREQ8).
+    pub async fn notify_session(
+        &self,
+        session_id: &str,
+        request: &SessionNotificationRequest,
+    ) -> RestClientResult<SessionNotificationResponse> {
+        let url = format!("/api/v1/sessions/{}/notifications", session_id);
+        self.post(&url, request).await
+    }
+
     /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
     /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
     /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
@@ -2689,6 +2701,31 @@ impl RestClient {
         request: &SessionPromptRequest,
     ) -> RestClientResult<SessionPromptResponse> {
         let url = format!("/api/v1/sessions/{}/prompt", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Answer the question `session_id` holds under `request_id`
+    /// (`POST /api/v1/sessions/{id}/feedback/{request}/respond`): the server's
+    /// answer body, `accepted: true`, or `accepted: false` with its `reason`
+    /// and `message`.
+    pub async fn respond_to_session_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> RestClientResult<serde_json::Value> {
+        // Each id one path segment, escaped as the URL parser escapes a
+        // segment (a request id is a producer's label).
+        let segment = |id: &str| {
+            url::form_urlencoded::byte_serialize(id.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        };
+        let url = format!(
+            "/api/v1/sessions/{}/feedback/{}/respond",
+            segment(session_id),
+            segment(request_id)
+        );
         self.post(&url, request).await
     }
 

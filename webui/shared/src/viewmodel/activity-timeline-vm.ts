@@ -91,7 +91,8 @@ export type ActivityCardType =
   | 'delegation'
   | 'orchestration'
   | 'llm-request'
-  | 'agent-question';
+  | 'agent-question'
+  | 'anti-halting';
 
 /**
  * Represents a single activity card in the timeline.
