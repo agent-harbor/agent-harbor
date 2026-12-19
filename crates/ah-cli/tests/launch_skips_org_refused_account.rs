@@ -31,6 +31,10 @@
 //! so the capture wrapper records no limits: the refusal must be recorded
 //! all the same.
 //!
+//! The first launch of each test is one-shot (`-p`), so the refusal it
+//! meets moves it to the other account within the launch (rule 6), as a
+//! limit met at start does.
+//!
 //! [`a_routine_launch_names_the_account_it_starts_on`] launches on a host
 //! with one stored account: a routine choice, which must still print the
 //! one line naming the account, so a pane says which account it runs on.
@@ -117,12 +121,22 @@ async fn a_launch_never_starts_again_on_an_account_its_organization_refused() {
     .await;
 
     // The first launch starts on the most recently used account, as nothing
-    // is known against it yet, and says so; the agent meets the refusal.
+    // is known against it yet, and says so; the agent meets the refusal, and
+    // the one-shot launch is made again on the other account (rule 6).
     let first = host.launch(None).await;
     assert_eq!(
         first.statuses(),
-        vec![json!(403)],
-        "the first launch met the refusal: {}",
+        vec![json!(403), json!(200)],
+        "the first launch met the refusal, then started again on the other account: {}",
+        host.diagnostics(&first)
+    );
+    assert!(first.status.success(), "{}", host.diagnostics(&first));
+    assert!(
+        first.shown.contains(&format!(
+            "account '{REFUSED_ACCOUNT}': its organization refuses the agent's subscription \
+             login; starting again on the next account"
+        )),
+        "the launch said why it started again: {}",
         host.diagnostics(&first)
     );
     assert!(
@@ -176,10 +190,10 @@ async fn a_launch_never_starts_again_on_an_account_its_organization_refused() {
     assert_eq!(
         host.provider.state.inference_calls(),
         BTreeMap::from([
-            (FREE_ACCOUNT.to_string(), 1),
+            (FREE_ACCOUNT.to_string(), 2),
             (REFUSED_ACCOUNT.to_string(), 1),
         ]),
-        "{}",
+        "the refused account was tried once in all: {}",
         host.diagnostics(&second)
     );
     assert!(
@@ -214,7 +228,7 @@ async fn a_launch_that_records_no_limits_still_records_the_refusal() {
     let first = host.launch(None).await;
     assert_eq!(
         first.statuses(),
-        vec![json!(403)],
+        vec![json!(403), json!(200)],
         "{}",
         host.diagnostics(&first)
     );
@@ -249,7 +263,7 @@ async fn a_launch_pinned_to_an_account_its_organization_refused_stops_and_says_w
     let first = host.launch(None).await;
     assert_eq!(
         first.statuses(),
-        vec![json!(403)],
+        vec![json!(403), json!(200)],
         "{}",
         host.diagnostics(&first)
     );
@@ -272,7 +286,10 @@ async fn a_launch_pinned_to_an_account_its_organization_refused_stops_and_says_w
     );
     assert_eq!(
         host.provider.state.inference_calls(),
-        BTreeMap::from([(REFUSED_ACCOUNT.to_string(), 1)]),
+        BTreeMap::from([
+            (FREE_ACCOUNT.to_string(), 1),
+            (REFUSED_ACCOUNT.to_string(), 1),
+        ]),
         "the pinned launch sent nothing: {}",
         host.diagnostics(&pinned)
     );
