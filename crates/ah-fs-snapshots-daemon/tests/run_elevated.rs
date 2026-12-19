@@ -416,3 +416,226 @@ async fn test_daemon_rejects_argv_swap_for_valid_decision_token() {
 
     daemon.abort();
 }
+
+/// Audit SEC-720, end to end: a child spawned for one request never holds a
+/// descriptor another request passed to the daemon.
+///
+/// PROBABILISTIC: this can only fail when request B's child is forked while
+/// the daemon holds request A's received descriptors (from A's `recvmsg`
+/// until A's handler returns), so it runs `ROUNDS` A/B pairs at once, each
+/// pair released together. A pass on unfixed code is possible; the
+/// deterministic proofs are `contain_fd_received_descriptor_is_close_on_exec`,
+/// `contain_fd_duplicate_for_child_is_close_on_exec` (src/server.rs) and
+/// `contain_fd_the_elevated_child_holds_nothing_beyond_its_stdio`
+/// (tests/elevation_authority.rs).
+///
+/// Request A passes three descriptors of a file named `A-secret` as its
+/// stdio (stdio_mode 1); its child stays alive, blocked reading a FIFO this
+/// test holds open, until every B has finished. Request B, on another
+/// connection, runs a child that checks each of its open descriptors
+/// against `A-secret` with the `test` builtin's `-ef`. Both use only
+/// `/bin/sh` builtins: the children's fixed PATH lacks coreutils on NixOS.
+/// The daemon runs in this process, whose own copies of `A-secret` and of
+/// the FIFO are close-on-exec (std opens files that way), so only the
+/// daemon's copies could reach B's child.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn contain_fd_a_concurrent_request_never_sees_another_requests_descriptors() {
+    use std::os::unix::ffi::OsStrExt;
+
+    const ROUNDS: usize = 20;
+
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/ah-fs-snapshots-daemon");
+    std::fs::create_dir_all(&log_dir).expect("create test log dir");
+    let log_path = log_dir.join(format!(
+        "contain_fd_concurrent_requests_{}.log",
+        std::process::id()
+    ));
+    let socket_path = tmp.path().join("daemon.sock");
+    let state = test_state(tmp.path());
+    let daemon = spawn_daemon(socket_path.clone(), state).await;
+    for _ in 0..100 {
+        if socket_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let secret = tmp.path().join("A-secret");
+    std::fs::write(&secret, b"request A's descriptor").expect("write A-secret");
+    // A's children block reading this FIFO until the test closes `hold`, the
+    // only writer, after the B checks are done.
+    let fifo = tmp.path().join("a-hold");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
+    // SAFETY: mkfifo(3) on a NUL-terminated path in a fresh temp directory.
+    let made = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+    assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+    // Opening a FIFO read-write does not wait for a peer on Linux.
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("hold the FIFO open");
+    let started = tmp.path().join("a-started");
+
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let client = DaemonClient::with_socket_path(&socket_path);
+
+    fn quote(path: &std::path::Path) -> String {
+        shlex::try_quote(path.to_str().expect("UTF-8 temp path"))
+            .expect("quotable temp path")
+            .into_owned()
+    }
+    fn shell(script: &str) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let argv = ["/bin/sh", "-c", script];
+        let canonical = shlex::try_join(argv).expect("canonical command").into_bytes();
+        (
+            argv.iter().map(|part| part.as_bytes().to_vec()).collect(),
+            canonical,
+        )
+    }
+
+    // A: record that it runs, then block until the test closes the FIFO.
+    let a_script = format!(
+        "{{ echo STARTED >> {started}; read -r line; }} < {fifo}",
+        started = quote(&started),
+        fifo = quote(&fifo),
+    );
+    let mut runs = Vec::new();
+    let mut outputs = Vec::new();
+    for round in 0..ROUNDS {
+        let out = tmp.path().join(format!("b-fds-{round}"));
+        outputs.push(out.clone());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        // B: report every descriptor that is the same file as A-secret, and
+        // its own stdout as the control.
+        let b_script = format!(
+            "{{ for f in /proc/self/fd/*; do [ \"$f\" -ef {secret} ] && echo \"LEAK $f\"; done; \
+             [ /proc/self/fd/1 -ef {out} ] && echo SELF; echo DONE; }} > {out}",
+            secret = quote(&secret),
+            out = quote(&out),
+        );
+        let requests = [
+            (
+                format!("tok-a-{round}"),
+                shell(&a_script),
+                Some(secret.clone()),
+            ),
+            (format!("tok-b-{round}"), shell(&b_script), None),
+        ];
+        for (token, (argv, canonical), passed) in requests {
+            let client = client.clone();
+            let barrier = barrier.clone();
+            runs.push(tokio::task::spawn_blocking(move || {
+                let registered = client
+                    .register_decision_token(DecisionTokenRegistration {
+                        decision_token: token.clone().into_bytes(),
+                        canonical_command: canonical.clone(),
+                        run_as_uid: uid,
+                        run_as_gid: gid,
+                    })
+                    .map(|_| ())
+                    .map_err(|err| format!("register {token}: {err:?}"));
+                let files: Vec<std::fs::File> = match &passed {
+                    Some(path) => {
+                        (0..3).map(|_| std::fs::File::open(path).expect("open A-secret")).collect()
+                    }
+                    None => Vec::new(),
+                };
+                let fds: Vec<i32> = files.iter().map(|file| file.as_raw_fd()).collect();
+                let request = RunElevatedRequest {
+                    argv,
+                    env: vec![(b"PATH".to_vec(), b"/usr/bin:/bin".to_vec())],
+                    workdir: b"/".to_vec(),
+                    run_as_uid: uid,
+                    run_as_gid: gid,
+                    decision_token: token.clone().into_bytes(),
+                    canonical_command: canonical,
+                    stdio_mode: if passed.is_some() { 1 } else { 0 },
+                    fd_count: fds.len() as u8,
+                    session_socket: vec![],
+                };
+                // Both sides reach the barrier even when one failed, so
+                // neither waits forever for the other.
+                barrier.wait();
+                registered?;
+                let result = client.run_elevated_with_fds(request, &fds);
+                drop(files);
+                result.map(|_| ()).map_err(|err| format!("run {token}: {err:?}"))
+            }));
+        }
+    }
+
+    let mut failures = Vec::new();
+    for run in runs {
+        if let Err(err) = run.await.expect("join request") {
+            failures.push(err);
+        }
+    }
+    let mut listings = Vec::new();
+    for out in &outputs {
+        let mut text = None;
+        for _ in 0..500 {
+            if let Ok(current) = std::fs::read_to_string(out) {
+                if current.lines().any(|line| line == "DONE") {
+                    text = Some(current);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        listings.push((out.clone(), text));
+    }
+    // Release A's children only once each has opened the FIFO: one that
+    // opened it after the last writer closed would block for good.
+    let mut a_started = 0;
+    for _ in 0..500 {
+        a_started = std::fs::read_to_string(&started)
+            .map(|text| text.lines().filter(|line| *line == "STARTED").count())
+            .unwrap_or(0);
+        if a_started >= ROUNDS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(hold);
+    std::fs::write(
+        &log_path,
+        format!("failures: {failures:?}\na_started: {a_started}\nlistings: {listings:#?}\n"),
+    )
+    .ok();
+    daemon.abort();
+
+    assert!(
+        failures.is_empty(),
+        "requests failed: {failures:?} (log {})",
+        log_path.display()
+    );
+    assert_eq!(
+        a_started,
+        ROUNDS,
+        "not every request A child ran (log {})",
+        log_path.display()
+    );
+    for (out, text) in &listings {
+        let text = text.as_deref().unwrap_or_else(|| {
+            panic!(
+                "request B's child did not finish {} (log {})",
+                out.display(),
+                log_path.display()
+            )
+        });
+        assert!(
+            text.lines().any(|line| line == "SELF"),
+            "the -ef check did not recognise the child's own stdout, so it proves nothing:\n{text}"
+        );
+        assert!(
+            !text.lines().any(|line| line.starts_with("LEAK ")),
+            "request B's child inherited request A's descriptor:\n{text} (log {})",
+            log_path.display()
+        );
+    }
+}

@@ -701,6 +701,195 @@ class CommitHookTests(HookTestCase):
         self.assertEqual(result.returncode, 0, self.log.hint())
 
 
+def install_pre_commit_hook(hooks_dir: Path, script: str) -> None:
+    """A plain git `pre-commit` hook (no prek), so a test controls exactly
+    which directory the gate runs in and what environment it inherits."""
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook = hooks_dir / "pre-commit"
+    hook.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+
+class InheritedRepositoryEnvironmentTests(HookTestCase):
+    """The commit gate reads ROOT's own index, whatever repository the
+    environment it inherited names (`git_env` in the hook).
+
+    Git exports `GIT_INDEX_FILE` (and, from a checkout whose `.git` is a file,
+    `GIT_DIR`) to a `pre-commit` hook. prek in workspace mode runs a nested
+    project's hooks with `cwd` in that project and the parent's environment
+    inherited, which is how platform's copy of this gate (a wrapper that
+    re-roots this module) came to read the PARENT's index on 2026-12-15:
+    every agent-harbor commit failed with `.git/index: index file open
+    failed: Not a directory`, or, under `--only`, with every platform
+    migration reported deleted. The other half of the contract is that an
+    index ROOT's own commit hands the hook is still the one checked: for
+    `git commit --only` it is a temporary index holding exactly what is
+    committed, and the real index does not; so is an index the committer
+    placed outside the git directory (`GIT_INDEX_FILE=<file> git commit`).
+
+    No mocks: real repositories, real git, and for the end-to-end cases a
+    real `git commit` running a real `pre-commit` hook.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = Fixture(self.tmp / "repo", self.log)
+        self.repo.add_migration(20260922000001, "widgets", "CREATE TABLE widgets (id TEXT);\n")
+        self.repo.commit("widgets")
+        self.repo.git("update-ref", "refs/remotes/origin/dev", "HEAD")
+        self.frozen = migration_path(SQLITE_ROOT, 20260922000001, "widgets", "up")
+
+    def other_repository(self) -> Path:
+        """A repository with a committed index that holds none of the
+        fixture's migrations: read in place of ROOT's index, it makes every
+        frozen file look deleted."""
+        other = self.tmp / "other"
+        other.mkdir()
+        for args in (("init", "-q"), ("commit", "-q", "--allow-empty", "-m", "other")):
+            result = subprocess.run(["git", *args], cwd=other, capture_output=True, text=True, env=fixture_env(), timeout=120)
+            self.log.command(["git", *args], result)
+            self.assertEqual(result.returncode, 0, self.log.hint())
+        (other / "unrelated.txt").write_text("x\n", encoding="utf-8")
+        result = subprocess.run(["git", "add", "unrelated.txt"], cwd=other, capture_output=True, text=True, env=fixture_env(), timeout=120)
+        self.log.command(["git", "add", "unrelated.txt"], result)
+        self.assertEqual(result.returncode, 0, self.log.hint())
+        return other
+
+    def separate_git_dir(self) -> Path:
+        """Move the fixture's git directory out of the work tree, leaving a
+        `.git` FILE, as in a submodule or a linked worktree."""
+        git_dir = self.tmp / "repo-git-dir"
+        self.repo.git("init", "-q", "--separate-git-dir", str(git_dir))
+        self.assertTrue((self.repo.path / ".git").is_file(), self.log.hint())
+        return git_dir
+
+    def test_an_inherited_index_of_another_repository_is_ignored(self) -> None:
+        other = self.other_repository()
+        # ROOT's index is clean: read from it, nothing is refused.
+        self.assertAccepted(self.repo.run_hook(GIT_INDEX_FILE=str(other / ".git" / "index")))
+        # With GIT_DIR too (a parent that is a linked worktree or a submodule
+        # exports both), the gate still checks ROOT's repository: a frozen
+        # deletion staged in ROOT is refused, which it would not be if the
+        # foreign repository (no `origin/dev`, so no freeze set) were read.
+        self.repo.git("rm", "-q", "--cached", self.frozen)
+        self.assertRefused(
+            self.repo.run_hook(GIT_DIR=str(other / ".git"), GIT_INDEX_FILE=str(other / ".git" / "index")),
+            f"deleted  {self.frozen}",
+        )
+
+    def test_a_relative_inherited_index_meant_for_another_top_level_is_ignored(self) -> None:
+        # The parent's plain commit exports `.git/index`, relative to ITS top
+        # level; in a checkout whose `.git` is a file it names nothing.
+        self.separate_git_dir()
+        self.assertAccepted(self.repo.run_hook(GIT_INDEX_FILE=".git/index"))
+        # A parent committing from its own relative index outside its git
+        # directory (`GIT_INDEX_FILE=custom-index git commit`): the path
+        # names no file in ROOT, and git writes the index before any hook
+        # runs, so it cannot be ROOT's. Read, it would be an empty index.
+        self.assertFalse((self.repo.path / "custom-index").exists(), self.log.hint())
+        self.assertAccepted(self.repo.run_hook(GIT_INDEX_FILE="custom-index"))
+
+    def test_roots_own_temporary_index_is_honoured(self) -> None:
+        """The `--only` case without git: a deletion staged ONLY in a
+        temporary index inside ROOT's git directory (where `git commit
+        --only` puts `next-index-<pid>.lock`) is refused, while the real
+        index is clean."""
+        for git_dir in (self.repo.path / ".git", None):
+            with self.subTest(git_dir="in the work tree" if git_dir else "separate"):
+                if git_dir is None:
+                    git_dir = self.separate_git_dir()
+                temporary = git_dir / "next-index-4242.lock"
+                shutil.copyfile(git_dir / "index", temporary)
+                self.repo.git("rm", "-q", "--cached", self.frozen, env=fixture_env(GIT_INDEX_FILE=str(temporary)))
+                self.assertAccepted(self.repo.run_hook())
+                self.assertRefused(self.repo.run_hook(GIT_INDEX_FILE=str(temporary)), f"deleted  {self.frozen}")
+                temporary.unlink()
+
+    def test_a_commit_only_in_root_checks_the_index_git_hands_the_hook(self) -> None:
+        """End to end: `git commit --only -- <frozen file>` after deleting it
+        from the work tree. The hook sees git's temporary index, which holds
+        the deletion; the real index on disk still holds the file."""
+        install_pre_commit_hook(
+            self.repo.path / ".git" / "hooks", f'exec "{sys.executable}" {HOOK_COPY}'
+        )
+        self.repo.remove(self.frozen)
+        result = self.repo.git("commit", "-q", "-m", "drop frozen", "--only", "--", self.frozen, check=False)
+        self.assertNotEqual(result.returncode, 0, f"the deletion was committed; {self.log.hint()}")
+        self.assertIn(f"deleted  {self.frozen}", result.stderr, self.log.hint())
+
+    def test_a_commit_from_an_index_placed_outside_the_git_directory_is_checked(self) -> None:
+        """End to end: `GIT_INDEX_FILE=<file> git commit`, with the file
+        outside every git directory. Git commits from that index (and, for
+        `-a`, from `<file>.lock` beside it), so it is the one the gate must
+        read; the real index on disk is clean and would pass the deletion."""
+        install_pre_commit_hook(
+            self.repo.path / ".git" / "hooks", f'exec "{sys.executable}" {HOOK_COPY}'
+        )
+        custom = self.tmp / "custom-index"
+        shutil.copyfile(self.repo.path / ".git" / "index", custom)
+        staged = fixture_env(GIT_INDEX_FILE=str(custom))
+        self.repo.git("rm", "-q", "--cached", self.frozen, env=staged)
+        result = self.repo.git("commit", "-q", "-m", "drop frozen", check=False, env=staged)
+        self.assertNotEqual(result.returncode, 0, f"the deletion was committed; {self.log.hint()}")
+        self.assertIn(f"deleted  {self.frozen}", result.stderr, self.log.hint())
+        # `-a` from a fresh copy: git hands the hook `<custom>.lock`.
+        shutil.copyfile(self.repo.path / ".git" / "index", custom)
+        self.repo.remove(self.frozen)
+        result = self.repo.git("commit", "-q", "-a", "-m", "drop frozen", check=False, env=staged)
+        self.assertNotEqual(result.returncode, 0, f"the -a deletion was committed; {self.log.hint()}")
+        self.assertIn(f"deleted  {self.frozen}", result.stderr, self.log.hint())
+        self.assertEqual(self.repo.rev("HEAD"), self.repo.rev("refs/remotes/origin/dev"), self.log.hint())
+
+    def test_a_foreign_index_outside_every_git_directory_is_refused_not_passed(self) -> None:
+        """The cost of honouring such an index when it is NOT ROOT's (a
+        parent committing from one, read by a nested gate): none of ROOT's
+        migrations are in it, so the gate refuses loudly. It must never be
+        silently swapped for the real index."""
+        other = self.other_repository()
+        outside = self.tmp / "outside-index"
+        shutil.copyfile(other / ".git" / "index", outside)
+        self.assertRefused(self.repo.run_hook(GIT_INDEX_FILE=str(outside)), f"deleted  {self.frozen}")
+
+    def test_a_nested_checkouts_gate_reads_its_own_index_during_a_parent_commit(self) -> None:
+        """End to end, the platform layout: the fixture is a nested checkout
+        (a `.git` file into the parent's `.git/modules/`), and the parent's
+        `pre-commit` hook runs the nested checkout's gate from inside it with
+        the parent's environment, as prek's workspace mode does. A plain
+        commit (relative `.git/index`) and a `--only` commit (absolute
+        `next-index-<pid>.lock` in the parent) must both pass."""
+        parent = self.tmp / "parent"
+        parent.mkdir()
+        result = subprocess.run(["git", "init", "-q"], cwd=parent, capture_output=True, text=True, env=fixture_env(), timeout=120)
+        self.log.command(["git", "init", "-q"], result)
+        self.assertEqual(result.returncode, 0, self.log.hint())
+        nested = parent / "nested"
+        self.repo.path.rename(nested)
+        self.repo.path = nested
+        (parent / ".git" / "modules").mkdir()
+        self.repo.git("init", "-q", "--separate-git-dir", str(parent / ".git" / "modules" / "nested"))
+        install_pre_commit_hook(parent / ".git" / "hooks", f'cd nested && exec "{sys.executable}" {HOOK_COPY}')
+
+        def parent_git(*args: str) -> subprocess.CompletedProcess[str]:
+            result = subprocess.run(["git", *args], cwd=parent, capture_output=True, text=True, env=fixture_env(), timeout=120)
+            self.log.command(["git", *args], result)
+            return result
+
+        (parent / "README.md").write_text("parent\n", encoding="utf-8")
+        self.assertEqual(parent_git("add", "README.md", "nested").returncode, 0, self.log.hint())
+        result = parent_git("commit", "-q", "-m", "plain")
+        self.assertEqual(result.returncode, 0, f"plain parent commit refused; {self.log.hint()}")
+        (parent / "README.md").write_text("parent, again\n", encoding="utf-8")
+        result = parent_git("commit", "-q", "-m", "only", "--only", "--", "README.md")
+        self.assertEqual(result.returncode, 0, f"--only parent commit refused; {self.log.hint()}")
+        # A commit made inside the nested checkout itself: git exports its
+        # own GIT_DIR and temporary index, and that index is the one checked.
+        install_pre_commit_hook(parent / ".git" / "modules" / "nested" / "hooks", f'exec "{sys.executable}" {HOOK_COPY}')
+        self.repo.remove(self.frozen)
+        result = self.repo.git("commit", "-q", "-m", "drop frozen", "--only", "--", self.frozen, check=False)
+        self.assertNotEqual(result.returncode, 0, f"the nested deletion was committed; {self.log.hint()}")
+        self.assertIn(f"deleted  {self.frozen}", result.stderr, self.log.hint())
+
+
 def hook_definition(hook_id: str) -> dict:
     import yaml
 

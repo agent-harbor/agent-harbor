@@ -1177,14 +1177,18 @@ fn the_runtime_outputs_of_each_choice_have_the_documented_schema() {
             assert_eq!(read(dir.join(marker)), "", "markers are empty");
         }
         let hub_env = read(dir.join("hub.env"));
+        let mut expected_hub_env = String::new();
         if db_marker == "db-postgresql" {
-            assert_eq!(hub_env, format!("AH_HUB_POSTGRES_URL={POSTGRES_URL}\n"));
-        } else {
-            assert_eq!(
-                hub_env, "",
-                "an empty file, so EnvironmentFile= has something to read"
-            );
+            expected_hub_env.push_str(&format!("AH_HUB_POSTGRES_URL={POSTGRES_URL}\n"));
         }
+        // The hub answers the selected domain (its host check refuses others).
+        if !domain.is_empty() {
+            expected_hub_env.push_str(&format!("AH_DAEMON_ALLOWED_HOSTS={domain}\n"));
+        }
+        assert_eq!(
+            hub_env, expected_hub_env,
+            "{text}: an empty file when neither applies, so EnvironmentFile= has something to read"
+        );
         let selection_env = read(dir.join("selection.env"));
         assert!(selection_env.contains(&format!(
             "AH_SELECTED_DATABASE={}\n",
@@ -1365,7 +1369,7 @@ fn the_launchers_full_document_selects_acme_and_postgresql() {
     assert!(dir.join("tls-acme").exists() && dir.join("db-postgresql").exists());
     assert_eq!(
         read(dir.join("hub.env")),
-        format!("AH_HUB_POSTGRES_URL={POSTGRES_URL}\n")
+        format!("AH_HUB_POSTGRES_URL={POSTGRES_URL}\nAH_DAEMON_ALLOWED_HOSTS=hub.example.com\n")
     );
     assert!(
         !fixture.state.join("acme").exists(),

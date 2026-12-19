@@ -28,6 +28,7 @@ environment:
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | unsupported | unverified: not run: blocked by SAC-M15, and its static binary is outside the capture
   disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: unverified: not measured: Muse documents named permission profiles, not rules
   checkpointing | unsupported | Muse's rewind restores the conversation only
   compaction.threshold | delivered | `-c context_compaction.soft_threshold=0.75`

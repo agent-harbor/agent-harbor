@@ -1,0 +1,36 @@
+#+TITLE: The motion account preferences are dropped by the server
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-13
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ l10n-ah/webui 43b9afa24c (agents df0beba73b)
+  :area: webui/app/src/lib/account-preference-sync.ts (ACCOUNT_UI_PREFERENCE_FIELDS), crates/ah-rest-api-contract/src/types.rs (UserPreferences), crates/ah-rest-server/src/handlers/user.rs (merge_preferences)
+  :spec: =specs/REST-Service/API.md= § User Preferences
+  :kind: bug
+  :severity: medium
+  :source: l10n-ah, found while scoping the locale account preference (L10N.T6); fixed in the same contract change at the campaign manager's request
+  :END:
+
+* Observed
+
+  The WebUI syncs its motion settings as account preferences:
+  ACCOUNT_UI_PREFERENCE_FIELDS maps =ui.motion= to the server field =motion=
+  and =ui.motionSpeed= to =motion_speed=, and a choice is written as
+  ={ "motion": ... }= to =PUT /api/v1/user/preferences=. The server's
+  =UserPreferences= had neither field, serde ignored the unknown keys, and
+  =merge_preferences= copies only declared fields, so the server stored
+  nothing: the motion choice never reached another device or hub, silently.
+
+* Fix
+
+  =motion= ("system", "on", "off") and =motion_speed= ("slow", "normal",
+  "fast") are =UserPreferences= fields, merged like =theme= and, like it,
+  stored as opaque tokens: a value a newer release adds needs no server
+  change, and a =PUT= with a value that is not 1–64 characters of
+  =[a-z0-9-]= is refused with =400= and changes nothing. The REST client
+  types, =public-repo/api/openapi.json= and =specs/REST-Service/API.md= § User
+  Preferences follow. Test:
+  =motion_preferences_are_stored_merged_and_validated= in
+  =crates/ah-rest-server/tests/user_preferences.rs=.

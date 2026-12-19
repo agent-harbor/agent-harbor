@@ -14,6 +14,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::palette::FramePalette;
+
 /// Map a vt100 foreground color to a ratatui color.
 fn map_fg(c: vt100::Color) -> Color {
     match c {
@@ -102,8 +104,42 @@ pub fn cell_symbol(cell: &vt100::Cell, in_last_column: bool) -> &str {
 
 /// VT-parse `ansi` sized to `area` and composite the resulting screen into the
 /// buffer, clipped to `area`. `default_bg` is the theme background used for cells
-/// that carry the terminal-default background.
+/// that carry the terminal-default background. Colours are drawn as the frame
+/// names them; [`composite_ansi_into_rect_with`] draws them in a theme's roles.
 pub fn composite_ansi_into_rect(ansi: &[u8], area: Rect, buf: &mut Buffer, default_bg: Color) {
+    composite(ansi, area, buf, default_bg, &map_fg, &|c| {
+        map_bg(c, default_bg)
+    });
+}
+
+/// [`composite_ansi_into_rect`] with palette parity
+/// (`specs/Design-System/UI-Kit.md` § "`ah-tui-kit`: the TUI side"): each
+/// of the frame's 16 ANSI colour indices is drawn in the theme colour
+/// `palette` gives it at its rung, and at the `none` rung no cell carries a
+/// colour while the attributes stay ([`FramePalette`]).
+pub fn composite_ansi_into_rect_with(
+    ansi: &[u8],
+    area: Rect,
+    buf: &mut Buffer,
+    default_bg: Color,
+    palette: &FramePalette,
+) {
+    let box_bg = palette.background(default_bg);
+    composite(ansi, area, buf, box_bg, &|c| palette.map_fg(c), &|c| {
+        palette.map_bg(c, default_bg)
+    });
+}
+
+/// The shared compositing loop: `fg`/`bg` map the parser's colours, and
+/// `empty_bg` fills a cell the parser has none for.
+fn composite(
+    ansi: &[u8],
+    area: Rect,
+    buf: &mut Buffer,
+    empty_bg: Color,
+    fg: &dyn Fn(vt100::Color) -> Color,
+    bg: &dyn Fn(vt100::Color) -> Color,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -121,7 +157,7 @@ pub fn composite_ansi_into_rect(ansi: &[u8], area: Rect, buf: &mut Buffer, defau
 
             let Some(cell) = screen.cell(row, col) else {
                 target.set_char(' ');
-                target.set_style(Style::default().bg(default_bg));
+                target.set_style(Style::default().bg(empty_bg));
                 continue;
             };
 
@@ -130,8 +166,8 @@ pub fn composite_ansi_into_rect(ansi: &[u8], area: Rect, buf: &mut Buffer, defau
             // character.
             let symbol = cell_symbol(cell, false);
             let style = Style::default()
-                .fg(map_fg(cell.fgcolor()))
-                .bg(map_bg(cell.bgcolor(), default_bg))
+                .fg(fg(cell.fgcolor()))
+                .bg(bg(cell.bgcolor()))
                 .add_modifier(cell_modifiers(cell));
             target.set_symbol(symbol);
             target.set_style(style);

@@ -97,11 +97,13 @@ STUB
   chmod +x "${work}/${name}"
 }
 
-# After <delay> seconds, serves <html> at /, an empty /health and /a.js, from a
-# directory under $work so the EXIT trap removes it.
+# After <delay> seconds, serves <html> at /, an empty /health and /a.js, and
+# /api/v1/version reporting [version] (default 0.6.29) and the build_info
+# pkg_version [pkg] (default the same version), from a directory under
+# $work so the EXIT trap removes it.
 serve_body() {
   local delay="$1" html="$2"
-  printf '%s' "echo \"stub: migrating for ${delay}s\" >>\"\$log\"; sleep ${delay}; d=\$(mktemp -d \"${work}/srv.XXXXXX\"); printf '%s' '${html}' >\"\$d/index.html\"; : >\"\$d/health\"; : >\"\$d/a.js\"; exec python3 -m http.server \"\$port\" --bind 127.0.0.1 --directory \"\$d\""
+  printf '%s' "echo \"stub: migrating for ${delay}s\" >>\"\$log\"; sleep ${delay}; d=\$(mktemp -d \"${work}/srv.XXXXXX\"); printf '%s' '${html}' >\"\$d/index.html\"; : >\"\$d/health\"; : >\"\$d/a.js\"; mkdir -p \"\$d/api/v1\"; printf '{\"version\":\"%s\",\"build_info\":{\"pkg_version\":\"%s\"}}' '${3:-0.6.29}' '${4:-${3:-0.6.29}}' >\"\$d/api/v1/version\"; exec python3 -m http.server \"\$port\" --bind 127.0.0.1 --directory \"\$d\""
 }
 
 spa='<!doctype html><div id="app"></div><script type="module" src="/a.js"></script>'
@@ -322,10 +324,48 @@ if [ "$(uname -s)" != "Darwin" ] && [ -e "${work}/bin-log-default/log.argv" ]; t
   fail "log-default: log show ran on $(uname -s) without AH_WEBUI_FIRST_LAUNCH_LOG=1"
 fi
 
+# 13. AH_WEBUI_EXPECT_VERSION names the version the server must report. In
+#     release dry run 49976735281 the macOS check's `ah server start` re-execed
+#     into an older app bundle installed on the runner (the daemon never
+#     displaces the bundle), so the server that answered was not the build
+#     under test. A server reporting another version: FAIL naming both
+#     versions. Note the real endpoint's build_info.pkg_version, which must
+#     not be mistaken for the top-level version.
+make_stub other-version 0 "$(serve_body 0 "$spa" 0.6.28)"
+CASE_ENV=(AH_WEBUI_EXPECT_VERSION=0.6.29)
+run_case other-version 10
+CASE_ENV=()
+[ "$case_status" -ne 0 ] || fail "other-version: expected FAIL, got PASS"
+expect_in_output other-version "0.6.28"
+expect_in_output other-version "0.6.29"
+
+# 14. The server reports the expected version: PASS, saying so. A dev build
+#     (0.6.29-dev+...) is not the release version 0.6.29.
+make_stub same-version 0 "$(serve_body 0 "$spa" 0.6.29)"
+CASE_ENV=(AH_WEBUI_EXPECT_VERSION=0.6.29)
+run_case same-version 10
+CASE_ENV=()
+[ "$case_status" -eq 0 ] || fail "same-version: expected PASS, got status ${case_status}"
+expect_in_output same-version "reports version 0.6.29"
+make_stub dev-version 0 "$(serve_body 0 "$spa" 0.6.29-dev+abc1234.agents 0.6.29)"
+CASE_ENV=(AH_WEBUI_EXPECT_VERSION=0.6.29)
+run_case dev-version 10
+CASE_ENV=()
+[ "$case_status" -ne 0 ] || fail "dev-version: expected FAIL for a -dev build, got PASS"
+
+# 15. Set but empty, AH_WEBUI_EXPECT_VERSION is a caller's mistake (a version
+#     that could not be read), not "no expectation": FAIL before any launch.
+make_stub empty-expect 0 "$(serve_body 0 "$spa")"
+CASE_ENV=(AH_WEBUI_EXPECT_VERSION=)
+run_case empty-expect 10
+CASE_ENV=()
+[ "$case_status" -ne 0 ] || fail "empty-expect: expected FAIL, got PASS"
+expect_in_output empty-expect "AH_WEBUI_EXPECT_VERSION"
+
 if [ "${#failures[@]}" -gt 0 ]; then
   printf 'assert-webui sh regression failed (%s checks); log: %s (%s bytes)\n' \
     "${#failures[@]}" "$log_file" "$(wc -c <"$log_file")" >&2
   printf '  - %s\n' "${failures[@]}" >&2
   exit 1
 fi
-echo "assert-webui sh regression passed (12 cases); log: ${log_file}"
+echo "assert-webui sh regression passed (15 cases); log: ${log_file}"

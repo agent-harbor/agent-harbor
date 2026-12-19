@@ -157,6 +157,32 @@ pub fn hold_launch_dir_or_warn(dir: &Path) -> Option<LaunchDirHold> {
     }
 }
 
+/// The per-request `plaintext/` writer as the capture wrapper
+/// (`raw-tls-mitm-launch`) configures it (`specs/LLM-Request-Capture.md`
+/// LRC-AREQ8): the bodies it keeps capped at `max_bytes`, and an exchange's
+/// files removed once its events went to a connected recorder, unless the
+/// session asked for request fixtures (`--request-fixtures`).
+///
+/// The fixtures exception (operator decision of 2026-12-13): the request log
+/// keeps only inference requests, so the bodies of the other requests an
+/// agent sends exist only in `plaintext/` (Amp's thread-actor WebSocket,
+/// Cursor CLI's Connect RPC `BidiAppend`), and the fixtures' readers, the
+/// SAC-M8 agent matrix among them, read them there. The files are written
+/// with the capture's credential redaction (`specs/LLM-Request-Capture.md`
+/// § "Captured Data Model") and stay within the cap.
+pub fn launch_plaintext_artifacts(
+    dir: ah_config_types::monitoring::PlaintextArtifactDir,
+    max_bytes: u64,
+    request_fixtures: bool,
+) -> ah_config_types::monitoring::PlaintextArtifactDir {
+    let dir = dir.with_max_bytes(max_bytes);
+    if request_fixtures {
+        dir
+    } else {
+        dir.removing_recorded_exchanges()
+    }
+}
+
 /// Remove every session directory under `root` (`<root>/<agent>/<session>/`)
 /// whose last write is at least `retention` before `now`, and that no launch
 /// holds ([`hold_launch_dir`]): LRC-AREQ8's retention, run by each launch

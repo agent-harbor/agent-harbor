@@ -12,6 +12,10 @@ Grok Build CLI (`grok`) is xAI's terminal coding agent with an interactive TUI, 
 - **Version tested**: `grok 0.2.73 (9ff14c43bb)` (2026-06-29)
 - **Short description**: Rust-native CLI coding agent with TUI, headless JSON output, session persistence, MCP, hooks, rewind/checkpoint semantics, and ACP stdio for programmatic control.
 
+### Cloud agents (measured 2026-12-15)
+
+The unified CLI (`grok 2.0.21`, whose `--version` line also reports public `1.0.112`) launches a managed cloud agent with `grok cloud send --model <model>`. That session is a Cursor Cloud Agent and runs in the VM recorded in [Cursor-Cloud.md](Cursor-Cloud.md). The 2026-12-15 probe used model `grok-4.7` on a unified X Subscription whose account display is **SuperGrok Heavy**, from `m4`, against private repo `github.com/zah/grok-cloud-hw-probe` (agent `bc-caeb5905-553e-4dbd-995b-f2df9a483a70`, status `FINISHED`). The guest reported KVM full virtualization, hostname `cursor`, Linux 6.12.115+, 4 vCPUs (Xeon family 6 model 143 stepping 8), MemTotal 16,387,312 kB, swap 0, and a 254G ext4 root on `/dev/vdc`. The local ACP path in the rest of this document is a separate surface. The version exercised below is `grok 0.2.73`.
+
 ### Vendor / packaging status
 
 | Item                    | Status                                                                                       |
@@ -1576,6 +1580,7 @@ grok sessions list
 - [Monitoring-Transport-Trust-and-Proxy-Research.md](Monitoring-Transport-Trust-and-Proxy-Research.md) — MITM/trust policy
 - [AHR-Event-Fusion.md](../AHR-Event-Fusion.md) — `tool_use_id` correlation requirements
 - [OpenCode.md](OpenCode.md) — reference ACP-first integration spec
+- [Cursor-Cloud.md](Cursor-Cloud.md) — managed cloud VM shared with Cursor Cloud Agents (live-measured 2026-12-15)
 - Bundled docs: `~/.grok/docs/user-guide/{02-authentication,07-mcp-servers,10-hooks,14-headless-mode,17-sessions}.md`
 - xAI API keys: <https://console.x.ai>
 

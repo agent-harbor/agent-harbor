@@ -544,6 +544,20 @@
 
 *** Outstanding Tasks
 
+** LEGACY-M6: FSKit review legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../../docs/archive/milestone-status/AgentHarborFS/AgentHarborFS.review.md][FSKit review historical record]].
+
+*** Deliverables
+    - [ ] Preserve unresolved FSKit review follow-ups and coverage for caller identity, byte-level names, per-open handles, cache reads, xattrs and rename/replace. Keep the legacy findings and verified fixes as evidence; the FSKit transport plan governs ongoing integration.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * References
 
 - [[file:../../docs/FSKit-Mounting-Guide.md][FSKit Mounting Guide]]

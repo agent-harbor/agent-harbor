@@ -1970,7 +1970,6 @@ fn diverse_agents_render_all_icons() {
         ah_domain_types::AgentSoftware::CloudCodex,
         ah_domain_types::AgentSoftware::CloudCopilot,
         ah_domain_types::AgentSoftware::CloudCursor,
-        ah_domain_types::AgentSoftware::CloudJules,
     ];
 
     for &(w, h) in &[(80, 24), (120, 32), (160, 40)] {

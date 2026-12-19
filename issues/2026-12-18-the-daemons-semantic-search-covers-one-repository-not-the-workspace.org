@@ -1,0 +1,50 @@
+#+TITLE: The daemon's semantic search covers one repository, not the workspace, so SI-AREQ4 holds only for =ah search=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor @ origin/agents 5aaa248d7d
+  :area: crates/ah-rest-server/src/handlers/semantic_search.rs (=semantic_search=, =db_path=), crates/ah-rest-server/src/handlers/manager_agent.rs (=query_semantic_index=)
+  :spec: =specs/Semantic-Index.md= SI-AREQ4, "Workspace Search"
+  :severity: low
+  :kind: gap
+  :source: SIE5 completion audit (sie1-embeddings-eval), 2026-12-18
+  :END:
+
+* Observed
+  SIE5 put the workspace fan-out in =ah_semantic_index::workspace=
+  (=WorkspaceIndex=, one query over every repository's index, results named
+  by repository). Its only production user is =ah search=
+  (crates/ah-cli/src/search.rs); nothing in ah-rest-server uses it.
+
+  =POST /api/v1/semantic-search= takes one =workspace_path= and opens one
+  index, =db_path(workspace_path)=
+  (crates/ah-rest-server/src/handlers/semantic_search.rs:71-72@5aaa248d7d),
+  and the executor's prompt enrichment does the same through
+  =query_semantic_index=. So a daemon search, and the specs an agent's
+  prompt is given, come from one repository even inside a Reprobuild
+  workspace, and its results carry no repository.
+
+* Expected
+  SI-AREQ4: "One query fans out over every repository of the workspace, names
+  the repository of each result, and lists a document once although a mirror
+  exposes it twice." The requirement names no single client; "Workspace
+  Search" describes only =ah search=, so the spec should also say whether the
+  daemon's search covers the workspace of the repository it is asked about.
+
+* Related
+  - issues/2026-12-11-the-daemon-the-task-prompt-enrichment-and-ah-voice-read-only-ah-semantic-index-db-so-they-miss-the-index-ah-search-keeps-for-a-workspace-repository.org:
+    the same readers open the wrong file. Fixing the location alone still
+    leaves them on one repository; the two are best fixed together, by the
+    daemon using =WorkspaceIndex= over the indexes =ah search= keeps.
+  - milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org SIE6 (the
+    Manager's recall uses the index) reads through the daemon and inherits
+    this.
+
+* Confirmation
+  Not yet confirmed by a run. In a Reprobuild workspace with two repositories
+  that each hold a spec matching a query, after =ah search reindex=: =ah search=
+  returns both, each labelled with its repository; =POST
+  /api/v1/semantic-search= with one repository's =workspace_path= returns at
+  most that repository's (today none, by the related issue's path defect).

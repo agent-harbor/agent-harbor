@@ -1842,6 +1842,25 @@ reconnect, so it decides in this order:
    `running` here, as it does when its origin goes away while this
    server runs.
 
+   Step 1 reads each recording from its end, newest block first
+   (`specs/ah-agent-record.md` § 5.1.4). It stops at the first status it
+   finds, noting any agent exit recorded after it: an exit alone settles
+   that the recording does not await its recorder, and the status before
+   it says whether step 2 interrupts the session. The start reads at most 4 MiB of each recording
+   and decodes at most 16 MiB of it, so the time to its REST endpoint does
+   not grow with the size of the recordings it judges. A recording whose
+   latest status or exit lies further back than that, or whose blocks it
+   cannot walk back, is left undecided: its row stays `running`, as one
+   that awaits its recorder does, and step 2 decides it after its grace
+   from the whole recording. If the whole recording shows that it does not
+   await its recorder, step 2 does what step 1 would have done: it
+   interrupts the row and, unless the recording records its agent's exit
+   or a terminal status, marks the interruption in the recording as the
+   start's own. Otherwise step 2 treats the session as it treats every
+   session that awaits its recorder.
+
+   _Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
+
    Step 1 judges only what a previous run left (G7, 2026-12-04):
    - A row that started after this start's reconciliation began is left
      `running`. It is a session launched while the daemon was starting,
@@ -1860,7 +1879,8 @@ reconnect, so it decides in this order:
      `daemon_restart_stopped` orchestration event, then `interrupted`. A
      session with no recording yet gets one holding these two events.
      A session whose recording records its agent's exit or a terminal
-     status is left unmarked. So a recorder that registers later for any
+     status is left unmarked, and so is one whose recording already ends
+     in `interrupted`: it keeps the mark it has, or its lack of one. So a recorder that registers later for any
      session step 1 interrupted adopts it by step 3.
 
    _Amended 2026-12-04 (G7, issue
@@ -1896,7 +1916,13 @@ reconnect, so it decides in this order:
    recording. Before the `stopped` status event the daemon writes an
    orchestration event of kind `daemon_restart_stopped`, which marks
    the stop as the start's own. A session whose agent's exit is
-   recorded is stopped without the mark.
+   recorded is stopped without the mark. A session whose recording
+   already ends in `interrupted` (an earlier start's, step 1's, or the
+   disconnect marker's) is not interrupted again: nothing is written to
+   its recording, and only a row of it that still reads `running` is
+   interrupted.
+
+   _Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
 
    _Proposed amendment 2026-11-30 (issue
    `2026-11-29-a-session-launched-while-the-daemon-starts-is-marked-interrupted-by-the-startup-grace-even-after-it-failed`):

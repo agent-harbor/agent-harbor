@@ -13,15 +13,6 @@ strict: unsupported fails the launch
 line deny shell(git push*) | delivered | toolName=run_shell_command commandRegex=git push | required=false
 arg --policy
 arg <root>/session/gemini-policies
-file <root>/workspace/.gemini/settings.json
-{
-  "context": {
-    "fileName": [
-      "GEMINI.md",
-      "AGENTS.md"
-    ]
-  }
-}
 file <root>/session/gemini-policies/agent-harbor.toml
 # Agent Harbor agent-config permission rules for this session (specs/Shared-Agent-Configuration/Permissions.md).
 

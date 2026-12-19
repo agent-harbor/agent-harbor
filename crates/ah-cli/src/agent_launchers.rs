@@ -1458,6 +1458,60 @@ pub(crate) fn proxy_silence_investigator_json_from(
         .ok()
 }
 
+/// The `--rewrite-sync-questions*` proxy launch flags the
+/// `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment `env` selects
+/// (`specs/Active-Proxy.md` § "Asynchronous question rewrite"). Empty when the
+/// rewrite is off. An invalid value is logged and leaves the rewrite off,
+/// the safe default: questions then stay synchronous.
+pub(crate) fn question_rewrite_launch_args(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    use ah_config_types::active_proxy::RewriteSyncQuestionsConfig;
+    match RewriteSyncQuestionsConfig::default().with_env(env).and_then(|c| c.resolve()) {
+        Ok(Some(resolved)) => resolved.proxy_args(),
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            tracing::error!(%error, "the asynchronous question rewrite is misconfigured; it stays off");
+            Vec::new()
+        }
+    }
+}
+
+/// The `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment a launch carries:
+/// the layered `[active-proxy.rewrite-sync-questions]` table with the
+/// invoking environment `env` overriding it key by key. Empty when the
+/// effective rewrite is off. A misconfiguration fails the launch, naming the
+/// key.
+pub(crate) fn question_rewrite_env_exports(
+    layered: Option<&ah_config_types::active_proxy::RewriteSyncQuestionsConfig>,
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let effective = layered
+        .cloned()
+        .unwrap_or_default()
+        .with_env(env)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(effective
+        .resolve()
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .map(|resolved| resolved.env_exports())
+        .unwrap_or_default())
+}
+
+/// [`question_rewrite_env_exports`] for a launch in `repo_path`, reading the
+/// layered config like [`resolve_effective_secret_shielding`] does. An
+/// unreadable config leaves only the environment.
+pub(crate) fn question_rewrite_env_exports_for_launch(
+    repo_path: Option<&str>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let layered = match crate::config::load_config(repo_path, None, None) {
+        Ok(result) => result.config.rewrite_sync_questions().cloned(),
+        Err(error) => {
+            tracing::warn!(%error, "config unreadable; the question rewrite reads only the environment");
+            None
+        }
+    };
+    question_rewrite_env_exports(layered.as_ref(), |key| std::env::var(key).ok())
+}
+
 /// Export the resolved Outbound Secret Shielding config as the
 /// `AH_SECRET_SHIELD_*` environment pairs the recorder session carries and that
 /// [`secret_shielding_launch_args`] reads back to build the proxy launch flags.
@@ -2973,6 +3027,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // the transform end-to-end when `mode != off`.
     let (shield_args, shield_secrets_file) = secret_shielding_launch_args();
     wrapper_args.extend(shield_args);
+    // Asynchronous question rewrite (specs/Active-Proxy.md AP-AREQ1): the
+    // `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment the launch carries
+    // becomes the proxy's `--rewrite-sync-questions*` flags.
+    wrapper_args.extend(question_rewrite_launch_args(|key| std::env::var(key).ok()));
     wrapper_args.push("--".to_string());
     wrapper_args.push(command);
     wrapper_args.extend(args);
@@ -3253,6 +3311,31 @@ pub(crate) fn with_proxy_note_args(
         return wrapper_args;
     };
     let mut inserted = vec!["--proxy-note".to_string(), json];
+    if !wrapper_args[..separator].iter().any(|arg| arg == "--ah-session-id") {
+        inserted.extend(["--ah-session-id".to_string(), spec.session_id.clone()]);
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
+/// Add Shared Agent Configuration's proxy delivery spec
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § Start and
+/// lifecycle) to a transparent-capture wrapper command line, as
+/// `--agent-config-delivery <json>` (and `--ah-session-id`, when the command
+/// line has none) before the `--` that starts the child command. Like the
+/// monitor bootstrap's, a command line with nowhere to put it is returned
+/// unchanged: the launch runs, and its responses are not edited.
+pub(crate) fn with_agent_config_delivery_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::agent_config_delivery::ProxyDeliverySpec,
+) -> Vec<String> {
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let Ok(json) = serde_json::to_string(spec) else {
+        return wrapper_args;
+    };
+    let mut inserted = vec!["--agent-config-delivery".to_string(), json];
     if !wrapper_args[..separator].iter().any(|arg| arg == "--ah-session-id") {
         inserted.extend(["--ah-session-id".to_string(), spec.session_id.clone()]);
     }
@@ -4709,6 +4792,17 @@ impl AgentLaunch {
             env_vars.push(format!("{key}={value}"));
         }
 
+        // Asynchronous question rewrite (specs/Active-Proxy.md AP-AREQ1): the
+        // layered `[active-proxy.rewrite-sync-questions]` table, overridden by
+        // the invoking environment, travels as the
+        // `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment to the wrapped
+        // proxy (`question_rewrite_launch_args`).
+        for (key, value) in question_rewrite_env_exports_for_launch(
+            self.common.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string()).as_deref(),
+        )? {
+            env_vars.push(format!("{key}={value}"));
+        }
+
         // Remote LLM proxy (milestone M5, decision Q15): the capture session
         // is opened before the recorder starts, so the recording's session
         // metadata names it, and the inner launch joins it.
@@ -6026,6 +6120,58 @@ mod tests {
 
         let no_child = vec!["raw-tls-mitm-launch".to_string()];
         assert_eq!(with_proxy_note_args(no_child.clone(), &spec), no_child);
+    }
+
+    /// SAC-M16 (Proxy-Delivery.md § Start and lifecycle): the proxy delivery
+    /// spec goes to the capture wrapper before the child command, naming the
+    /// session once, and a line with no child command is left as it is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_agent_config_delivery_goes_to_the_wrapper_before_the_child_command() {
+        let spec = ah_domain_types::agent_config_delivery::ProxyDeliverySpec {
+            session_id: "ses_m16".into(),
+            ledger: None,
+            event_socket: Some("/run/ah/tm.sock".into()),
+            experiment_flag: Some(ah_domain_types::agent_config_delivery::ExperimentFlagEdit {
+                values: vec!["agent-config.instructions.agents-md".into()],
+            }),
+        };
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "agy",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_agent_config_delivery_args(args.clone(), &spec);
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--agent-config-delivery");
+        let parsed: ah_domain_types::agent_config_delivery::ProxyDeliverySpec =
+            serde_json::from_str(&spliced[4]).expect("the spec round-trips as JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..7], ["--ah-session-id", "ses_m16"]);
+        assert_eq!(&spliced[7..], &args[3..], "the child command is untouched");
+        let named: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--ah-session-id",
+            "ses_m16",
+            "--",
+            "agy",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_agent_config_delivery_args(named, &spec);
+        assert_eq!(
+            spliced.iter().filter(|arg| *arg == "--ah-session-id").count(),
+            1
+        );
+        let no_child = vec!["raw-tls-mitm-launch".to_string()];
+        assert_eq!(
+            with_agent_config_delivery_args(no_child.clone(), &spec),
+            no_child
+        );
     }
 
     /// `define_agent_launcher!` produces `--branch` and `--role` on **every**
@@ -10423,5 +10569,70 @@ from-env = ["DATABASE_URL"]
         );
         assert_eq!(&spliced[5..], &args[3..], "the child command is untouched");
         assert!(with_prefix_normalization_args(vec!["raw-tls-mitm-launch".into()], &spec).is_err());
+    }
+}
+
+#[cfg(test)]
+mod question_rewrite_launch_tests {
+    use super::{question_rewrite_env_exports, question_rewrite_launch_args};
+    use ah_config_types::active_proxy::RewriteSyncQuestionsConfig;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs.into_iter().collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn off_by_default_adds_no_flags() {
+        assert!(question_rewrite_env_exports(None, |_| None).unwrap().is_empty());
+        assert!(question_rewrite_launch_args(|_| None).is_empty());
+    }
+
+    #[test]
+    fn config_file_table_reaches_the_proxy_flags() {
+        let file = RewriteSyncQuestionsConfig {
+            enabled: Some(true),
+            target_cmd: Some("ah feedback create --from-tool".into()),
+            extra_args: Some(vec!["--queue".into(), "two words".into()]),
+            ..Default::default()
+        };
+        let exports = question_rewrite_env_exports(Some(&file), |_| None).unwrap();
+        let args = question_rewrite_launch_args(lookup(exports));
+        assert_eq!(args[0], "--rewrite-sync-questions");
+        let target = args.iter().position(|a| a == "--rewrite-sync-questions-target-cmd").unwrap();
+        assert_eq!(args[target + 1], "ah feedback create --from-tool");
+        let extras: Vec<&String> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i > 0 && args[i - 1] == "--rewrite-sync-questions-extra-arg")
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(extras, ["--queue", "two words"]);
+    }
+
+    #[test]
+    fn environment_overrides_the_file() {
+        let file = RewriteSyncQuestionsConfig {
+            enabled: Some(true),
+            ..Default::default()
+        };
+        let off = vec![(
+            ah_config_types::active_proxy::ENV_ENABLED.to_string(),
+            "off".to_string(),
+        )];
+        assert!(question_rewrite_env_exports(Some(&file), lookup(off)).unwrap().is_empty());
+        let bad = vec![(
+            ah_config_types::active_proxy::ENV_TARGET_CMD.to_string(),
+            "ask; rm -rf /".to_string(),
+        )];
+        assert!(question_rewrite_env_exports(Some(&file), lookup(bad.clone())).is_err());
+        // The proxy side refuses it too and stays off.
+        let mut bad_on = bad;
+        bad_on.push((
+            ah_config_types::active_proxy::ENV_ENABLED.to_string(),
+            "on".into(),
+        ));
+        assert!(question_rewrite_launch_args(lookup(bad_on)).is_empty());
     }
 }

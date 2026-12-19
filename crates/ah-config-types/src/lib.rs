@@ -12,6 +12,7 @@
 
 pub mod account_limits;
 pub mod account_policy;
+pub mod active_proxy;
 pub mod agent_config;
 pub mod ask;
 pub mod badges;
@@ -35,6 +36,7 @@ pub mod history;
 pub mod host_section;
 pub mod import;
 pub mod inbound_email;
+pub mod inbound_policy;
 pub mod inbox;
 pub mod intents;
 pub mod key_scopes;

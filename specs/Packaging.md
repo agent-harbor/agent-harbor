@@ -40,7 +40,9 @@ package, carrying the CLI core and the Electron app, on every platform.
 PKG-AREQ11 records that the app runs its Node.js programs on `ah-node`, the gated
 entry point of Agent Harbor's own Electron (operator, 2026-12-06 for macOS, 2026-12-07
 for Linux and Windows), and never runs Electron as Node.js; it amends PKG-AREQ5 and
-PKG-AREQ7.
+PKG-AREQ7. Its amendment of 2026-12-16 (operator) keeps `ah-node` as the target but
+stops releases waiting for it: until AHE-M3, macOS runs these programs on `node` on
+`PATH`, as Linux and Windows do until AHE-M4.
 
 ### Source
 
@@ -422,7 +424,8 @@ he changed them. They settle what the four points above left open.
 9. **The bundled AI agents are components (A5).** "Every component the DMG
    ships" includes the agents the DMG bundles in `Contents/Resources/cli/`:
    `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp` with
-   the `claude-code-acp-runtime/` it runs on `ah-node` ("Bundled AI agents").
+   the `claude-code-acp-runtime/` it runs on `ah-node` ("Bundled AI agents"; on
+   `node` on `PATH` until AHE-M3, PKG-AREQ11 as amended 2026-12-16).
    The fleet bundle stages them as `just build-ai-agents-darwin` does for the
    DMG, signs the bundled Claude Code and `ah-node` with their own
    entitlements and runs
@@ -957,8 +960,9 @@ It never runs its Electron executable or a Helper as Node.js, and its `RunAsNode
 and `EnableNodeOptionsEnvironmentVariable` fuses stay off on every platform.
 
 - **macOS** (the DMG and the fleet bundle), from AHE-M3. The app ships no other
-  Node.js runtime: until `ah-node` ships, macOS releases wait for it (operator,
-  2026-12-06, no interim runtime).
+  Node.js runtime. Until AHE-M3 these programs run on `node` on `PATH`, as on Linux
+  and Windows (the amendment of 2026-12-16 below); releases do not wait for
+  `ah-node`.
 - **Linux and Windows** (the Linux packages, the AppImage and the MSI), from AHE-M4
   (operator, 2026-12-07). Until then these programs run on `node` on `PATH`: the
   Linux packages depend on `nodejs`, and on Windows Node.js is a system dependency.
@@ -972,6 +976,31 @@ and `EnableNodeOptionsEnvironmentVariable` fuses stay off on every platform.
   off, `ah-node`'s identifier and entitlements, and the adapter running on it); the
   automatic Node.js choice selecting `ah-node` on a Mac with no `node` on `PATH`; from
   AHE-M4, the same on the installed Linux package and Windows MSI.
+
+**Amended 2026-12-16 by the operator (interim until AHE-M3):** `ah-node` is still the
+target (AHE-M3 for macOS, AHE-M4 for Linux and Windows), but no release waits for it;
+this reverses the 2026-12-06 decision that macOS releases wait for AHE-M3 with no
+interim runtime (Agent-Harbor-Electron.md records the same in AHE-AREQ4). Until AHE-M3, on macOS the bundled `claude-code-acp` launcher, the
+ah-lib workflows of the automatic Node.js choice and Appium run on `node` on `PATH`,
+exactly as on Linux and Windows until AHE-M4. With no `node` on `PATH` each of them
+fails with a message that names the fix: install Node.js 22.12 or newer and put it
+on `PATH` (the loop driver's `require()` of an ES module needs it; see
+[§ macOS App Bundle Structure](#macos-app-bundle-structure), "Bundled AI agents"). The `RunAsNode` and
+`EnableNodeOptionsEnvironmentVariable` fuses stay off; nothing runs the app's
+Electron or a Helper as Node.js, and the automatic Node.js choice does not offer the
+installed app's Electron, whose probe would start the GUI. A `node` from `PATH` is
+not a key-custody peer: it is refused by the per-connection peer verification of
+[Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code),
+so this adds no custody exposure (its owner, 2026-12-16), on one condition: the
+macOS app never hands one of these children (`claude-code-acp`, the ah-lib driver,
+Appium) a pre-authenticated custody connection and never proxies custody access to
+them under the app's own identity. Making any of them a custody client needs its own
+Sensitive-Store-Key-Custody treatment; running it on `node` from `PATH` does not
+make it one. _Observed by, until AHE-M3:_ `scripts/check-macos-claude-code-acp.sh` on the signed app finds
+`RunAsNode` off (it fails if the fuse is on, so the fuse cannot quietly come back),
+runs the adapter on the `node` of the caller's `PATH`, and finds that the launcher
+with no `node` on `PATH` exits 127 naming the fix; `ah-node`'s identifier and
+entitlements are checked from AHE-M3.
 
 ## Public Release Channels
 
@@ -993,7 +1022,7 @@ not reused.
 | 6   | Arch (pacman)                                                              | `https://arch.agent-harbor.com` (root answers 404)                                                                                 | same job (`scripts/build-arch-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `x86_64/agent-harbor.db`, the file pacman fetches (the same content as `agent-harbor.db.tar.gz`), a tar of `<pkg>-<epoch>:<ver>-<rel>/desc` entries. `aarch64/agent-harbor.db.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | 8   | Homebrew tap: cask `agent-harbor`                                          | `https://github.com/agent-harbor/homebrew-tap` (`brew install --cask agent-harbor/tap/agent-harbor`)                               | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the cask; the CLI-only formula is retired (PKG-AREQ10)                                                                                                                                                                                                                                                                                                                                                                                                  | The tap's latest release tag, and `version` in `Casks/agent-harbor.rb`. `Formula/agent-harbor.rb` is absent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`); Windows: `https://install.agent-harbor.com/windows` (also `/install.ps1`) | `.github/workflows/release.yml` job `generate-install-script` bundles `install/` (`scripts/bundle-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain                                                                                                                                                                                                                                                                                                | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; on NixOS it prints the configuration of channel 10's module and installs nothing. The probe checks that the defaults resolve to the latest version. On Windows it reads `windows/latest/SHA256SUMS` (or `windows/v<ver>/SHA256SUMS` with `-Version`) on channel 3 and installs the MSI it names. The probe also checks that `/windows` serves the PowerShell script (not the POSIX bundle), as `text/plain; charset=utf-8`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`); Windows: `https://install.agent-harbor.com/windows` (also `/install.ps1`) | `.github/workflows/release.yml` job `generate-install-script` bundles `install/` (`scripts/bundle-install-script.sh`) and uploads the bundle as an artifact; job `deploy-install-script` deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`) only after every repository the script points at serves the keys it checks ([§ Publishing the install script](#publishing-the-install-script)): a successful release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain                                                                       | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; on NixOS it prints the configuration of channel 10's module and installs nothing. The probe checks that the defaults resolve to the latest version. On Windows it reads `windows/latest/SHA256SUMS` (or `windows/v<ver>/SHA256SUMS` with `-Version`) on channel 3 and installs the MSI it names. The probe also checks that `/windows` serves the PowerShell script (not the POSIX bundle), as `text/plain; charset=utf-8`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                       | `release.yml` job `nixpkgs-package-bump` (reusable `nixpkgs-package-bump.yml`, `scripts/publish-nixpkgs-package-bump.sh`): after `publish`, a pull request into branch `agent-harbor`, merged by the job                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
@@ -1551,7 +1580,13 @@ Verification contract (post-build/post-install, proves the bundle is _served_):
   operator's go-ahead 2026-11-25). A server that exits fails the check at once. When the server exits or does not
   answer in time, the check prints the server's output, its log and its exit
   status or process state; a server that answers with the wrong page fails on
-  what it served.
+  what it served. With `AH_WEBUI_EXPECT_VERSION` set, the `.sh` check also
+  fails unless `/api/v1/version` reports exactly that version, so the server
+  that answered is the build under test. The macOS release job sets it to the
+  workspace version, and points the daemon's app-bundle lookup at an empty
+  directory (`AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIRS`). Otherwise, on a runner
+  with the Agent Harbor app installed, the daemon re-execs into that app's CLI
+  (a daemon never displaces the bundle).
   `just test-assert-webui-sh` and `just test-assert-webui-ps1` hold this
   contract.
 - The distro install verifiers (`scripts/verify-{deb,rpm,alpine,arch}-install.sh`)
@@ -2793,7 +2828,9 @@ repository as a development playground but is **not** shipped to end users.
 
 Code that needs a Node.js runtime from the installed app (for example `ah ask`,
 and the ah-lib loop driver behind `ah review` and `ah exec`) uses the app's
-`ah-node` ([PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
+`ah-node` ([PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved));
+until AHE-M3 it uses `node` on `PATH` (PKG-AREQ11 as amended 2026-12-16), and the
+automatic Node.js choice does not offer the installed app's Electron.
 It finds the app by electron-builder's `productName`, never under the SwiftUI
 app's name. It never runs the app's Electron executable as Node.js: the shipped
 app's `RunAsNode` fuse is off, so Electron ignores `ELECTRON_RUN_AS_NODE` and would
@@ -2843,7 +2880,7 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
         codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
-        claude-code-acp              # /bin/sh launcher: ah-node runs the adapter (see below)
+        claude-code-acp              # /bin/sh launcher: ah-node runs the adapter; node on PATH until AHE-M3 (see below)
         claude-code-acp-runtime/
           package/                   # The claude-agent-acp npm tree (dist/, node_modules/)
           claude                     # The pinned Claude Code (claude-code-default) the adapter runs
@@ -2883,7 +2920,9 @@ staging script writes:
 
 - `cli/claude-code-acp`, a `/bin/sh` launcher. It derives every path from its
   own location (following symlinks) and execs `ah-node` on the adapter's entry
-  point in `claude-code-acp-runtime/package/`.
+  point in `claude-code-acp-runtime/package/`. Until AHE-M3 (PKG-AREQ11 as amended
+  2026-12-16) it execs the `node` on `PATH` instead, and with none it exits 127
+  with a message that names the fix (install Node.js 22.12 or newer on `PATH`).
   It sets `CLAUDE_CODE_EXECUTABLE` to the bundled `claude`, overriding the
   caller's as the Nix wrapper's `--set` does, and `DISABLE_AUTOUPDATER=1` and
   `DISABLE_INSTALLATION_CHECKS=1`, as the Nix package of the pinned Claude
@@ -2930,13 +2969,17 @@ launcher starts the GUI app instead of Node.js. Release dry runs 45320467851 and
 K1 (a) and the Client hardening requirement cannot both hold. The
 Sensitive-Data-Sources owner kept the fuse off (2026-11-25), and the operator chose
 Agent Harbor's own Electron with `ah-node` and no interim runtime (2026-12-06), so
-macOS releases wait for AHE-M3. See
+macOS releases waited for AHE-M3, until the operator's amendment of 2026-12-16 let them
+run the adapter on `node` on `PATH` meanwhile (PKG-AREQ11). See
 `issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org`.
 
 `scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`.
 First it checks what PKG-AREQ11 requires of the app: its Electron fuse wire has
-`RunAsNode` off, and `ah-node` is signed with the identifier
-`com.agentharbor.AgentHarbor.ah-node` and exactly the entitlements of its file.
+`RunAsNode` off (the check fails if it is on), and, from AHE-M3, `ah-node` is signed
+with the identifier `com.agentharbor.AgentHarbor.ah-node` and exactly the
+entitlements of its file. Until AHE-M3 it runs the launcher with the directory of the
+caller's `node` as the only addition to `PATH`, and once with no `node` on `PATH`,
+where the launcher must exit 127 naming the fix.
 Then
 `claude-code-acp --version` prints the bundled adapter's version,
 `claude-code-acp --cli --help` reaches Claude Code through the adapter, and the
@@ -3931,6 +3974,40 @@ The install script provides automated setup via `curl | sh`. The host decides wh
 
 The script is an implementation of this specification—when this spec changes, the script implementation changes in response.
 
+### Publishing the install script
+
+The script pins the release keys it checks (`packaging/keys/`, served as
+`agent-harbor-archive-keyring.asc` at the APT and YUM roots) and fetches them
+from the repositories it points at. A live script that names a key the
+repositories do not serve yet breaks every repository install. So:
+
+- **The install script goes live only after every repository it points at
+  serves the keys it checks.** A release builds the bundle early (job
+  `generate-install-script`, which also refuses internal fleet host names in
+  it), and deploys it to `install.agent-harbor.com` and purges the cache in a
+  later job (`deploy-install-script`) that runs only when the repository upload
+  (`build-and-upload-repos`) and the release's fleet-name gate
+  (`release-fleet-names-gate`) have succeeded, and never on a dry run.
+- **If the release fails before that point, the previous install script stays
+  live.** Nothing in a failed release changes `install.agent-harbor.com`.
+- The bundler runs with every tool it needs brought by the job, never from
+  the runner's own `PATH`: the release runners carry no `python3`. The job
+  runs it under `nix shell --inputs-from .`, with `python3` for the pinned
+  key fingerprints and `powershell` for the Windows script.
+- A job's steps work on every runner its labels can reach. The generic
+  `[self-hosted, linux, x64]` labels match NixOS runners (nix, no `python3`,
+  possibly no C++ compiler) and the ephemeral pool (no nix). The distro test
+  harness takes `python3` from `scripts/with-python3.sh`: the flake's where nix
+  exists, else the runner's, else a `::error::` naming both. No top-level
+  Justfile assignment needs a tool a runner may lack, since `just` evaluates
+  them before every recipe.
+- Every release job that needs nix (it runs `nix`, `just` or
+  `scripts/ci-reclaim-nix-store.sh`, or uses a setup-nix action) asks for a
+  runner that has nix: `nixos` on Linux, `nix-darwin` on macOS
+  (`tests/release_runs_on_nixos_contract.py`).
+
+_design choice, agent-upgrades 2026-12-16; the operator may overrule_
+
 ### Design Principles
 
 - **One route per host**: The host decides the route (native packages, the NixOS module, or the DMG); there is no method prompt
@@ -4804,7 +4881,7 @@ The check is locked in by the packaging contract test
 The Windows package ships a working voice subsystem — both cloud and offline
 speech-to-text and offline text-to-speech — with no extra setup for the end
 user. See [Voice Backend System](Voice-Backend-System.md) and
-[Voice Local Backends](../milestones/Voice-Local-Backends.status.md) for the subsystem
+[Voice Local Backends](../docs/archive/milestone-status/Voice-Local-Backends.md) for the subsystem
 design.
 
 **`ah.exe` is built with voice features compiled in.** The

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: workaround applied (2026-12-04, approved by the manager, nsp-mgr); upstream report drafted, not posted
+  :status: workaround applied (2026-12-04, approved by the manager, nsp-mgr), generalised to every recorded name 2026-12-16 (see Resolution); upstream report drafted, not posted
   :recorded: 2026-12-04
   :observed_in: agent-harbor awp-adapter branch (2dad5a4f4 and 5e4dd295c3 trees); toolchain rustc and clippy 1.94.1 (e408947bf 2026-03-25), /nix/store/3zgasv06biscyblgcxsgclgb3ckmj09l-rust-minimal-1.94.1; home-pc and high-mem-server
   :area: the pre-commit =clippy= hook and the pre-push =clippy-workspace= gate (=scripts/hooks/=); the Rust toolchain pin (=nix/package-sets/rust-toolchain.nix=, rust-overlay's =stable.latest= as =flake.lock= locks it)
@@ -143,3 +143,19 @@
   - Upstream: a report to rust-clippy is drafted, outside this repository,
     and not posted. Check whether a newer
     toolchain fixes it before posting.
+
+* Resolution (2026-12-16): the fixed name is replaced by names read from the dep-info
+
+  =linux= was only the most common name. The cause is now confirmed against
+  the clippy 1.94.1 source: in the plain-rustc session of a non-primary crate,
+  =sym::CLIPPY_ARGS= (=PREDEFINED_SYMBOLS_COUNT + 5=) resolves to the sixth
+  string that session interned, because only the linting callbacks register
+  clippy's extra symbols. That string is a target cfg value or a feature, so
+  it is =macos= on macOS (where the workaround's self-test,
+  =verify-clippy-depinfo-workaround=, failed since this workaround landed)
+  and =64=, =32=, =gnu=, a feature name, ... for some crates on either
+  platform. The hook now reads the names from the dep-info in its target
+  directory and sets each one;
+  [[file:2026-12-15-clippy-records-clippy-args-under-names-other-than-linux-so-the-depinfo-workaround-misses-some-crates.org][the 2026-12-15 issue]]
+  has the details, the measurements and the tests. The removal condition and
+  the drafted upstream report are unchanged.

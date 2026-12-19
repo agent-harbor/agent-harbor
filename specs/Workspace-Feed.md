@@ -37,7 +37,9 @@ The wide feed is derived from facts the substrate records, not a new reporting
 obligation on other agents:
 
 - **sessions**: started, finished, slow, stalled, cancelled — the notification channel's
-  own kinds, plus the ones too routine to admit there;
+  own kinds, plus the ones too routine to admit there; ☐ and the hub's two Manager
+  wakes, `session.edit_drought` and `session.input_overdue` (_Approved 2026-12-19
+  by ZK (NI wake delivery)._; [Manager-Agent.md § Triggers](Manager-Agent.md#triggers));
 - **version control**: commits landing on tracked branches, branches created and
   merged, pushes;
 - **issues**: a file appearing in or disappearing from `issues/` (see
@@ -207,6 +209,18 @@ lifetime pay a full cache write each. Unread events are therefore delivered
 together, as one turn, at most once per cache lifetime of the subscriber's
 session. An event of a kind the [Manager's trigger table](Manager-Agent.md#triggers)
 marks as immediate is delivered at once, together with every other unread event.
+
+**The Manager's baseline.** _Approved 2026-12-19 by ZK (FM32 commit deltas)._ A
+Manager whose sessions are forked from a proxy-fed baseline gets each event as
+soon as it is recorded. The baseline's feed turns never reach the provider (the
+LLM proxy answers them), so batching saves no cache write there. The fork pays
+for the new items once, whenever it starts. The feed is the one source of the
+Manager's commit deltas and of their order. The log's order is the order of
+the Manager journal part's items, and every Manager of the workspace reads it
+the same way, wherever it runs
+([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)). The
+_Manager decision 2026-12-19, open to the operator's veto._ The Manager's tracked branches are each
+repository's `mainline` and `unstable` branches.
 
 ## Subscribers
 

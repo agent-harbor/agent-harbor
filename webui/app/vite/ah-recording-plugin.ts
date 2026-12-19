@@ -42,6 +42,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -214,6 +215,17 @@ export async function takeCacheLock(
   }
 }
 
+/**
+ * The recordings being made in this process, by cache root and scenario. One
+ * map for the process, not one per cache: Storybook and Vitest create a cache
+ * for each plugin (`ah-recording`, `ah-tui-capture`), and a second cache that
+ * waited on the first's file lock would wait on its own process, and time out.
+ */
+const IN_FLIGHT = new Map<string, Promise<string>>();
+
+/** Tools the workspace builds; its own build is used before the one on PATH. */
+const WORKSPACE_BUILT = new Set(['ah']);
+
 export function createRecordingCache(options: RecordingCacheOptions): RecordingCache {
   const repoRoot = resolve(options.repoRoot);
   const cacheRoot = options.cacheRoot ?? join(repoRoot, 'target', 'webui-recordings');
@@ -241,9 +253,18 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     if (located.has(cacheKey)) return located.get(cacheKey) ?? null;
     let found: string | null = null;
     const explicit = override ? env[override] : undefined;
+    // The checkout's own build of a tool it builds (newest first), so that
+    // captures and recordings use the code being reviewed, not an older
+    // installed binary that lacks its flags; then PATH.
+    const built = WORKSPACE_BUILT.has(tool)
+      ? ['debug', 'release']
+          .map(profile => join(env['CARGO_TARGET_DIR'] ?? join(repoRoot, 'target'), profile, tool))
+          .filter(path => existsSync(path))
+          .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
+      : [];
     const candidates = explicit
       ? [explicit]
-      : (env['PATH'] ?? '').split(delimiter).map(dir => join(dir, tool));
+      : [...built, ...(env['PATH'] ?? '').split(delimiter).map(dir => join(dir, tool))];
     for (const candidate of candidates) {
       try {
         accessSync(candidate, constants.X_OK);
@@ -362,11 +383,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
       });
     });
 
-  // One recording per scenario at a time in this process too.
-  const pending = new Map<string, Promise<string>>();
-
   const ensure = (name: string): Promise<string> => {
-    let run = pending.get(name);
+    // One recording per scenario at a time in this process too, across caches.
+    const slot = `${cacheRoot}\0${name}`;
+    let run = IN_FLIGHT.get(slot);
     if (!run) {
       run = (async () => {
         const id = key(name);
@@ -411,10 +431,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
           release();
         }
       })();
-      pending.set(name, run);
+      IN_FLIGHT.set(slot, run);
       run.then(
-        () => pending.delete(name),
-        () => pending.delete(name),
+        () => IN_FLIGHT.delete(slot),
+        () => IN_FLIGHT.delete(slot),
       );
     }
     return run;

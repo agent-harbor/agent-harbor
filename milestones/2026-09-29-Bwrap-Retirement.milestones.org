@@ -1170,7 +1170,7 @@
       measurement tables keep the old crate name on purpose. M1's references to the removed
       `bwrap_seccomp_denies_terminal_injection_and_vsock` now say it was removed in M4.
     - Confirmed: the 🚧 for the interactive dynamic read allow-list is right
-      (`milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md` M5/M9: ADDFD injection and
+      (`docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Linux.md` M5/M9: ADDFD injection and
       interactive approval prompts are not implemented).
     - Final state of the campaign's tree: `cargo check --workspace --all-targets` is clean,
       and nextest with `AH_REQUIRE_LANDLOCK_FIXTURE=1` over sandbox-core, sandbox-seccomp,
@@ -1205,3 +1205,17 @@
     - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md
     - .cspell.json
     - .vale/config/dictionaries/en_custom.dic
+
+** LEGACY-M35: Linux sandbox acceptance legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Linux.md][Linux sandbox acceptance historical record]].
+
+*** Deliverables
+    - [ ] The Bwrap Retirement plan M4/M5 owns retirement of the old bwrap/crate path. Preserve outstanding privileged debugging E2E and the M22 PAM follow-up, along with relevant network/CLI acceptance under the supported Linux sandbox.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

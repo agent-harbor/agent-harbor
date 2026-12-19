@@ -1,0 +1,101 @@
+{
+  "name": "@agent-harbor/canvas-replay",
+  "version": "0.1.0",
+  "description": "Zero-backend infinite-canvas multi-session replay engine for Agent Harbor",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./codec": {
+      "types": "./dist/types/codec/index.d.ts",
+      "import": "./dist/codec/index.js",
+      "default": "./dist/codec/index.js"
+    },
+    "./data": {
+      "types": "./dist/types/data/index.d.ts",
+      "import": "./dist/data/index.js",
+      "default": "./dist/data/index.js"
+    },
+    "./engine": {
+      "types": "./dist/types/engine/index.d.ts",
+      "import": "./dist/engine/index.js",
+      "default": "./dist/engine/index.js"
+    },
+    "./layout": {
+      "types": "./dist/types/layout/index.d.ts",
+      "import": "./dist/layout/index.js",
+      "default": "./dist/layout/index.js"
+    },
+    "./playback": {
+      "types": "./dist/types/playback/index.d.ts",
+      "import": "./dist/playback/index.js",
+      "default": "./dist/playback/index.js"
+    },
+    "./render": {
+      "types": "./dist/types/render/index.d.ts",
+      "import": "./dist/render/index.js",
+      "default": "./dist/render/index.js"
+    },
+    "./ui": {
+      "types": "./dist/types/ui/index.d.ts",
+      "import": "./dist/ui/index.js",
+      "default": "./dist/ui/index.js"
+    },
+    "./export": {
+      "types": "./dist/types/export/index.d.ts",
+      "import": "./dist/export/index.js",
+      "default": "./dist/export/index.js"
+    },
+    "./fixtures": {
+      "types": "./dist/types/fixtures/index.d.ts",
+      "import": "./dist/fixtures/index.js",
+      "default": "./dist/fixtures/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && vite build && tsc -p tsconfig.json --emitDeclarationOnly --outDir dist/types",
+    "clean": "rm -rf dist",
+    "dev": "vite",
+    "type-check": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "agent-harbor",
+    "canvas",
+    "replay",
+    "terminal",
+    "multi-session"
+  ],
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only",
+  "peerDependencies": {
+    "solid-js": "^1.9.5"
+  },
+  "peerDependenciesMeta": {
+    "solid-js": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "solid-js": "^1.9.9",
+    "typescript": "5.9.3",
+    "vite": "^7.1.9",
+    "vite-plugin-solid": "^2.11.9",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -267,7 +267,7 @@
    :END:
 
 *** Deliverables
-    - [X] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history =/calls= and each call's page =/calls/{id}= (WCALL-AREQ7). Done: the review in the call panel (=CallPanel.tsx= =VerdictReview=), with the confidence and the turns it cites, a low one first, and a delegated decision as "Recorded as decided"; the =call_verdict= kind in the contract, the selector, the CLI and the client types (Inbox-Prioritization.md). The hub lists a verdict to confirm as a =call_verdict= inbox item with no session (=inbox.rs= =caller_call_verdicts=; =vcp_1e_a_verdict_to_confirm_is_an_inbox_item=; the operator's decision of 2026-12-07). The call records: their store, request-signed on a hosted server (=voice_call_records=; =ah-local-db/tests/voice_call_records_store.rs=, SQLite and PostgreSQL; ah-migrate's floor and the hosted boot check; approved 2026-12-09 by ZK), and the hub's recorder and =GET /voice/call-records= (=call_records.rs=; =vcp_1e_call_records_outlive_a_restart=). The call history =/calls= (=pages/calls/=; =calls-page.test.tsx=; the hamburger menu after Settings), each call's page =/calls/{id}= that follows the call: the ring, this tab's call panel, a call on another device from its record with no audio, and the record afterwards (=CallPageView.tsx=, =CallRecord.tsx=; =call-page.test.tsx=; the shell shares its calls through =shell-calls.ts=), and the urgent call's "was this urgent?" mark (=POST /manager/urgent-calls/{callId}/mark=). platform's cross-tenant test of =voice_call_records= is on platform's =agents= (1699284, =migrator_forces_tenant_isolation_on_voice_call_records=). It fails with the table taken out of ah-migrate's request-signed list, on RLS off, no tenant policy and the request login's DELETE. Run on 2026-12-11 in a scratch worktree of agent-harbor 9c385ef24c with platform overridden to 1699284 (not pushed): =migration_pg= 35 tests run: 34 passed, 1 failed; the one failure is the tenant guardrail on prewarm_claims (issues/2026-12-11-prewarm-claims-is-a-tenant-table-without-forced-rls.org). agent-harbor's platform pin stays at 863cec96: who moves it over platform's eight code commits since then is on the operator's list
+    - [X] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history =/calls= and each call's page =/calls/{id}= (WCALL-AREQ7). Done: the review in the call panel (=CallPanel.tsx= =VerdictReview=), with the confidence and the turns it cites, a low one first, and a delegated decision as "Recorded as decided"; the =call_verdict= kind in the contract, the selector, the CLI and the client types (Inbox-Prioritization.md). The hub lists a verdict to confirm as a =call_verdict= inbox item with no session (=inbox.rs= =caller_call_verdicts=; =vcp_1e_a_verdict_to_confirm_is_an_inbox_item=; the operator's decision of 2026-12-07). The call records: their store, request-signed on a hosted server (=voice_call_records=; =ah-local-db/tests/voice_call_records_store.rs=, SQLite and PostgreSQL; ah-migrate's floor and the hosted boot check; approved 2026-12-09 by ZK), and the hub's recorder and =GET /voice/call-records= (=call_records.rs=; =vcp_1e_call_records_outlive_a_restart=). The call history =/calls= (=pages/calls/=; =calls-page.test.tsx=; the hamburger menu after Settings), each call's page =/calls/{id}= that follows the call: the ring, this tab's call panel, a call on another device from its record with no audio, and the record afterwards (=CallPageView.tsx=, =CallRecord.tsx=; =call-page.test.tsx=; the shell shares its calls through =shell-calls.ts=), and the urgent call's "was this urgent?" mark (=POST /manager/urgent-calls/{callId}/mark=). platform's cross-tenant test of =voice_call_records= is on platform's =agents= (1699284, =migrator_forces_tenant_isolation_on_voice_call_records=). It fails with the table taken out of ah-migrate's request-signed list, on RLS off, no tenant policy and the request login's DELETE. Run on 2026-12-11 in a scratch worktree of agent-harbor 9c385ef24c with platform overridden to 1699284 (not pushed): =migration_pg= 35 tests run: 34 passed, 1 failed; the one failure is tracked as SEC-890. agent-harbor's platform pin stays at 863cec96: who moves it over platform's eight code commits since then is on the operator's list
     - [X] The hub's confirm and discard routes, which hand a confirmed verdict to the Manager to relay: =GET=/=POST /voice/calls/{callId}/verdicts=; a call request or urgent call names its =origin=, and a confirmed verdict is posted into an origin conversation as a Manager turn (approved 2026-12-05 by ZK); the verdict keeps the engine's =confidence= and a =delegated= decision (=voice_engine.rs=, =handlers/voice_engine_calls.rs=)
 
 *** Verification
@@ -278,12 +278,37 @@
 ** VCP-M1f: The inbox voice mode toggle
    :PROPERTIES:
    :status: planned
-   :depends_on: VCP-M1d, the inbox voice-mode experiment's result (call-demo)
-   :complexity: medium
+   :depends_on: VCP-M1d; each item's brief from the Manager (fm-mgr, below)
+   :complexity: high
    :END:
 
+   The arm: the reset per item, the spec's working design and the engine's default when
+   =prepare= names none; =arm= stays a =prepare= option, so the experiment's answer changes a
+   default, not this code (call-demo, 2026-12-09: neither arm favoured on fixtures; settling it
+   needs one more operator session, both arms over the same three items).
+
 *** Deliverables
-    - [ ] "Inbox by voice" (WCALL-AREQ6): on, "Item 1 of N", off by the toggle, an end phrase or Hang up; the verdicts to confirm afterwards
+    - [X] "Inbox by voice" (WCALL-AREQ6): on, "Item 1 of N", off by the toggle, an end phrase or Hang up; the verdicts to confirm afterwards
+    - [X] The hub's =POST /api/v1/voice/inbox-mode= (naming the surface) and =DELETE=: the user's
+      pending items by inbox priority, one call of =kind= =inbox= whose =prepare= carries them as
+      =items= (title, brief, summary), the call's =item= and =item_done= events, a verdict per item
+      (=n=); =DELETE= ends it at once, mid-item included (Voice-Channel.md § The Inbox Voice Mode;
+      API.md)
+    - [ ] Each item's brief, written by the Manager by an event fork seeded from its journal, into
+      the call brief's template, the next item's prepared while the current one is discussed, and
+      re-briefed when its question changed since its snapshot. The hub asks by the Manager event
+      =inbox_item_brief_needed= (FM-AREQ25; approved 2026-12-17 by ZK) and reads the brief at
+      =GET /api/v1/manager/inbox-items/{itemId}/brief=; with no brief in time the item opens from
+      its own summary and says so. Built on the hub (=crates/ah-rest-server/src/voice_inbox_mode.rs=);
+      open: a brief written after the call starts reaches the engine only once it takes an
+      =item_brief= frame (asked of call-demo, 2026-12-14)
+    - [ ] Nothing relayed or journaled while the mode is on; after it ends, the Manager relays each
+      confirmed verdict to its session through the owning manager, and an unconfirmed one stays
+      "A verdict to confirm"
+    - [X] The WebUI: the "Inbox by voice" toggle where the user starts it (WebUI-Task-Details-Page.md
+      TDP-AREQ21, agreed by ux-home 2026-12-14: enabled while the mode is on, pressed with "Inbox by
+      voice: on", mirrored in the bell dropdown), "Item k of N: <title>" in the call bar and panel, and the verdicts
+      per item in the review the call panel and a call's page already show
 
 *** Verification
     - test_name: vcp_1f_inbox_voice_mode_tests
@@ -352,11 +377,11 @@
 
 *** Verification
     - test_name: vcp_m1j_verdict_answers
-      description: The answer parser over =say -o= fixtures: confirm, a correction, discard, later, undo within and after 10 s, doubt, and "next" while a read-back is pending
-      status: pending
+      description: The answer parser over =say -o= fixtures: confirm, a correction, discard, later, undo within and after 10 s, doubt, and "next" while a read-back is pending (=PoC/voice-mode/conductor/tests/test_verdict_answers_spoken.py=: 13 answers in two voices, transcribed by the cascade's speech service on 2026-12-18; transcripts and the results table in =tests/fixtures/verdict-answers/=, no audio; 26 of 26 as the spec says, and "Confirm." is doubt because "confirm" is not a confirm word)
+      status: passing
     - test_name: vcp_m1j_advance_modes
-      description: Each =advance= mode over a scripted inbox of three items: auto opens the next item after 3 s unless held; command waits; both does either
-      status: pending
+      description: Each =advance= mode over a scripted inbox of three items: auto opens the next item after 3 s unless held; command waits; both does either (the engine's side: =PoC/voice-mode/conductor/tests/test_engine_advance_modes.py=, against the call engine with the advance time shortened; the hub's =POST /api/v1/voice/inbox-mode/next= is not covered here)
+      status: passing
 
 ** VCP-M1k: Large-screen mode and the companion display
    :PROPERTIES:
@@ -368,7 +393,15 @@
 *** Deliverables
     - [X] WCALL-AREQ9's large-screen layout and verdict card; =?display=large=: Settings → Calls → Large-screen mode on this device (=large-screen-mode.ts=), the surface's =screen = "large"=, the call alone over the page (=ActiveCall.tsx=; =active-call-large.test.tsx=), =/calls/{id}?display=large= over the shell, and a ring as a banner that never moves the focus (=RingToast.tsx=; =ring-toast-large.test.tsx=); ux-home agreed 2026-12-10
     - [X] Show on…, =POST /api/v1/voice/calls/{callId}/display=, and a call shown on a surface with no microphone while another carries its audio. Done: the hub's route and the ring stream's =display= event, refusing an unknown or ended call (404) and a surface that is unknown, has no screen or carries the audio (422) (=handlers/voice_engine_calls.rs= =show_call_on=; =vcp_m1k_show_on_sends_the_call_to_a_surface_with_a_screen=); the client's =showVoiceCallOn= and =display= frame, and a tab opening a call shown on its own surface at =/calls/{id}?display=large= (=rings.ts= =onDisplay=, =AppShell.tsx=; =rings.test.ts=, =app-shell-rings.test.tsx=). Then (online surfaces approved 2026-12-12 by ZK): the hub's =online= in =GET /voice/surfaces=, counting each surface's ring-stream subscriptions (=voice_surfaces.rs=; =vcp_m1k_a_surface_is_online_while_a_page_subscribes_as_it=), and the list in the call panel: the online surfaces with a screen, without the one carrying the audio, read when Show on… opens, "No other screen is open" when empty, Back closing it (=show-on.ts=, =CallPanel.tsx=; =show-on.test.ts=, =call-panel.test.tsx=, =answered.test.ts=; stories =ShowOnTwoScreens=, =ShowOnNoOtherScreen=)
-    - [ ] The display-only page for TV browsers too old for the WebUI's bundle: the same call and verdict components at a legacy build target, whose engine is a build setting
+    - [ ] The display-only page for TV browsers too old for the WebUI's bundle: the same call and verdict components at a legacy build target, whose engine is a build setting. Slices (WCALL-AREQ9 "Older TV browsers"; approved 2026-12-17 by ZK), each test-first:
+      - [ ] (a) The hub keeps the call shown on each surface: =GET /voice/surfaces/{surfaceId}/display= gives it, or 204, until the call is over; a poll counts the surface online for 10 s (=vcp_m1k_a_polling_surface_gets_the_call_shown_on_it=)
+      - [ ] (b) The call's events as JSON for a poll, =?after=<n>= giving only the newer ones (=vcp_m1k_call_events_by_poll=)
+      - [ ] (c) The legacy build: a second entry for the display-only page, built at the target the WebUI build's setting names (first: Chromium 47), loaded as a =nomodule= script beside the main bundle, in the Nix WebUI build too; the bundle checked to parse at its target, and the shared call and verdict components checked to use no Solid store (=vcp_m1k_legacy_bundle_parses_at_its_target=)
+      - [ ] (d) The page: =/display/{surfaceId}= waiting and polling, then the call and its verdict cards by polling, with the arrows, OK and the platform's Back key; no audio, no motion (=display-only-page.test.tsx=)
+      - [ ] (e) The hub serves =/display/{surfaceId}= and =/calls/{id}?display=large= with both scripts from its embedded WebUI (=vcp_m1k_display_only_page_is_served=)
+      - [ ] Operator step, manual and not a test: open =/display/{surfaceId}= on a real webOS 3–4 TV and a
+        Tizen 3 TV, show a call on it, and walk it with the remote (OK, the arrows, Back); no automated
+        test can run Chromium 47
     - [X] Storybook first (ux-home, 2026-11-30): =Calls/LargeScreen= at a 1920 × 1080 viewport over =stand-ins/calls.ts=, with no network: a call in progress, the verdict card, "Done" with Undo, a companion display and a ring banner (=components/calls/large-screen/=, =large-screen.test.tsx=; for ux-home's review before the page uses them). ux-home's review of 2026-12-09 (not yet: 3 blocking points, 4 smaller) is addressed: text only in =--text-primary= on the page, the primary buttons an edge and an icon rather than a fill, the ring banner in the call's flow (a story's play function checks it covers nothing), the 7:1 pair and its substitutes in the theme test (=large-screen-tokens.test.ts=, =theme-contrast.test.ts=), Back out of Change, and the missing stories. Its re-review is requested
 
 *** Verification
@@ -379,7 +412,7 @@
       description: Playwright, two browser contexts: a call held on one and shown on the other; Confirm on the display takes effect once, and a shared surface outside a call cannot confirm
       status: pending
     - test_name: vcp_m1k_display_only_legacy_build
-      description: The display-only page built at its legacy target renders the call and the verdict card in a browser of that engine, with D-pad input only
+      description: The display-only page built at its legacy target renders the call and the verdict card in a browser of that engine, with D-pad input only. The Nix store has no Chromium 47, so the automated check is the bundle parsing at its target plus Playwright on the current Chromium running the legacy bundle alone, as a plain script (a current browser skips a =nomodule= script, so the test page loads it without that attribute); a webOS or Tizen device check is manual
       status: pending
 
 ** VCP-M1l: Keyboard and D-pad on every call surface
@@ -533,3 +566,22 @@
     - test_name: vuc_c8_urgent_call_records_review
       description: Carried from VUC-C8 (authoritative there)
       status: pending
+
+** LEGACY-M42A: Live voice transport and disclosure follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The [[file:../docs/archive/milestone-status/Voice-Local-Backends.md][Voice Local Backends archive]] records REST WAV chunking, audio playback,
+   synthetic call coverage and local Tier-1 disclosure. VCP-M1b/M1d/M1g/M1i
+   govern the call bridge, WebUI and app surfaces, and capability declarations.
+   [[file:2026-11-27-Voice-Apps.milestones.org::*VA-I1: Endpoint pairing and registry][Voice Apps VA-I1]] covers endpoint pairing. VA-I3 owns the voice-app triggers.
+
+*** Deliverables
+    - [ ] Verify live low-latency WebRTC input and output, including barge-in and propagation of a manager interruption to active upstream work. Keep the existing REST chunk and deterministic synthetic results as their own evidence.
+    - [ ] Finish live Slack and Telegram call or voice-message adapter acceptance. The VMC6 synthetic Telegram origin test covers metadata; it leaves the transport test pending.
+    - [ ] Close the remaining VMC5b cross-surface disclosure work. Show real active mic and screen/window capture, with actual app/window context and platform capture permissions. Verify retained artifact events and deletion against shared retention policy; the local Tier-1 eligibility and delete callbacks already have recorded tests.
+
+*** Verification
+    Live transport, interruption, disclosure and retained-artifact cases in the
+    archive remain pending for the affected surfaces.

@@ -327,11 +327,11 @@ Future candidates (not committed yet):
   - Promising because Tabby documents an internal plugin API surface (`tabby-core`, `tabby-terminal`) with tab/session concepts.
   - Risk: this appears primarily as an in-process extension API rather than a stable external CLI contract for cross-process pane/tab orchestration.
   - Before committing to backend work, confirm a stable automation boundary we can rely on from `ah-mux` without shipping a custom Tabby plugin as a hard dependency.
-  - References: [Tabby developer docs](https://docs.tabby.sh/community/development), [Tabby API package docs](https://tabby.sh/api/modules/tabby_core.html)
+  - References: [Tabby developer docs](https://github.com/Eugeny/tabby/blob/master/HACKING.md), [Tabby API package docs](https://tabby.sh/api/modules/tabby_core.html)
 - Warp (Windows/macOS/Linux):
   - Promising because Warp documents split panes and launch configurations (including YAML with windows/tabs/panes/commands), plus a URI scheme for opening windows/tabs/launch configs.
   - Risk: available docs emphasize UX actions and launch config workflows; we still need to validate whether Warp exposes enough low-level programmatic control to match the `Multiplexer` trait semantics (targeted split/focus/list/send operations) without brittle UI automation.
-  - References: [Warp launch configurations](https://docs.warp.dev/knowledge-and-collaboration/launch-configurations), [Warp URI scheme](https://docs.warp.dev/developer-tools/uri-scheme), [Warp panes](https://docs.warp.dev/terminal/panes)
+  - References: [Warp launch configurations](https://docs.warp.dev/terminal/sessions/launch-configurations), [Warp URI scheme](https://docs.warp.dev/terminal/more-features/uri-scheme), [Warp panes](https://docs.warp.dev/terminal/windows/split-panes)
 
 Each individual doc should answer all template questions and provide copy‑pasteable commands for:
 

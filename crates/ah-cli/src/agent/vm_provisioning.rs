@@ -346,6 +346,8 @@ impl AgentStartArgs {
             prefix_normalization: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            agent_config_probed_version: Default::default(),
+            agent_config_experiment_flag: Default::default(),
             launch_prompt_recorder: None,
             notification_section_follow_up: None,
             adopted_session_row: None,

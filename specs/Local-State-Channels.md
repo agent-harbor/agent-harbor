@@ -43,16 +43,15 @@ promotion gate's candidate build, which is never published
 ([Database-Promotion-Gates.md § Fixture tests](Database-Promotion-Gates.md#fixture-tests)).
 
 The channel is part of the version string, as a field after the build date
-(`0.7.2-dev+5296e9b57.agents (release, 2026-10-24, channel release)`; the
-first slot stays the Cargo profile, see
+(`0.7.2 (release, 2026-10-24, channel release)`; the first slot stays the
+Cargo profile, see
 [Versioning-Strategy.md](Versioning-Strategy.md#version-string-formats); a
 dev build appends its checkout id: `channel dev, checkout 0123456789ab`), of
 the daemon's PID file (`"channel"`, `"checkout_id"`) and of the daemon
-handshake. The `release` channel is
-not the "release build" of
-[Versioning-Strategy.md § Build Identification](Versioning-Strategy.md#build-identification)
-(a clean tree at an exact `vX.Y.Z` tag): every packaged commit on a release
-ref is `release`-channel, tagged or not.
+handshake. The channel is also the build type of
+[Versioning-Strategy.md § Build Identification](Versioning-Strategy.md#build-identification):
+a `release`-channel build reports the plain version (`0.7.2`), tagged or not,
+and a `dev` build `0.7.2-dev` with its git metadata.
 
 A dev build carries a **checkout id**, fixed at build time: the first 12 hex
 digits of the SHA-256 of the canonical absolute path of the Cargo workspace

@@ -33,6 +33,7 @@ pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod fleet_balance;
+pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fleet_servers;
 pub mod inbox_cursors;
@@ -322,6 +323,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionProxySilenceEvent,
             SessionProxyOverloadHoldEvent,
             SessionOverloadResumeEvent,
+            SessionAntiHaltingEvent,
             SessionInvestigationVerdictEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
@@ -335,6 +337,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxBoost,
             InboxSessionSummary,
             InboxItem,
+            InboxQuestionPayload,
             InboxManagerComposing,
             InboxSecurityGate,
             InboxSecurityApproval,

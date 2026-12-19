@@ -455,6 +455,8 @@ pub struct VoiceCalls {
     pub engine: Arc<VoiceEngine>,
     /// The user's surfaces and their capabilities (VCP-M1i).
     pub surfaces: Arc<crate::voice_surfaces::SurfaceRegistry>,
+    /// The inbox voice mode's calls and their items' briefs (VCP-M1f).
+    pub inbox_modes: Arc<crate::voice_inbox_mode::InboxModes>,
 }
 
 impl VoiceCalls {
@@ -469,6 +471,7 @@ impl VoiceCalls {
             rings,
             engine,
             surfaces: Arc::new(crate::voice_surfaces::SurfaceRegistry::default()),
+            inbox_modes: Arc::new(crate::voice_inbox_mode::InboxModes::default()),
         })
     }
 }
@@ -677,9 +680,50 @@ impl VoiceEngine {
             self.forget_ended(&call.call_id);
             return;
         }
-        // A surface that answers and never attaches its media leaves the
-        // engine's call unanswered; it is hung up.
-        let weak = Arc::downgrade(&call);
+        Self::hang_up_without_media(&call);
+    }
+
+    /// An inbox voice mode call (`POST /api/v1/voice/inbox-mode`,
+    /// `crate::voice_inbox_mode`): it never rings, since turning the mode on
+    /// is the answer (`specs/WebUI-PRD.md` WCALL-AREQ6). The engine is
+    /// connected at `{engine_url}/calls/{callId}` and sent `prepare`, and
+    /// the call is bound to `answered`'s surface at once; as for an
+    /// answered ring, the engine is told `answer` only when that surface's
+    /// media socket attaches. `None` without an engine configured.
+    pub fn start_inbox(
+        self: &Arc<Self>,
+        answered: crate::voice_rings::AnsweredCall,
+        prepare: Value,
+    ) -> Option<Arc<EngineCall>> {
+        let url = self.url.clone()?;
+        let (control, receiver) = mpsc::channel(QUEUE);
+        let call = EngineCall::new(answered, Some(control.clone()), Arc::clone(&self.changed));
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(call.call_id.clone(), Arc::clone(&call));
+        // Queued before the connection reads its controls, so the engine's
+        // first events already reach the call; an engine that cannot be
+        // reached ends it as `engine_unavailable` (`fail_pending`).
+        if control.try_send(Control::Bind(Arc::clone(&call))).is_err() {
+            return None;
+        }
+        let engine = Arc::downgrade(self);
+        let tenant = call.tenant.clone();
+        let call_id = call.call_id.clone();
+        let token = self.token.clone();
+        tokio::spawn(async move {
+            run_connection(engine, url, token, tenant, call_id, prepare, receiver).await;
+        });
+        Self::hang_up_without_media(&call);
+        Some(call)
+    }
+
+    /// A surface that answers and never attaches its media leaves the
+    /// engine's call unanswered; it is hung up after
+    /// [`MEDIA_ATTACH_TIMEOUT`].
+    fn hang_up_without_media(call: &Arc<EngineCall>) {
+        let weak = Arc::downgrade(call);
         tokio::spawn(async move {
             tokio::time::sleep(MEDIA_ATTACH_TIMEOUT).await;
             let Some(call) = weak.upgrade() else { return };

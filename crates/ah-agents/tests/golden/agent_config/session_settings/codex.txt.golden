@@ -13,6 +13,7 @@ default model: (none)
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   effort | delivered | `-c model_reasoning_effort="high"`; the model's levels are not recorded, so the level is passed as asked and the agent decides
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | unsupported | Codex has no ignore file and no path-scoped deny rule

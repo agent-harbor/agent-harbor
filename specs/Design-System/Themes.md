@@ -210,6 +210,12 @@ Checked for every theme by `webui/app/src/__tests__/theme-contrast.test.ts`
   action's fill and its hover >= 4.5:1;
 - status words (`--status-<state>-text`) >= 4.5:1 and status dots
   (`--status-<state>`) >= 3:1 on page, section, card, popup and hover;
+- a status chip's word on its tint >= 4.5:1 over the page, section,
+  chrome, card, elevated, popup and hover surfaces. The tint is the
+  state's tone at `--status-tint` (9 %, one share for every theme and the
+  UI kit's `--ah-tint`) over the surface, for both the `.chip-<state>`
+  classes and the `bg-status-<state>-bg` utilities. The neutral chip
+  (`.chip-neutral`) is its secondary text on its own 20 % tint of that text;
 - status colours distinct (OKLab distance, L in 0–1): every pair of the six
   coloured states (active, queued, waiting, warning, error, success) and the
   two greys (paused, skipped) at least **0.08** apart — about where a 6 px
@@ -407,8 +413,9 @@ and the Desktop App's onboarding wizard
   have a knob for animation speed I guess"). Both are account preferences
   by the same rules, THM-8a to THM-8i word for word with "motion" (or
   "motion speed") for "theme": their account fields are `motion` (`system`,
-  `on`, `off`) and `motion_speed` (`slow`, `normal`, `fast`), both ☐
-  planned on the server ([API.md § User Preferences](../REST-Service/API.md#user-preferences));
+  `on`, `off`) and `motion_speed` (`slow`, `normal`, `fast`), kept by the
+  server as opaque strings it checks only for shape, so a new value needs no
+  server change ([API.md § User Preferences](../REST-Service/API.md#user-preferences));
   their device copies are `ah.ui.motion` and `ah.ui.motionSpeed`, their
   pending marks `ah.ui.motion.pending` and `ah.ui.motionSpeed.pending`;
   `?motion=` / `?motionSpeed=` pins that setting on a page; and `system`
