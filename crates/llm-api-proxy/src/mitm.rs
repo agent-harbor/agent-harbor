@@ -71,6 +71,7 @@ use crate::account_cache::{
     ResolvedCredential, RewrittenHeaders,
 };
 use crate::account_limits::AccountLimitRecorder;
+use crate::launch_health::OrganizationRefusalRecorder;
 use crate::monitor_bootstrap::{self, Interception, MonitorBootstrap, SyntheticResponse};
 use crate::notification_injection::response::WebSocketNoter;
 use crate::notification_injection::{
@@ -152,6 +153,12 @@ pub struct AccountCacheCapture {
     /// the credential that served it (Account Limits Dashboard AL2;
     /// [`record_account_limit_headers`]).
     pub limits: Option<Arc<AccountLimitRecorder>>,
+    /// Records the organization refusal the provider answers the session's
+    /// account's login with in the device's credential store, so the
+    /// launcher's selection excludes the account
+    /// (`specs/Credentials-Management.md` § Accounts their organization
+    /// refuses, rule 1; [`OrganizationRefusalRecorder::observe`]).
+    pub organization_refusals: Option<Arc<OrganizationRefusalRecorder>>,
 }
 
 impl AccountCacheCapture {
@@ -3447,6 +3454,50 @@ fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: 
     true
 }
 
+/// The largest decoded error body read for the organization refusal: the
+/// provider's error envelope is a few hundred bytes.
+const REFUSAL_BODY_MAX: usize = 64 * 1024;
+
+/// Record the organization refusal, when `capture` is one, on the account
+/// its limits are attributed to ([`limit_attributed_account`]), in the
+/// device's credential store (`specs/Credentials-Management.md` § Accounts
+/// their organization refuses, rule 1). The refusal is read from `body`
+/// decoded by the answer's `Content-Encoding` (`headers`). Awaited before
+/// the answer's capture is published, so the record is on disk before the
+/// agent, which stops at the refusal, ends the session. Nothing happens
+/// without `--account-health-dir`, or for an answer other than `401`/`403`.
+async fn record_organization_refusal(
+    context: &MitmProxyContext,
+    active: Option<&ActiveAccountCredential>,
+    capture: &MitmCapture,
+    headers: &http::HeaderMap,
+    body: &[u8],
+) {
+    let Some(recorder) = context.account_cache.organization_refusals.as_ref() else {
+        return;
+    };
+    if !matches!(capture.status, 401 | 403) {
+        return;
+    }
+    let content_encoding = headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok());
+    let Some(decoded) =
+        crate::content_coding::decode_content_coding(content_encoding, body, REFUSAL_BODY_MAX)
+    else {
+        tracing::debug!("an error answer's body could not be decoded for the refusal check");
+        return;
+    };
+    recorder
+        .observe(
+            limit_attributed_account(context, active),
+            capture.status,
+            capture.local_answer,
+            &decoded,
+        )
+        .await;
+}
+
 /// Publish one request's (or WebSocket turn's) absorbed-overload episode:
 /// `attempts` overloads absorbed, `waited` spent retrying. Nothing is sent
 /// for an episode without absorbed overloads or without a listener.
@@ -4430,6 +4481,14 @@ where
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
     let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
+    record_organization_refusal(
+        &context,
+        active_credential.as_ref(),
+        &capture,
+        &headers,
+        &response_summary,
+    )
+    .await;
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4988,6 +5047,14 @@ async fn handle_h2_request(
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
     let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
+    record_organization_refusal(
+        &context,
+        active_credential.as_ref(),
+        &capture,
+        &headers,
+        &response_summary,
+    )
+    .await;
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -16626,6 +16693,7 @@ data: [DONE]
                 rewriter: Some(rewriter.clone()),
                 ledger: Some(ledger.clone()),
                 limits: None,
+                organization_refusals: None,
             },
             monitor_bootstrap: None,
             spend_gate: None,

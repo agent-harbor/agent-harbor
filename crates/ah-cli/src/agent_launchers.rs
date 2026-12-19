@@ -3402,6 +3402,21 @@ pub struct AccountLimitsRecording {
     pub agent: AgentSoftware,
     /// The stored account the launch runs on.
     pub account: String,
+    /// The device's credential store, where a host wrapper records the
+    /// organization refusal ([`with_account_health_args`]). Resolved with
+    /// the recording, while the launch's environment still names the store
+    /// (`AH_HOME`): the launch scrubs it before the wrapper's command line is
+    /// built. `None` when it cannot be resolved.
+    pub credentials_dir: Option<PathBuf>,
+}
+
+/// The launch's credential store directory, from the environment as the
+/// launch resolves it (`AH_HOME`, else the configuration directory).
+fn launch_credentials_dir() -> Option<PathBuf> {
+    crate::agent::start::AgentStartArgs::credentials_config_from_env()
+        .and_then(|config| config.storage_dir().map_err(anyhow::Error::from))
+        .inspect_err(|error| tracing::debug!(%error, "no credential store for refusals"))
+        .ok()
 }
 
 impl AccountLimitsRecording {
@@ -3455,6 +3470,7 @@ impl AccountLimitsRecording {
         };
         Some(Self {
             sink: AccountLimitsSink::Database(database.to_path_buf()),
+            credentials_dir: launch_credentials_dir(),
             device_id,
             agent,
             account: account.to_string(),
@@ -3545,6 +3561,7 @@ impl AccountLimitsRecording {
         let capability = capability(qualified).await?;
         Some(Self {
             sink: AccountLimitsSink::SessionListener(capability),
+            credentials_dir: None,
             device_id,
             agent,
             account: account.to_string(),
@@ -3618,6 +3635,56 @@ pub(crate) fn with_account_limits_args(
         inserted.push(format!("--credential-account={}", recording.account));
     }
     wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
+/// Add `--account-health-dir=<credentials_dir>` to a transparent-capture
+/// wrapper command line already given the limit recorder's options
+/// ([`with_account_limits_args`]), so `llm-api-proxy` records the
+/// organization refusal the provider answers the launch's account's login
+/// with in the device's credential store (`specs/Credentials-Management.md`
+/// § Accounts their organization refuses, rule 1). It names the agent with
+/// the recorder's `--account-limits-agent`, and the account as the recorder
+/// attributes it.
+///
+/// Only a wrapper on the host (sinks [`AccountLimitsSink::Database`] and
+/// [`AccountLimitsSink::HostViaDaemon`]) gets it: a sandboxed wrapper cannot
+/// write the store. Without a `recording`, a store directory or the `--`
+/// that starts the child command, the line is returned unchanged. The store
+/// is the one the recording resolved ([`AccountLimitsRecording::credentials_dir`]):
+/// by the time the wrapper's command line is built the launch has scrubbed
+/// `AH_HOME` from its environment, so resolving it here would name another
+/// store. [`with_account_health_dir`] takes it as an argument.
+pub(crate) fn with_account_health_args(
+    wrapper_args: Vec<String>,
+    recording: Option<&AccountLimitsRecording>,
+) -> Vec<String> {
+    let credentials_dir = recording.and_then(|recording| recording.credentials_dir.clone());
+    with_account_health_dir(wrapper_args, recording, credentials_dir.as_deref())
+}
+
+/// [`with_account_health_args`] with the store directory `credentials_dir`.
+pub(crate) fn with_account_health_dir(
+    mut wrapper_args: Vec<String>,
+    recording: Option<&AccountLimitsRecording>,
+    credentials_dir: Option<&Path>,
+) -> Vec<String> {
+    let on_host = recording.is_some_and(|recording| {
+        matches!(
+            recording.sink,
+            AccountLimitsSink::Database(_) | AccountLimitsSink::HostViaDaemon { .. }
+        )
+    });
+    let (true, Some(credentials_dir)) = (on_host, credentials_dir) else {
+        return wrapper_args;
+    };
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    wrapper_args.insert(
+        separator,
+        format!("--account-health-dir={}", credentials_dir.to_string_lossy()),
+    );
     wrapper_args
 }
 
@@ -5617,6 +5684,30 @@ mod tests {
             "the child command is unchanged"
         );
 
+        // ---- a host wrapper records organization refusals in the store ----
+        let store = dir.path().join("credentials");
+        let health = with_account_health_dir(line.clone(), Some(&recording), Some(&store));
+        let health_option = format!("--account-health-dir={}", store.to_string_lossy());
+        assert!(
+            wrapper_options(&health).contains(&health_option.as_str()),
+            "{health_option} is a wrapper option: {health:?}"
+        );
+        assert_eq!(
+            &health[health.len() - 3..],
+            ["--", "claude", "--print"],
+            "the child command is unchanged"
+        );
+        assert_eq!(
+            with_account_health_dir(line.clone(), None, Some(&store)),
+            line,
+            "no recording, no health option"
+        );
+        assert_eq!(
+            with_account_health_dir(line.clone(), Some(&recording), None),
+            line,
+            "no store, no health option"
+        );
+
         // ---- a line that already names the account keeps its own ----
         for named in [
             "--account-credential=work-fixture=/profiles/a.json",
@@ -5934,6 +6025,15 @@ mod tests {
         assert!(
             line.iter().all(|arg| !arg.starts_with("--account-limits-database")),
             "never the database: {line:?}"
+        );
+        assert_eq!(
+            with_account_health_dir(
+                line.clone(),
+                Some(&recording),
+                Some(std::path::Path::new("/store/credentials"))
+            ),
+            line,
+            "a sandboxed wrapper cannot write the store and is not asked to"
         );
         assert!(
             line.iter().all(|arg| !arg.contains(token) && !arg.contains("41733")),

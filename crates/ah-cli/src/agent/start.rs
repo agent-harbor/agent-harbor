@@ -6686,10 +6686,9 @@ impl AgentStartArgs {
         // Account Limits Dashboard AL2b: and the limit recorder, which writes
         // the limit headers and usage-call bodies of the session's responses
         // to the daemon database, attributed to the launch's stored account.
-        let proxy_args = crate::agent_launchers::with_account_limits_args(
-            proxy_args,
-            self.launch_affinity.account_limits_recording.as_ref(),
-        );
+        let recording = self.launch_affinity.account_limits_recording.as_ref();
+        let proxy_args = crate::agent_launchers::with_account_limits_args(proxy_args, recording);
+        let proxy_args = crate::agent_launchers::with_account_health_args(proxy_args, recording);
         // AL2c: a sandboxed launch's recorder gets its ingest coordinates in
         // the wrapper's environment, set after the agent's own below.
         let mut account_limits_env = crate::agent_launchers::with_account_limits_env(
@@ -15629,7 +15628,7 @@ impl AgentStartArgs {
             });
         }
 
-        let mut account_notice = None;
+        let account_notice;
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = match &self.remote_llm_proxy {
             Some(remote) => {
@@ -15658,6 +15657,9 @@ impl AgentStartArgs {
                         );
                     }
                 }
+                account_notice = remote.selected_account().map(|account| {
+                    super::account_resolution::AccountNotice::announce_remote(&self.agent, account)
+                });
                 ResolvedCredentials::EnvironmentFallback
             }
             None => {

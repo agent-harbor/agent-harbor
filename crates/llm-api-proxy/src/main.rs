@@ -1241,6 +1241,22 @@ enum Commands {
         #[arg(long = "account-limits-ingest")]
         account_limits_ingest: bool,
 
+        /// Record the organization refusal the provider answers the session's
+        /// account's login with (its organization turned off the agent's
+        /// subscription access) in the launch health file of the credential
+        /// store at this directory, so the launcher's selection excludes the
+        /// account (`specs/Credentials-Management.md` § Accounts their
+        /// organization refuses). The account is the active
+        /// `--account-credential` profile, else `--credential-account`, of the
+        /// agent `--account-limits-agent` names. A write that fails is logged
+        /// and never affects the request.
+        #[arg(
+            long = "account-health-dir",
+            value_name = "PATH",
+            requires = "account_limits_agent"
+        )]
+        account_health_dir: Option<PathBuf>,
+
         /// Collection mode for `AGENT` (`claude`, `codex` or `gemini`;
         /// Account Limits Dashboard AL19): the MITM forwards only that agent's
         /// allow-list of non-inference requests (its usage call) and answers
@@ -1348,7 +1364,7 @@ enum Commands {
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "manager_feed",
+                "account_limits_ingest", "account_health_dir", "monitor_bootstrap", "manager_feed",
                 "prefix_normalization", "proxy_note", "agent_config_delivery",
                 "rewrite_sync_questions", "collection_mode",
             ]
@@ -1916,6 +1932,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             account_limits_device_id,
             account_limits_agent,
             account_limits_ingest,
+            account_health_dir,
             collection_mode,
             monitor_bootstrap,
             agent_overload_timing,
@@ -2040,6 +2057,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_device_id,
                     account_limits_agent,
                     account_limits_ingest,
+                    account_health_dir,
                 },
                 monitor_bootstrap,
                 agent_overload_timing,
@@ -3161,6 +3179,8 @@ struct AccountCacheCliArgs {
     account_limits_agent: Option<String>,
     /// `--account-limits-ingest`.
     account_limits_ingest: bool,
+    /// `--account-health-dir`.
+    account_health_dir: Option<PathBuf>,
 }
 
 /// Where the ledger and its summary live under `--out-dir`.
@@ -3213,11 +3233,41 @@ fn build_account_cache_capture(
         None
     };
     let limits = build_account_limit_recorder(args)?;
+    let organization_refusals = build_organization_refusal_recorder(args)?;
     Ok(llm_api_proxy::mitm::AccountCacheCapture {
         rewriter,
         ledger,
         limits,
+        organization_refusals,
     })
+}
+
+/// The MITM's recorder of organization refusals
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 1): `--account-health-dir` names the credential store, and
+/// `--account-limits-agent` (which clap requires with it) the agent whose
+/// accounts it holds.
+fn build_organization_refusal_recorder(
+    args: &AccountCacheCliArgs,
+) -> Result<
+    Option<std::sync::Arc<llm_api_proxy::launch_health::OrganizationRefusalRecorder>>,
+    Box<dyn std::error::Error>,
+> {
+    let Some(dir) = args.account_health_dir.as_ref() else {
+        return Ok(None);
+    };
+    let invalid = |message: String| -> Box<dyn std::error::Error> {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
+    };
+    let agent = args.account_limits_agent.as_deref().ok_or_else(|| {
+        invalid("--account-health-dir requires --account-limits-agent".to_string())
+    })?;
+    let agent: ah_domain_types::AgentSoftware = agent
+        .parse()
+        .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
+    Ok(Some(std::sync::Arc::new(
+        llm_api_proxy::launch_health::OrganizationRefusalRecorder::new(dir.clone(), agent),
+    )))
 }
 
 /// The MITM's limit-header recorder (Account Limits Dashboard AL2), writing

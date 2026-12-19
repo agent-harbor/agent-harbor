@@ -118,6 +118,13 @@ pub const ACCOUNT_HEALTH_FILE: &str = "account-health.json";
 /// The health file's `format`.
 pub const ACCOUNT_HEALTH_FORMAT: &str = "ah-account-health/v1";
 
+/// The device store's file of the organization refusals local launches met
+/// (`specs/Credentials-Management.md` § Accounts their organization
+/// refuses), in the [`ACCOUNT_HEALTH_FORMAT`]. Kept apart from
+/// [`ACCOUNT_HEALTH_FILE`], which the remote proxy rewrites whole from its
+/// memory and would drop a record another process added.
+pub const LAUNCH_ACCOUNT_HEALTH_FILE: &str = "launch-account-health.json";
+
 /// Longest failure class kept (the provider's error code, sanitized).
 const MAX_FAILURE_CLASS_LEN: usize = 64;
 
@@ -496,6 +503,15 @@ impl AccountHealthRecord {
     pub fn needs_operator(&self) -> bool {
         self.state == HealthState::Unhealthy
             && self.cause == Some(UnhealthyCause::OrganizationRefused)
+    }
+
+    /// Whether a successful verification at `verified_at_ms` ends this
+    /// organization refusal: it must postdate the latest refusal (the mark's
+    /// time), as [`AccountHealthBook::record_verified`] requires. `false`
+    /// for a record that is not a refusal in force.
+    pub fn refusal_ended_by_verification(&self, verified_at_ms: i64) -> bool {
+        self.needs_operator()
+            && verified_at_ms > self.unhealthy_at_ms.unwrap_or(self.first_failure_at_ms)
     }
 
     /// When this organization refusal began (Unix ms): the first refusal of
@@ -1025,10 +1041,80 @@ pub fn account_health_path(credentials_dir: &Path) -> PathBuf {
 /// Read the health file of `credentials_dir`. A missing file, one that does
 /// not parse or has another format, is `None`.
 pub fn read_account_health(credentials_dir: &Path) -> Option<AccountHealthFile> {
-    std::fs::read(account_health_path(credentials_dir))
+    read_health_file(&account_health_path(credentials_dir))
+}
+
+/// The health file at `path`, as [`read_account_health`] reads it.
+fn read_health_file(path: &Path) -> Option<AccountHealthFile> {
+    std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<AccountHealthFile>(&bytes).ok())
         .filter(|file| file.format == ACCOUNT_HEALTH_FORMAT)
+}
+
+/// The launch health file's path in the store `credentials_dir`
+/// ([`LAUNCH_ACCOUNT_HEALTH_FILE`]).
+pub fn launch_account_health_path(credentials_dir: &Path) -> PathBuf {
+    credentials_dir.join(LAUNCH_ACCOUNT_HEALTH_FILE)
+}
+
+/// Record the organization refusal a local launch met on `account_id`
+/// (`<agent>:<name>`) at `now_ms` in the launch health file of
+/// `credentials_dir` (`specs/Credentials-Management.md` § Accounts their
+/// organization refuses, rule 1). The file is read, changed and replaced
+/// under its cross-process lock (`.launch-account-health.json.lock`), so
+/// the capture proxies of concurrent sessions never lose each other's
+/// records. Returns what the refusal did to the account's record.
+pub async fn record_launch_organization_refusal(
+    credentials_dir: &Path,
+    account_id: &str,
+    now_ms: i64,
+) -> crate::Result<HealthTransition> {
+    let path = launch_account_health_path(credentials_dir);
+    let _lock = crate::storage::lock_login_file(&path).await?;
+    let mut book = read_health_file(&path).map(AccountHealthBook::from_file).unwrap_or_default();
+    let transition =
+        book.record_organization_refusal(account_id, now_ms, &HealthSettings::default());
+    // Written whatever the transition: a repeated refusal moves the mark's
+    // time, which a verification has to postdate to end it.
+    crate::storage::atomic_write_private_file(
+        &path,
+        &serde_json::to_vec_pretty(&book.to_file(now_ms))?,
+    )
+    .await?;
+    Ok(transition)
+}
+
+/// The organization refusals in force on the device store `credentials_dir`,
+/// by account id: the refused records of the launch health file and of the
+/// remote proxy's health file, when this host serves one on the store
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 2). Where both hold one for an account, the later refusal is kept. A
+/// file that is missing or does not parse contributes nothing. Whether a
+/// later verification ended one is the caller's check
+/// ([`AccountHealthRecord::refusal_ended_by_verification`]), against the
+/// registry it reads.
+pub fn organization_refusals(credentials_dir: &Path) -> BTreeMap<String, AccountHealthRecord> {
+    let mut refusals: BTreeMap<String, AccountHealthRecord> = BTreeMap::new();
+    let files = [
+        launch_account_health_path(credentials_dir),
+        account_health_path(credentials_dir),
+    ];
+    for record in files
+        .iter()
+        .filter_map(|path| read_health_file(path))
+        .flat_map(|file| file.accounts)
+        .filter(AccountHealthRecord::needs_operator)
+    {
+        let marked_at = |record: &AccountHealthRecord| record.unhealthy_at_ms.unwrap_or_default();
+        match refusals.get(&record.account_id) {
+            Some(kept) if marked_at(kept) >= marked_at(&record) => {}
+            _ => {
+                refusals.insert(record.account_id.clone(), record);
+            }
+        }
+    }
+    refusals
 }
 
 /// Write `file` into `credentials_dir` (mode `0600`, replaced atomically).
@@ -1841,5 +1927,91 @@ mod tests {
         assert_eq!(short_duration(190_000), "3m10s");
         assert_eq!(short_duration(45_000), "45s");
         assert_eq!(short_duration(3_720_000), "1h2m");
+    }
+
+    /// § Accounts their organization refuses, rule 1: concurrent capture
+    /// proxies each record their refusal in the launch health file, and
+    /// neither loses the other's; a repeated refusal moves the mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn launch_refusals_from_concurrent_sessions_are_all_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ids: Vec<String> = (0..8).map(|n| format!("claude:refused-{n}")).collect();
+        let tasks: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let (dir, id) = (dir.path().to_path_buf(), id.clone());
+                tokio::spawn(async move {
+                    record_launch_organization_refusal(&dir, &id, 10 * MIN).await
+                })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(
+                task.await.expect("task").expect("recorded"),
+                HealthTransition::BecameUnhealthy
+            );
+        }
+        let refusals = organization_refusals(dir.path());
+        assert_eq!(refusals.keys().cloned().collect::<Vec<_>>(), ids);
+        let again = record_launch_organization_refusal(dir.path(), &ids[0], 20 * MIN)
+            .await
+            .expect("recorded");
+        assert_eq!(again, HealthTransition::Unchanged);
+        let record = &organization_refusals(dir.path())[&ids[0]];
+        assert_eq!(record.unhealthy_at_ms, Some(20 * MIN));
+        assert_eq!(record.refused_since(), 10 * MIN);
+        assert_eq!(record.failure_class, ORGANIZATION_REFUSED_CLASS);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(launch_account_health_path(dir.path()))
+                .expect("the file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "the file is private");
+        }
+    }
+
+    /// Rule 2: the refusals in force come from both files of the store, the
+    /// later one kept where both name an account; an ordinary unhealthy
+    /// account (persistent `401`s) is not one, nor is an ended refusal.
+    #[tokio::test]
+    async fn the_refusals_in_force_read_both_files_of_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut remote = AccountHealthBook::new();
+        remote.record_organization_refusal("claude:both", 5 * MIN, &settings());
+        remote.record_organization_refusal("claude:remote-only", 5 * MIN, &settings());
+        remote.record_organization_refusal("claude:ended", 5 * MIN, &settings());
+        remote.record_verified("claude:ended", 6 * MIN);
+        for at in [MIN, 3 * MIN, 5 * MIN] {
+            remote.record_auth_failure("claude:plain-401", "authentication_error", at, &settings());
+        }
+        assert!(remote.is_unhealthy("claude:plain-401"));
+        write_account_health(dir.path(), &remote.to_file(7 * MIN))
+            .await
+            .expect("written");
+        record_launch_organization_refusal(dir.path(), "claude:both", 9 * MIN)
+            .await
+            .expect("recorded");
+
+        let refusals = organization_refusals(dir.path());
+        assert_eq!(
+            refusals.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["claude:both", "claude:remote-only"]
+        );
+        assert_eq!(refusals["claude:both"].unhealthy_at_ms, Some(9 * MIN));
+    }
+
+    /// Rule 3: only a verification after the latest refusal ends it.
+    #[test]
+    fn a_refusal_ends_only_by_a_verification_after_its_latest_mark() {
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 10 * MIN, &settings());
+        book.record_organization_refusal(ID, 20 * MIN, &settings());
+        let record = book.record(ID).expect("the record");
+        assert!(!record.refusal_ended_by_verification(5 * MIN));
+        assert!(!record.refusal_ended_by_verification(15 * MIN));
+        assert!(!record.refusal_ended_by_verification(20 * MIN));
+        assert!(record.refusal_ended_by_verification(20 * MIN + 1));
     }
 }

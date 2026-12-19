@@ -27,12 +27,14 @@
 //! shortcut goes through the selection. Only the explicit `--account` (and the
 //! person's pick at the interactive prompt) is outside them (`MAS-INV5`).
 
+use ah_credentials::account_health::AccountHealthRecord;
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::{
     Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
     NoPermittedAccountError, SelectionStrategy,
 };
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::io::Write;
 use tracing::{debug, info, warn};
@@ -274,6 +276,9 @@ async fn resolve_account_noting(
     }
 
     let agent = &resolution_config.agent;
+    // Credentials-Management.md § Accounts their organization refuses: read
+    // once for every path below.
+    let refusals = store_organization_refusals(credentials_config);
 
     // Priority 1: Explicit CLI flag
     if let Some(account_name) = &resolution_config.explicit_account {
@@ -333,6 +338,13 @@ async fn resolve_account_noting(
                     account.agent,
                     until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                 );
+            }
+            // A pin is the person's choice, so it never fails over: a pinned
+            // account its organization refuses stops the launch, saying why
+            // and how to clear it (§ Accounts their organization refuses,
+            // rule 3).
+            if let Some(reason) = organization_refusal_reason(&refusals, &account) {
+                anyhow::bail!("{}", pinned_refusal_message(&account, &reason));
             }
             info!(
                 "Using explicitly specified account '{}' for {:?}",
@@ -402,6 +414,11 @@ async fn resolve_account_noting(
                     "Task metadata referenced account '{}' for {:?}, which the session's governed repositories do not permit; continuing resolution",
                     account.name, agent
                 );
+            } else if let Some(reason) = organization_refusal_reason(&refusals, &account) {
+                warn!(
+                    "Task metadata referenced account '{}' for {:?}, which is not usable here: {reason}; continuing resolution",
+                    account.name, agent
+                );
             } else if let Some(until) = resolution_config.limited_until(&account) {
                 // FC10: a hint is a preference; it never starts a launch on
                 // an account known to be at a limit. Selection below prefers
@@ -465,6 +482,11 @@ async fn resolve_account_noting(
                     "Config default account '{}' for {:?} is not permitted by the session's governed repositories, continuing resolution",
                     account.name, agent
                 );
+            } else if let Some(reason) = organization_refusal_reason(&refusals, &account) {
+                warn!(
+                    "Config default account '{}' for {:?} is not usable here: {reason}, continuing resolution",
+                    account.name, agent
+                );
             } else if let Some(until) = resolution_config.limited_until(&account) {
                 // FC10: a configured default is a preference, never a pin to
                 // an account known to be at a limit. Selection below prefers
@@ -512,7 +534,12 @@ async fn resolve_account_noting(
                 );
             } else if &account.agent == agent {
                 default_account_found = true;
-                if let Some(until) = resolution_config.limited_until(&account) {
+                if let Some(reason) = organization_refusal_reason(&refusals, &account) {
+                    warn!(
+                        "Config default account '{}' for {:?} (via alias) is not usable here: {reason}, continuing resolution",
+                        account.name, agent
+                    );
+                } else if let Some(until) = resolution_config.limited_until(&account) {
                     info!(
                         "Config default account '{}' for {:?} (via alias) is at a usage limit until {}, continuing resolution",
                         account.name, agent, until
@@ -596,9 +623,7 @@ async fn resolve_account_noting(
             resolution_config.limit_snapshots.as_ref(),
             chrono::Utc::now(),
         );
-        if !made.routine {
-            made.print();
-        }
+        made.announce();
         *notice = Some(made);
     };
     match active_accounts.len() {
@@ -709,6 +734,7 @@ pub(crate) async fn launch_usable_accounts(
     let mut usable = Vec::new();
     let mut unusable = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let refusals = store_organization_refusals(credentials_config);
     for account in accounts {
         // MAS-AREQ8: an account whose standing is not `active` (disabled by
         // the operator, or by an automatic source) is never chosen, as one
@@ -718,6 +744,17 @@ pub(crate) async fn launch_usable_accounts(
             let reason = format!(
                 "its standing is {}",
                 ah_credentials::standing::describe_standing(&standing, now_ms)
+            );
+            unusable.push((account, reason));
+            continue;
+        }
+        // Credentials-Management.md § Accounts their organization refuses,
+        // rule 2: never an implicit choice, nor the every-account-at-limit
+        // fallback, until the account is verified again.
+        if let Some(reason) = organization_refusal_reason(&refusals, &account) {
+            warn!(
+                "Skipping implicit account '{}' for {:?}: {reason}",
+                account.name, account.agent
             );
             unusable.push((account, reason));
             continue;
@@ -748,6 +785,62 @@ pub(crate) async fn launch_usable_accounts(
         }
     }
     (usable, unusable)
+}
+
+/// What a launch pinned to `account` prints when `reason` (an organization
+/// refusal) stops it (§ Accounts their organization refuses, rule 3). It
+/// must match none of the relaunch wrapper's retry patterns
+/// (`dotfiles bin/ai-launch-retry`), or a pinned launch would be retried
+/// forever on an account that refuses it.
+fn pinned_refusal_message(account: &Account, reason: &str) -> String {
+    format!(
+        "ah: {} accounts: '{}' is pinned with --account, and {reason}; pin another account, or \
+         run 'ah credentials verify {}' once the organization allows it again.",
+        account.agent.cli_arg(),
+        account.name,
+        account.name
+    )
+}
+
+/// The organization refusals recorded in the device's credential store
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 2), by account id; none when the store has no directory.
+fn store_organization_refusals(
+    credentials_config: &CredentialsConfig,
+) -> BTreeMap<String, AccountHealthRecord> {
+    credentials_config
+        .storage_dir()
+        .map(|dir| ah_credentials::account_health::organization_refusals(&dir))
+        .unwrap_or_default()
+}
+
+/// Why `account` is not usable because its organization refuses the agent's
+/// subscription login, in words for the account notice; `None` when no
+/// refusal is recorded, or a successful verification the registry recorded
+/// after the latest one ended it (rule 3, decision Q95).
+fn organization_refusal_reason(
+    refusals: &BTreeMap<String, AccountHealthRecord>,
+    account: &Account,
+) -> Option<String> {
+    let record = refusals.get(&format!("{}:{}", account.agent.cli_arg(), account.name))?;
+    let verified_after = match (
+        account.telemetry.last_verified,
+        account.telemetry.last_verify_result.as_ref(),
+    ) {
+        (Some(at), Some(ah_credentials::VerifyResult::Success)) => {
+            record.refusal_ended_by_verification(at.timestamp_millis())
+        }
+        _ => false,
+    };
+    if verified_after {
+        return None;
+    }
+    let since = chrono::DateTime::from_timestamp_millis(record.refused_since())
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| "an unknown time".to_string());
+    Some(format!(
+        "its organization refuses the agent's subscription login (since {since})"
+    ))
 }
 
 /// The account notice of a continuation that re-bound `chosen` (its
@@ -790,9 +883,7 @@ pub async fn notice_for_rebound(
             account_state(&limits.account_limits(chosen), now)
         ),
     );
-    if !made.routine {
-        made.print();
-    }
+    made.announce();
     Some(made)
 }
 
@@ -814,9 +905,9 @@ pub struct AccountNotice {
     /// The notice, one line per entry, each prefixed `ah: <agent> accounts:`.
     pub lines: Vec<String>,
     /// Whether there was no choice to explain: one usable account, not at a
-    /// limit, and no account passed over. A routine notice is recorded on the
-    /// session but not printed, so that the ordinary single-account launch
-    /// stays quiet.
+    /// limit, and no account passed over. A routine notice prints its first
+    /// line only ([`Self::announce`]), so the ordinary single-account launch
+    /// still names the account it runs on in one line.
     pub routine: bool,
 }
 
@@ -885,6 +976,29 @@ impl AccountNotice {
         }
     }
 
+    /// The notice of a remote-mode launch, whose account the remote LLM
+    /// proxy host chose and bound (`account`, its name): one routine line
+    /// naming it (FC10, rule 5).
+    pub fn for_remote_launch(agent: &AgentSoftware, account: &str) -> Self {
+        Self {
+            account: Some(account.to_string()),
+            limited_until: None,
+            lines: vec![note_line(
+                agent,
+                &format!("the remote LLM proxy started the session on '{account}'."),
+            )],
+            routine: true,
+        }
+    }
+
+    /// Print and return [`Self::for_remote_launch`] for the account the
+    /// proxy host bound, given as its name or `<agent>:<name>` label.
+    pub fn announce_remote(agent: &AgentSoftware, account: &str) -> Self {
+        let notice = Self::for_remote_launch(agent, ah_domain_types::account_label(account));
+        notice.announce();
+        notice
+    }
+
     /// Put `note` (one line about the choice, such as what the refresh of
     /// stale readings before it did) first in the notice, as
     /// [`Self::print_note`] printed it.
@@ -921,6 +1035,24 @@ impl AccountNotice {
     #[allow(clippy::disallowed_methods)] // a notice for the person launching
     pub fn print(&self) {
         eprintln!("{}", self.text());
+    }
+
+    /// The lines a launch prints (FC10, rule 5): the whole notice, or only
+    /// its first line, naming the account, when it is routine.
+    pub fn announced_lines(&self) -> &[String] {
+        if self.routine {
+            &self.lines[..self.lines.len().min(1)]
+        } else {
+            &self.lines
+        }
+    }
+
+    /// Write [`Self::announced_lines`] to stderr.
+    #[allow(clippy::disallowed_methods)] // a notice for the person launching
+    pub fn announce(&self) {
+        for line in self.announced_lines() {
+            eprintln!("{line}");
+        }
     }
 }
 
@@ -2251,6 +2383,11 @@ mod tests {
             "ah: claude accounts: starting on 'only' (unknown: no data).\n\
              ah: claude accounts:   only: unknown: no data"
         );
+        // A routine choice still prints the line naming the account.
+        assert_eq!(
+            notice.announced_lines(),
+            ["ah: claude accounts: starting on 'only' (unknown: no data).".to_string()]
+        );
 
         // An account not stored here is passed over: not routine.
         registry
@@ -2273,6 +2410,22 @@ mod tests {
             "{}",
             notice.text()
         );
+        assert_eq!(
+            notice.announced_lines(),
+            notice.lines,
+            "all of it is printed"
+        );
+
+        // A remote-mode launch names the account the proxy host bound.
+        let remote = AccountNotice::for_remote_launch(&AgentSoftware::Claude, "host-bound");
+        assert_eq!(
+            remote.announced_lines(),
+            [
+                "ah: claude accounts: the remote LLM proxy started the session on 'host-bound'."
+                    .to_string()
+            ]
+        );
+        assert!(remote.log_message().starts_with("account_selection: "));
 
         // `--account` is the person's choice: no notice.
         let (resolved, notice) = resolve_account_with_notice(
@@ -2283,6 +2436,128 @@ mod tests {
         .unwrap();
         assert_eq!(resolved_name(resolved), "only");
         assert!(notice.is_none());
+    }
+
+    /// Credentials-Management.md § Accounts their organization refuses,
+    /// rules 2 and 3: an account with a refusal recorded in the store is
+    /// never chosen implicitly, even as the most recently used one or the
+    /// task's hint, and the notice says why; `--account` pinning it stops the
+    /// launch (rule 3); a successful verification recorded after the refusal
+    /// ends it, and one recorded before does not.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_account_its_organization_refuses_is_never_chosen_implicitly() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let now = Utc::now();
+        let mut refused = make_account("refused", AgentSoftware::Claude, AccountStatus::Active);
+        refused.last_used = now;
+        refused.created = now - chrono::Duration::hours(2);
+        // Verified once, before the refusal: that does not end it.
+        refused.telemetry.last_verified = Some(now - chrono::Duration::hours(1));
+        refused.telemetry.last_verify_result = Some(ah_credentials::VerifyResult::Success);
+        let mut free = make_account("free", AgentSoftware::Claude, AccountStatus::Active);
+        free.last_used = now - chrono::Duration::hours(1);
+        free.created = now - chrono::Duration::hours(2);
+        for account in [&refused, &free] {
+            registry.add_account(account.clone()).await.unwrap();
+            write_test_credentials(&config, account).await;
+        }
+        registry.save().await.unwrap();
+        let store = config.storage_dir().unwrap();
+        ah_credentials::account_health::record_launch_organization_refusal(
+            &store,
+            "claude:refused",
+            (now - chrono::Duration::minutes(30)).timestamp_millis(),
+        )
+        .await
+        .unwrap();
+
+        let (resolved, notice) =
+            resolve_account_with_notice(&config, &fc10_resolution(no_limit_snapshots(), None))
+                .await
+                .unwrap();
+        assert_eq!(resolved_name(resolved), "free");
+        let notice = notice.expect("the choice is recorded");
+        assert!(!notice.routine, "{}", notice.text());
+        assert!(
+            notice.text().contains(
+                "refused: not usable here: its organization refuses the agent's subscription \
+                 login (since "
+            ),
+            "{}",
+            notice.text()
+        );
+
+        let mut hinted = fc10_resolution(no_limit_snapshots(), None);
+        hinted.task_account_hint = Some("refused".to_string());
+        assert_eq!(
+            resolved_name(resolve_account(&config, &hinted).await.unwrap()),
+            "free"
+        );
+
+        // Pinned with --account: no failover, the launch stops and says why.
+        let named = fc10_resolution(no_limit_snapshots(), Some("refused"));
+        let error = format!("{:#}", resolve_account(&config, &named).await.unwrap_err());
+        assert!(
+            error.contains("'refused' is pinned with --account, and its organization refuses")
+                && error.contains("run 'ah credentials verify refused'"),
+            "{error}"
+        );
+
+        // Verified again after the refusal: usable again.
+        registry.remove_account("refused").await.unwrap();
+        refused.telemetry.last_verified = Some(now);
+        registry.add_account(refused.clone()).await.unwrap();
+        registry.save().await.unwrap();
+        let (_, notice) =
+            resolve_account_with_notice(&config, &fc10_resolution(no_limit_snapshots(), None))
+                .await
+                .unwrap();
+        let notice = notice.expect("the choice is recorded");
+        assert!(
+            notice.lines.iter().any(|line| line.ends_with("   refused: unknown: no data")),
+            "considered again: {}",
+            notice.text()
+        );
+        assert!(!notice.text().contains("not usable"), "{}", notice.text());
+    }
+
+    /// Rule 3: the pinned stop's message matches none of the relaunch
+    /// wrapper's retry or held patterns (`AI_LAUNCH_RETRY_RE` and
+    /// `AI_LAUNCH_HELD_RE` defaults of dotfiles `bin/ai-launch-retry`), so
+    /// the wrapper ends with the launch's status instead of retrying.
+    #[test]
+    fn the_pinned_refusal_message_is_never_retried_by_the_relaunch_wrapper() {
+        let account = make_account("pinned", AgentSoftware::Claude, AccountStatus::Active);
+        let message = pinned_refusal_message(
+            &account,
+            "its organization refuses the agent's subscription login (since \
+             2026-12-19T06:03:00Z)",
+        )
+        .to_lowercase();
+        for phrase in [
+            "cannot be used",
+            "agent is not started",
+            "got no answer within",
+            "connection refused",
+            "could not connect",
+            "no route to host",
+            "temporary failure in name resolution",
+            "network is unreachable",
+            "unreachable",
+            "timed out",
+            "is held by live session",
+            "pass --replace",
+        ] {
+            assert!(!message.contains(phrase), "{phrase:?} in {message:?}");
+        }
+        assert!(
+            message.contains("ah credentials verify pinned"),
+            "{message}"
+        );
     }
 
     /// The refresh before selection asks for the accounts with a stale
