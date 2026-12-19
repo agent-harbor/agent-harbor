@@ -1,0 +1,52 @@
+#+TITLE: The remote LLM proxy's loss metrics read the hub's limit history once per account-window on every refresh
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ origin/agents (crates/llm-api-proxy at 2c90d84fc8 and later); a production hub's slow-request log
+  :area: crates/llm-api-proxy/src/remote/loss_metrics.rs (=LossFeed::recompute=), crates/ah-credentials/src/unspent_loss.rs (=LimitHistorySource=)
+  :spec: =specs/Loss-Metrics.md=, =specs/Account-Limits-Dashboard.md= AL18 (the history route)
+  :severity: medium
+  :kind: performance
+  :related: the hub's account-limits read cost (the history and per-account routes under a busy main pool), tracked with this issue's branch
+  :END:
+
+* Observed
+  The proxy's loss feed recomputes its totals every =REFRESH_INTERVAL_MS=
+  (5 min; cached since 2c90d84fc8). Each recompute reads
+  =GET /api/v1/account-limits/{account_id}/history?window_kind=…= once for
+  every account-wide window kind it has observed, 8 at a time
+  (=READ_CONCURRENCY=), each bounded by =READ_TIMEOUT= (5 s). Each read
+  asks for the route's largest page (=limit= of
+  =ACCOUNT_LIMIT_HISTORY_MAX_LIMIT=) and names no =since_ms=
+  (crates/llm-api-proxy/src/remote/server_verifier.rs), so it returns the
+  window's newest rows up to that page every time, though the totals only
+  need the rows since the previous refresh.
+
+  On a production hub that is about 65 history reads per refresh, about 13 a
+  minute. Each takes about 1.3 s there, and holds a connection of the hub's
+  main pool for that time. That pool is fully in use, so other requests queue
+  behind these reads, and daemons with a 1 s client timeout drop and
+  reconnect.
+
+  Every refresh reads every window's history again, including windows that
+  have not changed since the previous refresh.
+
+* Expected
+  One refresh costs the hub one request, or reads only what changed:
+  - one batched history read for all of the proxy's account-windows (a
+    multi-account history route on the hub), or
+  - an incremental read: each account-window's history since the last
+    refresh's position (=since_ms=, which the route already accepts), so an
+    unchanged window costs an empty answer.
+  The loss totals stay identical (LOSS-INV2), a failed or timed-out read is
+  still skipped as before (LOSS-AREQ6), and the read counter keeps its result
+  labels.
+
+* Notes
+  - The hub side is tracked separately (the cost of the history and
+    per-account reads themselves). A batched route, if the hub adds one, is
+    the natural source for the first option.
+  - The proxy side belongs to the remote proxy's owner; this issue records
+    the call pattern and the expected shape, not an implementation.
