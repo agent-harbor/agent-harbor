@@ -2474,6 +2474,11 @@ session, obligation, workspace or process:
 }
 ```
 
+_Manager decision 2026-12-19, open to the operator's veto._ With
+`supervision.retain-one-off-keys` off, a locked vault does not refuse the
+creation: the key will not be held, so the task is created and the response
+warns `one-off-key-retention-disabled`.
+
 _Operator decision 2026-12-10._ On a device with no vault, or with
 `supervision.retain-one-off-keys` off, the task is created without retaining
 the key, and the `201 Created` response carries a warning that the session
@@ -2482,10 +2487,16 @@ cannot recover unattended.
 _Operator decisions 2026-12-18._ The warning is an entry of the response's
 `warnings` array:
 
-- `warnings`: array of `{ "code", "message" }`. `code` is
+- `warnings` (optional): array of `{ "code", "message" }`. `code` is
   `one-off-key-not-retained` on a device with no vault, and
   `one-off-key-retention-disabled` when `supervision.retain-one-off-keys` is
   off; `message` is a sentence for the user.
+
+_Manager decisions 2026-12-19, open to the operator's veto._ The body leaves
+out `warnings` when there is nothing to warn about, so a creation with no
+one-off-key warning gets the body without the field. On a device with no
+vault and with `supervision.retain-one-off-keys` off, the only warning is
+`one-off-key-retention-disabled`, not `one-off-key-not-retained`.
 
 ```json
 {

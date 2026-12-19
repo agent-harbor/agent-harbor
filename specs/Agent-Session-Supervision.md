@@ -453,7 +453,10 @@ so no adapter invents its own:
      its recovery needs the key. _Operator decisions 2026-12-18:_ as long as
      no relaunch of milestone M5 exists, a REST status of `Completed` deletes
      the entry at once; once one exists, `Completed` keeps the entry as `Failed` and `Cancelled` do, until the
-     obligation's terminal commit or the session's removal. A session with no
+     obligation's terminal commit or the session's removal. _Manager decision
+     2026-12-19, open to the operator's veto:_ the relaunch that starts this
+     second phase is M5's deliverable "Recover a session whose launch held a
+     one-off provider key"; no other relaunch of M5 or M5a starts it. A session with no
      managed obligation row (one that never launched, or a `legacy_unmanaged`
      or `legacy_terminal` record) has its entry deleted at `Completed`,
      `Failed` or `Cancelled`.
@@ -490,10 +493,18 @@ so no adapter invents its own:
      _Operator decision 2026-12-18:_ the warning's code is
      `one-off-key-not-retained`. The `201 Created` body carries it in a
      `warnings` array of `{ code, message }`; `SupervisedLaunchReply` carries
-     the same warnings to the CLI, which prints each on stderr.
+     the same warnings to the CLI, which prints each on stderr. _Manager
+     decisions 2026-12-19, open to the operator's veto:_ the `201 Created`
+     body leaves out `warnings` when there is nothing to warn about, so a
+     launch with no one-off-key warning gets the body without the field; a
+     launch with no vault and the permit off warns
+     `one-off-key-retention-disabled` only, not `one-off-key-not-retained`.
 
    A launch with a one-off key is refused, before anything starts, when the
-   vault is locked; the error asks the owner to unlock it. _Manager decision
+   vault is locked; the error asks the owner to unlock it. _Manager decision 2026-12-19, open to the operator's veto:_ with the
+   permit off a locked vault does not refuse the launch: the key will not be
+   held, so the launch proceeds and warns `one-off-key-retention-disabled`.
+   _Manager decision
    2026-12-10, pending the operator's review:_ the daemon checks the vault
    before the task row is written, so a refused creation leaves no task,
    session, obligation, workspace or process; over REST the refusal is
