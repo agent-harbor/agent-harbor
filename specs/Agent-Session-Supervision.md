@@ -126,8 +126,8 @@ _Operator decisions 2026-12-10:_
   "Supervised by default" holds; until then, and when opted out, they are
   unmanaged.
 
-_Manager decision 2026-12-10, open to the operator's veto:_ the low-level
-spawn primitives, `AgentExecutor::spawn_agent_process_with_env` and
+_Operator decision 2026-12-19 (a manager decision of 2026-12-10, now
+operator-approved):_ the low-level spawn primitives, `AgentExecutor::spawn_agent_process_with_env` and
 `PtyRunningAgent::spawn`, start nothing without one of two witnesses: an
 `AttestedManagedLaunch` (the launch adapter committed the obligation and
 consumed the launch fence, §3.1 rule 4), or an
@@ -135,16 +135,16 @@ consumed the launch fence, §3.1 rule 4), or an
 as unmanaged. Every unmanaged launch is therefore declared and attributed to
 an inventory surface.
 
-Open (for the operator):
+_Operator decisions 2026-12-19:_
 
 - **Container sessions.** The inventory's `RestVmOrContainerSession` covers
-  container sessions as well as VM sessions; the decision names only VMs.
-  Recommended: container sessions stay unmanaged with it, since one handler
-  serves both.
+  container sessions as well as VM sessions. Container sessions stay
+  unmanaged with it, since one handler serves both.
 - **Declaring a surface that may be managed.** A direct launch is managed by
-  default and unmanaged when opted out. Recommended: `declare` accepts a
-  surface whose launch can be unmanaged (not yet routed, or managed only on
-  request), and refuses one the inventory classifies `Managed`.
+  default and unmanaged when opted out. `declare` accepts a surface whose
+  launch can be unmanaged (not yet routed, or managed only on request), and
+  refuses one the inventory classifies `Managed`, so a managed surface cannot
+  bypass admission by declaring itself unmanaged.
 
 ### SS-2: Remain open until proven terminal
 
@@ -563,8 +563,8 @@ so no adapter invents its own:
      not name, before it allocates anything. That covers another session's id,
      an id no launch reserved and an obligation that is already terminal. A
      launcher whose ledger is not a SQLite file (PostgreSQL, or in memory)
-     cannot hand the allocator a file. _Manager decision 2026-12-10, open to
-     the operator's veto:_ the allocator asks the launching server, over that
+     cannot hand the allocator a file. _Operator decision 2026-12-19 (a
+     manager decision of 2026-12-10, now operator-approved):_ the allocator asks the launching server, over that
      server's control socket, whether an open obligation in its ledger names
      the branch id. The server answers from its ledger, and the allocator
      allocates only when the answer is that one does; any other answer is
@@ -573,22 +573,22 @@ so no adapter invents its own:
      default database names, so it cannot allocate a workspace this way
      (milestone M4, deliverable 3;
      `issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org`).
-     Open (for the operator):
-     - _The request and its answer._ Recommended: a read-only control
-       request carrying the branch id, answered with whether an open
-       obligation names it and the session that obligation belongs to,
-       repeatable without effect.
-     - _How the allocator finds the socket._ Recommended: the launcher
-       names it in the allocator's environment, as it names a SQLite file
-       with `AH_WORKSPACE_RESERVATION_DB_PATH`, never on a command line.
+     _Operator decisions 2026-12-19:_
+     - _The request and its answer._ A read-only control request carrying
+       the branch id, answered with whether an open obligation names it and
+       the session that obligation belongs to. It changes nothing and may be
+       repeated without effect; it reserves nothing.
+     - _How the allocator finds the socket._ The launcher names it in the
+       allocator's environment, as it names a SQLite file with
+       `AH_WORKSPACE_RESERVATION_DB_PATH`, never on a command line.
      - _Who may ask._ The control socket is owner-only (§3.2 "Callers").
-       Recommended: answer a peer the kernel attests outside every sandbox,
-       and refuse a sandboxed peer, as a launch is refused; the answer
-       reveals only whether a named id is reserved.
-     - _A server that cannot be reached._ Recommended: the allocator
-       refuses before allocating anything and does not fall back to the
-       daemon's default database; the obligation stays open and `planned`,
-       as for a failed allocator below.
+       The server answers only a peer the kernel attests outside every
+       sandbox and refuses a sandboxed peer, as a launch is refused; the
+       answer reveals only whether a named id is reserved.
+     - _A server that cannot be reached._ The allocator refuses before
+       allocating anything and does not fall back to the daemon's default
+       database; the obligation stays open and `planned`, as for a failed
+       allocator below.
    - Before the allocator runs, the adapter commits the obligation with a
      _provisional_ capsule: everything known without the workspace, with
      `workspaceBinding` = `provisional`, no arguments, and as working directory
@@ -885,7 +885,8 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   option is carried, a supervised launch that sets it is refused before
   anything starts, as above; it is never run unmanaged instead.
 
-_Manager decisions 2026-12-10, open to the operator's veto:_
+_Operator decisions 2026-12-19 (manager decisions of 2026-12-10, now
+operator-approved):_
 
 - **Opting out.** `supervision.launch = false`, or `--unsupervised` for one
   launch, makes a direct launch unmanaged. `--no-record` and the passthrough
@@ -906,22 +907,22 @@ _Manager decisions 2026-12-10, open to the operator's veto:_
   `launch_surface_id` of a supervised direct launch names the direct
   launcher, not `rest-task`.
 
-Open (for the operator):
+_Operator decisions 2026-12-19:_
 
-- **How the request asks for an interactive session.** Recommended: keep
+- **How the request asks for an interactive session.** The request keeps
   the task body (the `manager` block and `completionCriteria` already ride
-  it) and add a field asking the daemon to create the session as
-  `POST /api/v1/sessions` does; the alternative is a `POST /api/v1/sessions`
-  body in place of `task`.
-- **Which modes "the passthrough modes" are.** The direct launchers' CLI
-  spec defines no mode by that name. Recommended: name each by its flag in
-  [CLI/direct-launchers.md](CLI/direct-launchers.md) before the default
-  flips.
+  it) and adds a field asking the daemon to create the session as
+  `POST /api/v1/sessions` does. There is no second request shape.
+- **Which modes "the passthrough modes" are.** Each is named by its flag
+  in [CLI/direct-launchers.md](CLI/direct-launchers.md) before the default
+  flips; until then only `--no-record` and `--unsupervised` are explicit
+  unmanaged modes.
 - **Conflicting requests.** `--supervised` together with `--unsupervised`,
-  or with an explicit unmanaged mode. Recommended: refuse the launch before
-  anything starts, naming both, rather than letting one win.
-- **The direct launcher's surface id.** Recommended: `direct-cli`, after the
-  inventory's `DirectCliAgent` (SS-1 "Surfaces that stay unmanaged").
+  or with an explicit unmanaged mode, refuses the launch before anything
+  starts, naming both flags; neither wins.
+- **The direct launcher's surface id.** `direct-cli`, after the inventory's
+  `DirectCliAgent` (SS-1 "Surfaces that stay unmanaged"), for every
+  `ah <agent>` launcher.
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
