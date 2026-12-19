@@ -24,8 +24,14 @@
 //! user's own, or a workspace directory linked outside the workspace. The
 //! planner refuses such a path, and so do [`deliver`] and teardown, which reach
 //! every file from its rule's root one directory at a time without entering a
-//! symbolic link ([`super::beneath`], SEC-899); the repository's `info/exclude`
-//! must be a regular file inside its git directory, reached the same way. When the
+//! symbolic link ([`super::beneath`], SEC-899), the managed-home settings files
+//! rule 2 merges into included; the repository's `info/exclude`
+//! must be a regular file inside its git directory, reached the same way.
+//! Each root must still be the directory the plan recorded, a file with more
+//! than one hard link is neither rewritten nor removed, and a rewrite
+//! replaces the file as a whole. Teardown removes the session directory
+//! through the same walk, and sessions change `info/exclude` one at a time,
+//! under a lock on its directory. When the
 //! only location is the user's own home (a host-home launch), nothing is
 //! written: the item is `unsupported` with reason
 //! [`NO_SESSION_PRIVATE_LOCATION`].
@@ -35,9 +41,11 @@
 //! planned; [`DeliveredAgentConfig::teardown`] removes exactly that.
 
 use std::collections::BTreeSet;
-use std::io::{Read as _, Seek as _, Write as _};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+use super::beneath::{Pins, Root};
 
 /// The reason an item is unsupported when the only native location is the
 /// user's own home in a host-home launch.
@@ -187,9 +195,11 @@ pub struct PlannedFile {
     /// The absolute path it will be created at.
     pub path: PathBuf,
     /// The directory its rule writes below (the workspace, the managed home,
-    /// or the session directory's parent): delivery creates the file from
-    /// there without entering a symbolic link on the way.
-    pub root: PathBuf,
+    /// or the session directory's parent), as it was when the file was
+    /// planned: delivery creates the file from there without entering a
+    /// symbolic link on the way, and only while the root is still that
+    /// directory.
+    pub root: Root,
     /// Its contents.
     pub contents: Vec<u8>,
     /// The rule that placed it.
@@ -258,6 +268,8 @@ pub struct DeliveryPlanner<'a> {
     exclude_entries: BTreeSet<String>,
     git: Option<GitWorkspace>,
     git_probed: bool,
+    roots: Vec<Root>,
+    managed_home_root: Option<Root>,
     permissions: Option<super::permissions::NativePermissions>,
     launch_hooks: Option<super::hooks::registration::LaunchHookRegistration>,
     experiment_flag: Vec<String>,
@@ -280,6 +292,8 @@ impl<'a> DeliveryPlanner<'a> {
             exclude_entries: BTreeSet::new(),
             git: None,
             git_probed: false,
+            roots: Vec::new(),
+            managed_home_root: None,
             permissions: None,
             launch_hooks: None,
             experiment_flag: Vec::new(),
@@ -313,7 +327,9 @@ impl<'a> DeliveryPlanner<'a> {
     /// key, removed again at teardown; [`super::keyed_files`]). Refused when
     /// `home` is not this launch's managed home, when the path leaves the
     /// home (lexically, `..` included), when `file` names another home, or
-    /// when it passes through a symbolic link.
+    /// when it passes through a symbolic link. Delivery and teardown refuse a
+    /// link again at every step they take to the file, and a home that is no
+    /// longer the directory planned here ([`super::beneath`], SEC-899).
     pub fn merge_into_managed_file(
         &mut self,
         home: &Path,
@@ -330,6 +346,7 @@ impl<'a> DeliveryPlanner<'a> {
         if let Some(at) = super::keyed_files::unsafe_location(home, &file.path) {
             return Err(NotPlaced::Unsafe(at));
         }
+        self.managed_home_root = Some(self.root(home));
         self.keyed_files.push(file);
         Ok(())
     }
@@ -377,7 +394,7 @@ impl<'a> DeliveryPlanner<'a> {
                 if self.named_launch_dirs.insert(site.dir) {
                     self.launch_args.extend((site.args)(&dir));
                 }
-                let root = launch_root(&self.context.session_dir);
+                let root = self.root(&launch_root(&self.context.session_dir));
                 return Ok(self.commit(path, root, contents, DeliveryRule::LaunchArgument));
             }
         }
@@ -386,7 +403,7 @@ impl<'a> DeliveryPlanner<'a> {
             let path = home.join(home_dir).join(relative);
             match check_new_file(home, &path) {
                 Ok(()) if !self.claimed(&path) => {
-                    let root = home.clone();
+                    let root = self.root(home);
                     return Ok(self.commit(path, root, contents, DeliveryRule::ManagedHome));
                 }
                 Ok(()) => occupied = Some(path),
@@ -411,7 +428,8 @@ impl<'a> DeliveryPlanner<'a> {
                             )));
                         };
                         self.exclude_entries.insert(entry);
-                        return Ok(self.commit(path, workspace, contents, DeliveryRule::Workspace));
+                        let root = self.root(&workspace);
+                        return Ok(self.commit(path, root, contents, DeliveryRule::Workspace));
                     }
                     None => {
                         if occupied.is_none() {
@@ -527,10 +545,21 @@ impl<'a> DeliveryPlanner<'a> {
         self.files.iter().any(|file| file.path == path)
     }
 
+    /// The delivery root `path` as this plan records it: the identity it had
+    /// when the plan first used it (SEC-899).
+    fn root(&mut self, path: &Path) -> Root {
+        if let Some(root) = self.roots.iter().find(|root| root.path() == path) {
+            return root.clone();
+        }
+        let root = Root::planned(path);
+        self.roots.push(root.clone());
+        root
+    }
+
     fn commit(
         &mut self,
         path: PathBuf,
-        root: PathBuf,
+        root: Root,
         contents: Vec<u8>,
         rule: DeliveryRule,
     ) -> Placement {
@@ -561,7 +590,7 @@ impl<'a> DeliveryPlanner<'a> {
             "{relative:?} must be a plain relative path"
         );
         let path = self.context.session_dir.join(relative);
-        let root = launch_root(&self.context.session_dir);
+        let root = self.root(&launch_root(&self.context.session_dir));
         self.commit(path.clone(), root, contents, DeliveryRule::LaunchArgument);
         path
     }
@@ -592,6 +621,7 @@ impl<'a> DeliveryPlanner<'a> {
         } else {
             self.git_workspace().map(|git| git.exclude_file.clone())
         };
+        let exclude_root = exclude_file.as_deref().map(|file| self.root(&exclude_root(file)));
         let join = |texts: Vec<String>| (!texts.is_empty()).then(|| texts.join("\n\n"));
         DeliveryPlan {
             session_dir: self.context.session_dir.clone(),
@@ -600,9 +630,11 @@ impl<'a> DeliveryPlanner<'a> {
             env: self.env,
             model: self.model,
             keyed_files: self.keyed_files,
+            managed_home_root: self.managed_home_root,
             system_prompt: join(self.system_prompt),
             first_turn: join(self.first_turn),
             exclude_file,
+            exclude_root,
             exclude_entries: self.exclude_entries.into_iter().collect(),
             permissions: self.permissions,
             launch_hooks: self.launch_hooks,
@@ -626,12 +658,18 @@ pub struct DeliveryPlan {
     pub model: Option<String>,
     /// Session values merged into settings files of the managed home.
     pub keyed_files: Vec<super::keyed_files::KeyedFile>,
+    /// The managed home [`Self::keyed_files`] belong to, as planned: the
+    /// merge happens only while the home is still that directory.
+    pub managed_home_root: Option<Root>,
     /// Text appended to the agent's system prompt (`lite`).
     pub system_prompt: Option<String>,
     /// Text prepended to the launch's initial user turn.
     pub first_turn: Option<String>,
     /// The repository's `info/exclude` file, when rule 3 placed anything.
     pub exclude_file: Option<PathBuf>,
+    /// The directory holding the repository's git directory, as planned:
+    /// [`Self::exclude_file`] is reached from it.
+    pub exclude_root: Option<Root>,
     /// The workspace paths excluded for the session (`/`-rooted gitignore
     /// patterns).
     pub exclude_entries: Vec<String>,
@@ -698,9 +736,46 @@ pub enum DeliveryError {
         /// The component that is a symbolic link.
         path: PathBuf,
     },
+    /// A delivery root is no longer the directory delivery planned for, or
+    /// wrote into (SEC-899): nothing below it is written or removed.
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it is not the planned delivery root"
+    )]
+    NotPlannedRoot {
+        /// The root.
+        path: PathBuf,
+    },
+    /// A file delivery would rewrite or remove has another name too, so it
+    /// is left as it is (SEC-899).
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it has more than one hard link"
+    )]
+    HardLinked {
+        /// The file.
+        path: PathBuf,
+    },
+    /// Another session held the lock on a directory whose file delivery
+    /// rewrites (the repository's `info` directory, for `info/exclude`) for
+    /// longer than delivery waits ([`EXCLUDE_LOCK_WAIT`]); the file is left
+    /// as it is (SEC-899).
+    #[error(
+        "agent-config delivery could not change {path}: another session held its lock for {waited:?}"
+    )]
+    Busy {
+        /// The locked directory.
+        path: PathBuf,
+        /// How long delivery waited.
+        waited: std::time::Duration,
+    },
 }
 
-fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> DeliveryError + '_ {
+/// How long delivery and teardown wait for another session to finish
+/// changing the repository's `info/exclude` (SEC-899). A change holds the
+/// lock only while it reads and replaces the file.
+pub const EXCLUDE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A [`DeliveryError::Io`] at `path`, for `map_err`.
+pub(super) fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> DeliveryError + '_ {
     move |source| DeliveryError::Io {
         path: path.to_path_buf(),
         source,
@@ -710,7 +785,7 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> DeliveryError + '_ {
 /// What [`deliver`] wrote, for teardown.
 #[derive(Debug, Default)]
 pub struct DeliveredAgentConfig {
-    session_dir: Option<PathBuf>,
+    session_dir: Option<Rooted>,
     files: Vec<Rooted>,
     created_dirs: Vec<Rooted>,
     exclude: Option<ExcludeBlock>,
@@ -718,18 +793,19 @@ pub struct DeliveredAgentConfig {
     torn_down: bool,
 }
 
-/// A path and the root delivery reached it from, so that teardown reaches it
-/// from the same root.
+/// A path and the root delivery reached it from (pinned when delivery
+/// wrote below it), so that teardown reaches it from the same root, and only
+/// while that root is still the same directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Rooted {
-    root: PathBuf,
+    root: Root,
     path: PathBuf,
 }
 
 impl Rooted {
-    fn all(root: &Path, paths: Vec<PathBuf>) -> impl Iterator<Item = Self> + '_ {
+    fn all(root: &Root, paths: Vec<PathBuf>) -> impl Iterator<Item = Self> + '_ {
         paths.into_iter().map(move |path| Self {
-            root: root.to_path_buf(),
+            root: root.clone(),
             path,
         })
     }
@@ -759,43 +835,124 @@ fn deliver_into(
     plan: &DeliveryPlan,
     delivered: &mut DeliveredAgentConfig,
 ) -> Result<(), DeliveryError> {
-    for file in &plan.keyed_files {
+    // Each root is pinned once for the whole delivery (SEC-899).
+    let mut pins = Pins::default();
+    deliver_settings(plan, delivered, &mut pins)?;
+    deliver_files(plan, delivered, &mut pins)
+}
+
+/// Merge the plan's settings files into the managed home (rule 2), pinning
+/// the home in `pins`.
+fn deliver_settings(
+    plan: &DeliveryPlan,
+    delivered: &mut DeliveredAgentConfig,
+    pins: &mut Pins,
+) -> Result<(), DeliveryError> {
+    // The files delivery writes come first: a managed home the merge
+    // creates is pinned then, and a file only the launcher rewrites is
+    // restored from that same directory.
+    let (written, launcher_written): (Vec<_>, Vec<_>) =
+        plan.keyed_files.iter().partition(|file| file.write);
+    for file in written.into_iter().chain(launcher_written) {
+        // Every settings file is merged from the managed home the plan
+        // recorded, and only while the home is still that directory.
+        let planned = plan
+            .managed_home_root
+            .as_ref()
+            .filter(|root| root.path() == file.home)
+            .ok_or_else(|| DeliveryError::NotPlannedRoot {
+                path: file.home.clone(),
+            })?;
+        let home = if file.write {
+            // The managed home is the merge's root: when it is missing, it
+            // and its ancestors are created as the system resolves them (as
+            // rule 1's root is), and removed again at teardown when empty,
+            // each from the directory above it. It is pinned once it exists,
+            // and every later file under it uses that pin.
+            let mut created_root = Vec::new();
+            let made = create_dirs(&file.home, &mut created_root);
+            for path in created_root {
+                let parent = Root::planned(path.parent().unwrap_or(&path));
+                delivered.created_dirs.push(Rooted {
+                    root: pins.pin(&parent)?,
+                    path,
+                });
+            }
+            made?;
+            pins.pin(planned)?
+        } else {
+            // Only read, and possibly missing until the launcher writes it:
+            // the home as this delivery pinned it, or as planned.
+            pins.pinned(planned)?.unwrap_or_else(|| planned.clone())
+        };
         let mut created = Vec::new();
-        let restore = file.deliver(&mut created);
-        delivered.created_dirs.extend(Rooted::all(&file.home, created));
+        let restore = file.deliver(&home, &mut created);
+        delivered.created_dirs.extend(Rooted::all(&home, created));
         delivered.keyed.push(restore?);
     }
+    Ok(())
+}
+
+/// Create the plan's files (rules 1 to 3) and add its exclude entries, each
+/// from its root as pinned in `pins`.
+fn deliver_files(
+    plan: &DeliveryPlan,
+    delivered: &mut DeliveredAgentConfig,
+    pins: &mut Pins,
+) -> Result<(), DeliveryError> {
     if plan.is_empty() {
         return Ok(());
     }
-    if plan.files.iter().any(|file| file.rule == DeliveryRule::LaunchArgument) {
+    let mut launch_root = None;
+    if let Some(planned) = plan
+        .files
+        .iter()
+        .find(|file| file.rule == DeliveryRule::LaunchArgument)
+        .map(|file| &file.root)
+    {
         // The session directory's parent is rule 1's root: it and its
         // ancestors are created as the system resolves them; the session
         // directory and everything in it are created from there.
-        let root = launch_root(&plan.session_dir);
-        create_dirs(&root, &mut Vec::new())?;
+        create_dirs(planned.path(), &mut Vec::new())?;
+        let root = pins.pin(planned)?;
         super::beneath::create_dir(&root, &plan.session_dir)?;
-        delivered.session_dir = Some(plan.session_dir.clone());
+        delivered.session_dir = Some(Rooted {
+            root: root.clone(),
+            path: plan.session_dir.clone(),
+        });
+        launch_root = Some(root);
     }
     for file in &plan.files {
+        let root = match (&launch_root, file.rule) {
+            (Some(root), DeliveryRule::LaunchArgument) => root.clone(),
+            _ => pins.pin(&file.root)?,
+        };
         let mut created = Vec::new();
-        let opened = super::beneath::create_file(&file.root, &file.path, &mut created);
+        let opened = super::beneath::create_file(&root, &file.path, &mut created);
         // Directories inside the session directory go with it.
         if file.rule != DeliveryRule::LaunchArgument {
-            delivered.created_dirs.extend(Rooted::all(&file.root, created));
+            delivered.created_dirs.extend(Rooted::all(&root, created));
         }
         let mut handle = opened?;
         if file.rule != DeliveryRule::LaunchArgument {
             delivered.files.push(Rooted {
-                root: file.root.clone(),
+                root,
                 path: file.path.clone(),
             });
         }
         handle.write_all(&file.contents).map_err(io_error(&file.path))?;
     }
     if let Some(exclude_file) = &plan.exclude_file {
+        let planned = plan.exclude_root.clone().unwrap_or_else(|| {
+            // A plan always records the root with the file; one built
+            // without it is reached from the root as it is now.
+            Root::planned(exclude_root(exclude_file))
+        });
         delivered.exclude = Some(add_exclude_block(
-            exclude_location(exclude_file),
+            Rooted {
+                root: pins.pin(&planned)?,
+                path: exclude_file.clone(),
+            },
             &plan.exclude_entries,
         )?);
     }
@@ -807,11 +964,11 @@ fn launch_root(session_dir: &Path) -> PathBuf {
     session_dir.parent().unwrap_or(session_dir).to_path_buf()
 }
 
-/// The repository's `info/exclude` (`<git directory>/info/exclude`, as git
-/// names it) below the directory holding the git directory, so that the git
-/// directory, `info` and `exclude` are each reached without entering a
-/// symbolic link (SEC-899).
-fn exclude_location(file: &Path) -> Rooted {
+/// The root the repository's `info/exclude` (`<git directory>/info/exclude`,
+/// as git names it) is reached from: the directory holding the git
+/// directory, so that the git directory, `info` and `exclude` are each
+/// reached without entering a symbolic link (SEC-899).
+fn exclude_root(file: &Path) -> PathBuf {
     let mut root = file;
     for _ in 0..3 {
         match (root.file_name(), root.parent()) {
@@ -819,10 +976,7 @@ fn exclude_location(file: &Path) -> Rooted {
             _ => break,
         }
     }
-    Rooted {
-        root: root.to_path_buf(),
-        path: file.to_path_buf(),
-    }
+    root.to_path_buf()
 }
 
 /// Create `dir` and its missing ancestors, recording each one created
@@ -851,9 +1005,12 @@ impl DeliveredAgentConfig {
     /// Remove what was delivered: the files, the directories delivery created
     /// (when empty), the session's exclude block, and the session directory.
     /// Each is reached from its delivery root without entering a symbolic
-    /// link: a component that has become one since delivery is left, with
-    /// what lies behind it (SEC-899). Idempotent; failures are logged and
-    /// returned, never raised, because teardown runs as the session ends.
+    /// link, and only while the root is the directory delivery wrote into: a
+    /// component that has become a link since delivery, a root that is now
+    /// another directory, and a file that has gained another hard link are
+    /// left, with what lies behind them (SEC-899). Idempotent; failures are
+    /// logged and returned, never raised, because teardown runs as the
+    /// session ends.
     pub fn teardown(&mut self) -> Vec<DeliveryError> {
         let mut errors = Vec::new();
         if self.torn_down {
@@ -893,7 +1050,7 @@ impl DeliveredAgentConfig {
             let removed = super::beneath::Dir::parent_of(&dir.root, &dir.path, None)
                 .and_then(|(parent, name)| parent.remove_empty_dir(&name));
             match removed {
-                Err(error) if super::beneath::is_symbolic_link(&error) => {
+                Err(error) if super::beneath::is_refusal(&error) => {
                     tracing::warn!(
                         target: "ah::agent::agent_config",
                         path = %dir.path.display(),
@@ -917,19 +1074,21 @@ impl DeliveredAgentConfig {
             }
         }
         if let Some(dir) = &self.session_dir {
-            // `remove_dir_all` removes a symbolic link inside the directory
-            // without following it, and the directory's own parent is rule
-            // 1's root.
-            if let Err(error) = std::fs::remove_dir_all(dir) {
-                if error.kind() != std::io::ErrorKind::NotFound {
+            // The session directory goes as a whole, through the walk from
+            // rule 1's root (SEC-899): only while that root is the directory
+            // it was created in and the session directory is still a real
+            // directory there; nothing inside it is followed.
+            match super::beneath::remove_tree(&dir.root, &dir.path) {
+                Err(error) if !super::beneath::is_not_found(&error) => {
                     tracing::warn!(
                         target: "ah::agent::agent_config",
-                        path = %dir.display(),
+                        path = %dir.path.display(),
                         %error,
                         "agent-config teardown could not remove the session directory"
                     );
-                    errors.push(io_error(dir)(error));
+                    errors.push(error);
                 }
+                _ => {}
             }
         }
         errors
@@ -955,23 +1114,39 @@ fn exclude_block(entries: &[String]) -> String {
 }
 
 /// Append the session's block to the repository's `info/exclude`, creating
-/// the file (and a missing `info` directory) when there is none. The file is
-/// read through the handle the block is appended to, and must be a regular
-/// file reached from `file.root` without a symbolic link (SEC-899).
+/// the file (and a missing `info` directory) when there is none. The file
+/// must be a regular file with one name, reached from `file.root` without a
+/// symbolic link; an existing one is read through that walk and replaced as
+/// a whole, keeping its permissions. Every session changes the file only
+/// while it holds the `info` directory's lock, from the read to the
+/// replace, so sessions that start or end together keep each other's blocks
+/// (SEC-899).
 fn add_exclude_block(file: Rooted, entries: &[String]) -> Result<ExcludeBlock, DeliveryError> {
     let block = exclude_block(entries);
     let (dir, name) =
         super::beneath::Dir::parent_of(&file.root, &file.path, Some(&mut Vec::new()))?;
-    let (mut handle, created_file) = dir.open_append(&name)?;
-    let mut existing = Vec::new();
-    handle.read_to_end(&mut existing).map_err(io_error(&file.path))?;
+    let _locked = dir.lock(EXCLUDE_LOCK_WAIT)?;
+    let existing = dir.read_for_rewrite(&name)?;
     // Keep the user's last line intact when it has no newline.
     let mut text = String::new();
-    if !existing.is_empty() && !existing.ends_with(b"\n") {
+    if existing.as_ref().is_some_and(|existing| {
+        !existing.contents.is_empty() && !existing.contents.ends_with(b"\n")
+    }) {
         text.push('\n');
     }
     text.push_str(&block);
-    handle.write_all(text.as_bytes()).map_err(io_error(&file.path))?;
+    let created_file = existing.is_none();
+    match existing {
+        Some(existing) => {
+            let mut contents = existing.contents;
+            contents.extend_from_slice(text.as_bytes());
+            dir.replace(&name, &contents, &existing.permissions)?;
+        }
+        None => {
+            let mut handle = dir.create_file(&name)?;
+            handle.write_all(text.as_bytes()).map_err(io_error(&file.path))?;
+        }
+    }
     Ok(ExcludeBlock {
         file,
         block: text,
@@ -980,30 +1155,29 @@ fn add_exclude_block(file: Rooted, entries: &[String]) -> Result<ExcludeBlock, D
 }
 
 /// Take the session's block out of `info/exclude` again, through the same
-/// walk; the file is removed when delivery created it and nothing else is
-/// left in it.
+/// walk and under the same lock, replacing the file as a whole; the file is
+/// removed when delivery created it and nothing else is left in it.
 fn remove_exclude_block(exclude: &ExcludeBlock) -> Result<(), DeliveryError> {
     let file = &exclude.file;
-    let (dir, name) = match super::beneath::Dir::parent_of(&file.root, &file.path, None) {
-        Ok(found) => found,
-        Err(error) if super::beneath::is_not_found(&error) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let Some(mut handle) = dir.open_existing(&name)? else {
+    let Some((dir, name)) = super::beneath::Dir::existing_parent_of(&file.root, &file.path)? else {
         return Ok(());
     };
-    let mut current = String::new();
-    handle.read_to_string(&mut current).map_err(io_error(&file.path))?;
-    let Some(at) = current.find(&exclude.block) else {
+    let _locked = dir.lock(EXCLUDE_LOCK_WAIT)?;
+    let Some(existing) = dir.read_for_rewrite(&name)? else {
         return Ok(());
     };
-    let restored = format!("{}{}", &current[..at], &current[at + exclude.block.len()..]);
+    // Bytes, not text: whatever else the file holds is put back unchanged.
+    let block = exclude.block.as_bytes();
+    let contents = &existing.contents;
+    let Some(at) = contents.windows(block.len()).position(|window| window == block) else {
+        return Ok(());
+    };
+    let mut restored = contents[..at].to_vec();
+    restored.extend_from_slice(&contents[at + block.len()..]);
     if restored.is_empty() && exclude.created_file {
         return dir.remove_file(&name);
     }
-    handle.set_len(0).map_err(io_error(&file.path))?;
-    handle.rewind().map_err(io_error(&file.path))?;
-    handle.write_all(restored.as_bytes()).map_err(io_error(&file.path))
+    dir.replace(&name, &restored, &existing.permissions)
 }
 
 /// Whether `path` is relative with only normal components.
@@ -1242,6 +1416,92 @@ mod tests {
             Err(NotPlaced::NoSessionPrivateLocation)
         );
         assert!(planner.finish().keyed_files.is_empty());
+    }
+
+    /// A settings merge into a managed home that does not exist yet creates
+    /// the home with the file, as merging always has, and teardown removes
+    /// both again (the home through the directory above it).
+    #[test]
+    fn a_settings_merge_creates_a_missing_managed_home_and_teardown_removes_it() {
+        use super::super::keyed_files::{KeyedFile, KeyedFormat};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("homes/h1");
+        let ctx = context(root.path(), AgentHome::Managed(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        let keyed = KeyedFile {
+            home: home.clone(),
+            path: home.join(".cursor/cli-config.json"),
+            format: KeyedFormat::Json,
+            values: serde_json::json!({"notifications": false}),
+            write: true,
+        };
+        planner.merge_into_managed_file(&home, keyed).unwrap();
+        let mut delivered = deliver(&planner.finish()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.join(".cursor/cli-config.json")).unwrap())
+                .unwrap();
+        assert_eq!(written, serde_json::json!({"notifications": false}));
+        assert!(delivered.teardown().is_empty());
+        assert!(
+            !root.path().join("homes").exists(),
+            "the created home is removed"
+        );
+    }
+
+    /// SEC-899: a managed home that delivery creates is pinned once, when
+    /// the settings merge creates it, and every later file under it is
+    /// delivered into that directory. Another directory put in the home's
+    /// place after the merge is refused, and nothing is written into it.
+    #[test]
+    fn a_created_managed_home_is_the_one_every_later_file_is_delivered_into() {
+        use super::super::keyed_files::{KeyedFile, KeyedFormat};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("homes/h1");
+        let ctx = context(root.path(), AgentHome::Managed(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        let keyed = KeyedFile {
+            home: home.clone(),
+            path: home.join(".cursor/cli-config.json"),
+            format: KeyedFormat::Json,
+            values: serde_json::json!({"notifications": false}),
+            write: true,
+        };
+        planner.merge_into_managed_file(&home, keyed).unwrap();
+        let placed = planner.place(&SITES, Path::new("a.md"), b"x".to_vec()).unwrap();
+        assert_eq!(placed.rule, DeliveryRule::ManagedHome);
+        let plan = planner.finish();
+        assert!(!home.exists(), "the home is missing when the plan is made");
+
+        let mut delivered = DeliveredAgentConfig::default();
+        let mut pins = Pins::default();
+        deliver_settings(&plan, &mut delivered, &mut pins).unwrap();
+        assert!(home.join(".cursor/cli-config.json").is_file());
+        let created = root.path().join("homes/h1-created");
+        std::fs::rename(&home, &created).unwrap();
+        std::fs::create_dir(&home).unwrap();
+
+        let refused = deliver_files(&plan, &mut delivered, &mut pins).unwrap_err();
+        assert!(
+            matches!(&refused, DeliveryError::NotPlannedRoot { path } if *path == home),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "nothing is written into the other directory"
+        );
+        assert!(!created.join(".agent").exists());
+        // Teardown reaches the merged file from the home as pinned: it
+        // refuses the other directory and writes nothing there.
+        let errors = delivered.teardown();
+        assert!(
+            !errors.is_empty()
+                && errors.iter().all(
+                    |error| matches!(error, DeliveryError::NotPlannedRoot { path } if *path == home)
+                ),
+            "{errors:?}"
+        );
+        assert!(created.join(".cursor/cli-config.json").is_file());
     }
 
     /// A plan whose only effect is prompt text (instructions in a host-home
