@@ -28,8 +28,9 @@ users, the directory is empty and the dashboard works standalone.
 ### How platform features integrate
 
 **Capability detection**: `PlatformContext` (`contexts/PlatformContext.tsx`) fetches
-`GET /api/v1/platform/capabilities` at startup. In local mode the endpoint doesn't
-exist, so all capabilities default to `false`.
+`GET /api/v1/platform/capabilities` at startup. In local mode the endpoint answers
+`mode: "local"` with every platform capability `false`; a failed fetch also leaves
+every capability `false`.
 
 **Route shells**: Platform routes live in the open-source repo as thin wrappers.
 They import the real page statically from the `@agent-harbor/platform-contract/<feature>`
