@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: closed
+  :closed: 2026-12-19
   :recorded: 2026-12-10
   :observed_in: agent-harbor =agents= at =ee4e5fc29204= (found landing Halt-Discovery H7)
   :area: =crates/ah-cli/src/agent/start.rs=, =scripts/hooks/check-added-large-files.py=
@@ -37,3 +38,31 @@
     =sessions.rs=.
   - The two comments shortened in =8508322dec= can be restored once the file
     has room.
+
+* Resolution
+
+  Split on 2026-12-19 in =split-start-rs= commit =a9e1b434e135= (move-only).
+  =start.rs= was 1,048,216 bytes at its parent. Six contiguous
+  method ranges of =impl AgentStartArgs= moved to child modules beside the
+  existing =start_*.rs= ones (=#[path]=, =use super::*;=):
+
+  | file | bytes |
+  |------+-------|
+  | =start.rs= | 563,180 |
+  | =start_launch_run.rs= (=run_launch=) | 184,964 |
+  | =start_launch_accounts.rs= | 113,270 |
+  | =start_devcontainer_vm.rs= | 73,892 |
+  | =start_remote_launch_credentials.rs= | 42,886 |
+  | =start_proxy_session.rs= | 41,475 |
+  | =start_acp_launch.rs= | 33,677 |
+
+  The moved text changed only mechanically, so each method keeps the reach it
+  had: a private method became =pub(super)=, a =pub(super)= one
+  =pub(in crate::agent)=, and a relative =super::= path =crate::agent::=;
+  rustfmt then re-wrapped the lines that grew. A line-by-line check against
+  the original, which fails on any other change, passed.
+  =.github/workflows/windows-sandbox-state-hiding.yml= now also names
+  =start_launch_run.rs=, where the Windows state-hiding call moved.
+
+  The two comments shortened in =8508322dec= were not restored: a move-only
+  change does not edit them, and there is now room to.

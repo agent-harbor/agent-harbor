@@ -1,0 +1,53 @@
+#+TITLE: Two tests still expect a bins/ directory after CENV-M10 deleted it: the recipes' bins/**/Cargo.toml glob and cargo-test-catalog's source walk
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor =agents= =ab35176cee=, gpu-server-002 (found while testing the start.rs split)
+  :area: =.ah/vm-recipe-linux.toml=, =.ah/devcontainer-recipe.toml=, =.ah/devcontainer-recipe-ubuntu.toml=, =crates/ah-cli/src/vm/recipe.rs=, =crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs=
+  :END:
+
+* Observed
+
+  =vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=
+  fails after about 460 s:
+
+  #+begin_example
+  failed to measure the complete production starting-point layer budget: render production
+  layer3 Dockerfile: invalid recipe: freeze dependency-first Layer-3 source plan: dependency
+  input glob 'bins/**/Cargo.toml' matched no tracked files
+  #+end_example
+
+  =646d160f85= (CENV-M10, 2026-12-17) deleted =bins/cloud-worker/=, the only
+  tracked match of that glob, and no other path under =bins/= is tracked. The
+  three recipes still list it as a Layer-3 dependency input:
+  =.ah/vm-recipe-linux.toml:61=, =.ah/devcontainer-recipe.toml:77=,
+  =.ah/devcontainer-recipe-ubuntu.toml:49=.
+
+  The same deletion breaks a second test.
+  =cargo-test-catalog= =nextest_resource_config_tests=
+  =e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=
+  walks =["bins", "crates", "tests"]= (=nextest_resource_config_tests.rs:10098=)
+  and panics on the first:
+
+  #+begin_example
+  failed to read <checkout>/bins: No such file or directory (os error 2)
+  #+end_example
+
+* Expected
+
+  Every dependency input glob of a production recipe matches at least one
+  tracked file. The recipe code refuses one that matches none, and the
+  layer-budget test holds the production recipes to that. A source walk over
+  the workspace skips a top-level directory that does not exist.
+
+* Notes
+
+  - A likely fix is dropping =bins/**/Cargo.toml= from the three recipes (and
+    re-keying their caches if the input list feeds a cache key), and =bins=
+    from the catalog test's directory list (or skipping a missing one).
+  - Not to be confused with the earlier failure of the same test in
+    [[file:2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org][the 11-17 record]]
+    (an uninitialised =agent-harbor-public= submodule). Here the submodules are
+    initialised.

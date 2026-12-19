@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: closed
+  :closed: 2026-12-19
   :recorded: 2026-10-13
   :observed_in: agent-harbor @ origin/agents 02b1e5764 (start.rs is 1055831 bytes)
   :area: crates/ah-cli/src/agent/start.rs; .pre-commit-config.yaml (check-added-large-files); scripts/hooks/check-added-large-files.py
@@ -57,3 +58,10 @@
   Merging =origin/agents= into =agents= after WA5 slice 1 stages the merged
   =start.rs= (1075304 bytes). The merge commit was made with
   =SKIP=check-added-large-files=; every other hook ran over it.
+
+* Resolution
+
+  =start.rs= came back under the ceiling before 2026-12-19, and on 2026-12-19
+  =split-start-rs= commit =a9e1b434e135= split it to 563,180 bytes
+  (see [[file:2026-12-10-ah-cli-agent-start-rs-sits-just-under-the-1-mib-file-guard.org][the 12-10 record]]).
+  No commit needs =SKIP=check-added-large-files= for it any more.

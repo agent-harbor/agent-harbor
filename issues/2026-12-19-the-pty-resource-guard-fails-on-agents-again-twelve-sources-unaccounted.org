@@ -1,0 +1,47 @@
+#+TITLE: The PTY resource guard fails on agents again: twelve PTY-heavy test sources are not accounted for
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor =agents= =ab35176cee=, gpu-server-002, =cargo nextest run -p cargo-test-catalog --profile single --test nextest_resource_config_tests= (found while testing the start.rs split)
+  :area: =crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs= (=COVERED_PTY_SOURCES=, =PTY_SOURCES_IN_SERIALIZED_GROUPS=, =UNCONSTRAINED_PTY_SOURCES=)
+  :END:
+
+* Observed
+
+  =detected_pty_test_sources_are_accounted_for_by_resource_group= fails:
+  "found PTY/terminal-heavy test sources that are not listed in
+  COVERED_PTY_SOURCES (or PTY_SOURCES_IN_SERIALIZED_GROUPS) and therefore may be
+  missing nextest resource control". It names these files:
+
+  #+begin_example
+  crates/ah-cli/src/sandbox.rs
+  crates/ah-cli/tests/background_proc_cli.rs
+  crates/ah-cli/tests/common/direct_machine.rs
+  crates/ah-cli/tests/split_routine_zellij.rs
+  crates/ah-cli/tests/workspace_tools_e2e.rs
+  crates/ah-fs-snapshots-daemon/src/server.rs
+  crates/ah-macos-launcher/tests/terminal_modes.rs
+  crates/ah-rest-server/tests/subprocess_terminal_ws.rs
+  crates/ah-tui/tests/workspace_tools_screen.rs
+  tests/e2e-tests/acp-client-runs-scenario/tests/native_cast.rs
+  tests/e2e-tests/acp-client-runs-scenario/tests/tui_capture.rs
+  tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs
+  #+end_example
+
+  The guard's result depends only on those files and the three lists in the
+  test, so every checkout of =ab35176cee= fails it the same way.
+
+* Expected
+
+  Every test source the guard detects as PTY- or terminal-heavy is listed in
+  one of its three categories, with the nextest filter fragments that keep it
+  under resource control (the guard's own contract).
+
+* Notes
+
+  - The same failure, for other files, was
+    [[file:2026-11-25-the-pty-resource-guard-fails-on-agents-because-the-recorders-pty-wait-tests-are-unaccounted.org][the 11-25 record]]
+    (fixed). The guard keeps being outrun by new PTY tests that land without a
+    list entry.

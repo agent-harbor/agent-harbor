@@ -181,3 +181,17 @@
     whose refactor mainline superseded and was never landed; its conclusion is
     carried forward here rather than landed stale, since the file it was about
     is now =439093= bytes under the ceiling.
+
+* Update (2026-12-19)
+
+  Sizes on =agents= at =a9e1b434e1^=, the parent of the start.rs split:
+
+  | file | bytes | under the ceiling | done |
+  |------+-------+-------------------+------|
+  | =crates/ah-cli/src/agent/start.rs= | 1,048,216 | 360 | split in =split-start-rs= =a9e1b434e135=: 563,180 bytes |
+  | =crates/ah-tui/src/record.rs= | 1,045,732 | 2,844 | split next, on =split-record-special= |
+  | =crates/agentharborfs-test-helper/src/special.rs= | 1,040,631 | 7,945 | split next, on =split-record-special= |
+  | =crates/ah-rest-server/src/handlers/sessions.rs= | 757,013 | 291,563 | split earlier (=2459f6f8925e=) |
+
+  The warning below the ceiling (§ "Suggested direction", item 1) is still
+  not implemented, so this record stays open for it.
