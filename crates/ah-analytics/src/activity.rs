@@ -185,6 +185,12 @@ enum Transition {
     Ended(u64),
 }
 
+/// Whether `event` is a lifecycle transition the Session Activity Model reads
+/// ([`reconstruct`] ignores every other event).
+pub fn is_lifecycle_transition(event: &SessionEvent) -> bool {
+    Transition::from_event(event).is_some()
+}
+
 impl Transition {
     fn from_event(event: &SessionEvent) -> Option<Transition> {
         match event {

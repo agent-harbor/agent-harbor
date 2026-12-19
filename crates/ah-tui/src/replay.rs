@@ -384,6 +384,10 @@ pub async fn configure_replay_viewer(
     let usage = recording_usage_with_lineage(events).await;
     viewer.set_session_usage_with_settings(usage, settings);
     viewer.set_viewed_session(recorded_session_id(events));
+    // The recording's events, folded for the Session Analytics view the halts
+    // popup's `Open analytics` opens (`specs/Session-Viewer-Status-Bar.md`
+    // § "Open analytics in the recorder and the viewers").
+    viewer.set_session_events(&recorded_contract_events(events));
     // The replay host's prevented-halts publication for this recording
     // (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). A replay has no daemon
     // and no recorder behind it: this process hosts the session, so it folds
@@ -419,21 +423,21 @@ pub async fn configure_replay_viewer(
 /// `targetSessionId`, which the recorder writes from the launch's session),
 /// or `None` when it names none or the recording has no such event.
 pub fn recorded_session_id(events: &[ah_recorder::AhrEvent]) -> Option<String> {
+    contract_session_id(&recorded_contract_events(events))
+}
+
+/// The session id the last `session_metadata` event of `events` names, or
+/// `None` ([`recorded_session_id`] over a recording's decoded events).
+pub fn contract_session_id(events: &[ah_rest_api_contract::SessionEvent]) -> Option<String> {
     use ah_rest_api_contract::SessionEvent;
     events
         .iter()
         .rev()
-        .filter_map(|event| match event {
-            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
-                serde_json::from_slice::<SessionEvent>(payload).ok()
-            }
-            _ => None,
-        })
         .find_map(|event| match event {
             SessionEvent::Orchestration(orchestration)
                 if orchestration.kind.as_slice() == b"session_metadata" =>
             {
-                Some(orchestration.target_session_id)
+                Some(orchestration.target_session_id.clone())
             }
             _ => None,
         })
@@ -663,6 +667,7 @@ async fn run_session_viewer_replay(
         ),
     };
     deps.recorded_replay = Some(recorded_replay(&replay_result.events, frozen));
+    deps.recorded_session_events = recorded_contract_events(&replay_result.events);
     crate::agent_session_loop::run_session_viewer(deps).await
 }
 
@@ -697,7 +702,7 @@ pub async fn recording_usage_with_lineage(
 /// Every contract session event a recording's `AgentEvent` records carry, in
 /// recorded order. A payload that is not a contract event is skipped (an older
 /// recording, or a record of another shape).
-fn recorded_contract_events(
+pub(crate) fn recorded_contract_events(
     events: &[ah_recorder::AhrEvent],
 ) -> Vec<ah_rest_api_contract::SessionEvent> {
     events

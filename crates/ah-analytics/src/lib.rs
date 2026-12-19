@@ -86,7 +86,10 @@ pub use cpu_io::{CpuIoRatio, IoBasis, ratio_between, ratio_from_delta};
 pub use feedback::{FeedbackRecord, FeedbackStatus, HumanResponseSummary, summarize};
 #[cfg(feature = "otel")]
 pub use otel::{ResourceSample, SessionMetricLabels, SessionMetricsBridge};
-pub use pipeline::{RecordedEvent, decode_events, ingest_recorded, ingest_session};
+pub use pipeline::{
+    RecordedEvent, SessionAnalyticsFold, decode_events, ingest_recorded, ingest_session,
+    session_analytics_processor,
+};
 #[cfg(feature = "otel")]
 pub use prevented_halts::PreventedHaltsExporter;
 pub use prevented_halts::{

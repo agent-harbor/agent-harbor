@@ -43,6 +43,9 @@ ah-command-trace-server = { workspace = true }
 # The OTel verification configures its exporter from a `[telemetry.otel]`
 # table and inspects what an in-process collector received.
 ah-config-types = { workspace = true }
+# PHM-AREQ3: the rotation split is checked against the proxy's own fault
+# classification and switch decision.
+ah-credentials = { workspace = true }
 # Badge M2: the cross-session deduplication verification replays real
 # sessions into the real per-user ledger (`ah_local_db::BadgeLedgerStore`) on
 # a migrated SQLite database. `ah-local-db` does not depend on this crate.

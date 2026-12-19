@@ -5,6 +5,6 @@ expression: boxed
 ┌ Halts prevented ─────────────────────────────────────────┐
 │ LLM provider                                             │
 │   3 × Rate limit waited out                              │
-│   1 × Switched to another account                        │
+│   1 × Switched accounts after a usage limit              │
 │ Open analytics                                           │
 └──────────────────────────────────────────────────────────┘
