@@ -597,6 +597,8 @@ the other tables only a single-tenant server uses, because installing an
 Extension on a multi-tenant server is not offered yet. Until it is, a hosted
 organization has no owner layer, so none of its hosted plugins holds a grant
 (issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org).
+Where such an install may write, once offered, is
+[Multi-tenant store](#multi-tenant-store).
 
 ✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16, revised
 2026-11-24):_ the capability
@@ -654,6 +656,64 @@ requests, besides the names above, `gate.operations`, whose scope is the
 canonical set of operations, tiers and capabilities its maps reach, so that a
 route moved to a more permissive tier changes the envelope that update
 authorization compares. _(Approved 2026-12-01 by ZK (drop-in package).)_
+
+### Multi-tenant store
+
+☐ _Proposed 2026-12-19 with a security fix; the owner decisions at the end are
+open._ A launch does not pin the revision an install recorded: it runs what the
+store holds under the name when the session starts. On a multi-tenant server,
+three things an install writes are read by every organization: the installed
+store (`$AH_HOME/extensions`) with its launch revocation list
+(`revocations.toml`), the server's own `[extensions] default` set, and the
+plugin host's plugins directory. One organization's install, revocation or
+enablement written there would change what every organization runs
+(issues/2026-12-10-on-a-multi-tenant-server-an-organizations-extension-install-replaces-the-server-wide-store-and-revocation-list-every-organization-launches-from.org).
+`ah-extensions::tenant_store` decides where each such write lands, from what the
+server passes in: how it is deployed, whether it keeps a store per tenant, the
+caller's tenant, whether the caller is the server operator, and whether the
+write is for the caller's own tenant or server-wide. A single-tenant server is
+unchanged. On a multi-tenant server:
+
+- **Layout.** A tenant's store is `<store root>/.tenants/<tenant id>/`: its
+  installed trees and its own `revocations.toml`. Its UI plugins are staged at
+  `<plugins dir>/.tenants/<tenant id>/<plugin id>`. Its enablement is
+  `extensions.<name>.enabled` in its own organization's `extensions`
+  configuration fragment, never the server's `[extensions] default`.
+- **Names.** A tenant id is one portable path component: 1 to 128 bytes of
+  lowercase ASCII letters, digits, `-` and `_`, not a DOS device name. Upper
+  case is refused, not folded. A UI plugin id is staged only when it is one
+  portable path component that does not start with `.`.
+- **Server-wide writes are the operator's.** Only the server operator installs,
+  updates, revokes, enables or stages server-wide; a tenant's administrator
+  asking for that is refused (`403`).
+- **Per-tenant store off.** The server keeps no store per tenant unless it is
+  turned on. While it is off, every write for a tenant's own store is refused
+  (`403`), because the only store is the one every organization launches from;
+  this is the "not offered yet" above. A tenant may still enable an installed
+  server-wide Extension in its own fragment.
+- **Launch.** A launch for a tenant resolves a name in the tenant's store
+  first, then in the server-wide store, so a tenant's install shadows a
+  server-wide Extension of the same name for that tenant only. Revocations
+  accumulate: the server-wide list binds every tenant, a tenant's list binds
+  that tenant, and nothing a tenant writes lifts a server-wide revocation. A
+  tenant's sessions are served its own staged UI plugins first, then the
+  server-wide ones. No tenant's store, fragment or plugins are read for
+  another tenant.
+- **Turning it on.** The per-tenant store stays off until the server installs,
+  updates, revokes, enables, stages and launches for tenants only through these
+  rules; the plugin host today discovers only `<plugins dir>/<plugin id>`.
+  Turning it on moves nothing. Before turning it on, the operator reviews what
+  the server-wide store, the server's `[extensions]` configuration and the
+  plugins directory already hold: tenants of a server that ran multi-tenant
+  before may have written there, and those entries now bind every organization
+  as the operator's. Each organization's install records
+  (`extensions.<name>.installed`) say which organization installed which name.
+
+Open owner decisions: whether a tenant's install may shadow a server-wide
+Extension of the same name, or is refused instead; whether a launch pins the
+revision its install recorded, which would let tenants share the server-wide
+store; and how entries that tenants already wrote server-wide move into their
+own stores.
 
 ### Per-plugin update authorization
 

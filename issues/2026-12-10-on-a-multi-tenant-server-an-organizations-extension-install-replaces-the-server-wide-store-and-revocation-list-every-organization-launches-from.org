@@ -1,0 +1,188 @@
+#+TITLE: On a multi-tenant server, an organization's Extension install replaces the server-wide store and revocation list every organization launches from
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ ecb26cff8f (agents)
+  :area: crates/ah-rest-server/src/handlers/extension_install.rs, crates/ah-rest-server/src/extension_install.rs, crates/ah-extensions/src/tenant_store.rs
+  :kind: divergence
+  :severity: high
+  :class: security
+  :spec: specs/Extensions.md § Multi-tenant store; specs/REST-Service/API.md (a relaunch "resolves the stored request again against the Extension store of that moment")
+  :owner_plan: this record, § Fixing, "The ah-rest-server half"
+  :END:
+
+  This text was written with the ah-extensions half of the fix. A record
+  first filed under this name is held on another branch; if it lands, the
+  two are merged into one.
+
+* Observed
+
+  Line numbers are at =4e317c5149=; this branch does not change
+  =crates/ah-rest-server=.
+
+  - A launch does not pin the revision an install recorded. It resolves
+    each name in the store when the session starts: the server's resolver
+    reads =extensions_store_roots()= (=executor.rs:6193-6197=), and the
+    CLI launcher reads the same roots and the first root's
+    =revocations.toml= (=crates/ah-cli/src/agent/start.rs:14319-14326=,
+    =:14591-14593=).
+  - The install route (=handlers/extension_install.rs:159-243=), allowed
+    for an organization owner (=require_org_admin=, =:32=), writes four
+    things that every organization reads:
+    - the installed tree, into the server-wide store
+      (=store_root: extensions_store_root()=, =:187=), as
+      =<store root>/<name>=, replacing the tree of that name
+      (=crates/ah-extensions/src/install.rs:586-592=);
+    - the registry's revocations, into the server-wide =revocations.toml=
+      (=:203-208=);
+    - =[extensions] default= in the server's own configuration file
+      (=manage::add_extra(&host_paths(), ..)=, =:210-214=; =host_paths()=
+      is =discover_paths(None)=, =handlers/extensions.rs:37-40=). The host
+      user file is a layer of every task resolution
+      (=task_config.rs:236=), above the organization and team database
+      layers;
+    - each UI plugin, into =$AH_PLUGIN_HOST_PLUGINS_DIR/<plugin id>=,
+      replacing a directory of that id (=extension_install.rs:824-846=).
+      One plugin host serves the server (=server.rs:1137-1152=).
+  - Update (=:490=) writes the same store (=:507=). Uninstall unstages
+    plugins only once no organization has the name installed
+    (=extension_install.rs:886-888=, =installed_anywhere= =:433-450=). A
+    plugin id is checked against every organization's records, on install
+    only (=taken_plugin_ids=, =:403-431=).
+  - The routes are served on a =DeploymentMode::MultiTenant= server:
+    =tests/extension_grants_routes.rs= installs as an organization owner
+    in that mode (=Fixture::start=, =:99-129=).
+
+  So one organization's administrator can change which tree every
+  organization launches under a name, enable an Extension for all of
+  them, revoke a version for all of them, and replace or block another
+  organization's UI plugin of the same id.
+
+* Expected
+
+  - specs/Extensions.md:594-599: installing an Extension on a multi-tenant
+    server "is not offered yet".
+  - specs/Extensions.md § Multi-tenant store (proposed with this fix): a
+    tenant writes only its own store, revocation list, enablement and
+    staged plugins; server-wide writes are the operator's.
+  - specs/Plugin-Framework.md: a tenant's namespace is layered over the
+    shared one, which is read-only from a tenant context.
+
+* Evidence
+
+  - Read at =ecb26cff8f= and again at =4e317c5149=. Nothing in
+    =ah-rest-server= was built or run for this record.
+  - The ah-extensions tests below drive the real signed install
+    transaction and the real revocation files, and compare bytes on disk.
+
+* Fixing
+
+** The ah-extensions half (branch =claude/per-tenant-extension-store-y7wpc1=)
+
+   =ServerExtensionStores= (=crates/ah-extensions/src/tenant_store.rs=)
+   decides, from the server's deployment, its per-tenant switch
+   (=PerTenantStore=, default =Disabled=), the caller's tenant, whether the
+   caller is the operator, and the scope of the write:
+
+   - where an install, update, purge or revocation lands
+     (=write_root=), refusing a tenant's write while the per-tenant store
+     is off and a non-operator's server-wide write;
+   - where an enablement lands (=enablement_target=): the tenant's own
+     =extensions= fragment (=enable_for_tenant=, =disable_for_tenant=,
+     resolving the name tenant-first), or the server's configuration for
+     a single-tenant server and the operator;
+   - where UI plugins are staged (=plugin_stage_root=,
+     =stage_ui_plugins=, =unstage_ui_plugin=):
+     =<plugins dir>/.tenants/<tenant id>/<plugin id>= for a tenant, with
+     plugin ids checked as one path component;
+   - what a launch reads (=launch_roots=, =launch_revocations=,
+     =plugin_roots=): the tenant's own entries first, then the server-wide
+     ones; revocations accumulate.
+
+   Tests: =cargo test -p ah-extensions tenant=
+   (=tests/tenant_extension_store.rs= checks 1-7, and the =tenant_store=
+   unit tests). Nothing in production calls this API yet.
+
+** The ah-rest-server half (not done)
+
+   1. State: build one =ServerExtensionStores::from_ah_home(..)= from
+      =config.deployment_mode= (=MultiTenant= → =ServerTenancy::MultiTenant=)
+      and a new per-tenant setting, default off.
+   2. Caller: =StoreCaller::new(Some(TenantId::new(org_id)?), operator)=,
+      with the operator as =config_reload.rs:192-194= decides it
+      (=platform_admin=), and a request field for the scope (own tenant
+      by default). Map =TenantStoreError= to 403, =NotInstalled= to 404,
+      =Invalid= to 400, a fragment conflict to 409. Check that every org
+      id the server hands over is a canonical lowercase UUID, which the
+      tenant-id grammar accepts; this was not checked here.
+   3. Install and update (=handlers/extension_install.rs:187=, =:203-208=,
+      =:507=): pass =write_root(&caller, scope)= as the store root, and
+      merge revocations with =merge_revocations_for_name=.
+   4. Enablement (=:210-214=): on =EnablementTarget::TenantFragment=, call
+      =enable_for_tenant= with a =FragmentStore= over the organization's
+      =extensions= fragment in =config_fragments= (Org scope, key =""=).
+      That needs a compare-and-swap write in =ah-local-db=:
+      =ConfigFragmentsStore::upsert_fragment= (=config_fragments.rs:271=)
+      is last-writer-wins.
+   5. Staging (=extension_install.rs:595-628=, =:824-846=, =:852-909=):
+      stage with =stage_ui_plugins=, remove dropped and uninstalled ids
+      with =unstage_ui_plugin=, and check plugin-id collisions within the
+      tenant's own records and the server-wide ones, on update as well.
+      The plugin host (=js-libs/plugin-host/src/serve.ts:618=) must
+      discover =<plugins dir>/.tenants/<tenant>= and run those plugins for
+      that tenant only; until it does, a tenant's staged plugin does not
+      run.
+   6. Management routes (=handlers/extensions.rs:246=, =:293=, =:340=) and
+      grant reads (=handlers/extension_install.rs:322=, =:389=, =:543=):
+      the same roots, through =write_root= and =launch_roots=; a purge
+      through =purge=.
+   7. Launch: the resolver (=executor.rs:6193-6197=) and the other readers
+      of =extensions_store_roots()= (=session_prompt.rs:350=,
+      =proposals.rs:669=, =:1458=, =workspaces.rs:885=,
+      =connector_catalog.rs:187=, =connector_credentials.rs:226=,
+      =workspace_org_chart.rs:151=, =practice_resources/scopes.rs:113=) use
+      =launch_roots(Some(tenant))= and =launch_revocations(Some(tenant))=.
+      The CLI launcher must be given the tenant's roots: it reads
+      =$AH_HOME/extensions= only (=start.rs:14591-14593=).
+   8. Turn the per-tenant store on only after all of the above, and after
+      the operator review in specs/Extensions.md § Multi-tenant store.
+
+   Tests (=crates/ah-rest-server/tests/extension_grants_routes.rs=, whose
+   =Fixture::start= already runs =MultiTenant=):
+   - per-tenant store off: an organization owner's install is refused with
+     403, and the server-wide store, =revocations.toml= and
+     =$AH_HOME/config.toml= are unchanged byte for byte. The existing
+     tests at =:297= and =:474= then need the per-tenant store on, or an
+     operator principal.
+   - per-tenant store on: two organizations install different trees named
+     =notes=, each with a UI plugin of the same id. Organization A's
+     install, enablement, update and uninstall leave organization B's
+     =extensions= fragment, the tree its launches resolve and
+     =<plugins dir>/.tenants/<B>= unchanged byte for byte. An owner's
+     server-wide install is refused with 403; an operator's lands
+     server-wide.
+
+* Open decisions
+
+  - Whether a tenant's install may shadow a server-wide Extension of the
+    same name, or is refused.
+  - Whether a launch pins the revision its install recorded; that would
+    let tenants share the server-wide store.
+  - How entries that tenants already wrote server-wide move into their own
+    stores, and the name and default of the per-tenant setting.
+
+* Related
+
+  - issues/2026-12-10-a-ui-plugin-id-is-used-unchecked-as-a-path-so-install-deletes-and-writes-outside-the-plugins-directory-security.org
+  - issues/2026-12-10-rest-extension-add-and-remove-take-no-owner-check-and-purge-deletes-directories-outside-the-store-security.org
+  - issues/2026-12-10-plugin-enable-lets-any-org-member-rewrite-the-org-admin-extensions-fragment-and-flip-its-pins-security.org
+  - issues/2026-12-10-ah-extensions-install-replaces-an-installed-extension-by-name-with-any-publishers-artifact-security.org
+  - issues/2026-12-10-onboarding-write-routes-change-the-server-hosts-config-on-a-multi-tenant-server.org
+  - issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org
+
+* Confirmation
+
+  Confirmed by reading at =ecb26cff8f=. The ah-extensions half is tested as
+  above; the ah-rest-server half is open.
