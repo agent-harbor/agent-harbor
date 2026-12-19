@@ -6217,6 +6217,11 @@ impl AgentStartArgs {
                 if let Some(limit) = watch.limit_to_roll_over(code, started_at_ms).await {
                     std::process::exit(Self::rerun_after_limit_at_start(&watch, &limit).await?);
                 }
+                // Rule 6 of § Accounts their organization refuses: a refusal
+                // met during the launch moves it the same way.
+                if watch.refusal_to_roll_over(code, started_at_ms).await {
+                    std::process::exit(Self::rerun_after_organization_refusal(&watch).await?);
+                }
             }
         }
         std::process::exit(if worktree_removed || code != 0 {
@@ -6255,6 +6260,40 @@ impl AgentStartArgs {
             attempt = watch.attempt + 1,
             "The agent met a usage limit at start; re-making the launch on the next account"
         );
+        Self::rerun_launch(watch).await
+    }
+
+    /// Make the launch again after its account's organization refused the
+    /// agent's login during it (`specs/Credentials-Management.md`
+    /// § Accounts their organization refuses, rule 6), saying so on stderr,
+    /// and return the re-made launch's exit code.
+    #[allow(clippy::disallowed_methods)] // a one-line notice for the caller
+    async fn rerun_after_organization_refusal(
+        watch: &crate::agent::limit_rollover::LimitRolloverWatch,
+    ) -> anyhow::Result<i32> {
+        eprintln!(
+            "ah: {} account '{}': its organization refuses the agent's subscription login; \
+             starting again on the next account",
+            watch.agent.cli_arg(),
+            watch.account,
+        );
+        tracing::warn!(
+            agent = %watch.agent.cli_arg(),
+            account = %watch.account,
+            attempt = watch.attempt + 1,
+            "The account's organization refused the agent's login; re-making the launch on \
+             the next account"
+        );
+        Self::rerun_launch(watch).await
+    }
+
+    /// Make the launch again ([`crate::agent::limit_rollover::LimitRolloverWatch::rerun_command`])
+    /// and return the re-made launch's exit code. On Linux and macOS the
+    /// re-made launch runs as this process's stand-in, as the agent did
+    /// (signals reach it, it dies with this process).
+    async fn rerun_launch(
+        watch: &crate::agent::limit_rollover::LimitRolloverWatch,
+    ) -> anyhow::Result<i32> {
         // Only the Unix launches borrow it mutably.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut command = watch.rerun_command()?;
@@ -6862,7 +6901,7 @@ impl AgentStartArgs {
     /// interactive launch, a launch that registered its own session row, one
     /// whose stdin the agent may have read (a pipe or a file, which a re-made
     /// launch could not give it again), or one whose capture wrapper records
-    /// no limits (nothing would tell it).
+    /// neither limits nor organization refusals (nothing would tell it).
     fn limit_rollover_watch(
         &self,
         agent_software: AgentSoftware,
@@ -6875,16 +6914,31 @@ impl AgentStartArgs {
         {
             return Ok(None);
         }
-        let (Some(recording), Some(database)) = (
-            self.launch_affinity.account_limits_recording.as_ref(),
-            self.launch_affinity.daemon_database.clone(),
-        ) else {
+        let recording = self.launch_affinity.account_limits_recording.as_ref();
+        let health = self.launch_affinity.account_health.as_ref();
+        let Some((agent, account)) = recording
+            .map(|recording| (recording.agent, recording.account.clone()))
+            .or_else(|| health.map(|health| (health.agent, health.account.clone())))
+        else {
             return Ok(None);
         };
+        // The limit store tells a limit at start; the credential store, an
+        // organization refusal (rule 6). Neither: nothing would tell.
+        let database = recording.and(self.launch_affinity.daemon_database.clone());
+        let credentials_dir = health.map(|health| match &health.target {
+            crate::agent_launchers::LaunchHealthTarget::Store(dir) => dir.clone(),
+            crate::agent_launchers::LaunchHealthTarget::Marker { credentials_dir } => {
+                credentials_dir.clone()
+            }
+        });
+        if database.is_none() && credentials_dir.is_none() {
+            return Ok(None);
+        }
         Ok(Some(crate::agent::limit_rollover::LimitRolloverWatch {
-            agent: recording.agent,
-            account: recording.account.clone(),
+            agent,
+            account,
             database,
+            credentials_dir,
             attempt: self.launch_affinity.limit_rollover_attempt,
             launch_env: self.launch_affinity.launch_env.clone(),
             prompt_handoff: self.prompt_snapshot_handoff()?,

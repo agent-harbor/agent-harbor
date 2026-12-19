@@ -125,8 +125,14 @@ pub struct LimitRolloverWatch {
     pub agent: AgentSoftware,
     /// The stored account the launch runs on (chosen, not named).
     pub account: String,
-    /// The daemon database the launch's limit recorder writes to.
-    pub database: PathBuf,
+    /// The daemon database the launch's limit recorder writes to; `None`
+    /// when the launch records no limits.
+    pub database: Option<PathBuf>,
+    /// The device's credential store, where the launch's capture wrapper
+    /// records an organization refusal (`specs/Credentials-Management.md`
+    /// § Accounts their organization refuses, rule 6); `None` when it records
+    /// none.
+    pub credentials_dir: Option<PathBuf>,
     /// The moves this launch already made.
     pub attempt: u32,
     /// This process's whole environment as the launch started with it
@@ -153,9 +159,10 @@ impl LimitRolloverWatch {
         if exit_code == 0 || self.attempt >= MAX_LIMIT_ROLLOVERS {
             return None;
         }
+        let database = self.database.as_ref()?;
         let id = account_id(self.agent, &self.account);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        match limit_met_at_start(&self.database, &id, started_at_ms, now_ms).await {
+        match limit_met_at_start(database, &id, started_at_ms, now_ms).await {
             Ok(limit) => limit,
             Err(error) => {
                 tracing::warn!(
@@ -166,6 +173,46 @@ impl LimitRolloverWatch {
                 None
             }
         }
+    }
+
+    /// Whether this launch should be made again on the next account because
+    /// its account's organization refused the agent's login during it
+    /// (`specs/Credentials-Management.md` § Accounts their organization
+    /// refuses, rule 6): `exit_code` is non-zero, the move budget is not
+    /// spent, and the credential store holds a refusal of the account (after
+    /// importing a sandboxed session's marker) whose latest refusal was at
+    /// or after `started_at_ms`, when the agent was started. A refusal
+    /// refuses every request, so the agent produced nothing on the account.
+    pub async fn refusal_to_roll_over(&self, exit_code: i32, started_at_ms: i64) -> bool {
+        if exit_code == 0 || self.attempt >= MAX_LIMIT_ROLLOVERS {
+            return false;
+        }
+        let Some(credentials_dir) = self.credentials_dir.as_ref() else {
+            return false;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match ah_credentials::account_health::import_organization_refusal_markers(
+            credentials_dir,
+            now_ms,
+        )
+        .await
+        {
+            Ok(import) => {
+                for why in &import.dropped {
+                    tracing::warn!("organization refusal markers: dropped {why}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not import organization refusal markers");
+            }
+        }
+        let id = account_id(self.agent, &self.account);
+        ah_credentials::account_health::organization_refusals(credentials_dir)
+            .get(&id)
+            .and_then(|record| record.unhealthy_at_ms)
+            .is_some_and(|refused_at| {
+                refused_at >= started_at_ms.saturating_sub(LAUNCH_START_SLACK_MS)
+            })
     }
 
     /// The command that makes this launch again: this executable with this
