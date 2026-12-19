@@ -20,7 +20,7 @@ use ah_activation_store::{
 use ah_domain_types::session_supervision::{
     CompletionProof, InstructionAttribution, InstructionDeliveryEvidence, InstructionDeliveryState,
     ProfileAuthority, RecoveryAttemptState, RecoveryEvidenceRecord, RecoveryInstruction,
-    RunnerReport, StaleContinuationTarget, TerminalObservation,
+    RunnerReport, RunnerReportKind, StaleContinuationTarget, TerminalObservation,
 };
 pub use ah_domain_types::{ActivationPayloadIdentity, ActivationPayloadSource};
 use ah_domain_types::{
@@ -3077,6 +3077,11 @@ impl SessionObligationStore {
             return Ok(RunnerReportRecording::NoEpoch);
         };
         let epoch = as_i64(epoch, "execution_epoch")?;
+        if report.kind == RunnerReportKind::Heartbeat
+            && self.store_heartbeat_in_one_statement(report, &json, epoch).await?
+        {
+            return Ok(RunnerReportRecording::Stored);
+        }
         let (org_id, mut tx) = self.begin_operation().await?;
         let org_bind = uuid_bind(tx.as_mut());
         let sql = portable_conn(
@@ -3248,6 +3253,88 @@ impl SessionObligationStore {
         .await?;
         tx.commit().await?;
         Ok(seq)
+    }
+
+    /// The common case of [`Self::record_runner_report`], at one write
+    /// statement (RA-M4 follow-up): a heartbeat of the obligation's current
+    /// epoch, for a non-terminal obligation that holds no `ended` report of
+    /// that epoch and not this very report, replaces the stored one. Every
+    /// condition is in the `UPDATE`, so it is atomic without reading the row
+    /// first, and the tenant's spelling is matched by the row's own
+    /// (`session_id` is unique) instead of looked up in every table that
+    /// holds one. `false`: nothing was updated, and the caller classifies why
+    /// (another epoch, a terminal obligation, an end record, a repeat, no
+    /// row) as before.
+    async fn store_heartbeat_in_one_statement(
+        &self,
+        report: &RunnerReport,
+        json: &str,
+        epoch: i64,
+    ) -> Result<bool> {
+        let namespace = EffectNamespace::new(self.tenant.org_id().as_str())?;
+        let (mut tx, forms) = {
+            let canonical = namespace.0.hyphenated().to_string();
+            let forms = [
+                canonical.clone(),
+                namespace.0.simple().to_string(),
+                namespace.0.braced().to_string(),
+                namespace.0.urn().to_string(),
+            ];
+            let tx = if let Some(database) = self.database.as_ref() {
+                database.begin_tenant_tx(canonical.as_str()).await?
+            } else {
+                self.pool.begin().await?
+            };
+            (tx, forms)
+        };
+        let postgres = conn_is_postgres(tx.as_mut());
+        let (now, kind_of_stored, epoch_of_stored) = if postgres {
+            (
+                "to_char((transaction_timestamp() AT TIME ZONE 'UTC'), \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
+                "(latest_heartbeat_json::json->>'kind')",
+                "(latest_heartbeat_json::json->>'execution_epoch')",
+            )
+        } else {
+            (
+                "strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                "json_extract(latest_heartbeat_json, '$.kind')",
+                "json_extract(latest_heartbeat_json, '$.execution_epoch')",
+            )
+        };
+        let org = if postgres {
+            "org_id = CAST(? AS UUID)"
+        } else {
+            "lower(org_id) IN (?, ?, ?, ?)"
+        };
+        let epoch_text = epoch.to_string();
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET latest_heartbeat_json = ?, \
+                 latest_heartbeat_at = {now} \
+                 WHERE session_id = ? AND {org} AND execution_epoch = ? \
+                 AND desired_progress <> 'terminal' \
+                 AND (latest_heartbeat_json IS NULL OR (latest_heartbeat_json <> ? \
+                      AND (COALESCE({kind_of_stored}, '') <> 'ended' \
+                           OR CAST(COALESCE({epoch_of_stored}, '-1') AS TEXT) <> ?)))"
+            ),
+        );
+        let mut update = sqlx::query(&sql).bind(json).bind(&report.session_id);
+        update = if postgres {
+            update.bind(forms[0].clone())
+        } else {
+            update.bind(&forms[0]).bind(&forms[1]).bind(&forms[2]).bind(&forms[3])
+        };
+        let changed = update
+            .bind(epoch)
+            .bind(json)
+            .bind(&epoch_text)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(changed == 1)
     }
 
     /// The latest runner report stored for `session_id`

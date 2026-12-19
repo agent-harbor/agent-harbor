@@ -6639,6 +6639,112 @@ fn runner_report(
     }
 }
 
+/// Counts the statements sqlx logs (`sqlx::query` events) while installed.
+struct StatementCounter(Arc<AtomicU64>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementCounter {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// RA-M4 follow-up (the daemon's idle wakeups scale with the runners'
+/// heartbeats, one every 5 s per session): storing one heartbeat, which
+/// differs from the last only in its time, costs the database a bounded
+/// handful of statements, not one lookup per table of the tenant's spelling
+/// plus a read, a clock query and a write. `synchronous = FULL` stays: the
+/// cost to cut is the statements, not the commit's durability.
+#[tokio::test(flavor = "current_thread")]
+async fn test_session_supervision_a_heartbeat_costs_a_bounded_number_of_statements() -> Result<()> {
+    use ah_domain_types::session_supervision::RunnerReportKind::Heartbeat;
+    use ah_local_db::RunnerReportRecording as Recorded;
+    use tracing_subscriber::layer::SubscriberExt;
+    /// BEGIN, the one UPDATE, COMMIT, and one spare.
+    const STATEMENT_BUDGET: u64 = 4;
+
+    // The repository's pools turn sqlx's statement logging off, so the
+    // statements are counted on a second pool of the test's own, over the same
+    // file, with logging on. The row is admitted through the repository's.
+    let directory = tempfile::tempdir().context("create the SQLite fixture")?;
+    let url = format!("sqlite:{}", directory.path().join("cost.sqlite").display());
+    let db = Database::open(&url, &PoolConfig::default()).await.context("open SQLite")?;
+    let counting_pool = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .context("open the counting pool")?;
+    let admit_store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+    let store = SessionObligationStore::new(&counting_pool, &TenantContext::default());
+    let session_id = unique("runner-report-cost");
+    admit_store
+        .admit_start(&admission(
+            &session_id,
+            nonterminal_state(
+                &session_id,
+                9,
+                DesiredProgress::Progressing,
+                ObservedExecution::Absent,
+            ),
+        ))
+        .await?;
+    let counted = Arc::new(AtomicU64::new(0));
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with(StatementCounter(Arc::clone(&counted)));
+    // SQLite runs a statement on the connection's own worker thread, where a
+    // thread-local subscriber is not set, so the counter is the process's
+    // default. Each test is its own process under nextest (the repository's
+    // runner), so only this test's statements are counted.
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|error| anyhow::anyhow!("a tracing subscriber is already set: {error}"))?;
+
+    // The first report is stored from nothing; measure the ones after it.
+    let first = runner_report(&session_id, Some(9), Heartbeat, 1);
+    anyhow::ensure!(store.record_runner_report(&first).await? == Recorded::Stored);
+    let mut worst = 0;
+    for sent_at_ms in 2..=6 {
+        let before = counted.load(Ordering::Relaxed);
+        let beat = runner_report(&session_id, Some(9), Heartbeat, sent_at_ms);
+        anyhow::ensure!(store.record_runner_report(&beat).await? == Recorded::Stored);
+        worst = worst.max(counted.load(Ordering::Relaxed) - before);
+    }
+    // The fast path matches the row by session AND tenant: a runner of
+    // another organization presenting this session's id stores nothing.
+    let other = TenantContext::new(
+        ah_local_db::TenantId::new("00000000-0000-4000-8000-0000000000b2").expect("other org"),
+    );
+    let foreign = SessionObligationStore::new(db.pool(), &other);
+    let (kept, kept_at) =
+        store.latest_runner_report(&session_id).await?.expect("the stored heartbeat");
+    let forged = runner_report(&session_id, Some(9), Heartbeat, 99);
+    let outcome = foreign.record_runner_report(&forged).await?;
+    anyhow::ensure!(
+        outcome != Recorded::Stored,
+        "another organization's heartbeat was stored: {outcome:?}"
+    );
+    let (after, after_at) =
+        store.latest_runner_report(&session_id).await?.expect("the stored heartbeat");
+    anyhow::ensure!(
+        after == kept && after_at == kept_at,
+        "another organization's heartbeat changed the row: {after:?}"
+    );
+    anyhow::ensure!(
+        worst > 0,
+        "no statement was counted: the sqlx::query events are not reaching the counter"
+    );
+    anyhow::ensure!(
+        worst <= STATEMENT_BUDGET,
+        "a heartbeat cost {worst} statements (budget {STATEMENT_BUDGET})"
+    );
+    Ok(())
+}
+
 /// Agent Session Supervision §3.3 (operator decision 2026-11-25), on SQLite
 /// and PostgreSQL: the latest runner report is stored in the obligation only
 /// for its current execution epoch; an end record is not replaced by a

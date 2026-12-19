@@ -79,6 +79,53 @@ const INTERIM_WAKEUPS_PER_SECOND: f64 = 4.5;
 /// while R3 is still there.
 const R3_POLL_THREADS: &[&str] = &[];
 
+/// What an idle wrapper may append to its recording, per second, over the
+/// window (the bench's probe saw one small frame a second per wrapper, each
+/// costing the daemon about nine wakeups: RA-M4b follow-up).
+const IDLE_RECORDED_EVENTS_PER_SECOND: f64 = 0.1;
+
+/// The count of each kind of record in every `recording.ahr` under `root`.
+fn recording_tally(root: &Path) -> BTreeMap<String, u64> {
+    use ah_recorder::{AhrEvent, AhrReader};
+    let mut tally = BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|name| name == "recording.ahr") {
+                let Ok(mut reader) = AhrReader::new(&path) else {
+                    continue;
+                };
+                // An unsealed recording may end in a block being written:
+                // count the blocks that read.
+                while let Ok(Some(events)) = reader.read_next_block() {
+                    *tally.entry("(blocks)".to_string()).or_insert(0) += 1;
+                    if events.is_empty() {
+                        *tally.entry("(empty blocks)".to_string()).or_insert(0) += 1;
+                    }
+                    for event in events {
+                        let kind = match event {
+                            AhrEvent::Data { .. } => "data".to_string(),
+                            AhrEvent::Resize { .. } => "resize".to_string(),
+                            AhrEvent::Snapshot(_) => "snapshot".to_string(),
+                            AhrEvent::AgentEvent { event_kind_tag, .. } => {
+                                format!("agent-event-tag-{event_kind_tag}")
+                            }
+                        };
+                        *tally.entry(kind).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    tally
+}
+
 fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
@@ -330,6 +377,7 @@ fn an_idle_wrapper_has_no_periodic_wakeups_of_its_own() {
 
     std::thread::sleep(SETTLE);
     let before = read_threads(&wrapper_pid);
+    let recorded_before = recording_tally(&ah_home);
     assert!(
         !before.is_empty(),
         "the wrapper (pid {wrapper_pid}) has no threads: it is gone (see {})",
@@ -339,6 +387,23 @@ fn an_idle_wrapper_has_no_periodic_wakeups_of_its_own() {
     std::thread::sleep(WINDOW);
     let after = read_threads(&wrapper_pid);
     let seconds = window_start.elapsed().as_secs_f64();
+    let recorded_after = recording_tally(&ah_home);
+    let mut recorded_growth = String::new();
+    let mut recorded_total = 0u64;
+    for (kind, count) in &recorded_after {
+        let grew = count.saturating_sub(recorded_before.get(kind).copied().unwrap_or(0));
+        if !kind.starts_with('(') {
+            recorded_total += grew;
+        }
+        if grew > 0 {
+            recorded_growth.push_str(&format!("  {kind}: {grew}\n"));
+        }
+    }
+    let recorded_rate = recorded_total as f64 / seconds;
+    log.note(&format!(
+        "idle wrapper recorded {recorded_total} records in {seconds:.1} s ({recorded_rate:.2}/s)\n{recorded_growth}"
+    ));
+    eprintln!("idle wrapper recorded {recorded_rate:.2} records/s\n{recorded_growth}");
 
     let mut rows = deltas(&before, &after);
     rows.sort_by_key(|(_, _, switches)| std::cmp::Reverse(*switches));
@@ -369,6 +434,12 @@ fn an_idle_wrapper_has_no_periodic_wakeups_of_its_own() {
         "an idle wrapper woke {rate:.2} times a second (interim budget \
          {INTERIM_WAKEUPS_PER_SECOND}, target {TARGET_WAKEUPS_PER_SECOND}); \
          threads:\n{table}(see {})",
+        log.path().display()
+    );
+    assert!(
+        recorded_rate < IDLE_RECORDED_EVENTS_PER_SECOND,
+        "an idle wrapper appended {recorded_rate:.2} records a second to its recording \
+         (budget {IDLE_RECORDED_EVENTS_PER_SECOND}); by kind:\n{recorded_growth}(see {})",
         log.path().display()
     );
 }
