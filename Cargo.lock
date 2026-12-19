@@ -3145,6 +3145,7 @@ dependencies = [
 name = "ah-hub-metrics"
 version = "0.6.29"
 dependencies = [
+ "ah-domain-types",
  "tokio",
  "tracing",
  "tracing-subscriber",

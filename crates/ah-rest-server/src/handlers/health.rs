@@ -320,6 +320,19 @@ pub async fn version() -> ServerResult<Json<VersionResponse>> {
     Ok(Json(response))
 }
 
+/// `GET /metrics` on a server that names its component
+/// (`ServerConfig::build_info_component`): the `ah_build_info{component,
+/// version}` series in the Prometheus text format.
+pub fn build_info_metrics(component: &'static str) -> impl axum::response::IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        ah_domain_types::build_info_exposition(component),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]

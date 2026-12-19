@@ -4429,6 +4429,17 @@ impl Server {
             .merge(permalink_routes)
             .nest("/", openapi_routes);
 
+        // `GET /metrics`: this server's `ah_build_info` series, on a server
+        // that names its component (the per-user daemon;
+        // `ServerConfig::build_info_component`). A hub serves its metrics on
+        // the separate `--metrics-listen` listener instead.
+        if let Some(component) = config.build_info_component {
+            router = router.route(
+                "/metrics",
+                get(move || async move { handlers::health::build_info_metrics(component) }),
+            );
+        }
+
         // Notification-Routing A.1: prepare the sub-router; it is merged
         // into the main router after `with_state(state)` below (it is
         // fully-stated, `Router<()>`, and axum's `nest` requires identical
