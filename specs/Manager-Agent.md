@@ -2219,6 +2219,41 @@ so the launcher pins an account only when `--account` names one.
 
 _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
 
+<a id="account-rotation"></a>
+
+**Account rotation.** _Approved 2026-12-19 by ZK (Manager account rotation)._ When
+the pinned account is exhausted, the Manager moves to another account and goes on.
+It never sits at a usage-limit dialog. Exhausted means its five-hour window or its
+weekly window is spent.
+
+- **Trigger.** An exhausted pinned account is a rolling-restart trigger
+  (§ Zero-Compaction Rolling Session Restart). It does not wait for the journal
+  part to cross the window, and it moves no baseline: the new seed is the current
+  one.
+- **The next account.** The host chooses it by the same selection policy that chose
+  the first one (§ "One account" above), leaving out every account whose window is
+  spent. It starts a new baseline S′ on it from the current seed. That costs one
+  uncached read of the seed, because the prompt cache is per account. It then
+  registers the new account in the launch configuration (`launchConfig.account`),
+  so every later fork runs on it.
+- **When there is no other account.** _Manager decision 2026-12-19, open to the
+  operator's veto._ If every account's window is spent, the
+  Manager pauses until the earliest reset. Its pending events wait, and its status
+  says which account resets when. It shows no limit dialog.
+
+☐ Proposed (approval: pending):
+
+- **How exhaustion is known.** The host reads it from the account's limit state,
+  the same state the selection policy reads
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)
+  and Credentials-Management.md § Five-hour admission). It also reads it from a
+  turn of S, or of a fork, that the provider refuses for a usage limit.
+- **The event that hit the limit.** A fork refused for a usage limit is ended. Its
+  event is started again as a fork of S′, so no event is lost to the switch.
+- **Remote mode.** The fleet proxy keeps a continuation on the account that served
+  its conversation (decision Q119). An exhausted account ends that affinity for the
+  Manager's baseline, and the host starts S′ as a new conversation, as above.
+
 **One model** (operator ruling, 2026-12-10: "Pin Opus only"). S, the operator's
 fork and every event fork run the model `manager.model` names, resolved as `ah
 config show manager.model` resolves it in the workspace (the standard precedence

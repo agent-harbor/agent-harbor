@@ -4437,6 +4437,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: The router's manager destination starts a new Manager conversation, never the main one.
       commits: 6b68ebe131 and the approval follow-up
       approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: The seed script ("Account rotation")
+      summary: An exhausted pinned account (its five-hour or weekly window spent) is a rolling-restart trigger. The host re-seeds the baseline from the current seed on the next account the selection policy picks, which costs one uncached seed read, and registers that account for every later fork. It never sits at a limit dialog. (Pausing until the earliest reset when every account is spent is a Manager decision, open to the operator's veto: see the pending entry below.)
+      commits: (this change)
+      approval: approved 2026-12-19 by ZK (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: The seed script ("Account rotation": how exhaustion is known; the event that hit the limit; remote mode)
+      summary: Manager decisions, open to the operator's veto. With every account spent, the Manager pauses until the earliest reset, its events waiting and its status naming the reset. Exhaustion is read from the account's limit state and from a turn refused for a usage limit. A fork refused for a usage limit is re-run as a fork of the new baseline. In remote mode an exhausted account ends the fleet proxy's affinity for the Manager's baseline.
+      commits: (this change)
+      approval: pending
     - spec: specs/WebUI-Task-Details-Page.md
       sections: TDP-AREQ17
       summary: The conversation page reads the fused stream as any session's events.
@@ -4455,6 +4465,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - The router's Manager destination starts a new conversation, and each thread of a thread-style channel is its own conversation (2026-12-10).
     - ACP version (2026-12-11, after the v1/v2 comparison): v1 with the =subagents= capability now, as the default =ah manager acp=; v2 later. The facade core stays protocol-neutral.
     - Slice 1 (a238ba4d41) landed in 822e98e290 before the operator had read the text. That was a sequencing error on the driver's side, and fm-mgr ruled to leave it. The approval follow-up records the approval.
+    - Slice 2a (99b9effc43): the turn router is one pure function, =manager_turn_router::decide= in =crates/ah-rest-server/src/manager_turn_router.rs=. It keeps the conversation's own session when that session is live, free, inside =conversation-stickiness-secs= and knows the whole journal, and otherwise sends the turn to a fresh fork with the reason (no session, busy, quiet, journal moved). =SessionSpawnManagerLlm::converse= asks it. The decision is recorded as the conversation's lineage as soon as the serving session is kept or started, before it answers (=ManagerLlm::converse_observed=, =TurnObserver=). The REST turn route reaches it through the reply path.
+    - Slice 2 remaining (2b): the router does not start the FM-AREQ28 distillation session yet. That needs the server to read the =[manager_agent.distillation]= mode. The Slice 2 deliverable stays open until it lands with its verification.
 
 *** Deliverables
     - [x] Slice 0 (=notes/fm27-slice0-acp-client-probe.md=): a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
@@ -4464,7 +4476,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] Slice 4: the ACP facade on the daemon's ACP host, as =ah manager acp=. It speaks ACP v1 with the =subagents= client capability on the pinned schema 1.24.0, with a protocol-neutral core and a thin v1 adapter (list, load, resume, prompt, cancel, permissions, close, set_title). It starts with the SDK rebase, from our 0.4.7 fork to upstream.
     - [ ] Later (after slice 7, once a client we care about speaks v2): a v2 adapter, negotiated per connection or chosen with =--protocol v2=.
     - [ ] Slice 5: the main conversation (one per Manager, pinned and never settled, the default target of external channel bindings). It announces conversations (=subagent_update=, =resource_link=) and accepts =/reply= and =_meta= conversationId.
-    - [ ] Slice 6: =ah manager tui= without the operator's fork (FM21). Its remaining mentions in Manager-Agent.md § The seed script are amended then.
+    - [ ] Slice 6: =ah manager tui= renders Agent Harbor's own chat view over the Manager's conversations instead of attaching Claude Code's TUI (operator, 2026-12-19, relayed by fm-mgr; =specs/CLI/manager.md= § ah manager tui, approved 2026-12-11). Each conversation is a chat that reads its fused stream (slice 1). Each typed message goes through the turn router (slice 2) over the conversation routes. The command holds no Manager session of its own, and the operator's fork goes away (FM21). Its remaining mentions in Manager-Agent.md § The seed script are amended then.
+    - [ ] Slice 8: Manager account rotation (operator, 2026-12-19, relayed by fm-mgr; =specs/Manager-Agent.md= § The seed script, "Account rotation"). An exhausted pinned account (five-hour or weekly) triggers a re-seed of the baseline on the next account the selection policy picks. The new account is registered in the launch configuration for every later fork. With every account spent, the Manager pauses until the earliest reset. The Manager never sits at a limit dialog.
     - [ ] Slice 7: re-assess the subagent-prompt RFD once the facade runs, and report it to fm-mgr. It is not filed upstream (operator, 2026-12-10).
 
 *** Verification
@@ -4481,8 +4494,30 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passing
       allowed_mocks: none (pure functions)
     - test_name: a_turn_after_the_stickiness_window_lands_in_a_new_fork
-      file: crates/ah-rest-server/tests/manager_turn_router.rs
-      description: Slice 2. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. Every operator turn starts one distillation session. The client's fused stream stays one continuous conversation, and only its lineage frames differ.
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: Slice 2a. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. The first decision is on the fused stream before the session's reply. The client's fused stream stays one continuous conversation, and only its lineage frames differ.
       status: pending
-      allowed_mocks: ScriptedManagerLlm; a manual clock
-      negative_control: a turn inside the window after the journal moved on also gets a fresh fork
+      allowed_mocks: the scripted session host (ScriptedForks) behind the server's ManagerSessionHost seam, and its manual clock
+      negative_control: a turn inside the window after the journal moved on also gets a fresh fork, seeded from the latest journal
+    - test_name: manager_turn_router::tests
+      file: crates/ah-rest-server/src/manager_turn_router.rs
+      description: Slice 2a. decide keeps the session inside the window and not at its edge, and gives a fresh fork with its reason for a moved or unread journal, a busy session and no session. needs_journal asks for the journal only when it decides.
+      status: pending
+      allowed_mocks: none (pure functions)
+    - test_name: every_operator_turn_starts_one_distillation_session
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: Slice 2b. Every operator turn the router routes, kept or fresh, starts one FM-AREQ28 distillation session, recorded on the conversation as a child of the turn.
+      status: pending
+      allowed_mocks: the scripted session host (ScriptedForks) behind the server's ManagerSessionHost seam, and its manual clock
+    - test_name: the_manager_tui_shows_conversations_as_its_own_chats
+      file: crates/ah-cli/tests/manager_tui_chat.rs
+      description: Slice 6. =ah manager tui= against a real server with the scripted Manager session host, driven in a PTY on a private tmux socket. It lists the Manager's conversations, opens one, and renders its fused stream: turns, replies, and the lineage shown only as a session marker. A typed message is posted to =POST /manager/conversations/{id}/turns=. Its reply appears in the same chat. No Claude Code TUI is attached: no agent process is started by the command itself.
+      status: pending
+      allowed_mocks: the scripted Manager session host behind ManagerSessionHost (no model is needed to prove the routing and rendering)
+      negative_control: a conversation whose stream the server refuses shows the server's reason, never a blank chat
+    - test_name: an_exhausted_account_rotates_the_baseline_to_the_next_account
+      file: crates/ah-rest-server/tests/manager_account_rotation.rs
+      description: Slice 8. Two stored accounts, the first pinned. The scenario upstream reports the first account's five-hour window spent on a fork's turn. The host starts a new baseline on the second account from the current seed (the same seed bytes, a new conversation), and records the second account in the launch configuration. The refused event's fork is run again on the new baseline and answers. Later forks run on the second account. No turn waits on a limit dialog.
+      status: pending
+      allowed_mocks: the scenario-file upstream provider standing in for the provider's usage-limit response (a real exhausted account cannot be produced on demand)
+      negative_control: with both accounts spent, the Manager pauses with a status naming the earliest reset, starts no baseline, and resumes on that reset (manual clock)
