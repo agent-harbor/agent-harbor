@@ -1887,6 +1887,20 @@ run 'ah credentials verify <name>' once the organization allows it again.`. A wr
 5. **Weekly limits stay FC10's.** An account known to be at its weekly limit is already skipped by
    FC10 rule 1, and a limit met at start moves a one-shot launch. Accounts their organization
    refuses do not change that.
+6. **A refusal met during a one-shot launch moves the launch.** A one-shot local launch on an
+   account the launch chose (no `--account`) whose agent exits non-zero after the account's
+   organization refused its login during the launch is made again on the next account, as a limit
+   met at start is ([§ A limit met at start](#a-limit-met-at-start)),
+   and the next selection excludes the account (rule 2). The signal is the account's refusal record
+   in the device's store (rule 1; markers of a sandboxed session are imported first) whose latest
+   refusal falls within the launch. A refusal refuses every request, so the agent produced nothing
+   on the account and the move loses nothing. It shares that section's conditions and budget: not
+   for a pinned launch (rule 3), a remote-mode launch (the proxy host switches), a launch that
+   registered its own session row or whose stdin the agent may have read, and at most 10 moves; it
+   does not need the launch's limit recorder. A line on stderr names the account and the refusal.
+   An interactive session is not moved: the agent shows the refusal and stops, since switching a
+   running agent to another login is the credential-switching shim's job, which local mode does not
+   have yet.
 
 Implementation: `ah_credentials::account_health::{record_launch_organization_refusal,
 organization_refusals, import_organization_refusal_markers}`,
@@ -1931,7 +1945,9 @@ the first attempt set on the launcher's own environment reaches it) and its asse
 handed over, as a re-run in a branch view is; a line on stderr names the account,
 the window and its reset. A continuation with the same session id re-binds through rule 2, so the
 switch is on the session row. The moves end with the registry (each needs an account newly known
-to be at a limit) and are capped at 10. Implementation: `crates/ah-cli/src/agent/limit_rollover.rs`
+to be at a limit) and are capped at 10. An organization refusal met during the launch moves it the
+same way ([§ Accounts their organization refuses](#accounts-their-organization-refuses), rule 6).
+Implementation: `crates/ah-cli/src/agent/limit_rollover.rs`
 and `AgentStartArgs::run_prepared_command_and_exit`.
 
 Why the launch and not the proxy: on the capture path the agent sends its own login and the
