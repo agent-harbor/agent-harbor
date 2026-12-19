@@ -37,6 +37,12 @@ those need a hand-made change first:
 * `autotests` already in the manifest, or a test file that already has a
   bundle's name;
 * `crate::` paths in a test file's code (they would name the bundle root);
+* `#[macro_export]` in a test file or a helper module: it exports the macro
+  at the bundle root, once for every file that includes the helper (a
+  duplicate definition), and bare invocations inside the modules stop
+  finding it there (https://doc.rust-lang.org/reference/macros-by-example.html#path-based-scope).
+  Drop `#[macro_export]` and declare the helper `#[macro_use] mod <helper>;`,
+  which works in both layouts (textual scope);
 * a crate-level inner attribute other than lint and `cfg` attributes;
 * `fn main` in a test file (a `harness = false` style test);
 * a test that re-runs its own executable with `--exact <name>`: in the
@@ -55,6 +61,9 @@ import re
 import sys
 
 # Inner attributes that are as valid on a module as on a crate root.
+# `#[macro_export]` (also inside `cfg_attr`), which puts a macro at the crate root.
+MACRO_EXPORT = re.compile(r"#\[\s*(cfg_attr\s*\(.*,\s*)?macro_export\b")
+
 MODULE_SAFE_INNER_ATTRIBUTES = {"allow", "cfg", "cfg_attr", "deny", "doc", "expect", "forbid", "warn"}
 
 
@@ -101,6 +110,8 @@ def problems_of(crate: pathlib.Path, names: list[str]) -> list[str]:
         source = path.read_text()
         if re.search(r"\bcrate::", code_of(source)):
             problems.append(f"{path.name}: uses crate:: paths")
+        if MACRO_EXPORT.search(code_of(source)):
+            problems.append(f"{path.name}: uses #[macro_export]")
         for attribute in re.findall(r"^#!\[(\w+)", source, re.M):
             if attribute not in MODULE_SAFE_INNER_ATTRIBUTES:
                 problems.append(f"{path.name}: crate-level inner attribute #![{attribute}]")
@@ -109,10 +120,15 @@ def problems_of(crate: pathlib.Path, names: list[str]) -> list[str]:
         if "current_exe()" in source and "--exact" in source and "module_path!()" not in source:
             problems.append(f"{path.name}: re-runs its own executable with --exact")
     # Helper modules under tests/<dir>/ that test files include: `crate::`
-    # there named the test file's root, and would name the bundle root.
+    # there named the test file's root, and would name the bundle root; a
+    # `#[macro_export]` there was exported once per test binary, and would be
+    # exported to the bundle root once per including file.
     for path in sorted((crate / "tests").glob("*/**/*.rs")):
-        if re.search(r"\bcrate::", code_of(path.read_text())):
+        code = code_of(path.read_text())
+        if re.search(r"\bcrate::", code):
             problems.append(f"{path.relative_to(crate / 'tests')}: uses crate:: paths")
+        if MACRO_EXPORT.search(code):
+            problems.append(f"{path.relative_to(crate / 'tests')}: uses #[macro_export]")
     return problems
 
 

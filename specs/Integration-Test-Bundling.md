@@ -89,6 +89,16 @@ path, derived from `module_path!()`, so the child runs that test whether the
 file is its own binary or a module of a bundle. The script refuses a crate
 until its tests do this.
 
+### Test helpers' macros stay in textual scope
+
+A `#[macro_export]` macro in a test file or a helper module is exported at
+the crate root. In a bundle that root is the bundle's, so a helper that
+several test files include defines it there once per file, and bare
+invocations inside the file modules no longer find it. Test helpers declare
+such macros without `#[macro_export]`, and test files include the helper as
+`#[macro_use] mod <helper>;`, which works in both layouts. The script
+refuses a crate that still exports one.
+
 ### Large crates get several bundles
 
 `ah-cli` and `ah-rest-server` hold about 870k lines of integration tests.

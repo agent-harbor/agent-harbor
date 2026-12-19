@@ -126,6 +126,11 @@ class Refusals(unittest.TestCase):
     def test_what_needs_a_hand_made_change_first(self) -> None:
         self.assert_refused({"a.rs": "use crate::x;\n", "b.rs": ""}, "a.rs: uses crate:: paths")
         self.assert_refused({"a.rs": "", "b.rs": "", "h/m.rs": "use crate::a;\n"}, "h/m.rs: uses crate:: paths")
+        self.assert_refused({"a.rs": "#[macro_export]\nmacro_rules! m { () => {} }\n", "b.rs": ""}, "a.rs: uses #[macro_export]")
+        self.assert_refused(
+            {"a.rs": "", "b.rs": "", "h/mod.rs": "#[macro_export]\nmacro_rules! m { () => {} }\n"},
+            "h/mod.rs: uses #[macro_export]",
+        )
         self.assert_refused({"a.rs": "#![feature(x)]\n", "b.rs": ""}, "inner attribute #![feature]")
         self.assert_refused({"a.rs": "fn main() {}\n", "b.rs": ""}, "defines fn main")
         self.assert_refused(
@@ -136,7 +141,7 @@ class Refusals(unittest.TestCase):
 
     def test_comments_and_module_path_names_are_fine(self) -> None:
         crate = Crate({
-            "a.rs": "//! See `crate::x` in the server.\n",
+            "a.rs": "//! See `crate::x` in the server.\n// Not #[macro_export]: the helper is #[macro_use].\n",
             "b.rs": 'fn f() { std::env::current_exe(); let _ = (module_path!(), "--exact"); }\n',
         })
         self.addCleanup(crate.close)
