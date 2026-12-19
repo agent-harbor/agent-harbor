@@ -307,7 +307,7 @@ fn create_named_pipe(path: &str) -> Result<HANDLE, SupervisorError> {
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -321,7 +321,8 @@ fn create_named_pipe(path: &str) -> Result<HANDLE, SupervisorError> {
         CreateNamedPipeW(
             wide_path.as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            // Local clients only: the workload's shim connects on this host.
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1, // max instances
             8192,
             8192,
@@ -445,7 +446,7 @@ fn create_named_pipe_overlapped(path: &str) -> Result<HANDLE, SupervisorError> {
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -459,7 +460,8 @@ fn create_named_pipe_overlapped(path: &str) -> Result<HANDLE, SupervisorError> {
         CreateNamedPipeW(
             wide_path.as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            // Local clients only: the workload's shim connects on this host.
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1, // max instances
             8192,
             8192,

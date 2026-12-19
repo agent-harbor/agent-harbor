@@ -220,8 +220,8 @@ mod windows_impl {
         TokenImpersonation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
-        FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        CreateDirectoryW, CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+        FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetDriveTypeW,
@@ -458,45 +458,52 @@ mod windows_impl {
             }
         }
 
-        // An override file's directory the launcher creates refuses new
-        // entries from the workload, so no override entry can be created
-        // there first. One that exists is the user's directory, left as it
-        // is; it is named in a warning unless it is Agent Harbor's own.
+        // Override places (the directory of an override file). A missing one
+        // is created with its protection in the create call, every missing
+        // level above it guarded, and hidden whole, so what Agent Harbor
+        // writes there later is hidden from its creation. One that exists is
+        // Agent Harbor's only when it carries the marker a launch puts on the
+        // places it creates; it is then hidden whole again. Any other one is
+        // left as it is and named in a warning on every launch; the entries
+        // the plan hides in it stay hidden.
+        let place_marker = override_place_marker();
+        let marker_ace = Ace {
+            allow: false,
+            sid: &place_marker,
+            mask: FILE_READ_DATA,
+            inheritance: NO_INHERITANCE,
+        };
         for dir in &plan.override_dirs {
-            if std::fs::symlink_metadata(dir).is_ok() {
-                if !is_agent_harbor_dir_name(dir) {
+            match std::fs::symlink_metadata(dir) {
+                Err(_) => {
+                    changed_paths += create_override_place(dir, &hidden)?;
+                }
+                Ok(meta) if is_plain_dir(&meta) => {
+                    let (_sd, dacl) = security_of(dir, DACL_SECURITY_INFORMATION)?;
+                    if !has_explicit_ace(dacl, &marker_ace) {
+                        tracing::warn!(
+                            target: "ah::sandbox::windows",
+                            dir = %dir.display(),
+                            "Windows sandbox: an override's directory already exists and was \
+                             not created by Agent Harbor, so it is left as it is: an entry \
+                             missing there is not protected until Agent Harbor creates it"
+                        );
+                        continue;
+                    }
+                }
+                Ok(_) => {
                     tracing::warn!(
                         target: "ah::sandbox::windows",
                         dir = %dir.display(),
-                        "Windows sandbox: an override's directory already exists and is left \
-                         as it is, so a missing entry there is not protected until Agent \
-                         Harbor creates it"
+                        "Windows sandbox: an override's directory is a file or a link, not a \
+                         directory Agent Harbor can protect; it is left as it is"
                     );
+                    continue;
                 }
-                continue;
             }
-            std::fs::create_dir_all(dir).map_err(|error| HidingError::Os {
-                call: "create_dir_all",
-                path: dir.display().to_string(),
-                error,
-            })?;
-            let aces = [
-                Ace {
-                    allow: false,
-                    sid: &hidden,
-                    mask: GUARD_DENY | GUARD_CREATE_DENY,
-                    inheritance: NO_INHERITANCE,
-                },
-                Ace {
-                    allow: true,
-                    sid: &OWNER_RIGHTS_SID,
-                    mask: OWNER_RIGHTS_ALLOW,
-                    inheritance: NO_INHERITANCE,
-                },
-            ];
-            changed_paths += usize::from(ensure_aces_here(dir, &aces)?);
-            // And its parent, as a hidden entry's is, so the new directory
-            // cannot be moved away and replaced.
+            changed_paths += usize::from(hide_path(dir, &hidden)?);
+            // And its parent, as a hidden entry's is, so the place cannot be
+            // moved away and replaced.
             if let Some(parent) = dir.parent().filter(|p| p.parent().is_some()) {
                 let parent_aces = [
                     Ace {
@@ -505,7 +512,12 @@ mod windows_impl {
                         mask: GUARD_DENY,
                         inheritance: NO_INHERITANCE,
                     },
-                    aces[1],
+                    Ace {
+                        allow: true,
+                        sid: &OWNER_RIGHTS_SID,
+                        mask: OWNER_RIGHTS_ALLOW,
+                        inheritance: NO_INHERITANCE,
+                    },
                 ];
                 changed_paths += usize::from(ensure_aces_here(parent, &parent_aces)?);
             }
@@ -643,11 +655,6 @@ mod windows_impl {
             "Windows sandbox: Agent Harbor state hidden from the workload"
         );
         Ok(prepared)
-    }
-
-    /// Whether `dir` is an `agent-harbor` directory or a directory in one.
-    fn is_agent_harbor_dir_name(dir: &Path) -> bool {
-        dir.components().any(|c| c.as_os_str().eq_ignore_ascii_case("agent-harbor"))
     }
 
     /// For a hidden entry that is a link (a junction or a symbolic link),
@@ -818,33 +825,7 @@ mod windows_impl {
             })?
             .is_dir();
         if is_dir {
-            let aces = [
-                Ace {
-                    allow: false,
-                    sid: hidden,
-                    mask: HIDDEN_DIR_DENY,
-                    inheritance: NO_INHERITANCE,
-                },
-                Ace {
-                    allow: false,
-                    sid: hidden,
-                    mask: HIDDEN_DIR_DENY,
-                    inheritance: CONTAINER_INHERIT | INHERIT_ONLY,
-                },
-                Ace {
-                    allow: false,
-                    sid: hidden,
-                    mask: HIDDEN_FILE_DENY,
-                    inheritance: OBJECT_INHERIT | INHERIT_ONLY,
-                },
-                Ace {
-                    allow: true,
-                    sid: &OWNER_RIGHTS_SID,
-                    mask: OWNER_RIGHTS_ALLOW,
-                    inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
-                },
-            ];
-            ensure_aces_propagated(path, &aces)
+            ensure_aces_propagated(path, &hidden_dir_aces(hidden))
         } else {
             let aces = [
                 Ace {
@@ -862,6 +843,156 @@ mod windows_impl {
             ];
             ensure_aces_here(path, &aces)
         }
+    }
+
+    /// The entries that hide a directory whole: a deny of everything but
+    /// attributes and traversal on itself and on every directory below it, a
+    /// deny of everything on every file below it, and the `OWNER RIGHTS`
+    /// entry, all inheritable, so whatever is created in it later is hidden
+    /// from its creation.
+    fn hidden_dir_aces(hidden: &[u8]) -> [Ace<'_>; 4] {
+        [
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: HIDDEN_DIR_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: HIDDEN_DIR_DENY,
+                inheritance: CONTAINER_INHERIT | INHERIT_ONLY,
+            },
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: HIDDEN_FILE_DENY,
+                inheritance: OBJECT_INHERIT | INHERIT_ONLY,
+            },
+            Ace {
+                allow: true,
+                sid: &OWNER_RIGHTS_SID,
+                mask: OWNER_RIGHTS_ALLOW,
+                inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+            },
+        ]
+    }
+
+    /// The marker of an override place a launch created: a deny for a SID
+    /// nobody holds, put on the place in the call that creates it. A later
+    /// launch treats a place that carries it as Agent Harbor's own and hides
+    /// it whole again; one without it is the user's (named in a warning).
+    fn override_place_marker() -> Vec<u8> {
+        derived_sid("override-place-v1")
+    }
+
+    /// Create the override place `dir` and every missing directory above it,
+    /// each with its protection in the create call itself, so no moment
+    /// passes without it: a missing level above `dir` refuses the sandbox new
+    /// entries and denies it deleting itself or a child and changing its
+    /// permissions ([`GUARD_DENY`], [`GUARD_CREATE_DENY`]); `dir` is hidden
+    /// whole ([`hidden_dir_aces`]) and carries [`override_place_marker`].
+    /// Each level also grants the user and SYSTEM everything, so the place
+    /// stays usable to Agent Harbor whether or not Windows merges the
+    /// parent's inheritable entries into an explicit descriptor. Returns how
+    /// many directories it created.
+    fn create_override_place(dir: &Path, hidden: &[u8]) -> Result<usize, HidingError> {
+        let user = current_user_sid()?;
+        let marker = override_place_marker();
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|level| std::fs::symlink_metadata(level).is_err())
+            .collect();
+        for level in missing.iter().rev() {
+            let usable = [
+                Ace {
+                    allow: true,
+                    sid: &user,
+                    mask: FILE_ALL_ACCESS,
+                    inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+                },
+                Ace {
+                    allow: true,
+                    sid: &SYSTEM_SID,
+                    mask: FILE_ALL_ACCESS,
+                    inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+                },
+            ];
+            let mut aces: Vec<Ace<'_>> = usable.to_vec();
+            if same_path(level, dir) {
+                aces.extend(hidden_dir_aces(hidden));
+                aces.push(Ace {
+                    allow: false,
+                    sid: &marker,
+                    mask: FILE_READ_DATA,
+                    inheritance: NO_INHERITANCE,
+                });
+            } else {
+                aces.push(Ace {
+                    allow: false,
+                    sid: hidden,
+                    mask: GUARD_DENY | GUARD_CREATE_DENY,
+                    inheritance: NO_INHERITANCE,
+                });
+                aces.push(Ace {
+                    allow: true,
+                    sid: &OWNER_RIGHTS_SID,
+                    mask: OWNER_RIGHTS_ALLOW,
+                    inheritance: NO_INHERITANCE,
+                });
+            }
+            create_dir_with_aces(level, &aces)?;
+        }
+        Ok(missing.len())
+    }
+
+    /// Create the directory `path` whose DACL holds `aces` from the moment it
+    /// exists (a descriptor passed to `CreateDirectoryW`). A directory that
+    /// appeared since it was found missing is refused: it was not created
+    /// with the protection.
+    fn create_dir_with_aces(path: &Path, aces: &[Ace<'_>]) -> Result<(), HidingError> {
+        let entries: Vec<&Ace<'_>> = aces.iter().collect();
+        let acl = merged_acl(&path.display().to_string(), std::ptr::null(), &entries)?;
+        let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+        // SAFETY: `absolute` is a zeroed descriptor of the right size; the
+        // ACL outlives the `CreateDirectoryW` call below.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(absolute_ptr, 1) != 0
+                && SetSecurityDescriptorDacl(absolute_ptr, 1, acl.0 as *const ACL, 0) != 0
+        };
+        if !ok {
+            return Err(HidingError::Os {
+                call: "InitializeSecurityDescriptor",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: absolute_ptr,
+            bInheritHandle: 0,
+        };
+        let name = wide(path);
+        // SAFETY: `name` is NUL-terminated; `attributes` points at a valid
+        // descriptor for the duration of the call.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+            return Err(HidingError::Os {
+                call: "CreateDirectoryW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether `meta` is a plain directory's: not a file, and not a reparse
+    /// point (a junction or a symbolic link) whose target could be swapped.
+    fn is_plain_dir(meta: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
 
     /// Refuse `path` when it lies on a network volume: the file server checks
@@ -937,6 +1068,27 @@ mod windows_impl {
                     "Windows sandbox: another program's store is not fully hidden from the workload"
                 ),
                 Err(e) => return Err(e),
+            }
+        }
+        // Every override place that is Agent Harbor's (it carries the marker)
+        // is hidden whole: it and each direct child deny the token every right.
+        let place_marker = override_place_marker();
+        let marker_ace = Ace {
+            allow: false,
+            sid: &place_marker,
+            mask: FILE_READ_DATA,
+            inheritance: NO_INHERITANCE,
+        };
+        for dir in &plan.override_dirs {
+            let Ok(meta) = std::fs::symlink_metadata(dir) else {
+                continue;
+            };
+            if !is_plain_dir(&meta) {
+                continue;
+            }
+            let (_sd, dacl) = security_of(dir, DACL_SECURITY_INFORMATION)?;
+            if has_explicit_ace(dacl, &marker_ace) {
+                check_hidden_dir(&impersonation, plan, dir, hidden, &in_carve_out)?;
             }
         }
         for dir in &plan.guarded_ancestors {
