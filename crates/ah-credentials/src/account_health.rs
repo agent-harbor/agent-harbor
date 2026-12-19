@@ -2561,6 +2561,44 @@ mod tests {
         }
     }
 
+    /// Rule 1, "From a sandbox": the capture directory is reached without
+    /// following a symbolic link in ANY component of its path. Here the
+    /// sandboxed agent swaps the session's parent directory for a link to a
+    /// directory of its own holding a marker for the same account: the
+    /// import refuses it, records nothing, and never touches that marker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_capture_directory_reached_through_a_symlinked_parent_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        std::fs::create_dir_all(&store).expect("store");
+        let parent = dir.path().join("cap");
+        let session = parent.join("session");
+        std::fs::create_dir_all(&session).expect("capture dir");
+        write_launch_capture_record(&store, &session, "claude:launched").expect("record");
+
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("session")).expect("the agent's directory");
+        write_organization_refusal_marker(
+            &elsewhere.join("session"),
+            "claude:launched",
+            10 * MIN,
+            "api.anthropic.com",
+        )
+        .expect("marker");
+        std::fs::rename(&parent, dir.path().join("cap-moved")).expect("move the parent away");
+        std::os::unix::fs::symlink(&elsewhere, &parent).expect("a symlinked parent");
+
+        let import = import_organization_refusal_markers(&store, 20 * MIN).await.expect("import");
+        assert!(import.recorded.is_empty(), "nothing recorded: {import:?}");
+        let dropped = import.dropped.join("\n");
+        assert!(dropped.contains("symbolic link"), "{dropped}");
+        assert!(
+            elsewhere.join("session").join(ORGANIZATION_REFUSAL_MARKER_FILE).exists(),
+            "the marker behind the link is never read or removed"
+        );
+    }
+
     /// Rule 2: a refusal file that exists but cannot be read is reported,
     /// never silently read as no refusals.
     #[tokio::test]
