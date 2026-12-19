@@ -73,6 +73,8 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+/// Inbound agent policies (Inbound-Agent-Policies M0).
+pub mod inbound_policies;
 pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;

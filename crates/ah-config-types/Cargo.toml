@@ -35,6 +35,8 @@ utoipa = { version = "5", optional = true }
 # (`sandbox_profiles` tests); ah-sandbox may not depend on this crate.
 ah-sandbox = { workspace = true }
 config-core = { path = "../config-core" }
+# Validates the published inbound policy template schema (`tests/inbound_policy.rs`).
+jsonschema = { version = "0.29", default-features = false }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
