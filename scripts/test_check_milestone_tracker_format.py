@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.hook_test_env import scrubbed_git_env
 
@@ -105,6 +106,28 @@ class MilestoneTrackerFormatTest(unittest.TestCase):
 
         self.assert_rejected(path, PRE_COMMIT_TO_REF=rev)
 
+
+    def test_outer_prek_refs_do_not_reach_the_fixture(self) -> None:
+        # prek exports the range it checks to every hook it runs, so under
+        # `prek run --to-ref` or a push this suite starts with the OUTER
+        # repository's commits in PRE_COMMIT_*. The guard reads
+        # PRE_COMMIT_TO_REF; handed through, it would list a commit the
+        # fixture does not contain and die with git's exit 128. The fixture's
+        # own index must decide, as it does under a plain `git commit`.
+        path = "milestones/legacy.status.md"
+        self.create(path)
+        self.git("add", "--", path)
+        outer_run = {
+            "PRE_COMMIT_FROM_REF": "1" * 40,
+            "PRE_COMMIT_TO_REF": "2" * 40,
+            "PRE_COMMIT_REMOTE_NAME": "origin",
+            "PRE_COMMIT_REMOTE_BRANCH": "refs/heads/agents",
+        }
+        with mock.patch.dict(os.environ, outer_run):
+            self.assert_rejected(path)
+            self.assertFalse(
+                [key for key in scrubbed_git_env() if key.startswith("PRE_COMMIT_")]
+            )
 
 if __name__ == "__main__":
     unittest.main()
