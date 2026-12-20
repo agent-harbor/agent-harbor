@@ -48,6 +48,26 @@
 # rule, and it keeps no environment variable. Complementary to the
 # agent-iteration drop-in (scripts/manage-agent-iteration-sudoers.sh), which
 # restarts the daemon; see docs/contributors/how-to-debug-fuse-passthrough.md.
+#
+# What it still discloses
+# -----------------------
+# It is a debugging grant, for the length of an investigation: through it,
+# every process running as the developer can
+# - read kernel addresses: the helper accepts `$argN` and `$retval` with an
+#   integer type (`$arg1:x64`), and the allowlisted functions take or return
+#   pointers, so the trace shows kernel addresses, which defeats KASLR;
+# - watch other users: `pipe` reads /sys/kernel/tracing/trace_pipe, the
+#   system-wide buffer: every event enabled there (by any tracing session,
+#   not only these probes) with the name and PID of the task that hit it,
+#   other users' processes included. The read consumes the events, so any
+#   other reader of the buffer loses them;
+# - see and change other kprobes: `list` prints all of kprobe_events, and
+#   `enable`, `disable` and `remove` take any name in the shared `kprobes`
+#   group, so they can switch off or delete another user's probe;
+# - read the whole kernel log: `dmesg` runs as root, so kernel.dmesg_restrict,
+#   which keeps the log from unprivileged users (other users' crashes, audit
+#   records when no audit daemon runs, kernel addresses), does not apply.
+# The drop-in's comment and `enable` say so; remove the grant when done.
 
 set -euo pipefail
 
@@ -147,6 +167,20 @@ render_drop_in() {
 # without arguments. No general-purpose tool (shell, interpreter, file reader,
 # bpftrace, perf, bpftool, trace-cmd) and no file in the checkout runs as root
 # through this rule, and no environment variable is kept.
+#
+# It is a debugging grant: remove it when done. Through it, every process
+# running as $USER_NAME can still
+# - read kernel addresses: a probe may record a pointer argument or return
+#   value as an integer, which defeats KASLR;
+# - watch other users: 'pipe' reads the system-wide trace buffer, every
+#   enabled event with the name and PID of the task that hit it (other
+#   users' processes, and events other tracing enabled), and drains it, so
+#   any other reader loses those events;
+# - see and change other kprobes: 'list' prints every kprobe on the host,
+#   and 'enable', 'disable' and 'remove' act on any kprobe of the shared
+#   kprobes group by name;
+# - read the whole kernel log: dmesg runs as root, so kernel.dmesg_restrict
+#   does not apply.
 Cmnd_Alias $ALIAS = $commands
 $USER_NAME ALL=(root) NOPASSWD: $ALIAS
 EOF
@@ -196,6 +230,12 @@ enable() {
   echo
   echo "bpftrace, perf, bpftool and trace-cmd are not granted; run them with an"
   echo "interactive sudo."
+  echo
+  echo "While it is installed, every process running as $USER_NAME can read kernel"
+  echo "addresses (pointers recorded as integers defeat KASLR), the system-wide trace"
+  echo "buffer (other users' tasks; 'pipe' drains it) and the whole kernel log (dmesg"
+  echo "as root ignores kernel.dmesg_restrict), and disable or remove any kprobe by"
+  echo "name. Remove it when done: just disable-bpf-debug-on-daemon"
   echo
   ah_report_drop_in_loaded "$DROP_IN" "$KPROBE" || loaded=$?
   ah_warn_stale_drop_ins "$CHECKER" || true

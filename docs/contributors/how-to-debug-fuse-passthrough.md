@@ -176,6 +176,25 @@ When the bug was active, every `fus = -16 (EBUSY)` lined up
 one-to-one with `fio = -5 (EIO)` and with a SELF/SIB record in the
 repro's failure log.
 
+The `enable-bpf-debug-on-daemon` grant reads no memory, but it is a
+debugging grant: remove it with `just disable-bpf-debug-on-daemon` when
+the investigation ends. Until then every process running as you can use
+it to
+
+- read kernel addresses: an integer fetch of a pointer argument or
+  return value (`$arg1:x64`, or `$retval` of a function that returns a
+  pointer) prints a kernel address, which defeats KASLR;
+- watch other users: `pipe` reads the system-wide
+  `/sys/kernel/tracing/trace_pipe`, every event enabled there (by any
+  tracing session, not only these probes) with the name and PID of the
+  task that hit it, other users' processes included. The read consumes
+  the events, so any other reader of the buffer loses them;
+- see and change other kprobes: `list` prints every kprobe on the host,
+  and `enable`, `disable` and `remove` act on any kprobe of the shared
+  `kprobes` group by name;
+- read the whole kernel log: `dmesg` runs as root, so
+  `kernel.dmesg_restrict` does not apply.
+
 ## Next investigation step: BPF probes
 
 The recommended next step is kernel-side tracing. Run the
@@ -204,7 +223,8 @@ interactive `sudo`: with open arguments `bpftrace`, `perf`, `bpftool` and
 bpftrace's `cat()`), so a passwordless rule for them is a passwordless root
 shell for every process running as the developer. `just
 enable-bpf-debug-on-daemon` grants only the kprobe helper above (allowlisted
-FUSE functions, no memory reads) and `dmesg` without arguments. When an
+FUSE functions, no memory reads, with the disclosures listed above) and
+`dmesg` without arguments. When an
 investigation needs these tools, a human runs them, or the operator grants
 the session broader rights for its duration — without them, the agent
 debugging this will burn time guessing at code-level fixes that don't

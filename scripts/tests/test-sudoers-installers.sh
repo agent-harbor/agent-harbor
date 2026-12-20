@@ -36,6 +36,11 @@
 #    Mutation: drop `"$ROOT_ENV" -i "${RUN_ENV[@]}"` from the wrapper's
 #    `start` line (or `-i` from the BPF wrapper's exec); the planted variables
 #    then reach the script.
+# 6. The BPF drop-in's comment says what the grant still discloses: kernel
+#    addresses, the system-wide trace buffer, other kprobes, the kernel log.
+#    Mutation: drop one of those comment lines from render_drop_in. (Quoting
+#    a subcommand there with backticks, which the unquoted heredoc runs,
+#    fails case 4 first: the shell's error lands in the rendered drop-in.)
 #
 # Root steps go to a sudo stand-in (AH_TEST_SUDO_STUB) that records them and
 # runs them with the test's own privileges, with /etc/sudoers.d and the
@@ -346,5 +351,17 @@ run_wrapper bpf-wrapper list
 clean_env ah-tracefs-kprobe "the BPF wrapper"
 [ "$(cat "$STAGE/args.ah-tracefs-kprobe")" = list ] || fail "case 5: the BPF wrapper passed other arguments: $(cat "$STAGE/args.ah-tracefs-kprobe")"
 echo "case 5 ok" >>"$LOG_FILE"
+
+# ── 6. the BPF drop-in says what the grant discloses ─────────────────────────
+run_installer "$REPO_ROOT" manage-bpf-debug-sudoers.sh render
+[ "$RC" -eq 0 ] || fail "case 6: render failed (rc=$RC)"
+for disclosed in \
+  '# - read kernel addresses: a probe may record a pointer argument or return' \
+  "# - watch other users: 'pipe' reads the system-wide trace buffer, every" \
+  "#   kprobes group by name;" \
+  '# - read the whole kernel log: dmesg runs as root, so kernel.dmesg_restrict'; do
+  grep -qxF -- "$disclosed" "$OUT" || fail "case 6: the BPF drop-in does not say: $disclosed"
+done
+echo "case 6 ok" >>"$LOG_FILE"
 
 echo PASS >>"$LOG_FILE"

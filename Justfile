@@ -4029,6 +4029,14 @@ disable-agent-iteration-on-daemon *args:
 # granted: with open arguments each runs commands or reads any file as
 # root.  Run them with an interactive sudo.  Asks for your password.
 #
+# A debugging grant, to remove when done: every process running as you
+# can still read kernel addresses through it (pointers recorded as
+# integers defeat KASLR), the system-wide trace buffer (other users'
+# tasks; `pipe` drains it) and the whole kernel log (`dmesg` as root
+# ignores kernel.dmesg_restrict), and switch off or remove any kprobe by
+# name.  See "What it still discloses" in
+# scripts/manage-bpf-debug-sudoers.sh.
+#
 # Complementary to `enable-agent-iteration-on-daemon`: that one lets
 # the agent restart the daemon; this one lets it inspect what the
 # kernel is doing to the daemon's FUSE host.  Enable both when
