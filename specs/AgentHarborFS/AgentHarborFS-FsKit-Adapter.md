@@ -90,16 +90,16 @@ Each operation runs under the identity of the process that made it ([AgentHarbor
 
 A call has no caller identity when it carries no token, or when the core refuses to register the token's identity. What such a call does depends on whether the core enforces permissions:
 
-- When the core enforces permissions, the call fails with `EPERM`. It creates no open record and selects none ([§ Open Records](#open-records)).
-- When the core does not enforce permissions, the call runs under the extension's own identity, so a mount used by one user works without caller identities.
+- When the core enforces permissions, the call fails with `EPERM`, unless it is a close or a reclaim (below). It creates no open record and selects none ([§ Open Records](#open-records)).
+- When the core does not enforce permissions, the call runs under the extension's own identity, so a mount used by one user works without caller identities. If the core refuses to register the extension's own identity as well, the call fails with `EPERM`: a call never runs under a PID the core has not registered.
 
-The core enforces permissions when its `security.enforce_posix_permissions` setting is true ([AgentHarborFS-Permissions.md § Configuration](AgentHarborFS-Permissions.md#configuration)). The adapter takes that answer from the core, through a query of the core's API, and keeps no copy of the setting.
+A close (`closeItem`) and a reclaim (`reclaimItem`) never fail for want of a caller identity. A close without one retires a record by the kept modes alone, preferring no identity's records, and hands no handle on; a reclaim retires all of the item's records ([§ Open Records](#open-records)). Neither serves data or decides access, and refusing them would leave records and their core handles open until the volume is unmounted.
 
-_Manager decision 2026-12-20, open to the operator's veto._
+The core enforces permissions when its `security.enforce_posix_permissions` setting is true ([AgentHarborFS-Permissions.md § Configuration](AgentHarborFS-Permissions.md#configuration)). The adapter takes that answer from the core, through a query of the core's API, and keeps no copy of the setting. When the core gives no answer (for example, for an unknown core handle), the adapter treats it as enforcing.
 
 Any setting that lets users other than the mount's owner reach a mount either turns enforcement on or is named in this rule beside it, as a further condition for `EPERM`.
 
-_Approved 2026-12-20 by ZK (SEC-984 F1)._
+_Approved 2026-12-20 by ZK (SEC-984 F1; q-20261220T104059-eb9488)._
 
 ### Open Records
 
@@ -108,7 +108,7 @@ An open belongs to the caller identity that made it: a close may retire another 
 The adapter keeps one open record per FSKit open of a regular file. The caller of an FSKit call is the identity [§ Caller Identity](#caller-identity) resolves for that call.
 
 - FSKit calls `openItem(_:modes:)` once per open file description, with that open's modes. It opens a core handle under the caller's identity with the requested modes and creates one record `{handle, caller identity, registered core PID, modes}`.
-- A read or write runs on a record whose identity is the caller's and whose modes allow the operation: a read needs a record opened for reading, a write one opened for writing. With no such record, the operation opens a transient handle under the caller's identity with the modes it needs and closes it on every exit path. A handle opened by one caller identity never serves another identity's I/O.
+- A read or write runs on a record whose identity is the caller's and whose modes allow the operation: a read needs a record opened for reading, a write one opened for writing. With no such record, the operation opens a transient handle under the caller's identity with the modes it needs and closes it on every exit path. The transient handle is opened by node id; only when that open fails without refusing access (as for a pass-through item) does the adapter open by path, and an access refusal (`EACCES` or `EPERM`) is returned as is, so a path that has since been renamed cannot bind a different file. A handle opened by one caller identity never serves another identity's I/O.
 - FSKit calls `closeItem(_:modes:)` once per open file description that is closed: by the close of its last descriptor, or by the `munmap` that ends a close deferred while a mapping of the file is alive. The call receives the modes the item keeps after this close (FSKit SDK header `FSVolume.h`, `closeItem:keepingModes:`). A close that keeps no mode retires every record of the item, whichever identity opened it. Any other close retires one record:
   - one whose removal leaves the item's remaining records with the kept modes as the union of their modes; when the closing caller holds such a record, the retired record is one of the closing caller's;
   - when no record qualifies, one of the closing caller's records, else any record of the item.
@@ -120,9 +120,9 @@ The adapter keeps one open record per FSKit open of a regular file. The caller o
 
 _Approved 2026-12-19 by ZK (SEC-984 spec amendments)._
 
-_The section's lead sentence and the bullet on a close retiring another identity's record: manager decision 2026-12-20 (security review), open to the operator's veto._
+_The section's lead sentence, the bullet on a close retiring another identity's record, and the transient handle's by-id-then-path rule: approved 2026-12-20 by ZK (q-20261220T104059-eb9488)._
 
-_The bullet on every open being paired with a close: added 2026-12-20 (SEC-984), awaiting the operator's approval._
+_The bullet on every open being paired with a close: approved 2026-12-20 by ZK (q-20261220T104059-eb9488)._
 
 ### Branch Directory Model
 

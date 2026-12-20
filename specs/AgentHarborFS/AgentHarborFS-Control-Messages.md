@@ -18,6 +18,8 @@ AgentHarborFS exposes a small control plane to manage snapshots and branches on 
 
   In both, `path_prefix` is an absolute path of at most 1024 bytes of UTF-8, compared with each handle's path component by component; `/` covers every open file handle. A handle's path is the path, within its branch, it was opened by: a rename or removal of the file does not change it, so a file removed while open still counts under the directory it was opened in. Directory handles do not count. The reply echoes `path_prefix`, so a client can tell its reply from the reply to another request; a count reply fits the FSKit extension's 4096-byte control response buffer whatever the prefix. A prefix that is not an absolute UTF-8 path, or is longer than 1024 bytes, is refused with `EINVAL` (22). Served by the interpose daemon (detail), the FSKit extension and the FSKit host's control service (counts); other servers answer it with an error. A test uses it to check that every open of a file it made was closed ([AgentHarborFS-FsKit-Adapter](AgentHarborFS-FsKit-Adapter.md) § Open Records). The request and both replies are variants appended to their unions (§ Versioning), so a server that predates them answers the request as an unknown request.
 
+  _Approved 2026-12-20 by ZK (q-20261220T104059-eb9488)._
+
 **Branch Directory Model:**
 
 Branch resolution is determined by path prefix (`/branches/<branch-id>/...`), not PID binding. See [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md). Processes are isolated via the sandbox infrastructure (see [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)).
@@ -196,8 +198,8 @@ checks itself; a client-side check in `ah` is a convenience, not the boundary.
 
 Approved by Zahary Karadjov, 2026-11-25 (WA3b v5, D2).
 
-`handles.list` in the `daemon_scope_refused` row: added 2026-12-20 (SEC-984),
-awaiting the operator's approval.
+`handles.list` in the `daemon_scope_refused` row: approved 2026-12-20 by ZK
+(q-20261220T104059-eb9488).
 
 Implementation status (2026-11-25): on Linux and macOS the interpose daemon
 enforces this section: the kernel-attested caller (pid, parent, uid and gid;
