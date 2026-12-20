@@ -19,11 +19,11 @@
 //! Version scopes. A record holds from the version its basis was read or
 //! measured on ([`SEEDED_VERSIONS`]), so an older release, and a release whose
 //! version is unknown, have no record and read `unverified`. Qwen Code (no
-//! version in the survey), ZCode (never run: running it opens its desktop
-//! application, so its launch has no version) and the Cursor GUI (not
-//! installed on any fleet Mac, so SAC-M9 could not measure it) are `Any`;
-//! the Antigravity GUI's `commands` and `rules` hold from 2.39.0, the release
-//! SAC-M9 measured, and its other records are `Any`: the session settings
+//! version in the survey) and ZCode (never run: running it opens its desktop
+//! application, so its launch has no version) are `Any`; the GUI
+//! launchers' `commands` and `rules` hold from the release SAC-M9 measured
+//! (the Antigravity GUI's from 2.39.0, the Cursor GUI's from 3.35.4), and
+//! their other records are `Any`: the Antigravity GUI's session settings
 //! `unsupported` (the launcher starts the one shared application with no
 //! setting of the session's), the rest `unverified`. The `skills` and `mcp-servers`
 //! records are the Extensions translator's facets of SAC-M0, scoped from the
@@ -53,8 +53,9 @@ use super::config_facet::ConfigSupport::{Partial, Supported, Unsupported, Unveri
 use super::config_facet::{
     ANTIGRAVITY_GUI_LAUNCHER, ANTIGRAVITY_GUI_MEASURED_VERSION,
     ANTIGRAVITY_GUI_NO_SESSION_SETTINGS, ANTIGRAVITY_GUI_NOT_MEASURED, AgentsMdStep, Basis,
-    CURSOR_GUI_NOT_INSTALLED, ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration,
-    NO_PATHS, NativeForm, RuleFile, ValueMapping, Via, measured_sac_m9,
+    CURSOR_GUI_EARLIER_RELEASE, CURSOR_GUI_MEASURED_VERSION, CURSOR_GUI_NOT_MEASURED_KEY,
+    ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS, NativeForm, RuleFile,
+    ValueMapping, Via, measured_sac_m9, measured_sac_m9_cursor,
 };
 
 /// The facet keys, relative to `agent-config.` (the `<agent>` keys are
@@ -216,8 +217,8 @@ const SWITCHES_SECTION: Basis =
 const UI_SECTION: Basis =
     documented("specs/Shared-Agent-Configuration/Session-Settings.md § Terminal presentation");
 const GUI_UNMEASURED_BASIS: Basis = documented(
-    "specs/Shared-Agent-Configuration/ (SAC-M9 measured the Antigravity GUI's commands and rules; \
-     the Cursor GUI is not installed on any fleet Mac)",
+    "specs/Shared-Agent-Configuration/ (SAC-M9 measured the GUI launchers' commands and rules \
+     only: the Antigravity GUI from 2.39.0, the Cursor GUI from 3.35.4)",
 );
 
 /// A hook record measured on `version`: `record` names the observations
@@ -285,7 +286,7 @@ const fn pieces(date: &'static str) -> Basis {
     }
 }
 
-const CURSOR_GUI_UNMEASURED: &str = CURSOR_GUI_NOT_INSTALLED;
+const CURSOR_GUI_UNMEASURED: &str = CURSOR_GUI_NOT_MEASURED_KEY;
 const ANTIGRAVITY_GUI_UNMEASURED: &str = ANTIGRAVITY_GUI_NOT_MEASURED;
 const NOT_APPLIED_ALWAYS: &str = "the agent has no scoped rules: only an `always` rule is folded \
                                   into the instructions, and loading another always would \
@@ -888,11 +889,29 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         ("model-decision", Supported),
         ("manual", Supported),
     ]),
+    // SAC-M9 (`CURSOR_GUI_MEASURED_VERSION`): the application lists each
+    // workspace rule `.cursor/rules/<name>.mdc` in its Customize view, for
+    // all four types; the type mapping is the bundle's (Cursor reads no
+    // user-level rule file, so rules stay in the workspace).
+    r(
+        A::Cursor,
+        VersionScope::From(CURSOR_GUI_MEASURED_VERSION),
+        RULES,
+        Supported,
+        measured_sac_m9_cursor(CURSOR_GUI_MEASURED_VERSION),
+    )
+    .form(rule(RuleFile::CursorMdc))
+    .features(&[
+        ("always", Supported),
+        ("paths", Supported),
+        ("model-decision", Supported),
+        ("manual", Supported),
+    ]),
     r(
         A::Cursor,
         CURSOR_GUI,
         RULES,
-        Unverified(CURSOR_GUI_UNMEASURED),
+        Unverified(CURSOR_GUI_EARLIER_RELEASE),
         GUI_UNMEASURED_BASIS,
     ),
     r(A::Opencode, OPENCODE, RULES, Supported, INSTRUCTIONS_TABLE)
@@ -942,7 +961,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("model-decision", Supported),
             ("manual", Supported),
         ]),
-    // SAC-M9 measurement (Antigravity.app, m3, macOS 26.5.1, 2026-12-16): a
+    // SAC-M9 measurement (Antigravity.app, macOS 26.5.1, 2026-12-16): a
     // rule `.agents/rules/<name>.md` in an untracked, excluded path of a git
     // workspace is loaded by the application's own language server
     // (`GetAllRules` for the workspace) with the trigger its frontmatter
@@ -950,8 +969,12 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     // anchored `globs`), `model_decision` and `manual` on 2.41.1
     // (sac_m9_gui_launchers_rule3_delivery); 2.39.0's bundled
     // `migrate-agent-settings` skill documents the same four triggers.
-    // Delivery rule 3 only: the application shares the user's own
-    // `~/.gemini/config/rules`.
+    // 2.41.1 also loads `$HOME/.gemini/config/rules/<name>.md` with the same
+    // triggers (user global scope; SAC-M9, 2026-12-17): the launcher's rule 2
+    // when the application instance runs with the session's own home. `ah
+    // antigravity` reaches the user's own application, whose
+    // `~/.gemini/config/rules` every session shares, so its rules go to the
+    // workspace (`ah_agents::agent_config::delivery::launch_home`).
     r(
         A::Antigravity,
         VersionScope::From(ANTIGRAVITY_GUI_MEASURED_VERSION),

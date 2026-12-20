@@ -79,6 +79,63 @@ pub enum AgentHome {
     Host(PathBuf),
 }
 
+/// Whether `agent`'s own process runs with the home a launch names, so that
+/// an Agent Harbor-managed home's user-level locations (rule 2) are the ones
+/// it reads. A launcher builds its [`DeliveryContext`] with
+/// [`AgentHome::Managed`] only when this holds; otherwise the home is the
+/// user's ([`AgentHome::Host`]), rule 2 is never used, and the agent's
+/// artifacts fall back to rule 3.
+///
+/// The GUI applications do not run with it
+/// (`specs/Shared-Agent-Configuration/README.md` § Delivery; the operator's
+/// decision of 2026-12-18, "Keep the user's app; rule 3 (recommended for
+/// SAC-M9)"):
+/// - `ah antigravity` (`AgentSoftware::Antigravity`) reaches the user's
+///   running Antigravity, or starts it with `open -a`, so the application
+///   and its language server run with the user's `HOME` and Chromium
+///   profile. Its user-level skills and rules (`command_sites`,
+///   `rule_sites`) are session-private only when an instance runs on a home
+///   of its own, and a private home or profile starts the app signed out,
+///   so the launcher does not do that.
+/// - `ah cursor-gui` (`AgentSoftware::Cursor`) hands the window to the user's
+///   running Cursor (`cursor -n --wait`), which keeps the user's home and
+///   `--user-data-dir`.
+///
+/// Launching the application on a managed home the user signs in to once,
+/// as an opt-in setting, is an open design point (README § Open design
+/// points, item 2).
+pub const fn runs_with_launch_home(agent: ah_domain_types::AgentSoftware) -> bool {
+    !matches!(
+        agent,
+        ah_domain_types::AgentSoftware::Antigravity | ah_domain_types::AgentSoftware::Cursor
+    )
+}
+
+/// The [`AgentHome`] of a launch of `agent` whose launch home is
+/// `launch_home`: [`AgentHome::Managed`] when that home is Agent
+/// Harbor-managed (`managed`) and the agent's process runs with it
+/// ([`runs_with_launch_home`]); otherwise the home the agent really runs
+/// with, which is the user's: `users_home` for a GUI application (falling
+/// back to `launch_home` when the user's home is unknown), `launch_home` for
+/// any other agent. A GUI application's files therefore go to its
+/// user-level location only in a launch whose application instance runs on
+/// the launch's own home, and fall back to the workspace (rule 3) in every
+/// launch of `ah antigravity` and `ah cursor-gui` today.
+pub fn launch_home(
+    agent: ah_domain_types::AgentSoftware,
+    managed: bool,
+    launch_home: PathBuf,
+    users_home: Option<PathBuf>,
+) -> AgentHome {
+    if !runs_with_launch_home(agent) {
+        AgentHome::Host(users_home.unwrap_or(launch_home))
+    } else if managed {
+        AgentHome::Managed(launch_home)
+    } else {
+        AgentHome::Host(launch_home)
+    }
+}
+
 /// What a launch tells the planner about where it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryContext {
@@ -398,6 +455,40 @@ impl<'a> DeliveryPlanner<'a> {
         }
         self.first_turn.push(text);
         true
+    }
+
+    /// The report's detail for a file [`Self::place`] placed for `agent`
+    /// with `sites`: the rule ([`DeliveryRule::describe`]) and, when a GUI
+    /// application's file went to the workspace although the application
+    /// has a user-level location, why rule 2 was not used. A file in a
+    /// managed home says whose home that is.
+    pub fn placement_detail(
+        &self,
+        agent: ah_domain_types::AgentSoftware,
+        sites: &NativeSites,
+        placement: &Placement,
+    ) -> String {
+        let rule = placement.rule.describe();
+        match (placement.rule, sites.home, &self.context.home) {
+            (DeliveryRule::Workspace, Some(home_dir), AgentHome::Host(_))
+                if !runs_with_launch_home(agent) =>
+            {
+                format!(
+                    "{rule}: rule 2 (~/{home_dir}) is not used, because the application runs \
+                     with the user's own home in this launch, which sessions Agent Harbor did \
+                     not start share"
+                )
+            }
+            (DeliveryRule::ManagedHome, Some(home_dir), AgentHome::Managed(home))
+                if !runs_with_launch_home(agent) =>
+            {
+                format!(
+                    "{rule}: {}, the home this session's own application instance runs with",
+                    home.join(home_dir).display()
+                )
+            }
+            _ => rule.to_string(),
+        }
     }
 
     /// Withdraw a file placed earlier in this plan (an artifact that turned
@@ -930,6 +1021,42 @@ mod tests {
     //! Real filesystem and real git, in temporary directories; nothing is
     //! mocked.
     use super::*;
+
+    /// A GUI application's launch home is the user's whatever the isolation
+    /// (it runs with the user's own home today), so rule 2 is never used for
+    /// it; any other agent keeps the managed home an isolated launch names.
+    #[test]
+    fn a_gui_applications_launch_home_is_the_users() {
+        use ah_domain_types::AgentSoftware as A;
+        let managed = PathBuf::from("/state/homes/agent");
+        let users = PathBuf::from("/home/someone");
+        for gui in [A::Antigravity, A::Cursor] {
+            assert!(!runs_with_launch_home(gui), "{gui:?}");
+            for isolated in [true, false] {
+                assert_eq!(
+                    launch_home(gui, isolated, managed.clone(), Some(users.clone())),
+                    AgentHome::Host(users.clone()),
+                    "{gui:?}, isolated {isolated}"
+                );
+            }
+            assert_eq!(
+                launch_home(gui, true, managed.clone(), None),
+                AgentHome::Host(managed.clone()),
+                "{gui:?}: an unknown user home never makes the launch home managed"
+            );
+        }
+        for cli in [A::Claude, A::AntiGravity, A::CursorCli] {
+            assert!(runs_with_launch_home(cli), "{cli:?}");
+            assert_eq!(
+                launch_home(cli, true, managed.clone(), Some(users.clone())),
+                AgentHome::Managed(managed.clone())
+            );
+            assert_eq!(
+                launch_home(cli, false, managed.clone(), Some(users.clone())),
+                AgentHome::Host(managed.clone())
+            );
+        }
+    }
 
     fn git_init(dir: &Path) {
         for args in [

@@ -371,12 +371,17 @@ pub async fn apply_to_launch(
 ) -> anyhow::Result<AppliedAgentConfig> {
     // Rule 2 writes only into a home Agent Harbor manages: `--home-isolation
     // isolated` AND a launch home that is not the caller's own (the adapters'
-    // own test, `AgentLaunchConfig::uses_isolated_home`).
-    let home = if facts.managed_home && config.uses_isolated_home() {
-        AgentHome::Managed(config.home_dir.clone())
-    } else {
-        AgentHome::Host(config.home_dir.clone())
-    };
+    // own test, `AgentLaunchConfig::uses_isolated_home`) AND an agent whose
+    // process runs with that home. The GUI launchers reach the user's own
+    // application, which reads the user's home whatever home the launch
+    // names (`delivery::launch_home`, SAC-M9), so their files fall back to
+    // the workspace.
+    let home = ah_agents::agent_config::delivery::launch_home(
+        facts.target.agent,
+        facts.managed_home && config.uses_isolated_home(),
+        config.home_dir.clone(),
+        ah_core::resolve_real_user_home(),
+    );
     let context = DeliveryContext {
         session_dir: session_dir(&facts.state_root),
         home,
@@ -863,7 +868,11 @@ impl PreviewArgs {
             },
         };
         let state_root = crate::agent::start::ah_managed_state_root()?;
-        let home = if self.home_isolation.enabled() {
+        // As a launch decides it (`apply_to_launch`): a GUI application runs
+        // with the user's own home whatever the isolation.
+        let home = if self.home_isolation.enabled()
+            && ah_agents::agent_config::delivery::runs_with_launch_home(agent)
+        {
             AgentHome::Managed(
                 crate::agent::start::AgentStartArgs::managed_agent_home_path(&state_root, agent),
             )

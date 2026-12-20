@@ -1467,10 +1467,13 @@ test-agents-md-e2e *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m16 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # SAC-M9: the real Antigravity application (macOS, /Applications/Antigravity.app)
-# on a profile of its own, over a workspace Agent Harbor delivered a command and
-# rules into by rule 3. It opens a window on this host's display, so it runs
-# only here, behind AH_SAC_M9_GUI=1; without it the test prints SKIP-LOUD.
-[doc("Run the SAC-M9 Antigravity GUI test (macOS; opens the application on a session-private profile)")]
+# and the real Cursor application (found by its bundle id: /Applications/Cursor.app
+# or /Applications/Grok Build.app), each on a profile of its own, over a workspace
+# Agent Harbor delivered a command and rules into by rule 3. The filter selects
+# both tests (sac_m9_gui_launchers_rule3_delivery and its _cursor twin). They open
+# windows on this host's display, so they run only here, behind AH_SAC_M9_GUI=1;
+# without it each prints SKIP-LOUD.
+[doc("Run the SAC-M9 GUI tests (macOS; opens Antigravity and Cursor on session-private profiles)")]
 [positional-arguments]
 test-sac-m9-gui *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'AH_SAC_M9_GUI=1 {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-agents --profile single --test agent_config_sac_m9 sac_m9_gui_launchers_rule3_delivery --no-capture'"$({{quote-args}})"

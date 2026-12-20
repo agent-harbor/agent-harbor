@@ -327,6 +327,9 @@ pub mod minimax_code_session;
 pub mod antigravity;
 pub mod antigravity_gui;
 pub mod cursor_deeplink;
+/// The installed Cursor GUI application (macOS; also distributed as "Grok
+/// Build"): where it is, its release, and an isolated instance of it.
+pub mod cursor_gui_app;
 pub mod gui_launcher;
 
 // Common types module

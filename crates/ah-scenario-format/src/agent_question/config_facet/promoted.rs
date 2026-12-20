@@ -31,8 +31,8 @@
 //! - ZCode is never run (running it may open its desktop application), so
 //!   none of these keys was measured and every ZCode record is `unverified`,
 //!   naming the documented form where the spec gives one.
-//! - The Cursor GUI is not installed on any fleet Mac, so SAC-M9 could not
-//!   measure it: `unverified`. The Antigravity GUI has no session-private
+//! - SAC-M9 measured the Cursor GUI's commands and rules only (3.35.4):
+//!   these keys are `unverified`. The Antigravity GUI has no session-private
 //!   settings (SAC-M9: its launcher starts the one shared application with
 //!   no setting of the session's): `unsupported`.
 //!
@@ -551,8 +551,8 @@ const ZCODE_DOCUMENTED: Basis = Basis::Documented {
     date: "2026-12-04",
 };
 const GUI_DOCUMENTED: Basis = Basis::Documented {
-    source: "the Cursor GUI is not installed on any fleet Mac, so SAC-M9 could not measure it",
-    date: "2026-12-16",
+    source: "SAC-M9 measured the Cursor GUI's commands and rules only (3.35.4)",
+    date: "2026-12-18",
 };
 
 const CLAUDE_V: VersionScope = VersionScope::From("2.1.322");
@@ -859,7 +859,7 @@ pub const UNMEASURED_FACETS: &[ConfigFacetEntry] = &unmeasured_launchers!(
     UI_TIPS => "no form documented",
 );
 
-const GUI_CURSOR: &str = super::CURSOR_GUI_NOT_INSTALLED;
+const GUI_CURSOR: &str = super::CURSOR_GUI_NOT_MEASURED_KEY;
 const GUI_ANTIGRAVITY: &str = super::ANTIGRAVITY_GUI_NO_SESSION_SETTINGS;
 const ZCODE_NOT_RUN: &str = "ZCode is never run on the measuring host (running it may open its \
                              desktop application), so this key was not measured";

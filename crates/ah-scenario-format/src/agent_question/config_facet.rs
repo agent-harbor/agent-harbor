@@ -618,9 +618,10 @@ const fn measured_sac_m8(version: &'static str) -> Basis {
 }
 
 /// Where the SAC-M9 measurements of the Antigravity GUI (Antigravity.app
-/// 2.39.0 and 2.41.1, macOS 26.5.1 on m3) are recorded.
+/// 2.39.0 and 2.41.1, macOS 26.5.1; its user-level locations on 2.41.1,
+/// 2026-12-17) are recorded.
 pub const SAC_M9_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M9 Implementation \
-     Details: Antigravity GUI measurements (m3, 2026-12-16)";
+     Details: Antigravity GUI measurements (macOS 26.5.1, 2026-12-16)";
 
 /// The first Antigravity GUI release SAC-M9 measured
 /// (`CFBundleShortVersionString` of `/Applications/Antigravity.app`, which
@@ -635,10 +636,65 @@ pub(super) const fn measured_sac_m9(version: &'static str) -> Basis {
     }
 }
 
-/// Why a Cursor GUI record is `unverified`: SAC-M9 had no Cursor.app to
-/// measure (the operator's decision is pending; nothing is installed for it).
-pub(super) const CURSOR_GUI_NOT_INSTALLED: &str = "not measured: the Cursor GUI (Cursor.app) is \
-     not installed on any fleet Mac, so SAC-M9 could not measure it";
+/// Where the SAC-M9 measurements of the Cursor GUI are recorded.
+pub const SAC_M9_CURSOR_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M9 \
+     Implementation Details: Cursor GUI measurements (3.35.4, 2026-12-18)";
+
+/// The first Cursor GUI release SAC-M9 ran: Cursor 3.35.4
+/// (`CFBundleShortVersionString` of the installed bundle, which the launcher
+/// reports), also distributed as "Grok Build" (`/Applications/Grok
+/// Build.app`, Homebrew cask `grok-build-app`) with Cursor's bundle
+/// identifier `com.todesktop.230313mzl4w4u92` (`ah_agents::cursor_gui_app`).
+///
+/// Measured on macOS 26.5.1 by `sac_m9_gui_launchers_rule3_delivery_cursor`
+/// (`crates/ah-agents/tests/agent_config_sac_m9.rs`), signed out, on an
+/// isolated instance (`ah_agents::cursor_gui_app::IsolatedInstance`):
+///
+/// - a command `<name>.md` in `$HOME/.cursor/commands/` of the home the
+///   application runs with, or in the workspace folder's
+///   `.cursor/commands/`, is listed in the composer's slash menu as
+///   `/<name>` and in the Customize view's Commands list, under "User" for
+///   the home and under the open workspaces for the workspace;
+/// - a rule `.cursor/rules/<name>.mdc` of the workspace folder, whatever its
+///   `alwaysApply`, `globs` or `description`, is listed in the Customize
+///   view's Rules list under the open workspaces. Applying a rule in a turn
+///   needs a sign-in and a submitted prompt, which a test never makes: the
+///   rule's type follows the bundle's code (`alwaysApply` always, `globs`
+///   attached to matching files, `description` alone fetched by the agent,
+///   none manual), read from `extensions/cursor-agent-exec/dist/main.js`;
+/// - the bundle also reads `$HOME/.claude/commands/` and a workspace
+///   folder's `.claude/commands/`, recursively, `*.md` and `*.txt`, the name
+///   the file's without its extension; a `.cursor/commands` file is taken
+///   verbatim; rules come from `.cursor/rules/**/*.mdc` of the workspace
+///   folder and every ancestor, with `AGENTS.md` and `.cursorrules`; Cursor
+///   reads no user-level rule file (its "User Rules" are its server's).
+///
+/// The 3.35.3 bundle reads the same locations (its code excerpts were found
+/// again in 3.35.4, the same modulo minified names); 3.35.3 was not run.
+pub const CURSOR_GUI_MEASURED_VERSION: &str = "3.35.4";
+
+/// A record measured on Cursor GUI `version` in SAC-M9.
+pub(super) const fn measured_sac_m9_cursor(version: &'static str) -> Basis {
+    Basis::Measured {
+        version,
+        record: SAC_M9_CURSOR_MEASUREMENTS,
+    }
+}
+
+/// Why a Cursor GUI record other than `commands` and `rules` is
+/// `unverified`: SAC-M9 measured those two keys only.
+pub(super) const CURSOR_GUI_NOT_MEASURED_KEY: &str = "not measured: SAC-M9 measured the Cursor \
+     GUI's commands and rules only (3.35.4)";
+
+/// Why a template feature of the Cursor GUI's commands is `unverified`.
+const CURSOR_GUI_COMMAND_NOT_RUN: ConfigSupport = ConfigSupport::Unverified(
+    "not measured: running a command in the Cursor GUI needs a sign-in, which a test never makes",
+);
+
+/// Why a Cursor GUI `commands` or `rules` record before
+/// [`CURSOR_GUI_MEASURED_VERSION`] is `unverified`.
+pub(super) const CURSOR_GUI_EARLIER_RELEASE: &str =
+    "not measured: Cursor GUI releases before 3.35.4 were not run";
 
 /// Why an Antigravity GUI record other than `commands` and `rules` is
 /// `unverified`: SAC-M9 measured those two keys only.
@@ -917,11 +973,32 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
         known_paths: NO_PATHS,
         basis: measured("2026.11.10-731fb78"),
     },
+    // SAC-M9 (`CURSOR_GUI_MEASURED_VERSION`): the application lists the
+    // command in its slash menu, from the home it runs with (rule 2) and from
+    // the workspace (rule 3). Running a command needs a sign-in, so how it
+    // expands a template was not observed: the template features stay
+    // unverified.
+    ConfigFacetEntry {
+        agent: AgentSoftware::Cursor,
+        versions: VersionScope::From(CURSOR_GUI_MEASURED_VERSION),
+        key: COMMANDS,
+        support: ConfigSupport::Supported,
+        native_form: command(CommandFile::CursorMarkdown, TemplateDialect::Cursor),
+        features: &[
+            ("arguments", CURSOR_GUI_COMMAND_NOT_RUN),
+            ("positional", CURSOR_GUI_COMMAND_NOT_RUN),
+            ("shell", CURSOR_GUI_COMMAND_NOT_RUN),
+            ("file", CURSOR_GUI_COMMAND_NOT_RUN),
+            ("model", NO_COMMAND_MODEL),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_sac_m9_cursor(CURSOR_GUI_MEASURED_VERSION),
+    },
     ConfigFacetEntry {
         agent: AgentSoftware::Cursor,
         versions: VersionScope::Any,
         key: COMMANDS,
-        support: ConfigSupport::Unverified(CURSOR_GUI_NOT_INSTALLED),
+        support: ConfigSupport::Unverified(CURSOR_GUI_EARLIER_RELEASE),
         native_form: command(CommandFile::CursorMarkdown, TemplateDialect::Cursor),
         features: &[("model", NO_COMMAND_MODEL)],
         known_paths: NO_PATHS,
@@ -1097,13 +1174,16 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
         known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
-    // SAC-M9 measurement (Antigravity.app 2.39.0 and 2.41.1, m3, macOS
-    // 26.5.1, 2026-12-16): a skill `.agents/skills/<name>/SKILL.md` (frontmatter
+    // SAC-M9 measurement (Antigravity.app 2.39.0 and 2.41.1, macOS 26.5.1,
+    // 2026-12-16): a skill `.agents/skills/<name>/SKILL.md` (frontmatter
     // `name` equal to the folder and a `description`) in an untracked,
     // excluded path of a git workspace is listed by the application's own
     // language server (`GetAllSkills` for the workspace, discovery category
     // workspace), beside its built-in skills; the bundled guide calls every
-    // skill a `/<name>` command typed in the chat box. Workflows
+    // skill a `/<name>` command typed in the chat box. On 2.41.1 a skill
+    // `$HOME/.gemini/config/skills/<name>/SKILL.md` is listed too (global
+    // scope, 2026-12-17), which the launcher uses (rule 2) only when the
+    // application instance runs with the session's own home. Workflows
     // (`.agents/workflows/*.md`) are deprecated in 2.39.0. The chat box and
     // its slash-command list (`GetSlashCommands`) need a model, which needs a
     // Google sign-in, so expanding a command was not observed: the template
@@ -1442,7 +1522,7 @@ pub const SUBAGENT_RECORDS: &[ConfigFacetEntry] = &[
         agent: AgentSoftware::Cursor,
         versions: VersionScope::Any,
         key: SUBAGENTS,
-        support: ConfigSupport::Unverified(CURSOR_GUI_NOT_INSTALLED),
+        support: ConfigSupport::Unverified(CURSOR_GUI_NOT_MEASURED_KEY),
         native_form: subagent(
             SubagentFile::CursorAgentMarkdown,
             ToolRestriction::ReadOnlySwitch,
@@ -1807,7 +1887,7 @@ const NOT_INSTALLED: &str = "not measured: the agent is not installed on the mea
 const CURSOR_CLI_NOT_MEASURED: &str = "not measured: the Cursor CLI's agent stream is protobuf and no \
      capture server for it was available on the measuring host (its `--force` is documented as \
      allowing commands \"unless explicitly denied\")";
-const CURSOR_GUI_NOT_MEASURED: &str = CURSOR_GUI_NOT_INSTALLED;
+const CURSOR_GUI_NOT_MEASURED: &str = CURSOR_GUI_NOT_MEASURED_KEY;
 const AMP_NOT_MEASURED: &str = "not measured: a run needs a logged-in Amp";
 const MUSE_NOT_MEASURED: &str = "not measured: Muse documents named permission profiles, not rules";
 const ZCODE_NOT_PROBED: &str = "not probed: running ZCode may open its desktop application";
@@ -3131,7 +3211,8 @@ mod tests {
             supported.push(entry.agent.cli_arg());
         }
         supported.sort_unstable();
-        // `antigravity` is the GUI launcher, measured in SAC-M9.
+        // `antigravity` and `cursor-gui` are the GUI launchers, measured in
+        // SAC-M9.
         assert_eq!(
             supported,
             [
@@ -3139,6 +3220,7 @@ mod tests {
                 "claude",
                 "copilot",
                 "cursor-cli",
+                "cursor-gui",
                 "gemini",
                 "grok",
                 "opencode"

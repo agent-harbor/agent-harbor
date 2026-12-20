@@ -508,10 +508,22 @@ pub fn language_server_handshake(pid: u32) -> Option<LanguageServerHandshake> {
 /// domain when it created it.
 ///
 /// The instance never updates itself (see [`Self::start`]): its own
-/// `autoCheckForUpdates` setting is off, and it has no network beyond
-/// loopback, so its updater can neither check for, download nor install a
-/// release. The keychain is not used (`--use-mock-keychain`). The instance is not
-/// signed in, so its chat (and with it the slash-command menu) is not
+/// `autoCheckForUpdates` setting is off, and Chromium, where the updater
+/// runs, has no network beyond loopback, so the updater can neither check
+/// for, download nor install a release.
+///
+/// The language server's network is **not** contained. It gets the same
+/// proxy in `HTTPS_PROXY`/`HTTP_PROXY`, and some of its clients use it, but
+/// its OAuth token refresh ignores them: on 2.41.1, with a dummy token in the
+/// isolated home, it reached Google's token endpoint
+/// (`issues/2026-12-16-the-isolated-antigravity-instances-language-server-reaches-google-although-it-is-meant-to-have-no-network.org`).
+/// Without a stored token no request of it was seen to get through.
+///
+/// The login: `--use-mock-keychain` covers Chromium's own storage only; the
+/// instance reaches no stored login of the user's because of the private
+/// `HOME` (a private home or profile starts the app signed out). The
+/// instance is not signed in, so its chat (and with it the slash-command
+/// menu) is not
 /// available; its language server still answers the customization queries
 /// ([`LanguageServerClient`]).
 pub struct IsolatedInstance {
@@ -572,12 +584,13 @@ impl IsolatedInstance {
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
             .arg("--use-mock-keychain")
             .arg("--password-store=basic")
-            // No network beyond loopback (second layer, should the
-            // setting above stop being read): Chromium's requests, the
+            // No network beyond loopback for Chromium (second layer, should
+            // the setting above stop being read): its requests, the
             // updater's among them, go to a proxy that refuses every
             // connection (loopback bypasses it, so the window still loads
-            // from the language server); the language server's own clients
-            // honour the proxy variables.
+            // from the language server). The language server gets the
+            // proxy variables too, which some of its clients honour and its
+            // OAuth token refresh ignores (see the type's documentation).
             .arg(format!("--proxy-server={NO_NETWORK_PROXY}"))
             .env("HTTPS_PROXY", NO_NETWORK_PROXY)
             .env("HTTP_PROXY", NO_NETWORK_PROXY)

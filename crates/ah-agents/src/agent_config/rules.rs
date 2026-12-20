@@ -201,16 +201,31 @@ pub fn rule_sites(agent: AgentSoftware) -> NativeSites {
             home: Some(".gemini/config/rules"),
             workspace: Some(".agents/rules"),
         },
-        // The GUI applications (delivery rule 3 only): each runs with the
-        // user's own home whatever home the launch names, so only the
-        // workspace's rule directory is the session's. Antigravity 2.39.0
-        // loads `.agents/rules/<name>.md` with its `trigger:` (SAC-M9,
-        // measured on m3 2026-12-16); the Cursor GUI's `.cursor/rules/` is
-        // the editor's documented project location, unverified (Cursor.app is
-        // not installed on any fleet Mac), so its facet delivers nothing yet.
+        // The GUI applications. Their user-level location is rule 2's only
+        // when the application instance runs with the launch's home
+        // (`delivery::runs_with_launch_home`); `ah antigravity` and
+        // `ah cursor-gui` reach the user's own application, so their rules
+        // fall back to the workspace (rule 3). Antigravity 2.41.1 loads
+        // `$HOME/.gemini/config/rules/<name>.md` (user global scope) and
+        // `.agents/rules/<name>.md` (workspace) with the `trigger:` its
+        // frontmatter names, a user-level `glob` rule's globs as written
+        // (SAC-M9, macOS 26.5.1, 2026-12-16/17, through its language server's
+        // `GetAllRules`); `$HOME/.agents/rules` is not read. It also loads
+        // `$HOME/.gemini/GEMINI.md`, `$HOME/.gemini/AGENTS.md` and the same
+        // two under `$HOME/.gemini/config/` as always-on user rules, which
+        // delivery does not write (instructions are not SAC-M9's).
+        // Cursor 3.35.4 lists each workspace rule `.cursor/rules/<name>.mdc`
+        // in its Customize view under the open workspaces (SAC-M9,
+        // 2026-12-18, `sac_m9_gui_launchers_rule3_delivery_cursor`); its
+        // bundle's `cursor-agent-exec` extension loads `.cursor/rules/**/*.mdc`
+        // of the workspace folder and every ancestor, with `AGENTS.md` and
+        // `.cursorrules`. It has no user-level rule file: `~/.cursor/rules` is
+        // read only as an ancestor of a workspace under the home, and its
+        // "User Rules" are its server's. So its rules stay in the workspace
+        // whatever the home.
         AgentSoftware::Antigravity => NativeSites {
             launch: None,
-            home: None,
+            home: Some(".gemini/config/rules"),
             workspace: Some(".agents/rules"),
         },
         AgentSoftware::Cursor => NativeSites {
@@ -632,7 +647,7 @@ pub fn plan(
                 line.native_name = Some(placement.path.display().to_string());
                 if line.detail.is_empty() {
                     line.result = ReportResult::Delivered;
-                    line.detail = placement.rule.describe().to_string();
+                    line.detail = delivery.placement_detail(target.agent, &sites, &placement);
                 } else {
                     line.result = ReportResult::Partial;
                 }

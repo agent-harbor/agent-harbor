@@ -32,7 +32,7 @@ strict: unsupported fails the launch
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: the Cursor CLI's agent stream is protobuf and no capture server for it was available on the measuring host (its `--force` is documented as allowing commands "unless explicitly denied") | required=false
 strict: unsupported fails the launch
 == cursor-gui 3.11.19
-line deny shell(git push*) | unsupported | weakening: unverified: not measured: the Cursor GUI (Cursor.app) is not installed on any fleet Mac, so SAC-M9 could not measure it | required=false
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: SAC-M9 measured the Cursor GUI's commands and rules only (3.35.4) | required=false
 strict: unsupported fails the launch
 == opencode 1.19.5
 line deny shell(git push*) | delivered | bash: git push* | required=false
