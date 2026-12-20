@@ -42,10 +42,98 @@ struct ProjectResources {
     resources: Vec<ProjectResource>,
 }
 
+/// One resource of a project. A resource that is not a folder (no
+/// `folderUri`) still counts as one of the project's resources: a project
+/// is the workspace's only when the workspace folder is its one resource
+/// (SEC-915).
 #[derive(Debug, Clone, Deserialize)]
 struct ProjectResource {
     #[serde(rename = "folderUri")]
-    folder_uri: String,
+    folder_uri: Option<String>,
+}
+
+/// What the application's project registry holds for one workspace folder
+/// ([`DiscoveryModule::lookup_project`]). Ids are listed in the order of
+/// their project files' names, so the same registry answers the same way on
+/// every launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectLookup {
+    /// Exactly one project whose only resource is the workspace folder: its
+    /// id. Projects that name the folder together with other resources are
+    /// not counted.
+    Found(String),
+    /// No project names the workspace folder.
+    NoProject,
+    /// No project names the workspace folder alone; these name it together
+    /// with other folders (or other resources), and none of them is used.
+    WithOtherFolders(Vec<String>),
+    /// More than one project's only resource is the workspace folder; none
+    /// of them is used.
+    Several(Vec<String>),
+}
+
+impl ProjectLookup {
+    /// The project a launch into `workspace` uses, or why the launch is
+    /// refused, naming the remedy (SEC-915).
+    fn into_project(self, workspace: &Path) -> Result<String, String> {
+        match self {
+            Self::Found(id) => Ok(id),
+            Self::NoProject => Err(no_project_refusal(workspace)),
+            Self::WithOtherFolders(ids) => Err(format!(
+                "Antigravity's only projects for {} also name other folders ({}), and a project \
+                 is used only when the folder is its one folder: add the folder to Antigravity \
+                 as a project of its own (as a user does in the application), then launch \
+                 again. Agent Harbor does not register projects in the user's ~/.gemini",
+                workspace.display(),
+                ids.join(", ")
+            )),
+            Self::Several(ids) => Err(format!(
+                "Antigravity has {} projects for exactly {} ({}): remove the duplicate project \
+                 in Antigravity, so that one remains, then launch again",
+                ids.len(),
+                workspace.display(),
+                ids.join(", ")
+            )),
+        }
+    }
+}
+
+/// The folder a project resource's `folderUri` names: the URI decoded once,
+/// as a `file://` URL (RFC 8089, <https://www.rfc-editor.org/rfc/rfc8089>),
+/// into a path, each percent-encoded octet decoded
+/// (RFC 3986 § 2.1, <https://www.rfc-editor.org/rfc/rfc3986#section-2.1>).
+/// The application writes the folder percent-encoded (2.41.x, as
+/// `url::Url::from_directory_path` does); 2.2.x wrote the path verbatim,
+/// which decodes to the same folder unless the path holds a `%`.
+///
+/// `None` when the URI does not name one absolute folder plainly (SEC-915):
+/// not a `file` URL, or one with a query or a fragment, or text the URL
+/// parser (WHATWG, <https://url.spec.whatwg.org/#concept-basic-url-parser>)
+/// would drop or reinterpret rather than decode: a control character, a
+/// space at either end, a backslash (a separator there), a `.` or `..`
+/// segment, plain or encoded (the parser collapses those textually, which
+/// is not the folder a symbolic link on the way leads to), or an encoded
+/// separator inside a segment.
+fn project_folder(folder_uri: &str) -> Option<PathBuf> {
+    if folder_uri.trim() != folder_uri || folder_uri.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let unclear_segment = |segment: &str| {
+        let segment = segment.to_ascii_lowercase();
+        matches!(
+            segment.as_str(),
+            "." | "%2e" | ".." | ".%2e" | "%2e." | "%2e%2e"
+        ) || segment.contains("%2f")
+            || (cfg!(windows) && segment.contains("%5c"))
+    };
+    if folder_uri.split('/').any(unclear_segment) {
+        return None;
+    }
+    let url = url::Url::parse(folder_uri).ok()?;
+    if url.scheme() != "file" || url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    url.to_file_path().ok()
 }
 
 /// Paths context helper supporting test home isolation.
@@ -281,50 +369,82 @@ impl DiscoveryModule {
         client.get(&url).send().await.is_ok()
     }
 
-    /// The id of the application's existing project whose folder is exactly
-    /// `workspace_dir`, read from the application's project registry
+    /// The id of the application's existing project for exactly
+    /// `workspace_dir` ([`Self::lookup_project`] answers
+    /// [`ProjectLookup::Found`]), and `None` otherwise: no project, only
+    /// projects that also name other folders, or more than one project of
+    /// exactly that folder.
+    pub fn find_project(&self, workspace_dir: &Path) -> Option<String> {
+        match self.lookup_project(workspace_dir) {
+            ProjectLookup::Found(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// What the application's project registry
     /// (`~/.gemini/config/projects/*.json`, the files its language server
-    /// reads back with `ReadProjects`). `None` when no project covers that
-    /// folder itself: a project of a parent directory is not one (the
-    /// session must not land in a pre-existing project's wider context).
+    /// reads back with `ReadProjects`) holds for `workspace_dir`. A project
+    /// is the workspace's only when its resources are exactly one folder,
+    /// `workspace_dir` itself: a project of a parent directory is not one,
+    /// nor is a project that names other folders too (the session must not
+    /// land in a pre-existing project's wider context), and when several
+    /// projects are the workspace's, none is chosen.
+    ///
+    /// Each project folder is its `folderUri` decoded once into a path
+    /// (`project_folder`) and compared with `workspace_dir` exactly, as
+    /// `Path`s (component by component: a trailing or doubled separator
+    /// makes no difference). Neither side is canonicalised and no symbolic
+    /// link is resolved, on either side: a workspace reached through a
+    /// symbolic link does not match a project registered under the link's
+    /// target, nor the reverse: such a folder is one without a project
+    /// (refused under the default [`MissingProject::Refuse`] policy, naming
+    /// the remedy) rather than given a project by guessing.
     ///
     /// Read only (SEC-915): the Antigravity GUI launcher writes nothing in
     /// the user's own `~/.gemini`. The registry is the application's state;
     /// creating a project is the application's act (the user adding the
     /// folder to it), never the launcher's.
-    pub fn find_project(&self, workspace_dir: &Path) -> Option<String> {
-        // The application spells a folder as a `file://` URL without a
-        // trailing slash (2.41.x writes it percent-encoded, as
-        // `url::Url::from_directory_path` does); 2.2.x's registry held the
-        // path verbatim. Either spelling names the workspace.
-        let verbatim = format!("file://{}", workspace_dir.to_string_lossy());
-        let encoded = url::Url::from_directory_path(workspace_dir)
-            .ok()
-            .map(|url| url.as_str().trim_end_matches('/').to_string());
-        let names_workspace = |uri: &str| {
-            let uri = uri.trim_end_matches('/');
-            uri == verbatim.trim_end_matches('/') || encoded.as_deref() == Some(uri)
+    pub fn lookup_project(&self, workspace_dir: &Path) -> ProjectLookup {
+        let Ok(entries) = std::fs::read_dir(self.paths.projects_config_dir()) else {
+            return ProjectLookup::NoProject;
         };
-        let entries = std::fs::read_dir(self.paths.projects_config_dir()).ok()?;
-        let mut found: Vec<(PathBuf, String)> = entries
+        let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|path| {
-                let text = std::fs::read_to_string(&path).ok()?;
-                let project = serde_json::from_str::<ProjectConfig>(&text).ok()?;
-                project
-                    .project_resources
-                    .resources
-                    .iter()
-                    .any(|resource| names_workspace(&resource.folder_uri))
-                    .then_some((path, project.id))
-            })
             .collect();
         // Directory order is arbitrary: the same registry answers the same
-        // project on every launch.
-        found.sort();
-        found.into_iter().next().map(|(_, id)| id)
+        // way on every launch.
+        files.sort();
+        let mut alone = Vec::new();
+        let mut with_others = Vec::new();
+        for path in files {
+            let Some(project) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<ProjectConfig>(&text).ok())
+            else {
+                continue;
+            };
+            let resources = &project.project_resources.resources;
+            let names_workspace = resources.iter().any(|resource| {
+                resource.folder_uri.as_deref().and_then(project_folder).as_deref()
+                    == Some(workspace_dir)
+            });
+            if !names_workspace {
+                continue;
+            }
+            if resources.len() == 1 {
+                alone.push(project.id);
+            } else {
+                with_others.push(project.id);
+            }
+        }
+        match alone.len() {
+            1 => ProjectLookup::Found(alone.remove(0)),
+            0 if with_others.is_empty() => ProjectLookup::NoProject,
+            0 => ProjectLookup::WithOtherFolders(with_others),
+            _ => ProjectLookup::Several(alone),
+        }
     }
 
     /// Launch/ensure the app is running.
@@ -1145,13 +1265,20 @@ impl AntigravityGuiAgent {
     /// workspace folder, by the launcher's [`MissingProject`] policy when
     /// the application has none yet. SEC-915: the launcher itself writes
     /// nothing in the user's own `~/.gemini`.
+    ///
+    /// The policy applies only when no project names the folder at all
+    /// ([`ProjectLookup::NoProject`]). A folder named only by projects that
+    /// also name other folders, or by more than one project of exactly
+    /// that folder, is refused under either policy, naming the remedy; the
+    /// application is not asked for another project then.
     async fn workspace_project(
         &self,
         discovery: &DiscoveryResult,
         workspace: &Path,
     ) -> Result<String, AgentError> {
-        if let Some(id) = self.discovery.find_project(workspace) {
-            return Ok(id);
+        let lookup = self.discovery.lookup_project(workspace);
+        if lookup != ProjectLookup::NoProject {
+            return lookup.into_project(workspace).map_err(AgentError::ConfigurationError);
         }
         match self.missing_project {
             MissingProject::Refuse => Err(AgentError::ConfigurationError(no_project_refusal(
@@ -1166,13 +1293,14 @@ impl AntigravityGuiAgent {
                 })?;
                 // `CreateProjectResponse` carries no field (the 2.42.0
                 // descriptor), so the project's id is read back from the
-                // registry the application wrote.
+                // registry the application wrote, by the same rule as any
+                // other launch: exactly one project whose one folder is the
+                // workspace folder, or the launch is refused.
                 LanguageServerClient::new(discovery).call("CreateProject", request).await?;
-                self.discovery.find_project(workspace).ok_or_else(|| {
+                self.discovery.lookup_project(workspace).into_project(workspace).map_err(|why| {
                     AgentError::ConfigurationError(format!(
-                        "Antigravity was asked to create a project for {} and has none: {}",
-                        workspace.display(),
-                        no_project_refusal(workspace)
+                        "Antigravity was asked to create a project for {}, and then: {why}",
+                        workspace.display()
                     ))
                 })
             }
@@ -1686,5 +1814,83 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 2, "no project file was added: {names:?}");
         assert!(!home.join(".gemini/projects.json").exists());
+    }
+
+    /// SEC-915: a project's `folderUri` is decoded once, as a `file://`
+    /// URL, into one folder: a percent-encoded octet is decoded exactly
+    /// once, the verbatim spelling of a path without `%` names the same
+    /// folder, and a URI that does not name one absolute folder plainly
+    /// names none.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_uri_is_decoded_once_into_one_folder() {
+        let folder = |uri: &str| project_folder(uri);
+        assert_eq!(folder("file:///ws/a%20b"), Some(PathBuf::from("/ws/a b")));
+        assert_eq!(
+            folder("file:///ws/a%2520b"),
+            Some(PathBuf::from("/ws/a%20b"))
+        );
+        assert_eq!(folder("file:///ws/a b"), Some(PathBuf::from("/ws/a b")));
+        assert_eq!(folder("file:///ws/%C3%A9"), Some(PathBuf::from("/ws/é")));
+        assert_eq!(folder("file://localhost/ws"), Some(PathBuf::from("/ws")));
+        for unclear in [
+            "",
+            "/ws",
+            "ws",
+            "http://host/ws",
+            "file://elsewhere/ws",
+            "file:///ws?x",
+            "file:///ws#x",
+            "file:///ws/a/../b",
+            "file:///ws/a/./b",
+            "file:///ws/a/%2e%2E/b",
+            "file:///ws/a/.%2e",
+            "file:///ws/%2E",
+            "file:///ws/a%2Fb",
+            "file:///ws\\a",
+            "file:///ws/a\tb",
+            "file:///ws/a\nb",
+            " file:///ws",
+            "file:///ws ",
+        ] {
+            assert_eq!(folder(unclear), None, "{unclear:?}");
+        }
+    }
+
+    /// SEC-915: the workspace folder is compared as given, and no symbolic
+    /// link is resolved on either side: a workspace reached through a link
+    /// is not the folder of a project registered under the link's target,
+    /// nor the reverse.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_symbolic_link_is_not_its_targets_folder() {
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let projects = home.join(".gemini/config/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let register = |folder: &Path| {
+            let uri = url::Url::from_directory_path(folder).unwrap();
+            let text = serde_json::json!({
+                "id": "p",
+                "projectResources": {
+                    "resources": [ { "folderUri": uri.as_str().trim_end_matches('/') } ]
+                },
+            })
+            .to_string();
+            std::fs::write(projects.join("p.json"), text).unwrap();
+        };
+        let module = DiscoveryModule::new(&home);
+
+        register(&real);
+        assert_eq!(module.find_project(&real).as_deref(), Some("p"));
+        assert_eq!(module.lookup_project(&link), ProjectLookup::NoProject);
+        register(&link);
+        assert_eq!(module.find_project(&link).as_deref(), Some("p"));
+        assert_eq!(module.lookup_project(&real), ProjectLookup::NoProject);
     }
 }

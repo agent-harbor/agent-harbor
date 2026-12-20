@@ -5,7 +5,7 @@
   :status: resolved
   :resolved: 2026-12-20
   :recorded: 2026-12-16
-  :observed_in: agent-harbor origin/agents 43050df963 and sac b7ffb88ea1 (SAC-M9, same code in both; code reading), with the locations confirmed on Antigravity.app 2.41.1 (m3, macOS 26.5.1)
+  :observed_in: agent-harbor origin/agents 43050df963 and the SAC-M9 milestone work of the time (same code in both; code reading), with the locations confirmed on Antigravity.app 2.41.1 (macOS 26.5.1)
   :area: crates/ah-agents/src/antigravity_gui.rs (=AntigravityGuiAgent::prepare_launch=, =DiscoveryModule::resolve_project=); crates/ah-agents/src/lib.rs (=antigravity_gui=, =agent_by_name= "antigravity"); crates/ah-agents/src/mcp_config.rs (=merge_and_write_mcp_config=)
   :spec: specs/Shared-Agent-Configuration/README.md § Delivery: where translated artifacts go (the =no-session-private-location= paragraph); specs/Antigravity-Launcher.md § Project model, § Proposed launch sequence, § Open questions 2
   :severity: medium, security-relevant: a project file that sets =autoExecutionPolicy= =ALLOW= stays in the user's own Antigravity configuration after the session, and MCP servers of one session stay in the configuration every later session loads
@@ -53,7 +53,7 @@
      nothing and do nothing.
 
   On 2.41.1 these are the application's own user-level files. Five isolated
-  launches on m3 on 2026-12-16 (session-private =HOME=, =CFFIXED_USER_HOME=
+  launches on 2026-12-16 (session-private =HOME=, =CFFIXED_USER_HOME=
   and =--user-data-dir=, no sign-in) each created =<HOME>/.gemini/config/
   mcp_config.json= (empty), =<HOME>/.gemini/config/projects/= and
   =<HOME>/.gemini/config/config.json= under the instance's =HOME=. So the
@@ -79,8 +79,8 @@
 
   For the MCP servers this is a defect against that rule. The Antigravity GUI
   has no session-private home in an unsandboxed launch: the application runs
-  with the user's own home whatever home the launch names. The working copy's
-  uncommitted SAC-M9 text in the same section says the same. The servers
+  with the user's own home whatever home the launch names. The SAC-M9
+  milestone's draft text for the same section says the same. The servers
   should be reported =unsupported(no-session-private-location)= and not
   written.
 
@@ -107,10 +107,9 @@
     =config.home_dir=), =antigravity_gui()= and =agent_by_name= in
     crates/ah-agents/src/lib.rs (the real-home construction), and
     =merge_and_write_mcp_config= in crates/ah-agents/src/mcp_config.rs. The
-    SAC-M9 branch (=sac=, b7ffb88ea1) changes none of these writes.
-  - The application's files: the isolated launches' homes under the SAC-M9
-    session scratchpad (=agprobe{A,B,C,D,E}.*/home/.gemini/config/=,
-    2.41.1), which are not kept.
+    SAC-M9 milestone work of the time changes none of these writes.
+  - The application's files: the isolated launches' temporary homes
+    (=<HOME>/.gemini/config/=, 2.41.1), which are not kept.
 
 * Suggested direction
 

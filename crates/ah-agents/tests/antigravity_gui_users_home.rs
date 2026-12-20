@@ -79,18 +79,53 @@ struct Recorded {
     body: serde_json::Value,
 }
 
+/// The id of the second project the stand-in application creates under
+/// [`Creates::TwoProjects`].
+const APP_CREATED_SECOND_ID: &str = "99998888-7777-4666-8555-444433332222";
+
+/// What the stand-in application registers on `CreateProject`.
+#[derive(Clone, Copy, Debug)]
+enum Creates {
+    /// One project whose one folder is the folder the request names, as the
+    /// application does.
+    TheFolder,
+    /// One project with the requested folder and another folder.
+    WithAnotherFolder,
+    /// Two projects, each with exactly the requested folder.
+    TwoProjects,
+    /// Nothing.
+    Nothing,
+}
+
 /// The stand-in for the application's language server (module
 /// documentation): it records every request and, on `CreateProject`,
 /// writes the project file the application would write, under the
-/// stand-in user's `~/.gemini/config/projects`.
+/// stand-in user's `~/.gemini/config/projects` ([`Creates::TheFolder`]),
+/// or, for the tests of a registry that holds no single project of exactly
+/// the folder afterwards, what [`Creates`] says.
 struct StandInLanguageServer {
     addr: std::net::SocketAddr,
     requests: std::sync::Arc<std::sync::Mutex<Vec<Recorded>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
+/// A project file of the stand-in registry, in the application's form:
+/// `folders` are its resources' `folderUri`s.
+fn project_json(id: &str, folders: &[serde_json::Value]) -> String {
+    let resources: Vec<serde_json::Value> = folders
+        .iter()
+        .map(|folder| serde_json::json!({ "folderUri": folder }))
+        .collect();
+    serde_json::json!({
+        "id": id,
+        "name": "created by the application",
+        "projectResources": { "resources": resources },
+    })
+    .to_string()
+}
+
 impl StandInLanguageServer {
-    async fn start(users_home: &Path) -> Self {
+    async fn start(users_home: &Path, creates: Creates) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -111,15 +146,30 @@ impl StandInLanguageServer {
                     if let Some(folder) =
                         request.body.pointer("/project/projectResources/resources/0/folderUri")
                     {
-                        write(
-                            &projects.join(format!("{APP_CREATED_PROJECT_ID}.json")),
-                            &serde_json::json!({
-                                "id": APP_CREATED_PROJECT_ID,
-                                "name": "created by the application",
-                                "projectResources": { "resources": [ { "folderUri": folder } ] },
-                            })
-                            .to_string(),
-                        );
+                        let file = |id: &str| projects.join(format!("{id}.json"));
+                        let folder = folder.clone();
+                        match creates {
+                            Creates::TheFolder => write(
+                                &file(APP_CREATED_PROJECT_ID),
+                                &project_json(APP_CREATED_PROJECT_ID, &[folder]),
+                            ),
+                            Creates::WithAnotherFolder => {
+                                let other = format!("{}-other", folder.as_str().unwrap_or(""));
+                                write(
+                                    &file(APP_CREATED_PROJECT_ID),
+                                    &project_json(APP_CREATED_PROJECT_ID, &[folder, other.into()]),
+                                );
+                            }
+                            Creates::TwoProjects => {
+                                for id in [APP_CREATED_PROJECT_ID, APP_CREATED_SECOND_ID] {
+                                    write(
+                                        &file(id),
+                                        &project_json(id, std::slice::from_ref(&folder)),
+                                    );
+                                }
+                            }
+                            Creates::Nothing => {}
+                        }
                     }
                 }
                 recorded.lock().expect("lock").push(request);
@@ -494,7 +544,13 @@ impl World {
     /// Start the stand-in language server on the stand-in user's home and
     /// point discovery at it.
     async fn language_server(&self) -> StandInLanguageServer {
-        let server = StandInLanguageServer::start(&self.users_home).await;
+        self.language_server_creating(Creates::TheFolder).await
+    }
+
+    /// As [`Self::language_server`], with a stand-in application that
+    /// registers what `creates` says on `CreateProject`.
+    async fn language_server_creating(&self, creates: Creates) -> StandInLanguageServer {
+        let server = StandInLanguageServer::start(&self.users_home, creates).await;
         // SAFETY: as in `World::new`.
         unsafe {
             std::env::set_var("ANTIGRAVITY_LS_ADDRESS", server.addr.to_string());
@@ -505,6 +561,61 @@ impl World {
     fn agentapi_calls(&self) -> String {
         std::fs::read_to_string(&self.agentapi_log).unwrap_or_default()
     }
+
+    /// Write a project file `<file>.json` into the stand-in user's registry
+    /// (`~/.gemini/config/projects`), as the application keeps it, with
+    /// `folder_uris` as its resources' `folderUri`s: the registry a test
+    /// then launches against, on disk.
+    fn register(&self, file: &str, id: &str, folder_uris: &[serde_json::Value]) {
+        write(
+            &self.users_home.join(format!(".gemini/config/projects/{file}.json")),
+            &project_json(id, folder_uris),
+        );
+    }
+
+    /// Remove a project file `register` wrote.
+    fn unregister(&self, file: &str) {
+        std::fs::remove_file(self.users_home.join(format!(".gemini/config/projects/{file}.json")))
+            .expect("remove the project file");
+    }
+
+    /// Prepare a launch into `workspace` with `launcher`: the project its
+    /// conversation was created in, or the refusal. A refused launch must
+    /// not have reached `agentapi`.
+    async fn launch_project(
+        &self,
+        log: &mut TestLog,
+        launcher: &AntigravityGuiAgent,
+        workspace: &Path,
+    ) -> Result<String, String> {
+        let calls_before = self.agentapi_calls().len();
+        let launch = launcher.prepare_launch(self.launch_config(workspace)).await;
+        let calls = self.agentapi_calls();
+        let new_calls = &calls[calls_before..];
+        let answer = match launch {
+            Ok(_) => Ok(new_calls
+                .lines()
+                .find_map(|line| line.strip_prefix("PROJECT: "))
+                .unwrap_or_else(|| panic!("prepared without a conversation: {new_calls}"))
+                .to_string()),
+            Err(refusal) => {
+                assert!(
+                    new_calls.is_empty(),
+                    "a refused launch did not reach the application: {new_calls}"
+                );
+                Err(refusal.to_string())
+            }
+        };
+        log.record(&format!("launch into {}", workspace.display()), &answer);
+        answer
+    }
+}
+
+/// `folder` as the application spells a project's folder: a percent-encoded
+/// `file://` URL without a trailing slash.
+fn folder_uri(folder: &Path) -> serde_json::Value {
+    let uri = url::Url::from_directory_path(folder).expect("an absolute folder");
+    uri.as_str().trim_end_matches('/').into()
 }
 
 impl Drop for World {
@@ -932,6 +1043,231 @@ async fn asking_the_application_names_no_folder_but_the_launch_folder() {
         [&only_the_folder(&world.unmapped)["project"]["projectResources"]["resources"]],
         "only the launch folder is named"
     );
+}
+
+/// SEC-915: a project's folder is its `folderUri` decoded once, compared
+/// with the workspace folder exactly. A folder literally named `a%20b` does
+/// not use the project of the folder `a b` (whose `folderUri` the
+/// application spells `.../a%20b`, and 2.2.x spelled verbatim), and `a b`
+/// does not use the project of `a%20b` (spelled `.../a%2520b`); each folder
+/// still uses its own project, and the home is left as it was.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_folder_named_with_a_percent_sequence_is_not_the_folder_it_decodes_to() {
+    let mut log = TestLog::new("antigravity_percent_named_folders");
+    let world = World::new();
+    let spaced = world.base.join("folders/a b");
+    let literal = world.base.join("folders/a%20b");
+    for folder in [&spaced, &literal] {
+        std::fs::create_dir_all(folder).expect("create the folder");
+    }
+    let launcher = world.launcher();
+
+    for (id, uri) in [
+        ("spaced-project", folder_uri(&spaced)),
+        (
+            "spaced-verbatim",
+            format!("file://{}", spaced.display()).into(),
+        ),
+    ] {
+        world.register("spaced", id, &[uri]);
+        let before = snapshot(&world.users_home);
+        let refusal = world
+            .launch_project(&mut log, &launcher, &literal)
+            .await
+            .expect_err("the folder `a%20b` does not use the project of `a b`");
+        assert!(refusal.contains("has no project for"), "{refusal}");
+        assert_eq!(
+            world.launch_project(&mut log, &launcher, &spaced).await.as_deref(),
+            Ok(id),
+            "the folder `a b` uses its own project"
+        );
+        assert_eq!(
+            differences(&before, &snapshot(&world.users_home)),
+            Vec::<String>::new()
+        );
+    }
+    world.unregister("spaced");
+
+    world.register("literal", "literal-project", &[folder_uri(&literal)]);
+    let before = snapshot(&world.users_home);
+    let refusal = world
+        .launch_project(&mut log, &launcher, &spaced)
+        .await
+        .expect_err("the folder `a b` does not use the project of `a%20b`");
+    assert!(refusal.contains("has no project for"), "{refusal}");
+    assert_eq!(
+        world.launch_project(&mut log, &launcher, &literal).await.as_deref(),
+        Ok("literal-project"),
+        "the folder `a%20b` uses its own project"
+    );
+    assert_eq!(
+        differences(&before, &snapshot(&world.users_home)),
+        Vec::<String>::new()
+    );
+}
+
+/// SEC-915: a project is used only when its resources are exactly one
+/// folder, the workspace folder. When the user's only project for the
+/// workspace also names another folder, a launch into either folder is
+/// refused under either missing-project policy, naming the remedy (a
+/// project of the folder's own); the application is asked for nothing and
+/// the home is left as it was.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_project_that_also_names_other_folders_is_not_used() {
+    let mut log = TestLog::new("antigravity_multi_folder_project");
+    let world = World::new();
+    let server = world.language_server().await;
+    world.register(
+        USERS_PROJECT_ID,
+        USERS_PROJECT_ID,
+        &[folder_uri(&world.mapped), folder_uri(&world.unmapped)],
+    );
+    let before = snapshot(&world.users_home);
+
+    for launcher in [
+        world.launcher(),
+        world.launcher().with_missing_project(MissingProject::AskApplication),
+    ] {
+        for workspace in [&world.mapped, &world.unmapped] {
+            let refusal = world
+                .launch_project(&mut log, &launcher, workspace)
+                .await
+                .expect_err("a project with other folders is not used");
+            assert!(
+                refusal.contains("also name other folders")
+                    && refusal.contains("as a project of its own")
+                    && refusal.contains(USERS_PROJECT_ID),
+                "{refusal}"
+            );
+        }
+    }
+    let requests = server.requests();
+    log.record("language-server requests", &requests);
+    assert!(
+        requests.is_empty(),
+        "the application is asked for nothing: {requests:?}"
+    );
+    assert_eq!(
+        differences(&before, &snapshot(&world.users_home)),
+        Vec::<String>::new()
+    );
+}
+
+/// SEC-915: when two projects each have exactly the workspace folder as
+/// their one folder, neither is chosen: the launch is refused under either
+/// missing-project policy, naming both projects and the remedy (remove the
+/// duplicate project in Antigravity); the application is asked for nothing
+/// and the home is left as it was.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn two_projects_of_exactly_the_folder_refuse_the_launch() {
+    let mut log = TestLog::new("antigravity_duplicate_projects");
+    let world = World::new();
+    let server = world.language_server().await;
+    world.register(
+        "duplicate",
+        "duplicate-project",
+        &[folder_uri(&world.mapped)],
+    );
+    let before = snapshot(&world.users_home);
+
+    for launcher in [
+        world.launcher(),
+        world.launcher().with_missing_project(MissingProject::AskApplication),
+    ] {
+        let refusal = world
+            .launch_project(&mut log, &launcher, &world.mapped)
+            .await
+            .expect_err("two projects of the folder refuse the launch");
+        assert!(
+            refusal.contains("remove the duplicate project")
+                && refusal.contains(USERS_PROJECT_ID)
+                && refusal.contains("duplicate-project"),
+            "{refusal}"
+        );
+    }
+    let requests = server.requests();
+    log.record("language-server requests", &requests);
+    assert!(
+        requests.is_empty(),
+        "the application is asked for nothing: {requests:?}"
+    );
+    assert_eq!(
+        differences(&before, &snapshot(&world.users_home)),
+        Vec::<String>::new()
+    );
+}
+
+/// SEC-915: the one project whose one folder is exactly the workspace
+/// folder is used, whatever else the registry holds: a project that also
+/// names the workspace with another folder, a parent directory's project
+/// and another folder's project are not counted, and the home is left as
+/// it was.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_one_project_of_exactly_the_folder_is_used() {
+    let mut log = TestLog::new("antigravity_single_exact_project");
+    let world = World::new();
+    let parent = world.mapped.parent().expect("a parent").to_path_buf();
+    world.register(
+        "shared",
+        "shared-project",
+        &[folder_uri(&world.mapped), folder_uri(&world.unmapped)],
+    );
+    world.register("parent", "parent-project", &[folder_uri(&parent)]);
+    world.register("other", "other-project", &[folder_uri(&world.unmapped)]);
+    let before = snapshot(&world.users_home);
+
+    assert_eq!(
+        world
+            .launch_project(&mut log, &world.launcher(), &world.mapped)
+            .await
+            .as_deref(),
+        Ok(USERS_PROJECT_ID)
+    );
+    assert_eq!(
+        differences(&before, &snapshot(&world.users_home)),
+        Vec::<String>::new()
+    );
+}
+
+/// SEC-915, open question 12's option (b): the project the application
+/// created is read back by the same rule as any other. When the registry
+/// afterwards holds no single project whose one folder is the launch
+/// folder (the created project also names another folder, two projects of
+/// exactly the folder appear, or none does), the launch is refused after
+/// the one request, naming why, and no conversation is created.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_created_project_that_is_not_exactly_the_folder_refuses_the_launch() {
+    let mut log = TestLog::new("antigravity_ask_application_read_back");
+    for (creates, why) in [
+        (Creates::WithAnotherFolder, "also name other folders"),
+        (Creates::TwoProjects, "remove the duplicate project"),
+        (Creates::Nothing, "has no project for"),
+    ] {
+        let world = World::new();
+        let server = world.language_server_creating(creates).await;
+        let launcher = world.launcher().with_missing_project(MissingProject::AskApplication);
+        let refusal = world
+            .launch_project(&mut log, &launcher, &world.unmapped)
+            .await
+            .expect_err("no single project of exactly the folder, no launch");
+        assert!(
+            refusal.contains("was asked to create a project") && refusal.contains(why),
+            "{creates:?}: {refusal}"
+        );
+        let requests = server.requests();
+        log.record(&format!("{creates:?}: language-server requests"), &requests);
+        assert_eq!(requests.len(), 1, "{creates:?}: one request: {requests:?}");
+        assert_eq!(
+            requests[0].body,
+            only_the_folder(&world.unmapped),
+            "{creates:?}"
+        );
+    }
 }
 
 /// The snapshot sees what the tests above rely on it to see: a new file, a
