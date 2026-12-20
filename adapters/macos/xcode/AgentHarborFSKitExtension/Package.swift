@@ -14,7 +14,12 @@ let package = Package(
             targets: ["AgentHarborFSKitExtension"]
         )
     ],
-    dependencies: [],
+    dependencies: [
+        // The open-record table (§ Open Records of
+        // specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md), its own package
+        // so its tests run without the Rust core this target links.
+        .package(path: "AgentHarborFSOpenRecords")
+    ],
     targets: [
         .target(
             name: "AgentHarborFSBridge",
@@ -27,7 +32,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "AgentHarborFSKitExtension",
-            dependencies: ["AgentHarborFSBridge"],
+            dependencies: [
+                "AgentHarborFSBridge",
+                .product(name: "AgentHarborFSOpenRecords", package: "AgentHarborFSOpenRecords"),
+            ],
             path: "AgentHarborFSKitExtension",
             exclude: [
                 "AgentHarborFSKitFFI.h",

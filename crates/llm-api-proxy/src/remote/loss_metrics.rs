@@ -83,18 +83,19 @@
 //!
 //! # Cardinality (LOSS-INV3)
 //!
-//! Seeding all seven series of an account-window (`expired`, `claimed`, five
-//! outcomes) would need 462 series for 33 accounts with a weekly and a 5-hour
-//! window, above the 400 of [LOSS-INV3](../../../../specs/Loss-Metrics.md#loss-invs).
-//! The seeds are therefore added in priority order, a whole level at a time,
-//! while the total stays within [`MAX_SERIES`]: at 66 account-windows six
-//! levels fit (396) and `claimed`, which no production source can produce yet,
-//! is the one left to be born on its first occurrence. The account-windows
-//! first declared in one scrape are granted the same number of levels, and keep
-//! them for the life of the process (a level is never taken back, so a series
-//! never flips off); account-windows that appear later are granted what the
-//! bound still allows, which can be fewer. Seeding never takes the total past
-//! the bound, and a warning is logged when real series do.
+//! Every account served has its `weekly` and `rolling_5h` account-windows declared, read or not
+//! (Remote-LLM-Proxy.md#every-account-on-every-series). Seeding all seven series of an
+//! account-window (`expired`, `claimed`, five outcomes) needs 560 series for 40 accounts, within
+//! the 1000 of [LOSS-INV3](../../../../specs/Loss-Metrics.md#loss-invs), which holds all seven
+//! levels for up to 142 account-windows (71 accounts with both windows). Past that, the seeds are
+//! added in priority order, a whole level at a time, while the total stays within
+//! [`MAX_SERIES`]; `claimed`, which no production source can produce yet, is the first left to be
+//! born on its first occurrence. A series the bound leaves unseeded is born at its first event,
+//! and `increase()` does not count that first event (it has no earlier sample to rise from). The
+//! account-windows first declared in one scrape are granted the same number of levels, and keep
+//! them for the life of the process (a level is never taken back, so a series never flips off);
+//! account-windows that appear later are granted what the bound still allows, which can be fewer.
+//! Seeding never takes the total past the bound, and a warning is logged when real series do.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -402,10 +403,7 @@ impl FeedState {
     /// declared at 0 (LOSS-AREQ7), with the read counter and the refresh
     /// timestamp as they are now.
     fn current(&self, mut status: LossStatus, accounts: &[AccountStatus]) -> LossStatus {
-        status.born = self.grant(
-            &status.totals,
-            account_windows(accounts).map(|(.., window)| window).collect(),
-        );
+        status.born = self.grant(&status.totals, declared_windows(accounts));
         status.reads = Some(std::array::from_fn(|index| {
             self.reads[index].load(Ordering::Relaxed)
         }));
@@ -618,6 +616,25 @@ fn account_windows(
     })
 }
 
+/// The account-windows declared at 0 (LOSS-AREQ7): every account-wide window
+/// read of `accounts`, and the `weekly` and `rolling_5h` windows of every
+/// account, read or not, so an account is on both families from the moment
+/// it is served (Remote-LLM-Proxy.md#every-account-on-every-series).
+fn declared_windows(accounts: &[AccountStatus]) -> BTreeSet<AccountWindow> {
+    account_windows(accounts)
+        .map(|(.., window)| window)
+        .chain(accounts.iter().flat_map(|account| {
+            AT_RISK_CLASSES.into_iter().map(|class| {
+                (
+                    account.agent.clone(),
+                    account.account.clone(),
+                    class.label(),
+                )
+            })
+        }))
+        .collect()
+}
+
 /// Write the two ULL families into `text`, with the refresh timestamp and the
 /// read counter that keep a hub outage visible (LOSS-AREQ6).
 pub fn render_loss(text: &mut PrometheusText, loss: &LossStatus) {
@@ -691,11 +708,13 @@ fn render_refresh(text: &mut PrometheusText, loss: &LossStatus) {
 /// that are within `N` hours of their reset (here 24), summed per window
 /// class, in fractions of one window. `hours > 0` drops windows already past
 /// their reset (they report 0 hours and are counted by the loss counter
-/// instead); the `and on(...)` keeps a sample only where both gauges exist, so
-/// an account without a reading contributes nothing (LOSS-INV1). The recording
-/// rule `ah:unspent_at_risk_ratio:24h` and its alert live in infra (LSM6);
-/// the exporter takes no `N`.
-pub const AT_RISK_PROMQL_24H: &str = "sum by (window) (ah_llm_proxy_account_unspent_ratio \
+/// instead); `>= 0` drops an unspent share that is NaN (no reading yet) and
+/// `hours > 0` an unknown reset, so an account without a reading contributes
+/// nothing (LOSS-INV1) and never turns the sum into NaN. The recording
+/// rule `ah:unspent_at_risk_ratio:24h` lives in infra (LSM6), with the same
+/// `>= 0` filter; it records only, with no alert (LD-2). The exporter takes
+/// no `N`.
+pub const AT_RISK_PROMQL_24H: &str = "sum by (window) ((ah_llm_proxy_account_unspent_ratio >= 0) \
 and on (agent, account, window) \
 ((ah_llm_proxy_account_hours_to_reset > 0) <= 24))";
 
@@ -706,27 +725,32 @@ const MS_PER_HOUR: f64 = 3_600_000.0;
 ///
 /// - `unspent_ratio` is `1 - utilization` of the account-wide window's latest
 ///   reading, floored at 0 for a window that was exceeded. A window with no
-///   reading has **no series** (LOSS-INV1: nothing is invented). It is a
-///   share of the window, never tokens or money (LOSS-INV4).
+///   reading is **NaN** (LOSS-INV1: nothing is invented), so the account is
+///   still on the series (Remote-LLM-Proxy.md#every-account-on-every-series).
+///   It is a share of the window, never tokens or money (LOSS-INV4).
 /// - `hours_to_reset` counts down from the window's reset timestamp to
 ///   `now_ms` (the scrape's clock, injectable through
-///   `RemoteStatus::generated_at_ms`) and is 0 once the reset has passed.
+///   `RemoteStatus::generated_at_ms`) and is 0 once the reset has passed; NaN
+///   while the reset is unknown.
 ///
-/// Only the weekly and 5-hour windows are exported: the `window` label folds
-/// every other kind into `other` (as the loss counters do), and several
-/// windows folded into one label would be duplicate series. Scoped windows
-/// (per-model) are skipped, like the loss counters, whose detector reads the
-/// account-wide window only. Labels are `agent`, `account`, `window`
-/// (LOSS-INV3), two series per account-window.
+/// Only the weekly and 5-hour windows are exported, both for every account
+/// of the status: the `window` label folds every other kind into `other` (as
+/// the loss counters do), and several windows folded into one label would be
+/// duplicate series. Scoped windows (per-model) are skipped, like the loss
+/// counters, whose detector reads the account-wide window only. Labels are
+/// `agent`, `account`, `window` (LOSS-INV3), four series per account.
 pub fn render_at_risk(text: &mut PrometheusText, accounts: &[AccountStatus], now_ms: i64) {
+    // Every account of the status has both classes
+    // (Remote-LLM-Proxy.md#every-account-on-every-series): the latest reading of its account-wide
+    // window of that class, or `None` while it has none, which is written NaN.
     let windows = || {
         accounts.iter().flat_map(|account| {
-            account.windows.iter().filter(|window| window.scope.is_empty()).filter_map(
-                move |window| match WindowClass::of_kind(&window.window_kind) {
-                    WindowClass::Other => None,
-                    class => Some((account, window, class)),
-                },
-            )
+            AT_RISK_CLASSES.into_iter().map(move |class| {
+                let window = account.windows.iter().find(|window| {
+                    window.scope.is_empty() && WindowClass::of_kind(&window.window_kind) == class
+                });
+                (account, window, class)
+            })
         })
     };
     let labels = |account: &AccountStatus, class: WindowClass| {
@@ -740,25 +764,29 @@ pub fn render_at_risk(text: &mut PrometheusText, accounts: &[AccountStatus], now
         "account_unspent_ratio",
         MetricKind::Gauge,
         "Share of the account's limit window still unspent (1 - used share), while the window \
-         runs; absent while the account has no reading.",
-        windows().filter_map(|(account, window, class)| {
-            window
-                .utilization
+         runs; NaN while the account has no reading.",
+        windows().map(|(account, window, class)| {
+            let unspent = window
+                .and_then(|window| window.utilization)
                 .filter(|used| used.is_finite())
-                .map(|used| (labels(account, class), (1.0 - used).max(0.0)))
+                .map_or(f64::NAN, |used| (1.0 - used).max(0.0));
+            (labels(account, class), unspent)
         }),
     );
     text.family(
         "account_hours_to_reset",
         MetricKind::Gauge,
-        "Hours until the account's limit window resets; 0 once the reset has passed.",
-        windows().filter_map(|(account, window, class)| {
-            window.reset_at_ms.map(|reset| {
-                (
-                    labels(account, class),
-                    (reset - now_ms).max(0) as f64 / MS_PER_HOUR,
-                )
-            })
+        "Hours until the account's limit window resets; 0 once the reset has passed; NaN while \
+         the account has no reading of its reset.",
+        windows().map(|(account, window, class)| {
+            let hours = window.and_then(|window| window.reset_at_ms).map_or(f64::NAN, |reset| {
+                (reset - now_ms).max(0) as f64 / MS_PER_HOUR
+            });
+            (labels(account, class), hours)
         }),
     );
 }
+
+/// The window classes of the at-risk gauges, in label order of the
+/// exposition.
+const AT_RISK_CLASSES: [WindowClass; 2] = [WindowClass::Weekly, WindowClass::Rolling5h];

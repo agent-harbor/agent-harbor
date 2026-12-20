@@ -184,6 +184,12 @@ def _load_raw(dirs: list[Path]) -> dict[str, dict[tuple, dict[int, float]]]:
                 for ts, text in result["values"]:
                     stamp = int(round(float(ts)))
                     value = float(text)
+                    if math.isnan(value):
+                        # The proxy exports an account's reading as NaN while it
+                        # has none (specs/Remote-LLM-Proxy.md § Metrics): "no
+                        # reading", which the fixture writes, as before, as no
+                        # sample.
+                        continue
                     if not math.isfinite(value):
                         raise FixtureError(f"{path}: non-finite sample {text!r} at {stamp}")
                     if stamp in samples and samples[stamp] != value:

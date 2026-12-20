@@ -676,6 +676,22 @@ digest, credential, device id or capture session id is exported.
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
 
+<a id="every-account-on-every-series"></a>
+
+Every account the proxy's vault holds is on every per-account family (the
+families with an `account` label) from the first scrape after it is added
+until it is removed, used or not: a count or a state reads its idle value
+(0; `account_healthy` 1), and a reading reads its latest value, or NaN while
+it has none. The readings are `account_window_utilization_ratio` and
+`account_window_reset_timestamp_seconds` (every account has its account-wide
+`weekly` and `rolling_5h` windows; other kinds and scoped windows once read),
+`account_unspent_ratio` and `account_hours_to_reset`. A family whose labels
+name an event (`account_bindings_total`, `account_health_cause`,
+`account_refused_since_timestamp_seconds` and the `account_refusal_*`
+families) has a series per event. A query that sums, counts
+or computes on a reading drops the NaN first (`>= 0`); a comparison drops it
+on its own. _(Operator, 2026-12-19; q-20261219T122751-c001fe.)_
+
 `account_live_sessions{agent,account}` counts the open capture sessions bound
 to the account that are live load (Credentials-Management.md `MAS-AREQ10`):
 the last answered inference is less than 3 hours old, or, with none yet, the
@@ -689,9 +705,8 @@ so `account_live_sessions - lt_3h` is the sessions live by the grace. The
 three values are the only `idle` values; the labels are `agent` and the raw
 `account` label of the other `account_*` families, never a session, request
 or device id. A pair is written exactly when `account_live_sessions` writes
-it, with all three buckets (zeros included): at most 3 series per live
-(agent, account), 105 for 35 accounts (observability-mgr's bound,
-2026-12-07).
+it (every served account, and every other agent's live sessions on it), with
+all three buckets (zeros included): 3 series per pair, 120 for 40 accounts.
 
 #### Request accounting
 

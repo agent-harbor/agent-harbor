@@ -7,10 +7,12 @@
 //! for the AgentHarborFS control plane, used by CLI tools and adapters.
 
 pub mod dot_entries;
+pub mod framing;
 pub mod fuse_preflight;
 pub mod handle_query;
 pub mod host_identity;
 pub mod messages;
+pub mod open_handles;
 pub mod reparse;
 pub mod validation;
 pub mod volume_features;
@@ -187,5 +189,9 @@ pub use messages::{
     SnapshotListRequest,
     SnapshotListResponse,
     SnapshotListWithGenesisResponse,
+};
+pub use open_handles::{
+    HANDLES_LIST_MAX_PREFIX_BYTES, HANDLES_LIST_REPLY_BUDGET, HandlesCountResponse,
+    HandlesListRequest, HandlesListResponse, OpenFileHandleEntry,
 };
 pub use validation::*;

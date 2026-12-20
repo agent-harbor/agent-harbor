@@ -20,7 +20,9 @@
     { "$ref": "#/$defs/InterposeSet" },
     { "$ref": "#/$defs/InterposeGet" },
     { "$ref": "#/$defs/PolicySet" },
-    { "$ref": "#/$defs/PolicyGet" }
+    { "$ref": "#/$defs/PolicyGet" },
+    { "$ref": "#/$defs/HandlesList" },
+    { "$ref": "#/$defs/HandlesCount" }
   ],
   "$defs": {
     "Error": {
@@ -234,6 +236,46 @@
           },
           "additionalProperties": false
         }
+      },
+      "additionalProperties": false
+    },
+    "HandlesList": {
+      "type": "object",
+      "description": "handles.list detail reply. Only a daemon-scoped caller (an unbound connection to the interpose daemon) receives it; every other caller receives HandlesCount.",
+      "required": ["op", "path_prefix", "total", "handles"],
+      "properties": {
+        "op": { "const": "handles.list" },
+        "path_prefix": { "type": "string" },
+        "total": { "type": "integer", "minimum": 0 },
+        "handles": {
+          "type": "array",
+          "description": "Ascending handle id; fewer than total when the rest would not fit the reply's size limit",
+          "items": {
+            "type": "object",
+            "required": ["handle", "owner", "read", "write", "path"],
+            "properties": {
+              "handle": { "type": "integer" },
+              "owner": { "type": "integer" },
+              "read": { "type": "boolean" },
+              "write": { "type": "boolean" },
+              "path": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HandlesCount": {
+      "type": "object",
+      "description": "handles.list count reply, for every caller that is not daemon-scoped (the FSKit extension's control RPC, the FSKit host control service). It carries counts only: no handle id, owner or path.",
+      "required": ["op", "path_prefix", "total", "read", "write"],
+      "properties": {
+        "op": { "const": "handles.list" },
+        "path_prefix": { "type": "string" },
+        "total": { "type": "integer", "minimum": 0 },
+        "read": { "type": "integer", "minimum": 0, "description": "How many of the handles are open for reading" },
+        "write": { "type": "integer", "minimum": 0, "description": "How many of the handles are open for writing" }
       },
       "additionalProperties": false
     }

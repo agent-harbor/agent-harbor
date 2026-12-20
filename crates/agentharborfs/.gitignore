@@ -135,3 +135,7 @@ sat_*
 sbn_*
 trunc_eacces_*
 trunc_ts_*
+
+# Not a test artifact: the shared suite's pairing-check module, which the
+# `open_*` pattern above would otherwise hide.
+!/tests/open_pairing/
