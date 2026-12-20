@@ -45,7 +45,7 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use super::beneath::{Pins, Root};
+use super::beneath::{FileIdentity, Pins, Root};
 
 /// The reason an item is unsupported when the only native location is the
 /// user's own home in a host-home launch.
@@ -754,6 +754,35 @@ pub enum DeliveryError {
         /// The file.
         path: PathBuf,
     },
+    /// The file teardown finds under the name of a file delivery created is
+    /// another file (its device and inode differ from those delivery
+    /// recorded when it created the file), so it is left where it is.
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it is not the file delivery created"
+    )]
+    NotDeliveredFile {
+        /// The path.
+        path: PathBuf,
+    },
+    /// What is under the name of a file delivery reads, rewrites or removes
+    /// is not a regular file (a directory, a device, a FIFO, a socket), so
+    /// it is left where it is, unopened when it can be told by its name
+    /// (SEC-899).
+    #[error("agent-config delivery refused {path}: location-unsafe: it is not a regular file")]
+    NotRegularFile {
+        /// The path.
+        path: PathBuf,
+    },
+    /// A file delivery would rewrite belongs to another user (its owner, read
+    /// from the descriptor it was opened through, is not the current user),
+    /// so it is left as it is (SEC-899).
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it is not owned by the current user"
+    )]
+    NotOwned {
+        /// The file.
+        path: PathBuf,
+    },
     /// Another session held the lock on a directory whose file delivery
     /// rewrites (the repository's `info` directory, for `info/exclude`) for
     /// longer than delivery waits ([`EXCLUDE_LOCK_WAIT`]); the file is left
@@ -786,7 +815,7 @@ pub(super) fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> DeliveryEr
 #[derive(Debug, Default)]
 pub struct DeliveredAgentConfig {
     session_dir: Option<Rooted>,
-    files: Vec<Rooted>,
+    files: Vec<DeliveredFile>,
     created_dirs: Vec<Rooted>,
     exclude: Option<ExcludeBlock>,
     keyed: Vec<super::keyed_files::KeyedRestore>,
@@ -811,11 +840,24 @@ impl Rooted {
     }
 }
 
+/// A file delivery created, and its identity as delivery created it
+/// ([`FileIdentity::of`]): teardown removes it only while it is still that
+/// file. The identity is `None` only when the new file's descriptor could not
+/// be examined; the file is then removed by its name.
+#[derive(Debug)]
+struct DeliveredFile {
+    at: Rooted,
+    identity: Option<FileIdentity>,
+}
+
 #[derive(Debug)]
 struct ExcludeBlock {
     file: Rooted,
     block: String,
     created_file: bool,
+    /// The identity of the file when delivery created it (see
+    /// [`DeliveredFile::identity`]).
+    created_identity: Option<FileIdentity>,
 }
 
 /// Write `plan`. On error, whatever was written is removed again before the
@@ -934,12 +976,19 @@ fn deliver_files(
             delivered.created_dirs.extend(Rooted::all(&root, created));
         }
         let mut handle = opened?;
+        // The identity comes from the descriptor the file was just created
+        // through, before anything is written to it.
+        let identity = FileIdentity::of(&handle, &file.path);
         if file.rule != DeliveryRule::LaunchArgument {
-            delivered.files.push(Rooted {
-                root,
-                path: file.path.clone(),
+            delivered.files.push(DeliveredFile {
+                at: Rooted {
+                    root,
+                    path: file.path.clone(),
+                },
+                identity: identity.as_ref().ok().copied(),
             });
         }
+        identity?;
         handle.write_all(&file.contents).map_err(io_error(&file.path))?;
     }
     if let Some(exclude_file) = &plan.exclude_file {
@@ -1007,10 +1056,11 @@ impl DeliveredAgentConfig {
     /// Each is reached from its delivery root without entering a symbolic
     /// link, and only while the root is the directory delivery wrote into: a
     /// component that has become a link since delivery, a root that is now
-    /// another directory, and a file that has gained another hard link are
-    /// left, with what lies behind them (SEC-899). Idempotent; failures are
-    /// logged and returned, never raised, because teardown runs as the
-    /// session ends.
+    /// another directory, a file that has gained another hard link, and a
+    /// file found under the name of one delivery created that is not that
+    /// file are left, with what lies behind them (SEC-899). Idempotent;
+    /// failures are logged and returned, never raised, because teardown runs
+    /// as the session ends.
     pub fn teardown(&mut self) -> Vec<DeliveryError> {
         let mut errors = Vec::new();
         if self.torn_down {
@@ -1029,13 +1079,18 @@ impl DeliveredAgentConfig {
             }
         }
         for file in &self.files {
-            let removed = super::beneath::Dir::parent_of(&file.root, &file.path, None)
-                .and_then(|(dir, name)| dir.remove_file(&name));
+            // Only the file delivery created: another file found under its
+            // name is left and reported.
+            let removed = super::beneath::Dir::parent_of(&file.at.root, &file.at.path, None)
+                .and_then(|(dir, name)| match file.identity {
+                    Some(identity) => dir.remove_created_file(&name, identity),
+                    None => dir.remove_file(&name),
+                });
             match removed {
                 Err(error) if !super::beneath::is_not_found(&error) => {
                     tracing::warn!(
                         target: "ah::agent::agent_config",
-                        path = %file.path.display(),
+                        path = %file.at.path.display(),
                         %error,
                         "agent-config teardown could not remove a delivered file"
                     );
@@ -1117,7 +1172,8 @@ fn exclude_block(entries: &[String]) -> String {
 /// the file (and a missing `info` directory) when there is none. The file
 /// must be a regular file with one name, reached from `file.root` without a
 /// symbolic link; an existing one is read through that walk and replaced as
-/// a whole, keeping its permissions. Every session changes the file only
+/// a whole, keeping its read, write and execute bits
+/// ([`super::beneath::Dir::replace`]). Every session changes the file only
 /// while it holds the `info` directory's lock, from the read to the
 /// replace, so sessions that start or end together keep each other's blocks
 /// (SEC-899).
@@ -1136,6 +1192,7 @@ fn add_exclude_block(file: Rooted, entries: &[String]) -> Result<ExcludeBlock, D
     }
     text.push_str(&block);
     let created_file = existing.is_none();
+    let mut created_identity = None;
     match existing {
         Some(existing) => {
             let mut contents = existing.contents;
@@ -1144,6 +1201,7 @@ fn add_exclude_block(file: Rooted, entries: &[String]) -> Result<ExcludeBlock, D
         }
         None => {
             let mut handle = dir.create_file(&name)?;
+            created_identity = FileIdentity::of(&handle, &file.path).ok();
             handle.write_all(text.as_bytes()).map_err(io_error(&file.path))?;
         }
     }
@@ -1151,12 +1209,20 @@ fn add_exclude_block(file: Rooted, entries: &[String]) -> Result<ExcludeBlock, D
         file,
         block: text,
         created_file,
+        created_identity,
     })
 }
 
 /// Take the session's block out of `info/exclude` again, through the same
 /// walk and under the same lock, replacing the file as a whole; the file is
-/// removed when delivery created it and nothing else is left in it.
+/// removed when delivery created it, it is still that file, and nothing else
+/// is left in it. Another session's change replaces the file with a new one
+/// ([`super::beneath::Dir::replace`]), so a file that is no longer the one
+/// delivery created is the other session's: it is kept, without the block.
+/// Whatever is under the name is read only as
+/// [`super::beneath::Dir::read_for_rewrite`] allows: a symbolic link,
+/// anything but a regular file, a file with another hard link and a file
+/// another user owns are left untouched and reported.
 fn remove_exclude_block(exclude: &ExcludeBlock) -> Result<(), DeliveryError> {
     let file = &exclude.file;
     let Some((dir, name)) = super::beneath::Dir::existing_parent_of(&file.root, &file.path)? else {
@@ -1175,7 +1241,15 @@ fn remove_exclude_block(exclude: &ExcludeBlock) -> Result<(), DeliveryError> {
     let mut restored = contents[..at].to_vec();
     restored.extend_from_slice(&contents[at + block.len()..]);
     if restored.is_empty() && exclude.created_file {
-        return dir.remove_file(&name);
+        let removed = match exclude.created_identity {
+            Some(identity) => dir.remove_created_file(&name, identity),
+            None => dir.remove_file(&name),
+        };
+        match removed {
+            // Not the file delivery created: kept, and emptied below.
+            Err(DeliveryError::NotDeliveredFile { .. }) => {}
+            other => return other,
+        }
     }
     dir.replace(&name, &restored, &existing.permissions)
 }

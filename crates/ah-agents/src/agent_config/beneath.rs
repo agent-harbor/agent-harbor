@@ -33,13 +33,26 @@
 //!   through a symbolic link;
 //! - an existing file is never written through: it is replaced as a whole by
 //!   a new file created exclusively in the same directory and renamed over
-//!   its name ([`Dir::replace`]), keeping its permission bits;
+//!   its name ([`Dir::replace`]), keeping its read, write and execute
+//!   permission bits (`0o777`) and dropping the set-user-ID, set-group-ID and
+//!   sticky bits;
 //! - a file with more than one hard link is neither rewritten nor removed
 //!   ([`DeliveryError::HardLinked`]), because its other names are not
 //!   delivery's;
+//! - an existing file is opened only when what is under its name is a
+//!   regular file or a symbolic link (which the open then refuses), and the
+//!   descriptor must show a regular file ([`DeliveryError::NotRegularFile`]);
+//! - a file is rewritten only while the current user owns it, as `fstat(2)`
+//!   on the descriptor it was read through reports
+//!   ([`DeliveryError::NotOwned`]);
 //! - a file or an empty directory is removed by its name in the directory
 //!   above it, and a symbolic link found in its place is left where it is
 //!   and reported;
+//! - a file delivery created is removed only while it is still that file:
+//!   its identity (device and inode) is read from the descriptor it was
+//!   created through ([`FileIdentity`]), and a different file found under
+//!   its name is left where it is ([`Dir::remove_created_file`],
+//!   [`DeliveryError::NotDeliveredFile`]);
 //! - a directory delivery owns as a whole (the session directory) is removed
 //!   with everything in it ([`remove_tree`]), one directory at a time from
 //!   the directory above it: a symbolic link inside it is removed itself and
@@ -178,6 +191,22 @@ pub struct ExistingFile {
     pub permissions: Permissions,
 }
 
+/// The identity of a file delivery created: its device and inode numbers,
+/// read from the descriptor the file was created through, so that teardown
+/// removes that file and no other one later found under its name
+/// ([`Dir::remove_created_file`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity(sys::FileId);
+
+impl FileIdentity {
+    /// The identity of `file`, a file delivery has just created at `path`
+    /// and still holds open (`fstat(2)` on its descriptor).
+    pub fn of(file: &File, path: &Path) -> Result<Self, DeliveryError> {
+        let metadata = file.metadata().map_err(|error| io_error(path.to_path_buf(), error))?;
+        Ok(Self(sys::file_id(&metadata)))
+    }
+}
+
 /// A directory reached from a root without following a symbolic link below
 /// the root.
 #[derive(Debug)]
@@ -254,17 +283,39 @@ impl Dir {
     }
 
     /// Read the existing regular file `name` here before it is replaced
-    /// ([`Self::replace`]) or removed, or `None` when it does not exist. A
-    /// file with more than one hard link is refused
-    /// ([`DeliveryError::HardLinked`]).
+    /// ([`Self::replace`]) or removed, or `None` when it does not exist. It
+    /// is opened without following a symbolic link and read only through
+    /// that descriptor. A symbolic link, anything but a regular file, a file
+    /// with more than one hard link ([`DeliveryError::HardLinked`]) and a
+    /// file the current user does not own ([`DeliveryError::NotOwned`]) are
+    /// refused and left as they are.
     pub fn read_for_rewrite(&self, name: &OsStr) -> Result<Option<ExistingFile>, DeliveryError> {
+        self.read_for_rewrite_owned_by(name, sys::current_uid())
+    }
+
+    /// [`Self::read_for_rewrite`], with the file required to belong to the
+    /// user `owner`: the current user's id there, another one in a test,
+    /// which cannot give a file another owner. `None` checks no owner, on a
+    /// system without file owners.
+    fn read_for_rewrite_owned_by(
+        &self,
+        name: &OsStr,
+        owner: Option<u32>,
+    ) -> Result<Option<ExistingFile>, DeliveryError> {
         let Some(mut file) = self.inner.open_existing(name)? else {
             return Ok(None);
         };
         let path = self.path().join(name);
+        // `fstat(2)` on the descriptor just opened: what is read below is
+        // this file, whatever is under the name by then.
         let metadata = file.metadata().map_err(|error| io_error(path.clone(), error))?;
         if sys::has_other_names(&metadata) {
             return Err(DeliveryError::HardLinked { path });
+        }
+        if let Some(owner) = owner {
+            if sys::owner_of(&metadata) != Some(owner) {
+                return Err(DeliveryError::NotOwned { path });
+            }
         }
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).map_err(|error| io_error(path, error))?;
@@ -275,10 +326,11 @@ impl Dir {
     }
 
     /// Replace the file `name` here with a new file holding `contents`, with
-    /// `permissions`: the new file is created exclusively under a temporary
-    /// name in this directory and renamed over `name`, so nothing is written
-    /// through the file that was there. The temporary file is removed again
-    /// on any error.
+    /// the read, write and execute bits of `permissions` (never the
+    /// set-user-ID, set-group-ID or sticky bit): the new file is created
+    /// exclusively under a temporary name in this directory and renamed over
+    /// `name`, so nothing is written through the file that was there. The
+    /// temporary file is removed again on any error.
     pub fn replace(
         &self,
         name: &OsStr,
@@ -295,7 +347,21 @@ impl Dir {
     /// symbolic link in its place, or a file with more than one hard link,
     /// is refused and left.
     pub fn remove_file(&self, name: &OsStr) -> Result<(), DeliveryError> {
-        self.inner.remove_file(name)
+        self.inner.remove_file(name, None)
+    }
+
+    /// Remove the file `name` here only while it is the file delivery
+    /// created, `created` ([`FileIdentity::of`]): what is under the name is
+    /// examined without following a symbolic link (`fstatat(2)` with
+    /// `AT_SYMLINK_NOFOLLOW`), and a different file is left where it is and
+    /// refused ([`DeliveryError::NotDeliveredFile`]). Otherwise as
+    /// [`Self::remove_file`].
+    pub fn remove_created_file(
+        &self,
+        name: &OsStr,
+        created: FileIdentity,
+    ) -> Result<(), DeliveryError> {
+        self.inner.remove_file(name, Some(created.0))
     }
 
     /// Remove the directory `name` here when it is empty. A missing or
@@ -408,13 +474,18 @@ fn wait_for_lock(
 }
 
 /// Whether `error` is one of the walk's refusals: a symbolic link, a root
-/// that is not the planned one, or a file with more than one hard link.
+/// that is not the planned one, a file with more than one hard link, a file
+/// that is not the one delivery created, something that is not a regular
+/// file, or a file another user owns.
 pub fn is_refusal(error: &DeliveryError) -> bool {
     matches!(
         error,
         DeliveryError::SymbolicLink { .. }
             | DeliveryError::NotPlannedRoot { .. }
             | DeliveryError::HardLinked { .. }
+            | DeliveryError::NotDeliveredFile { .. }
+            | DeliveryError::NotRegularFile { .. }
+            | DeliveryError::NotOwned { .. }
     )
 }
 
@@ -423,15 +494,22 @@ pub fn is_not_found(error: &DeliveryError) -> bool {
     matches!(error, DeliveryError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// The mode [`Dir::replace`] gives the file that replaces one with `mode`:
+/// its read, write and execute bits for the owner, the group and others
+/// only. A rewritten file never gains, or keeps, the set-user-ID,
+/// set-group-ID or sticky bit (`chmod(2)`,
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/chmod.html>).
+#[cfg(unix)]
+fn rewrite_mode(mode: u32) -> u32 {
+    mode & 0o777
+}
+
 fn io_error(path: PathBuf, source: std::io::Error) -> DeliveryError {
     DeliveryError::Io { path, source }
 }
 
 fn not_regular(path: PathBuf) -> DeliveryError {
-    io_error(
-        path,
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
-    )
+    DeliveryError::NotRegularFile { path }
 }
 
 #[cfg(unix)]
@@ -449,7 +527,7 @@ mod sys {
 
     use super::{DeliveryError, io_error, not_regular};
 
-    /// A directory's identity: its device and inode numbers.
+    /// A directory's or a file's identity: its device and inode numbers.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Identity {
         dev: u64,
@@ -463,6 +541,27 @@ mod sys {
                 ino: metadata.ino(),
             }
         }
+
+        /// The identity `fstatat(2)` reported in `stat`, in the same units
+        /// as [`Self::of`]: `MetadataExt::dev` and `ino` widen `st_dev` and
+        /// `st_ino` to `u64` the same way. Their C types differ between
+        /// systems (`st_dev` is a signed 32-bit `dev_t` on macOS and a `u64`
+        /// on Linux), so a cast is needed on some and redundant on others.
+        #[allow(clippy::unnecessary_cast)]
+        fn of_stat(stat: &libc::stat) -> Self {
+            Self {
+                dev: stat.st_dev as u64,
+                ino: stat.st_ino as u64,
+            }
+        }
+    }
+
+    /// A file's identity.
+    pub type FileId = Identity;
+
+    /// The identity of the file `metadata` describes.
+    pub fn file_id(metadata: &Metadata) -> FileId {
+        Identity::of(metadata)
     }
 
     /// The identity of the directory at `path` (not followed when it is a
@@ -477,6 +576,22 @@ mod sys {
     /// Whether a file has a hard link other than the name it was opened by.
     pub fn has_other_names(metadata: &Metadata) -> bool {
         metadata.nlink() > 1
+    }
+
+    /// The real user id of this process (`getuid(2)`).
+    pub fn current_uid() -> Option<u32> {
+        // SAFETY: `getuid` takes no arguments and cannot fail.
+        Some(unsafe { libc::getuid() })
+    }
+
+    /// The owner of the file `metadata` describes (`st_uid`).
+    pub fn owner_of(metadata: &Metadata) -> Option<u32> {
+        Some(metadata.uid())
+    }
+
+    /// Whether `stat` describes a regular file.
+    fn is_regular(stat: &libc::stat) -> bool {
+        stat.st_mode & libc::S_IFMT == libc::S_IFREG
     }
 
     #[derive(Debug)]
@@ -781,6 +896,15 @@ mod sys {
 
         pub fn open_existing(&self, name: &OsStr) -> Result<Option<File>, DeliveryError> {
             let c = c_name(name, &self.path)?;
+            // What is under the name first (`fstatat(2)`, not followed): a
+            // directory, device, FIFO or socket is refused without being
+            // opened. A symbolic link is left to the open, which refuses it
+            // (`O_NOFOLLOW`); so is a name that changes after this look.
+            if let Some(stat) = self.stat_at(&c) {
+                if !is_regular(&stat) && !is_symlink(&stat) {
+                    return Err(not_regular(self.path.join(name)));
+                }
+            }
             // `O_NONBLOCK`: a FIFO in the file's place must not block the
             // open; it is refused below as not a regular file.
             match self.openat(&c, libc::O_RDONLY | libc::O_NONBLOCK) {
@@ -803,8 +927,9 @@ mod sys {
                 .openat(&c_temporary, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
                 .map(File::from)
                 .map_err(|error| self.refusal(&c_temporary, temporary, error))?;
-            // Only the permission bits are carried over (`fchmod(2)`).
-            let mode = Permissions::from_mode(permissions.mode() & 0o7777);
+            // Only the read, write and execute bits are carried over
+            // (`fchmod(2)`); set-user-ID, set-group-ID and sticky are not.
+            let mode = Permissions::from_mode(super::rewrite_mode(permissions.mode()));
             let written = file
                 .set_permissions(mode)
                 .and_then(|()| file.write_all(contents))
@@ -832,11 +957,18 @@ mod sys {
             unlinkat_in(self.fd.as_fd(), name, flags)
         }
 
-        pub fn remove_file(&self, name: &OsStr) -> Result<(), DeliveryError> {
+        /// Remove `name` here; when `created` is given, only while `name`
+        /// is still that file.
+        pub fn remove_file(
+            &self,
+            name: &OsStr,
+            created: Option<FileId>,
+        ) -> Result<(), DeliveryError> {
             let c = c_name(name, &self.path)?;
             // `unlinkat` would remove a link itself without following it;
             // delivery leaves one, because it did not create it. A file with
-            // another name is someone else's too.
+            // another name is someone else's too, and so is a file other
+            // than the one delivery created.
             if let Some(stat) = self.stat_at(&c) {
                 let path = self.path.join(name);
                 if is_symlink(&stat) {
@@ -844,6 +976,9 @@ mod sys {
                 }
                 if stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_nlink > 1 {
                     return Err(DeliveryError::HardLinked { path });
+                }
+                if created.is_some_and(|created| created != Identity::of_stat(&stat)) {
+                    return Err(DeliveryError::NotDeliveredFile { path });
                 }
             }
             match self.unlinkat(&c, 0) {
@@ -1074,6 +1209,23 @@ mod sys {
         false
     }
 
+    /// No file owners are checked on this platform.
+    pub fn current_uid() -> Option<u32> {
+        None
+    }
+
+    pub fn owner_of(_metadata: &Metadata) -> Option<u32> {
+        None
+    }
+
+    /// A file's identity: none is recorded on this platform.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FileId;
+
+    pub fn file_id(_metadata: &Metadata) -> FileId {
+        FileId
+    }
+
     #[derive(Debug)]
     pub struct Dir {
         path: PathBuf,
@@ -1210,7 +1362,11 @@ mod sys {
             written
         }
 
-        pub fn remove_file(&self, name: &OsStr) -> Result<(), DeliveryError> {
+        pub fn remove_file(
+            &self,
+            name: &OsStr,
+            _created: Option<FileId>,
+        ) -> Result<(), DeliveryError> {
             let path = self.path.join(name);
             refuse_link(&path)?;
             match std::fs::remove_file(&path) {
@@ -1388,6 +1544,111 @@ mod tests {
         assert!(refused.to_string().contains("has more than one hard link"));
         assert_eq!(std::fs::read(&other).unwrap(), b"after");
         assert!(file.exists());
+    }
+
+    /// SEC-899: a rewrite keeps only the read, write and execute bits: the
+    /// set-user-ID bit (and the set-group-ID bit, where the system keeps it
+    /// for the test's file) is not carried over.
+    #[test]
+    fn a_rewrite_drops_the_set_id_bits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::planned(tmp.path());
+        let file = tmp.path().join("f");
+        std::fs::write(&file, b"before").unwrap();
+        if std::fs::set_permissions(&file, Permissions::from_mode(0o6755)).is_err() {
+            std::fs::set_permissions(&file, Permissions::from_mode(0o4755)).unwrap();
+        }
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_ne!(mode_of(&file) & 0o4000, 0, "the set-user-ID bit is set");
+        let (dir, name) = Dir::parent_of(&root, &file, None).unwrap();
+        let existing = dir.read_for_rewrite(&name).unwrap().unwrap();
+        dir.replace(&name, b"after", &existing.permissions).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"after");
+        assert_eq!(mode_of(&file), 0o755);
+        assert_eq!(rewrite_mode(0o7755), 0o755);
+        assert_eq!(rewrite_mode(0o100640), 0o640);
+    }
+
+    /// SEC-899: a file delivery created is removed only while it is that
+    /// file; another file renamed over its name is left and refused, and a
+    /// missing one is not an error.
+    #[test]
+    fn a_created_file_is_removed_only_while_it_is_that_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::planned(tmp.path());
+        let dir = Dir::open(&root, tmp.path(), None).unwrap();
+        let name = OsStr::new("x");
+        let path = tmp.path().join("x");
+        let created = dir.create_file(name).unwrap();
+        let identity = FileIdentity::of(&created, &path).unwrap();
+        drop(created);
+        std::fs::write(tmp.path().join("y"), b"another").unwrap();
+        std::fs::rename(tmp.path().join("y"), &path).unwrap();
+        let refused = dir.remove_created_file(name, identity).unwrap_err();
+        assert!(
+            matches!(&refused, DeliveryError::NotDeliveredFile { path: at } if *at == path),
+            "{refused}"
+        );
+        assert!(is_refusal(&refused));
+        assert!(refused.to_string().contains("is not the file delivery created"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
+
+        // A symbolic link in its place is still reported as a link.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &path).unwrap();
+        assert!(is_symbolic_link(
+            &dir.remove_created_file(name, identity).unwrap_err()
+        ));
+        std::fs::remove_file(&path).unwrap();
+
+        let mine = dir.create_file(name).unwrap();
+        let identity = FileIdentity::of(&mine, &path).unwrap();
+        drop(mine);
+        std::fs::write(&path, b"written in place").unwrap();
+        dir.remove_created_file(name, identity).unwrap();
+        assert!(path.symlink_metadata().is_err());
+        dir.remove_created_file(name, identity).unwrap();
+    }
+
+    /// SEC-899: a file is rewritten only while the current user owns it.
+    /// A test cannot give a file another owner without privileges, so the
+    /// owner the check requires is injected instead
+    /// (`read_for_rewrite_owned_by` with another user id): the owner read
+    /// from the descriptor is then not the required one, and the file is
+    /// refused and left unchanged. Anything but a regular file is refused
+    /// without being read.
+    #[test]
+    fn a_rewrite_needs_a_regular_file_the_user_owns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::planned(tmp.path());
+        let file = tmp.path().join("f");
+        std::fs::write(&file, b"theirs").unwrap();
+        let (dir, name) = Dir::parent_of(&root, &file, None).unwrap();
+        let me = sys::current_uid().expect("a user id");
+
+        assert_eq!(
+            dir.read_for_rewrite(&name).unwrap().unwrap().contents,
+            b"theirs"
+        );
+        let refused = dir.read_for_rewrite_owned_by(&name, Some(me.wrapping_add(1))).unwrap_err();
+        assert!(
+            matches!(&refused, DeliveryError::NotOwned { path } if *path == file),
+            "{refused}"
+        );
+        assert!(is_refusal(&refused));
+        assert!(refused.to_string().contains("is not owned by the current user"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+
+        let subdir = tmp.path().join("d");
+        std::fs::create_dir(&subdir).unwrap();
+        let refused = dir.read_for_rewrite(OsStr::new("d")).unwrap_err();
+        assert!(
+            matches!(&refused, DeliveryError::NotRegularFile { path } if *path == subdir),
+            "{refused}"
+        );
+        assert!(is_refusal(&refused));
+        assert!(refused.to_string().contains("is not a regular file"));
+        assert!(subdir.is_dir());
     }
 
     /// A file is created once, read and replaced through the directory;

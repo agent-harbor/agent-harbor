@@ -1679,3 +1679,419 @@ fn delivery_reports_an_exclude_lock_held_past_the_bound() {
         log.path.display()
     );
 }
+
+/// Give `path` the first of `modes` the system accepts for a regular file of
+/// the test's own (a set-group-ID bit for a group the user is not in, or a
+/// sticky bit on a file, may be refused or dropped), and return the mode it
+/// then has. The set-user-ID bit is always kept for the file's owner.
+fn set_special_mode(path: &Path, modes: &[u32]) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    for &wanted in modes {
+        if fs::set_permissions(path, fs::Permissions::from_mode(wanted)).is_ok() {
+            break;
+        }
+    }
+    let got = mode(path);
+    assert_ne!(
+        got & 0o4000,
+        0,
+        "{} has its set-user-ID bit",
+        path.display()
+    );
+    got
+}
+
+/// SEC-899: a settings file and `info/exclude` with the set-user-ID (and,
+/// where the system keeps it, the set-group-ID or sticky) bit are rewritten
+/// with their read, write and execute bits only, at delivery and at
+/// teardown; their bytes come back as before.
+#[test]
+fn rewrites_drop_the_set_id_and_sticky_bits() {
+    let mut log = TestLog::new("rewrites_drop_the_set_id_and_sticky_bits");
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().join("ws");
+    git_init(&ws);
+    let exclude = ws.join(".git/info/exclude");
+    fs::write(&exclude, b"# the user's own\n").unwrap();
+    let exclude_before = fs::read(&exclude).unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    let settings = home.join(".cursor/cli-config.json");
+    let settings_before =
+        serde_json::to_string_pretty(&serde_json::json!({"authInfo": {}})).unwrap();
+    fs::write(&settings, &settings_before).unwrap();
+    let special = [0o7755, 0o6755, 0o4755];
+    let modes_before = (
+        set_special_mode(&exclude, &special),
+        set_special_mode(&settings, &special),
+    );
+    log.record(
+        "modes before",
+        format!("{:o} {:o}", modes_before.0, modes_before.1),
+    );
+
+    let ctx = context(root.path(), AgentHome::Managed(home.clone()));
+    let mut planner = DeliveryPlanner::new(&ctx);
+    let workspace_only = NativeSites {
+        workspace: Some(".agent/commands"),
+        ..NativeSites::default()
+    };
+    let placed = planner
+        .place(&workspace_only, Path::new("new.md"), b"delivered".to_vec())
+        .unwrap();
+    assert_eq!(placed.rule, DeliveryRule::Workspace);
+    planner
+        .merge_into_managed_file(
+            &home,
+            KeyedFile {
+                home: home.clone(),
+                path: settings.clone(),
+                format: KeyedFormat::Json,
+                values: serde_json::json!({"notifications": false}),
+                write: true,
+            },
+        )
+        .expect("the merge is planned");
+    let mut delivered = deliver(&planner.finish()).unwrap();
+    let during = (mode(&exclude), mode(&settings));
+    log.record("modes during", format!("{:o} {:o}", during.0, during.1));
+    assert_eq!(during, (0o755, 0o755), "log: {}", log.path.display());
+    assert_ne!(fs::read(&exclude).unwrap(), exclude_before);
+    assert_ne!(fs::read(&settings).unwrap(), settings_before.as_bytes());
+
+    let errors = delivered.teardown();
+    log.record("teardown errors", &errors);
+    assert!(errors.is_empty(), "log: {}", log.path.display());
+    let after = (mode(&exclude), mode(&settings));
+    log.record("modes after", format!("{:o} {:o}", after.0, after.1));
+    assert_eq!(after, (0o755, 0o755), "log: {}", log.path.display());
+    assert_eq!(
+        fs::read(&exclude).unwrap(),
+        exclude_before,
+        "log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        settings_before,
+        "log: {}",
+        log.path.display()
+    );
+}
+
+/// Put a new regular file holding `bytes` under `path`'s name: it is written
+/// beside it and renamed over it, so it is a different file (a new inode)
+/// while the old one still exists.
+fn replace_with_new_file(path: &Path, bytes: &[u8]) {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".new");
+    let beside = PathBuf::from(beside);
+    fs::write(&beside, bytes).unwrap();
+    fs::rename(&beside, path).unwrap();
+}
+
+/// SEC-899: a file delivery created (rule 3 in the workspace, rule 2 in the
+/// managed home) that another file has replaced under the same name by
+/// teardown is not removed: the new file keeps its bytes, and teardown
+/// reports the path as not the file delivery created.
+#[test]
+fn teardown_leaves_a_replaced_delivered_file_and_reports_it() {
+    let mut log = TestLog::new("teardown_leaves_a_replaced_delivered_file_and_reports_it");
+    for case in [RootCase::Workspace, RootCase::HomeFile] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plan, root) = plan_root_case(tmp.path(), case);
+        let mut delivered = deliver(&plan).unwrap();
+        let file = root.join(".agent/commands/new.md");
+        assert_eq!(fs::read(&file).unwrap(), b"delivered");
+        replace_with_new_file(&file, b"someone else's");
+
+        let errors = delivered.teardown();
+        log.record(&format!("{case:?} teardown errors"), &errors);
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                DeliveryError::NotDeliveredFile { path } if *path == file
+            )),
+            "{case:?}: teardown reports the file (log: {})",
+            log.path.display()
+        );
+        assert!(
+            errors.iter().any(|error| {
+                let text = error.to_string();
+                text.contains(&file.display().to_string())
+                    && text.contains("is not the file delivery created")
+            }),
+            "{case:?} (log: {})",
+            log.path.display()
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"someone else's",
+            "{case:?}: the new file is left (log: {})",
+            log.path.display()
+        );
+    }
+}
+
+/// SEC-899: the delivered file itself, written to in place by the agent,
+/// is still the file delivery created, and teardown removes it.
+#[test]
+fn teardown_removes_a_delivered_file_written_in_place() {
+    let mut log = TestLog::new("teardown_removes_a_delivered_file_written_in_place");
+    let tmp = tempfile::tempdir().unwrap();
+    let (plan, ws) = plan_root_case(tmp.path(), RootCase::Workspace);
+    let mut delivered = deliver(&plan).unwrap();
+    let file = ws.join(".agent/commands/new.md");
+    fs::write(&file, b"changed in place").unwrap();
+    let errors = delivered.teardown();
+    log.record("teardown errors", &errors);
+    assert!(errors.is_empty(), "log: {}", log.path.display());
+    assert!(
+        file.symlink_metadata().is_err(),
+        "the delivered file is removed (log: {})",
+        log.path.display()
+    );
+}
+
+/// SEC-899: a settings file and an `info/exclude` that delivery created are
+/// removed at teardown only while they are the files delivery created. One
+/// replaced by a new file under the same name (another session's change to
+/// `info/exclude` does that, and so does an agent that saves its settings
+/// by renaming a new file over them) is kept, with the session's part taken
+/// out, and that is not an error.
+#[test]
+fn a_created_settings_or_exclude_file_replaced_by_another_is_kept_without_the_sessions_part() {
+    let mut log = TestLog::new(
+        "a_created_settings_or_exclude_file_replaced_by_another_is_kept_without_the_sessions_part",
+    );
+    for replaced in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let settings = home.join(".cursor/cli-config.json");
+        let plan = plan_merge(tmp.path(), &home, ".cursor/cli-config.json", true);
+        let mut delivered = deliver(&plan).unwrap();
+        let merged = fs::read(&settings).unwrap();
+
+        let (ws_plan, ws) = plan_root_case(&tmp.path().join("w"), RootCase::Workspace);
+        let exclude = ws.join(".git/info/exclude");
+        fs::remove_file(&exclude).unwrap();
+        let mut ws_delivered = deliver(&ws_plan).unwrap();
+        let block = fs::read(&exclude).unwrap();
+
+        if replaced {
+            replace_with_new_file(&settings, &merged);
+            replace_with_new_file(&exclude, &block);
+        }
+        let errors: Vec<_> =
+            delivered.teardown().into_iter().chain(ws_delivered.teardown()).collect();
+        log.record(&format!("replaced {replaced}: teardown errors"), &errors);
+        assert!(
+            errors.is_empty(),
+            "replaced {replaced} (log: {})",
+            log.path.display()
+        );
+        if replaced {
+            let kept: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+            assert_eq!(kept, serde_json::json!({}), "log: {}", log.path.display());
+            assert_eq!(
+                fs::read(&exclude).unwrap(),
+                b"",
+                "log: {}",
+                log.path.display()
+            );
+        } else {
+            assert!(
+                settings.symlink_metadata().is_err() && exclude.symlink_metadata().is_err(),
+                "the files delivery created are removed (log: {})",
+                log.path.display()
+            );
+        }
+    }
+}
+
+/// A settings file and an `info/exclude` that delivery created, delivered in
+/// `root`, for the tests of what teardown does once something else has
+/// taken their names.
+struct CreatedFiles {
+    settings_delivery: ah_agents::agent_config::delivery::DeliveredAgentConfig,
+    exclude_delivery: ah_agents::agent_config::delivery::DeliveredAgentConfig,
+    settings: PathBuf,
+    exclude: PathBuf,
+    /// The settings file as delivery wrote it.
+    merged: serde_json::Value,
+    /// `info/exclude` as delivery wrote it: the session's block only.
+    block: Vec<u8>,
+}
+
+fn deliver_created_files(root: &Path) -> CreatedFiles {
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let settings = home.join(".cursor/cli-config.json");
+    let plan = plan_merge(root, &home, ".cursor/cli-config.json", true);
+    let settings_delivery = deliver(&plan).unwrap();
+    let merged = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    let (ws_plan, ws) = plan_root_case(&root.join("w"), RootCase::Workspace);
+    let exclude = ws.join(".git/info/exclude");
+    fs::remove_file(&exclude).unwrap();
+    let exclude_delivery = deliver(&ws_plan).unwrap();
+    let block = fs::read(&exclude).unwrap();
+    CreatedFiles {
+        settings_delivery,
+        exclude_delivery,
+        settings,
+        exclude,
+        merged,
+        block,
+    }
+}
+
+impl CreatedFiles {
+    /// The settings file's values with another key beside the session's.
+    fn merged_with_another_key(&self) -> Vec<u8> {
+        let mut value = self.merged.clone();
+        value["other"] = serde_json::json!(1);
+        serde_json::to_vec_pretty(&value).unwrap()
+    }
+
+    /// `info/exclude` with another line after the session's block.
+    fn block_with_another_line(&self) -> Vec<u8> {
+        let mut bytes = self.block.clone();
+        bytes.extend_from_slice(b"# another session's line\n");
+        bytes
+    }
+
+    /// Tear both deliveries down; their errors.
+    fn teardown(&mut self) -> Vec<DeliveryError> {
+        let mut errors = self.settings_delivery.teardown();
+        errors.extend(self.exclude_delivery.teardown());
+        errors
+    }
+}
+
+/// SEC-899: a settings file and an `info/exclude` that delivery created,
+/// replaced by a symbolic link to a file outside, holding the session's part
+/// and more: teardown neither follows nor edits the link. The outside files
+/// keep their bytes, the links stay, and each is reported.
+#[test]
+fn teardown_leaves_a_created_file_replaced_by_a_symbolic_link_and_reports_it() {
+    let mut log =
+        TestLog::new("teardown_leaves_a_created_file_replaced_by_a_symbolic_link_and_reports_it");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut created = deliver_created_files(tmp.path());
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_settings = outside.join("settings.json");
+    let outside_exclude = outside.join("exclude");
+    fs::write(&outside_settings, created.merged_with_another_key()).unwrap();
+    fs::write(&outside_exclude, created.block_with_another_line()).unwrap();
+    let before = (
+        fs::read(&outside_settings).unwrap(),
+        fs::read(&outside_exclude).unwrap(),
+    );
+    for (name, target) in [
+        (&created.settings, &outside_settings),
+        (&created.exclude, &outside_exclude),
+    ] {
+        fs::remove_file(name).unwrap();
+        std::os::unix::fs::symlink(target, name).unwrap();
+    }
+
+    let errors = created.teardown();
+    log.record("teardown errors", &errors);
+    for name in [&created.settings, &created.exclude] {
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                DeliveryError::SymbolicLink { path } if path == name
+            )),
+            "{} is reported (log: {})",
+            name.display(),
+            log.path.display()
+        );
+        assert!(
+            fs::symlink_metadata(name).unwrap().file_type().is_symlink(),
+            "{} is still the link (log: {})",
+            name.display(),
+            log.path.display()
+        );
+    }
+    assert_eq!(
+        (
+            fs::read(&outside_settings).unwrap(),
+            fs::read(&outside_exclude).unwrap()
+        ),
+        before,
+        "the outside files are untouched (log: {})",
+        log.path.display()
+    );
+}
+
+/// SEC-899: a settings file and an `info/exclude` that delivery created,
+/// replaced by a directory: teardown leaves each directory and what is in
+/// it, and reports it as not a regular file.
+#[test]
+fn teardown_leaves_a_created_file_replaced_by_a_directory_and_reports_it() {
+    let mut log =
+        TestLog::new("teardown_leaves_a_created_file_replaced_by_a_directory_and_reports_it");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut created = deliver_created_files(tmp.path());
+    for name in [&created.settings, &created.exclude] {
+        fs::remove_file(name).unwrap();
+        fs::create_dir(name).unwrap();
+        fs::write(name.join("kept"), b"kept").unwrap();
+    }
+
+    let errors = created.teardown();
+    log.record("teardown errors", &errors);
+    for name in [&created.settings, &created.exclude] {
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                DeliveryError::NotRegularFile { path } if path == name
+            ) && error.to_string().contains("is not a regular file")),
+            "{} is reported (log: {})",
+            name.display(),
+            log.path.display()
+        );
+        assert_eq!(
+            fs::read(name.join("kept")).unwrap(),
+            b"kept",
+            "{} is left (log: {})",
+            name.display(),
+            log.path.display()
+        );
+    }
+}
+
+/// SEC-899: a settings file and an `info/exclude` that delivery created,
+/// replaced by a regular file of the user's that holds the session's part
+/// and more: teardown takes the session's part out, keeps the rest, and
+/// reports nothing.
+#[test]
+fn teardown_takes_the_sessions_part_out_of_a_users_replacement() {
+    let mut log = TestLog::new("teardown_takes_the_sessions_part_out_of_a_users_replacement");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut created = deliver_created_files(tmp.path());
+    replace_with_new_file(&created.settings, &created.merged_with_another_key());
+    replace_with_new_file(&created.exclude, &created.block_with_another_line());
+
+    let errors = created.teardown();
+    log.record("teardown errors", &errors);
+    assert!(errors.is_empty(), "log: {}", log.path.display());
+    let kept: serde_json::Value =
+        serde_json::from_slice(&fs::read(&created.settings).unwrap()).unwrap();
+    assert_eq!(
+        kept,
+        serde_json::json!({"other": 1}),
+        "log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        fs::read(&created.exclude).unwrap(),
+        b"# another session's line\n",
+        "log: {}",
+        log.path.display()
+    );
+}

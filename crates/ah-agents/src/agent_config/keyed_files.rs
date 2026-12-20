@@ -31,8 +31,10 @@
 //! itself, that is a link is refused and left where it is, and so is a home
 //! that is no longer the directory planned for. An existing file is read
 //! through a descriptor opened without following a link and replaced as a
-//! whole, keeping its permissions; one with more than one hard link is
-//! neither rewritten nor removed. A missing one is created exclusively.
+//! whole, keeping its read, write and execute bits ([`Dir::replace`]); one
+//! with more than one hard link, one that is not a regular file and one
+//! the current user does not own are neither rewritten nor removed. A
+//! missing one is created exclusively.
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -40,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::beneath::{Dir, ExistingFile, Root};
+use super::beneath::{Dir, ExistingFile, FileIdentity, Root};
 use super::delivery::{DeliveryError, io_error};
 
 /// The marker argument that hands a launcher the session's values for the
@@ -90,6 +92,10 @@ pub struct KeyedRestore {
     created_parents: Vec<Vec<String>>,
     /// Whether delivery created the file.
     created_file: bool,
+    /// The file's identity when delivery created it ([`FileIdentity::of`];
+    /// `None` when it did not create it, or its descriptor could not be
+    /// examined).
+    created_identity: Option<FileIdentity>,
 }
 
 /// Why `path` is not a safe place to merge into inside the managed home
@@ -346,6 +352,7 @@ impl KeyedFile {
             }
             originals.push((leaf.clone(), get(&document, &leaf).cloned()));
         }
+        let mut created_identity = None;
         if self.write {
             merge_over(&mut document, self.values.clone());
             let bytes = render_bytes(&self.path, &document, self.format)?;
@@ -357,6 +364,7 @@ impl KeyedFile {
                 // and the file itself exclusively, never through a link.
                 _ => {
                     let mut file = super::beneath::create_file(home, &self.path, created_dirs)?;
+                    created_identity = FileIdentity::of(&file, &self.path).ok();
                     file.write_all(&bytes).map_err(io_error(&self.path))?;
                 }
             }
@@ -369,6 +377,7 @@ impl KeyedFile {
             originals,
             created_parents,
             created_file: self.write && !existed,
+            created_identity,
         })
     }
 }
@@ -388,11 +397,15 @@ impl KeyedRestore {
     /// Put back each session key's value from before the session (or remove
     /// it), drop the tables only the session created once they are empty,
     /// and keep every other key. A file delivery created and nothing else
-    /// has written to is removed. The file is reached from the managed home
+    /// has written to is removed, while it is still the file delivery
+    /// created; one the agent replaced with a new file is kept, without the
+    /// session's values. The file is reached from the managed home
     /// as at delivery: a symbolic link on the way, or in the file's place,
     /// is refused and left, with whatever it points to, and so are a home
-    /// that is no longer the one delivery used and a file with more than one
-    /// hard link. The file is replaced as a whole, keeping its permissions.
+    /// that is no longer the one delivery used, something that is not a
+    /// regular file, a file with more than one hard link and a file the
+    /// current user does not own ([`Dir::read_for_rewrite`]). The file is replaced as a whole, keeping its read, write
+    /// and execute bits ([`Dir::replace`]).
     pub fn restore(&self) -> Result<(), DeliveryError> {
         let Some((dir, name)) = Dir::existing_parent_of(&self.home, &self.path)? else {
             return Ok(());
@@ -415,7 +428,15 @@ impl KeyedRestore {
             }
         }
         if self.created_file && document.as_object().is_some_and(Map::is_empty) {
-            return dir.remove_file(&name);
+            let removed = match self.created_identity {
+                Some(identity) => dir.remove_created_file(&name, identity),
+                None => dir.remove_file(&name),
+            };
+            match removed {
+                // Not the file delivery created: kept, and rewritten below.
+                Err(DeliveryError::NotDeliveredFile { .. }) => {}
+                other => return other,
+            }
         }
         let bytes = render_bytes(&self.path, &document, self.format)?;
         dir.replace(&name, &bytes, &existing.permissions)
