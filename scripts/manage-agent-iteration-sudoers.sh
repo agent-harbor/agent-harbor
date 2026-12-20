@@ -39,10 +39,13 @@
 # root:root, directories 0755, and the rule names that wrapper with exactly
 # one fixed argument each: `start`, `stop`, `restart`. The wrapper sets a fixed
 # root PATH, pins this worktree's socket, runtime and log paths and root's
-# state directory, and runs the copies with `--no-build`; sudo's env_reset
-# drops the caller's environment and the rule keeps none of it (no env_keep).
-# Daemon settings (AH_DAEMON_LOG_LEVEL, AGENTHARBORFS_FUSE_PASSTHROUGH, ...)
-# are read from the environment of `enable` and pinned in the wrapper.
+# state directory, and runs the copies with `--no-build` under `env -i`: they
+# get the variables the wrapper sets and the identity sudo sets (HOME, USER,
+# LOGNAME, SUDO_UID, SUDO_GID, SUDO_USER) and nothing else, whatever the
+# host's sudoers lets through (env_keep, `!env_reset`). The rule keeps no
+# variable either (no env_keep). Daemon settings (AH_DAEMON_LOG_LEVEL,
+# AGENTHARBORFS_FUSE_PASSTHROUGH, ...) are read from the environment of
+# `enable` and pinned in the wrapper.
 #
 # Before any root step, `enable` checks the drop-in it rendered with
 # scripts/check_sudoers_dropins.py and `visudo -cf` (ah_check_drop_in_text).
@@ -243,9 +246,14 @@ hostfs_root_ok() {
 }
 
 render_wrapper() {
-  local root_bash="$1" root_path="$2"
+  local root_bash="$1" root_path="$2" root_env="$3"
   local fuse_runtime_dir log_dir mount_point hostfs_root name
   local state_dir
+  # The variables the copies get (see the end of the wrapper): the wrapper's
+  # own, then the identity sudo sets.
+  local -a passed=(PATH CARGO_TARGET_DIR AGENTHARBORFS_FUSE_HOST_BIN AGENTHARBORFS_INTERPOSE_DAEMON_BIN
+    AH_ITERATION_SOCKET_PATH AH_ITERATION_STATE_DIR AGENTHARBORFS_FUSE_RUNTIME_DIR AH_FS_SNAPSHOTS_LOG_DIR
+    AGENTHARBORFS_FUSE_MOUNT_POINT AGENTHARBORFS_REPO_ROOT)
   fuse_runtime_dir="$("$DAEMONCTL" print-fuse-runtime-dir)"
   log_dir="$("$DAEMONCTL" print-log-dir)"
   mount_point="$("$DAEMONCTL" print-mount-point)"
@@ -275,8 +283,8 @@ render_wrapper() {
 #
 # The only command the worktree's ah-agent-iteration sudoers drop-in names.
 # Runs the root-owned copies next to it with a fixed PATH and the worktree's
-# paths pinned below; nothing is taken from the caller's environment, PATH or
-# working directory.
+# paths pinned below, under `env -i`: nothing is taken from the caller's
+# environment (but the identity sudo sets), PATH or working directory.
 set -euo pipefail
 umask 022
 cd /
@@ -284,6 +292,7 @@ EOF
   printf 'PATH=%q\nexport PATH\n' "$root_path"
   printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR"
   printf 'ROOT_BASH=%q\n' "$root_bash"
+  printf 'ROOT_ENV=%q\n' "$root_env"
   printf 'EXPECTED_SUDO_UID=%q\n' "$USER_UID"
   cat <<'EOF'
 if [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != "$EXPECTED_SUDO_UID" ]; then
@@ -301,21 +310,36 @@ EOF
   printf 'export AGENTHARBORFS_FUSE_MOUNT_POINT=%q\n' "$mount_point"
   if [ -n "$hostfs_root" ]; then
     printf 'export AGENTHARBORFS_FUSE_HOSTFS_ROOT=%q\n' "$hostfs_root"
+    passed+=(AGENTHARBORFS_FUSE_HOSTFS_ROOT)
   fi
   printf 'export AGENTHARBORFS_REPO_ROOT=%q\n' "$REPO_ROOT"
   for name in "${PINNED_SETTINGS[@]}"; do
     if [ -n "${!name:-}" ]; then
       printf 'export %s=%q\n' "$name" "${!name}"
+      passed+=("$name")
     fi
   done
+  passed+=(HOME USER LOGNAME SUDO_UID SUDO_GID SUDO_USER)
   cat <<'EOF'
+# The copies get the variables set above and the identity sudo set, and
+# nothing else: `env -i` drops whatever else reached this shell, such as a
+# variable the host's sudoers keeps (env_keep, `!env_reset`).
+RUN_ENV=()
+EOF
+  printf 'for name in %s; do
+' "${passed[*]}"
+  cat <<'EOF'
+  if [ -n "${!name+set}" ]; then
+    RUN_ENV+=("$name=${!name}")
+  fi
+done
 SCRIPTS="$INSTALL_DIR/scripts"
 case "$#:${1:-}" in
-1:start) exec "$ROOT_BASH" "$SCRIPTS/start-ah-fs-snapshots-daemon.sh" --no-build ;;
-1:stop) exec "$ROOT_BASH" "$SCRIPTS/stop-ah-fs-snapshots-daemon.sh" ;;
+1:start) exec "$ROOT_ENV" -i "${RUN_ENV[@]}" "$ROOT_BASH" "$SCRIPTS/start-ah-fs-snapshots-daemon.sh" --no-build ;;
+1:stop) exec "$ROOT_ENV" -i "${RUN_ENV[@]}" "$ROOT_BASH" "$SCRIPTS/stop-ah-fs-snapshots-daemon.sh" ;;
 1:restart)
-  "$ROOT_BASH" "$SCRIPTS/stop-ah-fs-snapshots-daemon.sh" || true
-  exec "$ROOT_BASH" "$SCRIPTS/start-ah-fs-snapshots-daemon.sh" --no-build
+  "$ROOT_ENV" -i "${RUN_ENV[@]}" "$ROOT_BASH" "$SCRIPTS/stop-ah-fs-snapshots-daemon.sh" || true
+  exec "$ROOT_ENV" -i "${RUN_ENV[@]}" "$ROOT_BASH" "$SCRIPTS/start-ah-fs-snapshots-daemon.sh" --no-build
   ;;
 *)
   echo "Usage: $0 {start|stop|restart}" >&2
@@ -326,16 +350,12 @@ EOF
 }
 
 enable() {
-  local root_bash root_path rel bin src loaded=0
+  local rel bin src loaded=0
   # The rule first: render it and check it before anything else happens.
   DROP_IN_TEXT="$(render_drop_in)" || exit 1
   ah_check_drop_in_text "$CHECKER" "$REPO_ROOT" "$DROP_IN_TEXT" || exit 1
 
-  root_bash="$(ah_resolve_root_tool bash)" || {
-    echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
-    exit 1
-  }
-  root_path="$(ah_root_path)"
+  ah_resolve_wrapper_tools || exit 1
 
   # What the install directory holds: "<destination>|<mode>|<source>".
   local -a entries=()
@@ -356,7 +376,7 @@ enable() {
     fi
   done
   # shellcheck disable=SC2034 # read as var:WRAPPER_TEXT by ah_install_root_owned_tree.
-  WRAPPER_TEXT="$(render_wrapper "$root_bash" "$root_path")"
+  WRAPPER_TEXT="$(render_wrapper "$AH_WRAPPER_BASH" "$AH_WRAPPER_PATH" "$AH_WRAPPER_ENV")"
   entries+=("ah-iteration-daemon|0755|var:WRAPPER_TEXT")
 
   # Replace any earlier install: drop-in out first, copies next, drop-in last.
@@ -415,11 +435,8 @@ render)
 render-wrapper)
   use_this_worktree
   use_this_user
-  ROOT_BASH="$(ah_resolve_root_tool bash)" || {
-    echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
-    exit 1
-  }
-  render_wrapper "$ROOT_BASH" "$(ah_root_path)"
+  ah_resolve_wrapper_tools || exit 1
+  render_wrapper "$AH_WRAPPER_BASH" "$AH_WRAPPER_PATH" "$AH_WRAPPER_ENV"
   ;;
 enable)
   use_this_worktree

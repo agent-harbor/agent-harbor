@@ -178,6 +178,19 @@ ah_resolve_root_tool() {
   printf '%s\n' "$found"
 }
 
+# Resolve what a generated wrapper runs, on the fixed root PATH: sets
+# AH_WRAPPER_BASH and AH_WRAPPER_ENV (absolute paths of a root-owned bash and
+# env, ah_resolve_root_tool) and AH_WRAPPER_PATH (ah_root_path). Fails, with a
+# message, when either tool is missing.
+# shellcheck disable=SC2034 # The installers that source this library read the three.
+ah_resolve_wrapper_tools() {
+  AH_WRAPPER_PATH="$(ah_root_path)"
+  if ! AH_WRAPPER_BASH="$(ah_resolve_root_tool bash)" || ! AH_WRAPPER_ENV="$(ah_resolve_root_tool env)"; then
+    echo "ERROR: no root-owned bash and env on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
+    return 1
+  fi
+}
+
 # Succeed when VALUE can be spliced into a sudoers line as a user name,
 # command path component or alias suffix without quoting: letters, digits,
 # dot, underscore and hyphen, not starting with a hyphen. Sudoers gives

@@ -27,6 +27,15 @@
 #    reported after `disable`, each with the command that removes it; a
 #    current drop-in is not, and once they are removed nothing is reported.
 #    Mutation: make ah_warn_stale_drop_ins return 0 before its loop.
+# 5. The wrappers `enable` installs run their root-owned copies with nothing
+#    from the caller's environment but the identity sudo sets: run with a
+#    planted AH_TEST_INJECTED and AGENTHARBORFS_FUSE_ALLOW_OTHER (as a host
+#    whose sudoers keeps the environment would pass them on), the start and
+#    stop scripts (for `start`, `stop` and `restart`) and the kprobe helper
+#    see neither, and see the wrapper's PATH and pinned paths.
+#    Mutation: drop `"$ROOT_ENV" -i "${RUN_ENV[@]}"` from the wrapper's
+#    `start` line (or `-i` from the BPF wrapper's exec); the planted variables
+#    then reach the script.
 #
 # Root steps go to a sudo stand-in (AH_TEST_SUDO_STUB) that records them and
 # runs them with the test's own privileges, with /etc/sudoers.d and the
@@ -269,4 +278,73 @@ AH_TEST_TARGET="$TMP_ROOT/no-target" run_installer "$REPO_ROOT" manage-agent-ite
 absent ah-agent-iteration-old-00000002 "case 3 (disable --all)"
 present zz-unrelated "case 3 (disable --all)"
 ! grep -q 'WARNING' "$OUT" || fail "case 4: a warning remains once every stale drop-in is removed: $(grep WARNING "$OUT" | head -2)"
-printf '%s\n' "case 3 (disable --all) ok" "case 4 ok" PASS >>"$LOG_FILE"
+printf '%s\n' "case 3 (disable --all) ok" "case 4 ok" >>"$LOG_FILE"
+
+# ── 5. the wrappers clear the environment ────────────────────────────────────
+# Stand-ins for the installed copies, in a directory standing in for the
+# install directory: each records its environment and arguments.
+STAGE="$TMP_ROOT/stage"
+mkdir -p "$STAGE/scripts"
+for copy in scripts/start-ah-fs-snapshots-daemon.sh scripts/stop-ah-fs-snapshots-daemon.sh ah-tracefs-kprobe.sh; do
+  name="$(basename "$copy" .sh)"
+  printf '#!/bin/sh\nenv >"%s/env.%s"\necho "$*" >"%s/args.%s"\n' "$STAGE" "$name" "$STAGE" "$name" >"$STAGE/$copy"
+done
+run_installer "$REPO_ROOT" manage-agent-iteration-sudoers.sh render-wrapper
+[ "$RC" -eq 0 ] || fail "case 5: render-wrapper failed (rc=$RC)"
+sed "s|^INSTALL_DIR=.*|INSTALL_DIR=$STAGE|" "$OUT" >"$STAGE/iteration-wrapper"
+WRAPPER_PATH="$(sed -n 's/^PATH=//p' "$OUT")"
+run_installer "$REPO_ROOT" manage-bpf-debug-sudoers.sh render-wrapper
+[ "$RC" -eq 0 ] || fail "case 5: the BPF installer's render-wrapper failed (rc=$RC)"
+sed "s|/usr/local/libexec/agent-harbor/bpf-debug-test-1a2b3c4d/ah-tracefs-kprobe.sh|$STAGE/ah-tracefs-kprobe.sh|" \
+  "$OUT" >"$STAGE/bpf-wrapper"
+grep -q "$STAGE/ah-tracefs-kprobe.sh" "$STAGE/bpf-wrapper" || fail "case 5: the BPF wrapper does not run the helper by its installed path"
+[ "$(id -u)" != "0" ] || chown -R 65534:65534 "$TMP_ROOT"
+USER_UID="$(as_user id -u)"
+
+# run_wrapper WRAPPER ARG...: run WRAPPER as sudo would leave it on a host that
+# passes the caller's environment on, with two planted variables.
+run_wrapper() {
+  local wrapper="$1"
+  shift
+  rm -f "$STAGE"/env.* "$STAGE"/args.*
+  set +e
+  as_user env -i PATH="$USER_PATH" HOME=/root USER=root LOGNAME=root \
+    SUDO_UID="$USER_UID" SUDO_GID="$USER_UID" SUDO_USER=dev \
+    AH_TEST_INJECTED=planted AGENTHARBORFS_FUSE_ALLOW_OTHER=1 \
+    timeout 60 bash "$STAGE/$wrapper" "$@" >>"$LOG_FILE" 2>&1
+  RC=$?
+  set -e
+  echo "--- $wrapper $* (rc=$RC)" >>"$LOG_FILE"
+}
+# clean_env NAME WHAT: the stand-in NAME ran, saw neither planted variable, and
+# saw the wrapper's PATH.
+clean_env() {
+  local env_file="$STAGE/env.$1"
+  [ -f "$env_file" ] || fail "case 5: $2 did not run $1"
+  ! grep -Eq '^(AH_TEST_INJECTED|AGENTHARBORFS_FUSE_ALLOW_OTHER)=' "$env_file" ||
+    fail "case 5: $2 passed the caller's variables on to $1: $(grep -E '^(AH_TEST_INJECTED|AGENTHARBORFS_FUSE_ALLOW_OTHER)=' "$env_file" | tr '\n' ' ')"
+  grep -qxF "PATH=$WRAPPER_PATH" "$env_file" || fail "case 5: $2 ran $1 with another PATH: $(grep '^PATH=' "$env_file")"
+}
+for action in start stop restart; do
+  run_wrapper iteration-wrapper "$action"
+  [ "$RC" -eq 0 ] || fail "case 5: the iteration wrapper's $action failed (rc=$RC)"
+  case "$action" in
+  start | restart)
+    clean_env start-ah-fs-snapshots-daemon "the iteration wrapper's $action"
+    grep -qx -- '--no-build' "$STAGE/args.start-ah-fs-snapshots-daemon" || fail "case 5: start ran without --no-build"
+    grep -qx 'AH_ITERATION_SOCKET_PATH=/run/user/1000/agentharborfsd/test-1a2b3c4d/ah-fs-snapshots-daemon' \
+      "$STAGE/env.start-ah-fs-snapshots-daemon" || fail "case 5: start did not get the pinned socket path"
+    grep -qx "SUDO_UID=$USER_UID" "$STAGE/env.start-ah-fs-snapshots-daemon" || fail "case 5: start did not get SUDO_UID"
+    ;;
+  esac
+  case "$action" in
+  stop | restart) clean_env stop-ah-fs-snapshots-daemon "the iteration wrapper's $action" ;;
+  esac
+done
+run_wrapper bpf-wrapper list
+[ "$RC" -eq 0 ] || fail "case 5: the BPF wrapper failed (rc=$RC)"
+clean_env ah-tracefs-kprobe "the BPF wrapper"
+[ "$(cat "$STAGE/args.ah-tracefs-kprobe")" = list ] || fail "case 5: the BPF wrapper passed other arguments: $(cat "$STAGE/args.ah-tracefs-kprobe")"
+echo "case 5 ok" >>"$LOG_FILE"
+
+echo PASS >>"$LOG_FILE"
