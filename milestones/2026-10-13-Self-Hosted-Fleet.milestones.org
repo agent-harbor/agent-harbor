@@ -1657,6 +1657,13 @@
    pin bump infra#2195). Closing 39030 is a separate step that needs the
    operator's approval.
 
+   The open deliverables below (the infra pin and host row, the re-mint,
+   trust in the development root, the HTTPS rollout, and binding the hub to
+   loopback) are carried out by the operator's fleet deployment plan for hub
+   high availability, which is owned outside this milestone file. This file
+   records their outcome once each is verified; the boxes stay open until
+   then.
+
 *** Deliverables
     - [X] Policy: metacraft-dev-guidelines =policies/environment-domains-and-dev-certificates.md= § 2.1 and § 4 admit home-network host leaves (974bbe4).
     - [X] Minting tool: devops-modules host rows with IP SANs, exact SAN verification (metacraft-labs/devops-modules#806, merged 2026-11-05).
