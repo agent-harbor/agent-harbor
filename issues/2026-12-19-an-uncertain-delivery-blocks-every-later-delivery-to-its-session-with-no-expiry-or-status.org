@@ -1,0 +1,145 @@
+#+TITLE: An uncertain delivery operation blocks every later delivery to its session, with no settle, expiry or status surface
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: the fleet hub, 2026-12-19 20:18 EET; code read at agent-harbor =agents= @ 91f31e9068ef
+  :area: =crates/ah-rest-server/src/session_delivery.rs= (live delivery order, =map_session_delivery_error=), =crates/ah-local-db/src/session_delivery_operations.rs= (=reconcile=), =crates/ah-rest-server/src/handlers/sessions.rs= (=reconcile_session_delivery=), =specs/Session-Lifecycle.md= § Unified Delivery, =specs/REST-Service/API.md= (=deliveryState=, =stopReason=)
+  :kind: liveness
+  :severity: high
+  :END:
+
+* Observed
+
+  Two notes to one session on the fleet hub were refused, one after the
+  other, with:
+
+  #+begin_example
+  Error: Conflict: session routing changed before message delivery: delivery operation landing.bounced.<id> is blocked by uncertain earlier operation d930abfb-860d-4fa4-a1cf-88c04f36875a (HTTP 409)
+  #+end_example
+
+  Both were land-queue bounce notices, so the session never learned of two
+  bounces of its branch. Nothing told its owner that the session was
+  blocked, or why.
+
+  What the code does today:
+
+  1. *An uncertain head blocks the queue for good.* =deliver= lets only the
+     oldest unresolved operation of a session through. When that head is
+     =uncertain=, every later delivery is rejected before transport with
+     "delivery operation X is blocked by uncertain earlier operation Y"
+     (=session_delivery.rs=, the live delivery order loop). Nothing moves an
+     operation out of =uncertain= by itself: no lease, deadline or
+     recorder evidence settles it, and no expiry exists.
+  2. *The settle path is hidden.* =POST /api/v1/sessions/{id}/delivery-operations/{operation_id}/reconcile=
+     exists (=reconcile_session_delivery=, registered in the OpenAPI
+     document), takes evidence and a delivered / not-delivered outcome, and
+     is the only way out of =uncertain=. =specs/REST-Service/API.md= does not
+     list it. No =ah= command calls it, and nothing tells a refused caller
+     that it exists.
+  3. *Nothing lists a blocked session.* =GET /api/v1/sessions/{id}/delivery-operations/{operation_id}=
+     (=ah session delivery=) reads one operation whose id the caller already
+     knows. No endpoint or command lists a session's =uncertain=
+     operations, and no session or hub status shows that a session's
+     deliveries are blocked, by which operation, or since when. For the
+     operation above, the read answered 404 under each hub session the
+     window's handles resolve to, so it could not be confirmed read-only
+     whether it is still blocking.
+  4. *The 409 names the wrong cause.* =map_session_delivery_error= prefixes
+     every =NotRunning= error with "session routing changed before message
+     delivery". An uncertain head is one of those errors, so the refusal
+     says routing changed even when it did not. It does not say what would
+     unblock the session.
+
+* Reproduction (likely trigger, from the fleet's report)
+
+  One terminal window held two Agent Harbor sessions bound to it, under the
+  handles =<window>= and =questions@<window>=. The hub lists the =<window>=
+  handle against two sessions: a running one and a stopped one marked
+  =superseded=, because the operator's launcher had relaunched the first
+  session in place. The suspected sequence:
+
+  1. A delivery addressed by the window-level handle resolves to one of the
+     sessions and goes in flight to its recorder.
+  2. That session's recorder goes away while the delivery is in flight (here
+     the session was replaced by a relaunch bound to the same window), so
+     the operation it held is never answered.
+  3. The operation becomes =uncertain= (the hold bound passes with no
+     answer), and every later delivery to that queue is refused as above.
+
+  Not yet reproduced deliberately; the second test below is the
+  reproduction.
+
+* Expected
+
+  =specs/Session-Lifecycle.md= § Unified Delivery says an ambiguous delivery
+  "stays =uncertain= until it is reconciled", and =specs/REST-Service/API.md=
+  says =delivery_uncertain= "awaits reconciliation". Neither says who
+  reconciles, when, or how a caller learns that it must: *not specified.
+  Proposed:*
+
+  1. *Settle or expire.* An =uncertain= operation is settled from evidence
+     when evidence exists (the recorder's kept answer for that operation id,
+     its session transcript, or a recorder known to be gone, which proves
+     the message was never typed by it), and otherwise expires after a
+     stated bound. After either, later deliveries to the session proceed.
+     The bound and what an expiry records (=reconciled= with outcome
+     =not_delivered= or =unknown=) are the spec's to state.
+  2. *A status surface.* The session's status (=ah session show=, the hub's
+     session list) shows that deliveries are blocked, with the blocking
+     operation id and its age. A command lists a session's =uncertain=
+     operations, and the session's owner can settle one explicitly
+     (delivered / not delivered, with evidence) or abandon it, through the
+     reconcile endpoint, which the API spec then documents.
+  3. *A 409 that says what unblocks it.* The refusal names the blocking
+     operation, says it is uncertain rather than that routing changed, and
+     names the command or endpoint that settles it, or when it expires.
+
+* Tests that would show the fix
+
+  - =an_uncertain_head_blocks_later_deliveries_only_until_its_bound=: a stand-in
+    recorder takes one delivery and never answers. The operation becomes
+    =uncertain=. A later delivery to the same session is refused before the
+    bound, and the refusal names the blocking operation and how it is
+    settled. After the bound, the later delivery proceeds and the first
+    operation reads as settled with its outcome. A mutant with no expiry
+    fails at the second delivery.
+  - =a_session_replaced_during_an_in_flight_delivery_does_not_block_its_window=:
+    two sessions are bound to one window, under =<window>= and
+    =questions@<window>=. A delivery addressed by =<window>= is in flight when
+    that session's recorder goes away and a new session is bound to the same
+    handle in its place. Later deliveries by either handle are either
+    delivered or refused with the settle path named, and are delivered once
+    the operation is settled or expired; none is refused indefinitely.
+  - The existing test
+    =a_later_prompt_behind_an_abandoned_in_flight_one_is_refused_once_its_lease_expires=
+    (=session_delivery.rs=, its unit tests) locks in today's behaviour: the
+    later prompt is refused as blocked by the recovered =uncertain= head. It
+    must change with the fix, to assert the refusal names the settle path and
+    that the later prompt is delivered after settlement or expiry.
+  - The status surface: while blocked, =ah session show= and the hub's
+    session list name the blocking operation and its age; after settlement
+    they no longer do.
+
+* Related
+
+  - =issues/2026-12-08-a-prompt-typed-at-the-boundary-blocks-the-next-prompt-loses-its-acknowledgement-and-stays-in-the-composer-when-not-delivered.org=,
+    item 2: a dropped recorder acknowledgement is one way an operation
+    becomes =uncertain=. This issue is about what happens after.
+  - =specs/CLI/session.md= § =ah session notify=: notices sent through the
+    notification queue avoid the delivery lock for this reason, but prompts
+    and the land queue's bounce notices still go through it.
+  - Client side: the fleet's send helper fails on a hub 409 instead of
+    falling back to its terminal route; that is tracked with the helper.
+
+* Evidence
+
+  - The refusal text above, from the fleet's report of 2026-12-19.
+  - Code read at =agents= @ 91f31e9068ef: =session_delivery.rs= (the
+    =head.state == SessionDeliveryState::Uncertain= rejection and
+    =map_session_delivery_error=), =session_delivery_operations.rs=
+    (=reconcile= is the only transition out of =uncertain=), =handlers/sessions.rs=
+    (=reconcile_session_delivery=), =server.rs= (its route).
+  - =git grep reconcile specs/REST-Service/API.md specs/CLI/session.md=
+    finds no reconcile endpoint or command.
