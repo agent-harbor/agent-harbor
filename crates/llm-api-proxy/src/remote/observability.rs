@@ -1759,7 +1759,12 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         "When the proxy CA certificate expires, Unix seconds.",
         status.ca.not_after.timestamp() as f64,
     );
-    text.finish()
+    let mut out = text.finish();
+    // The proxy's build, as every Agent Harbor component that serves metrics
+    // reports it (`ah_build_info{component, version}`): outside the
+    // `ah_llm_proxy_` prefix, so one query covers every component.
+    out.push_str(&ah_domain_types::build_info_exposition("llm-proxy"));
+    out
 }
 
 #[cfg(test)]
@@ -1950,6 +1955,21 @@ mod tests {
             loss: super::super::loss_metrics::LossStatus::default(),
             selection: SelectionSnapshot::default(),
         }
+    }
+
+    #[test]
+    fn the_exposition_carries_the_proxy_build() {
+        let text = render_metrics(&status());
+        let sample = format!(
+            "ah_build_info{{component=\"llm-proxy\",version=\"{}\"}} 1",
+            ah_domain_types::build_info_version()
+        );
+        assert_eq!(
+            text.lines().filter(|line| *line == sample).count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("# TYPE ah_build_info gauge\n"), "{text}");
     }
 
     #[test]

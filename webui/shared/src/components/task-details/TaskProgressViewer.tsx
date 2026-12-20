@@ -69,6 +69,8 @@ export interface TaskProgressViewerProps {
   onCopyBranch?: () => void;
   /** The last copy's outcome, for the button's feedback. */
   branchCopy?: 'idle' | 'copied' | 'failed';
+  /** Optional `/replay/canvas?...` link launching multi-session Infinite-Canvas Replay (ICSR-AREQ10). */
+  replayInCanvasHref?: string | undefined;
 }
 
 // =============================================================================
@@ -264,6 +266,15 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
               state={props.branchCopy ?? 'idle'}
             />
           )}
+        </Show>
+        <Show when={props.replayInCanvasHref && props.sessions.length > 0}>
+          <a
+            href={props.replayInCanvasHref!}
+            class="ms-auto flex-none rounded border border-bdr-subtle px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-surface-hover"
+            data-testid="replay-in-canvas-link"
+          >
+            {format(t`Replay in Canvas`)}
+          </a>
         </Show>
       </div>
       {content()}

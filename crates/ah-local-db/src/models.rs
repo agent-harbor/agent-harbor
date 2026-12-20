@@ -1081,11 +1081,21 @@ pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", 
 /// transaction as its status, so a route never outlives its session
 /// (`specs/Durable-Execution-State-and-HA.md` § 4, "Route rows name a
 /// session's executor").
+///
+/// Only a hub that keeps route rows in the session's own database does this
+/// (`keeps_hub_routes`, [`SessionStore::keeps_hub_routes`]): the daemon's
+/// SQLite file or a single-owner PostgreSQL hub. A hosted database has no
+/// route rows and the request login holds no privilege on them (SEC-890), so
+/// there it does nothing.
 async fn forget_route_when_ended(
     conn: &mut sqlx::AnyConnection,
     session_id: &str,
     status: &str,
+    keeps_hub_routes: bool,
 ) -> crate::Result<()> {
+    if !keeps_hub_routes {
+        return Ok(());
+    }
     let ended = crate::task_operations::TERMINAL_SESSION_STATUSES
         .split(',')
         .any(|quoted| quoted.trim().trim_matches('\'') == status);
@@ -2135,6 +2145,26 @@ impl SessionStore {
         }
     }
 
+    /// Whether this store's database keeps the hub's executor route rows
+    /// (`executor_session_routes`), so that a session's end deletes its row.
+    ///
+    /// Every store keeps them except one built [`Self::for_database`] on a
+    /// PostgreSQL database that is not a single-owner hub's
+    /// ([`crate::Database::is_single_owner_postgres`]): a hosted database,
+    /// where multi-replica mode never runs and the request login holds no
+    /// privilege on the route rows (SEC-890). A store built [`Self::new`] on a
+    /// bare pool keeps them: the single-owner hub's replicas build their
+    /// stores that way on its PostgreSQL pool.
+    pub fn keeps_hub_routes(&self) -> bool {
+        match self.database.as_ref() {
+            Some(database) => {
+                database.backend() != crate::DatabaseBackend::Postgres
+                    || database.is_single_owner_postgres()
+            }
+            None => true,
+        }
+    }
+
     /// Refine this store to an active team sub-scope (Org-Team OT4).
     pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
         self.team = team;
@@ -3057,7 +3087,7 @@ impl SessionStore {
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
-        forget_route_when_ended(tx.as_mut(), session_id, status).await?;
+        forget_route_when_ended(tx.as_mut(), session_id, status, self.keeps_hub_routes()).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3098,7 +3128,8 @@ impl SessionStore {
         // owner that runs it.
         if moved {
             self.record_live_owner_on(tx.as_mut(), session_id, status).await?;
-            forget_route_when_ended(tx.as_mut(), session_id, status).await?;
+            forget_route_when_ended(tx.as_mut(), session_id, status, self.keeps_hub_routes())
+                .await?;
         }
         tx.commit().await?;
         Ok(moved)

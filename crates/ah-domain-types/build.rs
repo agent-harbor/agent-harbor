@@ -8,7 +8,9 @@
 //! `AH_BUILD_CHANNEL` is `release` or `dev`; unset means `dev`, and any other
 //! value fails the build. A `dev` build's checkout id is derived from
 //! `AH_BUILD_CHECKOUT_REVISION` when a Nix derivation sets it, else from the
-//! canonical path of the Cargo workspace root. The rules live in
+//! canonical path of the Cargo workspace root. `AH_BUILD_SOURCE_REVISION`,
+//! when a Nix derivation sets it, is the commit the `ah_build_info` version
+//! names. The rules live in
 //! `src/build_channel/inputs.rs`, which the library compiles and tests too.
 //!
 //! The script reads no git state, so a commit or checkout does not rerun it;
@@ -30,6 +32,10 @@ fn main() {
         "cargo:rerun-if-env-changed={}",
         inputs::CHECKOUT_REVISION_VARIABLE
     );
+    println!(
+        "cargo:rerun-if-env-changed={}",
+        inputs::SOURCE_REVISION_VARIABLE
+    );
 
     let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
         eprintln!("error: CARGO_MANIFEST_DIR is not set; run this build script through Cargo");
@@ -40,8 +46,11 @@ fn main() {
         std::env::var_os(inputs::CHECKOUT_REVISION_VARIABLE).as_deref(),
         &PathBuf::from(manifest_dir),
     );
-    match resolved {
-        Ok(resolved) => {
+    let source_revision = inputs::parse_source_revision(
+        std::env::var_os(inputs::SOURCE_REVISION_VARIABLE).as_deref(),
+    );
+    match resolved.and_then(|resolved| Ok((resolved, source_revision?))) {
+        Ok((resolved, source_revision)) => {
             println!(
                 "cargo:rustc-env={}={}",
                 inputs::RESOLVED_CHANNEL_VARIABLE,
@@ -51,6 +60,11 @@ fn main() {
                 "cargo:rustc-env={}={}",
                 inputs::RESOLVED_CHECKOUT_ID_VARIABLE,
                 resolved.checkout_id.as_deref().unwrap_or("")
+            );
+            println!(
+                "cargo:rustc-env={}={}",
+                inputs::RESOLVED_SOURCE_REVISION_VARIABLE,
+                source_revision.as_deref().unwrap_or("")
             );
         }
         Err(error) => {

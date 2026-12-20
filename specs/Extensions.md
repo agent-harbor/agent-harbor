@@ -2302,11 +2302,11 @@ with its before- and after-values, the self-test result) is kept like any sessio
 
 A setup plan is a list of **typed operations**, each one change with its target and new value:
 
-| Operation           | Target                                                                    | Value               | Reverted by                                                   |
-| ------------------- | ------------------------------------------------------------------------- | ------------------- | ------------------------------------------------------------- |
-| `config_key`        | a configuration key and its scope (`tenant`, `team`, `workspace`, `repo`) | the TOML value      | writing the before-value back, or removing the key it created |
-| `execution_profile` | `ext:<extension>/<id>`                                                    | the profile's table | removing the profile, or restoring the one it replaced        |
-| `state_file`        | a path relative to the Extension's state directory                        | the file's contents | restoring the file, or deleting the one it created            |
+| Operation           | Target                                                                 | Value               | Reverted by                                        |
+| ------------------- | ---------------------------------------------------------------------- | ------------------- | -------------------------------------------------- |
+| `config_key`        | a configuration key and its scope (`org`, `team`, `workspace`, `repo`) | the TOML value      | removing the key from the setup's fragment         |
+| `execution_profile` | `ext:<extension>/<id>`                                                 | the profile's table | removing the profile from the setup's fragment     |
+| `state_file`        | a path relative to the Extension's state directory                     | the file's contents | restoring the file, or deleting the one it created |
 
 Bindings and credential references are not operations yet: a plan that names one is refused
 when it is submitted, and setup asks for them in its report instead.
@@ -2332,6 +2332,50 @@ when it is submitted, and setup asks for them in its report instead.
   times, or why it was left) is kept with the setup session's record.
 
 _Approved 2026-12-16 by ZK (VA-I4 setup plan and operations, with the failure rule)._
+
+**Where the operations write.** A setup writes only its own resources, so that reverting it
+never touches what the user or another subsystem set:
+
+- **The setup's fragment.** `config_key` and `execution_profile` operations write the setup's
+  own named fragment, `extension-setup:<extension>`
+  ([Configuration.md § Named fragments](Configuration.md#named-fragments)): a `config_key` at
+  its scope, an `execution_profile` as `execution-profiles."ext:<extension>/<id>"` at the `org`
+  scope. No other fragment is written, the user's own included. Fragments in a layer own
+  disjoint keys, so an operation whose key another fragment at that scope already holds fails
+  when it is applied (the failure rule above), and setup asks for that change in its report.
+- **Before- and after-values.** For a fragment key, the before-value recorded is the key's value
+  in that scope's assembled layer before the write. Reverting removes the key from the setup's
+  fragment, so whatever the lower layers set shows again. The compare-and-swap compares the
+  setup fragment's own value with the after-value: an edit the user made in the setup's
+  fragment leaves the operation in place and listed, and a value the user set elsewhere is not
+  the setup's and is never written. For a `state_file`, the before-value is the file's earlier
+  contents, or that it was absent.
+- **Who decides a plan.** A `setup_plan` step is in the `org.change` request category
+  ([APR-AREQ10](Interactive-Login-Requests.md#apr-areq10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved)),
+  because a plan changes the organization's configuration: it is decided by a person who holds
+  `org.change`, never by the setup agent, and it is never covered by a standing grant.
+
+_Approved 2026-12-17 by ZK (VA-I4 targets and approval category)._
+
+**The state directory** is `<state>/extensions/<extension>/`, where `<state>` is the hub's state
+root: the directory that holds its `state.db`, which is `$AH_HOME` when that is set and otherwise
+the build channel's state root
+([Local-State-Channels.md § State roots](Local-State-Channels.md#state-roots),
+[§ Explicit overrides](Local-State-Channels.md#explicit-overrides)). It is never under the
+configuration directory, which an administrator may make read-only, manage centrally or put on a
+network share: moving the configuration file never moves the data directories
+([Configuration.md § Choosing the user configuration location](Configuration.md#choosing-the-user-configuration-location-user-config-location)). The
+directory has no key or variable of its own: it moves with the state root, so a hub whose service
+manager supplies a state directory (a systemd unit's `StateDirectory=`, given to the hub as
+`AH_HOME` or `XDG_STATE_HOME`) keeps Extension state there too. A `state_file` path is relative to
+it and never leaves it. Each write is atomic: the contents go to a temporary file in the same
+directory, which is then renamed over the target, so a reader sees the old file or the new one,
+never part of either. A state directory that cannot be created or written fails the operation
+under the failure rule above. Setup runs on a local or single-organization hub; a multi-tenant
+hub does not offer it yet and answers its setup routes as not found, and its uninstall reverts no
+setup.
+
+_Approved 2026-12-17 by ZK (VA-I4 state directory)._
 
 #### Conditions from the approval and site-pack lanes
 

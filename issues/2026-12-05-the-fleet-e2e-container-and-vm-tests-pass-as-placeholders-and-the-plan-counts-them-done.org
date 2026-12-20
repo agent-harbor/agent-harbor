@@ -1,0 +1,88 @@
+#+TITLE: The fleet E2E container and VM tests pass as placeholders, and the plan counts them done
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 3cd4e6d3dbd3
+  :area: tests/fleet-e2e/tests/full_e2e_scenarios_tests.rs, tests/fleet-e2e/src/orchestrator.rs, milestones/Multi-OS-Testing.status.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign batch r26d001 (2026-12-05), cluster cov-agent-harbor-misc-part-3
+  :END:
+
+* Observed
+
+  The orchestrator refuses container and VM mode ("Container mode not yet
+  implemented", "VM mode not yet implemented"), and the two gated tests
+  that are meant to run the full flow in those modes return early and pass
+  when it does ("Test passes as placeholder"). With
+  =AH_FLEET_E2E_TESTS=1 AH_FLEET_VM_E2E_TESTS=1= set, the VM test therefore
+  reports success without starting a VM. Mock mode's Mutagen isolation is a
+  stub (=isolation.rs=, "Stub for Mutagen project isolation"), although the
+  design says "Mutagen sync still runs (local-to-local in mock mode)".
+
+  =milestones/Multi-OS-Testing.status.md= M13.4 was marked ✅ and checked
+  off "E2E test: full flow with container executors (gated)" and "E2E
+  test: full flow with real VMs (gated)" (commit =c106542bbfd3= unchecks
+  them and marks M13.4 🚧). M5H's "full orchestration across 2 real VMs
+  (Linux + macOS)" is unchecked. So nothing certifies cross-OS fleet
+  execution.
+
+* Expected
+
+  =tests/fleet-e2e/Fleet-E2E-Test-Design.md= § Test Philosophy (commit
+  =447d352311c6=): a passing container run shows real =sshd=, Mutagen and
+  networking between Linux hosts, and VM mode is "the only mode whose
+  result counts as multi-OS evidence". § What We Mock: in mock mode
+  "Mutagen sync still runs (local-to-local in mock mode)".
+  Not specified for the placeholder tests themselves. Proposed: a gated
+  test that was enabled and cannot run its mode fails.
+
+* Evidence
+
+  Demonstrated by search at =origin/agents= =3cd4e6d3dbd3=; nothing was run.
+
+  #+begin_example
+  $ git grep -n "not yet implemented" origin/agents -- tests/fleet-e2e/src/orchestrator.rs
+  origin/agents:tests/fleet-e2e/src/orchestrator.rs:251:            "Container mode not yet implemented. Use mock mode or set AH_CONTAINER_TESTS=1 with container harness."
+  origin/agents:tests/fleet-e2e/src/orchestrator.rs:259:            "VM mode not yet implemented. Use mock mode or set AH_FLEET_VM_E2E_TESTS=1 with VM harness."
+  $ git grep -n "Test passes as placeholder" origin/agents -- tests/fleet-e2e/tests/
+  origin/agents:tests/fleet-e2e/tests/full_e2e_scenarios_tests.rs:566:        // Container mode not yet implemented. Test passes as placeholder.
+  origin/agents:tests/fleet-e2e/tests/full_e2e_scenarios_tests.rs:604:        // VM mode not yet implemented. Test passes as placeholder.
+  $ git grep -n "E2E test: full flow with" origin/agents -- milestones/Multi-OS-Testing.status.md
+  origin/agents:milestones/Multi-OS-Testing.status.md:1149:  - [x] E2E test: full flow with container executors (gated)
+  origin/agents:milestones/Multi-OS-Testing.status.md:1150:  - [x] E2E test: full flow with real VMs (gated)
+  $ git grep -n "Stub for Mutagen" origin/agents -- tests/fleet-e2e/src/isolation.rs
+  origin/agents:tests/fleet-e2e/src/isolation.rs:228:/// Stub for Mutagen project isolation.
+  #+end_example
+
+  The finding came from a reading of the design (snapshot
+  =41a48179e23e=), which presented the suite as multi-OS validation; an
+  independent checker found the implementation and the plan further
+  behind. The design now states what each mode shows (=447d352311c6=).
+
+  Searched =issues/= (=git grep -il= for =fleet-e2e=, =Fleet-E2E=,
+  =placeholder= with =fleet=): the one hit,
+  =2026-11-30-run-everywhere-reports-a-host-lost-mid-command-…=, is a
+  different defect.
+
+* Suggested direction
+
+  Make the two gated tests fail when their mode is unavailable (they are
+  opt-in, so a run that asked for VMs and got none is a failure), and
+  implement the modes and the local-to-local Mutagen run of mock mode, as
+  M13 plans.
+
+* Related
+
+  - =milestones/Multi-OS-Testing.status.md= M5H (real 2-VM E2E) and M13.4.
+
+* Confirmation
+
+  Demonstrated by the search above. The regression check the fix owes:
+  with =AH_FLEET_E2E_TESTS=1 AH_FLEET_VM_E2E_TESTS=1= and no VM harness,
+  =cargo nextest run -p fleet-e2e test_e2e_full_flow_real_vms= fails with
+  the orchestrator's "VM mode not yet implemented" error (today it
+  passes); the same for the container test. Control: the mock happy-path
+  test passes with only =AH_FLEET_E2E_TESTS=1=.

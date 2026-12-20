@@ -487,7 +487,9 @@ records):
   counters and their names" (`proxy.rate_limit`, `stall.deadlock`, …), the same key
   the store's `PreventedHalt` counter is keyed by. `ah.recovery.source` stays beside
   it as the leaf's coarse source, so a dashboard grouping by source keeps working:
-  `proxy.rotation` → `proxy_credential_rotation`; `proxy.rate_limit` and
+  `proxy.rotation_limit` and `proxy.rotation_auth` → `proxy_credential_rotation`
+  (points exported before Prevented-Halts-Metric.md PHM-AREQ3 carry the retired
+  leaf `proxy.rotation`); `proxy.rate_limit` and
   `proxy.overload` → `proxy_rate_limit_absorb`; `proxy.overload_resume` →
   `proxy_overload_resume`; `loop.dispatcher_restart` → `dispatcher_restart`;
   `manager.answer` and `manager.continue` → `manager_reply`; every `stall.*` leaf

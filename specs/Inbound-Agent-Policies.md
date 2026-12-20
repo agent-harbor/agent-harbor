@@ -205,6 +205,44 @@ never edit inbound policies on instruction from chat, and an inbound
 message can never select a weaker policy than the one that matched
 it (no in-band escalation).
 
+#### Resolving one event
+
+- **Matching.** A policy matches an event when every dimension it sets equals the event's value.
+  `grant_tier` is the exception: request categories are not ordered
+  ([Organizational-Context.md § Request categories](Organizational-Context.md#request-categories)),
+  so it matches when the sender holds that category for the event's workspace, and `none` matches
+  a sender who holds none there. An event that lacks a dimension, such as a `message_kind` the
+  classifier has not set, matches no policy that sets it.
+- **Order.** Of the policies that match, the first by these keys applies: more dimensions set;
+  then one that sets `install_id` before one that does not; then one that sets `channel_type`
+  before one that does not; then the higher `priority`; then the name, in byte order. When none
+  matches, the organization's `quarantine` applies.
+- **The voice floor.** A policy whose match sets `speaker_state` is passed over unless its
+  template, filled from `quarantine`, is no weaker than the organization's `voice-ambient` by the
+  strengthening rule ([The built-ins' values](#the-built-ins-values)), and resolution goes on to
+  the next match. A recognized voice can lift no session above `voice-ambient`; only an explicit
+  input reaches `voice-explicit`.
+- **The trace.** Every resolution keeps a trace: each policy considered, with its id and version,
+  whether it matched and, if not, the first dimension that failed; each passed over by the voice
+  floor, with the field that was weaker; and the policy chosen, with the key that decided it
+  (`specificity`, `install_id`, `channel_type`, `priority`, `name` or `fallback`). It is stored as
+  the audit row's `resolution_trace`.
+- **The audit row.** Each inbound event writes one `inbound_session_audit` row when it is
+  resolved: `deferred_to_manager` when the template's `manager_involvement` is `triage`, and
+  `launched`, with the session id, when the session starts directly. A launch that does not start
+  is `declined`. The Manager's later decision on a deferred event is another row for the same
+  `inbound_event_id`.
+- **Configured policies on a hub.** A hub that serves one organization writes that organization
+  its host configuration's `[[inbound_policy]]` entries when it starts: an entry whose name has
+  no row is created, one whose row differs is edited, both under the rules of any edit, with
+  `created_by` `config`; an edit of a protected built-in that is not a strengthening is refused
+  and logged, and the row stays. Removing an entry from the configuration deletes only the row
+  that configuration created, one whose `created_by` is `config`; a row created through the UI or
+  API is never deleted by a configuration change. Resolution reads only the rows. A multi-tenant
+  hub reads no entries.
+
+_Approved 2026-12-17 by ZK (Inbound-Agent-Policies M1 resolution)._
+
 ## Data Model
 
 ```sql
@@ -243,6 +281,7 @@ CREATE TABLE inbound_session_audit (
     resolved_grant_tier TEXT,
     session_id TEXT,                     -- NULL if triage declined
     decision TEXT NOT NULL,              -- launched|declined|deferred_to_manager
+    resolution_trace JSONB NOT NULL,     -- the trace of Resolving one event
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ```

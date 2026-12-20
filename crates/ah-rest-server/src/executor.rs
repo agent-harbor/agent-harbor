@@ -2748,6 +2748,10 @@ pub struct TaskExecutor {
     /// 2026-12-06, requirement 2). Set by the per-user daemon
     /// ([`Self::with_daemon_task_manager_socket`]); `None` elsewhere.
     daemon_task_manager_socket: Option<PathBuf>,
+    /// The runners' heartbeats held in memory (RA-M12, §3.3 rule 3): the
+    /// daemon's one ledger, which its recording aggregator also uses, so both
+    /// sockets gate a beat alike.
+    runner_beats: Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -3419,6 +3423,9 @@ impl TaskExecutor {
             runner_supervision: Default::default(),
             runner_units: false,
             daemon_task_manager_socket: None,
+            runner_beats: Arc::new(ah_session_supervision::runner_beats::RunnerBeatLedger::new(
+                std::time::Instant::now(),
+            )),
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
@@ -3510,6 +3517,37 @@ impl TaskExecutor {
     /// per-user daemon sets it; `None` passes no address.
     pub fn with_daemon_task_manager_socket(mut self, socket: Option<PathBuf>) -> Self {
         self.daemon_task_manager_socket = socket;
+        self
+    }
+
+    /// Store the runners' heartbeats through `ledger`, the one the daemon's
+    /// recording aggregator holds (RA-M12).
+    #[must_use]
+    pub fn with_runner_beats_if(
+        self,
+        ledger: Option<Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>>,
+    ) -> Self {
+        match ledger {
+            Some(ledger) => self.with_runner_beats(ledger),
+            None => self,
+        }
+    }
+
+    /// Write the runners' latest heartbeats this executor holds in memory
+    /// (Agent Session Supervision §3.3 rule 3), with the time they arrived.
+    /// The per-user daemon flushes its shared ledger itself; a server that
+    /// runs this executor on its own calls this at its shutdown.
+    pub async fn flush_runner_beats(&self) {
+        self.runner_beats.flush(self.db.pool()).await;
+    }
+
+    /// [`Self::with_runner_beats`] for a ledger given or not.
+    #[must_use]
+    pub fn with_runner_beats(
+        mut self,
+        ledger: Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>,
+    ) -> Self {
+        self.runner_beats = ledger;
         self
     }
 
@@ -3891,6 +3929,7 @@ impl TaskExecutor {
             runner_supervision: self.runner_supervision.clone(),
             runner_units: self.runner_units,
             daemon_task_manager_socket: self.daemon_task_manager_socket.clone(),
+            runner_beats: Arc::clone(&self.runner_beats),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),
@@ -5645,6 +5684,7 @@ impl TaskExecutor {
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             hub: Arc::clone(&self.task_socket_hub),
             turn_controls: self.turn_controls.clone(),
+            runner_beats: Arc::clone(&self.runner_beats),
             turn_end_hook: Some(self.completion_turn_end_hook()),
             completion_gate: Arc::clone(&self.completion_gate),
         }
@@ -11909,6 +11949,9 @@ struct RecorderRoutes {
     hub: Arc<crate::task_socket::TaskSocketHub>,
     /// Each session's ACP client turn-control link.
     turn_controls: TurnControls,
+    /// The daemon's ledger of the runners' heartbeats (RA-M12): a runner's
+    /// report is stored through it, as on the aggregator's socket.
+    runner_beats: Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>,
     /// Called with the session id for each turn end the recorder reports
     /// (`specs/Task-Completion-Criteria.md` TCC-AREQ3); `None` evaluates
     /// nothing.
@@ -12149,6 +12192,9 @@ impl RecorderRoutes {
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             hub,
             turn_controls: TurnControls::default(),
+            runner_beats: Arc::new(ah_session_supervision::runner_beats::RunnerBeatLedger::new(
+                std::time::Instant::now(),
+            )),
             turn_end_hook: None,
             completion_gate: Arc::default(),
         }
@@ -12406,9 +12452,14 @@ async fn serve_registered_prompt_subscriber(
 /// Store a runner report carried on an attested recorder control connection
 /// of `session_id` (Agent Session Supervision §3.3), logging what became of
 /// it: never an error of the connection.
-async fn store_runner_report(pool: &sqlx::AnyPool, session_id: &str, report_json: &[u8]) {
-    use ah_session_supervision::runner_reports::{CarriedReport, store_carried_report};
-    match store_carried_report(pool, session_id, report_json).await {
+async fn store_runner_report(
+    runner_beats: &ah_session_supervision::runner_beats::RunnerBeatLedger,
+    pool: &sqlx::AnyPool,
+    session_id: &str,
+    report_json: &[u8],
+) {
+    use ah_session_supervision::runner_reports::CarriedReport;
+    match runner_beats.store_carried(pool, session_id, report_json).await {
         Ok(CarriedReport::Recorded(outcome)) => {
             debug!(session = %session_id, ?outcome, "runner report");
         }
@@ -12421,6 +12472,7 @@ async fn store_runner_report(pool: &sqlx::AnyPool, session_id: &str, report_json
         Ok(CarriedReport::NoSessionRow) => {
             debug!(session = %session_id, "no session row; the runner report is not stored");
         }
+        Ok(CarriedReport::Held) => {}
         Err(error) => warn!(session = %session_id, %error, "could not store the runner report"),
     }
 }
@@ -12928,7 +12980,13 @@ async fn handle_recorder_connection(
                     // goes, and to the daemon's stable socket after.
                     Ok(SessionEvent::RunnerReport(report)) if accepts_recorder_control => {
                         if let Some(pool) = append_pool.as_ref() {
-                            store_runner_report(pool, &session_id, &report.report_json).await;
+                            store_runner_report(
+                                &routes.runner_beats,
+                                pool,
+                                &session_id,
+                                &report.report_json,
+                            )
+                            .await;
                         }
                     }
                     _ => {}

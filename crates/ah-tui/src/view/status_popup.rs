@@ -113,7 +113,7 @@ pub enum PopupAction {
     /// Go to the inbox list's `n`-th item (its `Enter` and its rows' click
     /// targets).
     OpenInboxItem(usize),
-    /// Emit the Session Analytics deep-link (the halts popup's
+    /// Open the host's Session Analytics view (the halts popup's
     /// `Open analytics` row and its `Enter`, SVSB-AREQ19).
     OpenAnalytics,
     /// Confirm a link's popup (the link confirmation's `o` and its confirm

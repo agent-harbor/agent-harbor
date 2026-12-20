@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-18
   :recorded: 2026-12-06
   :observed_in: agent-harbor =halt-leaves= @ =17a343e6b8= plus M7 D4 (code read and =crates/ah-tui/tests/halts_popup.rs=)
   :area: =crates/ah-tui/src/switchable.rs= (=SwitchableSession=, the live recorder and the post-record viewer), =crates/ah-tui/src/viewer.rs= (=ReplayViewer=, the =.ahr= replay viewer), =crates/ah-tui/src/view_model/session_viewer_model.rs= (=activate_analytics_deeplink=, =take_pending_nav=), =crates/ah-tui/src/view_model/agents_selector_model.rs= (=ViewModel::activate_analytics_deeplink=)
@@ -43,3 +44,28 @@
   dashboard, when the viewer was opened from it), or by a destination the
   standalone recorder and viewers can show themselves. Which one is a design
   decision for the spec, not settled here.
+
+* Resolution (2026-12-18, Session-Analytics M9)
+
+  The operator decided on 2026-12-07 to give the TUI a working analytics
+  destination, as a small milestone. The spec now says which:
+  [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]]
+  § "Open analytics in the recorder and the viewers". Each host draws the
+  Session Analytics screen's session tier itself. It folds the session's events
+  with the derivations =GET /api/v1/analytics= uses, and folds them as they
+  arrive, so it keeps no list of them (=ah_analytics::SessionAnalyticsFold=).
+  The live recorder folds every event it records. The post-record viewer and
+  =ah agent replay --viewer --ui= are given the recording's events. The =.ahr=
+  replay viewer folds the file's events. =Esc= closes the view.
+
+  The hosts no longer emit the =OpenAnalyticsForSession= intent; the
+  dashboard's consumer of it stays, unused by these hosts.
+
+  Found while doing this: the post-record viewer was never given the
+  recording's prevented-halts level, so its halts indicator read =0 halts
+  prevented= and its popup =Nothing has been needed yet= whatever the
+  recording held. =record::post_record_viewer_feed= now adds the level, folded
+  by =SessionPreventedHalts= as the replay host folds it.
+
+  Test: =tui_open_analytics_draws_session_analytics_in_every_host=
+  (=crates/ah-tui/tests/halts_popup.rs=).

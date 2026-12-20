@@ -6,7 +6,7 @@
 > TDM-AREQ7 are approved as drafted. Two questions stay open
 > ([Open Questions](#open-questions)): the approval does not answer them.
 > The source and target rechecks of Protocol step 7 and their part of
-> test 4 are Proposed.
+> test 4: Approved — Zahary Karadjov, 2026-11-30.
 
 **Milestone:** FSA12 (second deliverable) of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).

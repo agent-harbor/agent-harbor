@@ -172,6 +172,13 @@ pub struct AgentSessionDependencies {
     /// Agent Activity model before the loop starts. `None` for every other
     /// session.
     pub recorded_replay: Option<RecordedReplay>,
+    /// The recorded session's events, in order, which the viewer folds into
+    /// the Session Analytics view its halts popup's `Open analytics` opens
+    /// (`specs/Session-Viewer-Status-Bar.md` § "Open analytics in the recorder
+    /// and the viewers"): the post-record viewer's finished recording and the
+    /// `ah agent replay --viewer --ui` recording. Empty for every other
+    /// session.
+    pub recorded_session_events: Vec<ah_rest_api_contract::SessionEvent>,
     /// Live contract-`SessionEvent` stream from a joined **shared** session
     /// (`ah session join` S3). When present, the agent-session loop folds each
     /// event into the Agent Activity model via
@@ -226,6 +233,7 @@ impl Clone for AgentSessionDependencies {
             shared_view_banner: self.shared_view_banner.clone(),
             has_native_view: self.has_native_view,
             recorded_replay: self.recorded_replay.clone(),
+            recorded_session_events: self.recorded_session_events.clone(),
         }
     }
 }
@@ -269,6 +277,7 @@ impl AgentSessionDependencies {
             shared_view_banner: None,
             has_native_view: true,
             recorded_replay: None,
+            recorded_session_events: Vec::new(),
         }
     }
 
@@ -313,6 +322,7 @@ impl AgentSessionDependencies {
             shared_view_banner: None,
             has_native_view: true,
             recorded_replay: None,
+            recorded_session_events: Vec::new(),
         }
     }
 }

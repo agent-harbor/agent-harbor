@@ -771,6 +771,14 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=account_limits_daemon_feed)'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 
+# ICSR M4's 4K60 determinism test renders 2 seconds (120 frames) at native
+# 3840x2160 twice in independent headless Chromium instances using software
+# SwiftShader WebGL2 + lossless PNG decode + ffmpeg H.264 encoding (240 4K
+# frames total, ~4-9 minutes depending on host load).
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=replay_canvas_export_determinism)'
+slow-timeout = { period = "120s", terminate-after = 8, grace-period = "10s" }
+
 # ── the shim's fork-exec-window test ─────────────────────────────────────
 # `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
 # program that forks 3600 children under the shim. It tells a hang by no
@@ -866,7 +874,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|hub_ha_tables_request_login_pg|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -2311,7 +2319,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|hub_ha_tables_request_login_pg|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'

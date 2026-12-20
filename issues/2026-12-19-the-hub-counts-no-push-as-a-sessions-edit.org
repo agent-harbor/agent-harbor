@@ -1,0 +1,34 @@
+#+TITLE: The hub sees no push made by a session, so the edit-drought detector cannot count one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agents @ b923e9740b
+  :area: crates/ah-rest-server (edit-drought detector, workspace feed commit producer); crates/ah-rest-api-contract (SessionEvent)
+  :END:
+
+* Observed
+
+  The hub learns of a push only as a workspace-level =branch.advanced=
+  feed event from its commit producer
+  (=crates/ah-rest-server/src/workspace_feed.rs=), which names a branch,
+  not the session that pushed. No =SessionEvent= reports a push of a
+  session's own, so a session that pushes without making an edit, a
+  =FileEdit= or an attributed commit in the same stretch looks idle to the
+  edit-drought detector.
+
+* Expected
+
+  [[file:../specs/Agent-Anti-Halting.md::*Edit Drought Detector][Agent-Anti-Halting.md § Edit Drought Detector]]
+  counts "a commit, or a push" as an edit. A push made from a session
+  reaches the hub as an event of that session, or as a feed event that
+  names it, so the detector restarts the session's drought on it.
+
+* Notes
+
+  Recorded as an NI-M10 follow-up
+  ([[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][Needs-Input-Classifier milestones]]).
+  Until it is resolved, a session whose only progress is pushing is
+  reported after =[anti_halting.edit_drought] after=; its Manager can set
+  =edit_drought off= for it.

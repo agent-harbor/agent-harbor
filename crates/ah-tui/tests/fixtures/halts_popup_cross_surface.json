@@ -102,7 +102,11 @@
         },
         {
           "count": 1,
-          "leaf": "proxy.rotation"
+          "leaf": "proxy.rotation_limit"
+        },
+        {
+          "count": 1,
+          "leaf": "proxy.rotation_auth"
         },
         {
           "count": 1,
@@ -176,7 +180,12 @@
         {
           "headed": true,
           "kind": "leaf",
-          "text": "1 × Switched to another account"
+          "text": "1 × Switched accounts after a usage limit"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Switched accounts after a sign-in failure"
         },
         {
           "headed": true,
@@ -295,8 +304,13 @@
       },
       {
         "group": "proxy",
-        "key": "proxy.rotation",
-        "name": "Switched to another account"
+        "key": "proxy.rotation_limit",
+        "name": "Switched accounts after a usage limit"
+      },
+      {
+        "group": "proxy",
+        "key": "proxy.rotation_auth",
+        "name": "Switched accounts after a sign-in failure"
       },
       {
         "group": "proxy",
@@ -374,7 +388,7 @@
       },
       {
         "count": 1,
-        "leaf": "proxy.rotation"
+        "leaf": "proxy.rotation_auth"
       },
       {
         "count": 1,
@@ -407,7 +421,7 @@
       {
         "headed": true,
         "kind": "leaf",
-        "text": "1 × Switched to another account"
+        "text": "1 × Switched accounts after a sign-in failure"
       },
       {
         "headed": false,

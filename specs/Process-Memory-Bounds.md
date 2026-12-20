@@ -538,9 +538,17 @@ there, so the daemon's limit never covers an agent's processes:
   waits for the PID file and the control socket; a death is respawned like
   a detached daemon's, at most five times, and the last error names how the
   unit ended.
-- **The successor.** The hot upgrade's successor
-  (`spawn_activation_successor`) still starts in its coordinator's cgroup:
-  ☐ it is to be placed the same way.
+- **The successor.** ☑ The hot upgrade's successor
+  (`spawn_activation_successor`) is placed the same way, with the same
+  limit, fallback and `AH_DAEMON_PLACEMENT`, before it asks its predecessor
+  to drain. Its coordinator's cgroup can be the predecessor's own unit,
+  which the user manager stops with everything in it once the predecessor
+  exits: a successor started there died with it, after committing, and left
+  no daemon (nixos-ci-bare-001, 2026-12-19; issue
+  `issues/2026-12-19-a-hot-upgrade-successor-started-inside-the-predecessors-own-unit-is-killed-when-the-predecessor-exits.org`).
+  The coordinator watches the unit's main process, as a spawner watches a
+  fresh unit-placed daemon, and the successor's output goes to its log
+  file whichever way it was placed.
 - **Readiness.** The readiness pipe a detached child inherits does not cross
   `systemd-run`, so a spawner that started a unit waits for the PID file and
   the control socket, as it already does when the pipe cannot be created.
@@ -555,6 +563,9 @@ there, so the daemon's limit never covers an agent's processes:
   which commands run a guard, under which component.
 - `blocksense-network/vt100-rust` (branch `agent-harbor`), `src/parser.rs`:
   the OSC payload limit; pinned through `Cargo.lock`.
+- `crates/ah-server/src/daemon_placement.rs` (from `ah_server::client`'s
+  spawner and `crates/ah-cli/src/daemon/upgrade_overlap.rs`'s
+  `start_successor`): the daemon's placement (PMB-AREQ4).
 - `crates/ah-server/src/recording_tail.rs`, over
   `ah_recorder::AhrReader::block_at` and `read_block_records`: the
   incremental reading of a recording for upload.
@@ -583,6 +594,11 @@ there, so the daemon's limit never covers an agent's processes:
   over its cap stops itself through its `SIGTERM` path, stops its agent with
   `SIGTERM`, keeps the agent's output to its last line in the recording, and
   exits cleanly.
+- `crates/ah-cli/tests/daemon_hot_upgrade_unit_placement.rs`: a hot upgrade
+  from a predecessor running as its own unit hands over under `auto`: with
+  the coordinator inside the predecessor's unit or outside it, the successor
+  runs in an `ah-daemon-*` unit of its own with a memory limit, and still
+  serves and holds the PID file once the predecessor's unit has gone.
 - `crates/ah-cli/tests/wrapper_malloc_arenas.rs`: an `ah claude` wrapper, with
   a stand-in agent, has at most `SERVER_MALLOC_ARENAS - 1` glibc arena heaps
   (64 MiB-aligned anonymous reservations in `/proc/<pid>/maps`) in each of

@@ -89,6 +89,7 @@ export default defineConfig(
             'webui/shared/vitest.config.ts',
             'webui/shared/src/__tests__/*.ts',
             'webui/canvas-replay/vite.config.ts',
+            'webui/canvas-replay/vite.static.config.ts',
             'webui/canvas-replay/vitest.config.ts',
             'webui/canvas-replay/src/__tests__/*.{ts,tsx}',
             'webui/shared/src/lib/*.test.ts',

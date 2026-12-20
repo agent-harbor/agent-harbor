@@ -756,8 +756,23 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
             format!("metrics describes {family}"),
         );
     }
+    // The build family every Agent Harbor component reports
+    // (specs/Versioning-Strategy.md § Build info metric), outside the prefix.
     log.check(
-        families.len() == SERVE_REMOTE_FAMILIES.len(),
+        families.iter().filter(|name| *name == "ah_build_info").count() == 1,
+        format!("metrics describes ah_build_info once: {families:?}"),
+    );
+    log.check(
+        text.lines().any(|line| {
+            line == format!(
+                "ah_build_info{{component=\"llm-proxy\",version=\"{}\"}} 1",
+                ah_domain_types::build_info_version()
+            )
+        }),
+        "metrics carries the proxy's build sample",
+    );
+    log.check(
+        families.len() == SERVE_REMOTE_FAMILIES.len() + 1,
         format!("metrics describes only the specified families: {families:?}"),
     );
     let not_after = json["ca"]["not_after"].as_str().expect("not_after");
@@ -2319,8 +2334,14 @@ async fn proxy_session_keys_never_open_the_admin_surface_and_admin_tokens_never_
         );
     }
     let families = assert_exposition_parses(&mut log, "proxy metrics", &text);
-    let expected: Vec<String> =
-        PROXY_FAMILIES.iter().map(|family| format!("ah_llm_proxy_{family}")).collect();
+    // The specified families in order, then the build family every Agent
+    // Harbor component reports (specs/Versioning-Strategy.md § Build info
+    // metric).
+    let expected: Vec<String> = PROXY_FAMILIES
+        .iter()
+        .map(|family| format!("ah_llm_proxy_{family}"))
+        .chain(std::iter::once("ah_build_info".to_owned()))
+        .collect();
     log.check(
         families == expected,
         format!("metrics describes exactly the specified families: {families:?}"),

@@ -276,11 +276,13 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// a multi-tenant server, and the voice endpoint registry
 /// (`20261213150000_voice_endpoints`), whose routes answer 404 on a
 /// multi-tenant server, and the Extension setup plans and records
-/// (`20261216130000_extension_setup`), whose routes answer 404 there too. The feed log itself has hosted
+/// (`20261216130000_extension_setup`), whose routes answer 404 there too, and the inbound agent
+/// policies and their audit (`20261217100000_inbound_agent_policies`), which no hosted route
+/// reads or writes yet. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 67] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 69] = [
     "agents",
     "runtimes",
     "operations",
@@ -334,6 +336,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 67] = [
     "voice_endpoints",
     "extension_setup_plans",
     "extension_setup_records",
+    "inbound_agent_policies",
+    "inbound_session_audit",
     "session_registration_tokens",
     "email_threads",
     "email_thread_replies",
@@ -2667,6 +2671,10 @@ async fn validate_real_hosted_session_delivery_posture(
         validate_real_hosted_unserved_tenantless_relation(pool, unserved_table).await?;
     }
 
+    // The hub HA relations (SEC-890): no hosted serving path reads or writes
+    // them, so any request-login privilege on one refuses startup.
+    validate_real_hosted_hub_ha_relations(pool, &names.request).await?;
+
     // `share_grants` holds live permalink capability tokens. The same forced
     // floor, plus the SELECT-only policy and SELECT grant through which the
     // resolver's NOLOGIN owner reads it, and the resolver's own hardening.
@@ -4080,6 +4088,83 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// column ACL is precisely those entries, each held directly and without
 /// grant option by the request role, and no other role holds any column
 /// privilege.
+/// The privileges the request login must hold on none of the hub HA
+/// relations, as `has_table_privilege` spells them.
+const HUB_HA_REFUSED_TABLE_PRIVILEGES: [&str; 7] = [
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+];
+
+/// Assert that the request login holds no privilege on any of the hub HA
+/// relations ([`ah_local_db::HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES`], SEC-890;
+/// class N of `specs/Hosted-Tenant-Isolation.md`), the posture `ah-migrate`
+/// converges. Privileges are effective (`has_table_privilege`,
+/// `has_any_column_privilege`), so a grant to PUBLIC or to a role the request
+/// login inherits counts as well as a direct one, and a column grant counts
+/// as well as a table grant. A missing relation is refused too, since the
+/// migrations create it.
+async fn validate_real_hosted_hub_ha_relations(
+    pool: &sqlx::AnyPool,
+    request_role: &str,
+) -> Result<()> {
+    for table in ah_local_db::HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES {
+        let refuse = |detail: String| -> anyhow::Error {
+            anyhow::anyhow!(
+                "real-hosted `{table}` posture is unsafe ({detail}); refusing production startup"
+            )
+        };
+        let exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.' || quote_ident($1)) IS NOT NULL")
+                .bind(table)
+                .fetch_one(pool)
+                .await
+                .with_context(|| format!("look for {table}"))?;
+        if !exists {
+            return Err(refuse("the relation does not exist".to_string()));
+        }
+        let mut held = Vec::new();
+        for privilege in HUB_HA_REFUSED_TABLE_PRIVILEGES {
+            let holds: bool = sqlx::query_scalar(
+                "SELECT has_table_privilege($1::name, \
+                 ('public.' || quote_ident($2))::regclass::oid, $3)",
+            )
+            .bind(request_role)
+            .bind(table)
+            .bind(privilege)
+            .fetch_one(pool)
+            .await
+            .with_context(|| format!("inspect the request login's {privilege} on {table}"))?;
+            if holds {
+                held.push(privilege.to_string());
+            }
+        }
+        let holds_column: bool = sqlx::query_scalar(
+            "SELECT has_any_column_privilege($1::name, \
+             ('public.' || quote_ident($2))::regclass::oid, 'SELECT, INSERT, UPDATE, REFERENCES')",
+        )
+        .bind(request_role)
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .with_context(|| format!("inspect the request login's column privileges on {table}"))?;
+        if holds_column {
+            held.push("a column privilege".to_string());
+        }
+        if !held.is_empty() {
+            return Err(refuse(format!(
+                "the request login holds {}, expected nothing",
+                held.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Assert that no role but `table`'s owner holds any table or column
 /// privilege on it: the posture `ah-migrate` converges for the
 /// [`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`]. A relation without a tenant
@@ -5044,6 +5129,9 @@ struct BuildOptions {
     /// supervised runners its executor launches
     /// (`TaskExecutor::with_daemon_task_manager_socket`).
     daemon_task_manager_socket: Option<std::path::PathBuf>,
+    /// The daemon's one ledger of runner heartbeats, shared with its recording
+    /// aggregator (RA-M12); `None`: the executor keeps its own.
+    runner_beats: Option<std::sync::Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>>,
 }
 
 impl BuildOptions {
@@ -5059,6 +5147,7 @@ impl BuildOptions {
             runner_supervision: Default::default(),
             runner_units: false,
             daemon_task_manager_socket: None,
+            runner_beats: None,
         }
     }
 
@@ -5128,9 +5217,11 @@ impl DefaultServerDependencies {
         per_host_database_path: Option<String>,
         runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
         daemon_task_manager_socket: Option<std::path::PathBuf>,
+        runner_beats: std::sync::Arc<ah_session_supervision::runner_beats::RunnerBeatLedger>,
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
         options.daemon_task_manager_socket = daemon_task_manager_socket;
+        options.runner_beats = Some(runner_beats);
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
@@ -5971,6 +6062,7 @@ impl DefaultServerDependencies {
             .with_runner_supervision(options.runner_supervision.clone())
             .with_runner_units(options.runner_units)
             .with_daemon_task_manager_socket(options.daemon_task_manager_socket.clone())
+            .with_runner_beats_if(options.runner_beats.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell
@@ -6518,6 +6610,7 @@ impl DefaultServerDependencies {
             chat_history_keys,
             session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
+            canvas_replay: Arc::new(crate::handlers::canvas_replay::CanvasReplayStore::new()),
             credentials,
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,

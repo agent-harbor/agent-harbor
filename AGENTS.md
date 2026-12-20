@@ -430,4 +430,8 @@ When you are facing issues with a dependency, make sure to study its implementat
 
 - You MUST use multiline git commit messages using heredoc syntax.
 - Use the conventional commits style for the first line of the commit message.
-- Use the summary section of your final response as the remaining lines in the commit message.
+- The body states what changed and, when it is not obvious, why. It names the tests
+  that verify the change in one line, and adds references, breaking changes,
+  follow-ups or revert notes when they apply. It leaves out process narrative:
+  review rounds, retries, and which session or host made the change. The full rule
+  is metacraft-dev-guidelines/agents/shared-agent-instructions.md § Git Commit Messages.

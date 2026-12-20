@@ -614,6 +614,7 @@ async fn test_setup_token_probe_is_gated_throttled_and_bounded() {
             status: 401,
             headers: Vec::new(),
             account: Some("setup-a".into()),
+            body: None,
         },
     );
     harness.provider.set_inference_script(script);

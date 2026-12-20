@@ -165,6 +165,17 @@ pub struct SchemaRoot {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// `[[inbound_policy]]`: inbound agent policies, each a match and a
+    /// session template. See `specs/Inbound-Agent-Policies.md` § "The
+    /// template's fields" and `ah_config_types::inbound_policy`.
+    ///
+    /// The key is snake_case in the files (`[[inbound_policy]]`, as the spec
+    /// writes it), so it is renamed out of the root's kebab-case: without the
+    /// rename the schema published `inbound-policy`, the files' key matched no
+    /// property, and its entries were never validated.
+    #[serde(default, rename = "inbound_policy")]
+    pub inbound_policy: Option<Vec<ah_config_types::inbound_policy::InboundPolicyEntry>>,
+
     /// The fleet balance model's settings (`[fleet-balance]`): the burn
     /// priors `burn-prior.five-hour` and `burn-prior.weekly`. See
     /// `specs/Fleet-Balance/Balance-Model.md` § Inference supply `I`; read by

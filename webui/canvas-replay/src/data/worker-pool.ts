@@ -79,7 +79,9 @@ export async function decompressChunkBytes(
 
 export class DecodeWorkerPool {
   private readonly concurrency: number;
-  private readonly customDecompressors?: Partial<Record<CompressionKind, CustomDecompressor>>;
+  private readonly customDecompressors:
+    | Partial<Record<CompressionKind, CustomDecompressor>>
+    | undefined;
   private readonly workerSlots: WorkerSlot[] = [];
   private readonly queue: PendingJob[] = [];
   private inFlightInProcess = 0;

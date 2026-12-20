@@ -162,7 +162,7 @@ impl Metric {
 pub struct Counter {
     pub scope: Scope,
     pub metric: Metric,
-    /// Free-form dimension bucket, e.g. `model=claude-opus` or `leaf=proxy.rotation`.
+    /// Free-form dimension bucket, e.g. `model=claude-opus` or `leaf=proxy.rotation_limit`.
     /// Empty string when the metric has no dimension.
     pub bucket: String,
     pub value: u64,

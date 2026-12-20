@@ -47,7 +47,9 @@ where the buyer is legally obligated to own the capability.
 
 ## 5. Tenancy, residency, assurance
 
-Single-tenant isolation; data residency (often non-negotiable); breach
+The tenancy model, chosen per deal and matching what is deployed (dedicated
+infrastructure, a dedicated deployment, or shared infrastructure with
+per-tenant logical isolation); data residency (often non-negotiable); breach
 notification window; sub-processor list; references from a comparable
 buyer; independent-verifiability of the audit trail.
 

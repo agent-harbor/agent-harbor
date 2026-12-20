@@ -1,0 +1,118 @@
+#+TITLE: The AgentHarborFS concurrency stress harness has no history checker, no handle or lock operations, and a path-keyed model
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 3cd4e6d3dbd3
+  :area: crates/agentharborfs-concurrency-stress-tests/src/lib.rs, crates/agentharborfs-concurrency-stress-tests/src/generators.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign batch r26d001 (2026-12-05), cluster cov-agent-harbor-misc-part-1
+  :END:
+
+* Observed
+
+  The crate's =FsOperation= has no =Open=, =Close=, =Lock= or =Unlock=
+  variant, so no generated history exercises advisory locks, release on
+  close, or release on worker exit. No source file implements the
+  operation-history checker (=git grep= finds neither =history= nor
+  =provenance= in the crate's sources).
+  =ExpectedState= keys files by path (=files: HashMap<PathBuf,
+  FileState>=, =directories: HashSet<PathBuf>=, =FileState= holds a content
+  hash, a size and a mode), so it has no object identity, no link count, no
+  handle table and no lock state: it cannot tell a hard link from a copy,
+  an open-but-unlinked file from a new file at the same path, or which
+  lock applies to which object.
+
+  Nothing depends on the harness as a gate today: its properties are not
+  reported as covered by any CI job this search found.
+
+* Expected
+
+  =crates/agentharborfs-concurrency-stress-tests/AgentHarborFS-Concurrency-Stress-Test.md=:
+
+  - § Operation Mix: the enum includes =Open=, =Close=, =Lock= and =Unlock=
+    on a =HandleId=, and "a run reports a property as covered only when its
+    generator produced at least one operation and its assertion was
+    evaluated against the model (§ Model Checking) for that operation"
+    (commit =2c5e320ac66d=).
+  - § Verification Strategies / 2. Operation History: the checker accepts a
+    history when some real-time-respecting order gives every operation its
+    sequential result, and a read that overlaps a write of its bytes is
+    judged by byte origin, in the random mix as in the in-place scenario
+    (commit =1d52d50fabe7=).
+  - § 3. Model Checking: =BranchState= holds =entries= naming =ObjectId=s,
+    =objects= with =nlink=, =handles: HashMap<HandleId, OpenHandle>= and
+    =locks= keyed by object and owner, with the object-lifetime and lock
+    release rules stated there (commit =2c5e320ac66d=).
+
+* Evidence
+
+  Demonstrated by search at =origin/agents= =3cd4e6d3dbd3=; nothing was run.
+
+  #+begin_example
+  $ git show origin/agents:crates/agentharborfs-concurrency-stress-tests/src/lib.rs | sed -n 72,125p | grep -E "^\s+[A-Z][a-zA-Z]+ \{|^\s+[A-Z][a-zA-Z]+,"
+      CreateFile { path: PathBuf, size: usize },
+      WriteFile {
+      ReadFile {
+      DeleteFile { path: PathBuf },
+      Rename { from: PathBuf, to: PathBuf },
+      Mkdir { path: PathBuf },
+      Rmdir { path: PathBuf },
+      Readdir { path: PathBuf },
+      Stat { path: PathBuf },
+      Chmod { path: PathBuf, mode: u32 },
+      Truncate { path: PathBuf, size: u64 },
+      Symlink { target: PathBuf, link: PathBuf },
+      Hardlink { target: PathBuf, link: PathBuf },
+  $ git show origin/agents:crates/agentharborfs-concurrency-stress-tests/src/lib.rs | sed -n 318,412p | grep -n "pub struct\|pub [a-z_]*:"
+  5:pub struct ExpectedState {
+  7:    pub branches: HashMap<String, BranchState>,
+  36:pub struct BranchState {
+  38:    pub files: HashMap<PathBuf, FileState>,
+  41:    pub directories: HashSet<PathBuf>,
+  83:pub struct FileState {
+  85:    pub content_hash: [u8; 32],
+  88:    pub size: u64,
+  91:    pub mode: u32,
+  $ git grep -n -i "history\|provenance" origin/agents -- crates/agentharborfs-concurrency-stress-tests/src/
+  $ echo $?
+  1
+  #+end_example
+
+  The finding came from a reading of the test design (snapshot
+  =41a48179e23e=): its reference model had no handle table and its
+  history checker no rule for a read overlapping a write in the random
+  mix. An independent checker found the design text partly settled and the
+  implementation far behind it. The design was completed in =1d52d50fabe7=
+  and =2c5e320ac66d=; this record owes the implementation.
+
+  Searched =issues/= (=git grep -il= for =concurrency-stress=,
+  =ExpectedState=, =AgentHarborFS-Concurrency=) and the milestones
+  (=git grep -il concurrency-stress -- milestones/=): no record or plan
+  covers the harness.
+
+* Suggested direction
+
+  Add the handle and lock operations to =FsOperation= and the generators;
+  replace the path-keyed model with the object/entry/handle/lock model of
+  § Model Checking; record per-operation invocation and completion instants
+  and implement the history checker with the byte-origin rule; report a
+  property as covered only when its assertion ran.
+
+* Related
+
+  - =crates/agentharborfs-concurrency-stress-tests/AgentHarborFS-Concurrency-Stress-Test.md=
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression tests the fix
+  owes, in the crate's own suite: (1) a hand-written history with A
+  holding an =fcntl= lock on F, B unlinking F and C creating a new F, which
+  the model must accept with A's lock on the old object and a conflicting
+  lock on the new F granted; (2) a history where a read overlapping two
+  writes returns bytes from both, accepted, and the same read returning a
+  byte no write supplied, rejected; (3) a run whose generator emitted =Lock=
+  but whose assertion did not run reports Lock Correctness as not covered.
+  Control: a sequential history of non-overlapping operations is accepted.

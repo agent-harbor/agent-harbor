@@ -36,6 +36,7 @@ pub mod history;
 pub mod host_section;
 pub mod import;
 pub mod inbound_email;
+pub mod inbound_policy;
 pub mod inbox;
 pub mod intents;
 pub mod key_scopes;

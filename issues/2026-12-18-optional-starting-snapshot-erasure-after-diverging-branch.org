@@ -1,0 +1,60 @@
+#+TITLE: Optional automatic erasure of a session's starting snapshot once its diverging branch exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: =specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md= (§ Branch Identification) and fleet disk-reclamation operations (2026-12-16)
+  :area: =specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md=, =crates/agentharborfs-daemon=, session branch lifecycle
+  :END:
+
+* Observed
+
+  Under =specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md= §
+  "Branch Identification", a snapshot that a live branch was made from is
+  never deleted while that branch lives, and an explicit snapshot with no
+  live dependents remains as an orphan until =snapshot.delete= removes it.
+  In practice, stale or uncollected session snapshots accumulate on disk and
+  have repeatedly required manual operator cleanup.
+
+  Operator feedback (2026-12-16, verbatim):
+
+  #+begin_quote
+  What I dont understand is why destroying these snapshots continues to be a
+  manual operation. Aren't they supposed to be destroyed automatically by
+  agent harbor? Is agent harbor creating them in some sub-optimal way that
+  leads to unnecessary disk consumption? Were there ever incidents where a
+  snapshot for a running session was destroyed in this caused problems? Is
+  this even possible? Perhaps the snapshot is just the starting point which
+  doesn't necessarily need to be preserved? We can consider having an option
+  to erase the starting snashot point as soon as we have created the
+  diverging branch for the agent harbor session.
+  #+end_quote
+
+* Expected
+
+  1. Audit and answer the four operational questions in the governing spec:
+     (a) which snapshots are automatically reaped today vs left behind as
+     orphans, (b) whether the creation pattern pins unnecessary CoW blocks
+     (e.g. ZFS/APFS/overlayfs clones), (c) whether destroying a starting
+     snapshot while a session runs can harm an active branch (and on which
+     backends), and (d) what rollback/diff capabilities are lost if the
+     starting snapshot is erased early.
+  2. Specify and implement an opt-in configuration / branch-creation option
+     that releases or erases a session's starting snapshot point as soon as
+     the diverging branch is independent (or promotes the clone on CoW
+     backends where a child dataset depends on its origin snapshot), so
+     long-running sessions do not pin unbounded historical disk blocks when
+     rewind-to-start is not needed.
+  3. Ensure automatic cleanup of ended-session snapshots works reliably
+     without manual intervention.
+
+* Verification Ideas
+
+  - Integration test per supported snapshot backend verifying that with the
+    auto-erase-starting-snapshot option enabled, creating a diverging branch
+    and modifying files leaves no pinned starting snapshot while the branch
+    remains readable, writable, and cleanly deletable.
+  - Negative control: with the option disabled (default), the starting
+    snapshot remains preserved until the branch is removed or explicitly
+    deleted.

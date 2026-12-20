@@ -26,6 +26,7 @@ export default defineConfig({
         'playback/index': resolve(sourceRoot, 'playback/index.ts'),
         'render/index': resolve(sourceRoot, 'render/index.ts'),
         'ui/index': resolve(sourceRoot, 'ui/index.ts'),
+        'embed/index': resolve(sourceRoot, 'embed/index.ts'),
         'export/index': resolve(sourceRoot, 'export/index.ts'),
         'fixtures/index': resolve(sourceRoot, 'fixtures/index.ts'),
       },

@@ -246,6 +246,7 @@ async fn test_unified_probe_reads_a_429_and_maps_refusals_without_leaking() {
                 status: 401,
                 headers: Vec::new(),
                 account: None,
+                body: None,
             },
             CollectError::Invalid {
                 status: Some(HttpStatusClass::Unauthorized),
@@ -256,6 +257,7 @@ async fn test_unified_probe_reads_a_429_and_maps_refusals_without_leaking() {
                 status: 403,
                 headers: windows(0.2, "allowed"),
                 account: None,
+                body: None,
             },
             CollectError::NoUsageScope,
         ),
@@ -264,6 +266,7 @@ async fn test_unified_probe_reads_a_429_and_maps_refusals_without_leaking() {
                 status: 529,
                 headers: Vec::new(),
                 account: None,
+                body: None,
             },
             CollectError::Transport {
                 code: "status_5xx",

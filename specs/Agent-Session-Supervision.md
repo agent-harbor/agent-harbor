@@ -107,6 +107,45 @@ REST, ACP, GUI-automation, and cloud-job surfaces. Every surface must use the
 same library-owned admission and start transaction. A process launched directly
 through a vendor CLI, without AH enrollment, is outside this contract.
 
+**Surfaces that stay unmanaged.** The production launch inventory
+(`PRODUCTION_LAUNCH_INVENTORY`, `crates/ah-session-supervision/src/production_inventory.rs`)
+classifies every surface. A launch through a surface not yet admitted is
+unmanaged and claims no ledger row; its session row, once `stopped` or
+`interrupted`, is labelled `legacy_unmanaged` as SS-2 says.
+_Operator decisions 2026-12-10:_
+
+- **Unmanaged for now.** VM, in-VM and cloud-VM launches
+  (`RestVmOrContainerSession`, `InVmExecuteAgent`, `CloudVmOutbox`) and
+  `ah ask` / `ah research` (`AskOrResearchLocalAgent`).
+- **Which ledgers M4 admits.** Milestone M4 (deliverable 3) admits the
+  launches of a single-owner daemon and of a self-hosted daemon whose ledger
+  is PostgreSQL. A hosted server that runs no session itself waits for M5's
+  executor assignments; until then its launches stay unmanaged or
+  `legacy_unmanaged`, with no ledger row.
+- **Direct launchers** are supervised by default on Linux once §3.2
+  "Supervised by default" holds; until then, and when opted out, they are
+  unmanaged.
+
+_Operator decision 2026-12-19 (a manager decision of 2026-12-10, now
+operator-approved):_ the low-level spawn primitives, `AgentExecutor::spawn_agent_process_with_env` and
+`PtyRunningAgent::spawn`, start nothing without one of two witnesses: an
+`AttestedManagedLaunch` (the launch adapter committed the obligation and
+consumed the launch fence, §3.1 rule 4), or an
+`UnmanagedLaunch::declare(surface)` naming a surface the inventory classifies
+as unmanaged. Every unmanaged launch is therefore declared and attributed to
+an inventory surface.
+
+_Operator decisions 2026-12-19:_
+
+- **Container sessions.** The inventory's `RestVmOrContainerSession` covers
+  container sessions as well as VM sessions. Container sessions stay
+  unmanaged with it, since one handler serves both.
+- **Declaring a surface that may be managed.** A direct launch is managed by
+  default and unmanaged when opted out. `declare` accepts a surface whose
+  launch can be unmanaged (not yet routed, or managed only on request), and
+  refuses one the inventory classifies `Managed`, so a managed surface cannot
+  bypass admission by declaring itself unmanaged.
+
 ### SS-2: Remain open until proven terminal
 
 An obligation remains open while its desired state is `progressing`,
@@ -450,33 +489,65 @@ so no adapter invents its own:
      terminal (SS-2) or the session is removed, so no key outlives its
      session. A REST status of `Failed` or `Cancelled` does not delete it: a
      session that looks failed may still hold an open obligation (SS-3), and
-     its recovery needs the key.
+     its recovery needs the key. _Operator decisions 2026-12-18:_ as long as
+     no relaunch of milestone M5 exists, a REST status of `Completed` deletes
+     the entry at once; once one exists, `Completed` keeps the entry as `Failed` and `Cancelled` do, until the
+     obligation's terminal commit or the session's removal. _Manager decision
+     2026-12-19, open to the operator's veto:_ the relaunch that starts this
+     second phase is M5's deliverable "Recover a session whose launch held a
+     one-off provider key"; no other relaunch of M5 or M5a starts it. A session with no
+     managed obligation row (one that never launched, or a `legacy_unmanaged`
+     or `legacy_terminal` record) has its entry deleted at `Completed`,
+     `Failed` or `Cancelled`.
    - **A key from the environment.** A provider key the user has already
-     exported in the launching environment, one of the variables listed in
+     exported in the launching environment, one of the variables of
      [Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)
-     item 2 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and the others named
-     there), is carried to the daemon by a supervised launch and held in the
-     vault under this rule like an explicit key. This settles, for provider
-     keys, the §3.2 amendment of 2026-12-03 ("a setting the launch resolves
-     from its environment ... is not dropped silently"). Whether that list's
-     subscription tokens (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`)
-     and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) count as provider keys
-     here is open (milestone M4, Outstanding Tasks).
+     item 2 listed below, is carried to the daemon by a supervised launch and
+     held in the vault under this rule like an explicit key. This settles, for
+     provider keys, the §3.2 amendment of 2026-12-03 ("a setting the launch
+     resolves from its environment ... is not dropped silently"). _Operator
+     decision 2026-12-18:_ the provider keys are the API keys
+     `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`,
+     `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AMP_API_KEY` and
+     `COPILOT_PROVIDER_API_KEY`, and the subscription tokens
+     `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN`. `GH_TOKEN` and
+     `GITHUB_TOKEN` are not provider keys here; they stay with the
+     forge-credential path. _Operator decision 2026-12-19:_ a launch carries
+     every one of these variables that the launched agent itself reads and
+     the environment exports, and no other, and the session's one entry
+     holds them all as a versioned name→value map; an entry holding a bare
+     key is read as an explicit key.
    - **The permit.** Retaining a one-off key for recovery needs its own
      permit, separate from the checks that govern the launch: the
      configuration key `supervision.retain-one-off-keys`
      ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)),
-     on by default, which an administrator can pin off. When the permit is
-     off, the launch proceeds without retention and warns that the session
-     cannot recover unattended; its recovery then reports the
-     missing-credential cause below.
+     on by default, which an administrator can pin off. It is `org-scoped`
+     ([Configuration.md § Organization-scoped values](Configuration.md#organization-scoped-values)):
+     a launch uses its organization's value (operator decision 2026-12-18).
+     When the permit is off, the launch proceeds without holding the key and
+     warns that the session cannot recover unattended, with the code
+     `one-off-key-retention-disabled` through the channel of the no-vault
+     warning below (operator decision 2026-12-18); its recovery then reports
+     the missing-credential cause below.
    - **No vault.** On a device with no vault the launch proceeds without
      retention, as with the permit off, and warns that the session cannot
      recover unattended: on stderr for the CLI, in the task-creation response
      for REST ([REST-Service/API.md § Create Task / Session: a one-off provider key](REST-Service/API.md#create-task--session-a-one-off-provider-key)).
+     _Operator decision 2026-12-18:_ the warning's code is
+     `one-off-key-not-retained`. The `201 Created` body carries it in a
+     `warnings` array of `{ code, message }`; `SupervisedLaunchReply` carries
+     the same warnings to the CLI, which prints each on stderr. _Manager
+     decisions 2026-12-19, open to the operator's veto:_ the `201 Created`
+     body leaves out `warnings` when there is nothing to warn about, so a
+     launch with no one-off-key warning gets the body without the field; a
+     launch with no vault and the permit off warns
+     `one-off-key-retention-disabled` only, not `one-off-key-not-retained`.
 
    A launch with a one-off key is refused, before anything starts, when the
-   vault is locked; the error asks the owner to unlock it. _Manager decision
+   vault is locked; the error asks the owner to unlock it. _Manager decision 2026-12-19, open to the operator's veto:_ with the
+   permit off a locked vault does not refuse the launch: the key will not be
+   held, so the launch proceeds and warns `one-off-key-retention-disabled`.
+   _Manager decision
    2026-12-10, pending the operator's review:_ the daemon checks the vault
    before the task row is written, so a refused creation leaves no task,
    session, obligation, workspace or process; over REST the refusal is
@@ -524,10 +595,32 @@ so no adapter invents its own:
      not name, before it allocates anything. That covers another session's id,
      an id no launch reserved and an obligation that is already terminal. A
      launcher whose ledger is not a SQLite file (PostgreSQL, or in memory)
-     cannot name it to another process. Its allocator accepts only an id that
-     the daemon's default database names, so such a server cannot allocate a
-     workspace this way until the hosted ledger path (milestone M4) gives the
-     allocator a way to reach that ledger.
+     cannot hand the allocator a file. _Operator decision 2026-12-19 (a
+     manager decision of 2026-12-10, now operator-approved):_ the allocator asks the launching server, over that
+     server's control socket, whether an open obligation in its ledger names
+     the branch id. The server answers from its ledger, and the allocator
+     allocates only when the answer is that one does; any other answer is
+     refused as above, before anything is allocated. Until this is built,
+     such a launcher's allocator accepts only an id that the daemon's
+     default database names, so it cannot allocate a workspace this way
+     (milestone M4, deliverable 3;
+     `issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org`).
+     _Operator decisions 2026-12-19:_
+     - _The request and its answer._ A read-only control request carrying
+       the branch id, answered with whether an open obligation names it and
+       the session that obligation belongs to. It changes nothing and may be
+       repeated without effect; it reserves nothing.
+     - _How the allocator finds the socket._ The launcher names it in the
+       allocator's environment, as it names a SQLite file with
+       `AH_WORKSPACE_RESERVATION_DB_PATH`, never on a command line.
+     - _Who may ask._ The control socket is owner-only (§3.2 "Callers").
+       The server answers only a peer the kernel attests outside every
+       sandbox and refuses a sandboxed peer, as a launch is refused; the
+       answer reveals only whether a named id is reserved.
+     - _A server that cannot be reached._ The allocator refuses before
+       allocating anything and does not fall back to the daemon's default
+       database; the obligation stays open and `planned`, as for a failed
+       allocator below.
    - Before the allocator runs, the adapter commits the obligation with a
      _provisional_ capsule: everything known without the workspace, with
      `workspaceBinding` = `provisional`, no arguments, and as working directory
@@ -671,9 +764,15 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   launch, the same across its retries (1 to 128 ASCII letters, digits, `-`,
   `_`, `.`, `:`); `payload_hash` is `sha256:<hex>` of the request body, a
   JSON `SupervisedLaunchRequest` whose `task` is the body
-  `POST /api/v1/tasks` takes, run on this host. The reply's result is a
+  `POST /api/v1/tasks` takes, run on this host; its `providerKeys`, a
+  name→value map left out when empty, carries the provider keys of §3.1
+  rule 3 "A key from the environment". _Operator decisions 2026-12-19:_ a
+  request with `providerKeys` and an explicit `llmProvider.apiKey` is refused
+  with `invalid-request`; a sandboxed (sub-session) caller that sends
+  `providerKeys` is refused with `unauthorized`. The reply's result is a
   `SupervisedLaunchReply` (task id, session id, execution epoch, the parent
-  session for a sub-session, and the handle: the session id, the `ah`
+  session for a sub-session, the task creation's `warnings` (§3.1 rule 3),
+  and the handle: the session id, the `ah`
   arguments `session attach --launched <id>` and the REST path of its event
   stream) or a `SupervisedLaunchRefusal` with a code: `invalid-request`,
   `unauthorized`, `payload-mismatch`, `refused` and `unconfigured` started
@@ -744,8 +843,10 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   routes a direct launch through this request and then becomes its viewer
   (`--detach` prints the session id instead). Options the request cannot
   carry yet (arguments after `--`, `--server`, `--executor`, `--account`,
-  `--working-copy auto`) are refused, never dropped. Without it, a direct
-  launch is unchanged and stays unmanaged. The agent command a runner
+  `--working-copy auto`) are refused, never dropped, and never run unmanaged
+  instead. A direct launch that is not routed (the key `false` and no
+  `--supervised`, or an explicit unmanaged mode, "Supervised by default"
+  below) is unmanaged and claims no ledger row. The agent command a runner
   records is never routed again. _Amendment (M4 P3b review, 2026-11-26):_
   the request carries `--model`, `--cwd`, `--working-copy`, `--no-sandbox`
   and the prompt; every other launcher option is compared with its default
@@ -801,9 +902,64 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   request's task single-turn and without a terminal: a session created from
   a task keeps no output configuration, so its agent is launched
   non-interactive (Claude with `--print`) and no keystroke a viewer sends
-  reaches it. Whether a supervised direct launch is to be an interactive
-  terminal session, and how the request then carries that, is an open
-  question for the operator (milestone M4, deliverable 2).
+  reaches it. The target is an interactive session ("Supervised by default"
+  below).
+
+**Supervised by default.** _Operator decisions 2026-12-10._
+
+- **The target default.** On Linux, `ah <agent>` is supervised by default:
+  `supervision.launch` defaults to `true`
+  ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)).
+  macOS and Windows keep "Where no identity can be verified" below until
+  M4m and M4w.
+- **An interactive session.** The daemon runs a supervised direct launch as
+  an interactive PTY session whose output is retained, the kind of session
+  `POST /api/v1/sessions` creates, not as a single-turn task: its agent is
+  not launched `--non-interactive` (Claude not with `--print`), and the
+  keystrokes a viewer sends reach it.
+- **Until the default flips.** The default stays `false` until the request
+  carries every launcher option and the interactive session works. The
+  request is extended one option at a time, the most-used first. Until an
+  option is carried, a supervised launch that sets it is refused before
+  anything starts, as above; it is never run unmanaged instead.
+
+_Operator decisions 2026-12-19 (manager decisions of 2026-12-10, now
+operator-approved):_
+
+- **Opting out.** `supervision.launch = false`, or `--unsupervised` for one
+  launch, makes a direct launch unmanaged. `--no-record` and the passthrough
+  modes are explicit unmanaged modes: they are never routed, whatever the
+  key says.
+- **The Manager.** The task carries the launch's resolved `manager` block
+  (from `--auto-answer`, `AH_AUTO_ANSWER` or `[manager] auto-answer`, with
+  its timing), as `CreateTaskRequest.manager` does on `POST /api/v1/tasks`.
+  The daemon's Manager answers the session's waiting items under it, and the
+  runner-side native TUI auto-answer takes its grant from the task, not from
+  the launching process. Until the request carries the block, a grant
+  refuses the launch, as above.
+- **Workspace-layer settings.** The task carries every other setting the
+  launch resolves from layers the daemon's task does not see (the model and
+  the sandbox among them). A launch that resolved a setting the task cannot
+  carry is refused before anything starts; the setting is never dropped.
+- **The surface.** The obligation names the surface that launched it: the
+  `launch_surface_id` of a supervised direct launch names the direct
+  launcher, not `rest-task`.
+
+_Operator decisions 2026-12-19:_
+
+- **How the request asks for an interactive session.** The request keeps
+  the task body (the `manager` block and `completionCriteria` already ride
+  it) and adds a field asking the daemon to create the session as
+  `POST /api/v1/sessions` does. There is no second request shape.
+- **Which modes "the passthrough modes" are.** Each is named by its flag
+  in [CLI/direct-launchers.md](CLI/direct-launchers.md) before the default
+  flips.
+- **Conflicting requests.** `--supervised` together with `--unsupervised`,
+  or with an explicit unmanaged mode, refuses the launch before anything
+  starts, naming both flags; neither wins.
+- **The direct launcher's surface id.** `direct-cli`, after the inventory's
+  `DirectCliAgent` (SS-1 "Surfaces that stay unmanaged"), for every
+  `ah <agent>` launcher.
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
@@ -835,6 +991,36 @@ environment variable configures a runner.
 3. **Storage.** The daemon stores the latest heartbeat in one column of the
    obligation (`session_obligations.latest_heartbeat_json`, SQLite and
    PostgreSQL), and its arrival time in the existing `latest_heartbeat_at`.
+   _Amendment (operator decision 2026-12-14, AD-AREQ9)._ A heartbeat is not
+   written when it arrives; the daemon keeps the latest heartbeat of each
+   session and its arrival time in memory, and writes the column and
+   `latest_heartbeat_at` only when:
+   - the report differs from the stored one in anything but its `sent_at_ms`
+     (a new epoch, runner, boot or containment state);
+   - the stored one is at least 60 seconds old (the coarse liveness mark: the
+     column is never more than 60 seconds behind a live runner);
+   - the report is an end record, which is always written at once; or
+   - the daemon shuts down, which writes each session's latest heartbeat
+     first.
+
+   Rule 2's staleness is judged from the in-memory arrival time. A daemon
+   with no in-memory heartbeat of a session (it has just started, or has
+   replaced a daemon in a hot upgrade) treats that runner as _unknown_, not
+   stale: the stored arrival time is at most 60 seconds old, not 5, so it
+   cannot show three missed heartbeats. Such a daemon judges the runner only
+   after one heartbeat interval has passed since it started, and finds it
+   stale only by the in-memory arrival time from then on.
+   - _Rationale._ A committed write that syncs to disk (`synchronous = FULL`)
+     for every heartbeat of every session cost the idle daemon about
+     ten commits a second at fifty sessions, each with the statements around
+     it, and woke it at that pace on a host where nothing happened.
+   - _Observation._ Satisfaction is observed at N idle sessions (the
+     idle-session bench) as the daemon's committed writes of heartbeats per
+     second: at most about N/60 (one per session every 60 seconds; N unchanged
+     beats cause at most about N/12 writes), not N/5;
+     in an end record and a shutdown that are written at once; and in a
+     restarted daemon that waits a heartbeat before it calls a runner stale.
+
 4. **The end record.** The runner's end record (the classified end of its
    execution, §5 "Implementation") travels to the daemon through the runner's
    in-memory replay buffer as a never-published carrier frame of sequence

@@ -23,24 +23,26 @@
 
 ** M0: Policy Data Model and Configuration Surface
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] =inbound_agent_policies= and =inbound_session_audit= tables (Postgres + SQLite migrations)
-    - [ ] =inbound-agent-policy-template.schema.json= under specs/Schemas/
-    - [ ] =[[inbound_policy]]= TOML config entries for local/self-hosted mode, merged per Configuration.md precedence
-    - [ ] Built-in policies (=quarantine=, =bound-conversation=, =trusted-task=) seeded and non-deletable
-    - [ ] Policy CRUD in ah-core with version bumps on edit
+    - [X] =inbound_agent_policies= and =inbound_session_audit= tables (Postgres + SQLite migrations)
+    - [X] =inbound-agent-policy-template.schema.json= under specs/Schemas/
+    - [X] =[[inbound_policy]]= TOML config entries for local/self-hosted mode, merged per Configuration.md precedence
+    - [X] The five built-in policies of Inbound-Agent-Policies.md § "The built-ins' values" seeded and non-deletable, =quarantine= and =voice-ambient= only strengthened
+    - [X] Policy CRUD in ah-core with version bumps on edit
 
 *** Verification
     - test_name: inbound_policy_schema_roundtrip
       description: Template JSON validates against the published schema; invalid sandbox profile names and delivery-rights values are rejected
-      status: pending
+      file: crates/ah-config-types/tests/inbound_policy.rs
+      status: passing
     - test_name: inbound_policy_builtin_seed_and_protect
-      description: Built-in policies exist for a fresh tenant; deleting quarantine fails; strengthening it succeeds and bumps version
-      status: pending
+      description: Built-in policies exist for a fresh organization; deleting quarantine fails; strengthening it succeeds and bumps version; weakening it fails
+      file: crates/ah-core/tests/inbound_policy_service.rs
+      status: passing
 
 ** M1: Policy Resolution in the Inbound Pipeline
    :PROPERTIES:
