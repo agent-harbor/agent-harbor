@@ -721,9 +721,9 @@ impl AgentExecutor for CursorAgent {
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
-        if !config.mcp_servers.is_empty() {
-            cmd.arg("--approve-mcps");
-        }
+        // No `--approve-mcps` (SEC-1022): each MCP server waits for the
+        // user's approval in Cursor. An operator who wants the flag passes it
+        // after `--` (`config.passthrough_args`).
 
         // Set custom HOME/XDG only for isolated-home launches. Host-home
         // launches should use Cursor's native credentials/config unchanged.
