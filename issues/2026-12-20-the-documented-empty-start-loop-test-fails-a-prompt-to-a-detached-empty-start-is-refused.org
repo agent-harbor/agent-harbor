@@ -1,0 +1,59 @@
+#+TITLE: The documented empty-start loop test fails: a prompt to a detached empty start is refused because the agent never reaches its prompt boundary
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-20
+  :observed_in: agent-harbor =agents= at =b923e9740b= and at =8f0d22ffc4= (=split-start-rs=), a Linux fleet host, test binaries freshly built by =just build-rust-test-binaries=
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs=, =ah session prompt= delivery to a detached =--non-interactive= empty start
+  :END:
+
+* Observed
+
+  =just test-rust-package launcher-commands-e2e --test launcher_empty_start=
+  runs seven tests. Six pass. The seventh,
+  =test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id=,
+  fails after about 133 s, three runs out of three:
+
+  #+begin_example
+  panicked at tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs:795:5:
+  a prompt to the printed id is delivered, not refused:
+      "deliveryState": "rejected",
+      "stopReason": "delivery_rejected",
+      "stopDetail": "not delivered at the agent's prompt boundary: not delivered
+                     within 120s: the agent did not reach its prompt boundary"
+  #+end_example
+
+  The test launches =ah session new --branch <id> --role implementation
+  --agent claude --non-interactive --no-sandbox --detach= with the fixture's
+  mock ACP bridge first on =PATH=. The launch succeeds and prints its session
+  id. The first =ah --json session prompt <id> "…"= then blocks for 120 s and
+  is rejected as above.
+
+  It fails the same way on =agents= at =b923e9740b= (the parent of the
+  =start.rs= split, binaries rebuilt for that tree) and on =8f0d22ffc4= (the
+  split), once under heavy host load (about 150) and twice with the host
+  quiet (load about 20). So it predates the split and is not a load-dependent
+  flake. The other six tests of the file pass on =8f0d22ffc4=, including the
+  detached-launch ones.
+
+* Expected
+
+  =specs/CLI/direct-launchers.md= § "Starting empty": a =--non-interactive=
+  launch with no prompt is "live, has an id, has run no turn, and waits for
+  =ah session prompt <id>=". =specs/Session-Lifecycle.md= § "Unified Delivery"
+  says a follow-up prompt is delivered "at its prompt boundary, or by resume
+  once the launcher has exited, rather than refused". The documented loop
+  (launch empty, take the printed id, prompt it) should deliver the prompt.
+
+* Notes
+
+  - Not yet narrowed. Candidates: the empty start's ACP bridge never reports
+    a prompt boundary to the delivery path (the structured consumer is not
+    registered, so delivery falls back to the terminal route and waits); or
+    the fixture's mock ACP bridge no longer matches what the launcher starts
+    for =--agent claude=.
+  - The test's own retry loop (90 s, for =structured_prompt_unavailable=)
+    never retries: the first prompt call blocks for the full 120 s delivery
+    window and returns =rejected=, which the loop treats as final.
+  - Related but distinct: [[file:2026-10-12-an-empty-start-is-specified-as-an-acp-launch-which-contradicts-unified-delivery.org][the 10-12 empty-start-as-ACP record]].
