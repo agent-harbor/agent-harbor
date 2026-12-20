@@ -888,6 +888,28 @@ The details below were settled in implementing these requirements (M4 P3,
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
+- **Storing on a busy ledger.** _Amendment (M5a step 5, 2026-12-12),
+  proposed, pending the operator's review._ A report the daemon receives is
+  not lost to a busy ledger: the runner sends it again only after its next
+  registration, and an `ended` report that is not stored leaves its lost
+  session without recovery (§4, "When the supervisor runs"). Storing a
+  report takes the ledger's write lock before it reads
+  the obligation (on SQLite a write as its transaction's first statement,
+  as `BEGIN IMMEDIATE` would), so another writer that commits meanwhile is
+  waited out on the busy timeout instead of failing the store at once with
+  `SQLITE_BUSY_SNAPSHOT`; PostgreSQL's store is unchanged. A store that
+  still fails because the ledger is busy is tried again, at most four
+  attempts in all, 100 ms before the first retry and twice the previous
+  pause before each later one. A report still not stored after the last
+  attempt is logged as an error naming its session, its epoch and its kind,
+  and its error is returned to the connection's handler; it is not stored
+  and no ledger record says so (the ledger is the busy resource). An `ended`
+  report lost this way is the case of a gone runner ("What the spool is
+  for", below): its end record stays in the runner's manifest (§3.4) for
+  M5's reconciliation. Whether the daemon must instead keep such a report and
+  store it later is open (milestone M5a, Q18).
+  (`ah_session_supervision::runner_reports::store_carried_report`,
+  `SessionObligationStore::record_runner_report`.)
 - **Settings.** The knobs are the host-scoped keys of
   [Configuration.md § `[supervision]`](Configuration.md#supervision-section):
   `supervision.report-spool` (default `false`),

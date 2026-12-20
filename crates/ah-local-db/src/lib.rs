@@ -295,6 +295,25 @@ impl Error {
     pub fn generic<S: Into<String>>(message: S) -> Self {
         Self::Generic(message.into())
     }
+
+    /// Whether this is SQLite finding the database busy: `SQLITE_BUSY` (5)
+    /// with its extended codes, among them `SQLITE_BUSY_SNAPSHOT` (517) and
+    /// `SQLITE_BUSY_TIMEOUT` (773), which a later attempt of the same
+    /// operation can outlast (<https://www.sqlite.org/rescode.html#busy>).
+    /// Nothing else is: not `SQLITE_LOCKED` (a conflict inside one
+    /// connection), and no PostgreSQL error, whose SQLSTATE is no SQLite
+    /// result code.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        let Self::Database(sqlx::Error::Database(database)) = self else {
+            return false;
+        };
+        database
+            .try_downcast_ref::<sqlx::sqlite::SqliteError>()
+            .and_then(sqlx::error::DatabaseError::code)
+            .and_then(|code| code.parse::<i64>().ok())
+            .is_some_and(|code| code & 0xff == 5)
+    }
 }
 
 /// Database connection and management.

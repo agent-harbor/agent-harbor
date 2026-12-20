@@ -6767,6 +6767,167 @@ async fn test_session_supervision_runner_report_is_stored_for_the_current_epoch(
     result.map_err(|error| anyhow::anyhow!("{error:#}\n{}", log.hint()))
 }
 
+/// How long [`ObligationWriterBetweenReadAndWrite`] gives its concurrent
+/// writer to commit before it lets the report's write go on. A writer that
+/// is not waiting on a lock commits within milliseconds; one that is waits
+/// on the report's transaction, and would wait the whole grace for nothing.
+const CONCURRENT_WRITER_GRACE: Duration = Duration::from_millis(300);
+
+/// A lifecycle probe that, each time `record_runner_report` has read the
+/// obligation row and before it writes the report, starts a concurrent
+/// writer of that very row on another pooled connection (a committed
+/// `revision` bump, which the report's conditional write does not read) and
+/// lets the report go on once that writer committed, or after
+/// [`CONCURRENT_WRITER_GRACE`] when the writer is still waiting for a lock.
+/// The writers still waiting are kept for the test to see them commit.
+struct ObligationWriterBetweenReadAndWrite {
+    db: Database,
+    log: TestLog,
+    pending: std::sync::Mutex<Vec<tokio::task::JoinHandle<Result<()>>>>,
+}
+
+impl ObligationWriterBetweenReadAndWrite {
+    async fn write(db: Database, session_id: String) -> Result<()> {
+        let sql = match db.backend() {
+            DatabaseBackend::Sqlite => {
+                "UPDATE session_obligations SET revision = revision + 1 WHERE session_id = ?"
+            }
+            DatabaseBackend::Postgres => {
+                "UPDATE session_obligations SET revision = revision + 1 WHERE session_id = $1"
+            }
+        };
+        let changed = sqlx::query(sql).bind(&session_id).execute(db.pool()).await?.rows_affected();
+        anyhow::ensure!(changed == 1, "the concurrent writer changed {changed} rows");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SessionObligationLifecycleProbe for ObligationWriterBetweenReadAndWrite {
+    async fn row_lock_requested(&self, _: SessionObligationLifecycleOperation, _: &str) {}
+
+    async fn row_lock_acquired(&self, _: SessionObligationLifecycleOperation, _: &str) {}
+
+    async fn runner_report_read(&self, session_id: &str) {
+        let mut writer = tokio::spawn(Self::write(self.db.clone(), session_id.to_string()));
+        match timeout(CONCURRENT_WRITER_GRACE, &mut writer).await {
+            Ok(joined) => {
+                let outcome = joined.map_err(anyhow::Error::from).and_then(|result| result);
+                self.log.record(format!(
+                    "concurrent writer committed between the read and the write: {outcome:?}"
+                ));
+                // Keep a failed writer for the test to report.
+                if outcome.is_err() {
+                    self.pending
+                        .lock()
+                        .expect("pending writers")
+                        .push(tokio::spawn(async move { outcome }));
+                }
+            }
+            Err(_) => {
+                self.log.record("concurrent writer waits for the report's write lock");
+                self.pending.lock().expect("pending writers").push(writer);
+            }
+        }
+    }
+}
+
+/// The defect of
+/// `issues/2026-12-12-an-ended-runner-report-that-meets-a-busy-sqlite-ledger-is-dropped-and-the-session-is-never-recovered.org`
+/// (Agent Session Supervision §3.3 rules 3 and 4; §4 "The supervisor pass
+/// over an ended runner report" acts only on a stored `ended` report), on a
+/// file-backed WAL SQLite ledger and on PostgreSQL: another writer of the
+/// obligation row commits between `record_runner_report`'s read of the row
+/// and its write of the report, and every report (heartbeats, then the
+/// `ended` one) is stored anyway, and the concurrent writer commits too. On
+/// SQLite a transaction that read first fails such an upgrade at once with
+/// `SQLITE_BUSY_SNAPSHOT` (517), which the busy timeout does not wait out
+/// (<https://www.sqlite.org/rescode.html#busy_snapshot>); a transaction that
+/// takes the write lock before it reads makes the writer wait instead.
+///
+/// Not real, and why: the interleaving is placed by the store's test-only
+/// lifecycle probe (`SessionObligationLifecycleProbe::runner_report_read`),
+/// which only starts a real writer on a real pooled connection at that point;
+/// the databases, the transactions and the locks are the real ones.
+#[tokio::test]
+async fn test_session_supervision_runner_report_is_stored_past_a_concurrent_writer() -> Result<()> {
+    use ah_domain_types::session_supervision::RunnerReportKind::{Ended, Heartbeat};
+    use ah_local_db::RunnerReportRecording as Recorded;
+    const HEARTBEATS: u64 = 8;
+    let log =
+        TestLog::new("test_session_supervision_runner_report_is_stored_past_a_concurrent_writer");
+    let result: Result<()> = async {
+        let (_sqlite_directory, databases) = callback_visible_databases(&log).await?;
+        for (backend, db) in databases {
+            let probe = Arc::new(ObligationWriterBetweenReadAndWrite {
+                db: db.clone(),
+                log: log.clone(),
+                pending: std::sync::Mutex::new(Vec::new()),
+            });
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default())
+                .with_lifecycle_probe(probe.clone());
+            let session_id = unique(&format!("runner-report-race-{backend}"));
+            store
+                .admit_start(&admission(
+                    &session_id,
+                    nonterminal_state(
+                        &session_id,
+                        5,
+                        DesiredProgress::Progressing,
+                        ObservedExecution::Absent,
+                    ),
+                ))
+                .await?;
+            let before = store.get(&session_id).await?.context("the admitted obligation")?.revision;
+            let mut failures = Vec::new();
+            let mut last = None;
+            for round in 1..=HEARTBEATS + 1 {
+                let kind = if round > HEARTBEATS { Ended } else { Heartbeat };
+                let report = runner_report(&session_id, Some(5), kind, round);
+                let outcome = store.record_runner_report(&report).await;
+                log.record(format!("{backend}: round {round} {kind:?} -> {outcome:?}"));
+                match outcome {
+                    Ok(Recorded::Stored) => last = Some(report),
+                    other => failures.push(format!("round {round} {kind:?}: {other:?}")),
+                }
+            }
+            let writers: Vec<_> =
+                probe.pending.lock().expect("pending writers").drain(..).collect();
+            for writer in writers {
+                let outcome = timeout(Duration::from_secs(90), writer)
+                    .await
+                    .context("a concurrent writer never committed")?;
+                if let Err(error) = outcome.map_err(anyhow::Error::from).and_then(|r| r) {
+                    failures.push(format!("concurrent writer: {error:#}"));
+                }
+            }
+            anyhow::ensure!(
+                failures.is_empty(),
+                "{backend}: a report lost to a concurrent writer: {failures:#?}"
+            );
+            let (stored, _) =
+                store.latest_runner_report(&session_id).await?.context("a stored report")?;
+            anyhow::ensure!(
+                Some(&stored) == last.as_ref() && stored.kind == Ended,
+                "{backend}: the stored report is not the ended one: {stored:?}"
+            );
+            // Vacuity guard: every round's concurrent writer ran and
+            // committed, so each report met one (storing a report itself
+            // leaves `revision` alone, §3.3 "Only the current epoch writes").
+            let row = store.get(&session_id).await?.context("the obligation row")?;
+            log.record(format!("{backend}: revision {before} -> {}", row.revision));
+            anyhow::ensure!(
+                row.revision == before + HEARTBEATS + 1,
+                "{backend}: {} concurrent writers committed, not one per report",
+                row.revision.saturating_sub(before)
+            );
+        }
+        Ok(())
+    }
+    .await;
+    result.map_err(|error| anyhow::anyhow!("{error:#}\n{}", log.hint()))
+}
+
 /// The obligation's `daemon_boot_id` and the session's durable
 /// `session_supervision` events, read for the adoption test.
 async fn adoption_state(db: &Database, session_id: &str) -> Result<(Option<String>, Vec<String>)> {
