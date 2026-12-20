@@ -36,6 +36,14 @@ reader for an approval prompt.
 
 These seed files (`.gemini/antigravity-cli/settings.json` and
 `cache/onboarding.json`) are written only into a home Agent Harbor owns. A
+held login's session-scoped home seeds its own state file
+(`jetski_state.pbtxt`, every onboarding step finished), settings
+(`enableTelemetry` off) and onboarding cache in each app data directory
+instead of linking them
+([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md)),
+so agy never opens its first-run dialog there, whose data-sharing consent is
+pre-ticked yes. Nothing in Agent Harbor confirms the onboarding or
+data-sharing dialog automatically. A
 `--home-isolation host` launch runs `agy` in the caller's own home, or with
 `--account` in a projection home whose entries are links into it, so the
 files there are the caller's own agy settings: the launch leaves them
