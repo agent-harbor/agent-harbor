@@ -29,6 +29,11 @@
 //!   `inbox_verdict_confirmed` event per confirmed item (FM-AREQ25); one
 //!   confirmed after the end reaches it at once; each one once, and a
 //!   discarded or unconfirmed one never.
+//! - **A delegated verdict is never relayed,** at the end or after it: only
+//!   a verdict the user confirmed is.
+//! - **An answered verdict keeps its answer:** a later engine frame for it
+//!   does not turn a confirmed verdict back into one to confirm, replace its
+//!   text, or undo a discard.
 //! - **Nothing waits:** turning the mode on is refused (409).
 //!
 //! # Mocks
@@ -41,7 +46,9 @@
 //!   needs a GPU talker, the STT and the thinking assistant. One liberty: the
 //!   engine moves to item 2 when the surface sends it audio, standing in for
 //!   the user saying "next", which the real engine decides from speech; the
-//!   item just done then has its verdict, "Decision n".
+//!   item just done then has its verdict, "Decision n". Two tests make it say
+//!   more (`EngineScript`): verdicts marked `delegated`, and a verdict
+//!   written again after the user answered it.
 //! - **The Manager LLM is `ScriptedManagerLlm`,** the decision framework's
 //!   replayable double, as in `evaluation_scheduler_rest.rs`: a live provider
 //!   is not deterministic. It records each prompt, so the test reads which
@@ -155,8 +162,37 @@ fn verdict(n: usize) -> Value {
     json!({ "type": "verdict", "n": n, "state": "written", "text": format!("Decision {n}") })
 }
 
+/// How the scripted engine departs from its plain script, for the tests that
+/// need an engine that says more.
+#[derive(Clone, Default)]
+struct EngineScript {
+    /// The items whose verdict the engine marks `delegated: true`: the user
+    /// delegated that decision, as the real engine records it.
+    delegated: Vec<usize>,
+    /// After each `verdict_answer` the hub sends, the engine writes that
+    /// verdict again, as "Rewritten n": a late engine frame for a verdict the
+    /// user has already answered.
+    rewrite_after_answer: bool,
+}
+
+impl EngineScript {
+    /// Item `n`'s verdict under this script.
+    fn verdict(&self, n: usize) -> Value {
+        let mut frame = verdict(n);
+        if self.delegated.contains(&n) {
+            frame["delegated"] = json!(true);
+        }
+        frame
+    }
+}
+
 /// The scripted engine (module docs).
 async fn scripted_engine() -> (SocketAddr, EngineLog) {
+    scripted_engine_with(EngineScript::default()).await
+}
+
+/// The scripted engine, departing from its plain script as `script` says.
+async fn scripted_engine_with(script: EngineScript) -> (SocketAddr, EngineLog) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind engine");
     let addr = listener.local_addr().expect("engine addr");
     let log = EngineLog::default();
@@ -167,6 +203,7 @@ async fn scripted_engine() -> (SocketAddr, EngineLog) {
                 return;
             };
             let log = accept_log.clone();
+            let script = script.clone();
             tokio::spawn(async move {
                 let path = Arc::new(Mutex::new(String::new()));
                 let seen = Arc::clone(&path);
@@ -213,13 +250,22 @@ async fn scripted_engine() -> (SocketAddr, EngineLog) {
                                     // The current item's verdict, then the end.
                                     let mut frames = Vec::new();
                                     if current >= 1 {
-                                        frames.push(verdict(current));
+                                        frames.push(script.verdict(current));
                                     }
                                     frames.push(
                                         json!({ "type": "ended", "reason": value["reason"] }),
                                     );
                                     frames.push(json!({ "type": "done" }));
                                     frames
+                                }
+                                Some("verdict_answer") if script.rewrite_after_answer => {
+                                    let n = value["n"].as_u64().unwrap_or(0);
+                                    vec![json!({
+                                        "type": "verdict",
+                                        "n": n,
+                                        "state": "written",
+                                        "text": format!("Rewritten {n}"),
+                                    })]
                                 }
                                 _ => vec![],
                             }
@@ -232,7 +278,7 @@ async fn scripted_engine() -> (SocketAddr, EngineLog) {
                                 vec![
                                     json!({ "type": "item_done", "reason": "user_next", "decisions": [] }),
                                     // The item just done has its verdict.
-                                    verdict(current - 1),
+                                    script.verdict(current - 1),
                                     json!({ "type": "item", "n": current, "of": items, "title": "next" }),
                                 ]
                             } else {
@@ -381,6 +427,31 @@ impl Hub {
         })
         .await
         .unwrap_or_else(|_| panic!("verdict {n} was written in time"))
+    }
+
+    /// Confirms or discards verdict `n` of `call` once, whatever the answer.
+    async fn try_answer_verdict(&self, call: &str, n: usize, action: &str) -> (StatusCode, Value) {
+        self.send(
+            self.client
+                .post(self.url(&format!("/voice/calls/{call}/verdicts/{n}")))
+                .json(&json!({ "action": action })),
+        )
+        .await
+    }
+
+    /// Verdict `n` of `call` as the hub keeps it (`GET .../verdicts`).
+    async fn kept_verdict(&self, call: &str, n: u64) -> Value {
+        let (status, body) = self
+            .send(self.client.get(self.url(&format!("/voice/calls/{call}/verdicts"))))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["verdicts"]
+            .as_array()
+            .expect("verdicts")
+            .iter()
+            .find(|verdict| verdict["n"].as_u64() == Some(n))
+            .cloned()
+            .unwrap_or_else(|| panic!("verdict {n} is kept: {body}"))
     }
 
     async fn start_mode(&self, surface: &str) -> (StatusCode, Value) {
@@ -762,4 +833,153 @@ async fn vcp_1f_confirmed_verdicts_reach_the_manager_only_after_the_mode_ends() 
     hub.answer_verdict(&call, 1, "confirm").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(relayed(&manager).len(), 2, "each decision is relayed once");
+}
+
+/// A hub with a relaying Manager over three waiting items, its inbox call
+/// started on `laptop` and answered: the items (id, session), the call id,
+/// the surface's media socket and the Manager.
+async fn relaying_call(
+    engine_addr: SocketAddr,
+    engine: &EngineLog,
+) -> (
+    Hub,
+    Vec<(String, String)>,
+    String,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    Arc<ScriptedManagerLlm>,
+) {
+    let manager = Arc::new(
+        ScriptedManagerLlm::new()
+            .with(ManagerSituation::InboxItemBrief, MANAGER_BRIEF)
+            .with(
+                ManagerSituation::InboxVerdictRelay,
+                "Relayed and journaled.",
+            ),
+    );
+    let hub = Hub::start(engine_addr, Some(manager.clone())).await;
+    for prompt in [
+        "Fix the flaky upload test",
+        "Rename the config key",
+        "Bump the toolchain",
+    ] {
+        hub.waiting_item(prompt).await;
+    }
+    let items = hub.inbox_items().await;
+    let (status, body) = hub.start_mode("laptop").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let call = body["callId"].as_str().expect("callId").to_string();
+    let media = hub.media(&call, "laptop").await;
+    engine.wait_for_type("answer").await;
+    (hub, items, call, media, manager)
+}
+
+/// A delegated verdict is recorded as decided by the engine alone: the hub
+/// has no sign the user delegated anything, and it never passed the read-back's
+/// Undo window. So it is never relayed: not when the call ends, and not
+/// after, when the user cannot confirm it either. Only the confirmed item 2
+/// is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_a_delegated_verdict_is_never_relayed() {
+    let mut log = TestLog::new("delegated-not-relayed");
+    let (engine_addr, engine) = scripted_engine_with(EngineScript {
+        delegated: vec![1, 3],
+        ..EngineScript::default()
+    })
+    .await;
+    let (hub, items, call, mut media, manager) = relaying_call(engine_addr, &engine).await;
+    log.line(format!("items: {items:?}"));
+
+    // Items 1 (delegated) and 2 are done; the user confirms 2.
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    hub.answer_verdict(&call, 2, "confirm").await;
+    assert_eq!(hub.kept_verdict(&call, 1).await["state"], "delegated");
+
+    // The mode ends; item 3's verdict, written at the hang-up, is delegated
+    // too. Only item 2 reaches the Manager.
+    let (status, body) = hub.send(hub.client.delete(hub.url("/voice/inbox-mode"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    eventually("item 2's decision is relayed", || {
+        relayed(&manager).len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let prompts = relayed(&manager);
+    log.line(format!("relayed: {prompts:?}"));
+    assert_eq!(
+        prompts.len(),
+        1,
+        "only the confirmed verdict is relayed: {prompts:?}"
+    );
+    assert!(
+        prompts[0].contains(items[1].0.as_str()) && prompts[0].contains("Decision 2"),
+        "{}",
+        prompts[0]
+    );
+    assert_eq!(hub.kept_verdict(&call, 3).await["state"], "delegated");
+
+    // After the end a delegated verdict cannot be confirmed into a relay.
+    for n in [1, 3] {
+        let (status, body) = hub.try_answer_verdict(&call, n, "confirm").await;
+        assert_eq!(status, StatusCode::CONFLICT, "verdict {n}: {body}");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let prompts = relayed(&manager);
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts.iter().all(|p| !p.contains("Decision 1") && !p.contains("Decision 3")),
+        "a delegated decision is never relayed: {prompts:?}"
+    );
+}
+
+/// A verdict the user answered keeps that answer: a later engine frame for
+/// the same item neither turns a confirmed verdict back into one to confirm
+/// (losing its relay) nor replaces its text, and a discarded one stays
+/// discarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_a_later_engine_frame_does_not_overwrite_an_answered_verdict() {
+    let mut log = TestLog::new("answered-verdict-kept");
+    let (engine_addr, engine) = scripted_engine_with(EngineScript {
+        rewrite_after_answer: true,
+        ..EngineScript::default()
+    })
+    .await;
+    let (hub, items, call, mut media, manager) = relaying_call(engine_addr, &engine).await;
+    log.line(format!("items: {items:?}"));
+
+    // Items 1 and 2 are done; the user confirms 1 and discards 2, and the
+    // engine writes each of them again.
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    hub.answer_verdict(&call, 1, "confirm").await;
+    hub.answer_verdict(&call, 2, "discard").await;
+    eventually("the engine heard both answers", || {
+        engine.of_type("verdict_answer").len() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = hub.kept_verdict(&call, 1).await;
+    let second = hub.kept_verdict(&call, 2).await;
+    log.line(format!("kept: {first} {second}"));
+    assert_eq!(first["state"], "confirmed", "{first}");
+    assert_eq!(first["text"], "Decision 1", "{first}");
+    assert_eq!(second["state"], "discarded", "{second}");
+
+    // The mode ends: the confirmed decision, as confirmed, reaches the Manager.
+    let (status, body) = hub.send(hub.client.delete(hub.url("/voice/inbox-mode"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    eventually("item 1's decision is relayed", || {
+        relayed(&manager).len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let prompts = relayed(&manager);
+    log.line(format!("relayed: {prompts:?}"));
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].contains(items[0].0.as_str()) && prompts[0].contains("Decision 1"),
+        "{}",
+        prompts[0]
+    );
+    assert!(!prompts[0].contains("Rewritten"), "{}", prompts[0]);
 }

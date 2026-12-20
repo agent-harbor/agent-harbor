@@ -304,8 +304,8 @@
       =item_brief= frame (asked of call-demo, 2026-12-14)
     - [ ] Nothing relayed or journaled while the mode is on; after it ends, the Manager relays each
       confirmed verdict to its session through the owning manager, and an unconfirmed one stays
-      "A verdict to confirm". The hub raises the Manager event =inbox_verdict_confirmed= per confirmed (or
-      delegated) item verdict once the call has ended (FM-AREQ25, proposed 2026-12-17)
+      "A verdict to confirm". The hub raises the Manager event =inbox_verdict_confirmed= per confirmed
+      item verdict once the call has ended (FM-AREQ25, proposed 2026-12-17)
     - [X] The WebUI: the "Inbox by voice" toggle where the user starts it (WebUI-Task-Details-Page.md
       TDP-AREQ21, agreed by ux-home 2026-12-14: enabled while the mode is on, pressed with "Inbox by
       voice: on", mirrored in the bell dropdown), "Item k of N: <title>" in the call bar and panel, and the verdicts

@@ -338,8 +338,10 @@ impl EngineCall {
     /// error?, confidence?, delegated?}`; older scripts said `status`) as the
     /// call's verdict to review: `to_confirm`, or `delegated` when the engine
     /// says the user delegated the decision it records,
-    /// replacing an earlier one with the same number, and returns the stream
-    /// frame that carries it.
+    /// replacing an earlier one with the same number that the user has not
+    /// answered yet, and returns the stream frame that carries it. A verdict
+    /// the user confirmed or discarded is kept as answered, and the frame
+    /// that carries it is returned unchanged.
     fn keep_verdict(&self, value: &Value) -> CallFrame {
         let engine_n = value.get("n").cloned().unwrap_or(Value::Null);
         let n = engine_n.as_u64().unwrap_or(1);
@@ -368,6 +370,24 @@ impl EngineCall {
         };
         let mut verdicts = self.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match verdicts.iter_mut().find(|kept| kept.n == n) {
+            // The user has answered this verdict: their answer stands. A later
+            // engine frame for it (a rewrite, or one marking it delegated) would
+            // otherwise turn a confirmed decision back into one to confirm, or
+            // replace the text the user confirmed, and change what is relayed.
+            Some(kept)
+                if matches!(
+                    kept.state,
+                    VerdictState::Confirmed | VerdictState::Discarded
+                ) =>
+            {
+                tracing::info!(
+                    call = %self.call_id,
+                    n,
+                    state = ?kept.state,
+                    "an engine verdict for an answered verdict is ignored"
+                );
+                return verdict_frame(kept);
+            }
             Some(kept) => *kept = verdict.clone(),
             None => verdicts.push(verdict.clone()),
         }

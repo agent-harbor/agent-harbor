@@ -36,8 +36,10 @@
 //! again when an item comes up in a later run.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use ah_areq_ledger::journal;
 use ah_manager_agent::decision::{ManagerLlm, ManagerSituation};
 use ah_rest_api_contract::InboxItem;
 use chrono::{DateTime, Utc};
@@ -199,50 +201,62 @@ pub const RELAY_EVENT: &str = "inbox_verdict_confirmed";
 /// The relay event's prompt template, under `agents/manager/`.
 pub const RELAY_TEMPLATE: &str = "Relay-Inbox-Verdict";
 
-/// Whether a verdict carries a decision to relay: confirmed, or delegated
-/// (recorded as decided), with its text.
-fn decided(verdict: &crate::voice_engine::CallVerdict) -> Option<&str> {
+/// The decision a verdict carries to relay, with its number: only one the
+/// user confirmed. A delegated verdict is never relayed. The engine alone
+/// marks it delegated, the hub has no record that the user delegated that
+/// decision, and the read-back's Undo window (`specs/Voice-Channel.md` § The
+/// Inbox Voice Mode) does not exist for it yet.
+fn confirmed_decision(verdict: &crate::voice_engine::CallVerdict) -> Option<(u64, &str)> {
     use crate::voice_engine::VerdictState;
     match verdict.state {
-        VerdictState::Confirmed | VerdictState::Delegated => verdict.text.as_deref(),
+        VerdictState::Confirmed => verdict.text.as_deref().map(|text| (verdict.n, text)),
         _ => None,
     }
 }
 
 impl InboxModes {
-    /// The call has ended: each decided verdict not yet relayed is
+    /// The call has ended: each confirmed verdict not yet relayed is
     /// returned, marked relayed.
     fn end(&self, call: &EngineCall) -> Vec<VerdictToRelay> {
+        let verdicts = call.verdicts();
+        self.end_with(
+            &call.call_id,
+            verdicts.iter().filter_map(confirmed_decision),
+        )
+    }
+
+    /// The call `call_id` has ended with these confirmed `decisions` (the
+    /// verdict's number and text): each one not yet relayed is returned,
+    /// marked relayed. A second end of the same call (a replayed `done`)
+    /// returns only what was confirmed since.
+    fn end_with<'a>(
+        &self,
+        call_id: &str,
+        decisions: impl IntoIterator<Item = (u64, &'a str)>,
+    ) -> Vec<VerdictToRelay> {
         let mut calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = calls.get_mut(&call.call_id) else {
+        let Some(entry) = calls.get_mut(call_id) else {
             return Vec::new();
         };
         entry.over = true;
-        let mut out = Vec::new();
-        for verdict in call.verdicts() {
-            if let Some(event) = Self::take(entry, &call.call_id, &verdict) {
-                out.push(event);
-            }
-        }
-        out
+        decisions
+            .into_iter()
+            .filter_map(|(n, decision)| Self::take(entry, call_id, n, decision))
+            .collect()
     }
 
-    /// Marks `verdict` of an ended call relayed and returns its event, unless
-    /// it carries no decision, names no item, or was relayed already.
-    fn take(
-        entry: &mut ModeCall,
-        call_id: &str,
-        verdict: &crate::voice_engine::CallVerdict,
-    ) -> Option<VerdictToRelay> {
-        let decision = decided(verdict)?;
-        let index = usize::try_from(verdict.n.checked_sub(1)?).ok()?;
+    /// Marks verdict `n` of an ended call relayed and returns its event,
+    /// unless it names no item or was relayed already. Every relay passes
+    /// here under the `calls` lock, so a confirm racing the end relays once.
+    fn take(entry: &mut ModeCall, call_id: &str, n: u64, decision: &str) -> Option<VerdictToRelay> {
+        let index = usize::try_from(n.checked_sub(1)?).ok()?;
         let item = entry.items.get(index)?;
-        if !entry.relayed.insert(verdict.n) {
+        if !entry.relayed.insert(n) {
             return None;
         }
         Some(VerdictToRelay {
             call_id: call_id.to_string(),
-            n: verdict.n,
+            n,
             item_id: item.item_id.clone(),
             session_id: item.session_id.clone(),
             question: item.question.clone(),
@@ -377,25 +391,58 @@ pub fn render_prompt(
     event: &BriefNeeded,
     item: &ModeItem,
 ) -> String {
-    let body = template
-        .replace("{{ITEM_ID}}", &event.item_id)
-        .replace("{{POSITION}}", &event.position.to_string())
-        .replace("{{OF}}", &event.of.to_string())
-        .replace("{{CALL_ID}}", &event.call_id)
-        .replace("{{ITEM_REVISION}}", &event.item_revision)
-        .replace("{{ITEM_TITLE}}", &item.title)
-        .replace("{{ITEM_KIND}}", &item.kind)
-        .replace(
-            "{{SESSION_ID}}",
-            item.session_id.as_deref().unwrap_or("none"),
-        )
-        .replace("{{QUESTION}}", item.question.as_deref().unwrap_or("none"))
-        .replace("{{EXPLANATION}}", &item.explanation);
+    let position = event.position.to_string();
+    let of = event.of.to_string();
+    let body = fill_placeholders(
+        template,
+        &[
+            ("ITEM_ID", &event.item_id),
+            ("POSITION", &position),
+            ("OF", &of),
+            ("CALL_ID", &event.call_id),
+            ("ITEM_REVISION", &event.item_revision),
+            ("ITEM_TITLE", &item.title),
+            ("ITEM_KIND", &item.kind),
+            ("SESSION_ID", item.session_id.as_deref().unwrap_or("none")),
+            ("QUESTION", item.question.as_deref().unwrap_or("none")),
+            ("EXPLANATION", &item.explanation),
+        ],
+    );
     if role_prompt.trim().is_empty() {
         body
     } else {
         format!("{role_prompt}\n\n{body}")
     }
+}
+
+/// `template` with each `{{NAME}}` of `values` replaced by its value, in one
+/// pass: a value is never scanned again. So a session's own text that
+/// contains a placeholder (a question reading "{{DECISION}}") stays as
+/// written, instead of being expanded by a later replacement. A `{{…}}` not
+/// in `values` is kept as it is.
+fn fill_placeholders(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let known = after.find("}}").and_then(|end| {
+            let name = &after[..end];
+            values.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value, end))
+        });
+        match known {
+            Some((value, end)) => {
+                out.push_str(value);
+                rest = &after[end + 2..];
+            }
+            None => {
+                out.push_str("{{");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Hands `event` to the Manager and stores the brief it writes. An empty or
@@ -616,7 +663,9 @@ pub fn verdict_confirmed(
             // Nothing is relayed while the mode is on: it goes at the end.
             return true;
         }
-        InboxModes::take(entry, &call.call_id, verdict).map(|e| (entry.tenant.clone(), e))
+        confirmed_decision(verdict)
+            .and_then(|(n, decision)| InboxModes::take(entry, &call.call_id, n, decision))
+            .map(|e| (entry.tenant.clone(), e))
     };
     if let Some((tenant, event)) = event {
         raise_relay(state, &tenant, event);
@@ -627,16 +676,18 @@ pub fn verdict_confirmed(
 /// The relay event's prompt: the Manager's role prompt, then `template` with
 /// the event filled in.
 pub fn render_relay_prompt(role_prompt: &str, template: &str, event: &VerdictToRelay) -> String {
-    let body = template
-        .replace("{{CALL_ID}}", &event.call_id)
-        .replace("{{N}}", &event.n.to_string())
-        .replace("{{ITEM_ID}}", &event.item_id)
-        .replace(
-            "{{SESSION_ID}}",
-            event.session_id.as_deref().unwrap_or("none"),
-        )
-        .replace("{{QUESTION}}", event.question.as_deref().unwrap_or("none"))
-        .replace("{{DECISION}}", &event.decision);
+    let n = event.n.to_string();
+    let body = fill_placeholders(
+        template,
+        &[
+            ("CALL_ID", &event.call_id),
+            ("N", &n),
+            ("ITEM_ID", &event.item_id),
+            ("SESSION_ID", event.session_id.as_deref().unwrap_or("none")),
+            ("QUESTION", event.question.as_deref().unwrap_or("none")),
+            ("DECISION", &event.decision),
+        ],
+    );
     if role_prompt.trim().is_empty() {
         body
     } else {
@@ -644,40 +695,137 @@ pub fn render_relay_prompt(role_prompt: &str, template: &str, event: &VerdictToR
     }
 }
 
+/// Why a confirmed decision did not reach the Manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayFailure {
+    /// No Manager runs for the tenant.
+    NoManager,
+    /// The relay prompt could not be loaded.
+    NoPrompt(String),
+    /// The Manager was asked and failed.
+    Manager(String),
+}
+
+impl std::fmt::Display for RelayFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoManager => write!(f, "no Manager runs for this tenant"),
+            Self::NoPrompt(error) => write!(f, "the relay prompt is missing: {error}"),
+            Self::Manager(error) => write!(f, "the Manager could not take it: {error}"),
+        }
+    }
+}
+
+/// Hands `event` to the Manager `llm` with the relay prompt (`template`,
+/// after `role_prompt`).
+pub async fn deliver_relay(
+    llm: &dyn ManagerLlm,
+    role_prompt: &str,
+    template: &str,
+    event: &VerdictToRelay,
+) -> Result<(), RelayFailure> {
+    let prompt = render_relay_prompt(role_prompt, template, event);
+    llm.respond(ManagerSituation::InboxVerdictRelay, &prompt)
+        .await
+        .map(|_| ())
+        .map_err(|error| RelayFailure::Manager(error.to_string()))
+}
+
+/// A confirmed decision did not reach the Manager: it is logged, and a
+/// Manager Journal entry under `journal_root` (when one is known) records it,
+/// so it is not dropped silently. It stays in the call's record. Delivery is
+/// in memory and at most once, so nothing retries it. Returns the entry's
+/// path, when one was written.
+pub fn record_unrelayed(
+    journal_root: Option<&Path>,
+    event: &VerdictToRelay,
+    failure: &RelayFailure,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<PathBuf> {
+    tracing::warn!(
+        event = RELAY_EVENT,
+        call = %event.call_id,
+        item = %event.item_id,
+        n = event.n,
+        %failure,
+        "an inbox decision was not relayed; it stays in the call's record"
+    );
+    let root = journal_root?;
+    let one_line = |text: &str| text.replace(['\n', '\r'], " ");
+    let entry = journal::Entry {
+        title: format!("Inbox decision not relayed: {}", one_line(&event.item_id)),
+        scope: "fleet".to_string(),
+        campaign: None,
+        repos: Vec::new(),
+        // Refs may hold no comma (the journal schema).
+        refs: [
+            format!("inbox-item:{}", event.item_id),
+            format!("voice-call:{}", event.call_id),
+        ]
+        .into_iter()
+        .map(|r| r.replace(',', "_"))
+        .collect(),
+        body: vec![
+            format!(
+                "The decision confirmed in inbox call {} for item {} (n {}) did not reach the Manager: {}.",
+                event.call_id,
+                event.item_id,
+                event.n,
+                one_line(&failure.to_string())
+            ),
+            format!("Decision: {}", one_line(&event.decision)),
+            format!(
+                "It stays in the call's record (GET /api/v1/voice/calls/{}/verdicts); session {} still waits for it.",
+                event.call_id,
+                event.session_id.as_deref().unwrap_or("none")
+            ),
+        ],
+    };
+    let slug = format!("inbox-decision-not-relayed-{}-{}", event.call_id, event.n);
+    match journal::append_entry(root, &entry, &slug, now) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            tracing::warn!(%error, item = %event.item_id, "the unrelayed inbox decision could not be journaled");
+            None
+        }
+    }
+}
+
 /// Raises `inbox_verdict_confirmed`: the Manager relays the decision to the
 /// item's session through its owning manager and journals it, in an event
-/// fork. With no Manager for the tenant the decision stays in the call's
-/// record.
+/// fork. A decision that cannot reach the Manager is logged and journaled
+/// ([`record_unrelayed`]) and stays in the call's record.
 fn raise_relay(state: &AppState, tenant: &str, event: VerdictToRelay) {
     tracing::info!(event = RELAY_EVENT, call = %event.call_id, item = %event.item_id, n = event.n, "raised");
     let state = state.clone();
     let tenant = tenant.to_string();
     tokio::spawn(async move {
-        crate::manager_fresh_spawn::ensure_installed(&state, &tenant).await;
-        let Some(setup) = crate::manager_fresh_spawn::slot_for(&state, &tenant).get() else {
-            tracing::warn!(item = %event.item_id, "no Manager runs for this tenant: the decision stays in the call's record");
-            return;
-        };
-        let template = match ah_lib_loader::AhLib::embedded().manager_template(RELAY_TEMPLATE) {
-            Ok(template) => template,
-            Err(error) => {
-                tracing::warn!(%error, "the relay prompt is missing; the decision stays in the call's record");
-                return;
-            }
-        };
-        let role_prompt = state
-            .config
-            .manager_spawn
-            .as_ref()
-            .map(|spawn| spawn.seed.role_prompt.clone())
-            .unwrap_or_default();
-        let prompt = render_relay_prompt(&role_prompt, &template, &event);
-        match setup.llm.respond(ManagerSituation::InboxVerdictRelay, &prompt).await {
-            Ok(_) => {
+        let spawn = state.config.manager_spawn.as_ref();
+        let journal_root = spawn.map(|spawn| spawn.seed.root.clone());
+        let outcome = async {
+            crate::manager_fresh_spawn::ensure_installed(&state, &tenant).await;
+            let setup = crate::manager_fresh_spawn::slot_for(&state, &tenant)
+                .get()
+                .ok_or(RelayFailure::NoManager)?;
+            let template = ah_lib_loader::AhLib::embedded()
+                .manager_template(RELAY_TEMPLATE)
+                .map_err(|error| RelayFailure::NoPrompt(error.to_string()))?;
+            let role_prompt =
+                spawn.map(|spawn| spawn.seed.role_prompt.as_str()).unwrap_or_default();
+            deliver_relay(setup.llm.as_ref(), role_prompt, &template, &event).await
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
                 tracing::info!(item = %event.item_id, "the Manager took an inbox decision to relay")
             }
-            Err(error) => {
-                tracing::warn!(item = %event.item_id, %error, "the Manager could not take an inbox decision to relay")
+            Err(failure) => {
+                record_unrelayed(
+                    journal_root.as_deref(),
+                    &event,
+                    &failure,
+                    chrono::Utc::now(),
+                );
             }
         }
     });
@@ -772,5 +920,146 @@ mod tests {
     fn a_changed_question_is_another_revision() {
         assert_ne!(fnv1a("Ship it?"), fnv1a("Ship it now?"));
         assert_eq!(fnv1a(""), 0xcbf2_9ce4_8422_2325);
+    }
+
+    fn relay_event(question: Option<&str>) -> VerdictToRelay {
+        VerdictToRelay {
+            call_id: "c1".into(),
+            n: 1,
+            item_id: "s1@5".into(),
+            session_id: Some("s1".into()),
+            question: question.map(str::to_owned),
+            decision: "Ship it on Monday.".into(),
+        }
+    }
+
+    /// An inbox call over items `a` and `b`, kept as the hub keeps one.
+    fn modes_with_call(call_id: &str) -> InboxModes {
+        let modes = InboxModes::default();
+        modes.calls.lock().unwrap().insert(
+            call_id.into(),
+            ModeCall {
+                tenant: "t1".into(),
+                items: vec![item("a", Some("A?")), item("b", Some("B?"))],
+                over: false,
+                relayed: HashSet::new(),
+            },
+        );
+        modes
+    }
+
+    fn items_of(events: &[VerdictToRelay]) -> Vec<&str> {
+        events.iter().map(|e| e.item_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_question_that_names_a_placeholder_is_not_expanded() {
+        let event = relay_event(Some("Should I write {{DECISION}} into {{N}}?"));
+        let prompt = render_relay_prompt("", "Q: {{QUESTION}} | D: {{DECISION}}", &event);
+        assert_eq!(
+            prompt,
+            "Q: Should I write {{DECISION}} into {{N}}? | D: Ship it on Monday."
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_unclosed_placeholder_is_kept_as_written() {
+        let filled = fill_placeholders("{{NOPE}} {{N}} {{N", &[("N", "2")]);
+        assert_eq!(filled, "{{NOPE}} 2 {{N");
+    }
+
+    #[test]
+    fn a_replayed_end_relays_each_decision_once() {
+        let modes = modes_with_call("c1");
+        let first = modes.end_with("c1", [(1, "Yes")]);
+        assert_eq!(items_of(&first), ["a"]);
+        assert_eq!(first[0].decision, "Yes");
+        // A second `done` for the same call relays nothing already relayed,
+        // and only what was confirmed since.
+        assert!(modes.end_with("c1", [(1, "Yes")]).is_empty());
+        assert_eq!(
+            items_of(&modes.end_with("c1", [(1, "Yes"), (2, "No")])),
+            ["b"]
+        );
+    }
+
+    #[test]
+    fn a_confirm_racing_the_end_relays_once_in_either_order() {
+        // The end takes the decision first: the confirm that follows finds it
+        // relayed.
+        let modes = modes_with_call("c1");
+        assert_eq!(items_of(&modes.end_with("c1", [(1, "Yes")])), ["a"]);
+        {
+            let mut calls = modes.calls.lock().unwrap();
+            let entry = calls.get_mut("c1").unwrap();
+            assert!(InboxModes::take(entry, "c1", 1, "Yes").is_none());
+        }
+        // The confirm takes it first, once the call is over: the end that
+        // follows relays nothing more.
+        let modes = modes_with_call("c2");
+        {
+            let mut calls = modes.calls.lock().unwrap();
+            let entry = calls.get_mut("c2").unwrap();
+            entry.over = true;
+            assert!(InboxModes::take(entry, "c2", 1, "Yes").is_some());
+        }
+        assert!(modes.end_with("c2", [(1, "Yes")]).is_empty());
+    }
+
+    #[test]
+    fn a_verdict_naming_no_item_is_not_relayed() {
+        let modes = modes_with_call("c1");
+        assert!(modes.end_with("c1", [(0, "x"), (3, "y")]).is_empty());
+        assert!(modes.end_with("unknown", [(1, "x")]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_relay_the_manager_fails_is_logged_and_journaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = relay_event(Some("Ship it?"));
+        // The scripted Manager has no answer for the relay: it fails.
+        let manager = ah_manager_agent::decision::ScriptedManagerLlm::new();
+        let failure = deliver_relay(&manager, "", "{{DECISION}}", &event)
+            .await
+            .expect_err("the Manager fails");
+        assert!(matches!(failure, RelayFailure::Manager(_)), "{failure:?}");
+        let path = record_unrelayed(Some(dir.path()), &event, &failure, Utc::now())
+            .expect("a journal entry");
+        let entry = std::fs::read_to_string(&path).unwrap();
+        for expected in [
+            "s1@5",
+            "c1",
+            "Ship it on Monday.",
+            "did not reach the Manager",
+            "session s1",
+        ] {
+            assert!(entry.contains(expected), "{expected:?} in {entry}");
+        }
+    }
+
+    #[test]
+    fn a_relay_with_no_manager_is_journaled_and_no_root_journals_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = relay_event(None);
+        let path = record_unrelayed(
+            Some(dir.path()),
+            &event,
+            &RelayFailure::NoManager,
+            Utc::now(),
+        )
+        .expect("a journal entry");
+        let entry = std::fs::read_to_string(path).unwrap();
+        assert!(entry.contains("no Manager runs for this tenant"), "{entry}");
+        assert!(record_unrelayed(None, &event, &RelayFailure::NoManager, Utc::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_relay_the_manager_takes_succeeds() {
+        let manager = ah_manager_agent::decision::ScriptedManagerLlm::new()
+            .with(ManagerSituation::InboxVerdictRelay, "Relayed.");
+        deliver_relay(&manager, "", "{{DECISION}}", &relay_event(None))
+            .await
+            .expect("relayed");
+        assert_eq!(manager.recorded_prompts()[0].1, "Ship it on Monday.");
     }
 }

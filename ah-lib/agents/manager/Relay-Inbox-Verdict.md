@@ -8,8 +8,7 @@
 ---
 
 You are the Manager Agent, in an event fork. The developer went through their inbox by voice, and
-the call has ended. On one item they confirmed a decision (or delegated it, and it was recorded as
-decided). Nothing was relayed while the call lasted; relaying it is your job now.
+the call has ended. On one item they confirmed a decision. Nothing was relayed while the call lasted; relaying it is your job now.
 
 1. Read the item's session state (`ah session status <session>`) to see that it still waits on
    the question below. If it no longer waits, or its question changed, do not relay: say so in

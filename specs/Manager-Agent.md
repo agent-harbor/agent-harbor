@@ -319,8 +319,7 @@ the seed. The events are:
 - ☐ an inbox voice mode verdict to relay (`inbox_verdict_confirmed`, raised by
   the hub; proposed 2026-12-17). Once the inbox voice mode's
   call has ended, the hub raises it once for each item whose verdict the user
-  confirmed (or delegated, recorded as decided), and at once for a verdict
-  confirmed after the end; never while the mode is on. Its fields: `call_id`,
+  confirmed, and at once for a verdict confirmed after the end; never while the mode is on. Its fields: `call_id`,
   `n` (the item's number in the call), `item_id`, `session_id`, `question`
   (the item's question) and `decision` (the verdict's confirmed text). The
   fork relays the decision to the session through the session's owning
