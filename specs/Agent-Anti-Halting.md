@@ -2566,6 +2566,20 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   it starts ("Monitor started (task …)"), so its commands stay foreground too — which changes
   nothing while every delivery reaches the queue, and which the in-band takeover (M11 phase 2)
   must account for before it takes over a command no tool call waits on.
+- **What a background report may register.** _Serves `AAH-AREQ8`._ A command the agent reports
+  backgrounded is registered with the session's `BackgroundProcessManager`, which gives
+  `ah agent kill`, `send-keys`, `pty-snapshot` and the TUI and WebUI views their reach. A
+  report names a process (a pid), a file or a command string; whatever it names, the process
+  registered is **only ever one of this session's own monitored commands, or a member of one
+  of their process trees** (the recorder's placement of the command's tree). A report that
+  names anything else, such as a pid that belongs to no monitored command of the session, is
+  refused: nothing is registered, the command it was read for stays as it was, and the refusal
+  is logged with the agent, the pid or name, and why it matched no command. The text of a tool
+  result is never by itself the authority for which process the session may signal or type into.
+  A registration holds the process by an identity a recycled pid cannot take over (a pidfd, or
+  the pid together with the process's start time), and every later `kill`, `send-keys` or
+  `pty-snapshot` acts only while that identity still names the registered process; once it no
+  longer does, the registration is ended rather than redirected to whatever now holds the pid.
 - **The in-band takeover is M11 phase 2.** Until it lands, a conclusion resolved to in-band has
   reached no one, so the live monitor publishes it on the queue instead, through one named
   fallback (`in_band_takeover_fallback` in

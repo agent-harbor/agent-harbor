@@ -898,6 +898,15 @@ impl ToolProfiles {
                         serde_yaml::Value::String(dir_path.to_string()),
                     );
                 }
+                // Gemini CLI's own background parameters, passed through as the
+                // scenario gives them, so a probe can script a command the agent
+                // backgrounds itself (`tests/scenarios/agent-background/gemini-cli/`,
+                // BG1 of milestones/2026-12-18-Agent-Backgrounding.milestones.org).
+                for key in ["is_background", "delay_ms"] {
+                    if let Some(value) = scenario_args.get(key) {
+                        args.insert(key.to_string(), value.clone());
+                    }
+                }
                 Some(super::ToolCall {
                     id,
                     name: "run_shell_command".to_string(),
@@ -5740,6 +5749,31 @@ mod tests {
             Some(&string_arg("printf hi > test.txt"))
         );
         assert_eq!(shell.args.get("dir_path"), Some(&string_arg("/workspace")));
+        assert!(
+            !shell.args.contains_key("is_background") && !shell.args.contains_key("delay_ms"),
+            "a runCmd that names no background parameter gets none"
+        );
+
+        // BG1: Gemini CLI's own background parameters pass through as given.
+        let mut background_args = HashMap::new();
+        background_args.insert("command".to_string(), string_arg("sleep 60"));
+        background_args.insert("is_background".to_string(), serde_yaml::Value::Bool(true));
+        background_args.insert(
+            "delay_ms".to_string(),
+            serde_yaml::Value::Number(500.into()),
+        );
+        let background = profiles
+            .map_tool_call(AgentSoftware::Gemini, "runCmd", &background_args)
+            .expect("runCmd with is_background should map for Gemini");
+        assert_eq!(background.name, "run_shell_command");
+        assert_eq!(
+            background.args.get("is_background"),
+            Some(&serde_yaml::Value::Bool(true))
+        );
+        assert_eq!(
+            background.args.get("delay_ms"),
+            Some(&serde_yaml::Value::Number(500.into()))
+        );
 
         let mut edit_args = HashMap::new();
         edit_args.insert("file_path".to_string(), string_arg("test.txt"));

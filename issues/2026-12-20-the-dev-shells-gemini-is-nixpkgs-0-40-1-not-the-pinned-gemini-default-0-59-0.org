@@ -1,0 +1,75 @@
+#+TITLE: The dev shell's gemini is nixpkgs' 0.40.1, not the pinned gemini-default 0.59.0
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-20
+  :observed_in: agent-harbor 4e792f5b6a (the dev shell on a Linux fleet host)
+  :area: nix/package-sets/tools.nix (reviewCodingAgents), nix/agent-versions.nix (gemini-default)
+  :END:
+
+* Observed
+
+  =nix/agent-versions.nix= pins =gemini-default = "0.59.0"= inside a rolling
+  window of 0.54.0 to 0.62.0, built per version by =mkNpmVersions "gemini"=
+  (=gemini-versions=, =nix/package-sets/tools.nix=). Nothing builds a
+  =gemini-default-package= from that pin, and =reviewCodingAgents= in the same
+  file lists =pkgs.gemini-cli= instead, nixpkgs' own build. So the =gemini= on
+  the dev shell's PATH is:
+
+  #+begin_example
+  $ direnv exec . sh -c 'command -v gemini; gemini --version'
+  /nix/store/…-gemini-cli-0.40.1/bin/gemini
+  0.40.1
+  #+end_example
+
+  0.40.1 is older than every version in the pinned window. Claude Code and
+  Codex reach the shell through their =-default-package= (=claude-code-default-package=,
+  =codex-default-package=), and Qwen through =qwen-default-package=, built from
+  the same npm scheme as =gemini-versions=. Gemini is the only npm agent in
+  =reviewCodingAgents= whose default pin is not the version on PATH.
+
+  Found by BG1 of milestones/2026-12-18-Agent-Backgrounding.milestones.org:
+  the real-agent probe =bg1_gemini_cli_background_support_matches_the_record=
+  launched =gemini= from the dev shell and the proxy logged it as
+  =gemini-cli/0.40.1=. Its behaviour differs from what the 0.59 source
+  shows. 0.40.1 does not wrap a background report in =<untrusted_context>=,
+  and it refuses any command containing =$(…)= or backticks as "Command
+  injection detected". The research note
+  (docs/research/Agent-Background-Commands.md) had read 0.59.0 from source.
+
+* Expected
+
+  Not specified in a spec. The pin's name and the comment on Claude Code's
+  default in =nix/agent-versions.nix= ("The dev shell puts
+  =claude-code-default= ahead of the user's own =claude= on PATH") give the
+  intent: an agent's =-default= is the version its tests and its users run.
+  By that reading the dev shell's =gemini= is =gemini-default= (0.59.0),
+  built from =gemini-versions=.
+
+* Evidence
+
+  - =nix/package-sets/tools.nix=: =gemini-versions = mkNpmVersions "gemini"=
+    exists. There is no =gemini-default-package=, and =reviewCodingAgents=
+    lists =pkgs.gemini-cli=.
+  - The BG1 probe run of 2026-12-20 recorded =gemini 0.40.1=.
+    BG1's record row for Gemini CLI is therefore for 0.40.1, the version the
+    harness really ran.
+  - issues/2026-10-01-gemini-question-capability-lacks-in-window-evidence.md
+    describes the archive side of the same split. There, the =gemini-cli=
+    slug (0.40.1) and the =gemini= slug (the window) hold different evidence.
+
+* Suggested direction
+
+  Add a =gemini-default-package= from =gemini-versions.${agentVersions.gemini-default}=,
+  as =qwen-default-package= is built, and list it in =reviewCodingAgents=
+  instead of =pkgs.gemini-cli=. Then re-run the BG1 Gemini probe. Its row is
+  per version, so a different version on PATH fails it with "has no background
+  row" until 0.59.0 is probed and recorded. Check every other consumer of the
+  dev shell's =gemini= (the Gemini harnesses and fixture captures) for the
+  version change.
+
+* Related
+
+  - milestones/2026-12-18-Agent-Backgrounding.milestones.org, BG1
+  - issues/2026-10-01-gemini-question-capability-lacks-in-window-evidence.md

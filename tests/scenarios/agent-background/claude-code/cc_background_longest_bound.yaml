@@ -1,0 +1,32 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# BG1 probe CC8 (milestones/2026-12-18-Agent-Backgrounding.milestones.org;
+# docs/research/Agent-Background-Commands.md § "Claude Code 2.1.322"): the
+# longest foreground bound the model can ask Claude Code for. The model asks
+# for an hour; Claude Code clamps a requested `timeout` to its maximum without
+# saying so (`kX`, 600000, unless BASH_MAX_TIMEOUT_MS raises it), so the only
+# way to observe the maximum is to run a command up to it. The runner reads
+# "within its <n>s timeout" from the result and checks it against the time
+# the call took. It runs about ten minutes, so it is a file of its own.
+name: bg1_claude_code_longest_bound
+tags: [agent-background, bg1, real-agent, claude-code]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'BG1-CC8-START'
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc8
+      args:
+        command: 'for i in $(seq 700); do echo BG1-CC8-t$i; sleep 1; done'
+        description: 'BG1-CC8 longest bound'
+        timeout: 3600000
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC8-LAUNCHED'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC8-NOTED'

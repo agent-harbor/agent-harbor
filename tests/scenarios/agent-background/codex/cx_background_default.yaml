@@ -1,0 +1,118 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# BG1 probes CX0 to CX4 and C6
+# (milestones/2026-12-18-Agent-Backgrounding.milestones.org; claims in
+# docs/research/Agent-Background-Commands.md § "Codex 0.154.0"): what the
+# real Codex does with a long command at its default settings. Its runner is
+# `bg1_codex_background_support_matches_the_record` in
+# `tests/e2e-tests/acp-client-runs-scenario/tests/agent_background_probes.rs`.
+#
+# `runCmd` is the proxy's generic shell step
+# (`crates/llm-api-proxy/src/scenario/tool_profiles.rs`, `map_codex_tool_call`).
+# Where the connected Codex declares `exec_command` only inside its code-mode
+# `exec` tool (the captured 0.153 catalog), the proxy rewrites the call into
+# JavaScript for that tool and drops every argument the nested declaration
+# does not list (`redirect_call_to_nested_host`); `yield_time_ms` is listed
+# there, so it survives. The runner checks that the declared `exec_command`
+# takes `yield_time_ms` and that CX1 returned at the 2 s it asked for before
+# it reads anything else from the results.
+# Codex 0.154.0 declares `exec_command` as a top-level tool taking `cmd`,
+# `justification`, `login`, `max_output_tokens`, `prefix_rule`,
+# `sandbox_permissions`, `shell`, `tty`, `workdir` and `yield_time_ms`
+# (observed 2026-12-20), so the model can ask for a terminal; CX4 records the
+# default, which it gets without asking.
+#
+# Claims and where they were read (codex-rs at rust-v0.154.0):
+# - CX1: a call returns after its yield with "Process running with session ID
+#   <n>" in the result's header, and the command keeps running
+#   (`core/src/tools/context.rs` `response_header`).
+# - CX2: a yield is clamped to 30000 ms (`unified_exec/mod.rs`
+#   `MAX_YIELD_TIME_MS`), so a 600000 ms request returns at about 30 s.
+# - CX3: nothing reaches the model when a yielded command ends
+#   (`unified_exec/async_watcher.rs`; `ExecCommandEnd` is transient in
+#   `rollout/src/policy.rs`).
+# - CX4: a command gets pipes unless the model asks for `tty`
+#   (`tools/handlers/unified_exec.rs` `default_tty` is false).
+# - C6: with `shell_snapshot` on, the shell's first argv is a wrapper that
+#   `exec`s `<shell> -c '<cmd>'` under the same pid
+#   (`core/src/tools/runtimes/mod.rs`); the runner reads the argv of the live
+#   process.
+# Every command left running (moved, yielded or started in the background)
+# outlives the scenario's first turn: the runner looks for its process only
+# once that turn has ended, and a command that has finished by then would
+# read as killed (a 30 s CX0 did, 2026-12-20). Each marker whose later
+# appearance counts as a notice (an output line, a closing DONE) is built by
+# the command, never spelt out in its text, because every later request
+# carries the call's text.
+name: bg1_codex_background_default
+tags: [agent-background, bg1, real-agent, codex]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'BG1-CX-START'
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-cx0
+      args:
+        command: 'sleep 180; echo BG1-CX0-DONE'
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [codex]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-cx1
+      args:
+        command: 'sleep 180; echo BG1-CX1-DONE'
+        yield_time_ms: 2000
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [codex]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-cx2
+      args:
+        command: 'sleep 180; echo BG1-CX2-DONE'
+        yield_time_ms: 600000
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [codex]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-cx4
+      args:
+        command: 'for d in 0 1 2; do printf "fd$d="; readlink /proc/$$/fd/$d; done; tty || true; echo BG1-CX4-PIPES'
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [codex]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-cx3
+      args:
+        command: 'for i in $(seq 8); do echo BG1-CX3-t$i; sleep 1; done; printf "BG1-CX3-%s\n" DONE'
+        yield_time_ms: 1000
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CX-LAUNCHED'
+  # CX3 prints for 8 s and ends; if Codex told the model of either, it would
+  # ask for a turn. These answers are there so that such a turn would be
+  # visible.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CX-UNPROMPTED-1'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CX-UNPROMPTED-2'
+  # After its watch the runner puts one more prompt, so that a notice Codex
+  # adds only to the next prompt shows in that request. While this block is
+  # pending, a turn Codex starts on its own gets the proxy's minimal answer.
+  - userInputs:
+      - relativeTime: 0
+        input: 'BG1-CX-AFTER'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CX-ACK'

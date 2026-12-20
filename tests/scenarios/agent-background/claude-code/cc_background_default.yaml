@@ -1,0 +1,155 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# BG1 probes CC0, CC1, CC2, CC4, CC5 and CC7
+# (milestones/2026-12-18-Agent-Backgrounding.milestones.org; claims in
+# docs/research/Agent-Background-Commands.md § "Claude Code 2.1.322"):
+# what the real Claude Code does with a long command at its default settings.
+# The probe runner (`agent_background_probes.rs`) launches the real `claude`
+# against the proxy playing this file and turns what it observes into the
+# record row ACM-AREQ3 asks for. One launch covers the probes that share these
+# settings. CC8 (the longest bound) has its own file, as it runs ten minutes;
+# CC3 (background tasks off) and CC6 (Monitor during a foreground call) need
+# their own too.
+#
+# Each command carries a marker (`BG1-CC<n>`) so the runner can find its
+# shell in the process table (the marker is in the shell's command string)
+# and its result in the transcript.
+#
+# Each call is a tool round of its own (the `toolRoundBoundaryFor` events), so
+# Claude Code never runs two of them at once. The order keeps every foreground
+# call clear of a background notice: 2.1.322 moves a foreground command to the
+# background when a notice arrives while it runs, which would pass for the
+# bound being hit. CC0 runs first, before anything is in the background; every
+# background command outlives the foreground calls after it; CC5, which ends
+# soonest, is the last call.
+#
+# Claims and where they were read (the claude-code 2.1.322 bundle):
+# - CC0: a foreground command given no `timeout` is moved to the background at
+#   the default bound ("Command did not complete within its <n>s timeout and
+#   was moved to the background …"; `kK`, 120000). The runner reads <n> and
+#   checks it against the time the call took.
+# - CC1: `run_in_background` returns at once with "Command running in
+#   background with ID: <id>. Output is being written to: <path>." (`tio`), and
+#   the command keeps running.
+# - CC2: a foreground command still running at the `timeout` the model gave is
+#   moved the same way and keeps running (`Pqe` timer, `Gkr`). It prints a
+#   line a second, so the runner can also see whether those lines reach the
+#   model while it runs (they should not: no output notice for Bash).
+# - CC4: a command whose first word is `sleep` is not moved but killed at its
+#   `timeout` ("Command timed out after <d>"; `k8s`, `J9s = ["sleep"]`). It
+#   sleeps 20 s, under the 25 s foreground-sleep guard (`Jso`), so the guard
+#   does not refuse it first.
+# - CC5: a background command's end reaches the model as a
+#   `<task-notification>` naming its call and exit status (`Pi`, `Ajr`); for
+#   a non-zero exit, observed 2026-12-20: `<status>failed</status>` and
+#   "Background command "<desc>" failed with exit code <n>".
+# - CC7: a command has no terminal; standard output and standard error are the
+#   one task output file the result names (`IYr`: `[stdin, file, file]`), and
+#   the command's own standard input is /dev/null (`B0n`).
+name: bg1_claude_code_background_default
+tags: [agent-background, bg1, real-agent, claude-code]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'BG1-CC-START'
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc0
+      args:
+        command: 'for i in $(seq 180); do echo BG1-CC0-t$i; sleep 1; done'
+        description: 'BG1-CC0 default bound'
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc1
+      args:
+        command: 'sleep 60; echo BG1-CC1-DONE'
+        description: 'BG1-CC1 explicit background'
+        run_in_background: true
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc2
+      args:
+        command: 'for i in $(seq 60); do echo BG1-CC2-t$i; sleep 1; done'
+        description: 'BG1-CC2 moved at its timeout'
+        timeout: 3000
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc4
+      args:
+        command: 'sleep 20; echo BG1-CC4-DONE'
+        description: 'BG1-CC4 sleep killed at its timeout'
+        timeout: 3000
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc7
+      args:
+        command: 'for d in 0 1 2; do printf "fd$d="; readlink /proc/$$/fd/$d; done; tty || true; echo BG1-CC7-FG'
+        description: 'BG1-CC7 descriptors in the foreground'
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc7b
+      args:
+        command: 'sleep 60; echo BG1-CC7B-DONE'
+        description: 'BG1-CC7B descriptors in the background'
+        run_in_background: true
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: bg1-cc5
+      args:
+        command: 'sleep 5; echo BG1-CC5-ENDING; exit 7'
+        description: 'BG1-CC5 exit seven'
+        run_in_background: true
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-LAUNCHED'
+  # Each background command's end (CC0, CC1, CC2, CC5, CC7B) starts a turn;
+  # how many is Claude Code's to decide, so there are more answers than it
+  # needs.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-NOTED-1'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-NOTED-2'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-NOTED-3'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-NOTED-4'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-NOTED-5'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-NOTED-6'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-CC-NOTED-7'

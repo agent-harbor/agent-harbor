@@ -259,7 +259,7 @@
   background path the one used (BG2, AAH-AREQ2).
 
   Seen in the session that writes this (Claude Code 2.1.322 under =ah claude=,
-  CLI 0.6.26, gpu-server-002): a foreground =repro run
+  CLI 0.6.26, a fleet host): a foreground =repro run
   check-bootstrap-families= was taken over with exit 119
   (=cmd-18f275ad40566d52-e8=, classification =waiting_for_event=): the tool
   call returned the takeover block, not Claude Code's own background notice,
@@ -267,3 +267,43 @@
   monitor, so AAH-AREQ2
   says the stall goes to the queue and Claude Code's timeout backgrounds the
   command; § "Interrupt only as a last resort" is not built yet (BG2).
+
+* Amendment 2026-12-19: explicitly backgrounded builds are taken over, then killed mid-build at 4 h
+
+  Two sessions on a fleet host (Claude Code 2.1.322 under =ah claude=,
+  CLI 0.6.26) saw a command the agent explicitly started with
+  =run_in_background= taken over. The command had not been moved to the
+  background on a timeout. The 4-hour =interactive_background= timeout then
+  terminated it, although it was doing work.
+
+  - One session, several times on 2026-12-19: =run_in_background= calls
+    wrapping =just test-rust-package-focused …= in a build-slot wrapper
+    waited in the wrapper's queue, were classified =waiting_for_event=, and
+    returned exit 119 with the takeover block. About 4 h after the takeover
+    each was terminated mid-build. In one case the step queued ~08:40, got
+    its slot, and was killed ~12:50 while compiling =ah-agents=. The
+    wrapper's log has no =done= line for it, and =ah agent list-background=
+    was empty afterwards.
+  - The other session: a =run_in_background= wait loop (=until grep …;
+    do sleep 60; done=) returned exit 119. =ah agent list-background= lists it
+    as =cmd-18f2a04fa6b7615c-136=: "running 4761s old, auto-terminated in
+    9638s".
+
+  What this adds to the amendment of 2026-11-06:
+
+  - The deadline counts from the takeover, and only interaction by the agent
+    resets it. The command's own activity does not count. A step that waits
+    for a resource, which reads as =waiting_for_event=, and then starts work
+    is killed in the middle of that work. The cost is a lost build and a
+    build slot held for nothing, not only a lost wait.
+  - The kill leaves no trace for the agent. The exit is never delivered to
+    the session, the registry entry disappears, and the agent learns about it
+    only by finding the step's output missing.
+  - Explicit backgrounding does not protect a command. Claude Code's report
+    of it is not read at 2.1.322 (amendment of 2026-12-18), so the command
+    counts as foreground and is taken over.
+
+  BG2 of milestones/2026-12-18-Agent-Backgrounding.milestones.org fixes the
+  takeover: a command on the agent's native background path is monitored, not
+  taken over (AAH-AREQ2). Until then, sessions start long steps detached
+  from the agent's tool call, and a detached step escapes recording.

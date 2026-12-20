@@ -2,10 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :manager: @anti-halting-mgr
   :current_milestone: BG1
   :last_updated: 2026-12-18
-  :next_steps: The manager reads this plan before any implementation lands. BG1 (research and probe scenario files) starts now: the probe runner beside tests/agent-matrix/stuck-commands, one scenario set per agent, the record type in ah-agents. BG5's spec text is drafted jointly with cc-devtty@anti-halting-mgr (#723); BG3's reminder wording is checked with ah-fp@anti-halting-mgr (false positives).
+  :next_steps: The manager reads this plan before any implementation lands. BG1 (research and probe scenario files) starts now: the probe runner beside tests/agent-matrix/stuck-commands, one scenario set per agent, the record type in ah-agents. BG5's spec text is drafted jointly with the controlling-terminal lane; BG3's reminder wording is checked with the anti-halt false-positive lane.
   :executive_summary: Use each agent's own background path, take a command over only when that path is missing, remind the agent about long or silent commands and prompts, and let a person open any background command's terminal from the TUI and WebUI. Plan drafted; BG1 started.
   :END:
 
@@ -37,7 +36,7 @@
   AAH-AREQ2, which now quotes the B2 wording. B5 serves AAH-AREQ7 and
   AAH-AREQ8, and needs no requirement of its own.
 
-  B5 reading, answered by anti-halting-mgr on 2026-12-18
+  B5 reading, answered by the campaign manager on 2026-12-18
   (q-20261218T190608-f52785), from the operator's words of 2026-12-10: "We
   intercept the command execution through our shim. We launch the command
   under our passthrough recorder and we deliver a notification to Claude Code
@@ -47,7 +46,8 @@
   recorder's =BackgroundProcessManager= through the relay when the agent
   reports it backgrounded. Registering never changes the command's
   descriptors: pipes and =/dev/null= are handed through as given, and a
-  command has a recorder-owned PTY only where cc-devtty (#723) gives it one.
+  command has a recorder-owned PTY only where the controlling-terminal work
+  (AAH-AREQ9) gives it one.
   A command without a PTY shows its output stream, and typing reaches only a
   command that has a PTY.
 
@@ -71,9 +71,15 @@
     interactive prompt outside the block.
   - The TUI has no view of a background command.
 
-  Coordination: nixos-ci-bare-001 =cc-devtty@anti-halting-mgr= (#723, a
-  controlling terminal for Claude Code commands) on BG5 and BG4; m3
-  =ah-fp@anti-halting-mgr= (anti-halt false positives) on BG3.
+  Coordination: the controlling-terminal lane (a controlling terminal for
+  Claude Code commands) on BG5 and BG4, and the anti-halt false-positive lane
+  on BG2 D3 and BG3. Requirement numbers stay in step with the
+  controlling-terminal lane: AAH-AREQ6-8 are this plan's, AAH-AREQ9 (a Claude
+  Code command's controlling terminal) is theirs.
+
+  Order, as reviewed by the campaign manager on 2026-12-19: BG1, then BG5
+  with the controlling-terminal lane, then BG2, BG4, BG6 and BG7. BG3's background-command part waits
+  on the operator (see BG3).
 
   Every fix is test-first: the test or scenario fails on the old code and
   passes on the new, with a falsifying mutation. Every change gets an
@@ -84,7 +90,7 @@
 
 | Milestone | Host             | Window                   | Workspace                  | Status  |
 |-----------+------------------+--------------------------+----------------------------+---------|
-| BG1-BG7   | =gpu-server-002= | =ah-bg@anti-halting-mgr= | =~/ah/ah-bg/agent-harbor= | planned |
+| BG1-BG7   | a fleet host     | the backgrounding lane   | =agent-harbor=             | planned |
 
 * Milestones
 
@@ -99,21 +105,31 @@
    Serves ACM-AREQ3, and through it AAH-AREQ2.
 
 *** Deliverables
-    - [ ] D1 Research note =docs/research/Agent-Background-Commands.md=. For Claude Code, Codex, Gemini CLI, opencode and Goose at the pinned versions, it records from the sources and bundles each agent's background facility. Claude Code: =run_in_background=, the Bash timeout default and maximum, Ctrl+B, =Monitor=. Codex: =exec_command= yield and =write_stdin= polling. Gemini CLI: =is_background=. opencode and Goose: their shell tools. For each it also records the wording the agent reports, completion notices, and whether a command gets a terminal. Each claim becomes a probe in D2.
-    - [ ] D2 Probe scenario files =tests/scenarios/agent-background/<agent>/*.yaml= (Scenario-Format.md, real-agent mode, the LLM mock server scripts the tool calls). There is one per fact: explicit background, auto-background at the agent's own foreground bound (with a short configured bound), the wording, a notice when a background command ends or prints, the terminal a background command gets, and an event delivered during a foreground command.
-    - [ ] D3 Probe runner =tests/agent-matrix/background-commands= (beside =stuck-commands=). It runs each scenario against the real binary and writes the observed row for each fact with its evidence (transcript, session file, process facts).
-    - [ ] D4 The record =crates/ah-agents/src/background_capability.rs=: =VerifiedBackgroundSupport= rows keyed by agent and version range, following =overload_timing.rs= (a version outside the range has no native path). Its fields are =native_foreground_timeout= (default, max), explicit background, report wording, completion notice, terminal, =acts_during_foreground_command= (read from the existing stream-watch row, not duplicated). The inline wordings in =live_anti_halting.rs= read their version pins from it.
+    - [x] D1 Research note =docs/research/Agent-Background-Commands.md=. For Claude Code, Codex, Gemini CLI, opencode and Goose at the pinned versions, it records from the sources and bundles each agent's background facility. Claude Code: =run_in_background=, the Bash timeout default and maximum, Ctrl+B, =Monitor=. Codex: =exec_command= yield and =write_stdin= polling. Gemini CLI: =is_background=. opencode and Goose: their shell tools. For each it also records the wording the agent reports, completion notices, and whether a command gets a terminal. Each claim a BG milestone relies on becomes a probe in D2; the note lists the claims not probed yet.
+    - [ ] D2 Probe scenario files =tests/scenarios/agent-background/<agent>/*.yaml= (Scenario-Format.md, real-agent mode, the LLM mock server scripts the tool calls), one per launch configuration, each covering the probes that share it (the probe table of D1's note): explicit background, the move to the background at the agent's own foreground bound (with a short bound), the wording, a notice when a background command ends or prints, the terminal a command gets, and an event delivered during a foreground command.
+    - [x] D3 Probe runner =tests/e2e-tests/acp-client-runs-scenario/tests/agent_background_probes.rs=, beside the NI-M5 real-Claude lab, on the same harness (=CompactionRun=, which launches the real Claude Code, Codex and Gemini CLI TUIs against the proxy). It runs each scenario against the real binary, builds the observed row from the transcript, the process table and the command's descriptors, and compares it with the record.
+    - [ ] D4 The record =crates/ah-agents/src/background_capability.rs=: =VerifiedBackgroundSupport= rows keyed by agent and version range, following =overload_timing.rs= (a version outside the range has no native path). Its fields are =native_foreground_timeout= (default, max, moved or killed), explicit background, report wording, output notice, completion notice, terminal, =acts_during_foreground_command= (read from the existing stream-watch row, not duplicated). The inline wordings in =live_anti_halting.rs= read their version pins from it.
     - [ ] D5 ACM-AREQ1's upkeep workflow runs the probes on a new release (=specs/Agent-Capability-Model.md= § "Automated Capability-Model Upkeep CI Workflow" names them).
     - [ ] D6 Agent-Anti-Halting.md § "Foreground or background" cites the record instead of listing versions inline.
 
 *** Verification
-    - test_name: probe_rows_match_the_recorded_capability
-      file: tests/agent-matrix/background-commands/tests/background_probes.rs
-      description: For each pinned agent version, running the probe scenarios on the real binary yields exactly the row the record holds; a disagreement fails and prints both.
+    - test_name: bg1_claude_code_background_support_matches_the_record
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_background_probes.rs
+      description: The dev shell's Claude Code, run on tests/scenarios/agent-background/claude-code/cc_background_default.yaml (probes CC0, CC1, CC2, CC4, CC5, CC7), yields exactly the row the record holds for its version, every fact but the longest bound; a disagreement fails and prints both. A bound is the time the call took to hit it, checked against the bound its result states, never a tool description.
       status: pending
-      vacuity_guard: Each probe asserts it observed its agent's tool call and the command's process (pid in the trace), so a probe that never ran a command cannot match a "no" fact
+      vacuity_guard: The CC7 command printed its descriptors (its shell ran), the CC7B shell is found running in the process table, CC4's result came no sooner than its 3 s timeout, every call has a tool result, and a moved or explicit background command is found alive by its marker among this run's processes; an unreadable process table fails rather than reading as "gone"
       negative_control: A binary whose version no row covers (Claude Code 2.1.280, the dev shell's minimum, while only 2.1.322 has a row) is reported as uncovered and fails naming the version, instead of matching the nearest row
-      falsifying_mutation: Changing one fact of a row (Claude Code's foreground maximum 600000 -> 300000 ms) makes the test fail on that fact
+      falsifying_mutation: Changing one fact of the row (Claude Code's default foreground bound 120000 -> 60000 ms, or completion_notice true -> false) makes the test fail on that fact
+    - test_name: bg1_claude_code_longest_foreground_bound_matches_the_record
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_background_probes.rs
+      description: Asked for an hour (cc_background_longest_bound.yaml, probe CC8), Claude Code moves the command to the background when its own maximum runs out; the bound the result states, borne out by the time the call took, is the record's max.
+      status: pending
+      vacuity_guard: The command is found alive after the move, and the call took within 15 s of the stated bound
+      falsifying_mutation: Changing the row's foreground maximum 600000 -> 300000 ms makes the test fail
+    - test_name: bg1_codex_background_support_matches_the_record and bg1_gemini_cli_background_support_matches_the_record
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_background_probes.rs
+      description: The same for Codex (cx_background_default.yaml) and Gemini CLI (gm_background_default.yaml, with tools.shell.inactivityTimeout 5); Goose and opencode probes show no native path.
+      status: pending
     - test_name: a_version_outside_every_row_has_no_native_path
       file: crates/ah-agents/src/background_capability.rs
       description: Lookup of an unprobed version returns none, so the resolver falls back to the takeover.
@@ -132,7 +148,7 @@
 *** Deliverables
     - [ ] D1 =ProcessTimeouts::resolve= under =mode = "auto"= follows the three cases of § "Interrupt only as a last resort", reading =native_foreground_timeout= from BG1's record.
     - [ ] D2 The late timer: a command still in the foreground =native_timeout_grace= (default 2 m, configurable, validated like the other durations) after the record's longest bound, counted from its start, is taken over as =auto_background= does.
-    - [ ] D3 A command the agent reports backgrounded (=AgentBackgroundLaunches=) is never taken over; its stall goes to the queue. Fixes issues/2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org and issues/2026-12-18-claude-codes-background-report-names-no-command-run-under-ah-command-relay.org: under the relay, Claude Code's output file is the relay's held descriptor, not the command's standard output, so the command is identified through the relay.
+    - [ ] D3 A command the agent reports backgrounded (=AgentBackgroundLaunches=) is never taken over; its stall goes to the queue. Fixes issues/2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org and issues/2026-12-18-claude-codes-background-report-names-no-command-run-under-ah-command-relay.org: under the relay, Claude Code's output file is the relay's held descriptor, not the command's standard output, so the command is identified through the relay. Landed by the anti-halt false-positive lane on the campaign manager's instruction (2026-12-19, branch =ah-fp-bg-reports=), not by this lane; BG2 builds on that branch rather than implementing it a second time. With it the report names a command when the file is its descriptor 1 or any descriptor of up to two =ah-command-relay= parents, and the inline Claude Code range reaches 2.1.322; BG1 D4 then moves that pin into the record.
     - [ ] D4 The spec's ☐ marks and the stale in-band text (issues/2026-12-10-the-spec-still-says-the-in-band-takeover-has-not-landed-and-in-band-conclusions-go-to-the-queue.org) are brought to what is built; AAH-AREQ2's Observed line is filled from D-verification's real run.
 
 *** Verification
@@ -156,10 +172,12 @@
    :complexity: medium
    :END:
 
-   Serves AAH-AREQ6. The wording and thresholds are checked with ah-fp@anti-halting-mgr before landing.
+   Serves AAH-AREQ6. The wording and thresholds are checked with the anti-halt false-positive lane before landing.
+
+   Blocked in part, 2026-12-19: whether a waiting background command gets stall verdicts at all is the operator's question q-20261218T220115-5c403c (the campaign manager recommended no). The reminders for background commands (D1's native-background case and its verification below) wait on that answer. Reminders for foreground and taken-over commands may proceed. Either way the reminder stays what the operator's B3 asked for: a question the agent answers with =ah agent expect=, put once per command, on a longer schedule for background commands than for foreground ones.
 
 *** Deliverables
-    - [ ] D1 A reminder kind on the notification channel for a command still running past its expected duration, or silent past a threshold, in the foreground, native background or taken over: "has been running for <d> / printed nothing for <d>; is this expected?", the last output quoted, and what the monitor found it waiting on. It is a replacement event per command on the existing backoff schedule.
+    - [ ] D1 A reminder kind on the notification channel for a command still running past its expected duration, or silent past a threshold, in the foreground, native background or taken over: "has been running for <d> / printed nothing for <d>; is this expected?", the last output quoted, and what the monitor found it waiting on. It is asked once per command (a replacement event, never a second one standing), on the existing backoff schedule for foreground and taken-over commands and on a longer one for background commands. The background case is blocked on q-20261218T220115-5c403c.
     - [ ] D2 The agent's answer: =ah agent expect <COMMAND_ID> [--for <d>]= (CLI/server.md block, cli_doc_flag_parity) silences the reminders for that command; the command's end retracts the standing reminder.
     - [ ] D3 Configuration under =[anti_halting.process_timeouts]= (thresholds), documented in the spec's table.
     - [ ] D4 Coordinated with Halt-Discovery's session silence detection: a session silence that a reminded command explains links to it rather than raising a second alarm.
@@ -209,13 +227,14 @@
    :complexity: large
    :END:
 
-   Serves AAH-AREQ7, AAH-AREQ8. It is planned jointly with cc-devtty@anti-halting-mgr (#723), which gives a command a recorder-owned PTY for =/dev/tty=.
+   Serves AAH-AREQ7, AAH-AREQ8. It is planned jointly with the controlling-terminal lane (AAH-AREQ9), which gives a command a recorder-owned PTY for =/dev/tty=.
 
 *** Deliverables
-    - [ ] D1 Spec, with cc-devtty: § "The transport: ah-command-relay" resolves the overview's "all processes are launched under our passthrough PTY recorder" against the descriptor rule. Registration never changes a command's descriptors. A command has a recorder-owned PTY only where #723 gives it one, and otherwise its view is its output stream.
+    - [ ] D1 Spec, with the controlling-terminal lane: § "The transport: ah-command-relay" resolves the overview's "all processes are launched under our passthrough PTY recorder" against the descriptor rule. Registration never changes a command's descriptors. A command has a recorder-owned PTY only where AAH-AREQ9 gives it one, and otherwise its view is its output stream. Drafted by the controlling-terminal lane (2026-12-19) with its AAH-AREQ9: the overview states the descriptor rule, with the controlling terminal as its one exception, and carries a BG5 bullet in the wording ah-bg sent. Keys sent through a controlling terminal alone reach only what the command reads from =/dev/tty=, never its standard input. With a controlling terminal, the command's parent is a session holder (=KeeperMessage::Started.session_holder=); registration and end detection follow the command's own process group.
     - [ ] D2 When the agent reports a command backgrounded (BG1's wording, =AgentBackgroundLaunches=), the relay's keeper registers it with the session's =BackgroundProcessManager= under a command id, without detaching it from the agent: =list-background=, =pty-snapshot= (or the output tail), =kill=, =ask-user= and =send-keys= (PTY only) work on it, and its end is reported as a taken-over command's is.
-    - [ ] D3 Claude Code =Monitor= commands, today run in place, are interposed and registered the same way.
+    - [ ] D3 Claude Code =Monitor= commands are registered too, and keep running in place. The relay refuses to take a Monitor command over by design: =check_claude_code_bash_tool= (=crates/ah-command-relay/src/relay.rs=) leaves in place a Claude Code tool shell whose standard output is not the Bash tool's output file, because Monitor reads that output through pipes as it is written. Registration adds the command to =BackgroundProcessManager= and changes neither that decision nor what the agent reads.
     - [ ] D4 Containment: a registered native command is owned by the agent until it ends. The manager does not auto-terminate it, and session-end teardown still reaps it through the lease.
+    - [ ] D5 The bound on what a report may register (Agent-Anti-Halting.md § "What a background report may register"): a reported pid is registered only if it is one of the session's own monitored commands or a member of one of their process trees; any other pid, file or command string is refused, nothing is registered, and the refusal is logged with the agent, what the report named and why it matched no command. A registration holds the process by an identity a recycled pid cannot take (a pidfd, or pid and start time); =kill=, =send-keys= and =pty-snapshot= act only while it still names that process.
 
 *** Verification
     - test_name: a_native_background_command_is_listed_and_reachable_without_changing_its_descriptors
@@ -224,6 +243,25 @@
       status: pending
       negative_control: A foreground command not reported backgrounded is not registered
       falsifying_mutation: Registering by moving the command onto a recorder PTY makes the descriptor assertion fail
+    - test_name: a_reported_pid_outside_the_session_is_refused_and_logged
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+      description: A Gemini CLI background report naming the pid of a live process that the test started outside the session (not a monitored command, not in any command's tree) registers nothing with BackgroundProcessManager; list-background stays empty, kill and send-keys for it are refused, the session's own command keeps its state, and the log records the refusal with the agent and the pid. The same report naming the pid of the session's own command, and of a child in its tree, registers that command.
+      status: pending
+      vacuity_guard: The outside process is alive for the whole test (checked before and after), and the positive case registers through the same report path, so the refusal is not a path that registers nothing at all
+      negative_control: The pid of a process outside the session is refused; a pid that names no process at all is refused the same way
+      falsifying_mutation: Registering a reported pid without looking it up among the session's monitored commands and their trees makes the outside pid appear in list-background, and the test fails
+    - test_name: a_registered_background_command_whose_pid_is_reused_is_never_signalled
+      file: crates/ah-command-relay/tests/native_background_registration.rs
+      description: A registered background command ends; a new process outside the session is then given a pid equal to the registered one (the test forks until the pid recurs, or uses a pid namespace with set ns_last_pid); kill and send-keys for the registration are refused, the new process is untouched (alive, no input), and the registration is reported ended.
+      status: pending
+      vacuity_guard: The new process's pid is checked equal to the registered pid before kill is asked for, and it is alive after
+      falsifying_mutation: Signalling the registration's bare pid without checking its identity kills the new process, and the test fails
+    - test_name: a_registered_monitor_command_keeps_running_in_place
+      file: crates/ah-command-relay/tests/native_background_registration.rs
+      description: A Claude Code Monitor-shaped command (AI_AGENT=claude-code_<version>_agent, standard output a pipe) is registered and appears in list-background, yet the relay still runs it in place: its pid is the relay's own (no keeper), its standard output is the same pipe, and every line it prints reaches the reader of that pipe as it is written, in order.
+      status: pending
+      negative_control: A Bash-tool-shaped command (standard output a regular file) is still taken over as before
+      falsifying_mutation: Letting check_claude_code_bash_tool accept a Monitor-shaped command makes the in-place assertion fail
     - test_name: python3 scripts/real-agent-background-registration.py
       file: scripts/real-agent-background-registration.py
       description: Real Claude Code (run_in_background, its timeout auto-background, and a Monitor command), Codex (a yielded exec_command session) and Gemini CLI (is_background) commands appear in ah agent list-background with live output; the agent's own reading of each is unchanged.

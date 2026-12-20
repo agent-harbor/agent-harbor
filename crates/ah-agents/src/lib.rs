@@ -158,6 +158,7 @@ pub mod agent_config;
 pub mod agent_fork;
 pub mod agent_init;
 pub mod agent_process_group;
+pub mod background_capability;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;

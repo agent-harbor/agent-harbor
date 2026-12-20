@@ -11,7 +11,7 @@
 * Observed
 
   A Claude Code 2.1.322 session recorded by =ah claude= (agent-harbor-cli
-  0.6.26, gpu-server-002) ran =sleep 90; echo done= with =run_in_background=.
+  0.6.26, a fleet host) ran =sleep 90; echo done= with =run_in_background=.
   Claude Code answered "Command running in background with ID: b9hn4u8ge.
   Output is being written to: <scratch>/tasks/b9hn4u8ge.output". The
   descriptors of the processes two seconds later:
@@ -38,6 +38,16 @@
   stays foreground in =AgentBackgroundLaunches= whatever its version, and the
   in-band takeover can take it over.
 
+  It did, in the same session: a =run_in_background= build
+  (=heavy-slot … just test-rust-package-focused ah-agents …=) that Claude
+  Code had answered with "Command running in background with ID:
+  b6iqfflzb. Output is being written to: …/tasks/b6iqfflzb.output" was taken
+  over 4 s after it started. Its output file received the takeover block
+  (=[AH-ANTI-HALT] Command detached - still running, not a failure=,
+  =COMMAND ID: cmd-18f276c758144f8c-141=, =CLASSIFICATION: waiting_for_event=,
+  =Exit code: 119=), and Claude Code reported the background task "failed with
+  exit code 119" while the build kept running.
+
 * Expected
 
   specs/Agent-Anti-Halting.md § "How the table is resolved, and what a
@@ -58,9 +68,10 @@
   - The relay's design: =crates/ah-command-relay/src/stdio.rs= module table,
     and specs/Agent-Anti-Halting.md line "Standard output or error that was a
     *regular file* (Claude Code's task output file) becomes a *pipe*".
-  - Inferred, not yet reproduced end to end: that a takeover follows. A
-    separate defect hides it today at the pinned version (the version range
-    ends at 2.1.312, see Related), and that one fails first.
+  - The takeover of a =run_in_background= command, observed as above. Which
+    of the two causes decided it is not separated by that run: the version
+    range also ends at 2.1.312 (see Related), and either one alone makes the
+    report name nothing.
 
 * Suggested direction
 

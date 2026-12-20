@@ -752,6 +752,14 @@ name = "ni_m5_real_claude_lab"
 path = "tests/ni_m5_real_claude_lab.rs"
 harness = true
 
+# BG1 (milestones/2026-12-18-Agent-Backgrounding.milestones.org): each agent's
+# own background support, probed on the real binary and held against
+# crates/ah-agents/src/background_capability.rs (ACM-AREQ3).
+[[test]]
+name = "agent_background_probes"
+path = "tests/agent_background_probes.rs"
+harness = true
+
 # Agent Notification Channel M4: per agent (Codex, Gemini CLI, Cline), a fake
 # agent runs the notification hook Agent Harbor installed into its
 # configuration and builds its next model request from the hook output. The

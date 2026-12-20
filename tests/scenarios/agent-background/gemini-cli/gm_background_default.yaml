@@ -1,0 +1,118 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# BG1 probes G2, G2X, G4, G5 and G5B
+# (milestones/2026-12-18-Agent-Backgrounding.milestones.org; claims in
+# docs/research/Agent-Background-Commands.md § "Gemini CLI 0.59.0"): what the
+# real Gemini CLI, in its interactive TUI, does with a long command. Its
+# runner, `bg1_gemini_cli_background_support_matches_the_record` in
+# `tests/e2e-tests/acp-client-runs-scenario/tests/agent_background_probes.rs`,
+# writes `tools.shell.inactivityTimeout: 5` into the run's settings: at the
+# default 300 s, G5's 30 s command simply completes and shows nothing.
+#
+# `runCmd` is the proxy's generic shell step; for Gemini CLI it becomes
+# `run_shell_command` with `is_background` and `delay_ms` passed through
+# (`crates/llm-api-proxy/src/scenario/tool_profiles.rs`, `map_gemini_tool_call`).
+#
+# Claims and where they were read (packages/ at v0.59.0):
+# - G2: `is_background` returns "Command moved to background (PID: <pid>).
+#   Output hidden. Press Ctrl+B to view." inside <untrusted_context>, and the
+#   command keeps running; it does so for a command that already exited too
+#   (`core/src/tools/shell.ts`).
+# - G4: the TUI runs a command on a pseudo-terminal
+#   (`core/src/services/shellExecutionService.ts`, node-pty).
+# - G5: a foreground command is cancelled after the inactivity timeout without
+#   output; a background one is not (`core/src/tools/shell.ts`).
+# Observed 2026-12-20 on the gemini-cli the dev shell puts on PATH, which is
+# 0.40.1, not the 0.59.0 read above (issues/2026-12-20-the-dev-shells-gemini-
+# is-nixpkgs-0-40-1-not-the-pinned-gemini-default-0-59-0.org): G2, G2X and G5B
+# as claimed but NOT wrapped in <untrusted_context>, the PID naming the
+# command's process-group leader; G4 a pseudo-terminal; G5 cancelled at 5 s
+# with "Command was automatically cancelled because it exceeded the timeout of
+# 0.1 minutes without output." 0.40.1 refuses a command holding `$(...)` or
+# backticks as "Command injection detected", so none of these use one.
+# Every command left running (moved, yielded or started in the background)
+# outlives the scenario's first turn: the runner looks for its process only
+# once that turn has ended, and a command that has finished by then would
+# read as killed (a 30 s CX0 did, 2026-12-20). Each marker whose later
+# appearance counts as a notice (an output line, a closing DONE) is built by
+# the command, never spelt out in its text, because every later request
+# carries the call's text.
+name: bg1_gemini_background_default
+tags: [agent-background, bg1, real-agent, gemini-cli]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'BG1-GM-START'
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-g4
+      args:
+        command: 'test -t 1 && echo BG1-G4-TTY || echo BG1-G4-PIPE'
+        description: 'BG1-G4 terminal'
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [gemini]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-g5
+      args:
+        command: 'sleep 30; echo BG1-G5-DONE'
+        description: 'BG1-G5 silent foreground'
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [gemini]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-g2
+      args:
+        # No command substitution: Gemini CLI 0.40.1 refuses one as "Command injection
+        # detected" (observed 2026-12-20), so the lines come from a pipe.
+        command: 'seq 180 | while read i; do echo BG1-G2-t$i; sleep 1; done'
+        description: 'BG1-G2 explicit background'
+        is_background: true
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [gemini]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-g5b
+      args:
+        command: 'sleep 20; printf "BG1-G5B-%s\n" DONE'
+        description: 'BG1-G5B silent background'
+        is_background: true
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [gemini]
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bg1-g2x
+      args:
+        command: 'echo BG1-G2X-EXITED'
+        description: 'BG1-G2X background of an exited command'
+        is_background: true
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-GM-LAUNCHED'
+  # G5B ends at 20 s and G2 prints for three minutes; if Gemini CLI told the
+  # model of either, it would ask for a turn, answered here so it is visible.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-GM-UNPROMPTED-1'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-GM-UNPROMPTED-2'
+  # After its watch the runner puts one more prompt, so that a notice Gemini
+  # CLI adds only to the next prompt (`backgroundCompletionBehavior: inject`)
+  # shows in that request. While this block is pending, a turn Gemini CLI
+  # starts on its own gets the proxy's minimal answer.
+  - userInputs:
+      - relativeTime: 0
+        input: 'BG1-GM-AFTER'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BG1-GM-ACK'
