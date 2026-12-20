@@ -3215,7 +3215,7 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
      the distillation: spec or AREQ updates were made, or approval is needed, with
      the verdict's lines. `NO_DISTILLATION_NEEDED` notifies nobody.
 
-     _Manager decision 2026-12-21, open to the operator's veto._ The notification
+     ☐ Proposed (pending the operator, q-20261220T232342-cf7e44): the notification
      rides where the conversation's journal items under the volume already ride
      ([The turn router](#the-turn-router), "Kept"), with no channel of its own and no
      turn of its own. The server, not the session, puts it there: only the server
