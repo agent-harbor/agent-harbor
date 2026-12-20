@@ -713,32 +713,11 @@ impl AgentExecutor for CursorAgent {
             self.setup_auth_config(&config.home_dir, config.api_key.as_deref()).await?;
         }
 
-        // Merge and write MCP config if present
-        if !config.mcp_servers.is_empty() {
-            let mcp_path = config.working_dir.join(".cursor/mcp.json");
-            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
-                .map_err(AgentError::ConfigCreationFailed)?;
-        }
-
-        // Rules translation: write skill contents to <working_dir>/.cursor/rules/
-        if !config.skill_files.is_empty() {
-            let rules_dir = config.working_dir.join(".cursor/rules");
-            std::fs::create_dir_all(&rules_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create rules directory {:?}: {}",
-                    rules_dir, e
-                ))
-            })?;
-            for skill in &config.skill_files {
-                let rule_path = rules_dir.join(format!("{}.md", skill.name));
-                std::fs::write(&rule_path, &skill.content).map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!(
-                        "Failed to write rule file {:?}: {}",
-                        rule_path, e
-                    ))
-                })?;
-            }
-        }
+        // The launch's skills and MCP servers (`config.skill_files`,
+        // `config.mcp_servers`) are not written here: Shared Agent
+        // Configuration delivery places them before the launch is prepared
+        // and removes them at teardown, never over a file that is already
+        // there (`agent_config::launch_pieces`, SEC-914).
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
@@ -970,28 +949,6 @@ impl AgentExecutor for CursorAgent {
                     cmd.arg(prompt);
                 }
             }
-        }
-
-        // Install skill files
-        for skill in &config.skill_files {
-            let skill_dir = config.home_dir.join(format!(".cursor/skills/{}", skill.name));
-            std::fs::create_dir_all(&skill_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create skill directory {:?}: {}",
-                    skill_dir, e
-                ))
-            })?;
-            let skill_path = skill_dir.join("SKILL.md");
-            std::fs::write(&skill_path, &skill.content).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to write skill file {:?}: {}",
-                    skill_path, e
-                ))
-            })?;
-            info!(
-                "Cursor CLI: Installed skill '{}' at {:?}",
-                skill.name, skill_path
-            );
         }
 
         debug!("Cursor CLI command prepared successfully");
@@ -1770,32 +1727,12 @@ impl AgentExecutor for CursorGuiAgent {
             }
         }
 
-        // Merge and write MCP config if present
-        if !config.mcp_servers.is_empty() {
-            let mcp_path = config.working_dir.join(".cursor/mcp.json");
-            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
-                .map_err(AgentError::ConfigCreationFailed)?;
-        }
-
-        // Rules translation: write skill contents to <working_dir>/.cursor/rules/
-        if !config.skill_files.is_empty() {
-            let rules_dir = config.working_dir.join(".cursor/rules");
-            std::fs::create_dir_all(&rules_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create rules directory {:?}: {}",
-                    rules_dir, e
-                ))
-            })?;
-            for skill in &config.skill_files {
-                let rule_path = rules_dir.join(format!("{}.md", skill.name));
-                std::fs::write(&rule_path, &skill.content).map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!(
-                        "Failed to write rule file {:?}: {}",
-                        rule_path, e
-                    ))
-                })?;
-            }
-        }
+        // The launch's skills and MCP servers are not written here: Shared
+        // Agent Configuration delivery places them before the launch is
+        // prepared and removes them when the window closes, never over a
+        // file that is already there (`agent_config::launch_pieces`,
+        // SEC-914). The application reads skills only from the user's home,
+        // so a production launch reports them unsupported.
 
         // Force a NEW window on the branch workspace. `-n` is required: a
         // reused window would attach the session to whatever workspace that

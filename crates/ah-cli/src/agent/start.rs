@@ -11035,16 +11035,6 @@ impl AgentStartArgs {
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
         let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port, resolved) =
             self.apply_launch_extras(agent_software, &mut config).await?;
-        // SAC-M2 (`crate::agent_config_launch`): fails before the agent starts
-        // on an undeliverable `required` item; teardown follows the agent.
-        self.attach_agent_config(
-            agent_software,
-            agent.as_ref(),
-            &resolved,
-            &mut config,
-            &mut extras_teardown_guard,
-        )
-        .await?;
         // The broker's port is admitted by the Linux and macOS sandboxes; no
         // other platform runs a broker.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -11139,6 +11129,20 @@ impl AgentStartArgs {
                 }
             }
         }
+
+        // SAC-M2 (`crate::agent_config_launch`): fails before the agent starts
+        // on an undeliverable `required` item; teardown follows the agent.
+        // Planned once every skill and MCP server the launch hands the agent
+        // is in `config` (the desktop automation pieces above included): the
+        // Cursor launchers' are delivered here (SEC-914).
+        self.attach_agent_config(
+            agent_software,
+            agent.as_ref(),
+            &resolved,
+            &mut config,
+            &mut extras_teardown_guard,
+        )
+        .await?;
 
         tracing::info!(
             target: "ah::agent::phases",

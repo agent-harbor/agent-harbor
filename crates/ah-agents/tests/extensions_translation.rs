@@ -542,3 +542,67 @@ fn verify_a_claude_launch_takes_extension_mcp_servers_through_its_own_config() {
     assert!(written.iter().any(|a| a.kind == ArtifactKind::McpConfig));
     assert!(other.path().join(".mcp.json").is_file());
 }
+
+/// SEC-914: a local launch of either Cursor launcher takes an Extension's
+/// skills and MCP servers only through the launch configuration
+/// (`TranslationOutcome::for_local_launch`), which the launch's Shared Agent
+/// Configuration delivery places: materializing writes neither a
+/// `.cursor/mcp.json` nor a `.cursor/skills/<name>/SKILL.md` under the work
+/// root, and teardown leaves the workspace's own files byte for byte as they
+/// were, while both pieces still reach the launch configuration.
+#[test]
+fn a_local_cursor_launch_writes_no_extension_skill_or_mcp_file_into_the_workspace() {
+    use ah_agents::{McpDelivery, SkillDelivery};
+
+    let dir = figma_fixture_dir();
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
+    for agent in [AgentSoftware::CursorCli, AgentSoftware::Cursor] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let own_mcp =
+            "{\"mcpServers\":{\"repo-server\":{\"type\":\"stdio\",\"command\":\"repo\"}}}\n";
+        let own_skill = "---\nname: figma-wireframing\n---\nthe user's own\n";
+        std::fs::create_dir_all(root.join(".cursor/skills/figma-wireframing")).unwrap();
+        std::fs::write(root.join(".cursor/mcp.json"), own_mcp).unwrap();
+        std::fs::write(
+            root.join(".cursor/skills/figma-wireframing/SKILL.md"),
+            own_skill,
+        )
+        .unwrap();
+
+        let outcome = translate(&sources, agent, "Cursor 3.11.19").unwrap().for_local_launch();
+        assert_eq!(outcome.mcp_delivery, McpDelivery::SessionLaunchConfig);
+        assert_eq!(outcome.skill_delivery, SkillDelivery::LaunchConfig);
+        let artifacts = materialize(&outcome, root).unwrap();
+        assert!(artifacts.is_empty(), "{agent:?} wrote {artifacts:?}");
+
+        let mut config = AgentLaunchConfig::new(root);
+        apply_to_launch_config(&outcome, &mut config);
+        assert_eq!(
+            config.mcp_servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["figma"]
+        );
+        assert_eq!(
+            config.skill_files.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["figma-wireframing"]
+        );
+
+        teardown(&outcome, root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(".cursor/mcp.json")).unwrap(),
+            own_mcp
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".cursor/skills/figma-wireframing/SKILL.md"))
+                .unwrap(),
+            own_skill
+        );
+    }
+    // Every other agent's local launch is unchanged.
+    let claude = translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137")
+        .unwrap()
+        .for_local_launch();
+    assert_eq!(claude.skill_delivery, SkillDelivery::NativeFile);
+    assert_eq!(claude.mcp_delivery, McpDelivery::SessionLaunchConfig);
+}

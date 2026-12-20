@@ -60,6 +60,12 @@
 //! (`--setting-sources ""`), so the servers never reached it. Materializing for
 //! a remote executor or a role root keeps the native file
 //! ([`McpDelivery::NativeFile`], the default).
+//!
+//! A launch by this host's own launcher hands the Cursor launchers their
+//! skills and MCP servers only through the launch configuration
+//! ([`TranslationOutcome::for_local_launch`], [`SkillDelivery::LaunchConfig`]):
+//! the launch's Shared Agent Configuration delivery places them, under its
+//! rules, and never over a file that is already there (SEC-914).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -282,6 +288,25 @@ pub struct TranslationOutcome {
     /// ([`apply_to_launch_config`]), in which case neither [`materialize`] nor
     /// [`teardown`] touches the root's MCP file.
     pub mcp_delivery: McpDelivery,
+    /// Where [`materialize`] delivers `skills`: native files under the root
+    /// (the default), or only the launch configuration
+    /// ([`apply_to_launch_config`]), in which case neither [`materialize`] nor
+    /// [`teardown`] touches the root's skill files.
+    pub skill_delivery: SkillDelivery,
+}
+
+/// Where a translation's skills reach the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillDelivery {
+    /// The agent's native skill directory under the materialization root
+    /// ([`skills_root_for`]).
+    #[default]
+    NativeFile,
+    /// The launch configuration only (`AgentLaunchConfig::skill_files`): the
+    /// launch's Shared Agent Configuration delivery places them (the Cursor
+    /// launchers, `crate::agent_config::launch_pieces`; SEC-914), so nothing
+    /// is written under the root.
+    LaunchConfig,
 }
 
 /// Where a translation's MCP servers reach the agent.
@@ -293,7 +318,10 @@ pub enum McpDelivery {
     NativeFile,
     /// The session's own launch configuration only: the launcher writes the
     /// servers into a file under the session's home and passes it to the agent
-    /// (Claude Code `--mcp-config`), so nothing is written into the workspace.
+    /// (Claude Code `--mcp-config`), or the launch's Shared Agent
+    /// Configuration delivery places them (the Cursor launchers, through
+    /// [`TranslationOutcome::for_local_launch`]; SEC-914), so nothing is
+    /// written into the workspace here.
     SessionLaunchConfig,
 }
 
@@ -316,6 +344,25 @@ impl TranslationOutcome {
     /// its agent takes them ([`launch_mcp_delivery`]).
     pub fn for_launch(mut self) -> Self {
         self.mcp_delivery = launch_mcp_delivery(self.agent);
+        self
+    }
+
+    /// This outcome for a launch by this host's own launcher (`ah agent
+    /// start`, which plans the launch's Shared Agent Configuration):
+    /// [`Self::for_launch`], and for the Cursor launchers both the skills and
+    /// the MCP servers only through the launch configuration
+    /// ([`apply_to_launch_config`]). Their delivery
+    /// (`crate::agent_config::launch_pieces`) then places them, reports each
+    /// one, and never writes over a file that is already there, so nothing is
+    /// written under the root here (SEC-914): a workspace's own
+    /// `.cursor/mcp.json` or `.cursor/skills/<name>/SKILL.md` is neither
+    /// rewritten nor removed at teardown.
+    pub fn for_local_launch(mut self) -> Self {
+        self = self.for_launch();
+        if matches!(self.agent, AgentSoftware::Cursor | AgentSoftware::CursorCli) {
+            self.mcp_delivery = McpDelivery::SessionLaunchConfig;
+            self.skill_delivery = SkillDelivery::LaunchConfig;
+        }
         self
     }
 
@@ -391,6 +438,7 @@ pub fn translate_with_options(
         plugins: Vec::new(),
         unsupported: Vec::new(),
         mcp_delivery: McpDelivery::NativeFile,
+        skill_delivery: SkillDelivery::NativeFile,
     };
 
     for source in sources {
@@ -547,8 +595,13 @@ pub fn materialize(
 ) -> Result<Vec<MaterializedArtifact>, TranslationError> {
     let mut artifacts = Vec::new();
 
-    // Skills → the agent's skill directory.
-    if let Some(skills_root) = skills_root_for(outcome.agent, root) {
+    // Skills → the agent's skill directory, unless the launch configuration
+    // delivers them (`SkillDelivery::LaunchConfig`).
+    let skills_root = match outcome.skill_delivery {
+        SkillDelivery::NativeFile => skills_root_for(outcome.agent, root),
+        SkillDelivery::LaunchConfig => None,
+    };
+    if let Some(skills_root) = skills_root {
         for skill in &outcome.skills {
             let skill_dir = skills_root.join(&skill.name);
             create_dir_all(&skill_dir)?;
@@ -602,7 +655,13 @@ pub fn teardown(
 ) -> Result<Vec<PathBuf>, TranslationError> {
     let mut removed = Vec::new();
 
-    if let Some(skills_root) = skills_root_for(outcome.agent, root) {
+    // A launch-delivered outcome wrote no skill file, so a file at the
+    // native path is not ours to remove.
+    let skills_root = match outcome.skill_delivery {
+        SkillDelivery::NativeFile => skills_root_for(outcome.agent, root),
+        SkillDelivery::LaunchConfig => None,
+    };
+    if let Some(skills_root) = skills_root {
         for skill in &outcome.skills {
             let skill_dir = skills_root.join(&skill.name);
             let skill_file = skill_dir.join("SKILL.md");

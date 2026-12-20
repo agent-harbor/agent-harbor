@@ -412,6 +412,11 @@ pub async fn apply_to_launch(
         non_interactive: Some(config.output_config.non_interactive || !config.interactive),
         world_data: Some(facts.world_data.clone()),
         proxy_in_path: Some(facts.proxy_in_path),
+        // The skills and MCP servers the launch hands the agent; the Cursor
+        // launchers' are delivered here (SEC-914,
+        // `ah_agents::agent_config::launch_pieces`).
+        skills: config.skill_files.clone(),
+        mcp_servers: config.mcp_servers.clone(),
     };
     let mut planned = plan_launch(
         facts.layers,
