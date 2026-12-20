@@ -497,6 +497,11 @@ mod tests {
                                 // layout per agent, and this regex matches them
                                 // only on the provider prefix.
                                 | ("llm-api-proxy/src/remote/shim_link.rs", "grok-home")
+                                // The configuration alias of the Cursor GUI's
+                                // "Grok Build" distribution (its Homebrew cask's
+                                // name): an agent name, not a model.
+                                | ("ah-domain-types/src/agent_config_names.rs", "grok-build-app")
+                                | ("ah-config-types/src/agent_config/agents.rs", "grok-build-app")
                                 | (
                                     "llm-api-proxy/src/remote/shim_link.rs",
                                     "claude-secure-storage"

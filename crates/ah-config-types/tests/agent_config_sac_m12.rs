@@ -270,6 +270,7 @@ fn sac_m12_agent_names_follow_the_cli_rule() {
         ("cursor", "cursor"),
         ("cursor-gui", "cursor"),
         ("cursor-app", "cursor"),
+        ("grok-build-app", "cursor"),
         ("cursor-cli", "cursor-cli"),
         ("cursor-agent", "cursor-cli"),
         ("antigravity", "antigravity"),
@@ -365,7 +366,8 @@ fn sac_m12_agent_names_follow_the_cli_rule() {
 
     // Anti-vacuity for the lists: every spelling is a valid list entry.
     let listed = "[agent-config.commands.x]\ndescription = \"x\"\nprompt = \"x\"\n\
-                  agents = [\"cursor\", \"cursor-gui\", \"cursor-app\", \"cursor-agent\", \
+                  agents = [\"cursor\", \"cursor-gui\", \"cursor-app\", \"grok-build-app\", \
+                  \"cursor-agent\", \
                   \"antigravity-gui\", \"antigravity-app\", \"agy\", \"antigravity-cli\"]\n";
     let faults = user_layer_faults(&mut log, listed);
     assert!(

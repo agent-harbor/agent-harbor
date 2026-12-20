@@ -14,7 +14,11 @@
 //! - `<name>-cli` is the command-line agent (`cursor-cli`, `antigravity-cli`);
 //! - `<name>-gui` and `<name>-app` are aliases of the GUI application;
 //! - the vendor's own binary name is an alias of the agent it launches
-//!   (`cursor-agent`, `agy`, `mcode`).
+//!   (`cursor-agent`, `agy`, `mcode`);
+//! - a distribution of a GUI application under another name gets a distinct
+//!   alias of its own (`grok-build-app`, the Homebrew cask that installs
+//!   Cursor as "Grok Build"), never a name another agent already answers to
+//!   (`grok-build` is xAI's command-line agent, `grok`).
 //!
 //! The launchers keep the vendor binary's name for the user's muscle memory
 //! (`ah cursor` runs the Cursor CLI, `ah agy` the Antigravity CLI), so
@@ -82,11 +86,15 @@ pub const CONFIG_AGENT_NAMES: &[ConfigAgentName] = &[
     // (specs/3rd-Party-Agents/MiniMax-Code.md).
     entry("minimax-code", AgentSoftware::MinimaxCode, &["mcode"]),
     // The GUI applications: the bare product names. Their binaries are
-    // `cursor` and `antigravity`, the names themselves.
+    // `cursor` and `antigravity`, the names themselves. Cursor is also
+    // distributed as "Grok Build" (Homebrew cask `grok-build-app`, Cursor's
+    // bundle id): the cask's name is its alias (the operator's decision of
+    // 2026-12-18, "Add a distinct alias"), while `grok-build`, the shim that
+    // distribution installs, stays the launcher's name for xAI's `grok`.
     entry(
         "cursor",
         AgentSoftware::Cursor,
-        &["cursor-gui", "cursor-app"],
+        &["cursor-gui", "cursor-app", "grok-build-app"],
     ),
     entry(
         "antigravity",
@@ -144,6 +152,7 @@ mod tests {
             ("cursor", "cursor", AgentSoftware::Cursor),
             ("cursor-gui", "cursor", AgentSoftware::Cursor),
             ("cursor-app", "cursor", AgentSoftware::Cursor),
+            ("grok-build-app", "cursor", AgentSoftware::Cursor),
             ("cursor-cli", "cursor-cli", AgentSoftware::CursorCli),
             ("cursor-agent", "cursor-cli", AgentSoftware::CursorCli),
             ("antigravity", "antigravity", AgentSoftware::Antigravity),
@@ -185,6 +194,37 @@ mod tests {
             AgentSoftware::from_str_flexible("agy"),
             Some(AgentSoftware::AntiGravity)
         );
+    }
+
+    /// `grok-build-app` is the Cursor GUI both here and to the launcher
+    /// (`--agent grok-build-app`, as `--agent cursor-gui` and
+    /// `--agent cursor-app`), while `grok-build` stays the launcher's
+    /// spelling of xAI's Grok Build and no configuration name: neither
+    /// names two agents.
+    #[test]
+    fn grok_build_app_is_cursor_and_grok_build_is_not() {
+        assert!(config_agent("grok-build-app").is_some_and(ConfigAgentName::is_gui));
+        assert_eq!(
+            config_agent("grok-build-app").map(|agent| agent.name),
+            Some("cursor")
+        );
+        assert_eq!(config_agent("grok-build"), None);
+        assert_eq!(
+            AgentSoftware::from_str_flexible("grok-build"),
+            Some(AgentSoftware::Grok)
+        );
+        for spelling in [
+            "cursor-gui",
+            "cursor-app",
+            "grok-build-app",
+            "Grok_Build_App",
+        ] {
+            assert_eq!(
+                AgentSoftware::from_str_flexible(spelling),
+                Some(AgentSoftware::Cursor),
+                "`{spelling}` is the Cursor GUI to the launcher"
+            );
+        }
     }
 
     /// Spellings are exact: no case folding, no launcher-only aliases.

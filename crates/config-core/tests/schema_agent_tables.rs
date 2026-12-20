@@ -67,6 +67,8 @@ fn cases() -> Vec<(Value, bool)> {
         (doc(json!({ "cursor": { "model": "m" } })), true),
         (doc(json!({ "cursor-gui": { "model": "m" } })), true),
         (doc(json!({ "cursor-app": { "model": "m" } })), true),
+        (doc(json!({ "grok-build-app": { "model": "m" } })), true),
+        (doc(json!({ "grok-build": { "model": "m" } })), false),
         (doc(json!({ "antigravity-gui": { "model": "m" } })), true),
         (doc(json!({ "antigravity-app": { "model": "m" } })), true),
         (doc(json!({ "claude": null })), true),

@@ -1125,7 +1125,8 @@ agent_table! {
 /// name (`Agent-Specific.md` § Agent names: the bare product name is the GUI
 /// application, `<name>-cli` the command-line agent). Each alias
 /// (`claude-code`, `cursor-agent`, `agy`, `mcode`, `cursor-gui`,
-/// `cursor-app`, `antigravity-gui`, `antigravity-app`) is the same agent's
+/// `cursor-app`, `grok-build-app`, `antigravity-gui`, `antigravity-app`) is
+/// the same agent's
 /// table; two spellings of one agent in one layer are a fault of the layer.
 /// `crush` and `kimi` are reserved for the launchers to come and fail
 /// validation until a launcher exists, as any other name does.
@@ -1201,6 +1202,10 @@ pub struct AgentsTable {
     /// The Cursor GUI application (alias of `cursor`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_app: Option<Box<GuiAgentSettings>>,
+    /// The Cursor GUI application, spelled with the name of its "Grok Build"
+    /// distribution (alias of `cursor`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_build_app: Option<Box<GuiAgentSettings>>,
     /// The Antigravity GUI application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<Box<GuiAgentSettings>>,

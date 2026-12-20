@@ -581,6 +581,7 @@ mod tests {
                 AgentSoftware::Cursor,
                 AgentSoftware::CursorCli,
             ),
+            ("grok-build-app", AgentSoftware::Cursor, AgentSoftware::Grok),
             (
                 "cursor-cli",
                 AgentSoftware::CursorCli,

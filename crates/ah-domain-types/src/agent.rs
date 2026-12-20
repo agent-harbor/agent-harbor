@@ -202,6 +202,16 @@ const AGENT_SOFTWARE_ALIASES: &[AgentSoftwareAlias] = &[
         software: AgentSoftware::Cursor,
         match_rule: AgentSoftwareAliasMatch::Normalized,
     },
+    // `grok-build-app`: the Homebrew cask that installs the Cursor GUI as
+    // "Grok Build" (Cursor's bundle identifier), the distinct alias of
+    // `agent_config_names::CONFIG_AGENT_NAMES`. It normalizes to
+    // `grokbuildapp`, which matching compares whole, so `grok-build`
+    // (`grokbuild` below) stays xAI's Grok Build CLI.
+    AgentSoftwareAlias {
+        alias: "grokbuildapp",
+        software: AgentSoftware::Cursor,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
     AgentSoftwareAlias {
         alias: "goose",
         software: AgentSoftware::Goose,

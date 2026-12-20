@@ -2564,6 +2564,25 @@
               ],
               "unevaluatedProperties": false
             },
+            "grok-build-app": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Cursor GUI application, spelled with the name of its \"Grok Build\" distribution (alias of `cursor`).",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
             "mcode": {
               "$ref": "#/definitions/AgentForms",
               "description": "MiniMax Code, spelled with its binary's name (alias of `minimax-code`).",
