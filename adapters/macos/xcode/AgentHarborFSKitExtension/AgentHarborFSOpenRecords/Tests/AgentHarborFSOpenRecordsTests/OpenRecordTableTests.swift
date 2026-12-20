@@ -9,9 +9,9 @@
 // drive the real type directly: no mock, stub or fake stands in for anything.
 // Each scenario replays a sequence of FSKit calls as the kernel issues them —
 // one `openItem` per open(2) with that open's modes, one `closeItem` per
-// close(2) with the modes the item KEEPS afterwards (FSKit SDK header
-// `FSVolume.h`, `closeItem:keepingModes:`) — and checks which record each
-// read, write and close lands on.
+// closed open file description with the modes the item KEEPS afterwards
+// (FSKit SDK header `FSVolume.h`, `closeItem:keepingModes:`) — and checks
+// which record each read, write and close lands on.
 //
 // Every test that expects a negative answer (no record selected, a record
 // left in place) also asserts the matching positive answer, or the record
@@ -267,8 +267,8 @@ private func handles(_ records: [OpenRecord]) -> [UInt64] {
 @Test func closeWithNoQualifyingRecordStillRetiresExactlyOneRecordOfTheClosingIdentity() {
     // Both records are read-only, yet the close claims the item keeps
     // read|write: no removal can leave that union. One record still goes,
-    // so the record count tracks FSKit's one close per close(2), and it is
-    // the closing caller's (B's, the older one).
+    // so the record count tracks FSKit's one close per open file
+    // description, and it is the closing caller's (B's, the older one).
     var t = table([record(1, procB, readOnly), record(2, procA, readOnly)])
 
     let retired = t.retireOnClose(of: itemX, closingIdentity: procB, keeping: readWrite)

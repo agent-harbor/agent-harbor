@@ -144,8 +144,10 @@ public struct OpenRecordTable: Sendable {
 
     /// Retire the records one FSKit close of `item` ends, and return them.
     ///
-    /// FSKit calls `closeItem(_:modes:)` once per close(2), and `kept` is the
-    /// union of the modes the item keeps open AFTER this close — not the modes
+    /// FSKit calls `closeItem(_:modes:)` once per open file description that is
+    /// closed (the close of its last descriptor, or the `munmap` that ends a
+    /// close deferred while a mapping is alive), and `kept` is the union of
+    /// the modes the item keeps open AFTER this close — not the modes
     /// being closed (FSKit SDK header `FSVolume.h`, `closeItem:keepingModes:`:
     /// "The set of mode flags to keep after this close"). The call does not say
     /// which open it ends, so the table infers one consistent with `kept`:
