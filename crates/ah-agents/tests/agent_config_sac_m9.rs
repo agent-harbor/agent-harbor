@@ -1764,10 +1764,13 @@ use antigravity_gui_support::SignedInCalls as _;
 
 /// The DOM class of the agent composer in Cursor 3.35.4's workbench (a
 /// contenteditable, an `AXTextArea` to accessibility).
+#[cfg(target_os = "macos")]
 const COMPOSER_CLASS: &str = "aislash-editor-input";
 
 /// The most elements and levels one read of the window walks.
+#[cfg(target_os = "macos")]
 const AX_MAX_NODES: usize = 20_000;
+#[cfg(target_os = "macos")]
 const AX_MAX_DEPTH: usize = 80;
 
 /// What the application showed, read through accessibility. Each entry is
@@ -1784,6 +1787,7 @@ struct CursorObservation {
     /// group each is listed under.
     rules_listed: Vec<(String, Vec<(String, String)>)>,
     /// What the window showed where an expected entry was missing.
+    #[cfg(target_os = "macos")]
     notes: Vec<String>,
 }
 
@@ -2591,21 +2595,28 @@ fn log_since<'a>(text: &'a str, mark: &LogMark) -> &'a str {
 #[derive(Debug, Default)]
 struct SignedInObservation {
     /// The chat box (an `AXTextArea`) was found and focused.
+    #[cfg(target_os = "macos")]
     composer_focused: bool,
     /// The window showed the project's name before typing.
+    #[cfg(target_os = "macos")]
     project_shown: bool,
     /// The slash menu's entries naming the command after typing
     /// `/m9review` (elements inside the menu's `typeahead-item-<n>`).
     menu_items: Vec<String>,
     /// How many times `/m9review` was typed to open the menu.
+    #[cfg(target_os = "macos")]
     menu_attempts: usize,
     /// The conversation the run started.
+    #[cfg(target_os = "macos")]
     conversation: Option<String>,
     /// Its user input, as the language server recorded it (redacted).
+    #[cfg(target_os = "macos")]
     user_input: Vec<String>,
     /// Whether that input carries the `m9review` slash command.
+    #[cfg(target_os = "macos")]
     command_in_input: bool,
     /// The model's replies in it (redacted).
+    #[cfg(target_os = "macos")]
     replies: Vec<String>,
     /// The conversation carries the nonce.
     reply_in_conversation: bool,
@@ -2613,12 +2624,15 @@ struct SignedInObservation {
     reply_in_window: Vec<String>,
     /// The slash commands naming `m9review` that `GetSlashCommands` lists
     /// for the workspace in that conversation.
+    #[cfg(target_os = "macos")]
     slash_commands: Vec<String>,
     /// What the window showed where something expected was missing.
+    #[cfg(target_os = "macos")]
     notes: Vec<String>,
 }
 
 /// Every string in `value` under one of `keys`, at any depth.
+#[cfg(target_os = "macos")]
 fn strings_under(value: &serde_json::Value, keys: &[&str], out: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(map) => {
@@ -2643,6 +2657,7 @@ fn strings_under(value: &serde_json::Value, keys: &[&str], out: &mut Vec<String>
 /// The user inputs and the model's replies of a `GetCascadeTrajectory`
 /// answer: each step's `userInput` (as JSON) and the `response` texts of its
 /// `plannerResponse` steps.
+#[cfg(target_os = "macos")]
 fn conversation_turns(conversation: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     let mut inputs = Vec::new();
     let mut replies = Vec::new();
