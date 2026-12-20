@@ -1566,29 +1566,47 @@ impl CursorGuiAgent {
     ///
     /// On macOS the shim inside the installed bundle comes first
     /// ([`crate::cursor_gui_app::locate`] finds the bundle by its identifier,
-    /// whether it is `Cursor.app` or `Grok Build.app`), so the window opens
-    /// in the application whose version the launch reports. A `cursor` on
-    /// PATH is the fallback (Homebrew's cask links one; elsewhere Cursor's
-    /// command palette installs it).
-    fn launcher_binary(&self) -> Result<PathBuf, AgentError> {
-        if let Some(bundle) = crate::cursor_gui_app::locate() {
-            let bundled = bundle.join(crate::cursor_gui_app::CLI_SHIM);
-            if bundled.is_file() {
-                return Ok(bundled);
-            }
+    /// whether it is `Cursor.app` or `Grok Build.app`, in `/Applications` or
+    /// the user's `~/Applications` only), so the window opens in the
+    /// application whose version the launch reports. The shim is taken only
+    /// when it is installed in that bundle
+    /// ([`crate::cursor_gui_app::cli_shim`]). A `cursor` on PATH is the
+    /// fallback (Homebrew's cask links one; elsewhere Cursor's command
+    /// palette installs it), under the same owner and mode rule, and never
+    /// from inside a directory the session can write
+    /// ([`crate::cursor_gui_app::path_command`], [`Self::session_dirs`]).
+    fn launcher_binary(&self, config: &AgentLaunchConfig) -> Result<PathBuf, AgentError> {
+        if let Some(shim) = crate::cursor_gui_app::locate()
+            .and_then(|bundle| crate::cursor_gui_app::cli_shim(&bundle))
+        {
+            return Ok(shim);
         }
 
-        if let Ok(path) = which::which("cursor") {
-            return Ok(path);
-        }
+        crate::cursor_gui_app::path_command(&Self::session_dirs(config)).map_err(|why| {
+            AgentError::AgentNotFound(format!(
+                "the `cursor` CLI shim was not found in an installed Cursor application \
+                 (bundle id com.todesktop.230313mzl4w4u92: /Applications/Cursor.app or \
+                 /Applications/Grok Build.app), and no `cursor` on PATH may be run ({why}); \
+                 install it from Cursor's command palette (\"Shell Command: Install 'cursor' \
+                 command\")"
+            ))
+        })
+    }
 
-        Err(AgentError::AgentNotFound(
-            "the `cursor` CLI shim was not found in an installed Cursor application \
-             (bundle id com.todesktop.230313mzl4w4u92: /Applications/Cursor.app or \
-             /Applications/Grok Build.app) or on PATH; install it from Cursor's command \
-             palette (\"Shell Command: Install 'cursor' command\")"
-                .to_string(),
-        ))
+    /// The directories the launch's session can write, which a `cursor`
+    /// taken from PATH must lie outside: the working directory (the
+    /// workspace), and the launch's home when it is absolute and not the
+    /// user's own home (a session-managed one).
+    fn session_dirs(config: &AgentLaunchConfig) -> Vec<PathBuf> {
+        let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+        let mut dirs = vec![config.working_dir.clone()];
+        let own_home = ah_core::resolve_real_user_home();
+        if config.home_dir.is_absolute()
+            && canonical(&config.home_dir) != own_home.as_deref().and_then(canonical)
+        {
+            dirs.push(config.home_dir.clone());
+        }
+        dirs
     }
 
     /// Deliver the starting prompt to a verified Cursor window.
@@ -1692,7 +1710,8 @@ impl CursorGuiAgent {
             crate::cursor_gui_app::locate().ok_or_else(|| {
                 AgentError::AgentNotFound(format!(
                     "the Cursor application (bundle id {}) was not found on macOS: \
-                     not at {} nor known to Spotlight",
+                     not at {} nor installed under another name in /Applications or \
+                     ~/Applications",
                     crate::cursor_gui_app::BUNDLE_ID,
                     crate::cursor_gui_app::BUNDLE_PATHS.join(" or ")
                 ))
@@ -1792,7 +1811,7 @@ impl AgentExecutor for CursorGuiAgent {
         // delivery's teardown (the workspace's commands and rules, rule 3)
         // follows it: without it `cursor -n` returns at once and the
         // teardown would remove them as the window opens.
-        let binary = self.launcher_binary()?;
+        let binary = self.launcher_binary(&config)?;
         let mut cmd = tokio::process::Command::new(binary);
         cmd.arg("-n").arg("--wait").arg(&config.working_dir);
         cmd.current_dir(&config.working_dir);

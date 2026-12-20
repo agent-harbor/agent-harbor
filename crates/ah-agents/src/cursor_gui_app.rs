@@ -144,26 +144,35 @@ pub fn locate_among(candidates: impl IntoIterator<Item = PathBuf>) -> Option<Pat
 
 /// The installed Cursor application on macOS: [`BUNDLE_PATHS`], the same
 /// names under the user's `~/Applications`, then whatever bundle Spotlight
-/// knows by [`BUNDLE_ID`] in an `Applications` folder (`mdfind`). `None`
-/// elsewhere, or when no bundle is installed.
+/// knows by [`BUNDLE_ID`] (`mdfind`), each kept only when it is installed in
+/// one of the two application folders ([`installed_bundle`]). The path
+/// returned is the bundle's canonical path. `None` elsewhere, or when no
+/// bundle is installed there.
 pub fn locate() -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
     }
+    let uid = current_uid()?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let folders = application_folders(home.as_deref());
     let mut candidates: Vec<PathBuf> = BUNDLE_PATHS.iter().map(PathBuf::from).collect();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = &home {
         for path in BUNDLE_PATHS {
             let name = Path::new(path).file_name().unwrap_or_default();
-            candidates.push(Path::new(&home).join("Applications").join(name));
+            candidates.push(home.join("Applications").join(name));
         }
     }
     candidates.extend(spotlight_bundles());
-    locate_among(candidates)
+    locate_among(candidates.iter().filter_map(|candidate| {
+        installed_bundle(candidate, &folders, uid, canonical_path, ownership_of)
+    }))
 }
 
-/// Bundles Spotlight indexes with Cursor's identifier, kept only inside an
-/// `Applications` folder: an update Squirrel.Mac staged under
-/// `~/Library/Caches` carries the same identifier and is not installed.
+/// Bundles Spotlight indexes with Cursor's identifier, wherever they are.
+/// Spotlight also indexes copies that are not installed (an update
+/// Squirrel.Mac staged under `~/Library/Caches`, a bundle in any folder that
+/// happens to be named `Applications`), so [`locate`] keeps only those
+/// [`installed_bundle`] accepts.
 fn spotlight_bundles() -> Vec<PathBuf> {
     let Ok(output) = std::process::Command::new("mdfind")
         .arg(format!("kMDItemCFBundleIdentifier == '{BUNDLE_ID}'"))
@@ -171,14 +180,230 @@ fn spotlight_bundles() -> Vec<PathBuf> {
     else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(PathBuf::from)
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "app")
-                && path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "Applications")
-        })
-        .collect()
+    String::from_utf8_lossy(&output.stdout).lines().map(PathBuf::from).collect()
+}
+
+/// The system-wide application folder. It is compared as it is spelled:
+/// [`installed_bundle`] compares it with a canonical parent, and on macOS
+/// `/Applications` is its own canonical path.
+pub const SYSTEM_APPLICATIONS: &str = "/Applications";
+
+/// The owner and permission bits of a file or directory, as `stat(2)`
+/// reports them (`st_uid`, `st_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ownership {
+    /// The owner's user id.
+    pub uid: u32,
+    /// The mode, of which only the permission bits are read.
+    pub mode: u32,
+}
+
+impl Ownership {
+    /// Whether the owner is root or `current_uid`, and neither the group nor
+    /// other users may write. `/Applications` itself is group-writable on
+    /// macOS (`root:admin`, `0775`), so this is asked of the bundle and the
+    /// files in it, never of the folder.
+    pub fn is_trusted_by(self, current_uid: u32) -> bool {
+        (self.uid == 0 || self.uid == current_uid) && self.mode & 0o022 == 0
+    }
+}
+
+/// The folders an installed application is in: [`SYSTEM_APPLICATIONS`] and
+/// the canonical path of `<home>/Applications` when `home` is absolute and
+/// that folder exists.
+pub fn application_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders = vec![PathBuf::from(SYSTEM_APPLICATIONS)];
+    if let Some(user) = home
+        .filter(|home| home.is_absolute())
+        .and_then(|home| canonical_path(&home.join("Applications")))
+    {
+        folders.push(user);
+    }
+    folders
+}
+
+/// `candidate`'s canonical path when it is an installed application bundle:
+/// once every symbolic link on the way and at the bundle itself is resolved
+/// (`canonicalize`), it is a `.app` directory directly inside one of
+/// `folders` (whole paths compared, see [`application_folders`]), and its
+/// owner and mode ([`Ownership::is_trusted_by`], read by `ownership` from
+/// the canonical path) are trusted. `None` otherwise.
+///
+/// The filesystem is read only through `canonicalize` and `ownership`, so
+/// the rule is tested with any layout and any owner.
+pub fn installed_bundle(
+    candidate: &Path,
+    folders: &[PathBuf],
+    current_uid: u32,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    ownership: impl Fn(&Path) -> Option<Ownership>,
+) -> Option<PathBuf> {
+    let bundle = canonicalize(candidate)?;
+    let in_folder = bundle.parent().is_some_and(|parent| folders.iter().any(|f| f == parent));
+    let is_app = bundle.extension().is_some_and(|ext| ext == "app");
+    (in_folder && is_app && ownership(&bundle)?.is_trusted_by(current_uid)).then_some(bundle)
+}
+
+/// The file `relative` inside `bundle`, a canonical path [`installed_bundle`]
+/// returned, when it is there under exactly that path (no symbolic link
+/// inside the bundle leads elsewhere) with a trusted owner and mode
+/// ([`Ownership::is_trusted_by`]). `None` otherwise.
+pub fn installed_file_in(
+    bundle: &Path,
+    relative: &str,
+    current_uid: u32,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    ownership: impl Fn(&Path) -> Option<Ownership>,
+) -> Option<PathBuf> {
+    let expected = bundle.join(relative);
+    let file = canonicalize(&expected)?;
+    (file == expected && ownership(&file)?.is_trusted_by(current_uid)).then_some(file)
+}
+
+/// The [`CLI_SHIM`] of `bundle`, as [`locate`] returned it, when it is a
+/// regular file installed in the bundle ([`installed_file_in`]).
+pub fn cli_shim(bundle: &Path) -> Option<PathBuf> {
+    let shim = installed_file_in(
+        bundle,
+        CLI_SHIM,
+        current_uid()?,
+        canonical_path,
+        ownership_of,
+    )?;
+    shim.is_file().then_some(shim)
+}
+
+/// The file-type bits of `st_mode` (`S_IFMT`) and the type of a regular
+/// file (`S_IFREG`), as POSIX defines them
+/// (<https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_stat.h.html>).
+const MODE_TYPE_MASK: u32 = 0o170000;
+const MODE_REGULAR_FILE: u32 = 0o100000;
+
+/// A `cursor` command found on `PATH`, `candidate`, as the canonical path to
+/// run, when the rule [`installed_bundle`] applies to the bundle holds for
+/// it too: once every symbolic link is resolved (`canonicalize`), it is a
+/// regular file whose owner is root or `current_uid` and which neither its
+/// group nor other users may write ([`Ownership::is_trusted_by`], read by
+/// `ownership` from the canonical path), and it lies inside none of
+/// `session_dirs`, the canonical directories the session itself can write
+/// (the launch's working directory, and its home when that is not the
+/// user's own). Otherwise the reason it is not run.
+///
+/// The filesystem is read only through `canonicalize` and `ownership`, so
+/// the rule is tested with any layout and any owner.
+pub fn trusted_path_command(
+    candidate: &Path,
+    session_dirs: &[PathBuf],
+    current_uid: u32,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    ownership: impl Fn(&Path) -> Option<Ownership>,
+) -> Result<PathBuf, String> {
+    let resolved = canonicalize(candidate)
+        .ok_or_else(|| format!("{} cannot be resolved", candidate.display()))?;
+    if let Some(dir) = session_dirs.iter().find(|dir| resolved.starts_with(dir)) {
+        return Err(format!(
+            "{} is inside {}, which the session can write",
+            resolved.display(),
+            dir.display()
+        ));
+    }
+    let owner = ownership(&resolved)
+        .ok_or_else(|| format!("the owner of {} cannot be read", resolved.display()))?;
+    if owner.mode & MODE_TYPE_MASK != MODE_REGULAR_FILE {
+        return Err(format!("{} is not a regular file", resolved.display()));
+    }
+    if !owner.is_trusted_by(current_uid) {
+        return Err(format!(
+            "{} is not owned by root or the current user, or its group or other users may \
+             write it",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// The first of `candidates` (the `cursor` commands on `PATH`, in its
+/// order) that [`trusted_path_command`] accepts, or the reason each one was
+/// refused.
+pub fn path_command_among<C, O>(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    session_dirs: &[PathBuf],
+    current_uid: u32,
+    canonicalize: C,
+    ownership: O,
+) -> Result<PathBuf, Vec<String>>
+where
+    C: Fn(&Path) -> Option<PathBuf>,
+    O: Fn(&Path) -> Option<Ownership>,
+{
+    let mut refused = Vec::new();
+    for candidate in candidates {
+        match trusted_path_command(
+            &candidate,
+            session_dirs,
+            current_uid,
+            &canonicalize,
+            &ownership,
+        ) {
+            Ok(command) => return Ok(command),
+            Err(reason) => refused.push(reason),
+        }
+    }
+    Err(refused)
+}
+
+/// The `cursor` command on `PATH` that a launch may run when the session
+/// can write `session_dirs` ([`path_command_among`]; the directories are
+/// compared by their canonical paths, and one that does not exist holds
+/// nothing), or why there is none. On a system without file owners the
+/// first `cursor` on `PATH` is taken as before.
+pub fn path_command(session_dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    let Some(uid) = current_uid() else {
+        return which::which("cursor").map_err(|e| format!("no `cursor` on PATH: {e}"));
+    };
+    let candidates: Vec<PathBuf> =
+        which::which_all("cursor").map(Iterator::collect).unwrap_or_default();
+    if candidates.is_empty() {
+        return Err("no `cursor` on PATH".to_string());
+    }
+    let dirs: Vec<PathBuf> = session_dirs.iter().filter_map(|dir| canonical_path(dir)).collect();
+    path_command_among(candidates, &dirs, uid, canonical_path, ownership_of)
+        .map_err(|refused| refused.join("; "))
+}
+
+/// `path` with every symbolic link resolved (`realpath(3)`), or `None` when
+/// it does not exist.
+fn canonical_path(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+/// The owner and mode of `path` (followed when it is a link; the callers
+/// pass canonical paths).
+#[cfg(unix)]
+fn ownership_of(path: &Path) -> Option<Ownership> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(Ownership {
+        uid: metadata.uid(),
+        mode: metadata.mode(),
+    })
+}
+
+#[cfg(not(unix))]
+fn ownership_of(_path: &Path) -> Option<Ownership> {
+    None
+}
+
+/// The real user id of this process (`getuid(2)`).
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    // SAFETY: `getuid` takes no arguments and cannot fail.
+    Some(unsafe { libc::getuid() })
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    None
 }
 
 /// An update Squirrel.Mac has staged for the application at `bundle` in the
@@ -643,6 +868,268 @@ Cursor  4712 user   35u  IPv4 0x6      0t0  UDP 192.168.1.5:5353->224.0.0.251:53
         );
         assert_eq!(locate_among([other]), None);
         assert_eq!(bundle_version(&renamed).as_deref(), Some("9.8.7"));
+    }
+
+    /// A canonical temporary root, so that paths built under it compare
+    /// with what `canonicalize` returns (macOS's temporary folder is below a
+    /// symbolic link).
+    #[cfg(unix)]
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical tempdir");
+        (tmp, root)
+    }
+
+    /// An empty `.app` directory at `path` with `mode`.
+    #[cfg(unix)]
+    fn app_dir(path: &Path, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(path).expect("bundle dir");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        path.to_path_buf()
+    }
+
+    /// Only a bundle directly inside `/Applications` or the user's
+    /// `~/Applications`, compared as canonical whole paths, is installed: a
+    /// folder elsewhere that is merely named `Applications`, one reached
+    /// through a symbolic link, and a bundle that is itself a link to a
+    /// bundle outside are not.
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_is_installed_only_in_the_system_or_user_applications_folder() {
+        let (_tmp, root) = canonical_tempdir();
+        let home = root.join("home");
+        let user_apps = home.join("Applications");
+        std::fs::create_dir_all(&user_apps).unwrap();
+        let folders = application_folders(Some(&home));
+        assert_eq!(
+            folders,
+            vec![PathBuf::from("/Applications"), user_apps.clone()]
+        );
+        // SAFETY: `getuid` cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let accepted = |candidate: &Path| {
+            installed_bundle(candidate, &folders, uid, canonical_path, ownership_of)
+        };
+
+        // Folders that are merely named `Applications`.
+        let lookalike_top = app_dir(&root.join("Applications/X.app"), 0o755);
+        let lookalike_work = app_dir(&root.join("work/Applications/X.app"), 0o755);
+        assert_eq!(accepted(&lookalike_top), None);
+        assert_eq!(accepted(&lookalike_work), None);
+
+        let good = app_dir(&user_apps.join("X.app"), 0o755);
+        assert_eq!(accepted(&good), Some(good.clone()));
+        let spelled_relative = home.join("work/../Applications/X.app");
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        assert_eq!(accepted(&spelled_relative), Some(good.clone()));
+
+        // A symbolic link to a folder elsewhere, named `Applications`, and a
+        // link on the way to one.
+        let elsewhere = root.join("elsewhere");
+        app_dir(&elsewhere.join("X.app"), 0o755);
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("linked/Applications")).unwrap();
+        assert_eq!(accepted(&root.join("linked/Applications/X.app")), None);
+        std::os::unix::fs::symlink(root.join("work"), root.join("via")).unwrap();
+        assert_eq!(accepted(&root.join("via/Applications/X.app")), None);
+
+        // A bundle in the user's folder that is a link to one outside.
+        let outside = app_dir(&root.join("outside/Cursor.app"), 0o755);
+        std::os::unix::fs::symlink(&outside, user_apps.join("Cursor.app")).unwrap();
+        assert_eq!(accepted(&user_apps.join("Cursor.app")), None);
+
+        // Not a bundle, or not there.
+        app_dir(&user_apps.join("NotABundle"), 0o755);
+        assert_eq!(accepted(&user_apps.join("NotABundle")), None);
+        assert_eq!(accepted(&user_apps.join("Missing.app")), None);
+
+        // Whole paths, as spelled, through the injected readers: the system
+        // folder is accepted, a lookalike folder name is not.
+        let as_spelled = |path: &Path| Some(path.to_path_buf());
+        let root_owned = |_: &Path| {
+            Some(Ownership {
+                uid: 0,
+                mode: 0o755,
+            })
+        };
+        for (candidate, expected) in [
+            ("/Applications/X.app", true),
+            ("/Applications/Sub/X.app", false),
+            ("/tmp/Applications/X.app", false),
+            ("/private/tmp/Applications/X.app", false),
+            ("/Users/Applications/X.app", false),
+            ("Applications/X.app", false),
+        ] {
+            let found =
+                installed_bundle(Path::new(candidate), &folders, uid, as_spelled, root_owned);
+            assert_eq!(found.is_some(), expected, "{candidate}");
+        }
+
+        // A relative home names no user folder.
+        assert_eq!(
+            application_folders(Some(Path::new("home"))),
+            vec![PathBuf::from("/Applications")]
+        );
+    }
+
+    /// A bundle is installed only when root or the current user owns it and
+    /// neither its group nor other users may write it.
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_must_be_owned_by_root_or_the_user_and_not_writable_by_others() {
+        let (_tmp, root) = canonical_tempdir();
+        let home = root.join("home");
+        let user_apps = home.join("Applications");
+        std::fs::create_dir_all(&user_apps).unwrap();
+        let folders = application_folders(Some(&home));
+        // SAFETY: `getuid` cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let accepted = |candidate: &Path| {
+            installed_bundle(candidate, &folders, uid, canonical_path, ownership_of)
+        };
+
+        let group_writable = app_dir(&user_apps.join("GroupWritable.app"), 0o775);
+        let other_writable = app_dir(&user_apps.join("OtherWritable.app"), 0o757);
+        let private = app_dir(&user_apps.join("Private.app"), 0o700);
+        assert_eq!(accepted(&group_writable), None);
+        assert_eq!(accepted(&other_writable), None);
+        assert_eq!(accepted(&private), Some(private.clone()));
+
+        // Owners a test cannot set up on disk, through the injected reader.
+        let owned_by = |owner: u32, mode: u32| {
+            installed_bundle(&private, &folders, uid, canonical_path, move |_: &Path| {
+                Some(Ownership { uid: owner, mode })
+            })
+        };
+        assert_eq!(owned_by(0, 0o755), Some(private.clone()), "root");
+        assert_eq!(owned_by(uid, 0o755), Some(private.clone()), "the user");
+        assert_eq!(owned_by(uid.wrapping_add(1), 0o755), None, "another user");
+        assert_eq!(owned_by(0, 0o775), None, "root, group-writable");
+        assert_eq!(owned_by(0, 0o757), None, "root, other-writable");
+        assert_eq!(
+            installed_bundle(&private, &folders, uid, canonical_path, |_: &Path| None),
+            None,
+            "an owner that cannot be read"
+        );
+    }
+
+    /// The command-line shim is taken only from inside the installed bundle,
+    /// under the same owner and mode rule: not through a symbolic link, not
+    /// when writable by others.
+    #[cfg(unix)]
+    #[test]
+    fn the_cli_shim_is_taken_only_from_inside_the_installed_bundle() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, root) = canonical_tempdir();
+        // SAFETY: `getuid` cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let shim_of =
+            |bundle: &Path| installed_file_in(bundle, CLI_SHIM, uid, canonical_path, ownership_of);
+        let with_shim = |name: &str, mode: u32| {
+            let bundle = app_dir(&root.join("Applications").join(name), 0o755);
+            let shim = bundle.join(CLI_SHIM);
+            std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+            std::fs::write(&shim, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(mode)).unwrap();
+            (bundle, shim)
+        };
+
+        let (good, shim) = with_shim("Good.app", 0o755);
+        assert_eq!(shim_of(&good), Some(shim));
+        let (writable, _) = with_shim("Writable.app", 0o775);
+        assert_eq!(shim_of(&writable), None);
+
+        // The shim, or a directory on its way inside the bundle, is a link.
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("app/bin")).unwrap();
+        std::fs::write(outside.join("app/bin/cursor"), "#!/bin/sh\n").unwrap();
+        let linked_shim = app_dir(&root.join("Applications/LinkedShim.app"), 0o755);
+        std::fs::create_dir_all(linked_shim.join("Contents/Resources/app/bin")).unwrap();
+        std::os::unix::fs::symlink(outside.join("app/bin/cursor"), linked_shim.join(CLI_SHIM))
+            .unwrap();
+        assert_eq!(shim_of(&linked_shim), None);
+        let linked_dir = app_dir(&root.join("Applications/LinkedDir.app"), 0o755);
+        std::fs::create_dir_all(linked_dir.join("Contents")).unwrap();
+        std::os::unix::fs::symlink(&outside, linked_dir.join("Contents/Resources")).unwrap();
+        assert_eq!(shim_of(&linked_dir), None);
+        let empty = app_dir(&root.join("Applications/Empty.app"), 0o755);
+        assert_eq!(shim_of(&empty), None);
+    }
+
+    /// A `cursor` found on `PATH` is run only under the rule an installed
+    /// bundle's shim follows, and never from a directory the session can
+    /// write: one in the workspace's tool directory is refused (and a later
+    /// one on `PATH` taken), and so are a link into the workspace, a
+    /// group-writable one, a directory and one another user owns.
+    #[cfg(unix)]
+    #[test]
+    fn a_cursor_on_path_is_run_only_when_the_session_cannot_write_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, root) = canonical_tempdir();
+        // SAFETY: `getuid` cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let command = |path: PathBuf, mode: u32| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let workspace = root.join("ws");
+        let in_workspace = command(workspace.join("node_modules/.bin/cursor"), 0o755);
+        let good = command(root.join("bin/cursor"), 0o755);
+        let group_writable = command(root.join("shared/cursor"), 0o775);
+        let link_into_workspace = root.join("links/cursor");
+        std::fs::create_dir_all(link_into_workspace.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&in_workspace, &link_into_workspace).unwrap();
+        let directory = root.join("dirs/cursor");
+        std::fs::create_dir_all(&directory).unwrap();
+        let session_dirs = vec![workspace.clone()];
+        let among = |candidates: &[&PathBuf]| {
+            path_command_among(
+                candidates.iter().map(|c| (*c).clone()),
+                &session_dirs,
+                uid,
+                canonical_path,
+                ownership_of,
+            )
+        };
+
+        assert_eq!(among(&[&good]), Ok(good.clone()));
+        assert_eq!(among(&[&in_workspace, &good]), Ok(good.clone()));
+        for (refused, reason) in [
+            (&in_workspace, "which the session can write"),
+            (&link_into_workspace, "which the session can write"),
+            (&group_writable, "may write it"),
+            (&directory, "not a regular file"),
+        ] {
+            let reasons = among(&[refused]).expect_err(&refused.display().to_string());
+            assert_eq!(reasons.len(), 1, "{reasons:?}");
+            assert!(
+                reasons[0].contains(reason),
+                "{}: {reasons:?}",
+                refused.display()
+            );
+        }
+        assert_eq!(among(&[]), Err(Vec::new()));
+
+        // Owners a test cannot set up on disk, through the injected reader.
+        let owned_by = |owner: u32| {
+            trusted_path_command(
+                &good,
+                &session_dirs,
+                uid,
+                canonical_path,
+                move |_: &Path| {
+                    Some(Ownership {
+                        uid: owner,
+                        mode: MODE_REGULAR_FILE | 0o755,
+                    })
+                },
+            )
+        };
+        assert_eq!(owned_by(0), Ok(good.clone()), "root");
+        assert!(owned_by(uid.wrapping_add(1)).is_err(), "another user");
     }
 
     #[test]
