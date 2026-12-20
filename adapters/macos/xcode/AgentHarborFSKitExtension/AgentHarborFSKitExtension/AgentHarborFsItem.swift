@@ -42,9 +42,11 @@ final class AgentHarborFsItem: FSItem {
     var attributes = FSItem.Attributes()
     var xattrs: [FSFileName: Data] = [:]
 
-    // Note: data and userData are kept for compatibility but should be moved to proper storage
+    /// The control file's pending response (§ Control Plane of
+    /// specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md); nil for every other
+    /// item. An item holds no core handle: the volume's open records are the
+    /// only store of open handles (§ Open Records).
     var data: Data?
-    var userData: Any?
 
     init(name: FSFileName) {
         self.name = name

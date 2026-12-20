@@ -11,6 +11,25 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use tokio::sync::mpsc;
 
+/// The open file handles a `handles.list` prefix covers on this host's
+/// mount layout, resolved as the host resolves any path
+/// ([`agentharborfs_core::path_classify::resolve_branch_path`]): `/` and
+/// `/branches` hold every branch, `/branches/<id>` one branch and
+/// `/branches/<id>/…` a path in it. Nothing else on this mount holds an
+/// open file, so any other path covers none.
+fn handles_count_scope(prefix: &str) -> agentharborfs_core::OpenHandleScope {
+    use agentharborfs_core::OpenHandleScope;
+    use agentharborfs_core::path_classify::{ResolvedPath, resolve_branch_path};
+    match resolve_branch_path(std::path::Path::new(prefix)) {
+        ResolvedPath::Root | ResolvedPath::BranchesContainer => OpenHandleScope::Every,
+        ResolvedPath::BranchRoot(branch) => OpenHandleScope::Branch(branch),
+        ResolvedPath::BranchPath(branch, path) => OpenHandleScope::Under(branch, path),
+        ResolvedPath::ControlDir | ResolvedPath::ControlFile | ResolvedPath::NotFound => {
+            OpenHandleScope::Nothing
+        }
+    }
+}
+
 /// XPC service for handling control operations
 #[cfg(target_os = "macos")]
 pub struct XpcControlService {
@@ -296,6 +315,16 @@ impl XpcControlService {
                 Some(libc::ENOTSUP as u32),
             )
             .as_ssz_bytes()),
+            // `handles.list`: how many open file handles lie under a path,
+            // and nothing more (`AgentHarborFS-Control-Messages.md`
+            // § Operations). No caller of this service is daemon-scoped, so
+            // it answers with counts, never the owners, ids or paths of other
+            // processes' opens.
+            Request::HandlesList((_, req)) => Ok(self
+                .adapter
+                .core()
+                .handles_count_reply(&req, handles_count_scope)
+                .as_ssz_bytes()),
             // `snapshot.delete`: `EBUSY` while a live branch was made from
             // the snapshot (`AgentHarborFS-Control-Messages.md` § Operations).
             Request::SnapshotDelete((_, req)) => {
@@ -456,5 +485,113 @@ impl XpcControlService {
 
     pub async fn start(&self) -> Result<(), Box<dyn std::error::Error>> {
         Err("XPC is only available on macOS".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handles_count_scope;
+    use agentharborfs_core::{BranchId, OpenHandleScope};
+    use std::path::PathBuf;
+
+    /// A `handles.list` prefix covers what the host serves under that path,
+    /// in that branch, and nothing outside this mount's branch directories.
+    #[test]
+    fn a_prefix_covers_what_the_host_serves_under_it() {
+        let branch = BranchId(0x1234);
+        assert_eq!(handles_count_scope("/"), OpenHandleScope::Every);
+        assert_eq!(handles_count_scope("/branches"), OpenHandleScope::Every);
+        assert_eq!(
+            handles_count_scope(&format!("/branches/{branch}")),
+            OpenHandleScope::Branch(branch)
+        );
+        assert_eq!(
+            handles_count_scope(&format!("/branches/{branch}/case/sub")),
+            OpenHandleScope::Under(branch, PathBuf::from("/case/sub"))
+        );
+        for nothing in [
+            "/case",
+            "/.agentharborfs",
+            "/.agentharborfs/control",
+            "/branches/zz",
+        ] {
+            assert_eq!(
+                handles_count_scope(nothing),
+                OpenHandleScope::Nothing,
+                "{nothing}"
+            );
+        }
+    }
+
+    /// The host's control service answers `handles.list` with the count
+    /// reply, whatever the prefix: its encoded reply holds neither an open
+    /// file's name nor its opener's PID. A real core and the service's own
+    /// request dispatch; nothing is mocked.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn handles_list_on_the_host_service_is_a_count_reply() {
+        use super::XpcControlService;
+        use crate::{FsKitAdapter, FsKitConfig};
+        use agentharborfs_core::{FsConfig, OpenOptions};
+        use agentharborfs_proto::{Request, Response};
+        use ssz::{Decode, Encode};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        const SECRET_NAME: &str = "secret-name-3f9a";
+        const OWNER: u32 = 0x5EC0_4D3D;
+        let adapter = Arc::new(
+            FsKitAdapter::new(FsKitConfig {
+                fs_config: FsConfig::default(),
+                mount_point: "/nonexistent-agentharborfs-xpc-test".to_string(),
+                xpc_service_name: None,
+            })
+            .expect("adapter"),
+        );
+        let core = adapter.core().clone();
+        let pid = core.register_process(OWNER, 1, 501, 20);
+        let rw = OpenOptions {
+            read: true,
+            write: true,
+            ..OpenOptions::default()
+        };
+        let file = format!("/case/{SECRET_NAME}");
+        core.mkdir(&pid, Path::new("/case"), 0o755).expect("mkdir");
+        let created = core.create(&pid, Path::new(&file), &rw).expect("create");
+        core.close(&pid, created).expect("close the create");
+        let snapshot = core.snapshot_create(None).expect("snapshot");
+        let branch = core.branch_create_from_snapshot(snapshot, None).expect("branch");
+        let held = core.open_in_branch(branch, &pid, Path::new(&file), &rw).expect("open");
+
+        let service = XpcControlService::new(adapter, "test".to_string());
+        let contains = |haystack: &[u8], needle: &[u8]| {
+            haystack.windows(needle.len()).any(|window| window == needle)
+        };
+        for prefix in [
+            "/".to_string(),
+            format!("/branches/{branch}"),
+            format!("/branches/{branch}/case"),
+        ] {
+            let raw = service
+                .handle_request(&Request::handles_list(prefix.clone()).as_ssz_bytes())
+                .await
+                .expect("a reply");
+            let reply = Response::from_ssz_bytes(&raw).expect("an SSZ reply");
+            assert!(
+                matches!(reply, Response::HandlesCount(ref r)
+                    if r.total == 1 && r.write == 1 && r.path_prefix == prefix.as_bytes()),
+                "handles.list {prefix} on the host service must be a count reply of 1, \
+                 got {reply:?}"
+            );
+            assert!(
+                !contains(&raw, SECRET_NAME.as_bytes()),
+                "handles.list {prefix} disclosed an open file's name: {reply:?}"
+            );
+            assert!(
+                !contains(&raw, &OWNER.to_le_bytes()) && !contains(&raw, &OWNER.to_be_bytes()),
+                "handles.list {prefix} disclosed an opener's PID: {reply:?}"
+            );
+        }
+        core.close(&pid, held).expect("close");
     }
 }

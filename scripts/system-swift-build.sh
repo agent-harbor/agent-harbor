@@ -2,8 +2,8 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Run `swift build` against a SELF-CONSISTENT system Apple toolchain, from inside
-# the Nix devshell.
+# Run `swift build` (or `swift test`) against a SELF-CONSISTENT system Apple
+# toolchain, from inside the Nix devshell.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -33,9 +33,13 @@
 # Keep it in ONE place so the two cannot drift apart again.
 #
 # USAGE
-#   scripts/system-swift-build.sh <package-dir> [swift build args...]
+#   scripts/system-swift-build.sh [--test] <package-dir> [swift args...]
 # e.g.
 #   scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration release
+#   scripts/system-swift-build.sh --test adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSOpenRecords
+#
+# --test runs `swift test` instead of `swift build`, on the same toolchain: a
+# package's tests compile against the same compiler/SDK pair as its build.
 
 set -euo pipefail
 
@@ -44,8 +48,14 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
+SWIFT_SUBCOMMAND=build
+if [ "${1:-}" = "--test" ]; then
+  SWIFT_SUBCOMMAND=test
+  shift
+fi
+
 if [ $# -lt 1 ]; then
-  echo "usage: $0 <package-dir> [swift build args...]" >&2
+  echo "usage: $0 [--test] <package-dir> [swift args...]" >&2
   exit 2
 fi
 
@@ -77,8 +87,8 @@ cd "$PACKAGE_DIR"
 # toolchain self-resolves. The Nix SDK never reaches swift.
 if [ -n "$SYSTEM_SDKROOT" ]; then
   exec env DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" SDKROOT="$SYSTEM_SDKROOT" \
-    /usr/bin/swift build "$@"
+    /usr/bin/swift "$SWIFT_SUBCOMMAND" "$@"
 else
   exec env -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" \
-    /usr/bin/swift build "$@"
+    /usr/bin/swift "$SWIFT_SUBCOMMAND" "$@"
 fi

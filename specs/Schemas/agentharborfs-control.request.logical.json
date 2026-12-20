@@ -24,7 +24,8 @@
         "interpose.set",
         "interpose.get",
         "policy.set",
-        "policy.get"
+        "policy.get",
+        "handles.list"
       ]
     }
   },
@@ -192,6 +193,21 @@
     {
       "if": { "properties": { "op": { "const": "policy.get" } } },
       "then": {
+        "additionalProperties": false
+      }
+    },
+    {
+      "if": { "properties": { "op": { "const": "handles.list" } } },
+      "then": {
+        "required": ["path_prefix"],
+        "properties": {
+          "path_prefix": {
+            "type": "string",
+            "pattern": "^/",
+            "maxLength": 1024,
+            "description": "An absolute path in the server's namespace, at most 1024 bytes of UTF-8. A daemon-scoped caller (an unbound interpose daemon connection) is answered with handles.list detail (HandlesList); every other caller with counts only (HandlesCount)."
+          }
+        },
         "additionalProperties": false
       }
     }

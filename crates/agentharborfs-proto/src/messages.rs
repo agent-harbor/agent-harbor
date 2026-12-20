@@ -356,6 +356,18 @@ pub enum Request {
     /// byte-stable (§ Versioning): an older server answers it as an unknown
     /// request, never as another operation.
     SnapshotDelete((Vec<u8>, SnapshotDeleteRequest)),
+    /// `handles.list { path_prefix }`: the server core's open file handles
+    /// that lie under a path
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+    /// § Operations; [`crate::open_handles`]). A daemon-scoped caller gets
+    /// [`Response::HandlesList`], the detail; every other caller gets
+    /// [`Response::HandlesCount`], counts only. A test uses it to check that
+    /// every open of a file it made was closed.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable (§ Versioning): an older server answers it as an unknown
+    /// request.
+    HandlesList((Vec<u8>, crate::open_handles::HandlesListRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -585,6 +597,12 @@ pub enum Response {
     SnapshotListWithGenesis(SnapshotListWithGenesisResponse),
     /// Reply to [`Request::SnapshotDelete`]. Appended like the above.
     SnapshotDelete(SnapshotDeleteResponse),
+    /// Reply to [`Request::HandlesList`] for a daemon-scoped caller: each
+    /// handle's id, owner, modes and path. Appended like the above.
+    HandlesList(crate::open_handles::HandlesListResponse),
+    /// Reply to [`Request::HandlesList`] for any other caller: counts only,
+    /// naming no file, handle or process. Appended like the above.
+    HandlesCount(crate::open_handles::HandlesCountResponse),
 }
 
 /// Error response
@@ -3698,6 +3716,16 @@ impl Request {
             b"1".to_vec(),
             SnapshotDeleteRequest {
                 snapshot: snapshot.into_bytes(),
+            },
+        ))
+    }
+
+    /// [`Request::HandlesList`]: the open file handles under `path_prefix`.
+    pub fn handles_list(path_prefix: String) -> Self {
+        Self::HandlesList((
+            b"1".to_vec(),
+            crate::open_handles::HandlesListRequest {
+                path_prefix: path_prefix.into_bytes(),
             },
         ))
     }
