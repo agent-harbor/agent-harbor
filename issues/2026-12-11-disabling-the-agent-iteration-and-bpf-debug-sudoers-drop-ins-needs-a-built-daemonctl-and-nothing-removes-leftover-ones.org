@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-20
   :recorded: 2026-12-11
   :observed_in: agent-harbor @ 646a67ed1d (branch ahfix-b/sec-dev-sudoers)
   :area: scripts/manage-agent-iteration-sudoers.sh, scripts/manage-bpf-debug-sudoers.sh
@@ -39,3 +40,32 @@
     =ah_uninstall_root_owned= makes), and lists what it removed.
   - The landing of the fixed branch announces that machines with the old
     drop-ins installed must re-run =enable= or =disable=.
+
+* Resolution (2026-12-20)
+
+  Both installers look daemonctl up only for the actions that need this
+  worktree's workspace identifier (=enable=, =render=, =render-wrapper= and
+  =disable= without an argument); the error then names the alternatives.
+  =disable <id>= (=just disable-agent-iteration-on-daemon <id>=,
+  =just disable-bpf-debug-on-daemon <id>=) removes that worktree's drop-in and
+  install directory, and =disable --all= every drop-in and install directory
+  of its kind, an install directory without a drop-in included
+  (=ah_uninstall_all_root_owned=, with =ah_uninstall_root_owned='s ownership
+  checks). Both list what they removed, and neither needs a build.
+
+  =enable= and =disable= then read every =ah-agent-iteration-*= and
+  =ah-bpf-debug-*= drop-in on the host as root, check each with
+  =scripts/check_sudoers_dropins.py=, and warn about each one it refuses (the
+  earlier forms all fail it), with the command that removes it
+  (=ah_warn_stale_drop_ins=).
+
+  Tests: =scripts/tests/test-sudoers-installers.sh= cases 3 and 4 (run as
+  separate processes with no daemonctl, with a sudo stand-in and
+  =/etc/sudoers.d= mapped into a temporary directory), and
+  =scripts/tests/test-root-owned-install.sh= case 8 (the removal of a kind,
+  as root, with real ownership checks).
+
+  Not done by the change: the announcement. Whoever lands it should tell
+  machines that ran an earlier =enable= to run =just disable-agent-iteration-on-daemon --all=
+  and =just disable-bpf-debug-on-daemon --all=, then run =enable= again in
+  each worktree that still needs a drop-in.

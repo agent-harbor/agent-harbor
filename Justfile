@@ -3641,6 +3641,15 @@ test-remove-cache-dir:
 test-root-owned-install:
     scripts/tests/test-root-owned-install.sh
 
+# Verify that the sudoers installers refuse a checkout path that would inject
+# a line into their drop-in, check the drop-in before any root step, remove a
+# drop-in by workspace identifier or all of a kind without the daemon build,
+# and warn about drop-ins an earlier version wrote (with a sudo stand-in and
+# /etc/sudoers.d mapped into a temporary directory; run as root, the
+# installers run as uid 65534).
+test-sudoers-installers:
+    scripts/tests/test-sudoers-installers.sh
+
 # Verify that the daemon start/stop scripts, run as root the way the
 # agent-iteration sudoers drop-in runs their root-owned copies, never read,
 # write or signal anything named by a path in the developer's directories:
@@ -3982,7 +3991,10 @@ user-fuse-setup:
 # the daemon (that password prompt approves the new build).
 #
 # Use `just disable-agent-iteration-on-daemon` to remove the drop-in and
-# the copies.
+# the copies. This recipe and that one warn about every agent-iteration or
+# BPF-debug drop-in on the host that an earlier version wrote (they name
+# scripts in a checkout, and give passwordless root): remove those with
+# `just disable-agent-iteration-on-daemon <workspace-id>` or `--all`.
 #
 # NOT YET A SECURITY BOUNDARY: the root daemon this starts still lets any
 # process running as you get root through its own socket API (a FUSE mount
@@ -3998,9 +4010,13 @@ enable-agent-iteration-on-daemon:
 
 # Remove the worktree-scoped sudoers drop-in installed by
 # `enable-agent-iteration-on-daemon`, then its root-owned copies.
-# Idempotent.
-disable-agent-iteration-on-daemon:
-    @scripts/manage-agent-iteration-sudoers.sh disable
+# Idempotent. With a workspace identifier (the <id> in
+# /etc/sudoers.d/ah-agent-iteration-<id>), removes that worktree's instead,
+# and with `--all` every worktree's; neither needs the daemon build.
+# Then warns about drop-ins an earlier version left (see above).
+[positional-arguments]
+disable-agent-iteration-on-daemon *args:
+    @scripts/manage-agent-iteration-sudoers.sh disable "$@"
 
 # Install a sibling worktree-scoped sudoers drop-in granting
 # passwordless use of a root-owned copy of scripts/ah-tracefs-kprobe.sh
@@ -4023,8 +4039,14 @@ enable-bpf-debug-on-daemon:
 
 # Remove the BPF-debug sudoers drop-in installed by
 # `enable-bpf-debug-on-daemon`, then its root-owned helper.  Idempotent.
-disable-bpf-debug-on-daemon:
-    @scripts/manage-bpf-debug-sudoers.sh disable
+# With a workspace identifier (the <id> in /etc/sudoers.d/ah-bpf-debug-<id>),
+# removes that worktree's instead, and with `--all` every worktree's;
+# neither needs the daemon build.  Then warns about agent-iteration or
+# BPF-debug drop-ins an earlier version left (it granted perf, bpftrace,
+# bpftool, trace-cmd, cat and ls with open arguments).
+[positional-arguments]
+disable-bpf-debug-on-daemon *args:
+    @scripts/manage-bpf-debug-sudoers.sh disable "$@"
 
 # Verify that the generated agent-iteration and BPF-debug sudoers drop-ins
 # name only root-owned installed copies with fixed arguments and keep no

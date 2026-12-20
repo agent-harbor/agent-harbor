@@ -9,7 +9,21 @@
 #
 #   enable     install the root-owned helper and the drop-in (asks for the password)
 #   disable    remove the drop-in, then the helper (alias: uninstall)
+#   disable ID     the same for the worktree whose workspace identifier is ID
+#   disable --all  the same for every worktree on this host
 #   render     print the drop-in `enable` would install; changes nothing
+#
+# `disable` with no argument asks this worktree's daemonctl for the workspace
+# identifier; `disable ID` and `disable --all` need no daemon build. `enable`
+# and `disable` then warn about every ah-bpf-debug-* and ah-agent-iteration-*
+# drop-in on the host that an earlier version of the installers wrote
+# (ah_warn_stale_drop_ins): the earlier BPF drop-in granted perf, bpftrace,
+# bpftool, trace-cmd, cat and ls with open arguments, and replacing one
+# worktree's drop-in leaves the others in place. Before any root step,
+# `enable` checks the drop-in it rendered with scripts/check_sudoers_dropins.py
+# and `visudo -cf`, and a checkout path holding a control character is
+# refused (it goes into a comment line, where a newline would start a sudoers
+# line of the path's choosing).
 #
 # What it grants, and what it does not
 # ------------------------------------
@@ -43,56 +57,77 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 ACTION="${1:-}"
+CHECKER="$SCRIPT_DIR/check_sudoers_dropins.py"
 
 # shellcheck source=lib/root-owned-install.sh
 source "$SCRIPT_DIR/lib/root-owned-install.sh"
 
-case "$ACTION" in
-enable | disable | uninstall | render) ;;
-*)
-  echo "Usage: $0 {enable|disable|uninstall|render}" >&2
+usage() {
+  echo "Usage: $0 {enable|render}" >&2
+  echo "       $0 {disable|uninstall} [<workspace-id>|--all]" >&2
   exit 64
-  ;;
+}
+
+case "$ACTION" in
+enable | render) ;;
+disable | uninstall) [ $# -le 2 ] || usage ;;
+*) usage ;;
 esac
 
-# Locate daemonctl for workspace-identifier derivation.
-DAEMONCTL=""
-for candidate in "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl"; do
-  if [[ -x "$candidate" ]]; then
-    DAEMONCTL="$candidate"
-    break
+# Name the worktree whose workspace identifier is ID: the drop-in, the install
+# directory, the helper and the rule's alias.
+use_workspace() {
+  WORKSPACE_ID="$1"
+  if ! ah_sudoers_word_ok "$WORKSPACE_ID"; then
+    printf 'ERROR: cannot use workspace identifier %q in a sudoers file name or rule.\n' "$WORKSPACE_ID" >&2
+    exit 1
   fi
-done
-if [[ -z "$DAEMONCTL" ]]; then
-  echo "ERROR: ah-fs-snapshots-daemonctl binary not found in target/release or target/debug." >&2
-  echo "       Run: cargo build --release -p ah-fs-snapshots-daemon" >&2
-  exit 1
-fi
+  DROP_IN="$AH_SUDOERS_DIR/ah-bpf-debug-$WORKSPACE_ID"
+  INSTALL_DIR="$AH_ROOT_INSTALL_PREFIX/bpf-debug-$WORKSPACE_ID"
+  KPROBE="$INSTALL_DIR/ah-tracefs-kprobe"
+  WORKSPACE_ID_ALIAS="$(printf '%s' "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
+  ALIAS="AH_BPF_${WORKSPACE_ID_ALIAS}"
+}
 
-SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$DAEMONCTL" print-socket-path)"
-WORKSPACE_ID="$(basename "$(dirname "$SOCKET_PATH")")"
-if ! ah_sudoers_word_ok "$WORKSPACE_ID"; then
-  echo "ERROR: cannot use workspace identifier '$WORKSPACE_ID' (from socket path $SOCKET_PATH) in a sudoers rule." >&2
-  exit 1
-fi
+# Name this worktree, by the workspace identifier in the socket path this
+# worktree's daemonctl (built by the Just recipe) prints.
+use_this_worktree() {
+  local candidate
+  DAEMONCTL=""
+  for candidate in "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl"; do
+    if [[ -x "$candidate" ]]; then
+      DAEMONCTL="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$DAEMONCTL" ]]; then
+    echo "ERROR: ah-fs-snapshots-daemonctl binary not found in target/release or target/debug." >&2
+    echo "       Run: cargo build --release -p ah-fs-snapshots-daemon" >&2
+    if [ "$ACTION" != enable ]; then
+      echo "       To remove a drop-in without the build, name its workspace identifier" >&2
+      echo "       (the <id> in $AH_SUDOERS_DIR/ah-bpf-debug-<id>): $0 disable <id>, or --all." >&2
+    fi
+    exit 1
+  fi
+  SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$DAEMONCTL" print-socket-path)"
+  use_workspace "$(basename "$(dirname "$SOCKET_PATH")")"
+}
 
 # SUDO_USER is set by sudo itself; otherwise ask the kernel, not $USER.
-USER_NAME="${SUDO_USER:-$(id -un)}"
-if ! ah_sudoers_word_ok "$USER_NAME" || [ "$USER_NAME" = "root" ]; then
-  echo "ERROR: refusing to write a sudoers rule for user '$USER_NAME'." >&2
-  exit 1
-fi
-
-DROP_IN="/etc/sudoers.d/ah-bpf-debug-$WORKSPACE_ID"
-INSTALL_DIR="$AH_ROOT_INSTALL_PREFIX/bpf-debug-$WORKSPACE_ID"
-KPROBE="$INSTALL_DIR/ah-tracefs-kprobe"
-WORKSPACE_ID_ALIAS="$(printf '%s' "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
-ALIAS="AH_BPF_${WORKSPACE_ID_ALIAS}"
+use_this_user() {
+  USER_NAME="${SUDO_USER:-$(id -un)}"
+  if ! ah_sudoers_word_ok "$USER_NAME" || [ "$USER_NAME" = "root" ]; then
+    echo "ERROR: refusing to write a sudoers rule for user '$USER_NAME'." >&2
+    exit 1
+  fi
+}
 
 # dmesg from a root-owned system directory, or nothing when there is none.
 DMESG="$(ah_resolve_root_tool dmesg || true)"
 
 render_drop_in() {
+  # The checkout path is the one free text in the drop-in (a comment line).
+  ah_sudoers_comment_text_ok "the checkout path" "$REPO_ROOT" || return 1
   local commands="$KPROBE list, $KPROBE pipe, $KPROBE install *, $KPROBE enable *, $KPROBE disable *, $KPROBE remove *"
   if [ -n "$DMESG" ]; then
     commands="$commands, $DMESG \"\""
@@ -132,7 +167,11 @@ EOF
 }
 
 enable() {
-  local root_bash root_path
+  local root_bash root_path loaded=0
+  # The rule first: render it and check it before anything else happens.
+  DROP_IN_TEXT="$(render_drop_in)" || exit 1
+  ah_check_drop_in_text "$CHECKER" "$REPO_ROOT" "$DROP_IN_TEXT" || exit 1
+
   root_bash="$(ah_resolve_root_tool bash)" || {
     echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
     exit 1
@@ -140,18 +179,6 @@ enable() {
   root_path="$(ah_root_path)"
   # shellcheck disable=SC2034 # read as var:WRAPPER_TEXT by ah_install_root_owned_tree.
   WRAPPER_TEXT="$(render_wrapper "$root_bash" "$root_path")"
-  DROP_IN_TEXT="$(render_drop_in)"
-
-  local check
-  check="$(mktemp)"
-  printf '%s\n' "$DROP_IN_TEXT" >"$check"
-  if ! visudo -cf "$check" >/dev/null; then
-    echo "ERROR: generated sudoers fragment failed visudo validation. Contents:" >&2
-    cat "$check" >&2
-    rm -f "$check"
-    exit 1
-  fi
-  rm -f "$check"
 
   ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR"
   ah_install_root_owned_tree "$INSTALL_DIR" \
@@ -170,11 +197,41 @@ enable() {
   echo "bpftrace, perf, bpftool and trace-cmd are not granted; run them with an"
   echo "interactive sudo."
   echo
-  ah_report_drop_in_loaded "$DROP_IN" "$KPROBE"
+  ah_report_drop_in_loaded "$DROP_IN" "$KPROBE" || loaded=$?
+  ah_warn_stale_drop_ins "$CHECKER" || true
+  return "$loaded"
+}
+
+# disable [ID|--all]: remove this worktree's drop-in and helper, worktree ID's,
+# or every worktree's; then warn about stale drop-ins of either kind.
+disable() {
+  local rc=0
+  case "${1:-}" in
+  "")
+    use_this_worktree
+    ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" || rc=$?
+    ;;
+  --all) ah_uninstall_all_root_owned ah-bpf-debug- bpf-debug- || rc=$? ;;
+  -*) usage ;;
+  *)
+    use_workspace "$1"
+    ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" || rc=$?
+    ;;
+  esac
+  ah_warn_stale_drop_ins "$CHECKER" || true
+  return "$rc"
 }
 
 case "$ACTION" in
-render) render_drop_in ;;
-enable) enable ;;
-disable | uninstall) ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" ;;
+render)
+  use_this_worktree
+  use_this_user
+  render_drop_in
+  ;;
+enable)
+  use_this_worktree
+  use_this_user
+  enable
+  ;;
+disable | uninstall) disable "${2:-}" ;;
 esac

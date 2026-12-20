@@ -37,7 +37,12 @@
 #    planted `stat` printing "0 755" (and a `readlink`): the directory is left
 #    out, and the ownership checks use a stat from AH_TRUSTED_TOOL_DIRS. Any
 #    user.
-# Cases 2-5 need root, since the ownership checks want root-owned files;
+# 8. ah_uninstall_all_root_owned (`disable --all`): removes every drop-in and
+#    install directory of one kind, a drop-in without a directory and a
+#    directory without a drop-in included, lists them, and keeps the other
+#    kind and unrelated drop-ins; a symlinked install directory of the kind is
+#    refused and its target kept.
+# Cases 2-5 and 8 need root, since the ownership checks want root-owned files;
 # skipped otherwise, which the log says. Nothing outside the temporary
 # directory is written: the prefix and the sudoers directory are redirected
 # there, and the sudo stand-in runs commands with the test's own privileges.
@@ -46,7 +51,9 @@
 # case 1 fails (the planted sudo runs); make ah_resolve_sudo print
 # `command -v sudo`, or drop its ah_root_owned_file_ok check, and case 6
 # fails; restore `PATH="$AH_ROOT_PATH_CANDIDATES" stat` in ah_stat_uid_mode
-# and case 7 fails (the planted stat vouches for its own directory).
+# and case 7 fails (the planted stat vouches for its own directory); make
+# ah_uninstall_all_root_owned skip AH_ROOT_INSTALL_PREFIX and case 8 fails
+# (the directory without a drop-in stays).
 
 set -euo pipefail
 
@@ -209,7 +216,7 @@ no_planted_tool_ran "case 7"
 echo "case 7 ok" >>"$LOG_FILE"
 
 if [ "$(id -u)" != "0" ] || ! ah_root_owned_dir_chain_ok "$TMP_ROOT"; then
-  echo "cases 2-5 skipped: need root and a root-owned temporary directory" >>"$LOG_FILE"
+  echo "cases 2-5 and 8 skipped: need root and a root-owned temporary directory" >>"$LOG_FILE"
   echo PASS >>"$LOG_FILE"
   exit 0
 fi
@@ -294,5 +301,33 @@ sudo_ran_bin_sh_only "case 5"
 [ ! -e "$DROP_IN" ] && [ ! -e "$INSTALL" ] && [ ! -e "$PREFIX" ] ||
   fail "case 5: left the drop-in, the install directory or the empty prefix behind"
 echo "case 5 ok" >>"$LOG_FILE"
+
+# ── 8. every drop-in and install directory of one kind ───────────────────────
+# Read by the library's functions.
+# shellcheck disable=SC2034
+AH_SUDOERS_DIR="$SUDOERS_D"
+mkdir -p "$SUDOERS_D" "$PREFIX/iteration-a/scripts" "$PREFIX/iteration-orphan" "$PREFIX/bpf-debug-a"
+echo copy >"$PREFIX/iteration-a/scripts/start.sh"
+for name in ah-agent-iteration-a ah-agent-iteration-nodir ah-bpf-debug-a zz-other; do
+  echo "# $name" >"$SUDOERS_D/$name"
+done
+: >"$SUDO_LOG"
+lib_call ah_uninstall_all_root_owned ah-agent-iteration- iteration-
+no_planted_tool_ran "case 8"
+sudo_ran_bin_sh_only "case 8"
+[ "$RC" -eq 0 ] || fail "case 8: removing every drop-in of a kind failed (rc=$RC)"
+for gone in "$SUDOERS_D/ah-agent-iteration-a" "$SUDOERS_D/ah-agent-iteration-nodir" \
+  "$PREFIX/iteration-a" "$PREFIX/iteration-orphan"; do
+  [ ! -e "$gone" ] || fail "case 8: $gone was not removed"
+  grep -qxF "Removed: $gone" "$LOG_FILE" || fail "case 8: the removal of $gone was not listed"
+done
+for kept in "$SUDOERS_D/ah-bpf-debug-a" "$SUDOERS_D/zz-other" "$PREFIX/bpf-debug-a"; do
+  [ -e "$kept" ] || fail "case 8: $kept, not of the kind removed, was removed"
+done
+ln -s "$TMP_ROOT/victim" "$PREFIX/iteration-link"
+lib_call ah_uninstall_all_root_owned ah-agent-iteration- iteration-
+[ "$RC" -ne 0 ] || fail "case 8: accepted a symlinked install directory"
+[ -f "$TMP_ROOT/victim/file" ] || fail "case 8: removed the target of a symlinked install directory"
+echo "case 8 ok" >>"$LOG_FILE"
 
 echo PASS >>"$LOG_FILE"

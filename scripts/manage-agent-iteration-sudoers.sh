@@ -9,8 +9,17 @@
 #
 #   enable     install root-owned copies and the drop-in (asks for the password)
 #   disable    remove the drop-in, then the root-owned copies (alias: uninstall)
+#   disable ID     the same for the worktree whose workspace identifier is ID
+#   disable --all  the same for every worktree on this host
 #   render     print the drop-in `enable` would install; changes nothing
 #   render-wrapper  print the wrapper `enable` would install; changes nothing
+#
+# `disable` with no argument asks this worktree's daemonctl for the workspace
+# identifier; `disable ID` and `disable --all` need no daemon build. `enable`
+# and `disable` then warn about every ah-agent-iteration-* and ah-bpf-debug-*
+# drop-in on the host that an earlier version of the installers wrote
+# (ah_warn_stale_drop_ins): those name scripts in a checkout, and replacing
+# one worktree's drop-in leaves the others in place.
 #
 # What the drop-in may name
 # -------------------------
@@ -34,6 +43,12 @@
 # drops the caller's environment and the rule keeps none of it (no env_keep).
 # Daemon settings (AH_DAEMON_LOG_LEVEL, AGENTHARBORFS_FUSE_PASSTHROUGH, ...)
 # are read from the environment of `enable` and pinned in the wrapper.
+#
+# Before any root step, `enable` checks the drop-in it rendered with
+# scripts/check_sudoers_dropins.py and `visudo -cf` (ah_check_drop_in_text).
+# The checkout path is the one free text in it (a comment); a path holding a
+# control character is refused (ah_sudoers_comment_text_ok), since a newline
+# would start a sudoers line of the path's choosing.
 #
 # Root's state stays out of the developer's reach
 # -----------------------------------------------
@@ -80,62 +95,81 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 ACTION="${1:-}"
+CHECKER="$SCRIPT_DIR/check_sudoers_dropins.py"
 
 # shellcheck source=lib/root-owned-install.sh
 source "$SCRIPT_DIR/lib/root-owned-install.sh"
 
-case "$ACTION" in
-enable | disable | uninstall | render | render-wrapper) ;;
-*)
-  echo "Usage: $0 {enable|disable|uninstall|render|render-wrapper}" >&2
+usage() {
+  echo "Usage: $0 {enable|render|render-wrapper}" >&2
+  echo "       $0 {disable|uninstall} [<workspace-id>|--all]" >&2
   exit 64
-  ;;
+}
+
+case "$ACTION" in
+enable | render | render-wrapper) ;;
+disable | uninstall) [ $# -le 2 ] || usage ;;
+*) usage ;;
 esac
 
-# Locate daemonctl for workspace-identifier derivation. Built by the Just
-# target before invoking us, so it should exist by now.
-DAEMONCTL=""
-for candidate in "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl"; do
-  if [[ -x "$candidate" ]]; then
-    DAEMONCTL="$candidate"
-    break
+# Name the worktree whose workspace identifier is ID: the drop-in, the install
+# directory, the wrapper and the rule's alias.
+use_workspace() {
+  WORKSPACE_ID="$1"
+  if ! ah_sudoers_word_ok "$WORKSPACE_ID"; then
+    printf 'ERROR: cannot use workspace identifier %q in a sudoers file name or rule.\n' "$WORKSPACE_ID" >&2
+    exit 1
   fi
-done
-if [[ -z "$DAEMONCTL" ]]; then
-  echo "ERROR: ah-fs-snapshots-daemonctl binary not found in target/release or target/debug." >&2
-  echo "       Run: cargo build --release -p ah-fs-snapshots-daemon" >&2
-  exit 1
-fi
+  DROP_IN="$AH_SUDOERS_DIR/ah-agent-iteration-$WORKSPACE_ID"
+  INSTALL_DIR="$AH_ROOT_INSTALL_PREFIX/iteration-$WORKSPACE_ID"
+  WRAPPER="$INSTALL_DIR/ah-iteration-daemon"
+  # Sudoers `Cmnd_Alias` identifiers must be upper-case letters, digits and
+  # underscores, starting with a letter.
+  WORKSPACE_ID_ALIAS="$(printf '%s' "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
+  ALIAS="AH_ITER_${WORKSPACE_ID_ALIAS}"
+}
 
-# Workspace identifier: the directory component just before the socket's
-# basename (/run/user/1000/agentharborfsd/<identifier>/ah-fs-snapshots-daemon),
-# so we and the daemon agree on it. daemonctl runs as the developer here.
-SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$DAEMONCTL" print-socket-path)"
-WORKSPACE_ID="$(basename "$(dirname "$SOCKET_PATH")")"
-if ! ah_sudoers_word_ok "$WORKSPACE_ID"; then
-  echo "ERROR: cannot use workspace identifier '$WORKSPACE_ID' (from socket path $SOCKET_PATH) in a sudoers rule." >&2
-  exit 1
-fi
+# Name this worktree. Its workspace identifier is the directory component just
+# before the socket's basename
+# (/run/user/1000/agentharborfsd/<identifier>/ah-fs-snapshots-daemon), so we
+# and the daemon agree on it; daemonctl, which the Just recipe builds, prints
+# that path. daemonctl runs as the developer here.
+use_this_worktree() {
+  local candidate
+  DAEMONCTL=""
+  for candidate in "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl"; do
+    if [[ -x "$candidate" ]]; then
+      DAEMONCTL="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$DAEMONCTL" ]]; then
+    echo "ERROR: ah-fs-snapshots-daemonctl binary not found in target/release or target/debug." >&2
+    echo "       Run: cargo build --release -p ah-fs-snapshots-daemon" >&2
+    if [ "$ACTION" != enable ]; then
+      echo "       To remove a drop-in without the build, name its workspace identifier" >&2
+      echo "       (the <id> in $AH_SUDOERS_DIR/ah-agent-iteration-<id>): $0 disable <id>, or --all." >&2
+    fi
+    exit 1
+  fi
+  SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$DAEMONCTL" print-socket-path)"
+  use_workspace "$(basename "$(dirname "$SOCKET_PATH")")"
+}
 
 # The account the rule is for. SUDO_USER is set by sudo itself; otherwise ask
 # the kernel, not $USER, which the caller's environment could set to ALL.
-USER_NAME="${SUDO_USER:-$(id -un)}"
-USER_UID="${SUDO_UID:-$(id -u)}"
-if ! ah_sudoers_word_ok "$USER_NAME" || [ "$USER_NAME" = "root" ]; then
-  echo "ERROR: refusing to write a sudoers rule for user '$USER_NAME'." >&2
-  exit 1
-fi
-
-DROP_IN="/etc/sudoers.d/ah-agent-iteration-$WORKSPACE_ID"
-INSTALL_DIR="$AH_ROOT_INSTALL_PREFIX/iteration-$WORKSPACE_ID"
-WRAPPER="$INSTALL_DIR/ah-iteration-daemon"
-
-# Sudoers `Cmnd_Alias` identifiers must be upper-case letters, digits and
-# underscores, starting with a letter.
-WORKSPACE_ID_ALIAS="$(printf '%s' "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
-ALIAS="AH_ITER_${WORKSPACE_ID_ALIAS}"
+use_this_user() {
+  USER_NAME="${SUDO_USER:-$(id -un)}"
+  USER_UID="${SUDO_UID:-$(id -u)}"
+  if ! ah_sudoers_word_ok "$USER_NAME" || [ "$USER_NAME" = "root" ]; then
+    echo "ERROR: refusing to write a sudoers rule for user '$USER_NAME'." >&2
+    exit 1
+  fi
+}
 
 render_drop_in() {
+  # The checkout path is the one free text in the drop-in (a comment line).
+  ah_sudoers_comment_text_ok "the checkout path" "$REPO_ROOT" || return 1
   cat <<EOF
 # Managed by 'just enable-agent-iteration-on-daemon' for worktree:
 #     $REPO_ROOT
@@ -292,7 +326,11 @@ EOF
 }
 
 enable() {
-  local root_bash root_path rel bin src
+  local root_bash root_path rel bin src loaded=0
+  # The rule first: render it and check it before anything else happens.
+  DROP_IN_TEXT="$(render_drop_in)" || exit 1
+  ah_check_drop_in_text "$CHECKER" "$REPO_ROOT" "$DROP_IN_TEXT" || exit 1
+
   root_bash="$(ah_resolve_root_tool bash)" || {
     echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
     exit 1
@@ -320,20 +358,6 @@ enable() {
   # shellcheck disable=SC2034 # read as var:WRAPPER_TEXT by ah_install_root_owned_tree.
   WRAPPER_TEXT="$(render_wrapper "$root_bash" "$root_path")"
   entries+=("ah-iteration-daemon|0755|var:WRAPPER_TEXT")
-  DROP_IN_TEXT="$(render_drop_in)"
-
-  # `visudo -cf <file>` validates syntax without root; root checks the
-  # installed copy again (ah_install_sudoers_drop_in).
-  local check
-  check="$(mktemp)"
-  printf '%s\n' "$DROP_IN_TEXT" >"$check"
-  if ! visudo -cf "$check" >/dev/null; then
-    echo "ERROR: generated sudoers fragment failed visudo validation. Contents:" >&2
-    cat "$check" >&2
-    rm -f "$check"
-    exit 1
-  fi
-  rm -f "$check"
 
   # Replace any earlier install: drop-in out first, copies next, drop-in last.
   ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR"
@@ -357,18 +381,50 @@ enable() {
   echo "They run the daemon build installed now. After rebuilding the daemon,"
   echo "run 'just enable-agent-iteration-on-daemon' again to install the new build."
   echo
-  ah_report_drop_in_loaded "$DROP_IN" "$WRAPPER"
+  ah_report_drop_in_loaded "$DROP_IN" "$WRAPPER" || loaded=$?
+  ah_warn_stale_drop_ins "$CHECKER" || true
+  return "$loaded"
+}
+
+# disable [ID|--all]: remove this worktree's drop-in and copies, worktree ID's,
+# or every worktree's; then warn about stale drop-ins of either kind.
+disable() {
+  local rc=0
+  case "${1:-}" in
+  "")
+    use_this_worktree
+    ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" || rc=$?
+    ;;
+  --all) ah_uninstall_all_root_owned ah-agent-iteration- iteration- || rc=$? ;;
+  -*) usage ;;
+  *)
+    use_workspace "$1"
+    ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" || rc=$?
+    ;;
+  esac
+  ah_warn_stale_drop_ins "$CHECKER" || true
+  return "$rc"
 }
 
 case "$ACTION" in
-render) render_drop_in ;;
+render)
+  use_this_worktree
+  use_this_user
+  render_drop_in
+  ;;
 render-wrapper)
+  use_this_worktree
+  use_this_user
   ROOT_BASH="$(ah_resolve_root_tool bash)" || {
     echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
     exit 1
   }
   render_wrapper "$ROOT_BASH" "$(ah_root_path)"
   ;;
-enable) enable ;;
-disable | uninstall) ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" ;;
+enable)
+  use_this_worktree
+  use_this_user
+  enable
+  ;;
+disable | uninstall) disable "${2:-}" ;;
 esac

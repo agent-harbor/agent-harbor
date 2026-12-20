@@ -189,6 +189,224 @@ ah_sudoers_word_ok() {
   [ "$value" != "ALL" ]
 }
 
+# Succeed when TEXT can be spliced into a sudoers comment line, that is, when
+# it contains no control character. sudoers ends a line at a newline, so TEXT
+# with one in it would end the comment and start a line TEXT chooses (such as
+# `<user> ALL=(ALL) NOPASSWD: ALL`, which visudo accepts). A carriage return
+# or an escape sequence has no place in a comment either. On failure, prints
+# why, naming WHAT (e.g. "the checkout path").
+ah_sudoers_comment_text_ok() {
+  local what="$1" text="$2"
+  case "$text" in
+  *[[:cntrl:]]*)
+    printf 'ERROR: %s contains a control character, which would end the sudoers comment line it goes into: %q\n' "$what" "$text" >&2
+    return 1
+    ;;
+  esac
+  return 0
+}
+
+# The directory sudo reads drop-ins from (`@includedir`). Never taken from the
+# environment (tests set it after sourcing this file).
+AH_SUDOERS_DIR="/etc/sudoers.d"
+
+# The drop-ins the installers manage, one kind per entry:
+# "<name prefix in AH_SUDOERS_DIR>|<install directory prefix in
+# AH_ROOT_INSTALL_PREFIX>|<command that removes one, given its workspace
+# identifier or --all>". The workspace identifier follows each prefix. Earlier
+# versions of the installers used the same drop-in names.
+AH_MANAGED_DROP_INS=(
+  "ah-agent-iteration-|iteration-|just disable-agent-iteration-on-daemon"
+  "ah-bpf-debug-|bpf-debug-|just disable-bpf-debug-on-daemon"
+)
+
+# Run scripts/check_sudoers_dropins.py (CHECKER) on the sudoers fragment TEXT
+# as the developer, with REPO_ROOT (optional) as a checkout no rule may point
+# into. Prints each refused line as "line N: reason". Returns 0 when the
+# checker accepts the fragment, 1 when it refuses it, and 2 when it could not
+# run (the reason is printed on stderr).
+ah_drop_in_problems() {
+  local checker="$1" text="$2" repo_root="${3:-}" python file out rc line
+  local -a args=()
+  python="$(command -v python3)" || {
+    echo "ERROR: python3 is needed to run $checker." >&2
+    return 2
+  }
+  [ -n "$repo_root" ] && args=(--repo-root "$repo_root")
+  file="$(mktemp)" || return 2
+  printf '%s\n' "$text" >"$file"
+  out="$("$python" "$checker" "${args[@]+"${args[@]}"}" "$file" 2>&1)" && rc=0 || rc=$?
+  rm -f "$file"
+  case "$rc" in
+  0) return 0 ;;
+  1)
+    while IFS= read -r line; do
+      printf 'line %s\n' "${line#"$file":}"
+    done <<<"$out"
+    return 1
+    ;;
+  *)
+    printf '%s\n' "$out" >&2
+    return 2
+    ;;
+  esac
+}
+
+# Check the sudoers fragment TEXT an installer is about to install, as the
+# developer, before any root step: scripts/check_sudoers_dropins.py (CHECKER)
+# must accept it (it accepts exactly the shapes the installers generate, so
+# nothing spliced in from a path or the environment can add a rule; REPO_ROOT
+# is the checkout no rule may point into), and `visudo -cf` must parse it.
+# Root parses the installed copy again before it is renamed into place
+# (ah_install_sudoers_drop_in). Prints the fragment and the reasons, and
+# fails, otherwise.
+ah_check_drop_in_text() {
+  local checker="$1" repo_root="$2" text="$3" problems rc check
+  problems="$(ah_drop_in_problems "$checker" "$text" "$repo_root")" && rc=0 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 1 ]; then
+      echo "ERROR: $checker refuses the generated sudoers fragment; nothing was installed:" >&2
+      printf '%s\n' "$problems" | sed 's/^/  /' >&2
+    else
+      echo "ERROR: could not check the generated sudoers fragment with $checker; nothing was installed." >&2
+    fi
+    echo "Contents:" >&2
+    printf '%s\n' "$text" >&2
+    return 1
+  fi
+  check="$(mktemp)" || return 1
+  printf '%s\n' "$text" >"$check"
+  if ! visudo -cf "$check" >/dev/null; then
+    echo "ERROR: generated sudoers fragment failed visudo validation. Contents:" >&2
+    cat "$check" >&2
+    rm -f "$check"
+    return 1
+  fi
+  rm -f "$check"
+}
+
+# Print the names of the entries directly in DIR that start with PREFIX, as
+# "./<name>" followed by a NUL byte, as root (/etc/sudoers.d is readable by
+# root alone on many hosts). Prints nothing when DIR does not exist; fails
+# when it cannot list it.
+ah_root_list_names() {
+  local dir="$1" prefix="$2"
+  # shellcheck disable=SC2016 # expanded by root's shell
+  ah_sudo sh -c 'if [ -d "$1" ]; then cd "$1" && find . -mindepth 1 -maxdepth 1 -name "$2*" -print0; fi' sh "$dir" "$prefix"
+}
+
+# Print, one per line, the workspace identifiers of the entries in DIR named
+# PREFIX<identifier> (see ah_root_list_names). A name whose remainder is not a
+# workspace identifier (ah_sudoers_word_ok) is reported on stderr and makes
+# the function fail after printing the rest; so does a failed listing. The
+# listing is read as it arrives, NUL-separated, and ends with a record saying
+# whether root could list DIR, so no temporary file is needed.
+ah_root_list_workspace_ids() {
+  local dir="$1" prefix="$2" record name id rc=0 complete=""
+  {
+    if ah_root_list_names "$dir" "$prefix"; then
+      printf 'listed\0'
+    else
+      printf 'failed\0'
+    fi
+  } | {
+    while IFS= read -r -d '' record; do
+      case "$record" in
+      ./*)
+        name="${record#./}"
+        id="${name#"$prefix"}"
+        if ah_sudoers_word_ok "$id"; then
+          printf '%s\n' "$id"
+        else
+          printf 'WARNING: %s/%q does not end in a workspace identifier; remove it by hand after checking it.\n' "$dir" "$name" >&2
+          rc=1
+        fi
+        ;;
+      listed) complete=1 ;;
+      *) ;;
+      esac
+    done
+    if [ -z "$complete" ]; then
+      echo "ERROR: could not list $dir." >&2
+      rc=1
+    fi
+    exit "$rc"
+  }
+}
+
+# Remove every drop-in in AH_SUDOERS_DIR named DROP_PREFIX<id> and every
+# install directory in AH_ROOT_INSTALL_PREFIX named DIR_PREFIX<id>, whatever
+# worktree they were made for, each pair with ah_uninstall_root_owned (the
+# same ownership checks), and list what was removed. For `disable --all`,
+# which needs no daemon build. Fails when a directory cannot be listed, a name
+# is not of that form, or a removal fails; removes what it can first.
+ah_uninstall_all_root_owned() {
+  local drop_prefix="$1" dir_prefix="$2" ids id rc=0
+  ids="$({
+    ah_root_list_workspace_ids "$AH_SUDOERS_DIR" "$drop_prefix" || echo "!"
+    ah_root_list_workspace_ids "$AH_ROOT_INSTALL_PREFIX" "$dir_prefix" || echo "!"
+  } | LC_ALL=C sort -u)"
+  if [ -z "$ids" ]; then
+    echo "Nothing to remove: no $AH_SUDOERS_DIR/$drop_prefix* drop-in and no $AH_ROOT_INSTALL_PREFIX/$dir_prefix* directory."
+    return 0
+  fi
+  while IFS= read -r id; do
+    if [ "$id" = "!" ]; then
+      rc=1
+      continue
+    fi
+    ah_uninstall_root_owned "$AH_SUDOERS_DIR/$drop_prefix$id" "$AH_ROOT_INSTALL_PREFIX/$dir_prefix$id" || rc=1
+  done <<<"$ids"
+  return "$rc"
+}
+
+# Warn about every drop-in of the kinds in AH_MANAGED_DROP_INS on this host,
+# for any worktree, that scripts/check_sudoers_dropins.py (CHECKER) refuses.
+# Earlier versions of the installers wrote drop-ins that name scripts in a
+# checkout, keep environment variables, or grant tracers and file readers with
+# open arguments. Each such drop-in gives every process running as its user
+# passwordless root, and replacing or removing one worktree's drop-in leaves
+# the others in place. Prints, for each, the checker's reasons and the command
+# that removes it. A warning is not a failure: fails only when it could not
+# look, and says so.
+ah_warn_stale_drop_ins() {
+  local checker="$1" kind drop_prefix dir_prefix remove ids id path text problems check_rc rc=0
+  for kind in "${AH_MANAGED_DROP_INS[@]}"; do
+    IFS='|' read -r drop_prefix dir_prefix remove <<<"$kind"
+    ids="$(ah_root_list_workspace_ids "$AH_SUDOERS_DIR" "$drop_prefix")" || rc=1
+    [ -n "$ids" ] || continue
+    while IFS= read -r id; do
+      path="$AH_SUDOERS_DIR/$drop_prefix$id"
+      if ! text="$(ah_sudo cat -- "$path")"; then
+        echo "WARNING: could not read $path to check it." >&2
+        rc=1
+        continue
+      fi
+      problems="$(ah_drop_in_problems "$checker" "$text")" && check_rc=0 || check_rc=$?
+      case "$check_rc" in
+      0) continue ;;
+      1) ;;
+      *)
+        echo "WARNING: could not check $path." >&2
+        rc=1
+        continue
+        ;;
+      esac
+      echo
+      echo "WARNING: $path is not a drop-in this version of the installers generates."
+      echo "         An earlier version wrote it, and it may still give every process running"
+      echo "         as its user passwordless root. Refused lines:"
+      printf '%s\n' "$problems" | sed 's/^/           /'
+      echo "         Remove it with: $remove $id"
+      echo "         (or every drop-in of its kind with: $remove --all)"
+    done <<<"$ids"
+  done
+  if [ "$rc" -ne 0 ]; then
+    echo "WARNING: could not check every drop-in in $AH_SUDOERS_DIR (above); look for $AH_SUDOERS_DIR/ah-* files that name scripts in a checkout." >&2
+  fi
+  return "$rc"
+}
+
 # Directories sudo itself is taken from, in order: NixOS's setuid wrapper
 # first, then the system's. Never the caller's PATH: in a dev shell that starts
 # with directories the developer can write (the checkout's dev-bin,
