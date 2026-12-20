@@ -455,6 +455,47 @@ impl HandleId {
     }
 }
 
+/// An open file handle, as `FsCore::open_file_handles_under` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFileHandleInfo {
+    pub id: HandleId,
+    /// The PID the handle was opened under.
+    pub owner: u32,
+    /// The branch the handle's object is in.
+    pub branch: BranchId,
+    /// The path, within `branch`, the handle was opened by.
+    pub path: std::path::PathBuf,
+    pub read: bool,
+    pub write: bool,
+}
+
+/// Which open file handles a count covers
+/// ([`crate::FsCore::count_open_file_handles`]): a server maps the path a
+/// caller names, in its own namespace, to the branch and path its opens
+/// resolve to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenHandleScope {
+    /// Every open file handle, of every branch (a mount's root, or its
+    /// `/branches` directory, which holds every branch).
+    Every,
+    /// Every open file handle of one branch (a mount's `/branches/<id>`).
+    Branch(BranchId),
+    /// The open file handles of a branch whose recorded path is the path or
+    /// lies under it, compared component by component.
+    Under(BranchId, std::path::PathBuf),
+    /// None: the path names nothing that can hold an open file.
+    Nothing,
+}
+
+/// How many open file handles a scope holds, and how many of them are open
+/// for reading and for writing. Names no file, handle or owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenFileHandleCounts {
+    pub total: u64,
+    pub read: u64,
+    pub write: u64,
+}
+
 /// File timestamps
 #[derive(Clone, Copy, Debug)]
 pub struct FileTimes {

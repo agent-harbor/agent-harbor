@@ -38,6 +38,15 @@ Usage: focused_test_targets.py <pkg> [nextest arguments...]
 Prints the options shell-quoted, each preceded by one space (the Justfile's
 `quote-args` format), or nothing; a one-line note goes to stderr.
 
+Bundled test files (specs/Integration-Test-Bundling.md): a crate whose
+`tests/*.rs` files are `#[path]` modules of one or a few bundle targets no
+longer has a test target per file. A caller that still names a file's old
+binary (`--test <stem>`, `binary(<stem>)`, `binary_id(<pkg>::<stem>)`) means
+the tests of that module, so the guard below rewrites such a name to the
+bundle that holds the file and confines the run to the module's tests with
+`test(/^<stem>::/)`. Without that, cargo would stop at a target it does not
+know, and a nextest filter would select nothing.
+
 Usage: focused_test_targets.py guard <cargo arguments...>
 The guard `dev-bin/cargo` runs before every `cargo nextest run|list|archive`
 in the dev shell, so a plain `cargo nextest run -p ah-cli -E ...` is covered
@@ -59,10 +68,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 
 # Target options a caller may give that already decide what is built.
@@ -90,6 +101,26 @@ class Targets:
     lib: str | None
     tests: frozenset[str]
     bins: frozenset[str]
+    # (file stem, bundle target) for each tests/*.rs file that is a module
+    # of a bundle target rather than a target of its own.
+    bundled: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def bundle_of(self) -> dict[str, str]:
+        """The bundle target that holds each bundled file stem."""
+        return dict(self.bundled)
+
+    @property
+    def test_files(self) -> int:
+        """How many integration-test files the package has, bundled or not:
+        the measure of how heavy building all its tests is."""
+        bundles = set(self.bundle_of.values())
+        return len(self.tests - bundles) + len(self.bundled)
+
+
+# `#[path = "<stem>.rs"]` followed by `mod <stem>;` in a bundle root
+# (scripts/bundle_integration_tests.py writes exactly this form).
+BUNDLED_MODULE = re.compile(r'#\[path\s*=\s*"(\w+)\.rs"\]\s*mod\s+(\w+)\s*;')
 
 
 class Unbounded(Exception):
@@ -160,6 +191,7 @@ def _predicate(text: str, package: str, targets: Targets) -> frozenset[str]:
         value = matcher
     else:
         raise Unbounded(f"{text} is not an exact name")
+    bundle_of = targets.bundle_of
     if name == "binary_id":
         if value == package and targets.lib:
             return frozenset({"--lib"})
@@ -170,9 +202,13 @@ def _predicate(text: str, package: str, targets: Targets) -> frozenset[str]:
                 return frozenset({f"--bin={binary[4:]}"})
             if binary in targets.tests:
                 return frozenset({f"--test={binary}"})
+            if binary in bundle_of:
+                return frozenset({f"--test={bundle_of[binary]}"})
     if name == "binary":
         if value in targets.tests:
             return frozenset({f"--test={value}"})
+        if value in bundle_of:
+            return frozenset({f"--test={bundle_of[value]}"})
         if value in targets.bins:
             return frozenset({f"--bin={value}"})
         if targets.lib and value == targets.lib:
@@ -286,17 +322,112 @@ def package_targets(package: str) -> Targets:
     for entry in json.loads(output).get("packages", []):
         if entry.get("name") != package:
             continue
-        lib, tests, bins = None, set(), set()
+        lib, tests, bins, bundled = None, set(), set(), []
         for target in entry.get("targets", []):
             kinds = set(target.get("kind", []))
             if kinds & {"lib", "rlib", "proc-macro", "cdylib", "dylib", "staticlib"}:
                 lib = target["name"].replace("-", "_")
             if "test" in kinds:
                 tests.add(target["name"])
+                bundled += [(stem, target["name"]) for stem in bundled_modules(target.get("src_path"))]
             if "bin" in kinds:
                 bins.add(target["name"])
-        return Targets(lib, frozenset(tests), frozenset(bins))
+        return Targets(lib, frozenset(tests), frozenset(bins), tuple(sorted(bundled)))
     raise Unbounded(f"cargo metadata lists no package {package}")
+
+
+def bundled_modules(src_path: str | None) -> list[str]:
+    """The file stems a test target's root declares as `#[path]` modules of
+    its own name (empty for an ordinary test file, or one that cannot be read)."""
+    if not src_path:
+        return []
+    try:
+        source = Path(src_path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    return [stem for stem, module in BUNDLED_MODULE.findall(source) if stem == module]
+
+
+def translate(package: str, arguments: list[str], targets: Targets) -> tuple[list[str], list[str]] | None:
+    """`arguments` with each old per-file binary name of a bundled file
+    rewritten to its bundle (see the module docstring), and the names
+    rewritten; None when nothing names a bundled file.
+
+    `--test <stem>` becomes `--test=<bundle>` and adds the module's tests to
+    the filter; in a filterset, `binary(<stem>)` and
+    `binary_id(<pkg>::<stem>)` (exact names only) become the bundle's binary
+    (`binary_id(=<pkg>::<bundle>)`) intersected with `test(/^<stem>::/)`. Several `-E` values are united
+    first, as nextest unites them, and then confined to what the target
+    options select."""
+    bundle_of = {stem: bundle for stem, bundle in targets.bundled if stem not in targets.tests}
+    if not bundle_of:
+        return None
+    renamed: list[str] = []
+
+    def module(stem: str) -> str:
+        renamed.append(stem)
+        # binary_id, not binary: two crates' bundles may share a name.
+        return f"(binary_id(={package}::{bundle_of[stem]}) & test(/^{stem}::/))"
+
+    def rewrite_filter(expression: str) -> str:
+        def binary(match: re.Match[str]) -> str:
+            return module(match.group(1)) if match.group(1) in bundle_of else match.group(0)
+
+        def binary_id(match: re.Match[str]) -> str:
+            pkg, stem = match.group(1), match.group(2)
+            return module(stem) if pkg == package and stem in bundle_of else match.group(0)
+
+        expression = re.sub(r"\bbinary\(\s*=?\s*(\w+)\s*\)", binary, expression)
+        return re.sub(r"\bbinary_id\(\s*=?\s*([\w-]+)::(\w+)\s*\)", binary_id, expression)
+
+    rest: list[str] = []
+    filters: list[str] = []
+    selected: list[str] = []  # one filter term per target option, when one names a bundled file
+    options: list[str] = []
+    i = 0
+    while i < len(arguments):
+        argument = arguments[i]
+        option, has_value, value = argument.partition("=")
+        if argument == "--":
+            rest += arguments[i:]
+            break
+        takes_value = option in ("-E", "--filterset", "--filter-expr", "--test", "--bin") and not has_value
+        if takes_value and i + 1 < len(arguments):
+            value, has_value, i = arguments[i + 1], True, i + 1
+        if option in ("-E", "--filterset", "--filter-expr") and has_value:
+            filters.append(rewrite_filter(value))
+        elif option == "--test" and has_value:
+            if value in bundle_of:
+                selected.append(module(value))
+                bundle = f"--test={bundle_of[value]}"
+                if bundle not in options:
+                    options.append(bundle)
+            else:
+                selected.append(f"binary(={value})")
+                options.append(f"--test={value}")
+        elif option == "--bin" and has_value:
+            selected.append(f"binary_id(={package}::bin/{value})")
+            options.append(f"--bin={value}")
+        elif option == "--lib":
+            selected.append(f"binary_id(={package})")
+            options.append(option)
+        else:
+            rest.append(argument)
+        i += 1
+    if not renamed:
+        return None
+    if any(a.partition("=")[0] in TARGET_OPTIONS - {"--test", "--bin", "--lib"} for a in rest):
+        # --tests, --all-targets and the like already build the bundle; only
+        # the filters need the new names.
+        selected = []
+    expression = " | ".join(f"({f})" for f in filters) if len(filters) > 1 else "".join(filters)
+    if selected:
+        confine = " | ".join(selected)
+        expression = f"({confine}) & ({expression})" if expression else confine
+    new = options + rest
+    if expression:
+        new += ["-E", expression]
+    return new, sorted(set(renamed))
 
 
 def target_options(package: str, arguments: list[str], targets: Targets | None = None) -> list[str]:
@@ -312,8 +443,10 @@ def target_options(package: str, arguments: list[str], targets: Targets | None =
     return sorted(options)
 
 
-# A package with at least this many test targets is too big to build whole
-# for a filtered run (ah-cli: 475, ah-rest-server: 387, in 2026-11).
+# A package with at least this many integration-test files is too big to
+# build whole for a filtered run (ah-cli: 475, ah-rest-server: 387, in
+# 2026-11). Files, not targets: a bundled crate has few targets but builds
+# every file of each.
 HEAVY_TEST_TARGETS = 100
 NEXTEST_BUILDING = {"run", "r", "list", "l", "archive"}
 PASS, NARROWED, REFUSED = 0, 10, 20
@@ -341,8 +474,6 @@ def guard(cargo_arguments: list[str], targets_of=None, environ=None) -> tuple[in
     """Decide a `cargo nextest ...` invocation: (PASS, [], ""), (NARROWED,
     new cargo arguments, note) or (REFUSED, [], reason)."""
     environ = os.environ if environ is None else environ
-    if environ.get("AH_ALLOW_FULL_PACKAGE_BUILD") == "1":
-        return PASS, [], ""
     try:
         nextest = cargo_arguments.index("nextest")
     except ValueError:
@@ -355,32 +486,51 @@ def guard(cargo_arguments: list[str], targets_of=None, environ=None) -> tuple[in
     packages, rest = _packages_and_rest(arguments)
     if not packages:
         return PASS, [], ""
+    targets_of = targets_of or package_targets
+    targets_by_package = {}
+    for package in packages:
+        try:
+            targets_by_package[package] = targets_of(package)
+        except (Unbounded, subprocess.SubprocessError, OSError, ValueError):
+            continue
+
+    # An old per-file binary name of a bundled file is rewritten whatever
+    # else happens: left alone it builds nothing or selects nothing.
+    renamed = ""
+    if len(packages) == 1 and packages[0] in targets_by_package:
+        translated = translate(packages[0], rest, targets_by_package[packages[0]])
+        if translated:
+            rest, names = translated
+            arguments = ["-p", packages[0], *rest]
+            renamed = (
+                f"{', '.join(names)} of {packages[0]} are modules of a bundled test binary now "
+                "(specs/Integration-Test-Bundling.md); running them as " + " ".join(shlex.quote(a) for a in rest)
+            )
+
+    def unchanged() -> tuple[int, list[str], str]:
+        return (NARROWED, head + arguments, renamed) if renamed else (PASS, [], "")
+
+    if environ.get("AH_ALLOW_FULL_PACKAGE_BUILD") == "1":
+        return unchanged()
     try:
         filters_of(rest)
     except Unbounded as reason:
         text = str(reason)
         if text.startswith("the caller chose targets") or text == "no filterset" and not _has_name_filter(rest):
-            return PASS, [], ""
-    targets_of = targets_of or package_targets
-    heavy = []
-    for package in packages:
-        try:
-            targets = targets_of(package)
-        except (Unbounded, subprocess.SubprocessError, OSError, ValueError):
-            continue
-        if len(targets.tests) >= HEAVY_TEST_TARGETS:
-            heavy.append((package, targets))
+            return unchanged()
+    heavy = [(p, t) for p, t in targets_by_package.items() if t.test_files >= HEAVY_TEST_TARGETS]
     if not heavy:
-        return PASS, [], ""
+        return unchanged()
     if len(packages) == 1:
         package, targets = heavy[0]
         try:
             options = target_options(package, rest, targets)
         except Unbounded as reason:
-            return REFUSED, [], _refusal(package, len(targets.tests), str(reason))
+            return REFUSED, [], _refusal(package, targets.test_files, str(reason))
         new = head + options + arguments
-        return NARROWED, new, f"building only {' '.join(options)} of {package} (from the filter)"
-    names = ", ".join(f"{p} ({len(t.tests)} test targets)" for p, t in heavy)
+        note = f"building only {' '.join(options)} of {package} (from the filter)"
+        return NARROWED, new, f"{renamed}; {note}" if renamed else note
+    names = ", ".join(f"{p} ({t.test_files} test files)" for p, t in heavy)
     return REFUSED, [], _refusal(names, None, "several packages: give --test/--lib for the ones you need")
 
 
@@ -393,7 +543,7 @@ def _has_name_filter(arguments: list[str]) -> bool:
 
 
 def _refusal(package: str, tests: int | None, reason: str) -> str:
-    size = f" ({tests} test targets)" if tests is not None else ""
+    size = f" ({tests} test files)" if tests is not None else ""
     return (
         f"cargo nextest: refusing to build every test target of {package}{size} for a filtered run "
         f"({reason}). nextest builds the whole package before it filters "

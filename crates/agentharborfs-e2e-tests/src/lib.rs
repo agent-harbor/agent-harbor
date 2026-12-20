@@ -9,6 +9,9 @@ pub mod macos;
 #[cfg(unix)]
 pub mod dirfd_tests;
 
+#[cfg(unix)]
+pub mod process_branches;
+
 use ssz::{Decode, Encode};
 
 // Common functions available on all platforms

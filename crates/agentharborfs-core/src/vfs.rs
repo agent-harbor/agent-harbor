@@ -55,9 +55,9 @@ use crate::storage::StorageBackend;
 use crate::{
     AgentHarborFsSnapshotIdentifier, AgentHarborFsSnapshotMetadata, Attributes, BackstoreInfo,
     BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig,
-    FsStats, HandleId, LinkKind, LockKind, LockRange, MissingComponent, OpenOptions, QueriedByName,
-    RenameReplace, ShareMode, SnapshotId, SnapshotInfoData, SpecialNodeKind, StreamSpec,
-    WindowsOpenTarget,
+    FsStats, HandleId, LinkKind, LockKind, LockRange, MissingComponent, OpenFileHandleCounts,
+    OpenFileHandleInfo, OpenHandleScope, OpenOptions, QueriedByName, RenameReplace, ShareMode,
+    SnapshotId, SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
 };
 
 use crate::{Backstore, ListingDotEntry, LowerFs, ObjectIdentity, ObjectMetadata};
@@ -122,6 +122,12 @@ const MAX_LINK_HOPS: u32 = 40;
 /// over — a bound on memory for a workspace with very many directories,
 /// paid for with one host query per directory when it is reached again.
 const LOWER_DIR_CACHE_LIMIT: usize = 64 * 1024;
+
+/// `EINVAL`, the code a `handles.list` reply refuses a malformed prefix
+/// with (`AgentHarborFS-Control-Messages.md` § Operations). The control
+/// protocol carries POSIX error numbers on every platform, and `libc` is a
+/// Unix-only dependency of this crate.
+const HANDLES_LIST_EINVAL: u32 = 22;
 use tracing::{debug, info, warn};
 
 /// Environment override for BumpAllocator backing files created without an
@@ -432,7 +438,11 @@ pub(crate) struct Handle {
     /// stable across snapshots and branches, so this is what names the
     /// object version the handle reads and writes.
     pub branch: BranchId,
-    pub path: PathBuf, // Store the path for event emission
+    /// The path, within `branch`, the handle was opened by: for event
+    /// emission and for `FsCore::open_file_handles_under` and
+    /// `FsCore::count_open_file_handles`. Not updated by a
+    /// later rename or removal of the object.
+    pub path: PathBuf,
     pub kind: HandleType,
     /// PID of the process this handle was opened for.
     ///
@@ -8460,17 +8470,15 @@ impl FsCore {
         }
     }
 
-    /// Returns the path to store in a newly-created `Handle`, but
-    /// avoids the `to_path_buf()` allocation entirely when event
-    /// tracking is disabled — the path is only ever read on event
-    /// emission, so an empty PathBuf is fine when no events fire.
+    /// The path to store in a newly-created `Handle`: the path it is opened
+    /// by. Recorded whether or not events are tracked, because the handle
+    /// table answers which paths are open (`FsCore::open_file_handles_under`,
+    /// the `handles.list` control request): a test checks with it that no
+    /// open of a file it made outlives it. It once was left empty when event
+    /// tracking was off, to save this one allocation per open.
     #[inline]
-    fn handle_path_for_events(&self, path: &Path) -> PathBuf {
-        if self.config.track_events {
-            path.to_path_buf()
-        } else {
-            PathBuf::new()
-        }
+    fn recorded_handle_path(&self, path: &Path) -> PathBuf {
+        path.to_path_buf()
     }
 
     /// Whether `pid` may create in directory `parent_id` of `branch`. The
@@ -8962,7 +8970,7 @@ impl FsCore {
             owner: pid.0,
             branch: nscope,
             node_id: file_node_id,
-            path: self.handle_path_for_events(path),
+            path: self.recorded_handle_path(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -9044,7 +9052,7 @@ impl FsCore {
             owner: pid.0,
             branch,
             node_id: file_node_id,
-            path: self.handle_path_for_events(path),
+            path: self.recorded_handle_path(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -9222,7 +9230,7 @@ impl FsCore {
                     owner: pid.0,
                     branch: nscope,
                     node_id,
-                    path: self.handle_path_for_events(path),
+                    path: self.recorded_handle_path(path),
                     kind: HandleType::File {
                         options: opts.clone(),
                         deleted: false,
@@ -9365,7 +9373,7 @@ impl FsCore {
                     owner: pid.0,
                     branch,
                     node_id,
-                    path: self.handle_path_for_events(path),
+                    path: self.recorded_handle_path(path),
                     kind: HandleType::File {
                         options: opts.clone(),
                         deleted: false,
@@ -9428,7 +9436,7 @@ impl FsCore {
                     owner: pid.0,
                     branch,
                     node_id,
-                    path: self.handle_path_for_events(path),
+                    path: self.recorded_handle_path(path),
                     kind: HandleType::File {
                         options: opts.clone(),
                         deleted: false,
@@ -12209,6 +12217,135 @@ impl FsCore {
         self.handles.lock().unwrap().len()
     }
 
+    /// The open file handles whose recorded path is `prefix` or lies under
+    /// it, compared component by component, in ascending handle id; `/`
+    /// matches every open file handle. Directory handles are not reported.
+    ///
+    /// A handle's path is the path, within its branch, it was opened by
+    /// ([`Handle::path`]): a file removed or renamed while open is reported
+    /// under the path it was opened by. Handles of every branch are
+    /// reported, so a prefix names a path in any of them.
+    ///
+    /// Each entry names its owner and path: only for a daemon-scoped caller
+    /// ([`Self::handles_list_detail_reply`]). A caller that is not gets
+    /// [`Self::count_open_file_handles`].
+    pub fn open_file_handles_under(&self, prefix: &Path) -> Vec<OpenFileHandleInfo> {
+        let every = prefix == Path::new("/");
+        let handles = self.handles.lock().unwrap();
+        let mut found: Vec<OpenFileHandleInfo> = handles
+            .values()
+            .filter_map(|h| match &h.kind {
+                HandleType::File { options, .. } if every || h.path.starts_with(prefix) => {
+                    Some(OpenFileHandleInfo {
+                        id: h.id,
+                        owner: h.owner,
+                        branch: h.branch,
+                        path: h.path.clone(),
+                        read: options.read,
+                        write: options.write,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        drop(handles);
+        found.sort_by_key(|h| h.id.0);
+        found
+    }
+
+    /// How many open file handles `scope` holds, and how many of them are
+    /// open for reading and for writing. Directory handles do not count.
+    /// A handle counts under a path by the path it was opened by
+    /// ([`Handle::path`]) and in the branch it was opened in, so a count
+    /// never includes another branch's opens that happen to share a path.
+    pub fn count_open_file_handles(&self, scope: &OpenHandleScope) -> OpenFileHandleCounts {
+        let mut counts = OpenFileHandleCounts::default();
+        if *scope == OpenHandleScope::Nothing {
+            return counts;
+        }
+        let handles = self.handles.lock().unwrap();
+        for h in handles.values() {
+            let HandleType::File { options, .. } = &h.kind else {
+                continue;
+            };
+            let covered = match scope {
+                OpenHandleScope::Every => true,
+                OpenHandleScope::Branch(branch) => h.branch == *branch,
+                OpenHandleScope::Under(branch, path) => {
+                    h.branch == *branch && h.path.starts_with(path)
+                }
+                OpenHandleScope::Nothing => false,
+            };
+            if covered {
+                counts.total += 1;
+                counts.read += u64::from(options.read);
+                counts.write += u64::from(options.write);
+            }
+        }
+        counts
+    }
+
+    /// The detail reply to a `handles.list` control request
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+    /// § Operations): [`Self::open_file_handles_under`] the request's prefix,
+    /// each handle with its id, owner, modes and path, listed within the
+    /// reply budget ([`agentharborfs_proto::HandlesListResponse::within_budget`]).
+    ///
+    /// Only for a daemon-scoped caller (an unbound connection to the
+    /// interpose daemon): it discloses other processes' PIDs and the paths
+    /// of their open files. Every other server answers with
+    /// [`Self::handles_count_reply`]. A prefix that is not an absolute
+    /// UTF-8 path is refused with `EINVAL`.
+    pub fn handles_list_detail_reply(
+        &self,
+        request: &agentharborfs_proto::HandlesListRequest,
+    ) -> agentharborfs_proto::Response {
+        use agentharborfs_proto::{HandlesListResponse, OpenFileHandleEntry, Response};
+        let prefix = match request.absolute_prefix() {
+            Ok(prefix) => Path::new(prefix),
+            Err(reason) => return Response::error(reason, Some(HANDLES_LIST_EINVAL)),
+        };
+        let matching =
+            self.open_file_handles_under(prefix).into_iter().map(|h| OpenFileHandleEntry {
+                handle: h.id.0,
+                owner: h.owner,
+                read: h.read,
+                write: h.write,
+                path: h.path.to_string_lossy().into_owned().into_bytes(),
+            });
+        Response::HandlesList(HandlesListResponse::within_budget(
+            request.path_prefix.clone(),
+            matching,
+        ))
+    }
+
+    /// The count reply to a `handles.list` control request
+    /// (`AgentHarborFS-Control-Messages.md` § Operations), for every caller
+    /// that is not daemon-scoped: how many open file handles lie under the
+    /// prefix and how many of them are open for reading and for writing,
+    /// echoing the prefix and naming no file, handle or process.
+    /// `scope_of` resolves the prefix as the server resolves any path a
+    /// caller names (a mount's `/branches/<id>/…` is a path in that branch).
+    /// A prefix that is not an absolute UTF-8 path is refused with `EINVAL`.
+    pub fn handles_count_reply(
+        &self,
+        request: &agentharborfs_proto::HandlesListRequest,
+        scope_of: impl FnOnce(&str) -> OpenHandleScope,
+    ) -> agentharborfs_proto::Response {
+        use agentharborfs_proto::{HandlesCountResponse, Response};
+        let prefix = match request.absolute_prefix() {
+            Ok(prefix) => prefix,
+            Err(reason) => return Response::error(reason, Some(HANDLES_LIST_EINVAL)),
+        };
+        let counts = self.count_open_file_handles(&scope_of(prefix));
+        Response::HandlesCount(HandlesCountResponse {
+            path_prefix: request.path_prefix.clone(),
+            total: counts.total,
+            read: counts.read,
+            write: counts.write,
+        })
+    }
+
     /// Release every handle owned by `pid`, returning how many were released.
     ///
     /// Called when a client disconnects (see
@@ -13518,7 +13655,7 @@ impl FsCore {
                         owner: pid.0,
                         branch: nscope,
                         node_id,
-                        path: self.handle_path_for_events(path),
+                        path: self.recorded_handle_path(path),
                         kind: HandleType::Directory {
                             position: 0,
                             listing: DirListing::Deferred(DirListingSource::Host(listed_dir)),
@@ -13584,7 +13721,7 @@ impl FsCore {
             owner: pid.0,
             branch: nscope,
             node_id: node_id.unwrap_or(NodeId(0)),
-            path: self.handle_path_for_events(path),
+            path: self.recorded_handle_path(path),
             kind: HandleType::Directory {
                 position: 0,
                 listing: DirListing::Deferred(DirListingSource::Workspace {
@@ -18851,7 +18988,7 @@ impl FsCore {
             owner: pid.0,
             branch,
             node_id,
-            path: self.handle_path_for_events(path),
+            path: self.recorded_handle_path(path),
             kind: HandleType::Directory {
                 position: 0,
                 listing: DirListing::Deferred(DirListingSource::Branch {

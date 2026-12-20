@@ -70,7 +70,7 @@ pub const READING_FRESHNESS_MS: i64 = 6 * 60 * 60 * 1000;
 pub const RESET_TOLERANCE_MS: i64 = 300_000;
 
 /// The most series the ULL families may export (LOSS-INV3).
-pub const MAX_SERIES: usize = 400;
+pub const MAX_SERIES: usize = 1000;
 
 /// Float slack when comparing a share with [`LOSS_THRESHOLD`]: `1 - 0.95` is
 /// `0.05000000000000004`, which must not make a 5%-unspent window a loss.

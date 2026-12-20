@@ -1762,6 +1762,12 @@ test-just-variadic-args:
     # The filter reasoning the focused recipe's build bound rests on.
     python3 -m unittest "{{root-dir}}/scripts/test_focused_test_targets.py"
 
+# The integration-test bundling scripts (specs/Integration-Test-Bundling.md):
+# the bundler, the filterset rewriter, and the guard's translation of a
+# bundled file's old binary name.
+test-integration-test-bundling:
+    python3 -m unittest "{{root-dir}}/scripts/test_bundle_integration_tests.py" "{{root-dir}}/scripts/test_bundled_filters.py" "{{root-dir}}/scripts/test_focused_test_targets.py"
+
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
 #
@@ -6179,6 +6185,15 @@ build-agentharborfs-extension-release:
 # Required for macOS Electron universal builds
 build-agentharborfs-extension-universal:
     cd adapters/macos/xcode/AgentHarborFSKitExtension && ARCH=universal CONFIGURATION=release ./build.sh
+
+# Test the FSKit extension's open-record table (specs/AgentHarborFS/
+# AgentHarborFS-FsKit-Adapter.md § Open Records). The table is its own pure
+# Swift package, so this neither builds nor links the Rust core. macOS only:
+# it runs `swift test` on the system Xcode toolchain, as the extension build
+# does (scripts/system-swift-build.sh says why). Build output stays in the
+# package's own `.build/`, which git ignores.
+test-fskit-open-records:
+    ./scripts/system-swift-build.sh --test adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSOpenRecords
 
 # Build the AgentHarbor Xcode project (includes embedded AgentHarborFSKitExtension)
 build-agent-harbor-xcode:

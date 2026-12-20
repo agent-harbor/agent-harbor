@@ -16,6 +16,10 @@ mod unix;
 
 mod case_sensitivity;
 
+/// The handle table answers which files are open under a path
+/// (`handles.list`).
+mod open_file_handles;
+
 /// Windows copy-up ladder (clone → bounded copy →
 /// `FORWARDING_UNAVAILABLE`) and reflink-aware backstore placement.
 /// Compiled everywhere so the placement assertions that are not
