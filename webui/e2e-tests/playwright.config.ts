@@ -308,6 +308,9 @@ export default defineConfig({
         // auth-endpoint doubles installed via `page.route`.
         '**/auth-signup-signin.spec.ts',
         '**/auth-password-reset.spec.ts',
+        // ICSR M5 (ICSR-AREQ9, ICSR-AREQ10): zero-backend static embed serving
+        // a 250-session .ahrc bundle via HTTP Range requests (< 1.5s first paint).
+        '**/canvas-replay-static-embed.spec.ts',
         '**/auth-oauth-signin.spec.ts',
         // M15: Hosted front-door + identity browser behaviors (logged-out app
         // route → marketing; .dev/www aliases 308 → canonical with no session

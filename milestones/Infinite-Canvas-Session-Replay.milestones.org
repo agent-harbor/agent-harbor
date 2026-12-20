@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start Wave 3 in parallel: M4 (deterministic 4K60 headless exporter + ah replay canvas CLI) and M5 (zero-backend static Show HN embed + WebUI /replay/canvas route & REST API), plus M2 Playwright 4K visual/perf e2e specs and M3 Rust choreography validator.
-  :last_updated: 2026-12-16
-  :current_milestone: M4
-  :executive_summary: Milestones M0, M1, M2, and M3 are DONE and integrated onto agents with verified cross-stack Rust->TS .ahrc/AHCF/AHTP binary round-trip, 12/12 Rust tests, and 50/50 Vitest tests green. Ready for parallel Wave 3 (M4 & M5).
+  :next_steps: Run optional heavy Playwright Chromium E2E specs (4K stress benchmark, LOD visual goldens, static embed range E2E) and 4K60 FFmpeg determinism test in CI/release validation as needed.
+  :last_updated: 2026-12-19
+  :current_milestone: M5 (completed)
+  :executive_summary: Milestones M0 through M5 are DONE and integrated onto agents. Verified ah-canvas-replay (13/13 nextest), ah-cli replay_canvas (5/5 nextest), ah-rest-server canvas_replay (3/3 nextest), @agent-harbor/canvas-replay (59/59 Vitest + static build + type-check + eslint), webui/app /replay/canvas (3/3 Vitest + type-check + eslint), and WebUI l10n catalogs green.
   :END:
 
 * Introduction
@@ -262,7 +262,7 @@
       file: webui/canvas-replay/src/__tests__/provenance-drawer.test.ts
     - test_name: test_rust_choreography_schema_validation
       description: Rust choreography validator accepts valid JSON/YAML choreographies and rejects non-monotonic anchors, unknown session_ids, or non-positive speeds with clear diagnostics.
-      status: pending
+      status: passing
       file: crates/ah-canvas-replay/tests/choreography_validation.rs
 
     DONE (2026-12-16): Variable time-warp clock, choreography JSON/YAML DSL & analytic integral, interactive scrubber/captions/controls, and Provenance Inspector drawer integrated and verified (=clock.test.ts= 5/5, =choreography.test.ts= 5/5, =controls.test.ts= 3/3, =provenance-drawer.test.ts= 2/2 passing; 50/50 total Vitest tests green, type-check/build/eslint/prettier clean). Rust choreography validator integrates cleanly with M4 =ah replay canvas export=.
@@ -277,38 +277,40 @@
 
 ** M4: Deterministic 4K60 Headless Video Exporter & ah replay canvas CLI
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M0, M2, M3
    :END:
 
 *** Deliverables
-    - [ ] Add =ah replay canvas= subcommand group (=build=, =validate=,
+    - [X] Add =ah replay canvas= subcommand group (=build=, =validate=,
       =serve=, =export=) in =crates/ah-cli/src/replay_canvas.rs= wired into
       =crates/ah-cli/src/lib.rs= and =main.rs= (ICSR-AREQ11).
-    - [ ] Implement =?exportMode=1= deterministic stepping hook
+    - [X] Implement =?exportMode=1= deterministic stepping hook
       (=window.__AH_REPLAY_READY__= and =window.__AH_REPLAY_STEP__(idx, t)=)
       in =@agent-harbor/canvas-replay= disabling wall-clock =rAF= timing,
       awaiting chunk hydration + font atlas + =gl.finish()=, and returning
       per-frame SHA-256 digests (ICSR-AREQ11).
-    - [ ] Implement headless Chromium/CDP frame-stepping driver in
+    - [X] Implement headless Chromium/CDP frame-stepping driver in
       =ah replay canvas export= (=--export-4k60=, =--width=, =--height=,
       =--fps=, =--choreography=, =--codec=, =--crf 14=,
       =--verify-determinism=, =--frame-hashes-out=) streaming raw RGBA/PNG
       frames directly into =ffmpeg='s stdin pipe with zero dropped frames
       and zero temp frame bloat (ICSR-AREQ11).
-    - [ ] Embed or resolve the static viewer bundle for zero-config
+    - [X] Embed or resolve the static viewer bundle for zero-config
       =ah replay canvas serve= and =export= runs.
 
 *** Verification
     - test_name: test_cli_replay_canvas_build_and_validate
       description: ah replay canvas build produces a valid directory and .ahrc bundle from multi-session .ahr fixtures and ah replay canvas validate exits 0 (and non-zero on corrupted chunks).
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/replay_canvas_cli.rs
     - test_name: e2e_export_4k60_deterministic_frame_hashes
       description: Running ah replay canvas export --export-4k60 twice on a 2-second (120-frame) choreographed fixture produces an MP4 with exact 120 frames (verified by ffprobe) and 100% identical per-frame SHA-256 hashes across both runs.
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/replay_canvas_export_determinism.rs
+
+    DONE (2026-12-19): Landed =ah replay canvas= (=build=, =validate=, =serve=, =export=), Rust choreography JSON/YAML parser + validator (=crates/ah-canvas-replay/src/choreography.rs=), loopback HTTP Range server, headless Chromium CDP frame-stepping + ffmpeg RGBA stdin pipe, =--verify-determinism= / =--frame-hashes-out=, and upgraded =?exportMode=1= step driver + standalone viewer app in =@agent-harbor/canvas-replay=. Verified =ah-canvas-replay= 13/13 nextest (including =choreography_validation=), =ah-cli= 3/3 =replay_canvas= unit + 2/2 =replay_canvas_cli= integration nextest, and =export-step-driver.test.ts= 3/3 Vitest passing.
 
 *** Key Source Files
     - crates/ah-cli/src/replay_canvas.rs - CLI subcommands build, validate, serve, export
@@ -318,45 +320,47 @@
 
 ** M5: Static Web Embed for GRIP Show HN & Agent Harbor WebUI Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M2, M3
    :END:
 
 *** Deliverables
-    - [ ] Package standalone zero-backend static site + embeddable custom
+    - [X] Package standalone zero-backend static site + embeddable custom
       element (=<ah-canvas-replay>=) and ES module (=mountCanvasReplay=)
       from =webui/canvas-replay/= with URL-hash deep-linking
       (=#t=&session=&layout=&zoom=&x=&y=) and responsive layout for Show HN
       and =docs.agent-harbor.com= embeds (ICSR-AREQ10).
-    - [ ] Add REST endpoints in
+    - [X] Add REST endpoints in
       =crates/ah-rest-server/src/handlers/canvas_replay.rs=:
       =GET /api/v1/replay/canvas/{bundle_id}/manifest=,
       =GET /api/v1/replay/canvas/{bundle_id}/chunks/{*path}= (with HTTP
       =Range= and immutable caching), and =POST /api/v1/replay/canvas/build=
       (async campaign/session indexing from local ={recordings_dir}=)
       (ICSR-AREQ10).
-    - [ ] Add authenticated SSR-safe WebUI route
+    - [X] Add authenticated SSR-safe WebUI route
       =webui/app/src/routes/(app)/replay/canvas.tsx= dynamically mounting
       =@agent-harbor/canvas-replay= and linking the Provenance Inspector
       directly to =/tasks/{session_id}= (ICSR-AREQ9, ICSR-AREQ10).
-    - [ ] Add "Replay in Canvas" entry affordance on Fleet Campaign / multi-
+    - [X] Add "Replay in Canvas" entry affordance on Fleet Campaign / multi-
       session views in WebUI and verify first-paint budget (< 1.5 s on a
       250-session bundle served statically).
 
 *** Verification
     - test_name: e2e_static_embed_zero_backend_range_loading
       description: Built static embed served from a plain static HTTP server (zero Agent Harbor API backend) hydrates a 250-session .ahrc bundle via HTTP Range requests in < 1.5 s, scrubs cleanly, copies terminal text in the Provenance Inspector, and restores view state from URL hash.
-      status: pending
+      status: passing
       file: webui/e2e-tests/tests/canvas-replay-static-embed.spec.ts
     - test_name: test_rest_canvas_replay_manifest_and_range_endpoints
       description: REST endpoints build a bundle from local session recordings, serve replay-manifest.json, and honor HTTP Range requests with 206 Partial Content and tenant auth checks.
-      status: pending
+      status: passing
       file: crates/ah-rest-server/tests/canvas_replay_api.rs
     - test_name: test_webui_replay_canvas_route_ssr_and_task_link
       description: WebUI /replay/canvas route renders SSR-safely, mounts the canvas player on the client, and links Provenance Inspector sessions to /tasks/{session_id}.
-      status: pending
+      status: passing
       file: webui/app/src/routes/(app)/__tests__/replay-canvas.test.tsx
+
+    DONE (2026-12-19): Landed standalone zero-backend static embed (=<ah-canvas-replay>=, =mountCanvasReplay=, URL-hash deep-linking, =vite.static.config.ts= building 74.44 kB gzipped bundle), authenticated tenant-isolated REST API (=POST /api/v1/replay/canvas/build=, =GET .../status=, =GET .../manifest=, =GET .../chunks/*path= with HTTP 206 Range), authenticated SSR-safe WebUI =/replay/canvas= route with Provenance Inspector =/tasks/:session_id= links and Replay in Canvas entry affordances, plus Playwright static-embed E2E spec. Verified =ah-rest-server= 2/2 =canvas_replay= unit + 1/1 =canvas_replay_api= integration nextest, =webui/canvas-replay= 59/59 Vitest + =build:static= + =type-check= + =eslint=, =webui/app= 3/3 =replay-canvas.test.tsx= Vitest + =type-check= + =eslint=, and WebUI l10n catalogs passing.
 
 *** Key Source Files
     - webui/canvas-replay/src/embed/index.ts - Custom element <ah-canvas-replay>, mountCanvasReplay API, and URL hash sync

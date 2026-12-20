@@ -410,6 +410,7 @@
 *** Deliverables
     - [ ] Default routes for Z.ai/BigModel/ZCode hosts; trust via =ZCODE_AGENT_CA_CERT=
     - [ ] =just test-mitm-zcode=; zcode shape in transparent/secret-shield/snapshot matrices
+    - [ ] Measure, for every pinned version, whether a launch with =cdn-zcode.z.ai= unreachable runs its turn; record it under § Measured behaviour
 
 *** Verification
     - test_name: just test-mitm-zcode

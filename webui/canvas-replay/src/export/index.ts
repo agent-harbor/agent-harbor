@@ -4,3 +4,4 @@
  */
 
 export * from './step-driver';
+export * from './viewer-app';

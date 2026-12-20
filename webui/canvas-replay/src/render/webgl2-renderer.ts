@@ -1296,8 +1296,22 @@ export class WebGL2Renderer implements SceneRenderer {
     // -----------------------------------------------------------------------
     // Partition visible panes across Far / Medium / Close LOD tiers
     // -----------------------------------------------------------------------
-    for (const item of frame.visiblePanes) {
-      if (!item.lifecycle.visible || item.lifecycle.opacity <= 0.001) continue;
+    const spotlightDim = frame.spotlightDim ?? 1;
+    const focusedSessionId = frame.focusedSessionId ?? null;
+    for (const rawItem of frame.visiblePanes) {
+      if (!rawItem.lifecycle.visible || rawItem.lifecycle.opacity <= 0.001) continue;
+      const dimMul =
+        focusedSessionId !== null && rawItem.session.session_id !== focusedSessionId
+          ? spotlightDim
+          : 1;
+      if (dimMul <= 0.001) continue;
+      const item =
+        dimMul < 1
+          ? {
+              ...rawItem,
+              lifecycle: { ...rawItem.lifecycle, opacity: rawItem.lifecycle.opacity * dimMul },
+            }
+          : rawItem;
       if (item.lod === 'far') {
         this.stageFarPane(item, camera.zoom);
         farPanes++;
@@ -1480,6 +1494,31 @@ export class WebGL2Renderer implements SceneRenderer {
     if (!this.disposed) {
       this.gl.finish();
     }
+  }
+
+  /**
+   * Read back top-down RGBA framebuffer bytes (`width * height * 4`) after
+   * `gl.finish()` for deterministic per-frame SHA-256 verification and export.
+   */
+  readRgbaPixels(): Uint8Array | null {
+    if (this.disposed) return null;
+    const gl = this.gl;
+    gl.finish();
+    const w = gl.drawingBufferWidth || Math.floor(this.width * this.dpr);
+    const h = gl.drawingBufferHeight || Math.floor(this.height * this.dpr);
+    if (w <= 0 || h <= 0 || typeof gl.readPixels !== 'function') {
+      return null;
+    }
+    const raw = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+    // Flip Y from WebGL bottom-left origin to top-left video framebuffer order.
+    const flipped = new Uint8Array(w * h * 4);
+    const rowBytes = w * 4;
+    for (let y = 0; y < h; y++) {
+      const srcOffset = (h - 1 - y) * rowBytes;
+      flipped.set(raw.subarray(srcOffset, srcOffset + rowBytes), y * rowBytes);
+    }
+    return flipped;
   }
 
   dispose(): void {

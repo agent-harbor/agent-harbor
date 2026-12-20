@@ -35,7 +35,8 @@ the record alone.
 
 ## 1. Before the first issue
 
-Answer these once, and write the answers at the top of the ledger.
+Answer these once, and write the answers at the top of the ledger. If the ledger already has
+entries when you start, resume from them: do not take again an issue it records as finished.
 
 1. **Can you read and write what the pass needs?** Obtain every repository the selected issues
    name, all of them at the very start, and push one claim to the tracker as the test of
@@ -60,6 +61,9 @@ Group what you take by owning repository, so that one build serves several confi
 
 1. **Re-read its status at the head of the tracker** immediately before you take it. Another
    session may have claimed it since you listed it.
+   If it carries a claim whose session has ended, or your ledger records it as dispatched,
+   look at what the claim's pointer names first: a test an earlier confirmer committed there
+   and did not record is given to the confirmer to finish, not written again.
 2. **Claim it** the way the project's filing guide spells a claim, with the date. Push the
    claim at once.
 3. **Dispatch** `workflows/issue-hunting/confirm.md` to the confirmer named above, with the
@@ -94,7 +98,8 @@ the record has measured the record: write what it lacked into the ledger and the
 - You do not run a whole test suite, and you never weaken, skip or delete a test.
 - You do not put a private tracker, a private specification or an issue into a test, a branch
   name or a commit message in a repository the public can read. A test that demonstrates a
-  security weakness does not go to such a repository at all.
+  security weakness does not go to such a repository at all: it is kept as a patch in a
+  tracker that is private (`guides/Provisional-Issues.md`, "Where the failing test lives").
 
 ## 5. When to stop
 

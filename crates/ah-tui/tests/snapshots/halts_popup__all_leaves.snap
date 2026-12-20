@@ -6,7 +6,8 @@ expression: boxed
 │ LLM provider                                             │
 │   1 × Rate limit waited out                              │
 │   1 × Provider overload waited out                       │
-│   1 × Switched to another account                        │
+│   1 × Switched accounts after a usage limit              │
+│   1 × Switched accounts after a sign-in failure          │
 │   1 × Resumed after a provider outage                    │
 │ 1 × Work loop restarted                                  │
 │ Manager                                                  │

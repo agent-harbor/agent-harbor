@@ -1,0 +1,35 @@
+#+TITLE: A standalone ah-rest-server does not write its held runner heartbeats at shutdown
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-20
+  :observed_in: ra-daemon-relay-idle-wip at 4310898e78
+  :area: crates/ah-rest-server (executor.rs, dependencies.rs, the server's shutdown path)
+  :END:
+
+* Observed
+
+  RA-M12 (Agent-Session-Supervision section 3.3 rule 3) makes the daemon keep each
+  runner's latest heartbeat in memory and write it at most once a minute while
+  it is unchanged, and at shutdown. The daemon (=ah-cli= =runtime.rs=) flushes
+  its ledger at shutdown, as an armed watchdog phase.
+
+  A standalone =ah-rest-server= (no daemon around it) owns its own ledger, in
+  its =TaskExecutor=. =TaskExecutor::flush_runner_beats= exists and has no
+  caller: the executor sits behind a trait object in the server's dependencies,
+  so the shutdown path cannot reach it. A standalone server that stops holds up
+  to 60 s of unchanged-beat state unwritten. The cost is bounded: the runner
+  reads as unknown for one beat interval after a restart (rule 3), never as
+  stale, and a changed report or an end record is always written at once.
+
+* Wanted
+
+  The standalone server's shutdown calls the executor's flush, inside its own
+  shutdown watchdog and with the daemon's 5 s timeout. A red test starts the
+  standalone server over a database with an open obligation, sends two
+  beats, stops it, and finds the second beat's arrival written.
+
+* Related
+
+  =milestones/2026-11-25-Single-Instance-Work.milestones.org= RA-M12.

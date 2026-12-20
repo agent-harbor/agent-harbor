@@ -1128,7 +1128,7 @@ M9 (REST Observability) ───┘               └──→ M13.3 (Event Ver
   - `tests/fleet-e2e/src/event_verification.rs` — EventStreamValidator, EventOrderValidator, TimestampValidator, SummaryAggregator
   - `tests/fleet-e2e/tests/event_verification_tests.rs` — 37 event verification tests
 
-### M13.4 — Full E2E Scenarios ✅
+### M13.4 — Full E2E Scenarios 🚧
 
 - **Deliverables**
   - Comprehensive E2E scenarios (gated by `AH_FLEET_E2E_TESTS=1`):
@@ -1146,8 +1146,8 @@ M9 (REST Observability) ───┘               └──→ M13.3 (Event Ver
   - [x] E2E test: partial failure aggregation
   - [x] E2E test: sync-fence timeout handling
   - [x] E2E test: selector filtering
-  - [x] E2E test: full flow with container executors (gated)
-  - [x] E2E test: full flow with real VMs (gated)
+  - [ ] E2E test: full flow with container executors (gated)
+  - [ ] E2E test: full flow with real VMs (gated)
 - **Key Source Files**
   - `tests/fleet-e2e/src/scenarios.rs` — FleetScenario framework, pre-built scenarios
   - `tests/fleet-e2e/tests/full_e2e_scenarios_tests.rs` — 18 E2E scenario tests

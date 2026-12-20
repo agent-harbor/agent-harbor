@@ -193,13 +193,16 @@ export function computeMilestoneClusterLayout(
       if (s.ended_at_ms > maxEnd) maxEnd = s.ended_at_ms;
     }
 
+    const startMs = meta?.start_ms ?? (Number.isFinite(minStart) ? minStart : undefined);
+    const endMs = meta?.end_ms ?? (Number.isFinite(maxEnd) ? maxEnd : undefined);
+
     packedClusters.push({
       id,
       label: meta ? `${meta.id} · ${meta.title}` : id,
       subtitle: `${sessions.length} session${sessions.length === 1 ? '' : 's'}`,
       color: meta?.color || pickClusterColor(idx),
-      startMs: meta?.start_ms ?? (Number.isFinite(minStart) ? minStart : undefined),
-      endMs: meta?.end_ms ?? (Number.isFinite(maxEnd) ? maxEnd : undefined),
+      ...(startMs !== undefined ? { startMs } : {}),
+      ...(endMs !== undefined ? { endMs } : {}),
       localPanes: packed.panes,
       contentWidth: packed.width,
       contentHeight: packed.height,

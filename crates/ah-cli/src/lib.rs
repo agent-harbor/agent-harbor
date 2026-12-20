@@ -143,6 +143,8 @@ pub(crate) mod provider_discovery;
 pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
 pub mod remote;
+pub mod replay_canvas;
+pub mod replay_canvas_export;
 pub mod repo;
 pub mod repository_fetcher_config;
 pub mod research_cmd;
@@ -785,6 +787,11 @@ pub enum Commands {
     /// Desktop automation commands (accessibility tree, actions, OCR, …)
     #[command(name = "desktop")]
     Desktop(use_cmd::desktop::DesktopArgs),
+    /// Multi-session infinite-canvas replay tools (`ah replay canvas build|validate|serve|export`).
+    Replay {
+        #[command(subcommand)]
+        subcommand: replay_canvas::ReplayCommands,
+    },
 
     // ----- Direct agent launchers -----
     /// Launch Claude Code agent
@@ -1261,6 +1268,7 @@ impl Cli {
             Some(Commands::Workspace(_)) => {}
             Some(Commands::ExecutionProfile(_)) => {}
             Some(Commands::Desktop(_)) => {}
+            Some(Commands::Replay { .. }) => {}
             Some(Commands::Claude(_)) => {}
             Some(Commands::Codex(_)) => {}
             Some(Commands::Copilot(_)) => {}
@@ -1425,6 +1433,7 @@ pub fn runtime_size(command: &Option<Commands>) -> RuntimeSize {
             | Commands::Editor(_)
             | Commands::EditorMux(_)
             | Commands::Desktop(_)
+            | Commands::Replay { .. }
             | Commands::Vm(_)
             | Commands::Ssh(_)
             | Commands::Winrm(_)

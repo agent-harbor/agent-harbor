@@ -1244,6 +1244,14 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           sessions={vm.progress()?.sessions ?? []}
           currentSessionId={vm.selectedSessionId() ?? ''}
           onNavigate={id => vm.openSession(id)}
+          {...(() => {
+            const prog = vm.progress();
+            if (!prog || prog.sessions.length === 0) return {};
+            const ids = prog.sessions.map(s => s.id).join(',');
+            const params = new URLSearchParams({ sessions: ids });
+            if (prog.title) params.set('title', prog.title);
+            return { replayInCanvasHref: `/replay/canvas?${params.toString()}` };
+          })()}
         />
       </nav>
     </SessionCardServicesProvider>

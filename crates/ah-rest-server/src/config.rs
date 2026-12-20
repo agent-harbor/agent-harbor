@@ -573,6 +573,14 @@ pub struct ServerConfig {
     /// (`specs/CLI/server.md` `--metrics-listen`, HHP-M1).
     pub metrics_listen: Option<SocketAddr>,
 
+    /// The `component` label of the `ah_build_info` series this server
+    /// serves at `GET /metrics` on its own REST listener; `None` (the
+    /// default) serves no such route. The per-user daemon sets `daemon`, so
+    /// a collector on the same host reads which build it runs without a
+    /// listener of its own (`specs/Versioning-Strategy.md` § Build info
+    /// metric). The response is the one series and carries no credential.
+    pub build_info_component: Option<&'static str>,
+
     /// Path to SQLite database
     pub database_path: String,
 
@@ -1781,6 +1789,7 @@ impl Default for ServerConfig {
             user_config_path: None,
             session_listener_addr: None,
             metrics_listen: None,
+            build_info_component: None,
             database_path,
             single_owner_postgres: false,
             replica: None,

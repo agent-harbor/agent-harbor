@@ -512,7 +512,11 @@ so no adapter invents its own:
      `COPILOT_PROVIDER_API_KEY`, and the subscription tokens
      `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN`. `GH_TOKEN` and
      `GITHUB_TOKEN` are not provider keys here; they stay with the
-     forge-credential path.
+     forge-credential path. _Operator decision 2026-12-19:_ a launch carries
+     every one of these variables that the launched agent itself reads and
+     the environment exports, and no other, and the session's one entry
+     holds them all as a versioned name→value map; an entry holding a bare
+     key is read as an explicit key.
    - **The permit.** Retaining a one-off key for recovery needs its own
      permit, separate from the checks that govern the launch: the
      configuration key `supervision.retain-one-off-keys`
@@ -760,7 +764,12 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   launch, the same across its retries (1 to 128 ASCII letters, digits, `-`,
   `_`, `.`, `:`); `payload_hash` is `sha256:<hex>` of the request body, a
   JSON `SupervisedLaunchRequest` whose `task` is the body
-  `POST /api/v1/tasks` takes, run on this host. The reply's result is a
+  `POST /api/v1/tasks` takes, run on this host; its `providerKeys`, a
+  name→value map left out when empty, carries the provider keys of §3.1
+  rule 3 "A key from the environment". _Operator decisions 2026-12-19:_ a
+  request with `providerKeys` and an explicit `llmProvider.apiKey` is refused
+  with `invalid-request`; a sandboxed (sub-session) caller that sends
+  `providerKeys` is refused with `unauthorized`. The reply's result is a
   `SupervisedLaunchReply` (task id, session id, execution epoch, the parent
   session for a sub-session, the task creation's `warnings` (§3.1 rule 3),
   and the handle: the session id, the `ah`
@@ -982,6 +991,36 @@ environment variable configures a runner.
 3. **Storage.** The daemon stores the latest heartbeat in one column of the
    obligation (`session_obligations.latest_heartbeat_json`, SQLite and
    PostgreSQL), and its arrival time in the existing `latest_heartbeat_at`.
+   _Amendment (operator decision 2026-12-14, AD-AREQ9)._ A heartbeat is not
+   written when it arrives; the daemon keeps the latest heartbeat of each
+   session and its arrival time in memory, and writes the column and
+   `latest_heartbeat_at` only when:
+   - the report differs from the stored one in anything but its `sent_at_ms`
+     (a new epoch, runner, boot or containment state);
+   - the stored one is at least 60 seconds old (the coarse liveness mark: the
+     column is never more than 60 seconds behind a live runner);
+   - the report is an end record, which is always written at once; or
+   - the daemon shuts down, which writes each session's latest heartbeat
+     first.
+
+   Rule 2's staleness is judged from the in-memory arrival time. A daemon
+   with no in-memory heartbeat of a session (it has just started, or has
+   replaced a daemon in a hot upgrade) treats that runner as _unknown_, not
+   stale: the stored arrival time is at most 60 seconds old, not 5, so it
+   cannot show three missed heartbeats. Such a daemon judges the runner only
+   after one heartbeat interval has passed since it started, and finds it
+   stale only by the in-memory arrival time from then on.
+   - _Rationale._ A committed write that syncs to disk (`synchronous = FULL`)
+     for every heartbeat of every session cost the idle daemon about
+     ten commits a second at fifty sessions, each with the statements around
+     it, and woke it at that pace on a host where nothing happened.
+   - _Observation._ Satisfaction is observed at N idle sessions (the
+     idle-session bench) as the daemon's committed writes of heartbeats per
+     second: at most about N/60 (one per session every 60 seconds; N unchanged
+     beats cause at most about N/12 writes), not N/5;
+     in an end record and a shutdown that are written at once; and in a
+     restarted daemon that waits a heartbeat before it calls a runner stale.
+
 4. **The end record.** The runner's end record (the classified end of its
    execution, §5 "Implementation") travels to the daemon through the runner's
    in-memory replay buffer as a never-published carrier frame of sequence

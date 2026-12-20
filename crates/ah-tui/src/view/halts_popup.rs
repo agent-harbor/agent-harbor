@@ -33,10 +33,9 @@
 //!   to the popup's width;
 //! - `Nothing has been needed yet` alone when no leaf is non-zero;
 //! - last, `Open analytics`, the popup's click target, also run by `Enter`
-//!   ([`PopupAction::OpenAnalytics`]): it closes the popup and emits the
-//!   Session Analytics deep-link
-//!   (`SessionViewerNavIntent::OpenAnalyticsForSession`), which no recorder
-//!   or viewer host hands on to an analytics view yet.
+//!   ([`PopupAction::OpenAnalytics`]): it closes the popup and the host opens
+//!   its Session Analytics view (`specs/Session-Viewer-Status-Bar.md`
+//!   § "Open analytics in the recorder and the viewers").
 //!
 //! A published key the table does not hold (one a newer host counts) is
 //! listed after the table's leaves, in the order published, under its key:

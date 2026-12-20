@@ -466,38 +466,99 @@
 
 ** M7: Prevented halts counted per leaf, named, and shown in a popup
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M3, M4
-   :executor: gpu-server-001 =halt-leaves@anti-halting-mgr= =~/ah/halt-leaves/agent-harbor=
+   :executor: =halt-leaves@anti-halting-mgr= (done); closed by =halts-followups@anti-halting-mgr=
+   :landed: agent-harbor agents 1985969ffe (Merge halt-leaves f8527298b3, 2026-12-06: D1-D5) and 96ebc1aac0 (Merge halt-leaves 4bff0352be, 2026-12-07: D6 and the residual issues)
    :END:
 
    Operator decision 2026-12-04: =specs/Prevented-Halts-Metric.md= PHM-AREQ2 (count per leaf, each with one readable name; a popup; no event-log UI; a developer tool) and =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ19 (the halts indicator opens the halts popup in the TUI and the WebUI). The leaves and their names are the table in § "Leaf counters and their names". Today the published level carries only a total and the derivation keys its counter by five =kind=s, one of which (=anti_halting=) holds eight stall diagnoses and the accepted safety prompts.
 
 *** Deliverables
-    - [ ] D1 Leaf classification: =PreventedHaltsDerivation= assigns every counted episode exactly one leaf key; one table in code holds each leaf's key, name and group (with the group names and the "Stuck commands" note); the store's =PreventedHalt= counter and =ah.prevented_halts.count= are keyed by leaf. Dedup is unchanged.
-    - [ ] D2 Recording gaps closed: the proxy's absorbed-hold event records whether the hold was a rate limit or an overload; a Manager continuation records whether it answered a blocked question or followed a turn end; whether =CredentialSwitchEvent= records a rotation reason is checked, and if it does, =proxy.rotation= splits per reason with names added to the spec table first. Any gap that cannot be closed is written in the spec's Implementation Status, with its episodes under the leaf the event proves.
-    - [ ] D3 Publication: =SessionEvent::PreventedHalts= carries =leaves= (non-zero leaf key → count) with =count= their sum, through both hosts (daemon and the session's own host), the REST/SSE contract and its golden tests, history fold before live tail. Older readers that ignore the field keep working.
-    - [ ] D4 TUI halts popup (SVSB-AREQ19, § Halts popup) on the shared status-row popup, in the live recorder's views, the post-record viewer and the =.ahr= replay viewer; =Open analytics= keeps the old destination one step away.
-    - [ ] D5 WebUI halts popup: the halts chip opens the same rows in the shared popup, anchored to the chip; the page's =instruction-card.md= CARD-15 is satisfied; no counting or names in TypeScript beyond what the API delivers.
-    - [ ] D6 Developer tool: =ah session-file inspect-ahr <AHR> --prevented-halts [--json]= lists counted episodes (time, leaf key and name, source event, dedup key) and per-leaf totals by running the derivation; =specs/CLI/session.md= documents it.
+    - [X] D1 Leaf classification: =PreventedHaltsDerivation= assigns every counted episode exactly one leaf key; one table in code holds each leaf's key, name and group (with the group names and the "Stuck commands" note); the store's =PreventedHalt= counter and =ah.prevented_halts.count= are keyed by leaf. Dedup is unchanged.
+    - [X] D2 Recording gaps closed: the proxy's absorbed-hold event records whether the hold was a rate limit or an overload; a Manager continuation records whether it answered a blocked question or followed a turn end; whether =CredentialSwitchEvent= records a rotation reason is checked, and if it does, =proxy.rotation= splits per reason with names added to the spec table first. Any gap that cannot be closed is written in the spec's Implementation Status, with its episodes under the leaf the event proves.
+    - [X] D3 Publication: =SessionEvent::PreventedHalts= carries =leaves= (non-zero leaf key → count) with =count= their sum, through both hosts (daemon and the session's own host), the REST/SSE contract and its golden tests, history fold before live tail. Older readers that ignore the field keep working.
+    - [X] D4 TUI halts popup (SVSB-AREQ19, § Halts popup) on the shared status-row popup, in the live recorder's views, the post-record viewer and the =.ahr= replay viewer; =Open analytics= keeps the old destination one step away.
+    - [X] D5 WebUI halts popup: the halts chip opens the same rows in the shared popup, anchored to the chip; the page's =instruction-card.md= CARD-15 is satisfied; no counting or names in TypeScript beyond what the API delivers.
+    - [X] D6 Developer tool: =ah session-file inspect-ahr <AHR> --prevented-halts [--json]= lists counted episodes (time, leaf key and name, source event, dedup key) and per-leaf totals by running the derivation; =specs/CLI/session.md= documents it.
 
 *** Verification
     Test-first: each test shown failing before its deliverable and passing after.
     - test_name: every_counted_source_event_maps_to_exactly_one_leaf
       description: For each row of Counted Events and each =stall_type= (including an unrecognised one, which goes to =stall.unknown=), the derivation yields exactly one leaf, and the leaf totals sum to the existing total on the same input. Control: retries of one episode still count once.
-      status: pending
+      status: passing
+      file: crates/ah-analytics/tests/prevented_halt_leaves.rs
+      evidence: =cargo nextest run -p ah-analytics --test prevented_halt_leaves= green (095e8b38ed, a6010601cb).
     - test_name: leaf_names_come_from_one_table
       description: The names in the code table equal the spec table's names (a test that parses the spec table, or a golden of both); the TUI and WebUI render names only from the published level or that table.
-      status: pending
+      status: passing
+      file: crates/ah-analytics/tests/prevented_halt_leaves.rs
+      evidence: Parses the spec table against =leaf::LEAVES=; the TUI half is =leaf_names_come_from_one_table_in_the_tui= (=crates/ah-tui/tests/halts_popup.rs=) and the WebUI half =webui/app/src/architecture/prevented-halt-leaf-names.test.ts=.
     - test_name: published_level_carries_leaves_through_both_hosts
       description: A recorded session with a rate-limit hold, an overload hold, a deadlock recovery and a safety prompt publishes =leaves= with those four keys, from the daemon and from the session's own host, live and when re-opened from history.
-      status: pending
-    - test_name: tui_halts_popup_lists_named_leaves
+      status: passing
+      file: crates/ah-tui/src/record/prevented_halts_leaves_tests.rs
+      evidence: Recorder host here; the daemon host by =crates/ah-rest-server= topic and legacy stream tests (17a343e6b8).
+    - test_name: tui_halts_popup_lists_named_leaves_snapshots
       description: Snapshot tests of the halts popup with zero, one and several sources (group headers only when a source has two or more non-zero leaves; the "Stuck commands" note); clicking the indicator opens it and =Open analytics= reaches the analytics view.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/halts_popup.rs
+      evidence: With =tui_halts_popup_lists_named_leaves_open_analytics_is_last_and_on_enter=, =_live_native_view=, =_live_activity_view=, =_post_record_viewer= and =_replay_viewer= (65d6245645). "=Open analytics= reaches the analytics view" was shown only for the dashboard's consumer of the deep-link; no recorder or viewer host consumes it (issues/2026-12-06-open-analytics-in-the-halts-popup-reaches-no-analytics-view-in-the-recorder-and-viewers.org), which M9 delivers.
     - test_name: webui_halts_chip_opens_popup
       description: Storybook / Playwright: the chip opens the popup anchored to it with the same rows as the TUI on the same session fixture.
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/halts-popup-cross-surface.test.tsx
+      evidence: The rows equal the TUI's on the shared fixture written by =test_halts_popup_tui_rows_for_the_webui_on_the_parity_session= (=crates/ah-tui/tests/prevented_halts_published.rs=); the browser check is =webui/e2e-tests/tests/task-details/e2e_webui_halts_chip_opens_popup.spec.ts= (9377790d5f).
     - test_name: inspect_ahr_prevented_halts_matches_publication
       description: On a recorded AHR from a real session with prevented halts, the tool's per-leaf totals equal the session's last published =leaves=, and =--json= is stable.
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/inspect_ahr_prevented_halts.rs
+      evidence: d0f726c976.
+
+** M8: An account switch is counted as a usage limit or a sign-in failure
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M7
+   :executor: =halts-followups@anti-halting-mgr=
+   :END:
+
+   Operator decision 2026-12-07 (=specs/Prevented-Halts-Metric.md= PHM-AREQ3): "Switched to another account" splits into =proxy.rotation_limit= "Switched accounts after a usage limit" and =proxy.rotation_auth= "Switched accounts after a sign-in failure". The counted =ProxyCredentialRotated= has recorded =trigger_status= since M1, and the proxy switches only on a =429= usage limit (=AccountLineageReason::RateLimit=) or a =401=/=403= refused credential (=AuthFailure=), so the split needs no new field: =429= is =proxy.rotation_limit=, every other status =proxy.rotation_auth=, and recordings made before the split are split the same way when they are read again (§ "Leaf counters and their names", rule "A rotation's leaf is decided by the status that triggered it").
+
+*** Deliverables
+    - [X] D1 The leaf table in code (=ah_analytics::prevented_halts::leaf=) holds the two leaves, with the spec's names, in place of =proxy.rotation=; =PreventedHaltsDerivation::episode_of= picks one by =trigger_status=; both export =ah.recovery.source = proxy_credential_rotation=. Dedup is unchanged.
+    - [X] D2 The surfaces follow from the table: =GET /api/v1/analytics/prevented-halt-leaves=, the TUI halts popup and its snapshots, the cross-surface fixtures the WebUI reads (regenerated, not hand-edited) and the WebUI stand-ins and tests that spelled =proxy.rotation=.
+
+*** Verification
+    - test_name: rotation_trigger_status_picks_limit_or_auth
+      description: A =429= switch counts once in =proxy.rotation_limit=, a =401= or =403= switch (and a status the proxy never records) once in =proxy.rotation_auth=; retries of one switch count once; =proxy.rotation= is no longer a leaf. For each upstream answer the proxy switches on (classified by the real =classify_upstream_fault=, decided by the real =decide_rate_limit_action=), the proxy's lineage reason equals the leaf's; control, an overload is no switch.
+      status: passing
+      evidence: Failed on the old code (every rotation counted as proxy.rotation; with every_counted_source_event_maps_to_exactly_one_leaf and leaf_names_come_from_one_table, 3 of 6 failed); passes after (ah-analytics 86/86). Falsifying mutation: 401/403 sent to rotation_limit fails it. 500 and 402 are covered as the documented fallback.
+      file: crates/ah-analytics/tests/prevented_halt_leaves.rs
+    M7's =every_counted_source_event_maps_to_exactly_one_leaf= gains one case per rotation leaf, and its =leaf_names_come_from_one_table= checks the code table against the amended spec table; both must stay green.
+
+** M9: Open analytics opens a Session Analytics view in the recorder and the viewers
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M7, M5
+   :executor: =halts-followups@anti-halting-mgr=
+   :END:
+
+   Operator decision 2026-12-07: give the TUI a working analytics destination, as a small milestone. =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ19 and § "Open analytics in the recorder and the viewers". The halts popup's =Open analytics= emitted a deep-link that no recorder or viewer consumes (=issues/2026-12-06-open-analytics-in-the-halts-popup-reaches-no-analytics-view-in-the-recorder-and-viewers.org=). The smallest view the spec supports is the Analytics screen's session tier (=crates/ah-tui/src/view/analytics_view.rs=, TUI-PRD), drawn by the host itself from the session's own events: the recorder and the viewers know one session and no daemon, so they show no project or global tier.
+
+*** Deliverables
+    - [X] D1 The derivations a session-tier replay registers are chosen in one place (=ah_analytics::session_analytics_processor=), used by =GET /api/v1/analytics= and by =ah_analytics::SessionAnalyticsFold=, which folds a session's events as they arrive and keeps only the lifecycle transitions, not the event list (the activity view is memory-bounded too).
+    - [X] D2 The live recorder (both views), the post-record viewer, =ah agent replay --viewer --ui= and the =.ahr= replay viewer fold their session's recorded events and, on =Open analytics= (click or =Enter=), draw the session-tier Analytics screen over the whole terminal; =Esc= closes it and returns to the view the popup was opened from; while it is open it takes every key, paste and click, and =Esc= does not end the recorder.
+    - [X] D3 The post-record viewer is given the recording's prevented-halts level (it read =0= before, so its popup and the analytics view would disagree).
+    - [X] D4 The issue is resolved; the dashboard's empty Analytics store, found on the way, is recorded (=issues/2026-12-18-the-dashboards-analytics-screen-is-built-from-an-empty-store.org=).
+
+*** Verification
+    - test_name: tui_open_analytics_draws_session_analytics_in_every_host
+      description: In the live native view, the live Agent Activity view, the post-record viewer (given the recording through =record::recorded_session_events= and =record::post_record_viewer_feed=) and the replay viewer, the halts popup's =Open analytics= draws the =Analytics= screen with the =Session= tab only and the session's prevented-halts leaves by name (counts equal to the indicator's); =Esc= closes it and the session view is drawn again; a key other than =Esc= while it is open neither reaches the session nor closes it. Control: before =Open analytics= no =Analytics= screen is drawn.
+      status: passing
+      evidence: Passes in ah-tui (59/59 of the halts, analytics and prevented-halts tests, with regenerated cross-surface fixtures and snapshots). Falsifying mutation: post_record_viewer_feed without the publication fails its post-record case. Before M9 no host had analytics_open; the M7 host tests asserted only the deep-link, which nothing consumed.
+      file: crates/ah-tui/tests/halts_popup.rs
+    - test_name: session_analytics_fold_equals_ingest_session
+      description: The incremental fold leaves the same session-tier counters and samples as =ingest_session= (what =GET /api/v1/analytics= replays) over the same events; control, a fold that missed an event differs.
+      status: passing
+      evidence: Passes (ah-analytics 86/86). Falsifying mutation: a fold that drops lifecycle transitions fails it. The recorder routing it depends on is covered by a_listener_hold_is_shown_to_the_live_view_and_counted (crates/ah-tui/src/record/listener_route.rs), which fails when listener_event_route never shows a hold.
+      file: crates/ah-analytics/src/pipeline.rs

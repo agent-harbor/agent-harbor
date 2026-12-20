@@ -29,9 +29,9 @@
 //!   viewer (`ReplayViewer`, built from a real recording by the functions
 //!   `ah agent replay --viewer` runs) — a click on the drawn halts indicator
 //!   opens the popup above it with the published leaves, and `Open analytics`
-//!   (its click target or `Enter`) closes it and emits the Session Analytics
-//!   deep-link, which the dashboard's real consumer turns into the open
-//!   analytics screen.
+//!   (its click target or `Enter`) closes it and opens the host's Session
+//!   Analytics view (M9; `tui_open_analytics_draws_session_analytics_in_every_host`
+//!   checks what that view draws and how it closes).
 //! - **Names come from one table.** Every leaf rendered alone and all of them
 //!   together give exactly the table's names, and no source file of `ah-tui`
 //!   spells a leaf name, a group name or the note.
@@ -43,12 +43,8 @@
 //! `ah_tui::replay::configure_replay_viewer` for a replay). Expected names
 //! and headings are read from the code table, never written here.
 //!
-//! Stand-ins: the terminal (`TestBackend`), the terminal-mode switch
-//! (`NoSwitch`: the live recorder never changes modes), and, for the last
-//! step only, the dashboard's view model from `tests/common.rs`, whose REST
-//! client is `MockRestClient`: opening the analytics screen from the deep-link
-//! makes no request, so the client is never used, and the dashboard needs one
-//! to be built at all.
+//! Stand-ins: the terminal (`TestBackend`) and the terminal-mode switch
+//! (`NoSwitch`: the live recorder never changes modes).
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -63,7 +59,7 @@ use ah_recorder::TerminalState;
 use ah_rest_api_contract::{ProxyHoldReason, SessionEvent};
 use ah_tui::live_mouse::AgentMouseTracking;
 use ah_tui::settings::Settings;
-use ah_tui::switchable::{ActiveUi, SwitchableSession, TerminalModeSwitch};
+use ah_tui::switchable::{ActiveUi, LiveKeyOutcome, SwitchableSession, TerminalModeSwitch};
 use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view::halts_popup::{
@@ -73,16 +69,12 @@ use ah_tui::view::halts_popup::{
 use ah_tui::view::status_popup::PopupBody;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
-use ah_tui::view_model::session_viewer_model::{
-    SessionViewerMode, SessionViewerNavIntent, SessionViewerViewModel,
-};
+use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-
-mod common;
 
 #[path = "support/replay_fixture.rs"]
 mod replay_fixture;
@@ -485,22 +477,6 @@ fn assert_popup_shows(
     );
 }
 
-/// The dashboard's real consumer of the deep-link opens the analytics screen.
-fn dashboard_opens_analytics(intent: &SessionViewerNavIntent) {
-    let mut dashboard = common::build_view_model();
-    assert!(!dashboard.analytics_open());
-    dashboard.activate_analytics_deeplink(
-        intent,
-        &ah_analytics::AnalyticsStore::new(),
-        None,
-        Default::default(),
-    );
-    assert!(
-        dashboard.analytics_open(),
-        "the deep-link Open analytics emits opens the analytics view"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // The content (snapshots)
 // ---------------------------------------------------------------------------
@@ -517,7 +493,7 @@ fn tui_halts_popup_lists_named_leaves_snapshots() {
         ("one_source_one_leaf", vec![(leaf::PROXY_RATE_LIMIT, 2)]),
         (
             "one_source_two_leaves",
-            vec![(leaf::PROXY_ROTATION, 1), (leaf::PROXY_RATE_LIMIT, 3)],
+            vec![(leaf::PROXY_ROTATION_LIMIT, 1), (leaf::PROXY_RATE_LIMIT, 3)],
         ),
         ("one_stall_leaf", vec![(leaf::STALL_INTERACTIVE, 1)]),
         (
@@ -657,8 +633,7 @@ fn tui_halts_popup_lists_named_leaves_open_analytics_is_last_and_on_enter() {
 
 /// The live recorder's native view: a click on the drawn halts indicator
 /// opens the popup above it with the published leaves; `Enter` runs
-/// `Open analytics`, which closes it and emits the deep-link the dashboard
-/// opens the analytics view from.
+/// `Open analytics`, which closes it and opens the Session Analytics view.
 #[test]
 fn tui_halts_popup_lists_named_leaves_live_native_view() {
     let mut log = TestLog::new("tui_halts_popup_lists_named_leaves_live_native_view");
@@ -690,27 +665,19 @@ fn tui_halts_popup_lists_named_leaves_live_native_view() {
         "anchored to the indicator, moved left only to stay on screen"
     );
     assert_eq!(layout.y + layout.height, row, "above the status row");
-    assert!(
-        session.native().pending_nav.is_none(),
-        "nothing navigated yet"
-    );
+    assert!(!session.analytics_open(), "nothing opened yet");
 
     session.handle_live_key(key(KeyCode::Enter), false, &mut switch).expect("enter");
     assert!(
         !session.halts_popup_open(),
         "Open analytics closes the popup"
     );
-    let intent = session.native_mut().take_pending_nav().expect("the deep-link");
-    assert!(matches!(
-        intent,
-        SessionViewerNavIntent::OpenAnalyticsForSession { .. }
-    ));
-    dashboard_opens_analytics(&intent);
+    assert!(session.analytics_open(), "and opens the analytics view");
 }
 
 /// The live recorder's Agent Activity view: the same popup from its own
-/// halts indicator; a click on `Open analytics` closes it and emits the
-/// deep-link.
+/// halts indicator; a click on `Open analytics` closes it and opens the
+/// Session Analytics view.
 #[test]
 fn tui_halts_popup_lists_named_leaves_live_activity_view() {
     let mut log = TestLog::new("tui_halts_popup_lists_named_leaves_live_activity_view");
@@ -744,8 +711,7 @@ fn tui_halts_popup_lists_named_leaves_live_activity_view() {
         !session.halts_popup_open(),
         "Open analytics closes the popup"
     );
-    let intent = session.native_mut().take_pending_nav().expect("the deep-link");
-    dashboard_opens_analytics(&intent);
+    assert!(session.analytics_open(), "and opens the analytics view");
 }
 
 /// The post-record viewer: the click opens the popup; `Esc` closes it and
@@ -769,7 +735,7 @@ fn tui_halts_popup_lists_named_leaves_post_record_viewer() {
     assert_popup_shows(&frame, layout, &[], &mut log, "post-record, none");
     session.handle_key(key(KeyCode::Esc), &mut switch).expect("esc");
     assert!(!session.halts_popup_open(), "Esc closes it");
-    assert!(session.native().pending_nav.is_none(), "Esc goes nowhere");
+    assert!(!session.analytics_open(), "Esc goes nowhere");
 
     // The recording's publication.
     let published = publication(&recorded_events());
@@ -786,8 +752,8 @@ fn tui_halts_popup_lists_named_leaves_post_record_viewer() {
     session.handle_key(key(KeyCode::Enter), &mut switch).expect("enter");
     assert!(!session.halts_popup_open());
     assert!(
-        session.native_mut().take_pending_nav().is_some(),
-        "the deep-link"
+        session.analytics_open(),
+        "Open analytics opens the analytics view"
     );
 }
 
@@ -848,8 +814,299 @@ async fn replay_viewer_case() {
         !viewer.context().halts_popup_open(),
         "Open analytics closes it"
     );
-    let intent = viewer.view_model_mut().take_pending_nav().expect("the deep-link");
-    dashboard_opens_analytics(&intent);
+    assert!(viewer.analytics_open(), "and opens the analytics view");
+}
+
+// ---------------------------------------------------------------------------
+// tui_open_analytics_draws_session_analytics_in_every_host (M9)
+// ---------------------------------------------------------------------------
+
+/// The value a metric row of the Analytics screen ends with, inside the
+/// screen's border.
+fn drawn_value(row: &str) -> &str {
+    row.trim_end_matches(|c: char| c == '\u{2502}' || c.is_whitespace())
+        .rsplit(' ')
+        .next()
+        .unwrap_or_default()
+}
+
+/// What every host's session analytics view must show for
+/// [`recorded_events`]: the Analytics screen with the Session tab only, and
+/// its halts section listing each published leaf by its table name with its
+/// count, totalling the indicator's.
+fn assert_session_analytics_drawn(frame: &[String], log: &mut TestLog, host: &str) {
+    for row in frame {
+        log.line(row.trim_end());
+    }
+    log.line(format!("-- {host} --"));
+    assert!(
+        position_of(frame, " Analytics ").is_some(),
+        "{host}: the Analytics screen is drawn"
+    );
+    assert!(
+        position_of(frame, "Session").is_some(),
+        "{host}: the Session tab"
+    );
+    for absent in ["Global", "Project", "halts prevented"] {
+        assert!(
+            position_of(frame, absent).is_none(),
+            "{host}: no {absent:?} (one session, drawn over the whole terminal)"
+        );
+    }
+    let total = frame
+        .iter()
+        .skip_while(|row| !row.contains("Halts prevented"))
+        .find(|row| row.contains("total"))
+        .unwrap_or_else(|| panic!("{host}: the halts section's total"));
+    assert_eq!(drawn_value(total), "4", "{host}: 4 in all: {total:?}");
+    for key in RECORDED_LEAVES {
+        let name = leaf::name_of(key).expect("a table leaf");
+        let row = frame
+            .iter()
+            .find(|row| row.contains(name))
+            .unwrap_or_else(|| panic!("{host}: {name} is listed"));
+        assert_eq!(drawn_value(row), "1", "{host}: once: {row:?}");
+    }
+    assert!(
+        position_of(frame, "reclaimable unknown").is_some(),
+        "{host}: the host does not know what could be reclaimed"
+    );
+}
+
+/// Session-Analytics M9 (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ19,
+/// § "Open analytics in the recorder and the viewers"): in every host that
+/// draws the halts popup, `Open analytics` draws the Session Analytics view
+/// the host folds from the session's own events; `Esc` closes it and the
+/// session view is drawn again; any other key, the leader included, is taken
+/// by it and reaches nothing else. Control: before `Open analytics` no
+/// Analytics screen is drawn.
+#[test]
+fn tui_open_analytics_draws_session_analytics_in_every_host() {
+    let mut log = TestLog::new("tui_open_analytics_draws_session_analytics_in_every_host");
+    let events = recorded_events();
+    let published = publication(&events);
+    let tracking = AgentMouseTracking::default();
+    let mut switch = NoSwitch;
+
+    // The live recorder's native view: the recorder feeds every event it
+    // records, then the publication that follows it.
+    let mut session = live_session();
+    for event in &events {
+        session.feed_contract_session_event(event.clone());
+    }
+    session.feed_contract_session_event(published.clone());
+    let frame = render_session(&mut session);
+    assert!(
+        position_of(&frame, " Analytics ").is_none(),
+        "control: not yet"
+    );
+    let (column, row) = position_of(&frame, "4 halts prevented").expect("the indicator is drawn");
+    session
+        .handle_live_mouse(left_click(column, row), tracking, &mut switch)
+        .expect("click");
+    session.handle_live_key(key(KeyCode::Enter), false, &mut switch).expect("enter");
+    assert!(
+        session.analytics_open(),
+        "live native: Open analytics opens it"
+    );
+    let frame = render_session(&mut session);
+    assert_session_analytics_drawn(&frame, &mut log, "live native");
+    let outcome = session.handle_live_key(key(KeyCode::Char('x')), false, &mut switch).expect("x");
+    assert!(
+        matches!(outcome, LiveKeyOutcome::Consumed),
+        "a key while it is open reaches no session: {outcome:?}"
+    );
+    let leader = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
+    let outcome = session.handle_live_key(leader, false, &mut switch).expect("leader");
+    assert!(
+        matches!(outcome, LiveKeyOutcome::Consumed),
+        "nor the leader: {outcome:?}"
+    );
+    assert!(
+        session.handle_live_paste("echo hi\n"),
+        "a paste is taken, so it reaches no session"
+    );
+    assert!(session.analytics_open(), "other keys leave it open");
+    session.handle_live_key(key(KeyCode::Esc), false, &mut switch).expect("esc");
+    assert!(!session.analytics_open(), "Esc closes it");
+    let frame = render_session(&mut session);
+    assert!(position_of(&frame, " Analytics ").is_none(), "closed");
+    assert!(
+        position_of(&frame, "4 halts prevented").is_some(),
+        "the session view is drawn again"
+    );
+
+    // The live recorder's Agent Activity view, by a click on the row.
+    let mut session = live_session();
+    session.set_active(ActiveUi::Activity, &mut switch).expect("switch");
+    for event in &events {
+        session.feed_contract_session_event(event.clone());
+    }
+    session.feed_contract_session_event(published.clone());
+    let frame = render_session(&mut session);
+    let (column, row) = position_of(&frame, "4 halts prevented").expect("the indicator is drawn");
+    session
+        .handle_live_mouse(left_click(column, row), tracking, &mut switch)
+        .expect("click");
+    let frame = render_session(&mut session);
+    let (x, y) = position_of(&frame, OPEN_ANALYTICS_ROW).expect("Open analytics is drawn");
+    session
+        .handle_live_mouse(left_click(x, y), tracking, &mut switch)
+        .expect("click Open analytics");
+    assert!(
+        session.analytics_open(),
+        "live activity: the click opens it"
+    );
+    let frame = render_session(&mut session);
+    assert_session_analytics_drawn(&frame, &mut log, "live activity");
+    session
+        .handle_live_mouse(left_click(column, row), tracking, &mut switch)
+        .expect("a click while open");
+    assert!(
+        session.analytics_open() && !session.halts_popup_open(),
+        "a click while it is open opens nothing under it"
+    );
+    session.handle_live_key(key(KeyCode::Esc), false, &mut switch).expect("esc");
+    assert!(!session.analytics_open(), "Esc closes it");
+
+    // A viewer given only the published level (a joined shared session, a
+    // follower): nothing to fold, so the view says so instead of zeros.
+    let mut session = post_record_session();
+    session.feed_session_event(&ah_core::rest_task_manager::session_event_from_contract(
+        published.clone(),
+    ));
+    let frame = render_session(&mut session);
+    let (column, row) = position_of(&frame, "4 halts prevented").expect("the indicator is drawn");
+    session.handle_mouse_click(column, row, &mut switch).expect("click");
+    session.handle_key(key(KeyCode::Enter), &mut switch).expect("enter");
+    assert!(
+        session.analytics_open(),
+        "no events: Open analytics still opens the view"
+    );
+    let frame = render_session(&mut session);
+    for row in &frame {
+        log.line(row.trim_end());
+    }
+    assert!(
+        position_of(&frame, "This viewer is not given the session's events").is_some(),
+        "no events: the view says it has nothing to show"
+    );
+    assert!(
+        position_of(&frame, "Halts prevented").is_none(),
+        "no events: no zeros it cannot vouch for"
+    );
+
+    // The post-record viewer and the `.ahr` replay viewer, from a real
+    // recording.
+    // The cases run on the entrypoint's own thread, which takes the log.
+    ah_core::async_entrypoint::run_on_entrypoint_stack("open-analytics-replay-test", move || {
+        let mut log = log;
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build the test's tokio runtime")
+            .block_on(async {
+                open_analytics_post_record_case(&mut log).await;
+                open_analytics_replay_case(&mut log).await;
+            })
+    })
+    .expect("spawn the thread the test runs on");
+}
+
+/// The post-record viewer, given what `record.rs` gives it for a finished
+/// recording: its session events (`record::recorded_session_events`) and
+/// its feed (`record::post_record_viewer_feed`), which carries the
+/// prevented-halts level the stopped recorder no longer publishes.
+async fn open_analytics_post_record_case(log: &mut TestLog) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("recorded.ahr");
+    let launch = replay_fixture::record_args("claude", Some("1.2.3"));
+    replay_fixture::write_recording(
+        &path,
+        &replay_fixture::Recording {
+            lines: 3,
+            launch: Some(&launch),
+            events: &recorded_events(),
+        },
+    );
+    let events = ah_tui::record::recorded_session_events(&path);
+    let mut session = post_record_session();
+    let mut switch = NoSwitch;
+    session.set_session_events(&events);
+    let feed = ah_tui::record::post_record_viewer_feed(&path, &events).await;
+    for event in feed.try_iter() {
+        session.feed_session_event(&event);
+    }
+    let frame = render_session(&mut session);
+    let (column, row) = position_of(&frame, "4 halts prevented")
+        .expect("the feed carries the recording's prevented-halts level");
+    session.handle_mouse_click(column, row, &mut switch).expect("click");
+    session.handle_key(key(KeyCode::Enter), &mut switch).expect("enter");
+    assert!(
+        session.analytics_open(),
+        "post-record: Open analytics opens it"
+    );
+    let frame = render_session(&mut session);
+    assert_session_analytics_drawn(&frame, log, "post-record");
+    session.handle_key(key(KeyCode::Char('q')), &mut switch).expect("q");
+    assert!(session.analytics_open(), "q does not close it");
+    session.handle_key(key(KeyCode::Esc), &mut switch).expect("esc");
+    assert!(!session.analytics_open(), "Esc closes it");
+    let frame = render_session(&mut session);
+    assert!(
+        position_of(&frame, "4 halts prevented").is_some(),
+        "drawn again"
+    );
+}
+
+/// The `.ahr` replay viewer, from a real recording.
+async fn open_analytics_replay_case(log: &mut TestLog) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("recorded.ahr");
+    let launch = replay_fixture::record_args("claude", Some("1.2.3"));
+    let events = recorded_events();
+    replay_fixture::write_recording(
+        &path,
+        &replay_fixture::Recording {
+            lines: 3,
+            launch: Some(&launch),
+            events: &events,
+        },
+    );
+    let (mut viewer, _config) = replay_fixture::replay_viewer(
+        &path,
+        &Settings::default(),
+        Some(replay_fixture::DEV_LINE),
+        dir.path().join("absent.pid"),
+    )
+    .await;
+    replay_fixture::close_startup_overlay(&mut viewer);
+    let frame = render_replay(&mut viewer);
+    assert!(
+        position_of(&frame, " Analytics ").is_none(),
+        "control: not yet"
+    );
+    let (column, row) = position_of(&frame, "4 halts prevented").expect("the indicator is drawn");
+    viewer.handle_mouse(left_click(column, row));
+    viewer.handle_key(key(KeyCode::Enter));
+    assert!(viewer.analytics_open(), "replay: Open analytics opens it");
+    let frame = render_replay(&mut viewer);
+    assert_session_analytics_drawn(&frame, log, "replay");
+    viewer.handle_key(key(KeyCode::Char('q')));
+    assert!(viewer.analytics_open(), "q does not close it");
+    viewer.handle_mouse(left_click(column, row));
+    assert!(
+        viewer.analytics_open() && !viewer.context().halts_popup_open(),
+        "a click while it is open opens nothing under it"
+    );
+    viewer.handle_key(key(KeyCode::Esc));
+    assert!(!viewer.analytics_open(), "Esc closes it");
+    let frame = render_replay(&mut viewer);
+    assert!(
+        position_of(&frame, "4 halts prevented").is_some(),
+        "drawn again"
+    );
 }
 
 // ---------------------------------------------------------------------------

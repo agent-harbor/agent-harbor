@@ -58,7 +58,9 @@ that the count is computed once, by this spec's derivation, in the daemon or in
 the process that hosts the session, and that every UI only displays what that
 process publishes. PHM-AREQ2 records the operator's decision of 2026-12-04 that
 the count is kept per specific cause, each with a name a person can read, shown
-in a popup from the halts indicator.
+in a popup from the halts indicator. PHM-AREQ3 records the operator's decision
+of 2026-12-07 that an account switch is counted under one of two causes, a
+usage limit or a sign-in failure.
 
 <a id="phm-areq1"></a>
 
@@ -156,6 +158,30 @@ diagnoses and the accepted safety prompts together. Clicking the halts
 indicator opens the Session Analytics view in the TUI and the analytics page in
 the WebUI rather than a popup.
 
+<a id="phm-areq3"></a>
+
+### PHM-AREQ3: An account switch is counted as a usage limit or a sign-in failure `[status:approved]`
+
+Approved by the operator, 2026-12-07.
+
+The leaf "Switched to another account" (`proxy.rotation`) is split into two
+leaves: `proxy.rotation_limit`, named **Switched accounts after a usage
+limit**, for a switch the proxy made because the account hit a usage limit
+(HTTP 429), and `proxy.rotation_auth`, named **Switched accounts after a
+sign-in failure**, for a switch it made because the account's credential was
+refused (HTTP 401/403). Every switch is counted in exactly one of them; the
+key `proxy.rotation` is retired.
+
+_Why:_ the operator, 2026-12-07, asked whether "Switched to another account"
+should split into those two counted causes, with those names: "Split, these
+names". The two are different events for the person reading the popup: one
+says an account ran out of usage, the other that a credential needs
+attention.
+
+_Observed_ (2026-12-07, `agents` at `96ebc1aac0`): every counted rotation
+lands in `proxy.rotation`, although the counted event records
+`trigger_status`, the HTTP status that made the proxy switch.
+
 ## Definition
 
 A **prevented halt** is an occurrence in which Agent Harbor's machinery kept a session
@@ -250,7 +276,8 @@ the table by key. The popup writes a line as `<count> × <name>`.
 | ------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `proxy.rate_limit`        | Rate limit waited out                        | Rate-limit absorbed, for a 429 or a provider's rate-limit answer                           |
 | `proxy.overload`          | Provider overload waited out                 | Rate-limit absorbed, for a capacity or overload answer (529, Codex `server_is_overloaded`) |
-| `proxy.rotation`          | Switched to another account                  | Credential rotation succeeded                                                              |
+| `proxy.rotation_limit`    | Switched accounts after a usage limit        | Credential rotation succeeded, `trigger_status = 429` ([PHM-AREQ3](#phm-areq3))            |
+| `proxy.rotation_auth`     | Switched accounts after a sign-in failure    | Credential rotation succeeded, `trigger_status = 401` or `403` ([PHM-AREQ3](#phm-areq3))   |
 | `proxy.overload_resume`   | Resumed after a provider outage              | Resumed after an overload ([Halt-Discovery.md HD-AREQ6](Halt-Discovery.md))                |
 | `loop.dispatcher_restart` | Work loop restarted                          | Dispatcher restarted                                                                       |
 | `manager.answer`          | Question answered by the Manager             | Session continued by the Manager, answering a question the session was blocked on          |
@@ -273,10 +300,34 @@ Rules:
   answered a question or followed a turn end), the source records it. Until it
   does, its episodes count under the leaf the event can prove, and the gap is
   written in [Implementation Status](#implementation-status).
-- **A rotation splits further when its reason is recorded.** If the proxy's
-  `CredentialSwitchEvent` records why it rotated (usage window used up,
-  authentication failed, and so on), `proxy.rotation` becomes one leaf per
-  reason, each named here before it ships.
+- **A rotation's leaf is decided by the status that triggered it**
+  ([PHM-AREQ3](#phm-areq3)). The counted `ProxyCredentialRotated` records
+  `trigger_status`: `429` is `proxy.rotation_limit`; `401` and `403` are
+  `proxy.rotation_auth`. These are the only statuses the proxy rotates on.
+  The event has one producer, `RequestWaitTiming::add_rotation`
+  (`crates/llm-api-proxy/src/proxy.rs`), called only on
+  `RateLimitDecision::SwitchAccount` with the status the fault was
+  classified from. `decide_rate_limit_action` returns that decision for a
+  usage-limit fault, which `classify_upstream_fault`
+  (`crates/ah-credentials/src/limit_reset.rs`) derives only from a `429`. It
+  also returns it for an `AuthFailure`, which the classifier derives only
+  from a `401` or an account-level `403`. A `5xx`, a `402` and a timeout are
+  never a rotation. The remote injection path's switch
+  (`crates/llm-api-proxy/src/remote/injection.rs`) records no
+  `ProxyCredentialRotated` at all. A rotation recorded with any other status
+  could come only from a producer outside this code. It still counts exactly
+  once, so the derivation needs a leaf for it: it falls back to
+  `proxy.rotation_auth`, "not a usage limit". That fallback is not a cause
+  the proxy reports. If a producer starts rotating on another status, that
+  status gets its own leaf, named here first (rule "A new source or cause
+  adds a leaf here").
+  `trigger_status` has been part of the event since it was first recorded
+  (Session-Analytics M1, 2026-07-01), so no recorded rotation lacks it: a
+  recording made before the split is split the same way when it is read again,
+  and nothing counts under `proxy.rotation` any more. A level published by a
+  host built before the split still carries `proxy.rotation`; a newer surface
+  shows that key the way it shows any key its table does not hold, under the
+  key itself, until the host is upgraded.
 - **A new source or cause adds a leaf here, with its name,** in the same change
   that makes the derivation count it.
 - **The total is the sum of the leaves.** Dedup is unchanged: one episode is one
@@ -357,7 +408,7 @@ One fold, two hosts, one wire shape, and display layers that only render:
 | The one computation           | `SessionPreventedHalts` (`crates/ah-analytics/src/prevented_halts.rs`), deferring to `PreventedHaltsDerivation` for selection + dedup; `publish_after` (one event) and `publish_history` (a session's stored events) are its publishers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | The wire shape                | `SessionEvent::PreventedHalts(SessionPreventedHaltsEvent { count, leaves, timestamp })` (`crates/ah-rest-api-contract/src/types.rs`), `leaves` the non-zero `(leaf, count)` pairs in leaf-table order and `count` their sum (M7 D3, § "Publication of the leaves"), appended last in the SSZ union, never stored and never carrying an SSE id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Host: the Agent Harbor daemon | `build_session_event_sse` (`crates/ah-rest-server/src/handlers/sessions.rs`) on `GET /api/v1/sessions/{id}/events`, which both the WebUI and the TUI's REST task manager already consume, by both of its paths. The **legacy stream** (a store that keeps no topics, or a topic that cannot serve the follower) folds the session's stored history into one publication, then folds each live event and publishes a fresh level whenever it changes. On the **topic stream** (HHP-M4; since M7 D3) the session's topic owns the fold: `TopicPreventedHalts` (`crates/ah-rest-server/src/active_session.rs`) folds every event the topic publishes, from zero when the topic holds the session from its first event, and otherwise from the seed the store folds from the session's events it holds when it publishes the next event to a topic entered mid-session, such as after an eviction or a restart (`seed_topic_prevented_halts`, `crates/ah-rest-server/src/models.rs`). A follower (`FollowHalts`, `crates/ah-rest-server/src/handlers/topic_event_stream.rs`), whether fresh, resuming with a cursor (`Last-Event-ID`, `from`, `after`) or filtering with `?kinds=`, takes the level the topic hands out with its subscription, under the lock of the ring snapshot, publishes it once caught up, before the live tail, then the level carried by each live event that changes it; it reads no history for the level, so a reconnect is still served from the ring. While the topic does not know the level (a direct session's topic entered mid-session, or a topic entered before the session's next event), a follower from the session's first event folds what it passes itself, and one resuming after a cursor publishes the topic's level once the topic knows it |
-| Host: the live recorder       | `RecorderEventSinks` (`crates/ah-tui/src/record.rs`) folds every event it records and publishes to the viewer it hosts; the publication is derived state, so it goes to the live view and not into the durable timeline                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Host: the live recorder       | `RecorderEventSinks` (`crates/ah-tui/src/record.rs`) folds every event it records and publishes to the viewer it hosts, including the notification-listener events it does not send the daemon (a proxy hold, its reason) and the overload-resume records, which it shows to the viewer only (`listener_event_route`; until 2026-12-18 these reached neither, so the live count missed every absorbed hold and resumed overload); the publication is derived state, so it goes to the live view and not into the durable timeline                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Host: the replay viewer       | `recording_prevented_halts` (`crates/ah-tui/src/replay.rs`), applied by `configure_replay_viewer`: `ah replay` has neither a daemon nor a recorder behind it, so the replaying process hosts the session and folds the recording's own events                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | TUI (display only)            | `session_event_from_contract` (`crates/ah-core/src/rest_task_manager.rs`) and `convert_api_session_event` (`crates/ah-core/src/local_task_manager.rs`) forward it 1:1 as `ah_domain_types::SessionEvent::PreventedHalts`; `AgentSessionViewModel::handle_session_event` adopts it for the Agent Activity footer and `SwitchableSession::feed_session_event` forwards it to the native session viewer's status bar. `ah-tui` holds no counting rule and inspects no event kinds for the number                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Never durable                 | The publication is refused at the ingest boundary: `is_derived_publication` + the refusals in `ingest_durably` / `ingest_durably_gated` (`crates/ah-rest-server/src/gateway_event_ingest.rs`) and in `ingest_event_frame` (`crates/ah-rest-server/src/executor.rs`), so a frame arriving from an executor or gateway is never appended to `EventAppendStore` and never advances the cumulative ack. It also cannot be recounted: the derivation matches only the source kinds (`PreventedHaltsDerivation::episode_of` the five that need no history, `sight` also the overload-resume episode) and never a publication                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -430,21 +481,19 @@ recorder's telemetry finishes. A refinement read after its episode was exported 
 slipped between the two) cannot move the exported point; the store counter
 (`AnalyticsStore::move_counter`), which can take a count back, still moves it.
 
-**One gap remains: the rotation reason.** `CredentialSwitchEvent` (the proxy's `warn!`-logged
-record) and the counted `ProxyCredentialRotated` record no reason field, but both carry
-`trigger_status`, the HTTP status that triggered the rotation (`401`/`403` for an authentication
-or account failure, `429` for a usage limit); at the switch the proxy also computes an
-`AccountLineageReason` (`RateLimit` or `AuthFailure`) that it records only on
-`SessionAccountSwitched`. A split of `proxy.rotation` by that reason needs leaf names approved
-here first (§ "Leaf counters and their names", rule "A rotation splits further…"), so until
-then every rotation counts as `proxy.rotation`.
+**The rotation reason — _closed, 2026-12-18 (Session-Analytics M8)._** No new field was
+needed: the counted `ProxyCredentialRotated` already records `trigger_status`, which decides
+the reason exactly as the proxy's own `AccountLineageReason` does (`RateLimit` only for a `429`,
+`AuthFailure` for a `401`/`403`). `PreventedHaltsDerivation::episode_of` reads it and counts the
+rotation as `proxy.rotation_limit` or `proxy.rotation_auth`
+(§ "Leaf counters and their names", rule "A rotation's leaf is decided by the status…").
 
 Per source:
 
-- **Credential rotation** — _closest to ready._ The proxy already constructs a
-  `CredentialSwitchEvent { provider, from_account, to_account, trigger_status, … }` at the
-  moment of a successful silent rotation, but only `warn!`-logs it. Work: emit it as a typed,
-  recorded event the processor can read.
+- **Credential rotation** — _implemented._ The proxy records each successful silent rotation
+  as `SessionEvent::ProxyCredentialRotated` (`RequestWaitTiming::add_rotation` and
+  `PreventedHaltEvidence::to_session_events`, `crates/llm-api-proxy/src/proxy.rs`), with its
+  `trigger_status`, which picks its leaf (PHM-AREQ3).
 - **Rate-limit absorbed** — _plumbing._ The proxy holds a 429/529 and retries transparently,
   tracking attempts/cumulative wait, but only logs it. Work: record a typed event per absorbed
   episode.

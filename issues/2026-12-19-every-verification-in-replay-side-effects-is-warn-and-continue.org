@@ -1,0 +1,68 @@
+#+TITLE: Every verification in `replay_side_effects_for_session` is warn-and-continue, so a scenario whose own `expect` fails still reports success
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ origin/agents 70df4a2545e5
+  :area: `crates/mock-agent/src/executor.rs` `replay_side_effects_for_session`
+  :END:
+
+* Observed
+
+  Every failure path inside `replay_side_effects_for_session` logs and carries
+  on. Read across its body (roughly `executor.rs:2880-3104`):
+
+  | failure | handling |
+  |---------+----------|
+  | the permission request itself fails | `tracing::warn!(?err, "permission request failed")` |
+  | `validate_permission_response` rejects the reply | `warn!(?err, "permission response validation failed")` |
+  | `validate_file_content` finds a MISMATCH | `warn!(path, ?err, "file content mismatch")` |
+  | `read_text_file` fails | `warn!(path, ?err, "read_text_file failed")` |
+  | `write_text_file` fails | `warn!(path, ?err, "write_text_file failed")` |
+  | `create_terminal` fails | `warn!(tool_call_id, idx, ?err, "create_terminal failed")` and then `.ok()` |
+
+  None of them marks a tool call failed, and none reaches the session. So a
+  scenario can declare expectations, have every one of them fail, and the
+  session still reports `completed` with clean logs and events.
+
+* Expected
+
+  A verification that fails should reach the session, not only the log.
+
+  The `validate_file_content` row is the sharpest case and the reason this is
+  filed separately: that function exists to check the scenario's OWN `expect`
+  content. When it warns and continues, the replay is not merely missing a side
+  effect — it is ignoring its own assertion. A scenario author who writes an
+  `expect` block is entitled to assume a mismatch fails something.
+
+* Evidence
+
+  Found while closing the "other side effects were not examined" gap left in
+  `issues/2026-12-16-a-session-reports-completed-when-its-scenario-file-write-could-not-happen.org`,
+  which established the pattern for `write_text_file` by measurement: the same
+  request against a `chmod -R a-w` workspace reported `completed` in the same
+  ten seconds with the file absent, and the session log carried only the
+  scenario's own scripted line.
+
+  The six rows above are that same shape, read from the source rather than each
+  one driven, so the `write_text_file` row is measured and the other five are
+  read. That distinction is deliberate: a reader should not take the five as
+  separately reproduced.
+
+* Related
+
+  - `issues/2026-12-16-a-session-reports-completed-when-its-scenario-file-write-could-not-happen.org`
+    — the measured instance, with the root cause at `executor.rs:2989` and the
+    in-repo precedent at `executor.rs:2095`, where the UNDISPATCHABLE write was
+    already fixed by pushing a failed tool-call update last. That precedent is
+    the remedy pattern for all six rows.
+
+* Not established
+
+  Whether any of the five read-not-driven rows has a compensating check
+  elsewhere — a harness that reads the recording, or a test that asserts the
+  artifacts a scenario's `expect` names. If one exists for a given row, that
+  row is reported rather than silent, and only the surfaces a live API client
+  reads are affected. Nothing was found while reading, but the search was not
+  exhaustive.

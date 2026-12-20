@@ -72,6 +72,12 @@ const SUDO_REJECTED_FLAGS: &[&str] = &[
     "--login",
     "--preserve-groups",
     "-P",
+    // The run-as group is not carried to either backend, so `sudo -g grp cmd`
+    // would run as root (the default run-as user) instead of as the invoking
+    // user with that group, as real sudo does. Refused until group support
+    // exists.
+    "-g",
+    "--group",
 ];
 
 /// Parse a front-end argv (e.g. `["sudo", "-u", "pg", "psql", "-c", "..."]`)
@@ -119,8 +125,8 @@ fn parse_sudo(argv: &[String]) -> Result<RawInvocation, ParseError> {
         }
         match tok.as_str() {
             // Value-taking flags we understand and allow.
-            "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from" | "-p" | "--prompt"
-            | "-r" | "--role" | "-t" | "--type" => {
+            "-u" | "--user" | "-C" | "--close-from" | "-p" | "--prompt" | "-r" | "--role"
+            | "-t" | "--type" => {
                 let val = argv.get(i + 1).ok_or_else(|| ParseError::MissingFlagValue {
                     front_end: name.to_string(),
                     flag: tok.clone(),
@@ -236,6 +242,21 @@ mod tests {
     fn rejects_preserve_env() {
         let err = parse_invocation(ElevationKind::Sudo, &v(&["sudo", "-E", "make"])).unwrap_err();
         assert!(matches!(err, ParseError::RejectedFlag { .. }));
+    }
+
+    /// `sudo -g grp cmd` runs as the invoking user with group `grp` under real
+    /// sudo, but no backend carries the group, so the broker would have run
+    /// it as root (root-test-daemon item 4 review). It is refused instead.
+    #[test]
+    fn rejects_run_as_group() {
+        for flag in ["-g", "--group"] {
+            let err = parse_invocation(ElevationKind::Sudo, &v(&["sudo", flag, "wheel", "id"]))
+                .unwrap_err();
+            assert!(
+                matches!(&err, ParseError::RejectedFlag { flag: f, .. } if f == flag),
+                "{flag}: {err:?}"
+            );
+        }
     }
 
     #[test]

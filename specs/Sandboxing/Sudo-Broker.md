@@ -410,7 +410,13 @@ the program, in the requested working directory only when that is absolute
 and reached with no symlink ([Privileged Daemon](Privileged-Daemon.md) §
 "Elevation is armed only by the daemon's own user or root"). The request's
 `env` is not used. A broker that runs as an ordinary user is therefore refused
-by a root daemon and uses the `sudo -n` backend.
+by a root daemon and uses the `sudo -n` backend. The broker resolves the run-as
+identity before it contacts the daemon: `root`, a user name the password
+database knows, or sudo's `#<uid>` form (decimal digits only) for a uid it
+knows. A run-as user that does not resolve is refused, with an error that
+contains "sudo: unknown user <name>" and exit status 1; it is never mapped to
+uid 0. The run-as group (`-g` / `--group`) is not supported: no backend carries
+it, so the broker refuses the flag rather than run the command as root.
 
 When no privileged daemon is present, the per-session broker runs the command
 itself under `sudo -n`, reusing the identical PTY/FD/signal forwarding code path

@@ -145,9 +145,27 @@ vault, the way a hardware token would.
 - **Origin check.** The authenticator signs only for the origin and `rpId` the
   imported record names. A request for another origin is refused before any key
   is read. The existing `SoftTokenAssertionSigner::with_origin` is the seam.
-- **Counter.** Each assertion advances the stored signature counter, and the
-  advanced value is written back to the vault before the assertion is returned.
-  A failed write refuses the assertion.
+- **Counter.** A device signs with an imported passkey only while it holds
+  that passkey's **signing lease** at the hub: one holder at a time, an expiry
+  of `vault.passkey.lease-ttl` (default 60 s), and a fencing number that grows
+  with every grant. The hub keeps, with the lease, the last counter returned
+  under it. The holder reads the counter at the vault's latest revision, signs
+  with the next value, writes that value back to the vault under the lease, and
+  returns it to the hub with the release, all before the assertion is returned.
+  The vault keeps the highest counter it has stored and checks the lease's
+  fencing number on every write-back, so a late write from a holder whose lease
+  has expired is rejected and cannot lower the counter or replace a newer value.
+  A failed write, a lost or expired lease, a fencing number older than the
+  hub's, or a vault replica whose counter is behind the hub's last counter
+  refuses the assertion. So two devices never sign with the same counter value,
+  and the counter a relying party sees never goes back. Unattended passkey
+  sign-in therefore needs the hub reachable; without it the sign-in falls back
+  to the human.
+- **Zero counter, per provider.** Where a probe shows that a provider's
+  relying party accepts a zero counter after a non-zero one (WebAuthn allows
+  an authenticator that implements no counter), the operator may set that
+  provider to sign with counter 0. Such a provider's assertions take no
+  signing lease. Every other provider uses the lease.
 - **Result.** A completed sign-in mints a fresh provider session. That session
   is a new rotation family, and the credential it yields is recorded as a new
   pool member under Q124 (a pool grows only by sign-in). It is never a copy of
@@ -268,6 +286,11 @@ on the ChatGPT account mints the Codex session that the VAR-AREQ3 pool counts.
    and prints a loud warning. The caveats are in § Source.
 8. **Passkey removal (2026-11-18).** `remove` deletes the vault copy only. The
    operator removes the passkey at the provider.
+9. **Counter ordering: a signing lease at the hub (2026-12-04).** Devices that
+   share a passkey order their counter updates through the hub's signing lease
+   (§ Use, Counter). A zero counter is allowed per provider where a probe shows
+   the relying party accepts it. The wording of the two bullets in § Use is
+   Proposed.
 
 ## Relation to the pool
 
