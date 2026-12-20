@@ -3624,6 +3624,9 @@ test-root-daemon-path:
 # at the FUSE mount point aside without following symlinks planted under the
 # set-aside names or at the mount point, and, run as root, as the developer
 # (scripts/lib/stale-mount-point.sh; Linux only, in a temporary directory).
+# Run as root with bindfs (on PATH, or AH_TEST_BINDFS=<path>), it also
+# checks that root gives the FUSE mount root to the developer through the
+# open directory, even when the mount point is swapped after the checks.
 test-stale-mount-point:
     scripts/tests/test-stale-mount-point.sh
 

@@ -22,16 +22,26 @@
 #    developer after the mount, run as root on a mount point that is a
 #    developer's symlink to a root-owned directory, and on a plain directory:
 #    both are refused (neither is the AgentHarborFS mount listed at that
-#    path) and keep their owner. Needs root; skipped otherwise. (The FUSE
-#    mount it accepts is not made here.)
+#    path) and keep their owner. Needs root; skipped otherwise. (Case 6
+#    makes the FUSE mount it accepts.)
 # 5. (delta review D4) A FIFO at the mount point: ah_chown_fuse_mount_root
 #    returns at once with a failure instead of blocking in an open. Any user.
+# 6. ah_chown_fuse_mount_root across a swap after its checks. On a real
+#    AgentHarborFS-typed FUSE mount root (bindfs over a fresh tmpfs, whose
+#    root is inode 1) it gives the root to the developer. Then a `chown` hook
+#    first on PATH replaces the mount point with a symlink to a root-owned
+#    directory (lazy unmount, rmdir, ln -s) just before the real chown runs:
+#    the owner still goes to the mount root the checks passed, and the
+#    directory keeps root's. Needs root, /dev/fuse and bindfs (on PATH, or
+#    named by AH_TEST_BINDFS); skipped otherwise, which the log says.
 #
 # Restore the old per-entry `mkdir -p "$backup"` / `mv "$entry" "$backup/"`
 # and case 1 fails. Replace ah_chown_fuse_mount_root's body with the old
 # `chown "$2:$3" "$1"` and case 4 fails; open the path with
 # `exec {fd}<"$1"` instead of the `cd` and case 5 fails (it blocks until the
-# timeout). Linux only; everything happens in a temporary directory.
+# timeout); chown by name after the checks (`chown -- "$owner"
+# "$mount_point"` for `chown -- "$owner" .`) and case 6 fails. Linux only;
+# everything happens in a temporary directory.
 
 set -euo pipefail
 
@@ -59,7 +69,25 @@ if [ "$(uname -s)" != "Linux" ]; then
 fi
 
 TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+# Case 6's mounts (in mount order) and FUSE server, undone however the test
+# ends: a mount left behind would keep its directory from being removed.
+RACE_MOUNTS=()
+BINDFS_PID=""
+undo_race_mounts() {
+  local i
+  for ((i = ${#RACE_MOUNTS[@]} - 1; i >= 0; i--)); do
+    if grep -Fq " ${RACE_MOUNTS[i]} " /proc/self/mountinfo 2>/dev/null; then
+      umount -l -- "${RACE_MOUNTS[i]}" 2>/dev/null || true
+    fi
+  done
+  RACE_MOUNTS=()
+  if [ -n "$BINDFS_PID" ]; then
+    kill "$BINDFS_PID" 2>/dev/null || true
+    wait "$BINDFS_PID" 2>/dev/null || true
+    BINDFS_PID=""
+  fi
+}
+trap 'undo_race_mounts; rm -rf "$TMP_ROOT"' EXIT
 
 # A sudo that records and refuses, so nothing here can escalate.
 mkdir -p "$TMP_ROOT/stubs"
@@ -180,6 +208,73 @@ set -e
 [ "$fifo_rc" -ne 124 ] || fail "case 5: ah_chown_fuse_mount_root blocked on a FIFO at the mount point"
 [ "$fifo_rc" -ne 0 ] || fail "case 5: ah_chown_fuse_mount_root accepted a FIFO as the mount point"
 echo "case 5 ok" >>"$LOG_FILE"
+
+# ── 6. the mount root's owner when the path changes after the checks ────────
+BINDFS="${AH_TEST_BINDFS:-$(command -v bindfs || true)}"
+race="$TMP_ROOT/race"
+race_src="$race/src"
+race_mp="$race/run/agentharborfs-dev"
+race_victim="$race/root-owned-dir"
+race_skip=""
+if [ "$(id -u)" != "0" ]; then
+  race_skip="needs root"
+elif [ ! -c /dev/fuse ] || [ -z "$BINDFS" ]; then
+  race_skip="needs /dev/fuse and bindfs (on PATH, or named by AH_TEST_BINDFS)"
+else
+  mkdir -p "$race_src" "$race_mp" "$race_victim" "$race/hook"
+  # A fresh tmpfs's root is inode 1 (per-superblock inode numbers, Linux
+  # 5.9 and later), and bindfs reports the source's inode numbers: its mount
+  # root then passes the FUSE_ROOT_ID check, as the FUSE host's does.
+  if ! mount -t tmpfs -o size=1m,mode=0755 ah-test-race "$race_src" >>"$LOG_FILE" 2>&1; then
+    race_skip="cannot mount a tmpfs"
+  else
+    RACE_MOUNTS+=("$race_src")
+    "$BINDFS" -f -o subtype=agentharborfs "$race_src" "$race_mp" >>"$LOG_FILE" 2>&1 &
+    BINDFS_PID=$!
+    RACE_MOUNTS+=("$race_mp")
+    for _ in $(seq 100); do
+      grep -Fq " $race_mp " /proc/self/mountinfo && break
+      sleep 0.05
+    done
+    race_seen="$(stat -f -c %t "$race_mp" 2>/dev/null):$(stat -c %i "$race_mp" 2>/dev/null)"
+    if ! grep -F " $race_mp " /proc/self/mountinfo | grep -Fq ' - fuse.agentharborfs '; then
+      race_skip="bindfs did not mount $race_mp as fuse.agentharborfs"
+    elif [ "$race_seen" != 65735546:1 ]; then
+      race_skip="the bindfs mount root is not a FUSE root at inode 1 (magic:inode $race_seen)"
+    fi
+  fi
+fi
+if [ -n "$race_skip" ]; then
+  echo "case 6 skipped: $race_skip" >>"$LOG_FILE"
+else
+  # Nothing swapped: the owner goes to the mount root (bindfs passes the
+  # chown on to the tmpfs root).
+  ah_chown_fuse_mount_root "$race_mp" 65534 65534 >>"$LOG_FILE" 2>&1 ||
+    fail "case 6: refused the AgentHarborFS mount root at $race_mp"
+  [ "$(stat -c %u "$race_src")" = 65534 ] ||
+    fail "case 6: the mount root is owned by uid $(stat -c %u "$race_src"), not 65534"
+  chown 0:0 "$race_src"
+  # The hook: between the checks and the chown, the mount point becomes a
+  # symlink to a root-owned directory, as a developer's process could make it.
+  {
+    echo '#!/bin/sh'
+    printf 'umount -l %q && rmdir %q && ln -s %q %q && : >%q\n' \
+      "$race_mp" "$race_mp" "$race_victim" "$race_mp" "$race/swapped"
+    printf 'exec %q "$@"\n' "$(command -v chown)"
+  } >"$race/hook/chown"
+  chmod 0755 "$race/hook/chown"
+  race_rc=0
+  PATH="$race/hook:$PATH" ah_chown_fuse_mount_root "$race_mp" 65534 65534 >>"$LOG_FILE" 2>&1 || race_rc=$?
+  echo "case 6: ah_chown_fuse_mount_root returned $race_rc across the swap" >>"$LOG_FILE"
+  [ -e "$race/swapped" ] && [ -L "$race_mp" ] ||
+    fail "case 6: the hook did not replace the mount point with a symlink (the swap was not exercised)"
+  [ "$(stat -c %u "$race_victim")" = 0 ] ||
+    fail "case 6: root gave $race_victim, swapped in for the mount point after the checks, to uid $(stat -c %u "$race_victim")"
+  [ "$(stat -c %u "$race_src")" = 65534 ] ||
+    fail "case 6: the owner did not go to the mount root the checks passed (uid $(stat -c %u "$race_src"))"
+  undo_race_mounts
+  echo "case 6 ok" >>"$LOG_FILE"
+fi
 
 if [ -s "$TMP_ROOT/sudo.log" ]; then
   fail "escalated: $(cat "$TMP_ROOT/sudo.log")"
