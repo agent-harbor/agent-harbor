@@ -1762,6 +1762,12 @@ test-just-variadic-args:
     # The filter reasoning the focused recipe's build bound rests on.
     python3 -m unittest "{{root-dir}}/scripts/test_focused_test_targets.py"
 
+# The integration-test bundling scripts (specs/Integration-Test-Bundling.md):
+# the bundler, the filterset rewriter, and the guard's translation of a
+# bundled file's old binary name.
+test-integration-test-bundling:
+    python3 -m unittest "{{root-dir}}/scripts/test_bundle_integration_tests.py" "{{root-dir}}/scripts/test_bundled_filters.py" "{{root-dir}}/scripts/test_focused_test_targets.py"
+
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
 #
