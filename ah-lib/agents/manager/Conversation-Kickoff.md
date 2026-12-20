@@ -28,6 +28,10 @@ Procedure:
 4. If this conversation carries an independent topic, you may split it with
    `ah agent conversation start --reason split --split-from {{CONVERSATION_ID}}` and say so.
    If its question is answered and nothing in it waits on anyone, you may settle it.
+5. If the injected context ends with distillation verdicts, they report spec, AREQ, behavior
+   or host-memory edits that distillation sessions already made or staged for this
+   conversation's earlier messages. Do not redo them or journal them; tell the developer
+   about each line marked `approval-needed`.
 
 Your answer is the final message of your turn: it is posted to the conversation as your
 reply. Write it for the developer, in Markdown, concise and specific. Do not repeat the
@@ -42,3 +46,5 @@ history back.
 - Its last turns, oldest first ({{TURNS_SHOWN}} of {{TURNS_TOTAL}}):
 
 {{CONVERSATION_TURNS}}
+
+{{DISTILLATION_VERDICTS}}

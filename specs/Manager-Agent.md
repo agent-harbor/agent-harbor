@@ -3214,12 +3214,30 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
      the distillation: spec or AREQ updates were made, or approval is needed, with
      the verdict's lines. `NO_DISTILLATION_NEEDED` notifies nobody.
 
-     _Manager decision 2026-12-21, open to the operator's veto._ The server, not the session, sends the notification: only the
-     server knows which session serves the conversation now. It is delivered once
-     that session's current turn ends, never during one. When the conversation has
-     no live serving session, the next session that serves it gets the notification
-     in its kick-off. A verdict in neither form is a failed distillation, logged as
-     such, and notifies nobody.
+     _Manager decision 2026-12-21, open to the operator's veto._ The notification
+     rides where the conversation's journal items under the volume already ride
+     ([The turn router](#the-turn-router), "Kept"), with no channel of its own and no
+     turn of its own. The server, not the session, puts it there: only the server
+     knows which session serves the conversation now.
+     - **The kept session.** The positive verdicts that arrived since the session's
+       last turn are carried in its next follow-up prompt, with the journal items,
+       ahead of the operator's message. A verdict never reaches a session during a
+       turn.
+     - **A fresh fork.** When the next turn goes to a fresh fork, the verdicts are
+       carried in its kick-off, in the `{{DISTILLATION_VERDICTS}}` slot of
+       `ah-lib/agents/manager/Conversation-Kickoff.md`. With no verdict to carry,
+       the slot renders as nothing. Otherwise it renders as the line
+       `Distillation verdicts not yet delivered, oldest first:`, then each verdict
+       after a line naming the turn it distilled (`### Turn <seq>`). A follow-up
+       prompt carries them in the same form.
+     - **Once.** Each verdict is delivered exactly once, in the next prompt that
+       serves the conversation; a verdict that arrives while a turn runs waits for
+       the next one. Its commits reach the Manager as commit deltas
+       ([Commit deltas](#commit-deltas)) whether or not the verdict has been
+       delivered yet.
+     - **Nothing else.** `NO_DISTILLATION_NEEDED` adds nothing to any prompt, and
+       a verdict in neither form is a failed distillation, logged as such, and
+       adds nothing either.
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)
 

@@ -116,9 +116,9 @@ Check the developer's message against these three destinations **in strict order
      - staged <proposal-id> <path> <NS-AREQn | § section> approval-needed
      ```
 
-   Agent Harbor delivers a `DISTILLED` verdict to the Manager session serving the conversation
-   as a notification; it tells the Manager that spec or AREQ updates were made, or that the
-   developer's approval is needed.
+   Agent Harbor delivers a `DISTILLED` verdict to the Manager session serving the conversation,
+   in that conversation's next prompt; it tells the Manager that spec or AREQ updates were
+   made, or that the developer's approval is needed.
 
 ## Injected Context
 
