@@ -225,6 +225,37 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: reprobuild-pin
+        name: Reprobuild comes only from the organisation's pin
+        # The dev shell takes `repro`, and the cargo shim every hook's cargo
+        # runs through, from metacraft-github-actions' pins/reprobuild.json,
+        # read through that flake input. So the Reprobuild a commit runs is
+        # whatever the input is locked to. This checks, offline, that the tree
+        # still has that shape: the input is locked to a full revision with a
+        # narHash; no lock node is local or names Reprobuild, and every input
+        # named like it follows nothing; nix/devshell.nix reads the pin in
+        # code, not in a comment; and no Nix source names another Reprobuild.
+        # Whether that pin is the CURRENT one needs the network, so landing
+        # runs the same script with --against-org-pin (and --engine with
+        # --eval, to compare the dev shell's Reprobuild with its own).
+        entry: python3 scripts/hooks/check-reprobuild-pin.py
+        language: system
+        # `always_run`: it reads only flake.lock and the Nix sources, and a
+        # lock can change in a merge.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: verify-reprobuild-pin-guard
+        name: verify the Reprobuild pin guard
+        # Each case is a way the dev shell could run a Reprobuild other than
+        # the organisation's pin while the tree looks fine; the mutants
+        # disable each check in turn and require a case to fail.
+        entry: python3 -m unittest scripts.test_check_reprobuild_pin
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-reprobuild-pin\.py|scripts/test_check_reprobuild_pin\.py)$
+        pass_filenames: false
+
       - id: webui-deps-fingerprint
         name: the WebUI dependency fingerprint matches its pin
         # nix/webui-csr.nix fails evaluation -- every Nix build of `ah` and of
