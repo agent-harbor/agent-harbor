@@ -227,6 +227,8 @@ mod tests {
                     split_from: None,
                     origin_reason: None,
                     origin_event: None,
+                    mandate: None,
+                    asker: None,
                 },
                 TurnAuthor::Operator,
                 at(0),

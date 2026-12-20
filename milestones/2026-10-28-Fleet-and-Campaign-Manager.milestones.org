@@ -4493,7 +4493,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM28: ah manager ask: One-Shot Questions, Follow-Up Threads and Enhance Threads
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM17 FM25 FM27
    :complexity: high
    :END:
@@ -4543,13 +4543,15 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - test_name: an_agents_question_opens_a_conversation_that_is_never_announced_and_never_an_inbox_item
       file: crates/ah-rest-server/tests/manager_ask_conversations.rs
       description: Slice 1. A session token's POST /manager/conversations makes an agent conversation naming that session, whatever origin the body claims. The main conversation gets no announcement, the inbox gets no item when it starts or when the Manager's turn ends, and the default list leaves it out while askedBy=<session> lists it.
-      status: pending
+      status: passed
+      falsifying_mutation: 2026-12-20. The default list admitting agent conversations (AskFilter::NotAsked answering true in manager_conversations.rs), and the inbox keeping the ended turn of the Manager session that answered an agent (waits_on_an_asking_agent answering false in inbox.rs), each turned it red. The main conversation is not built (FM27 slice 5), so "no announcement there" is checked as "no other conversation exists or gets a turn".
       allowed_mocks: ScriptedManagerLlm for the Manager's replies
       negative_control: an operator conversation created the same way is listed by default and its ended Manager turn enters the inbox
     - test_name: a_session_token_reads_and_follows_only_the_conversations_it_asked
       file: crates/ah-rest-server/tests/manager_ask_conversations.rs
       description: Slice 1. With its token a session reads, streams and adds agent turns to its own conversations; another session's conversation is 404, an operator conversation is 404, and settle, reopen and a manager-authored turn are 403.
-      status: pending
+      status: passed
+      falsifying_mutation: 2026-12-20. An asking session admitted to any conversation (require_asked_by in handlers/manager_conversations.rs always admitting) turned it red. It runs through the session listener.
       allowed_mocks: none; the real server and its session capability tokens
     - test_name: an_agent_turn_starts_no_distillation_session
       file: crates/ah-rest-server/tests/manager_turn_router.rs
@@ -4557,10 +4559,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: ScriptedManagerLlm; a manual clock
       falsifying_mutation: routing agent turns through the operator-turn path starts a distillation session and fails the assertion
+      notes: 2026-12-20. The test exists and passes against the turn path that exists: agent and operator turns share one path (answer_question in handlers/manager_conversations.rs), and no turn starts a session. It stays pending because FM27 slice 2 (the turn router and its distillation session) is not built, so the positive control ("an operator turn in the same setup starts one") and the falsifying mutation above cannot hold yet. Two other breaks turned it red: an agent turn left out of the turn path (no answer), and an agent's question recorded as the operator's (its kick-off calls it the developer's).
     - test_name: the_kickoff_names_the_asker_and_the_mandate
       file: crates/ah-rest-server/src/manager_conversation_reply.rs
       description: Slice 1 and 2. A fresh fork's kick-off for an agent conversation names the asking session or label and the mandate; for an operator conversation it names neither.
-      status: pending
+      status: passed
+      falsifying_mutation: 2026-12-20. The kick-off's origin line for an agent conversation naming neither asker nor mandate (origin_text in manager_conversation_reply.rs) turned it red.
       allowed_mocks: none (template rendering)
     - test_name: ah_manager_ask_prints_the_answer_and_the_thread_and_follows_up_like_the_ui
       file: crates/ah-cli/tests/manager_ask.rs

@@ -300,6 +300,50 @@ pub enum ConversationOrigin {
     Event,
     Schedule,
     Split,
+    /// An agent asked (`ah manager ask`, `specs/Manager-Agent.md` FM-AREQ56):
+    /// a session with its capability token, or a label a user relays. The
+    /// conversation is the asking agent's: never announced in the main
+    /// conversation, no inbox item for being started or for its Manager
+    /// turns ending, and left out of the default list
+    /// (`specs/REST-Service/API.md` § `ConversationSummary`).
+    Agent,
+}
+
+/// Who asked an `agent` conversation (`ConversationSummary.askedBy`): the
+/// asking session, recorded from its capability token, or the label a user
+/// relayed with `asker`. Exactly one is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationAskedBy {
+    /// The asking session, from its capability token (never from a body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The label a user relayed an agent's question under (`asker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// What a conversation's Manager turns are for, fixed at its creation
+/// (`specs/Manager-Agent.md` § Questions from the command line, "Mandate").
+/// Only `answer` is built: the second value's name is pending the
+/// operator's approval, so a request naming any other value is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationMandate {
+    /// The Manager answers the question.
+    #[default]
+    Answer,
+}
+
+impl ConversationMandate {
+    /// The wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Answer => "answer",
+        }
+    }
 }
 
 /// A conversation's state (`FM-AREQ46`). `Hidden` is computed: a settled
@@ -321,6 +365,20 @@ pub enum TurnAuthor {
     Operator,
     Manager,
     System,
+    /// The asker's turn in an `agent` conversation. It starts no
+    /// distillation session (FM-AREQ28 reads the operator's turns only),
+    /// and the Manager reads it as untrusted data.
+    Agent,
+}
+
+impl TurnAuthor {
+    /// Whether the Manager answers a turn by this author: the operator's
+    /// and an asking agent's turns go to the same turn path
+    /// (`specs/Manager-Agent.md` § The turn router), the Manager's and the
+    /// server's own do not.
+    pub fn is_question(self) -> bool {
+        matches!(self, Self::Operator | Self::Agent)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +474,12 @@ pub struct ConversationSummary {
     pub title: String,
     pub origin: ConversationOrigin,
     pub origin_reason: Option<String>,
+    /// Who asked an `agent` conversation; `None` for every other origin.
+    #[serde(default)]
+    pub asked_by: Option<ConversationAskedBy>,
+    /// What its Manager turns are for, fixed at creation.
+    #[serde(default)]
+    pub mandate: ConversationMandate,
     /// The event of an `event` conversation; `None` for other origins and
     /// for an event the Manager did not describe.
     #[serde(default)]
@@ -475,6 +539,15 @@ pub struct CreateConversationRequest {
     /// The event an `event` conversation is started on (refused for other origins).
     #[serde(default)]
     pub origin_event: Option<ConversationOriginEvent>,
+    /// The mandate (default `answer`), fixed for the conversation's life.
+    #[serde(default)]
+    pub mandate: Option<ConversationMandate>,
+    /// A user relaying an agent's question names the agent here: the
+    /// conversation then has origin `agent` and `askedBy.label`, and the
+    /// message is an `agent` turn. Refused with a session token, whose
+    /// session is the asker.
+    #[serde(default)]
+    pub asker: Option<String>,
 }
 
 /// `POST /api/v1/manager/conversations/{id}/turns`.
@@ -484,7 +557,8 @@ pub struct CreateConversationRequest {
 pub struct PostTurnRequest {
     pub text: String,
     /// `operator` (the default) or `manager`; a Manager turn comes from
-    /// `ah agent conversation` in a Manager session.
+    /// `ah agent conversation` in a Manager session. In an `agent`
+    /// conversation a turn without `manager` is the asker's (`agent`).
     #[serde(default)]
     pub author: Option<TurnAuthor>,
     /// The event fork that served a Manager turn.
@@ -644,6 +718,8 @@ mod tests {
                 title: "t".into(),
                 origin: ConversationOrigin::Operator,
                 origin_reason: None,
+                asked_by: None,
+                mandate: ConversationMandate::Answer,
                 origin_event: None,
                 split_from: None,
                 state: ConversationState::Active,
@@ -665,5 +741,57 @@ mod tests {
         assert_eq!(value["id"], "conv_1");
         assert_eq!(value["lastActivityAt"], "2026-11-18T09:00:00Z");
         assert!(value["turns"].as_array().unwrap().is_empty());
+    }
+
+    /// An agent's conversation on the wire (`specs/REST-Service/API.md`
+    /// § `ConversationSummary`): `origin: "agent"`, `askedBy` with only the
+    /// field that is set, `mandate: "answer"`, and `author: "agent"` turns.
+    /// A summary from a server that predates them reads as an `answer`
+    /// conversation that no agent asked.
+    #[test]
+    fn an_agent_conversation_names_its_asker_on_the_wire() {
+        let asked_by = ConversationAskedBy {
+            session_id: Some("s_1".into()),
+            label: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&asked_by).unwrap(),
+            serde_json::json!({ "sessionId": "s_1" })
+        );
+        assert_eq!(
+            serde_json::to_value(ConversationOrigin::Agent).unwrap(),
+            "agent"
+        );
+        assert_eq!(serde_json::to_value(TurnAuthor::Agent).unwrap(), "agent");
+        assert_eq!(
+            serde_json::to_value(ConversationMandate::Answer).unwrap(),
+            "answer"
+        );
+        assert!(TurnAuthor::Agent.is_question() && TurnAuthor::Operator.is_question());
+        assert!(!TurnAuthor::Manager.is_question() && !TurnAuthor::System.is_question());
+
+        let older = serde_json::json!({
+            "id": "conv_1", "title": "t", "origin": "operator", "originReason": null,
+            "splitFrom": null, "state": "active", "createdAt": "2026-11-18T09:00:00Z",
+            "lastActivityAt": "2026-11-18T09:00:00Z", "settledAt": null, "settleNote": null,
+            "hidesAt": null, "unread": false, "turnCount": 0, "lastTurn": null,
+            "waiting": { "proposedAreqs": 0, "feedbackRequests": 0 }, "summary": null,
+            "currentSessionId": null
+        });
+        let summary: ConversationSummary = serde_json::from_value(older).unwrap();
+        assert_eq!(summary.asked_by, None);
+        assert_eq!(summary.mandate, ConversationMandate::Answer);
+
+        let request: CreateConversationRequest =
+            serde_json::from_value(serde_json::json!({ "message": "m", "asker": "fleet-ask" }))
+                .unwrap();
+        assert_eq!(request.asker.as_deref(), Some("fleet-ask"));
+        assert!(
+            serde_json::from_value::<CreateConversationRequest>(
+                serde_json::json!({ "message": "m", "mandate": "decide" })
+            )
+            .is_err(),
+            "only the built mandates are accepted"
+        );
     }
 }

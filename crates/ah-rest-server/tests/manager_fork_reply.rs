@@ -175,7 +175,12 @@ async fn manager_session_of(hub: &Hub, org: &str, message: &str) -> (String, Str
     (id, conversation)
 }
 
-/// Check that a worker's token is refused (403) on every Manager route.
+/// Check that a worker's token acts nowhere as the Manager: it is refused
+/// (403) on every Manager route but the ones any session asks the Manager
+/// on (`ah manager ask`, FM28; `specs/REST-Service/API.md` § `POST
+/// /api/v1/manager/conversations`, "A session asks"). There the Manager's
+/// conversation is 404 to it, and what it starts is its own `agent`
+/// conversation, never one the Manager starts.
 async fn refused_everywhere(
     hub: &Hub,
     token: &str,
@@ -185,15 +190,30 @@ async fn refused_everywhere(
 ) {
     for (method, path, body) in manager_routes(conversation) {
         let (status, response) = as_session(hub, token, method.clone(), &path, body.as_ref()).await;
-        f.check(status == 403, || {
-            format!("{who}: {method} {path} is {status}, not 403: {response}")
-        });
+        let starts = method == Method::POST && path == "/manager/conversations";
+        let asks = !path.ends_with("/settle")
+            && !path.ends_with("/reopen")
+            && path.starts_with("/manager/conversations/");
+        if starts {
+            f.check(status == 201 && response["origin"] == "agent", || {
+                format!("{who}: {method} {path} is not the worker's own agent conversation: {status} {response}")
+            });
+        } else if asks {
+            f.check(status == 404, || {
+                format!("{who}: {method} {path} is {status}, not 404: {response}")
+            });
+        } else {
+            f.check(status == 403, || {
+                format!("{who}: {method} {path} is {status}, not 403: {response}")
+            });
+        }
     }
 }
 
 /// A session whose task carries `ah.manager.role` but whose contract does not
-/// name the Manager as its caller is refused on every Manager route, on a
-/// hosted hub and on a single-user one.
+/// name the Manager as its caller acts nowhere as the Manager, on a hosted
+/// hub and on a single-user one: refused on every Manager route but the
+/// ones any session asks on, where it reaches only its own conversations.
 ///
 /// Mutation: test the label instead of the contract and this goes red.
 #[test]

@@ -26,9 +26,10 @@ use std::time::Duration;
 
 use ah_config_types::duration::parse_config_duration;
 use ah_rest_api_contract::areq_ledger::{
-    Conversation, ConversationLastTurn, ConversationLineage, ConversationOrigin,
-    ConversationOriginEvent, ConversationState, ConversationSummary, ConversationTurn,
-    ConversationWaiting, CreateConversationRequest, LineageRole, TurnAuthor,
+    Conversation, ConversationAskedBy, ConversationLastTurn, ConversationLineage,
+    ConversationMandate, ConversationOrigin, ConversationOriginEvent, ConversationState,
+    ConversationSummary, ConversationTurn, ConversationWaiting, CreateConversationRequest,
+    LineageRole, TurnAuthor,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ pub const SUMMARIZE_ON_EXPIRY_ENV: &str = "AH_MANAGER_CONVERSATION_SUMMARIZE_ON_
 const DEFAULT_HIDE_SETTLED_AFTER: Duration = Duration::from_secs(3 * 24 * 3600);
 /// A title derived from a first message is cut to this many characters.
 const TITLE_MAX_CHARS: usize = 80;
+/// The longest asker label a user may relay (`asker`), in characters.
+pub const ASKER_LABEL_MAX_CHARS: usize = 200;
 /// `lastTurn.preview` is cut to this many characters.
 const PREVIEW_MAX_CHARS: usize = 200;
 
@@ -110,6 +113,13 @@ struct Stored {
     title: String,
     origin: ConversationOrigin,
     origin_reason: Option<String>,
+    /// Who asked an `agent` conversation (FM-AREQ56); `None` for every other
+    /// origin. Files written before agents could ask have none.
+    #[serde(default)]
+    asked_by: Option<ConversationAskedBy>,
+    /// The conversation's mandate, fixed at creation.
+    #[serde(default)]
+    mandate: ConversationMandate,
     /// HOME-22: the event an `event` conversation was started on.
     #[serde(default)]
     origin_event: Option<ConversationOriginEvent>,
@@ -154,13 +164,14 @@ impl Stored {
     /// The routing decision a Manager turn of `session` reveals, unless one
     /// is already recorded for the turn it answers (the turn router records
     /// its decision when it makes it). The turn it answers is the latest
-    /// operator turn, or its own `seq` in a conversation the Manager opened.
+    /// question (an operator's or an asking agent's turn), or its own `seq`
+    /// in a conversation the Manager opened.
     fn record_reply_lineage(&mut self, session: &str, seq: u64, now: DateTime<Utc>) {
         let for_turn = self
             .turns
             .iter()
             .rev()
-            .find(|turn| turn.author == TurnAuthor::Operator)
+            .find(|turn| turn.author.is_question())
             .map_or(seq, |turn| turn.seq);
         let replies = || self.lineage.iter().filter(|known| known.role == LineageRole::Reply);
         if replies().any(|known| known.for_turn == for_turn) {
@@ -174,6 +185,23 @@ impl Stored {
             reused,
             at: now,
         });
+    }
+
+    /// Whether the session `session_id` asked this conversation.
+    fn asked_by_session(&self, session_id: &str) -> bool {
+        self.asked_by
+            .as_ref()
+            .and_then(|asker| asker.session_id.as_deref())
+            .is_some_and(|asker| asker == session_id)
+    }
+
+    /// The sessions that served this conversation's Manager turns: each
+    /// turn's fork and each routing decision's session.
+    fn serving_sessions(&self) -> impl Iterator<Item = &str> {
+        self.turns
+            .iter()
+            .filter_map(|turn| turn.fork_session_id.as_deref())
+            .chain(self.lineage.iter().map(|entry| entry.session_id.as_str()))
     }
 
     fn last_activity(&self) -> DateTime<Utc> {
@@ -197,6 +225,32 @@ pub enum ListFilter {
     Visible,
     Only(ConversationState),
     All,
+}
+
+/// Which conversations a list shows by who started them
+/// (`GET /api/v1/manager/conversations`, `origin` and `askedBy`). An
+/// `agent` conversation is the asking agent's, so the default list leaves
+/// it out; `origin=agent` lists every one, and `askedBy` the ones a session
+/// asked (`specs/REST-Service/API.md` § `GET /api/v1/manager/conversations`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AskFilter {
+    /// Every conversation but the `agent` ones: the sidebar's list.
+    #[default]
+    NotAsked,
+    /// The `agent` conversations only.
+    Asked,
+    /// The `agent` conversations the session with this id asked.
+    AskedBy(String),
+}
+
+impl AskFilter {
+    fn admits(&self, stored: &Stored) -> bool {
+        match self {
+            Self::NotAsked => stored.origin != ConversationOrigin::Agent,
+            Self::Asked => stored.origin == ConversationOrigin::Agent,
+            Self::AskedBy(session) => stored.asked_by_session(session),
+        }
+    }
 }
 
 /// The registry.
@@ -394,6 +448,8 @@ impl ConversationStore {
             title: stored.title.clone(),
             origin: stored.origin,
             origin_reason: stored.origin_reason.clone(),
+            asked_by: stored.asked_by.clone(),
+            mandate: stored.mandate,
             origin_event: stored.origin_event.clone(),
             split_from: stored.split_from.clone(),
             state,
@@ -436,13 +492,14 @@ impl ConversationStore {
         &self,
         scope: Scope<'_>,
         filter: ListFilter,
+        asked: &AskFilter,
         waiting: &dyn Fn(&str) -> u64,
         now: DateTime<Utc>,
     ) -> Vec<ConversationSummary> {
         let conversations = self.lock();
         let mut items: Vec<ConversationSummary> = conversations
             .values()
-            .filter(|stored| stored.visible_to(scope))
+            .filter(|stored| stored.visible_to(scope) && asked.admits(stored))
             .map(|stored| self.summary(stored, waiting, now))
             .filter(|s| match filter {
                 ListFilter::Visible => s.state != ConversationState::Hidden,
@@ -515,12 +572,117 @@ impl ConversationStore {
         self.lock().get(id).is_some_and(|stored| stored.visible_to(scope))
     }
 
+    /// Whether conversation `id` exists in `scope` and the session
+    /// `session_id` asked it: the only conversations a session's capability
+    /// token reaches (`specs/REST-Service/API.md` § `POST
+    /// /api/v1/manager/conversations`, "A session asks").
+    pub fn asked_by(&self, scope: Scope<'_>, id: &str, session_id: &str) -> bool {
+        self.lock()
+            .get(id)
+            .is_some_and(|stored| stored.visible_to(scope) && stored.asked_by_session(session_id))
+    }
+
+    /// Whether conversation `id` is an `agent` conversation, whose turns
+    /// without a Manager author are the asker's. `None` when `scope` holds
+    /// no conversation `id`.
+    pub fn is_asked(&self, scope: Scope<'_>, id: &str) -> Option<bool> {
+        self.lock()
+            .get(id)
+            .filter(|stored| stored.visible_to(scope))
+            .map(|stored| stored.origin == ConversationOrigin::Agent)
+    }
+
+    /// The sessions that served a Manager turn of an `agent` conversation,
+    /// in every tenant (session ids are unique). Such a session's turn waits
+    /// on the asking agent, not on the operator, so its ended turn is never
+    /// an inbox item (`specs/Manager-Agent.md` § Questions from the command
+    /// line, "An agent asks"). The Manager serves each conversation in its
+    /// own session (`crate::manager_session`), so a session in this set
+    /// serves no operator conversation.
+    pub fn sessions_answering_agents(&self) -> std::collections::HashSet<String> {
+        self.lock()
+            .values()
+            .filter(|stored| stored.origin == ConversationOrigin::Agent)
+            .flat_map(|stored| stored.serving_sessions().map(str::to_string))
+            .collect()
+    }
+
     /// Start a conversation whose first turn is `request.message` by `author`.
+    /// An `agent` conversation is started with [`Self::create_asked`], which
+    /// names its asker; here `origin: agent` and `asker` are refused.
     pub fn create(
         &self,
         tenant: &str,
         request: CreateConversationRequest,
         author: TurnAuthor,
+        now: DateTime<Utc>,
+    ) -> ServerResult<Conversation> {
+        if request.origin == Some(ConversationOrigin::Agent) || request.asker.is_some() {
+            return Err(ServerError::BadRequest(
+                "an `agent` conversation is asked by a session with its capability token, or \
+                 relayed by a user with `asker`"
+                    .into(),
+            ));
+        }
+        if author == TurnAuthor::Agent {
+            return Err(ServerError::BadRequest(
+                "an agent's question starts an `agent` conversation".into(),
+            ));
+        }
+        self.insert(tenant, request, author, None, now)
+    }
+
+    /// Start the `agent` conversation `asked_by` asks, whose first turn is
+    /// the asker's question (`specs/Manager-Agent.md` § Questions from the
+    /// command line, "An agent asks"). The body's `origin` and `asker` are
+    /// ignored: the caller resolved the asker from the credential (a
+    /// session's token) or from `asker` (a user's relay).
+    pub fn create_asked(
+        &self,
+        tenant: &str,
+        mut request: CreateConversationRequest,
+        asked_by: ConversationAskedBy,
+        now: DateTime<Utc>,
+    ) -> ServerResult<Conversation> {
+        let asked_by = match (asked_by.session_id, asked_by.label) {
+            (Some(session), None) if !session.trim().is_empty() => ConversationAskedBy {
+                session_id: Some(session),
+                label: None,
+            },
+            (None, Some(label)) => {
+                let label = label.trim();
+                if label.is_empty() || label.chars().count() > ASKER_LABEL_MAX_CHARS {
+                    return Err(ServerError::BadRequest(format!(
+                        "`asker` is a label of 1 to {ASKER_LABEL_MAX_CHARS} characters"
+                    )));
+                }
+                ConversationAskedBy {
+                    session_id: None,
+                    label: Some(label.to_string()),
+                }
+            }
+            _ => {
+                return Err(ServerError::Internal(
+                    "an agent conversation names exactly one asker: a session or a label".into(),
+                ));
+            }
+        };
+        if request.split_from.is_some() || request.origin_event.is_some() {
+            return Err(ServerError::BadRequest(
+                "an `agent` conversation takes neither `splitFrom` nor `originEvent`".into(),
+            ));
+        }
+        request.origin = Some(ConversationOrigin::Agent);
+        request.asker = None;
+        self.insert(tenant, request, TurnAuthor::Agent, Some(asked_by), now)
+    }
+
+    fn insert(
+        &self,
+        tenant: &str,
+        request: CreateConversationRequest,
+        author: TurnAuthor,
+        asked_by: Option<ConversationAskedBy>,
         now: DateTime<Utc>,
     ) -> ServerResult<Conversation> {
         let message = request.message.trim();
@@ -584,6 +746,8 @@ impl ConversationStore {
             title,
             origin,
             origin_reason: request.origin_reason.filter(|r| !r.trim().is_empty()),
+            asked_by,
+            mandate: request.mandate.unwrap_or_default(),
             origin_event,
             split_from: request.split_from,
             created_at: now,
@@ -792,6 +956,8 @@ mod tests {
                     split_from: None,
                     origin_reason: None,
                     origin_event: None,
+                    mandate: None,
+                    asker: None,
                 },
                 TurnAuthor::Operator,
                 now,
@@ -861,6 +1027,8 @@ mod tests {
             split_from: None,
             origin_reason: None,
             origin_event: None,
+            mandate: None,
+            asker: None,
         };
         store.create("org-a", request("mine"), TurnAuthor::Operator, at(0)).unwrap();
         store.create("org-b", request("theirs"), TurnAuthor::Operator, at(1)).unwrap();
@@ -896,7 +1064,13 @@ mod tests {
         let b = create(&store, "Other topic", at(1));
         store.post_turn(None, &a, TurnAuthor::Manager, "reply", None, at(2)).unwrap();
 
-        let visible = store.list(None, ListFilter::Visible, &|_| 0, at(3));
+        let visible = store.list(
+            None,
+            ListFilter::Visible,
+            &AskFilter::NotAsked,
+            &|_| 0,
+            at(3),
+        );
         assert_eq!(
             visible.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             vec![&a, &b]
@@ -907,7 +1081,13 @@ mod tests {
 
         // Settling sinks it below the active ones.
         store.settle(None, &a, Some("done".into()), &[], at(4)).unwrap();
-        let visible = store.list(None, ListFilter::Visible, &|_| 0, at(5));
+        let visible = store.list(
+            None,
+            ListFilter::Visible,
+            &AskFilter::NotAsked,
+            &|_| 0,
+            at(5),
+        );
         assert_eq!(visible[0].id, b);
         assert_eq!(visible[1].state, ConversationState::Settled);
         assert_eq!(visible[1].hides_at, Some(at(4) + chrono::Duration::days(3)));
@@ -915,12 +1095,21 @@ mod tests {
         // After the hide delay it leaves the tree but not the history.
         let later = at(4) + chrono::Duration::days(3);
         assert_eq!(
-            store.list(None, ListFilter::Visible, &|_| 0, later).len(),
+            store
+                .list(
+                    None,
+                    ListFilter::Visible,
+                    &AskFilter::NotAsked,
+                    &|_| 0,
+                    later
+                )
+                .len(),
             1
         );
         let hidden = store.list(
             None,
             ListFilter::Only(ConversationState::Hidden),
+            &AskFilter::NotAsked,
             &|_| 0,
             later,
         );
@@ -960,6 +1149,8 @@ mod tests {
             split_from: None,
             origin_reason: Some("The release gate failed.".into()),
             origin_event,
+            mandate: None,
+            asker: None,
         };
         let created = store
             .create(
@@ -1036,6 +1227,8 @@ mod tests {
             split_from,
             origin_reason: None,
             origin_event: None,
+            mandate: None,
+            asker: None,
         };
         assert!(store.create(DEFAULT_TENANT, request(None), TurnAuthor::Manager, at(1)).is_err());
         assert!(
@@ -1109,7 +1302,10 @@ mod tests {
         let restored = second.get(None, &a, &|_| 0, at(2)).unwrap();
         assert_eq!(restored.summary.state, ConversationState::Settled);
         assert_eq!(restored.turns[0].text, "persist me");
-        assert_eq!(second.list(None, ListFilter::All, &|_| 0, at(2)).len(), 1);
+        assert_eq!(
+            second.list(None, ListFilter::All, &AskFilter::NotAsked, &|_| 0, at(2)).len(),
+            1
+        );
     }
 
     /// A conversation belongs to the tenant that created it: another tenant
@@ -1125,6 +1321,8 @@ mod tests {
             split_from: None,
             origin_reason: None,
             origin_event: None,
+            mandate: None,
+            asker: None,
         };
         let a = "11111111-1111-1111-1111-111111111111";
         let b = "22222222-2222-2222-2222-222222222222";
@@ -1136,8 +1334,29 @@ mod tests {
         assert!(store.get(Some(a), &id, &|_| 0, at(1)).is_ok());
         assert!(store.get(None, &id, &|_| 0, at(1)).is_ok());
         assert!(store.get(Some(b), &id, &|_| 0, at(1)).is_err());
-        assert!(store.list(Some(b), ListFilter::All, &|_| 0, at(1)).is_empty());
-        assert_eq!(store.list(Some(a), ListFilter::All, &|_| 0, at(1)).len(), 1);
+        assert!(
+            store
+                .list(
+                    Some(b),
+                    ListFilter::All,
+                    &AskFilter::NotAsked,
+                    &|_| 0,
+                    at(1)
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list(
+                    Some(a),
+                    ListFilter::All,
+                    &AskFilter::NotAsked,
+                    &|_| 0,
+                    at(1)
+                )
+                .len(),
+            1
+        );
         assert!(store.turns(Some(b), &id, None, None, None).is_err());
         assert!(store.post_turn(Some(b), &id, TurnAuthor::Operator, "x", None, at(2)).is_err());
         assert!(store.settle(Some(b), &id, None, &[], at(2)).is_err());
@@ -1163,6 +1382,8 @@ mod tests {
             title: "old".into(),
             origin: ConversationOrigin::Operator,
             origin_reason: None,
+            asked_by: None,
+            mandate: ConversationMandate::Answer,
             origin_event: None,
             split_from: None,
             created_at: at(0),
@@ -1183,5 +1404,135 @@ mod tests {
         });
         assert!(store.get(Some(DEFAULT_TENANT), &legacy, &|_| 0, at(1)).is_ok());
         assert!(store.get(Some(a), &legacy, &|_| 0, at(1)).is_err());
+    }
+
+    /// An agent's question (`specs/Manager-Agent.md` FM-AREQ56) is an
+    /// `agent` conversation naming its asker: left out of the default list,
+    /// listed by `origin=agent` and by its asking session, reachable by that
+    /// session alone, and the sessions that answered it are known so the
+    /// inbox can leave their ended turns out. The ordinary `create` refuses
+    /// to make one.
+    #[test]
+    fn an_agent_conversation_names_its_asker_and_is_listed_only_when_asked_for() {
+        let store = store(None);
+        let operator = create(&store, "the operator's", at(0));
+        let request = |message: &str| CreateConversationRequest {
+            message: message.into(),
+            title: None,
+            origin: Some(ConversationOrigin::Operator),
+            split_from: None,
+            origin_reason: None,
+            origin_event: None,
+            mandate: None,
+            asker: Some("ignored".into()),
+        };
+        let by_session = |session: &str| ConversationAskedBy {
+            session_id: Some(session.into()),
+            label: None,
+        };
+        let asked = store
+            .create_asked(DEFAULT_TENANT, request("why?"), by_session("ses-a"), at(1))
+            .unwrap();
+        assert_eq!(asked.summary.origin, ConversationOrigin::Agent);
+        assert_eq!(asked.summary.asked_by, Some(by_session("ses-a")));
+        assert_eq!(asked.summary.mandate, ConversationMandate::Answer);
+        assert_eq!(asked.turns[0].author, TurnAuthor::Agent);
+        let relayed = store
+            .create_asked(
+                DEFAULT_TENANT,
+                request("relayed"),
+                ConversationAskedBy {
+                    session_id: None,
+                    label: Some("  fleet-ask  ".into()),
+                },
+                at(2),
+            )
+            .unwrap();
+        assert_eq!(
+            relayed.summary.asked_by.and_then(|asker| asker.label).as_deref(),
+            Some("fleet-ask")
+        );
+
+        let ids = |filter: &AskFilter| {
+            store
+                .list(None, ListFilter::All, filter, &|_| 0, at(3))
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&AskFilter::NotAsked), vec![operator.clone()]);
+        assert_eq!(
+            ids(&AskFilter::Asked),
+            vec![relayed.summary.id.clone(), asked.summary.id.clone()]
+        );
+        assert_eq!(
+            ids(&AskFilter::AskedBy("ses-a".into())),
+            vec![asked.summary.id.clone()]
+        );
+        assert!(ids(&AskFilter::AskedBy("ses-b".into())).is_empty());
+
+        assert!(store.asked_by(None, &asked.summary.id, "ses-a"));
+        assert!(!store.asked_by(None, &asked.summary.id, "ses-b"));
+        assert!(!store.asked_by(None, &operator, "ses-a"));
+        assert!(!store.asked_by(Some("another-tenant"), &asked.summary.id, "ses-a"));
+        assert_eq!(store.is_asked(None, &asked.summary.id), Some(true));
+        assert_eq!(store.is_asked(None, &operator), Some(false));
+
+        // The sessions that answered an agent conversation, and only those.
+        store
+            .post_turn(
+                None,
+                &asked.summary.id,
+                TurnAuthor::Manager,
+                "because",
+                Some("fork-a".into()),
+                at(4),
+            )
+            .unwrap();
+        store
+            .post_turn(
+                None,
+                &operator,
+                TurnAuthor::Manager,
+                "hello",
+                Some("fork-o".into()),
+                at(4),
+            )
+            .unwrap();
+        let answering = store.sessions_answering_agents();
+        assert!(answering.contains("fork-a"), "{answering:?}");
+        assert!(!answering.contains("fork-o"), "{answering:?}");
+        // The reply's lineage names the agent's question as the turn it serves.
+        let (_, lineage) = store.stream_view(None, &asked.summary.id).unwrap();
+        assert_eq!(lineage[0].for_turn, 1);
+
+        // An agent conversation is made only with its asker.
+        let mut claimed = request("claims to be an agent");
+        claimed.asker = None;
+        claimed.origin = Some(ConversationOrigin::Agent);
+        assert!(store.create(DEFAULT_TENANT, claimed, TurnAuthor::Operator, at(5)).is_err());
+        assert!(
+            store
+                .create(
+                    DEFAULT_TENANT,
+                    request("relay"),
+                    TurnAuthor::Operator,
+                    at(5)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .create_asked(
+                    DEFAULT_TENANT,
+                    request("empty label"),
+                    ConversationAskedBy {
+                        session_id: None,
+                        label: Some(" ".into())
+                    },
+                    at(5),
+                )
+                .is_err()
+        );
     }
 }

@@ -1791,6 +1791,10 @@ pub async fn item_waits(
     else {
         return Ok(false);
     };
+    let asking_agents = state.config.manager_conversations.sessions_answering_agents();
+    if waits_on_an_asking_agent(&asking_agents, session_id, &waiting) {
+        return Ok(false);
+    }
     if waiting.budget.is_some() {
         return whole_inbox().await;
     }
@@ -1814,6 +1818,20 @@ async fn asks_for_feedback(
         })
         .await?;
     Ok(!pending.is_empty())
+}
+
+/// Whether `waiting` is the ended turn of a session that answered an agent's
+/// question (`asking_agents`, [`crate::manager_conversations::ConversationStore::sessions_answering_agents`]).
+/// That turn waits on the asking agent, not on the operator, so it is never
+/// an inbox item (`specs/Manager-Agent.md` § Questions from the command
+/// line, "An agent asks"). A question that session asks, or a gate it parks
+/// on, is still the operator's.
+fn waits_on_an_asking_agent(
+    asking_agents: &std::collections::HashSet<String>,
+    session_id: &str,
+    waiting: &Waiting,
+) -> bool {
+    waiting.kind == ah_inbox::InboxItemKind::EndedTurn && asking_agents.contains(session_id)
 }
 
 /// One session that waits, with what the ranking needs of it.
@@ -2928,12 +2946,16 @@ async fn rank_waiting_sessions(
     // The sessions paused on each tripped cap (`budget_pause::pause_key`),
     // ordered by key so the items come out in one order on every read.
     let mut budget_groups = std::collections::BTreeMap::<String, Vec<BudgetMember>>::new();
+    let asking_agents = state.config.manager_conversations.sessions_answering_agents();
     for WaitingSession {
         session,
         waiting,
         cache_warmth,
     } in waiting
     {
+        if waits_on_an_asking_agent(&asking_agents, &session.id, &waiting) {
+            continue;
+        }
         if let Some(pause) = waiting.budget.clone() {
             // Folded with the other sessions paused on the same cap below.
             let campaign = crate::budget_pause::session_campaign(state, &session).await;

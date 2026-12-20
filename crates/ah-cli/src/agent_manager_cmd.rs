@@ -865,6 +865,7 @@ fn turn_line(turn: &ConversationTurn) -> String {
         TurnAuthor::Operator => "operator",
         TurnAuthor::Manager => "manager",
         TurnAuthor::System => "system",
+        TurnAuthor::Agent => "agent",
     };
     let fork = turn
         .fork_session_id
@@ -908,6 +909,8 @@ pub async fn run_conversation(
                 split_from,
                 origin_reason: why,
                 origin_event: None,
+                mandate: None,
+                asker: None,
             };
             let created: Conversation =
                 Daemon::connect(&rest, config).await?.post_json(BASE, &request).await?;

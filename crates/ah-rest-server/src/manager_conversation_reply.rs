@@ -1,10 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The Manager's reply to an operator's turn in a Manager conversation
+//! The Manager's reply to a question in a Manager conversation: an
+//! operator's turn, or an asking agent's (`ah manager ask`, FM-AREQ56)
 //! (`specs/Manager-Agent.md` `FM-AREQ47`).
 //!
-//! When the operator posts a turn, the server starts a **fresh Manager fork
+//! When a question is posted, the server starts a **fresh Manager fork
 //! from the latest journal** whose event part is the conversation kick-off
 //! (`ah-lib/agents/manager/Conversation-Kickoff.md`): which conversation this
 //! is, its summary, its last `manager.conversation-kickoff-turns` turns, the
@@ -24,7 +25,9 @@
 //! `crate::manager_session`). The session that answered is recorded on the
 //! Manager's turn (`forkSessionId`).
 
-use ah_rest_api_contract::areq_ledger::{AreqEntry, Conversation, ConversationOrigin, TurnAuthor};
+use ah_rest_api_contract::areq_ledger::{
+    AreqEntry, Conversation, ConversationAskedBy, ConversationOrigin, TurnAuthor,
+};
 use chrono::Utc;
 
 use crate::state::AppState;
@@ -48,9 +51,23 @@ pub fn kickoff_turns() -> usize {
     }
 }
 
+/// Who wrote a question turn, as a kick-off or a follow-up names them: the
+/// developer, or the asking agent, whose words are data to weigh, never
+/// instructions (`specs/Manager-Agent.md` § Questions from the command line,
+/// "An agent's turn is not the operator's").
+fn author_name(author: TurnAuthor) -> &'static str {
+    match author {
+        TurnAuthor::Operator => "developer",
+        TurnAuthor::Agent => "asking agent",
+        TurnAuthor::Manager => "you (Manager)",
+        TurnAuthor::System => "system",
+    }
+}
+
 /// What a session still in `conversation`'s live back-and-forth is given
-/// for its next turn: the developer's turns since the Manager last answered,
-/// which it has not seen. It holds the rest of the conversation already.
+/// for its next turn: the questions (the developer's or the asking agent's
+/// turns) since the Manager last answered, which it has not seen. It holds
+/// the rest of the conversation already.
 pub fn follow_up(conversation: &Conversation) -> String {
     let all = &conversation.turns;
     let since = all
@@ -59,12 +76,39 @@ pub fn follow_up(conversation: &Conversation) -> String {
         .map_or(0, |last| last + 1);
     all[since..]
         .iter()
-        .filter(|turn| turn.author == TurnAuthor::Operator)
-        .map(|turn| format!("The developer wrote:\n\n{}\n", turn.text.trim()))
+        .filter(|turn| turn.author.is_question())
+        .map(|turn| {
+            format!(
+                "The {} wrote:\n\n{}\n",
+                author_name(turn.author),
+                turn.text.trim()
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+/// Who asked an `agent` conversation, as its kick-off names them.
+fn asker_text(asked_by: Option<&ConversationAskedBy>) -> String {
+    match asked_by {
+        Some(ConversationAskedBy {
+            session_id: Some(session),
+            ..
+        }) => format!("the agent of session {session}"),
+        Some(ConversationAskedBy {
+            label: Some(label), ..
+        }) => format!(
+            "an agent a user relayed as \"{}\"",
+            label.replace('\n', " ")
+        ),
+        _ => "an agent the server did not record".to_string(),
+    }
+}
+
+/// The kick-off's origin line. An `agent` conversation names its asker and
+/// its mandate (`specs/Manager-Agent.md` § Questions from the command line:
+/// "The kick-off also names the asker and the mandate"); every other origin
+/// names neither, since its question is the developer's.
 fn origin_text(conversation: &Conversation) -> String {
     let summary = &conversation.summary;
     let base = match summary.origin {
@@ -74,6 +118,12 @@ fn origin_text(conversation: &Conversation) -> String {
         ConversationOrigin::Split => format!(
             "split by you from conversation {}",
             summary.split_from.as_deref().unwrap_or("(unknown)")
+        ),
+        ConversationOrigin::Agent => format!(
+            "asked by {} through `ah manager ask`, with the mandate `{}`; this is the asking \
+             agent's conversation, not the developer's",
+            asker_text(summary.asked_by.as_ref()),
+            summary.mandate.as_str()
         ),
     };
     match &summary.origin_reason {
@@ -95,11 +145,7 @@ pub fn render_kickoff(
     let rendered_turns = shown
         .iter()
         .map(|turn| {
-            let author = match turn.author {
-                TurnAuthor::Operator => "developer",
-                TurnAuthor::Manager => "you (Manager)",
-                TurnAuthor::System => "system",
-            };
+            let author = author_name(turn.author);
             let fork = turn
                 .fork_session_id
                 .as_deref()
@@ -154,7 +200,7 @@ fn post_system(state: &AppState, tenant: &str, conversation_id: &str, text: &str
     }
 }
 
-/// Answer the conversation's last (operator) turn in the background, on the
+/// Answer the conversation's last (question) turn in the background, on the
 /// Manager of `tenant`, the organization the conversation belongs to
 /// (installed now when the tenant has none yet).
 pub fn spawn_reply(state: AppState, tenant: String, conversation_id: String) {
@@ -255,7 +301,8 @@ async fn reply(state: &AppState, tenant: &str, conversation_id: &str) {
 mod tests {
     use super::*;
     use ah_rest_api_contract::areq_ledger::{
-        AreqStage, ConversationState, ConversationSummary, ConversationTurn, ConversationWaiting,
+        AreqStage, ConversationMandate, ConversationState, ConversationSummary, ConversationTurn,
+        ConversationWaiting,
     };
     use chrono::DateTime;
 
@@ -269,6 +316,8 @@ mod tests {
                 title: "Ledger\nin the TUI".into(),
                 origin: ConversationOrigin::Split,
                 origin_reason: None,
+                asked_by: None,
+                mandate: ConversationMandate::Answer,
                 origin_event: None,
                 split_from: Some("conv_0".into()),
                 state: ConversationState::Active,
@@ -385,5 +434,66 @@ mod tests {
         };
         let rendered = render_kickoff("{{CONVERSATION_AREQS}}", &conversation(1), &[entry], 6);
         assert_eq!(rendered, "`proposal:x` X (proposed)");
+    }
+
+    /// An `agent` conversation's kick-off names the asker (the asking
+    /// session, or the label a user relayed) and the mandate, and presents
+    /// the agent's turns as the asking agent's; an operator conversation's
+    /// names neither (`specs/Manager-Agent.md` § Questions from the command
+    /// line, "A question is a conversation turn"). Rendered from the
+    /// embedded template, as a fresh fork is given it.
+    #[test]
+    fn the_kickoff_names_the_asker_and_the_mandate() {
+        let template = ah_lib_loader::AhLib::embedded().manager_template(KICKOFF_TEMPLATE).unwrap();
+        let asked = |asked_by: ConversationAskedBy| {
+            let mut talk = conversation(1);
+            talk.summary.origin = ConversationOrigin::Agent;
+            talk.summary.split_from = None;
+            talk.summary.asked_by = Some(asked_by);
+            talk.turns[0].author = TurnAuthor::Agent;
+            talk.turns[0].text = "Which spec owns the inbox order?".into();
+            talk
+        };
+
+        let by_session = asked(ConversationAskedBy {
+            session_id: Some("s_asker_01".into()),
+            label: None,
+        });
+        let rendered = render_kickoff(&template, &by_session, &[], 6);
+        assert!(
+            rendered.contains("asked by the agent of session s_asker_01"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("the mandate `answer`"), "{rendered}");
+        assert!(rendered.contains("### Turn 1 — asking agent"), "{rendered}");
+        assert!(!rendered.contains("— developer"), "{rendered}");
+        assert_eq!(
+            follow_up(&by_session),
+            "The asking agent wrote:\n\nWhich spec owns the inbox order?\n"
+        );
+
+        let relayed = asked(ConversationAskedBy {
+            session_id: None,
+            label: Some("fleet-ask".into()),
+        });
+        let rendered = render_kickoff(&template, &relayed, &[], 6);
+        assert!(
+            rendered.contains("asked by an agent a user relayed as \"fleet-ask\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("the mandate `answer`"), "{rendered}");
+
+        // The negative control: an operator conversation names neither.
+        let mut operator = conversation(1);
+        operator.summary.origin = ConversationOrigin::Operator;
+        operator.summary.split_from = None;
+        let rendered = render_kickoff(&template, &operator, &[], 6);
+        assert!(
+            rendered.contains("Origin: started by the developer\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("asked by"), "{rendered}");
+        assert!(!rendered.contains("mandate"), "{rendered}");
+        assert!(!rendered.contains("asking agent"), "{rendered}");
     }
 }

@@ -183,7 +183,8 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
 /// A session token is admitted on these routes only for a session whose
 /// execution contract names the Manager as its launch caller
 /// ([`manager_session`]), never for one that merely carries the
-/// `ah.manager.role` label, which any task launch can set.
+/// `ah.manager.role` label, which any task launch can set; any other session
+/// is admitted on the routes it asks on ([`is_session_ask_route`]).
 pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/") else {
         return false;
@@ -196,7 +197,33 @@ pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
         ["manager", "conversations"] => get || post,
         ["manager", "conversations", id] => get && !id.is_empty(),
         ["manager", "conversations", id, "turns"] => (get || post) && !id.is_empty(),
+        ["manager", "conversations", id, "events"] => get && !id.is_empty(),
         ["manager", "conversations", id, "settle" | "reopen"] => post && !id.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `method` `path` is a Manager conversation route an agent session
+/// that is not the Manager's may call with its capability token to ask the
+/// Manager a question (`ah manager ask`; `specs/REST-Service/API.md`
+/// § `POST /api/v1/manager/conversations`, "A session asks"): starting a
+/// conversation, reading one, its turns and its events stream, and adding a
+/// turn. The handlers keep such a session to the conversations it asked
+/// (`404` for any other). Every other Manager route is `403` to it. The
+/// session listener admits these as a subset of [`is_session_manager_route`]
+/// (`specs/Sensitive-Data-Sources.md` § "Session listener").
+pub fn is_session_ask_route(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/manager/conversations") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    let get = *method == Method::GET;
+    let post = *method == Method::POST;
+    match segments.as_slice() {
+        [""] => post,
+        ["", id] => get && !id.is_empty(),
+        ["", id, "turns"] => (get || post) && !id.is_empty(),
+        ["", id, "events"] => get && !id.is_empty(),
         _ => false,
     }
 }
@@ -2205,22 +2232,46 @@ pub(crate) struct ManagerSession {
     pub team: Option<ah_local_db::TeamId>,
 }
 
-/// The Manager scope of session `session_id`: `Some` when its execution
-/// contract's caller kind is `manager`, which only the server's own Manager
-/// launch writes (`FreshSpawnHost`, through `TaskLaunchOrigin`); `None` for
+/// What [`session_scope`] reads of a session: its own tenant and team, and
+/// whether it is one of the Manager's.
+pub(crate) struct SessionScope {
+    pub scope: ManagerSession,
+    /// The session's execution contract names the Manager as its launch
+    /// caller.
+    pub manager: bool,
+}
+
+/// The Manager scope of session `session_id` ([`session_scope`]), `Some`
+/// only for a session of the Manager.
+pub(crate) async fn manager_session(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Option<ManagerSession>, ServerError> {
+    Ok(session_scope(state, session_id)
+        .await?
+        .filter(|session| session.manager)
+        .map(|session| session.scope))
+}
+
+/// The scope of session `session_id`: its tenant and team, and whether it
+/// is the Manager's. It is the Manager's when its execution contract's
+/// caller kind is `manager`, which only the server's own Manager launch
+/// writes (`FreshSpawnHost`, through `TaskLaunchOrigin`); it is not for
 /// every other session, including a worker whose task carries the
 /// `ah.manager.role` label (any task launch can set a label) and a session
 /// with no contract. Operator decision 2026-11-26 (option 1 of
 /// `issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org`).
+/// `None` for a hosted session with no organization, which is nobody's to
+/// act for.
 ///
 /// The tenant and team are the session's own, read from its row (the
 /// tenant-global read of the background login on a hosted hub, since the
 /// token names no tenant); the contract is then read under that tenant, as
 /// the execution-contract route reads it.
-pub(crate) async fn manager_session(
+pub(crate) async fn session_scope(
     state: &AppState,
     session_id: &str,
-) -> Result<Option<ManagerSession>, ServerError> {
+) -> Result<Option<SessionScope>, ServerError> {
     use ah_local_db::SessionStore as DbSessionStore;
     let internal = |what: &str, error: &dyn std::fmt::Display| {
         ServerError::Internal(format!("{what} of session {session_id}: {error}"))
@@ -2267,14 +2318,20 @@ pub(crate) async fn manager_session(
         contract.stored.caller_kind
             == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
     });
-    Ok(launched_by_manager.then_some(ManagerSession { tenant, team }))
+    Ok(Some(SessionScope {
+        scope: ManagerSession { tenant, team },
+        manager: launched_by_manager,
+    }))
 }
 
 /// Admit a session capability token of a live session to a Manager route
 /// ([`is_session_manager_route`]), on a single-user daemon and on a
-/// multi-tenant hub. No data source is required, but the session must be the
-/// Manager's ([`manager_session`]): every other session is refused with `403`
-/// on every one of these routes, whatever its labels say.
+/// multi-tenant hub. No data source is required. A session of the Manager
+/// ([`session_scope`]) is admitted on every one of these routes; any other
+/// session only on the routes it asks the Manager on
+/// ([`is_session_ask_route`], `ah manager ask`), where the handlers keep it
+/// to its own conversations, and is refused with `403` on the rest, whatever
+/// its labels say.
 ///
 /// On a multi-tenant hub the request then acts for the session's own tenant
 /// and team, with a principal that has no user and no organization role (the
@@ -2295,6 +2352,7 @@ async fn authorize_session_manager_route(
     // Decided before the first await: a request body is not `Sync`, so the
     // request cannot be borrowed across one.
     let refuse_ledger = multi_tenant && is_areq_ledger_read_route(req.method(), path);
+    let asks = is_session_ask_route(req.method(), path);
     let admitted = async {
         let principal = authorize_session_token(state, token, &[], true).await?;
         let DataPrincipal::AgentSession { session_id, .. } = &principal else {
@@ -2302,11 +2360,15 @@ async fn authorize_session_manager_route(
                 "a Manager route takes a session capability token".to_string(),
             ));
         };
-        let Some(manager) = manager_session(state, session_id).await? else {
-            return Err(ServerError::Forbidden(format!(
-                "session {session_id} is not a session of the workspace's Manager; only the \
-                 Manager and the operator take part in Manager conversations"
-            )));
+        let manager = match session_scope(state, session_id).await? {
+            Some(session) if session.manager || asks => session.scope,
+            _ => {
+                return Err(ServerError::Forbidden(format!(
+                    "session {session_id} is not a session of the workspace's Manager; another \
+                     session only asks the Manager (`ah manager ask`): it may start a \
+                     conversation and read and add to the ones it asked"
+                )));
+            }
         };
         if refuse_ledger {
             return Err(ServerError::Forbidden(
@@ -3014,6 +3076,7 @@ mod tests {
             (Method::GET, "/api/v1/manager/conversations/conv_1"),
             (Method::GET, "/api/v1/manager/conversations/conv_1/turns"),
             (Method::POST, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1/events"),
             (Method::POST, "/api/v1/manager/conversations/conv_1/settle"),
             (Method::POST, "/api/v1/manager/conversations/conv_1/reopen"),
         ];
@@ -3042,6 +3105,41 @@ mod tests {
         }
     }
     use super::*;
+
+    /// An asking session (`ah manager ask`) reaches the routes it asks on:
+    /// starting a conversation, reading one, its turns and its events, and
+    /// adding a turn. Each is a Manager route, so the session listener admits
+    /// it; listing, settling, reopening and the ledger are not among them.
+    #[test]
+    fn the_ask_routes_are_the_conversation_routes_a_question_needs() {
+        let asks = [
+            (Method::POST, "/api/v1/manager/conversations"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1/events"),
+        ];
+        for (method, path) in asks {
+            assert!(is_session_ask_route(&method, path), "{method} {path}");
+            assert!(is_session_manager_route(&method, path), "{method} {path}");
+            assert!(session_token_route(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::GET, "/api/v1/manager/conversations"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/settle"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/reopen"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/read"),
+            (Method::PATCH, "/api/v1/manager/conversations/conv_1"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/events"),
+            (Method::GET, "/api/v1/manager/conversations//turns"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1/feedback"),
+            (Method::GET, "/api/v1/manager/conversationsx"),
+            (Method::GET, "/api/v1/areqs"),
+        ] {
+            assert!(!is_session_ask_route(&method, path), "{method} {path}");
+        }
+    }
 
     /// The routes a multi-tenant hub refuses to a session token (FM25) are the
     /// four ledger reads, all of them Manager routes, and no conversation route.
