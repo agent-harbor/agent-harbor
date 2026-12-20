@@ -1316,8 +1316,7 @@ kept in order with the request (`GET /api/v1/tasks/{tid}/feedback/{fid}/comments
 directory's `comments.jsonl`, one comment per line, for clients that read the
 directory. A comment's `revision` is the revision the person was looking at.
 
-_Approved 2026-12-17 by ZK (manager ask and the Secretary)_ (☐ pending: the author's
-name). A comment posted with a Manager's token is recorded with author `manager`: the
+☐ PROPOSED (not yet approved): the Manager's comments on a feedback request. A comment posted with a Manager's token is recorded with author `manager`: the
 Manager asking the asker to refine the request before it presents it
 ([Manager-Agent.md → Enhancing a question before it is presented](Manager-Agent.md#enhancing-a-question-before-it-is-presented)).
 It is delivered as a person's comment is, framed as the Manager's words, not the

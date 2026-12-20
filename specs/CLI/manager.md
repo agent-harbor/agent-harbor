@@ -316,9 +316,9 @@ blocking, the question forms `<TEXT>` and `-`, `--thread`, `--wait`, `--timeout`
 output, exit status 3 on a timeout, the rules for a question asked inside a
 session, and which Manager answers (the hub's). _Approved 2026-12-18 by ZK (manager ask
 and the Secretary)_: `--file`, `--mandate`, `--title`, `--asker`, `--hub`, `--json`, the
-names `--agent` takes and its refusals, and the other exit statuses. ☐ Pending: the
-mandate value `enhance` (the operator's rework of 2026-12-18), and how a question
-crosses from a session's daemon to the hub (below). Not built. Behaviour:
+names `--agent` takes and its refusals, and the other exit statuses. The mandate value
+`enhance`: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending: how a question crosses from a session's daemon to the hub
+(below). Not built. Behaviour:
 [Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)
 (FM-AREQ57).
 
@@ -511,8 +511,7 @@ ah agent conversation current
 
 ### ah agent bundle
 
-_Approved 2026-12-18 by ZK (manager ask and the Secretary)_ (☐ pending: the command's
-name). Not built. The Manager's tool for
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ Not built. The Manager's tool for
 [enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented)
 (FM-AREQ58, FM-AREQ59). Manager-only.
 

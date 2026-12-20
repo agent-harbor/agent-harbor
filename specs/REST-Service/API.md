@@ -3593,7 +3593,7 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   The record goes with the item: a session's next wait is a new item, with
   none.
 - `enhancement` (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending:
-  the field's name, and when it is present (the operator's rework of 2026-12-18);
+  when it is present (the operator's rework of 2026-12-18);
   [Manager-Agent.md → Enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented)):
   the Manager's enhancement of the question, present once a Manager fork started to
   enhance it before presenting it, with the fields `state` (`studying`, `refining` or
@@ -3607,8 +3607,8 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   the notification is sent or for an item that is not held. While `state` is `studying`
   or `refining`, a client shows the "Manager preparing" indicator and labels `bundle`
   partial (_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ for the
-  indicator, the partial bundle and the urgency-scaled hold; ☐ pending: the indicator's
-  label). The record goes with the item, as `managerDisposition` does.
+  indicator, the partial bundle and the urgency-scaled hold; the indicator's label:
+  _Approved 2026-12-18 by ZK (manager ask and the Secretary)._). The record goes with the item, as `managerDisposition` does.
 - `lastMessage` (2026-12-04, the inbox page's ended-turn card in
   WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
   agent's last message of the turn (its thinking left out), kept to 2000
@@ -3931,7 +3931,7 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
 
 #### Attach the Manager's bundle to an item
 
-_Approved 2026-12-18 by ZK (manager ask and the Secretary)_ (☐ pending: the route's name)
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)._
 ([Manager-Agent.md → Enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented);
 `ah agent bundle`).
 
@@ -8472,7 +8472,7 @@ answer with no warning has no `warnings` field.
 ###### `GET /api/v1/manager/conversations`
 
 Query: `state=active|settled|hidden|all` (default: what the tree shows =
-active + settled that are not yet hidden). ☐ Proposed (2026-12-17), approval pending:
+active + settled that are not yet hidden). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
 `agent=<name>` lists that journal-mode agent's conversations (default `manager`),
 `origin=agent` lists `agent` conversations, which are left out otherwise, and `askedBy=<sessionId>` lists the conversations that
 session asked. `200`:
@@ -8496,7 +8496,7 @@ first message becomes a `manager` turn. `201` `Conversation` (=
 
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)_ (`ah manager ask`,
 FM-AREQ57), except the points marked ☐ pending. The body also takes
-`"agent"?: string`, `"mandate"?: "answer"|"enhance"` (default `answer`; ☐ pending: the value `enhance`) and
+`"agent"?: string`, `"mandate"?: "answer"|"enhance"` (default `answer`; the value `enhance`: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._) and
 `"asker"?: string` (_approved 2026-12-18 by ZK (manager ask and the Secretary)_).
 
 - **Which agent** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). `agent` (default `manager`) names the journal-mode agent
@@ -8516,8 +8516,8 @@ FM-AREQ57), except the points marked ☐ pending. The body also takes
 - **A user relays an agent's question** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). With a user credential, `asker` sets
   `origin: "agent"` and `askedBy.label`, and the message is an `agent` turn.
   `asker` with a session token is `400`.
-- ☐ Pending: a Manager's token may not create an `agent` conversation (`403`, `asker`
-  or not).
+- _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ A Manager's token may not create an `agent` conversation (`403`,
+  `asker` or not).
 - **Forwarded to the hub.** _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
   The hub's Manager answers the questions of the sessions on every executor of the hub,
   a hub it cannot reach is `502` (`hub_unreachable`, CLI exit 5), and a session the hub

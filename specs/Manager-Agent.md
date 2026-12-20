@@ -3442,9 +3442,9 @@ and the WebUI and TUI list the active conversations at the top of the left tree
 
 **The turn router.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ One function of
 the server decides where every operator turn goes. Every entry point calls it:
-the REST turn route, the ACP facade and the TUI. ☐ Pending (the operator's direction of
-2026-12-18): `ah manager ask` is a client of the REST turn route, and an asking agent's turn goes through the router as an operator
-turn does
+the REST turn route, the ACP facade and the TUI. _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+`ah manager ask` is a client of the REST turn route, and an asking agent's turn goes
+through the router as an operator turn does
 ([Questions from the command line](#questions-from-the-command-line-ah-manager-ask)).
 
 - **Within the window.** Inside `conversation-stickiness-secs` of the
@@ -3481,8 +3481,7 @@ _Serves: `FM-AREQ57`._ _Approved 2026-12-17 by ZK (manager ask and the Secretary
 the points marked ☐ pending; not built. Syntax:
 [CLI/manager.md → ah manager ask](CLI/manager.md#ah-manager-ask).
 
-- **One more entry point into the same routing** (☐ pending: this statement of the
-  routing, the operator's direction of 2026-12-18). Every way a message reaches the
+- **One more entry point into the same routing** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). Every way a message reaches the
   Manager or another journal-mode agent resolves who sends it and then calls the same
   conversation routes and the same [turn router](#the-turn-router): the WebUI and TUI
   with the user's credential, the ACP facade, an external channel binding (which
@@ -3524,7 +3523,7 @@ the points marked ☐ pending; not built. Syntax:
   the operator can close, it names the gap in the specs' vocabulary and tells the asker
   to raise a feedback request ([Agent-Feedback.md](Agent-Feedback.md)), which then
   follows the answering timeline.
-- **Mandate** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending: the value's name `enhance`).
+- **Mandate** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._).
   A conversation is created with the mandate `answer` (default) or `enhance`, fixed for
   its life. In an `enhance` thread each Manager turn carries a
   [decision bundle](#the-decision-bundle) and no answer: the Manager
@@ -4192,8 +4191,8 @@ stay with `ah agent notifications`.
 _Serves: `FM-AREQ58`, `FM-AREQ59`._ Not built. _Approved 2026-12-17 by ZK (manager ask and
 the Secretary)_: what one enhancement does, the negotiation with the asker, the decision
 bundle, the urgency-scaled hold, the indicator, opening and answering an item at any
-time. ☐ Pending (the operator's rework of 2026-12-18): when the Manager enhances, what
-ends the hold, and the names marked below.
+time. What ends the hold and the names below: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending (the operator's rework of
+2026-12-18): when the Manager enhances.
 
 **A step of the Manager's evaluation.** Before the Manager presents a question to the
 operator, it **enhances** it: it makes the question well-formed and attaches a
@@ -4259,7 +4258,7 @@ the three layouts at one width: the question asks the operator to choose between
 - **Listed at once, marked as being prepared.** The item is listed from the moment it
   enters. While its enhancement state is `studying` or `refining`, every surface that
   lists or opens it (the WebUI and TUI inbox, the session's page, `ah inbox`) shows a
-  "Manager preparing" indicator beside it (☐ pending: the label).
+  "Manager preparing" indicator beside it (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._).
 - **Open while prepared.** The operator may open the item at any time. It shows the
   bundle so far, labelled partial, with the requests sent to the asker.
 - **Answer at any time.** The operator may answer the item while the Manager prepares
@@ -4272,12 +4271,13 @@ the three layouts at one width: the question asks the operator to choose between
   draft, reframe or pass-on); the Manager answers it, and the item leaves the inbox
   without a notification, as an auto-answered item does; the hold for the item's
   effective priority passes, and the item is presented as it is, with the partial
-  bundle. A `refine` verdict keeps the hold (☐ pending: what ends the hold). The effective
+  bundle. A `refine` verdict keeps the hold (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). The effective
   priority is the one the inbox orders by: the session's level raised by a boost,
   including the asker's
   ([Inbox-Prioritization.md → Order](Inbox-Prioritization.md#order), rule 1;
-  `effectivePriority` on the item). `manager.notification-hold` (default `15m`; ☐ pending:
-  the name) sets the `normal` hold, and the others scale from it:
+  `effectivePriority` on the item). `manager.notification-hold` (default `15m`; the
+  name: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._) sets the `normal` hold, and the others scale from it
+  (☐ PROPOSED (not yet approved): the `high` hold as a third of it and the `low` hold as twice it):
 
   | Effective priority | Hold                                   | With the default |
   | ------------------ | -------------------------------------- | ---------------- |
@@ -4319,8 +4319,7 @@ for the Manager's own workspace (each Manager serves one workspace, § The evalu
 scheduler, "One Manager per workspace"; _Approved 2026-12-18 by ZK (manager
 ask and the Secretary)._).
 
-**Tools** (FM-AREQ49; _Approved 2026-12-18 by ZK (manager ask and the Secretary)_; ☐
-pending: the names): `ah agent bundle <ITEM> --file <BUNDLE>` attaches the bundle to an
+**Tools** (FM-AREQ49; _Approved 2026-12-18 by ZK (manager ask and the Secretary)._): `ah agent bundle <ITEM> --file <BUNDLE>` attaches the bundle to an
 item and, with `refine`, comments the requests on its feedback request;
 `ah agent conversation reply --bundle-file <BUNDLE>` answers a turn of an `enhance`
 thread ([CLI/manager.md → ah agent bundle](CLI/manager.md#ah-agent-bundle)). The
