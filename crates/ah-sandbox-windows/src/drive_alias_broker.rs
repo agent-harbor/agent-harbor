@@ -595,11 +595,18 @@ mod native {
 
     fn create_generation(name: &str) -> Result<Generation, String> {
         let name_w = wide(name);
-        // SAFETY: a pagefile-backed section of 8 bytes, named `name`.
+        // An explicit descriptor, as the broker's pipe has, so the shim in a
+        // sandboxed workload opens the section whatever this process's
+        // default DACL denies.
+        let security = ah_ipc::UserAndSystemDescriptor::new()
+            .map_err(|e| format!("alias broker: section descriptor: {e}"))?;
+        let security_attributes = security.attributes();
+        // SAFETY: a pagefile-backed section of 8 bytes, named `name`;
+        // `security_attributes` names a descriptor that outlives the call.
         let section = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                std::ptr::null(),
+                &security_attributes,
                 PAGE_READWRITE,
                 0,
                 8,
@@ -638,8 +645,13 @@ mod native {
             // under this (random) name.
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
-        // SAFETY: `name_w` is NUL-terminated; default security (the
-        // launcher's user, SYSTEM, administrators).
+        // An explicit descriptor (SYSTEM and the launcher's user), never this process's default DACL, which the Windows state
+        // hiding narrows.
+        let security = ah_ipc::UserAndSystemDescriptor::new()
+            .map_err(|e| format!("alias broker: pipe descriptor: {e}"))?;
+        let security_attributes = security.attributes();
+        // SAFETY: `name_w` is NUL-terminated; `security_attributes` names a
+        // descriptor that outlives the call.
         let pipe = unsafe {
             CreateNamedPipeW(
                 name_w.as_ptr(),
@@ -649,7 +661,7 @@ mod native {
                 4096,
                 4096,
                 0,
-                std::ptr::null(),
+                &security_attributes,
             )
         };
         if pipe == INVALID_HANDLE_VALUE {

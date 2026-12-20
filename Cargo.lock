@@ -4926,6 +4926,7 @@ name = "ah-sandbox-windows"
 version = "0.6.29"
 dependencies = [
  "ah-domain-types",
+ "ah-ipc",
  "ah-proc-contain",
  "ah-sandbox",
  "ah-sandbox-supervisor-proto",

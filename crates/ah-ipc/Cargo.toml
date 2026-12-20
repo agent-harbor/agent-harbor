@@ -30,4 +30,6 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_Threading",
   # required by CreateEventW's SECURITY_ATTRIBUTES arg
   "Win32_Security",
+  # the pipe's explicit descriptor (ConvertStringSecurityDescriptorToSecurityDescriptorW)
+  "Win32_Security_Authorization",
 ] }
