@@ -1,10 +1,10 @@
 ---
 title: Halt Discovery
 status: Draft
-last_updated: 2026-10-23
+last_updated: 2026-12-18
 ---
 
-<!-- cspell:words humantime -->
+<!-- cspell:words humantime promt -->
 
 # Halt Discovery
 
@@ -22,7 +22,8 @@ This spec adds four things:
    end its turn with "Selected model is at capacity".
 2. A detector that does not care _why_ a session halted. It notices that the
    proxy has seen no LLM request from a session for a configured time. Every
-   halt, whatever its cause, eventually looks like this.
+   halt, whatever its cause, eventually looks like this. It is on by default
+   and notifies.
 3. An opt-in investigation step: when the detector fires, Agent Harbor starts
    a separate agent session that works out why the stalled session stopped,
    and files a bug report when the cause is a halting mechanism we have no
@@ -91,6 +92,28 @@ fresh proxy budget of about 4.5 minutes, so one turn can be held for about
 90 minutes), the operator answered: 'Configurable, 60m default. We also
 need to measure this for each codex version in the future. You should
 become part of the capability model'.
+
+### HD-AREQ8: The silence detector is on by default, and notifies
+
+(operator, 2026-12-07) Asked "Make it on by default?", the operator
+answered: "On by default, notify". (On 2026-12-02 they had said the detector
+"deserves to be turned on".)
+
+Why: a halt nobody opted in to watching is the halt nobody learns about.
+Observed as: a session launched with no `[anti_halting.proxy_silence]`
+configuration is watched and its silences are notified, not investigated.
+
+### HD-AREQ9: The investigator is given a configurable prompt file
+
+(operator, 2026-12-07) Asked to turn the investigator on and where it should
+file, the operator answered: "The investigator should be given a
+configurable prompt file. In my own fleet (managed by my dotfiles, we should
+set a promt that files the issues in the agent-harbor repo)".
+
+Why: where and how a fleet files its halts is the fleet owner's policy, not
+Agent Harbor's. Observed as: the text of the configured file reaches the
+investigating session's task; a file that cannot be read is reported and no
+investigation starts.
 
 ## Agent-proposed additions (pending operator confirmation)
 
@@ -919,11 +942,16 @@ unattended session.
 
 ```toml
 [anti_halting.proxy_silence]
-enabled = false            # opt-in
+enabled = true             # HD-AREQ8: on by default
 threshold = "10m"          # humantime; a bare number is refused
-on_silence = "notify"      # "notify" | "investigate"
+on_silence = "notify"      # HD-AREQ8: "notify" | "investigate"
 unattended_only = true     # suppress turn_ended and awaiting_first_request in attended sessions
 ```
+
+The detector watches every session whose LLM traffic goes through the proxy
+unless `enabled = false` turns it off (HD-AREQ8). `on_silence` stays
+`notify` by default: an investigation launches an agent session and is
+asked for explicitly (HD-AREQ3).
 
 ### What happens on silence
 
@@ -954,6 +982,7 @@ max_concurrent = 1            # per stalled session, like `cooldown`
 cooldown = "1h"               # per stalled session
 time_budget = "30m"
 issue_repository = ""         # where bug reports are filed; empty files none
+prompt_file = ""              # HD-AREQ9: the operator's instructions; empty adds none
 ```
 
 The table is read by the **recorder**, which owns the launch, and is passed to
@@ -1000,6 +1029,42 @@ repository to write into. A leading `~` is expanded, and a value that is not
 absolute after expansion is refused rather than resolved against the
 investigation's scratch directory: the task names the same path the sandbox
 opened for writing, or it names none.
+
+#### The operator's prompt file
+
+`prompt_file` (HD-AREQ9) names a file whose text is added to the
+investigation's task, after everything Agent Harbor writes there, under a
+heading that names it the operator's instructions. It is where a fleet says
+how its halts are filed: which repository and branch, how to search, whether
+to commit and push. It **adds to** the task rather than replacing it: the
+evidence paths, the read-only boundary and the verdict command are what make
+the verdict usable, and the task says that the operator's instructions do
+not lift them. Nor can the file widen the sandbox: the writable set is still
+the scratch directory and `issue_repository`, so a prompt that files issues
+needs `issue_repository` set to the same checkout.
+
+The path is tilde-expanded and must be absolute after expansion. The file
+must be a regular file of UTF-8 text with no NUL byte (the task travels as
+a command-line argument), not empty or only whitespace, and at most 32 KiB.
+It is read twice, with the same rules:
+
+- **By the launcher, at launch**, when the session would be investigated
+  (`[anti_halting] enabled`, `[anti_halting.proxy_silence] enabled` and
+  `on_silence = "investigate"`, after the floor). A file that fails any rule
+  is reported, naming the key and why, and the session's silences are only
+  notified: the proxy is told `notify` and the recorder is given no
+  investigator. On the unattended path, where `ah agent record` runs
+  `ah agent start` as its child, the child's launcher decides the proxy's
+  flags and `ah agent record` resolves the recorder's investigator itself,
+  through the same floors and the same check. A typo in the path costs the investigation, visibly, rather
+  than launching one that does not say what the operator meant it to.
+- **By the recorder, for each investigation**, so an edited file reaches
+  sessions that are already running. A file that fails a rule then is
+  reported the same way and that incident is not investigated; it stays the
+  notified incident it already is.
+
+`prompt_file` is read from trusted scopes only, by the subsection rule above:
+what it says is what an agent with a writable carve-out is told to do.
 
 ### What it can see
 
@@ -1187,7 +1252,8 @@ existing issue first, cite the evidence (AHR excerpts, the screen snapshot,
 the traffic around the last exchange), and propose a catalogue entry. If an
 open issue already describes the mechanism, it appends this occurrence there
 instead. A `known:` verdict whose detector failed to fire is filed as a defect
-against that detector, not as a new mechanism.
+against that detector, not as a new mechanism. The operator's prompt file
+(§ "The operator's prompt file") adds the fleet's own filing rules to these.
 
 ### Halt mechanism catalogue
 
@@ -1410,5 +1476,14 @@ record` supervises Codex directly — the `rewriting` and
   - One gated end-to-end run uses a real agent as the investigator. It
     investigates a synthetic halt that is not in the catalogue and must file
     one issue.
+  - The **prompt file** is proved at both readers: its text reaches the
+    task after the verdict instructions, and a missing, relative, non-UTF-8,
+    empty or oversized file is refused with the key named. At launch, such a
+    file sends `notify` to the proxy and no investigator to the recorder,
+    while a readable one sends `investigate`; a repository's `prompt_file`
+    is not read.
+- **Defaults**: a launch with no `[anti_halting.proxy_silence]`
+  configuration passes the proxy the detector's flags with `notify`
+  (HD-AREQ8), and `enabled = false` passes none.
 - **Capture**: bodies round-trip through the AHR file, secrets are absent, the
   size cap records its notice, and a third-party-grant session is refused.

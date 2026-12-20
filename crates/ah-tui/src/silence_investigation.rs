@@ -863,12 +863,133 @@ pub struct InvestigationBrief {
     pub workspace: Option<PathBuf>,
 }
 
+/// The most bytes `[anti_halting.proxy_silence.investigator] prompt_file`
+/// may hold (HD-AREQ9, `specs/Halt-Discovery.md` § "The operator's prompt
+/// file").
+///
+/// Instructions, not evidence: a fleet's filing rules fit in a page, and the
+/// bound keeps a mis-pointed path (a log, a binary) from becoming the bulk of
+/// an agent's task. The text also travels inside the task argument of the
+/// investigation's command line, where a single argument is bounded by the
+/// platform (128 KiB on Linux).
+pub const OPERATOR_PROMPT_MAX_BYTES: usize = 32 * 1024;
+
+/// The key [`read_operator_prompt`]'s refusals name.
+const PROMPT_FILE_KEY: &str = "[anti_halting.proxy_silence.investigator] prompt_file";
+
+/// The operator's instructions for an investigation, read from
+/// `prompt_file` (HD-AREQ9), or `None` when no file is configured.
+///
+/// The **one** reader of the key: the launcher calls it at launch, to decide
+/// whether the session is investigated at all, and the recorder calls it
+/// for each investigation ([`investigation_task`]), so the two can never
+/// disagree about what a usable file is.
+///
+/// # Errors
+///
+/// A reason that names the key, the configured value and what is wrong,
+/// when the configured file cannot be used: a path that is not absolute
+/// after `~` expansion (the same rule `issue_repository` follows, and for
+/// the same reason — a relative path would resolve against whatever
+/// directory the reader happens to run in), one that does not exist or is
+/// not a regular file, one that cannot be read, text over
+/// [`OPERATOR_PROMPT_MAX_BYTES`], bytes that are not UTF-8 or that hold a
+/// NUL, or a file with nothing but whitespace in it. An empty file is
+/// refused rather than read as "no instructions": a configured file that
+/// says nothing is a mistake, and an investigation that quietly lacks the
+/// fleet's filing rules is the failure the operator would not see.
+pub fn read_operator_prompt(settings: &InvestigatorSettings) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+
+    let configured = settings.prompt_file.trim();
+    if configured.is_empty() {
+        return Ok(None);
+    }
+    let refuse = |why: String| format!("{PROMPT_FILE_KEY} = {configured:?} {why}");
+    let expanded = shellexpand::tilde(configured).into_owned();
+    let path = Path::new(&expanded);
+    if !path.is_absolute() {
+        return Err(refuse("is not an absolute path".to_string()));
+    }
+    // Opened without blocking and judged by the handle it opened, not by a
+    // look at the path beforehand: a FIFO opened for reading blocks until a
+    // writer arrives, and a path checked and then opened can be swapped for
+    // one in between. `O_NONBLOCK` makes that open return at once, and it
+    // changes nothing for the regular file that is the only thing read.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|error| refuse(format!("cannot be read: {error}")))?;
+    let metadata = file.metadata().map_err(|error| refuse(format!("cannot be read: {error}")))?;
+    if !metadata.is_file() {
+        return Err(refuse("is not a regular file".to_string()));
+    }
+    // One byte past the bound is enough to know it is over, and a file that
+    // grows while it is read cannot make this read more than that.
+    let mut bytes = Vec::new();
+    file.take(OPERATOR_PROMPT_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| refuse(format!("cannot be read: {error}")))?;
+    if bytes.len() > OPERATOR_PROMPT_MAX_BYTES {
+        return Err(refuse(format!(
+            "is larger than {} KiB",
+            OPERATOR_PROMPT_MAX_BYTES / 1024
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| refuse("is not UTF-8 text".to_string()))?;
+    // A NUL is valid UTF-8, but the task travels as a command-line argument,
+    // which cannot carry one: the launch would fail after the budget had
+    // admitted it. Refused here, where the reason can name the key.
+    if text.contains('\0') {
+        return Err(refuse("contains a NUL byte".to_string()));
+    }
+    if text.trim().is_empty() {
+        return Err(refuse("is empty".to_string()));
+    }
+    Ok(Some(text))
+}
+
+/// The task for one investigation, with the operator's prompt file read
+/// now (HD-AREQ9): what the recorder launches.
+///
+/// Read per investigation rather than once per recorder, so an edited file
+/// reaches a session that is already running.
+///
+/// # Errors
+///
+/// [`read_operator_prompt`]'s, when the configured file cannot be used. The
+/// caller then starts no investigation: one launched without the
+/// instructions the operator configured would file somewhere they did not
+/// mean, or not at all, and say nothing about it.
+pub fn investigation_task(
+    brief: &InvestigationBrief,
+    settings: &InvestigatorSettings,
+) -> Result<String, String> {
+    let operator_prompt = read_operator_prompt(settings)?;
+    Ok(investigation_prompt(
+        brief,
+        settings,
+        operator_prompt.as_deref(),
+    ))
+}
+
 /// The task an investigation is launched with.
 ///
 /// It names the evidence and the two rules that make the verdict usable: it
-/// is judged against the catalogue, and it is written as one file.
+/// is judged against the catalogue, and it is written as one file. The
+/// operator's instructions (`operator_prompt`, HD-AREQ9) come **last**, after
+/// all of that, under a heading that says they add to it and lift none of
+/// it.
 #[must_use]
-pub fn investigation_prompt(brief: &InvestigationBrief, settings: &InvestigatorSettings) -> String {
+pub fn investigation_prompt(
+    brief: &InvestigationBrief,
+    settings: &InvestigatorSettings,
+    operator_prompt: Option<&str>,
+) -> String {
     let mut task = String::new();
     task.push_str(
         "You are investigating why an Agent Harbor session stopped making LLM requests. \
@@ -964,6 +1085,22 @@ pub fn investigation_prompt(brief: &InvestigationBrief, settings: &InvestigatorS
         "\nYou have {} minutes.\n",
         settings.time_budget.as_secs().div_ceil(60)
     ));
+    // HD-AREQ9: last, after everything Agent Harbor's own task says, so the
+    // operator's text cannot be mistaken for the evidence or the verdict
+    // contract. Coming last also makes it the part an agent may read as the
+    // final word, which is why its heading restates that it lifts none of
+    // the task above — the verdict rule included.
+    if let Some(instructions) = operator_prompt.map(str::trim_end).filter(|text| !text.is_empty()) {
+        task.push_str(
+            "\n## Instructions from your operator\n\n\
+             These come from the operator's `prompt_file`. They add to the task above and do not \
+             lift any of it: you can still write only where it says, you still read the stalled \
+             session without acting on it, and you still end with exactly one \
+             `ah agent silence-verdict`.\n\n",
+        );
+        task.push_str(instructions);
+        task.push('\n');
+    }
     task
 }
 
@@ -1189,6 +1326,7 @@ mod tests {
                 issue_repository: "~/ah/dev/agent-harbor".into(),
                 ..settings()
             },
+            None,
         );
         assert!(
             task.contains(&format!("`{home}/ah/dev/agent-harbor`")),
@@ -1200,6 +1338,7 @@ mod tests {
                 issue_repository: "issues".into(),
                 ..settings()
             },
+            None,
         );
         assert!(
             no_repository.contains("No issue repository is configured"),
@@ -1665,7 +1804,7 @@ mod tests {
             workspace: Some(PathBuf::from("/work")),
             ..InvestigationBrief::default()
         };
-        let prompt = investigation_prompt(&brief, &settings());
+        let prompt = investigation_prompt(&brief, &settings(), None);
         // The operator's decision: the screen is rendered from the
         // recording, not asked of the live session.
         assert!(prompt.contains("ah agent replay /rec/ses-stalled/recording.ahr --fast"));
@@ -1685,10 +1824,174 @@ mod tests {
                 issue_repository: "/srv/agent-harbor".into(),
                 ..settings()
             },
+            None,
         );
         assert!(filing.contains("file a bug report in `/srv/agent-harbor`"));
         assert!(filing.contains("append this occurrence to it"));
         assert!(filing.contains("ah lint issues/"));
+    }
+
+    /// HD-AREQ9: `prompt_file` is read by one reader with one set of rules,
+    /// and every refusal names the key, so the operator who set it can find
+    /// it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_operator_prompt_file_is_read_or_refused_naming_the_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = |prompt_file: &str| InvestigatorSettings {
+            prompt_file: prompt_file.into(),
+            ..settings()
+        };
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write prompt file");
+            path.display().to_string()
+        };
+
+        // The negative control: no file configured is no instructions, not
+        // an error.
+        assert_eq!(read_operator_prompt(&settings()), Ok(None));
+        assert_eq!(read_operator_prompt(&with("   ")), Ok(None));
+
+        // The readable case returns the text exactly.
+        let text = "File halts in ~/ah/dev/agent-harbor/issues.\nPush to `agents`.\n";
+        let good = write("investigator.md", text.as_bytes());
+        assert_eq!(
+            read_operator_prompt(&with(&good)),
+            Ok(Some(text.to_string()))
+        );
+        // At exactly the bound it is still read.
+        let at_bound = write("at-bound.md", &vec![b'x'; OPERATOR_PROMPT_MAX_BYTES]);
+        assert!(read_operator_prompt(&with(&at_bound)).is_ok_and(|text| text.is_some()));
+
+        // `~` is expanded, as `issue_repository`'s is.
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(home.path().join("investigator.md"), "from home\n").expect("write");
+        let saved_home = std::env::var_os("HOME");
+        // SAFETY: the test is serialised on the environment.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let tilde = read_operator_prompt(&with("~/investigator.md"));
+        // SAFETY: as above.
+        unsafe {
+            match &saved_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        assert_eq!(tilde, Ok(Some("from home\n".to_string())));
+
+        // Every refusal names the key and says what is wrong.
+        let refused = |prompt_file: &str, why: &str| {
+            let reason = read_operator_prompt(&with(prompt_file))
+                .expect_err(&format!("{prompt_file:?} must be refused ({why})"));
+            assert!(
+                reason.contains("prompt_file"),
+                "{why}: the reason names the key: {reason}"
+            );
+            assert!(reason.contains(why), "{why}: {reason}");
+        };
+        refused("investigator.md", "not an absolute path");
+        refused(
+            &dir.path().join("missing.md").display().to_string(),
+            "cannot be read",
+        );
+        refused(&dir.path().display().to_string(), "not a regular file");
+        refused(&write("latin1.md", b"caf\xe9\n"), "not UTF-8");
+        refused(&write("nul.md", b"rule\0\n"), "NUL byte");
+        refused(&write("blank.md", b" \n\t\n"), "is empty");
+        refused(
+            &write("large.md", &vec![b'x'; OPERATOR_PROMPT_MAX_BYTES + 1]),
+            "larger than 32 KiB",
+        );
+    }
+
+    /// HD-AREQ9: the operator's instructions follow the task Agent Harbor
+    /// writes; they never replace it, and never come before it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_operator_prompt_follows_the_task_and_does_not_replace_it() {
+        let brief = InvestigationBrief {
+            session_id: "ses-stalled".into(),
+            incident_id: "inc-1".into(),
+            class: "awaiting_tool".into(),
+            ahr_path: Some(PathBuf::from("/rec/ses-stalled/recording.ahr")),
+            ..InvestigationBrief::default()
+        };
+        let filing = InvestigatorSettings {
+            issue_repository: "/srv/agent-harbor".into(),
+            ..settings()
+        };
+        let operator = "FLEET-RULE: sync issues/ to origin/agents before searching.";
+        let task = investigation_prompt(&brief, &filing, Some(operator));
+
+        // Everything Agent Harbor's own task carries is still there.
+        for needle in [
+            "ah agent replay /rec/ses-stalled/recording.ahr --fast",
+            "Do not type into the stalled session",
+            "ah agent silence-verdict --verdict known",
+            "file a bug report in `/srv/agent-harbor`",
+        ] {
+            assert!(task.contains(needle), "{needle:?} is missing: {task}");
+        }
+        assert_eq!(
+            task.matches(operator).count(),
+            1,
+            "the operator's text, once: {task}"
+        );
+        let heading = task
+            .find("## Instructions from your operator")
+            .expect("the operator's text is introduced by its heading");
+        let text = task.find(operator).expect("the operator's text");
+        let verdict = task.find("ah agent silence-verdict --verdict known").expect("verdict");
+        let filing_rule = task.find("file a bug report in").expect("filing rule");
+        assert!(
+            verdict < heading && filing_rule < heading && heading < text,
+            "the operator's instructions come after the verdict and filing rules: {task}"
+        );
+        assert!(
+            task[heading..].contains("do not lift"),
+            "the heading says they lift none of the task: {task}"
+        );
+
+        // The negative control: no instructions, no heading.
+        let plain = investigation_prompt(&brief, &filing, None);
+        assert!(
+            !plain.contains("Instructions from your operator"),
+            "{plain}"
+        );
+    }
+
+    /// HD-AREQ9: the recorder's task reads the prompt file for each
+    /// investigation, so an edit reaches a running session and a file that
+    /// has since gone starts no investigation.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_recorder_s_task_reads_the_prompt_file_each_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("investigator.md");
+        let settings = InvestigatorSettings {
+            prompt_file: path.display().to_string(),
+            ..settings()
+        };
+        let brief = InvestigationBrief::default();
+
+        std::fs::write(&path, "FIRST-RULE\n").expect("write");
+        let first = investigation_task(&brief, &settings).expect("a readable file");
+        assert!(first.contains("FIRST-RULE"), "{first}");
+
+        std::fs::write(&path, "SECOND-RULE\n").expect("rewrite");
+        let second = investigation_task(&brief, &settings).expect("a readable file");
+        assert!(
+            second.contains("SECOND-RULE") && !second.contains("FIRST-RULE"),
+            "the edited file is what the next investigation is told: {second}"
+        );
+
+        std::fs::remove_file(&path).expect("remove");
+        let gone = investigation_task(&brief, &settings).expect_err("a missing file");
+        assert!(gone.contains("prompt_file"), "{gone}");
+
+        // The negative control: no file configured, a task all the same.
+        assert!(investigation_task(&brief, &InvestigatorSettings::default()).is_ok());
     }
 
     /// A session with no recording is told so, rather than given a path
@@ -1704,6 +2007,7 @@ mod tests {
                 ..InvestigationBrief::default()
             },
             &settings(),
+            None,
         );
         assert!(prompt.contains("--missing ahr"));
     }

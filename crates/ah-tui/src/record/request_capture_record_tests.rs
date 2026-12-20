@@ -591,6 +591,9 @@ fn the_investigator_settings_survive_the_trip_or_fall_back() {
         cooldown: Duration::from_secs(60),
         time_budget: Duration::from_secs(120),
         issue_repository: "/srv/agent-harbor".to_string(),
+        // HD-AREQ9: the path travels; the recorder reads the file itself,
+        // for each investigation.
+        prompt_file: "/etc/agent-harbor/investigator.md".to_string(),
     };
     let json = serde_json::to_string(&configured).expect("serialize");
     assert_eq!(investigator_settings_from(Some(&json)), configured);

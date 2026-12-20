@@ -1106,8 +1106,8 @@ impl TryFrom<RawOverloadResumeSettings> for OverloadResumeSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxySilenceSettings {
-    /// Whether the proxy watches the session for silence. Default `false`:
-    /// the spec makes this an opt-in.
+    /// Whether the proxy watches the session for silence. Default `true`
+    /// (HD-AREQ8, operator 2026-12-07: "On by default, notify").
     pub enabled: bool,
     /// How long without a new LLM request before the session counts as
     /// silent. Default 10 minutes; needs a unit, so a bare number is refused.
@@ -1128,7 +1128,7 @@ pub struct ProxySilenceSettings {
 impl Default for ProxySilenceSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             threshold: Duration::from_secs(10 * 60),
             on_silence: "notify".to_string(),
             unattended_only: true,
@@ -1185,6 +1185,16 @@ pub struct InvestigatorSettings {
     /// recorder says why no issue was written, rather than guessing a
     /// repository to write into.
     pub issue_repository: String,
+    /// A file of the operator's instructions, added to the investigation's
+    /// task after Agent Harbor's own (HD-AREQ9, `specs/Halt-Discovery.md` §
+    /// "The operator's prompt file"). Empty (the default) adds none.
+    ///
+    /// Only the **path** is configuration. The text is read where it is
+    /// used, by `ah_tui::silence_investigation::read_operator_prompt`: by
+    /// the launcher at launch, where a file it cannot use turns the
+    /// session's investigation back to `notify`, and by the recorder for
+    /// each investigation, so an edited file reaches running sessions.
+    pub prompt_file: String,
 }
 
 impl Default for InvestigatorSettings {
@@ -1196,6 +1206,7 @@ impl Default for InvestigatorSettings {
             cooldown: Duration::from_secs(3_600),
             time_budget: Duration::from_secs(30 * 60),
             issue_repository: String::new(),
+            prompt_file: String::new(),
         }
     }
 }
@@ -1592,6 +1603,7 @@ const INVESTIGATOR_KEYS: &[&str] = &[
     "cooldown",
     "time_budget",
     "issue_repository",
+    "prompt_file",
 ];
 
 /// Tables of `[anti_halting.proxy_silence]` owned by later milestones.
@@ -2484,6 +2496,44 @@ mod tests {
         assert_eq!(wild.stable_stack_samples, calibrated.stable_stack_samples);
     }
 
+    /// HD-AREQ8 (operator, 2026-12-07: "On by default, notify"): with no
+    /// `[anti_halting.proxy_silence]` table at all, and with an
+    /// `[anti_halting]` table that does not mention it, the detector is on
+    /// and only notifies. An investigation still has to be asked for.
+    #[test]
+    fn test_proxy_silence_is_on_by_default_and_notifies() {
+        let expect_on = |silence: &ProxySilenceSettings, case: &str| {
+            assert!(silence.enabled, "{case}: the detector is on by default");
+            assert_eq!(silence.on_silence, "notify", "{case}: and it notifies");
+            assert!(
+                silence.on_silence_is_honoured(),
+                "{case}: with an action this build performs, so the launcher passes it"
+            );
+            assert!(
+                silence.unattended_only,
+                "{case}: attended turn ends stay quiet"
+            );
+            // Anti-vacuity: the defaults are the spec's whole row, not a
+            // struct nobody reads.
+            assert_eq!(silence.threshold, Duration::from_secs(600), "{case}");
+        };
+        expect_on(&ProxySilenceSettings::default(), "the type's default");
+        expect_on(
+            &AntiHaltingSettings::default().proxy_silence,
+            "the [anti_halting] default",
+        );
+        let unrelated: AntiHaltingSettings =
+            serde_json::from_value(serde_json::json!({ "enabled": true }))
+                .expect("an [anti_halting] table without the subsection loads");
+        expect_on(&unrelated.proxy_silence, "a table that does not mention it");
+
+        // The negative control: it is a default, not a constant.
+        let off: AntiHaltingSettings =
+            serde_json::from_value(serde_json::json!({ "proxy_silence": { "enabled": false } }))
+                .expect("`enabled = false` loads");
+        assert!(!off.proxy_silence.enabled, "`enabled = false` turns it off");
+    }
+
     /// `[anti_halting.proxy_silence]` follows `specs/Halt-Discovery.md`
     /// § "Session silence detection" → Configuration: the spec's defaults,
     /// every key, the dashed spelling, and the bare-number refusal the
@@ -2493,13 +2543,13 @@ mod tests {
         assert_eq!(
             AntiHaltingSettings::default().proxy_silence,
             ProxySilenceSettings {
-                enabled: false,
+                enabled: true,
                 threshold: Duration::from_secs(600),
                 on_silence: "notify".to_string(),
                 unattended_only: true,
                 investigator: InvestigatorSettings::default(),
             },
-            "the spec's defaults: an opt-in, 10m, notify, unattended only"
+            "the spec's defaults: on (HD-AREQ8), 10m, notify, unattended only"
         );
 
         let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
@@ -2559,10 +2609,13 @@ mod tests {
         }
 
         let partial: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
-            "proxy_silence": { "enabled": true }
+            "proxy_silence": { "enabled": false }
         }))
         .expect("a partial table loads");
-        assert!(partial.proxy_silence.enabled);
+        assert!(
+            !partial.proxy_silence.enabled,
+            "the key that is set is read"
+        );
         assert_eq!(
             partial.proxy_silence.threshold,
             Duration::from_secs(600),
@@ -2577,13 +2630,15 @@ mod tests {
         // floor matches the literal dotted path, so a second accepted
         // spelling would be a bypass; the kebab form is ignored AND
         // reported, never silently dropped.
+        // Since HD-AREQ8 the default is on, so the kebab table tries to
+        // turn it *off*: a table that were read would show.
         let kebab: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
-            "proxy-silence": { "enabled": true },
+            "proxy-silence": { "enabled": false },
             "proxy_silence": { "on_silence": "notify" }
         }))
         .expect("the kebab table is ignored, not a parse error");
         assert!(
-            !kebab.proxy_silence.enabled,
+            kebab.proxy_silence.enabled,
             "`proxy-silence` is not a spelling of `proxy_silence`"
         );
         let said = settings_notices(&serde_json::json!({
@@ -2642,6 +2697,8 @@ mod tests {
                 // The spec shows a path here; an unset repository files no
                 // issue rather than guessing one.
                 issue_repository: String::new(),
+                // HD-AREQ9: no operator instructions unless a file is named.
+                prompt_file: String::new(),
             },
             "the spec's defaults: claude, the agent's own model, 1, 1h, 30m"
         );
@@ -2656,7 +2713,8 @@ mod tests {
                     "max_concurrent": 2,
                     "cooldown": "15m",
                     "time_budget": "1h30m",
-                    "issue_repository": "~/ah/dev/agent-harbor"
+                    "issue_repository": "~/ah/dev/agent-harbor",
+                    "prompt_file": "~/.config/agent-harbor/investigator.md"
                 }
             }
         }))
@@ -2670,6 +2728,7 @@ mod tests {
                 cooldown: Duration::from_secs(900),
                 time_budget: Duration::from_secs(5_400),
                 issue_repository: "~/ah/dev/agent-harbor".to_string(),
+                prompt_file: "~/.config/agent-harbor/investigator.md".to_string(),
             }
         );
 
@@ -2696,6 +2755,7 @@ mod tests {
                 "on_silence": "investigate",
                 "investigator": {
                     "agent": "claude",
+                    "prompt_file": "/etc/agent-harbor/investigator.md",
                     "max-concurrent": 2,
                     "retries": 3
                 }
@@ -2730,6 +2790,12 @@ mod tests {
         assert!(
             subtable.iter().all(|notice| notice.key != "proxy_silence.investigator.agent"),
             "a key the subtable takes is not reported: {subtable:#?}"
+        );
+        assert!(
+            subtable
+                .iter()
+                .all(|notice| notice.key != "proxy_silence.investigator.prompt_file"),
+            "HD-AREQ9's `prompt_file` is a key the subtable takes: {subtable:#?}"
         );
         assert!(
             subtable.iter().all(|notice| notice.key != "proxy_silence.on_silence"),

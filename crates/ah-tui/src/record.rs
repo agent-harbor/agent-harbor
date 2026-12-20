@@ -3617,6 +3617,32 @@ fn spawn_silence_investigation(
     notifier: Option<Arc<dyn ah_notification_routing::ProxySilenceNotifier>>,
 ) {
     tokio::spawn(async move {
+        // HD-AREQ9: the task, with the operator's prompt file read now, so
+        // an edited file reaches this running session. Read before the
+        // budget admits anything — a file that cannot be used starts no
+        // investigation, and must not hold a cooldown for one that never ran
+        // — and off the async workers and outside the budget's lock, so a
+        // slow filesystem cannot hold up the `finished()` of investigations
+        // that are already running.
+        let configured = budget.lock().await.settings().clone();
+        let task_brief = brief.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            crate::silence_investigation::investigation_task(&task_brief, &configured)
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("the prompt file's reader failed: {error}")));
+        let prompt = match task {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                warn!(
+                    component = "ah-tui",
+                    operation = "silence_investigation",
+                    incident_id = %brief.incident_id,
+                    "a silent session is not investigated: {reason}; the incident stays notified"
+                );
+                return;
+            }
+        };
         let settings = {
             let mut budget = budget.lock().await;
             if let Err(refused) = budget.admit(std::time::Instant::now()) {
@@ -3658,7 +3684,6 @@ fn spawn_silence_investigation(
             }
         };
 
-        let prompt = crate::silence_investigation::investigation_prompt(&brief, &settings);
         info!(
             component = "ah-tui",
             operation = "silence_investigation",

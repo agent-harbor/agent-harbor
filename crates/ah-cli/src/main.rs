@@ -1179,6 +1179,17 @@ async fn run() -> Result<()> {
                         ),
                         args.process_timeouts_mode.as_deref(),
                     );
+                // HD-AREQ3/HD-AREQ9: what an `investigate` incident launches,
+                // floored and gated as the recorded launch's proxy flags are.
+                // A direct launcher hands it over itself; here — the
+                // unattended path, where the recorded command is
+                // `ah agent start` — nothing else would, and the recorder
+                // would investigate with the defaults instead of the trusted
+                // `issue_repository` and `prompt_file`.
+                if args.silence_investigator.is_none() {
+                    args.silence_investigator =
+                        ah_cli::agent_launchers::recorder_silence_investigator_json(&config_result);
+                }
                 // HD-AREQ6: the recording's overload-resume rule runs under
                 // `[anti_halting.overload_resume]`.
                 args.overload_resume =

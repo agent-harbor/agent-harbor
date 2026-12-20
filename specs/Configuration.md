@@ -4336,10 +4336,14 @@ HD-AREQ2), typed by `ProxySilenceSettings` in
 
 | Key                                          | Type                                        | Purpose                                                                      | Default    |
 | -------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
-| `anti_halting.proxy_silence.enabled`         | boolean                                     | Watch the session for silence at all                                         | `false`    |
+| `anti_halting.proxy_silence.enabled`         | boolean                                     | Watch the session for silence at all                                         | `true`     |
 | `anti_halting.proxy_silence.threshold`       | duration text (`"250ms"`, `"30s"`, `"10m"`) | How long without an LLM request before the session counts as silent          | `"10m"`    |
 | `anti_halting.proxy_silence.on_silence`      | `"notify"` \| `"investigate"`               | What to do with an incident; `investigate` launches an investigating session | `"notify"` |
 | `anti_halting.proxy_silence.unattended_only` | boolean                                     | Suppress a `turn_ended` silence in a session a person is watching            | `true`     |
+
+The detector is on by default and notifies (Halt-Discovery HD-AREQ8):
+`enabled = false` turns it off, and `on_silence = "investigate"` must be asked
+for.
 
 `threshold` **requires a unit**, like every other `[anti_halting]` duration: a
 bare number is refused. An `on_silence` this build cannot act on is reported
@@ -4385,6 +4389,7 @@ HD-AREQ3), typed by `InvestigatorSettings` beside `ProxySilenceSettings`.
 | `anti_halting.proxy_silence.investigator.cooldown`         | duration text | How soon this session may be investigated again          | `"1h"`     |
 | `anti_halting.proxy_silence.investigator.time_budget`      | duration text | How long one investigation may run                       | `"30m"`    |
 | `anti_halting.proxy_silence.investigator.issue_repository` | string        | Where bug reports are filed; empty files none            | `""`       |
+| `anti_halting.proxy_silence.investigator.prompt_file`      | string        | A file of the operator's instructions for the task       | `""`       |
 
 Both durations require a unit, like `threshold`. The table takes the
 **underscore spelling only**, for the same reason the parent does, and a key
@@ -4400,6 +4405,19 @@ be absolute after expansion. A relative value files no bug report rather than
 resolving against the investigation's scratch directory, because the value
 becomes a writable carve-out in an otherwise sealed sandbox and the task must
 name the same path the sandbox opened.
+
+`prompt_file` (Halt-Discovery HD-AREQ9) names a file whose text is added to
+the investigation's task, after Agent Harbor's own instructions, which it
+does not lift: the verdict is still written the same way and the writable
+set is still the scratch directory and `issue_repository`. It is
+tilde-expanded and must be absolute; the file must be a regular file of UTF-8
+text with no NUL byte, not empty or only whitespace, at most 32 KiB. The launcher reads it at launch when the
+session would be investigated, and the recorder again for each
+investigation, so an edited file reaches running sessions. A file that fails
+at launch is reported, naming the key, and the session's silences are only
+notified; one that fails later skips that one investigation, reported the
+same way. The full rules are in
+[Halt-Discovery.md § The operator's prompt file](Halt-Discovery.md#the-operators-prompt-file).
 
 **The whole table is read from trusted scopes only.** It is not a set of
 individually floored keys: the `repo`, `repo-user` and un-enrolled
@@ -4417,7 +4435,9 @@ the routing-rule attributes: an untrusted scope's value is not read.
 
 They do not travel through the proxy, which carries only the `on_silence`
 choice. The launcher resolves and floors them and hands them to the recorder
-(`ah agent record --silence-investigator <json>`), which owns the launch
+(`ah agent record --silence-investigator <json>`); an `ah agent record` given
+none, as on the unattended path that records `ah agent start`, resolves them
+from its own configuration through the same floors. The recorder owns the launch
 because it holds the session's AHR file and is the only process that exists
 for exactly one stalled session and for the whole of its life — which is also
 what makes `max_concurrent` and `cooldown`, both per stalled session,

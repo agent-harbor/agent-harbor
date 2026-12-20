@@ -227,7 +227,7 @@ JSON
         ..InvestigatorSettings::default()
     };
     let brief = brief("ses-stalled", "inc-1", workspace.path());
-    let prompt = investigation_prompt(&brief, &settings);
+    let prompt = investigation_prompt(&brief, &settings, None);
     let outcome = tokio::runtime::Runtime::new()
         .expect("runtime")
         .block_on(run_investigation(
@@ -349,7 +349,7 @@ JSON
     for incident in ["inc-1", "inc-2"] {
         let scratch = tempfile::tempdir().expect("scratch");
         let brief = brief("ses-stalled", incident, workspace.path());
-        let prompt = investigation_prompt(&brief, &settings);
+        let prompt = investigation_prompt(&brief, &settings, None);
         let outcome = runtime
             .block_on(run_investigation(
                 &script,
@@ -402,7 +402,7 @@ fn an_investigation_that_overruns_its_budget_is_recorded_as_inconclusive() {
         ..InvestigatorSettings::default()
     };
     let brief = brief("ses-stalled", "inc-slow", workspace.path());
-    let prompt = investigation_prompt(&brief, &settings);
+    let prompt = investigation_prompt(&brief, &settings, None);
     let started = std::time::Instant::now();
     let outcome = tokio::runtime::Runtime::new()
         .expect("runtime")
@@ -445,7 +445,7 @@ fn a_stale_verdict_file_is_not_read_as_this_investigation_s_answer() {
     let script = scripted_investigator(bin.path(), "ah", "exit 0\n");
     let settings = InvestigatorSettings::default();
     let brief = brief("ses-stalled", "inc-stale", workspace.path());
-    let prompt = investigation_prompt(&brief, &settings);
+    let prompt = investigation_prompt(&brief, &settings, None);
     let outcome = tokio::runtime::Runtime::new()
         .expect("runtime")
         .block_on(run_investigation(
@@ -515,7 +515,7 @@ fn a_real_agent_investigating_an_uncatalogued_halt_files_exactly_one_issue()
     brief.ahr_path = None;
     let prompt = format!(
         "{}\nThe stalled session's screen is in `{}`.\n",
-        investigation_prompt(&brief, &settings),
+        investigation_prompt(&brief, &settings, None),
         workspace.path().join("screen.txt").display()
     );
 

@@ -2114,8 +2114,9 @@ struct MitmProxyContext {
     /// What observes every exchange of this listener: the session's full LLM
     /// traffic capture (HD-AREQ5, `[monitoring] record-llm-traffic-in-ahr`)
     /// and the session-silence watch (HD-AREQ2,
-    /// `[anti_halting.proxy_silence]`). Two independent opt-ins, so the
-    /// monitors may hold either, both or neither.
+    /// `[anti_halting.proxy_silence]`, on by default since HD-AREQ8). Two
+    /// independent settings, so the monitors may hold either, both or
+    /// neither.
     monitors: crate::traffic_capture::ExchangeMonitors,
     /// The holder of the latest request bodies of this listener's session, for
     /// the on-demand context breakdown (`crate::context_breakdown`, LRC-AREQ4):
