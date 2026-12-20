@@ -202,6 +202,29 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|repro\.nim|scripts/hook_test_env\.py|scripts/hooks/check-repro-lockfiles\.py|scripts/test_check_repro_lockfiles\.py)$
         pass_filenames: false
 
+      - id: spec-review-working-records
+        name: no spec-review working records in this repository
+        # The spec-review campaign's finding ledgers and question inbox are
+        # private working records and live in the project's private records.
+        # Refuses a new or changed file under the two directories they used to
+        # occupy; a deletion is not passed to the hook and so is not refused.
+        # The pattern is repeated in the hook itself, and
+        # scripts/test_check_spec_review_working_records.py fails when the two
+        # drift apart.
+        entry: python3 scripts/hooks/check-spec-review-working-records.py
+        language: system
+        files: ^milestones/2026-11-25-Spec-Review-Campaign\.data/(?:ledgers/finding-states|questions/inbox)/
+        pass_filenames: true
+
+      - id: verify-spec-review-working-records-guard
+        name: verify the spec-review working records guard
+        # The repair side of spec-review-working-records: a path one level
+        # deeper, a changed file, and the pattern drifting from the hook's own.
+        entry: python3 -m unittest scripts.test_check_spec_review_working_records
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-spec-review-working-records\.py|scripts/test_check_spec_review_working_records\.py)$
+        pass_filenames: false
+
       - id: platform-pin-agreement
         name: the platform pin agrees with itself
         # The platform revision is written in five places, and
