@@ -1758,6 +1758,10 @@ fn other_instances(bundle: &Path) -> Vec<String> {
 #[path = "support/macos_accessibility.rs"]
 mod ax;
 
+#[path = "support/antigravity_gui.rs"]
+mod antigravity_gui_support;
+use antigravity_gui_support::SignedInCalls as _;
+
 /// The DOM class of the agent composer in Cursor 3.35.4's workbench (a
 /// contenteditable, an `AXTextArea` to accessibility).
 const COMPOSER_CLASS: &str = "aislash-editor-input";
@@ -3003,7 +3007,7 @@ async fn sac_m9_antigravity_signed_in_command_runs() {
     if !cfg!(target_os = "macos") {
         panic!("{TEST}: both variables are set, and Antigravity.app runs only on macOS here");
     }
-    let bundle = Path::new(ah_agents::antigravity_gui::APP_BUNDLE);
+    let bundle = Path::new(antigravity_gui_support::APP_BUNDLE);
     assert!(
         bundle.exists(),
         "{TEST}: {} is not installed",
@@ -3019,10 +3023,10 @@ async fn sac_m9_antigravity_signed_in_command_runs() {
     ));
 
     // (a) Refusals, before anything is written or launched.
-    let running = ah_agents::antigravity_gui::bundle_processes(&process_listing(), bundle);
+    let running = antigravity_gui_support::bundle_processes(&process_listing(), bundle);
     let staged: Vec<PathBuf> = [&profile.home, &users_home]
         .into_iter()
-        .filter_map(|home| ah_agents::antigravity_gui::staged_update(home))
+        .filter_map(|home| antigravity_gui_support::staged_update(home))
         .collect();
     let refusals = signed_in_refusals(
         screen_locked(),
@@ -3134,13 +3138,13 @@ async fn sac_m9_antigravity_signed_in_command_runs() {
     let mut delivered = planned.deliver().expect("deliver");
 
     // The workspace as a project of the profile, opened by the deep link.
-    let project = ah_agents::antigravity_gui::WorkspaceProject::register(
+    let project = antigravity_gui_support::WorkspaceProject::register(
         &profile.home,
         &workspace,
         &project_name,
     )
     .expect("register the workspace's project");
-    let link = ah_agents::antigravity_gui::open_project_link(&project.id).expect("a project link");
+    let link = antigravity_gui_support::open_project_link(&project.id).expect("a project link");
     log.record("project", (&project.id, &project_name, &link));
 
     let instance = ah_agents::antigravity_gui::IsolatedInstance::start_on_profile(
@@ -3274,7 +3278,7 @@ async fn sac_m9_antigravity_signed_in_command_runs() {
         left_running.is_empty(),
         "no process of the instance is left: {left_running:?}"
     );
-    let still = ah_agents::antigravity_gui::bundle_processes(&process_listing(), bundle);
+    let still = antigravity_gui_support::bundle_processes(&process_listing(), bundle);
     assert!(
         still.is_empty(),
         "no Antigravity process is left: {still:#?}"
@@ -3336,7 +3340,7 @@ async fn sac_m9_antigravity_signed_in_command_runs() {
         );
     }
     assert_eq!(
-        ah_agents::antigravity_gui::staged_update(&profile.home),
+        antigravity_gui_support::staged_update(&profile.home),
         None,
         "nothing was staged in the profile"
     );

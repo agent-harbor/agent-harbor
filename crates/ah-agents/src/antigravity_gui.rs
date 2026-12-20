@@ -647,131 +647,6 @@ impl ExistingProfile {
     }
 }
 
-/// The URL scheme the application registers for its deep links
-/// (`protocolSchemeFor(app.getName())` in 2.41.x's `dist/main.js`).
-pub const URL_SCHEME: &str = "antigravity";
-
-/// The deep link that opens the application's home page on the project
-/// `project_id`, with an empty composer: `antigravity://open?project=<id>`.
-/// Antigravity 2.41.3's window reads `project` from an `open` link (its
-/// deep-link listener, for a signed-in user) and selects that project for
-/// the next conversation; given on the command line, the link is read once
-/// the window is up. `None` for an id that is not a UUID-like token
-/// (letters, digits, `-`), which no link carries.
-pub fn open_project_link(project_id: &str) -> Option<String> {
-    let valid =
-        !project_id.is_empty() && project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    valid.then(|| format!("{URL_SCHEME}://open?project={project_id}"))
-}
-
-/// A project of the application for one workspace folder, registered in a
-/// home's `.gemini/config/projects/<id>.json` in the form the language
-/// server reads (`exa.project_pb.Project` as JSON: `id`, `name`,
-/// `projectResources.resources[].folderUri`; read back by `ReadProjects` on
-/// 2.41.3 when the file exists at start). A conversation started in it runs
-/// in that folder, so the folder's `.agents/skills` and `.agents/rules` are
-/// loaded. The registration is the caller's: remove it with
-/// [`LanguageServerClient::delete_project`] while the application runs, or
-/// [`Self::remove`] after it quit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceProject {
-    /// The project's id (a fresh UUID).
-    pub id: String,
-    /// Its file.
-    pub path: PathBuf,
-}
-
-impl WorkspaceProject {
-    /// Register `workspace` (an absolute directory) as the project `name`
-    /// in `home`. The file is created new; an existing one is never
-    /// replaced.
-    pub fn register(home: &Path, workspace: &Path, name: &str) -> std::io::Result<Self> {
-        use std::io::Write as _;
-        let folder_uri = url::Url::from_directory_path(workspace)
-            .map_err(|()| {
-                std::io::Error::other(format!(
-                    "{} is not an absolute directory",
-                    workspace.display()
-                ))
-            })?
-            .as_str()
-            .trim_end_matches('/')
-            .to_string();
-        let id = uuid::Uuid::new_v4().to_string();
-        let dir = AntigravityPaths::new(home).projects_config_dir();
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{id}.json"));
-        let project = serde_json::json!({
-            "id": id,
-            "name": name,
-            "projectResources": { "resources": [ { "folderUri": folder_uri } ] },
-        });
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-        file.write_all(
-            serde_json::to_string_pretty(&project)
-                .map_err(std::io::Error::other)?
-                .as_bytes(),
-        )?;
-        Ok(Self { id, path })
-    }
-
-    /// Remove the project's file; `false` when it was already gone.
-    pub fn remove(&self) -> std::io::Result<bool> {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-/// The application bundle `ah antigravity` reaches.
-pub const APP_BUNDLE: &str = "/Applications/Antigravity.app";
-
-/// The lines of a `ps -axo pid=,command=` listing whose command runs from
-/// inside `bundle` (the application, its Chromium helpers, its language
-/// server): any of them means an instance is running.
-pub fn bundle_processes(ps_listing: &str, bundle: &Path) -> Vec<String> {
-    let inside = format!("{}/", bundle.display());
-    ps_listing
-        .lines()
-        .filter(|line| {
-            line.trim_start()
-                .split_once(char::is_whitespace)
-                .is_some_and(|(_, command)| command.trim_start().starts_with(&inside))
-        })
-        .map(|line| line.trim().to_string())
-        .collect()
-}
-
-/// An update the application's updater staged in `home` (the `HOME` it runs
-/// with): electron-updater's download (`Library/Caches/com.google.antigravity/pending`)
-/// or Squirrel.Mac's state and unpacked copy for `ShipIt`
-/// (`Library/Caches/com.google.antigravity.ShipIt/ShipItState.plist`,
-/// `update.*`), the places the 2.39.0 update used. `ShipIt` installs it over
-/// the bundle when the application quits.
-pub fn staged_update(home: &Path) -> Option<PathBuf> {
-    let caches = home.join("Library/Caches");
-    let pending = caches.join("com.google.antigravity/pending");
-    if pending.exists() {
-        return Some(pending);
-    }
-    let shipit = caches.join("com.google.antigravity.ShipIt");
-    let state = shipit.join("ShipItState.plist");
-    if state.exists() {
-        return Some(state);
-    }
-    std::fs::read_dir(&shipit)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("update."))
-        })
-}
-
 impl IsolatedInstance {
     /// Start the application executable `executable` (for example
     /// `/Applications/Antigravity.app/Contents/MacOS/Antigravity`) with
@@ -801,15 +676,18 @@ impl IsolatedInstance {
         Self::spawn(executable, home, user_data_dir, &[])
     }
 
-    /// Start the application executable on `profile`, an existing profile
-    /// it has run on before (an operator's sign-in among its state), with
-    /// the isolation of [`Self::start`]: the profile's home, its Chromium
-    /// profile, no network beyond loopback for Chromium. Nothing in the
-    /// profile is written by this call (its settings store is only read):
-    /// the update switch is checked again right before the start, and a
-    /// store that does not turn the update checks off is refused
-    /// ([`check_update_checks_off`]). `extra_args` follow the isolation
-    /// switches (for example an [`open_project_link`]).
+    /// Start the application executable `executable` on `profile`, an
+    /// existing profile it has run on before (an operator's sign-in among
+    /// its state), with the isolation of [`Self::start`]: the profile's
+    /// home, its Chromium profile, no network beyond loopback for Chromium.
+    ///
+    /// This start carries the update-switch check, which is why it stays
+    /// here beside the private [`Self::spawn`] rather than with the tests
+    /// that use it: right before the start the profile's settings store is
+    /// read again, and a store that does not turn the update checks off is
+    /// refused ([`check_update_checks_off`]). Nothing in the profile is
+    /// written by this call. `extra_args` follow the isolation switches (for
+    /// example a deep link that opens a project).
     pub fn start_on_profile(
         executable: &Path,
         profile: &ExistingProfile,
@@ -825,6 +703,11 @@ impl IsolatedInstance {
         )
     }
 
+    /// Start the application executable with the isolation switches, on
+    /// `home` and `user_data_dir` as they are: the settings store is
+    /// neither written nor read here, so only [`Self::start`] (which writes
+    /// the update switch first) and [`Self::start_on_profile`] (which checks
+    /// it first) may call it.
     fn spawn(
         executable: &Path,
         home: &Path,
@@ -1033,7 +916,13 @@ impl LanguageServerClient {
         }
     }
 
-    async fn call(
+    /// Call `method` of the server's Connect API with the JSON `body`; its
+    /// JSON answer, or an error for a failed request or an error answer.
+    /// It is public for the queries this client has no method of its own
+    /// for (the SAC-M9 tests' signed-in calls); it reaches no further than
+    /// the [`DiscoveryResult`] the client was made from, whose address and
+    /// token are public already.
+    pub async fn call(
         &self,
         method: &str,
         body: serde_json::Value,
@@ -1113,100 +1002,9 @@ impl LanguageServerClient {
     }
 }
 
-impl LanguageServerClient {
-    /// Remove the project `id` (`DeleteProject`; 2.41.3 deletes its file
-    /// under `~/.gemini/config/projects`).
-    pub async fn delete_project(&self, id: &str) -> Result<(), AgentError> {
-        self.call("DeleteProject", serde_json::json!({ "id": id })).await.map(|_| ())
-    }
-
-    /// Whether the application trusts the project `id`'s folders
-    /// (`GetProjectTrustStatus`), when it says.
-    pub async fn project_trusted(&self, id: &str) -> Result<Option<bool>, AgentError> {
-        let value = self
-            .call(
-                "GetProjectTrustStatus",
-                serde_json::json!({ "projectId": id }),
-            )
-            .await?;
-        Ok(value.pointer("/status/isProjectTrusted").and_then(|v| v.as_bool()))
-    }
-
-    /// The ids of the conversations the server holds
-    /// (`GetAllCascadeTrajectories`).
-    pub async fn conversation_ids(&self) -> Result<std::collections::BTreeSet<String>, AgentError> {
-        let value = self.call("GetAllCascadeTrajectories", serde_json::json!({})).await?;
-        Ok(conversation_ids_in(&value))
-    }
-
-    /// One conversation, its steps included (`GetCascadeTrajectory`).
-    pub async fn conversation(&self, id: &str) -> Result<serde_json::Value, AgentError> {
-        self.call(
-            "GetCascadeTrajectory",
-            serde_json::json!({ "cascadeId": id }),
-        )
-        .await
-    }
-
-    /// The slash commands the chat box offers for `workspace`
-    /// (`GetSlashCommands`), in the conversation `conversation` when given
-    /// (the server resolves the model from it; without one it needs a
-    /// model, which needs a sign-in).
-    pub async fn slash_commands(
-        &self,
-        workspace: &Path,
-        conversation: Option<&str>,
-    ) -> Result<serde_json::Value, AgentError> {
-        let mut request = workspace_request(workspace);
-        if let Some(id) = conversation {
-            request["cascadeId"] = serde_json::Value::from(id);
-        }
-        self.call("GetSlashCommands", request).await
-    }
-
-    /// The signed-in user's status (`GetUserStatus`). It names the account:
-    /// a caller uses it to redact, never to log.
-    pub async fn user_status(&self) -> Result<serde_json::Value, AgentError> {
-        self.call("GetUserStatus", serde_json::json!({})).await
-    }
-}
-
-/// The conversation ids in a `GetAllCascadeTrajectories` answer: the keys
-/// of its `trajectorySummaries` map (2.41.x), and every UUID-shaped
-/// `cascadeId`/`trajectoryId` value, so a change of shape still yields them.
-pub fn conversation_ids_in(answer: &serde_json::Value) -> std::collections::BTreeSet<String> {
-    fn is_uuid(text: &str) -> bool {
-        uuid::Uuid::parse_str(text).is_ok()
-    }
-    fn visit(value: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
-        match value {
-            serde_json::Value::Object(map) => {
-                for (key, inner) in map {
-                    if (key == "cascadeId" || key == "trajectoryId")
-                        && inner.as_str().is_some_and(is_uuid)
-                    {
-                        out.insert(inner.as_str().unwrap_or_default().to_string());
-                    }
-                    visit(inner, out);
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for inner in items {
-                    visit(inner, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = std::collections::BTreeSet::new();
-    if let Some(summaries) = answer.get("trajectorySummaries").and_then(|s| s.as_object()) {
-        out.extend(summaries.keys().filter(|k| is_uuid(k)).cloned());
-    }
-    visit(answer, &mut out);
-    out
-}
-
-fn workspace_request(workspace: &Path) -> serde_json::Value {
+/// The request body naming `workspace`, as the application's own queries
+/// for a workspace send it.
+pub fn workspace_request(workspace: &Path) -> serde_json::Value {
     serde_json::json!({ "workspaceUris": [format!("file://{}", workspace.display())] })
 }
 
@@ -1754,100 +1552,6 @@ mod tests {
         assert_eq!(std::fs::read(&store).unwrap(), before);
         assert_eq!(std::fs::read_dir(root.join("home")).unwrap().count(), 0);
         assert!(ExistingProfile::open(Path::new("relative")).unwrap_err().contains("absolute"));
-    }
-
-    /// The deep link names the project, and nothing else gets into it.
-    #[test]
-    fn the_project_link_carries_only_an_id() {
-        assert_eq!(
-            open_project_link("3f2b-11aa").as_deref(),
-            Some("antigravity://open?project=3f2b-11aa")
-        );
-        for bad in ["", "a&prompt=x", "a b", "a/b", "../x"] {
-            assert_eq!(open_project_link(bad), None, "{bad:?}");
-        }
-    }
-
-    /// A project is registered in the language server's form, never over an
-    /// existing file, and removed once.
-    #[test]
-    fn a_workspace_project_is_registered_and_removed() {
-        let tmp = tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let workspace = tmp.path().join("ws");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let project = WorkspaceProject::register(&home, &workspace, "ws-project").unwrap();
-        assert_eq!(
-            project.path,
-            home.join(format!(".gemini/config/projects/{}.json", project.id))
-        );
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&project.path).unwrap()).unwrap();
-        assert_eq!(value["id"], project.id.as_str());
-        assert_eq!(value["name"], "ws-project");
-        assert_eq!(
-            value["projectResources"]["resources"][0]["folderUri"],
-            format!("file://{}", workspace.display()).as_str()
-        );
-        assert!(WorkspaceProject::register(&home, Path::new("relative"), "x").is_err());
-        assert!(project.remove().unwrap());
-        assert!(!project.remove().unwrap());
-        assert!(!project.path.exists());
-    }
-
-    /// Only processes running from inside the bundle are an instance.
-    #[test]
-    fn bundle_processes_are_found_by_their_path() {
-        let listing = "\
-  101 /Applications/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/x
-  102 /Applications/Antigravity.app/Contents/Resources/bin/language_server --x
-  103 /Applications/Antigravity.apps/Contents/MacOS/Other
-  104 /usr/bin/grep /Applications/Antigravity.app/Contents/MacOS/Antigravity
-  105 /opt/homebrew/bin/agy
-";
-        let found = bundle_processes(listing, Path::new(APP_BUNDLE));
-        assert_eq!(found.len(), 2, "{found:#?}");
-        assert!(found[0].starts_with("101 ") && found[1].starts_with("102 "));
-        assert!(bundle_processes("", Path::new(APP_BUNDLE)).is_empty());
-    }
-
-    /// Each place the updater stages a release is found.
-    #[test]
-    fn a_staged_update_is_found() {
-        let tmp = tempdir().unwrap();
-        let home = tmp.path();
-        assert_eq!(staged_update(home), None);
-        let caches = home.join("Library/Caches");
-        let shipit = caches.join("com.google.antigravity.ShipIt");
-        std::fs::create_dir_all(&shipit).unwrap();
-        assert_eq!(
-            staged_update(home),
-            None,
-            "an empty ShipIt cache stages nothing"
-        );
-        std::fs::create_dir_all(shipit.join("update.AbCd")).unwrap();
-        assert_eq!(staged_update(home), Some(shipit.join("update.AbCd")));
-        std::fs::write(shipit.join("ShipItState.plist"), "x").unwrap();
-        assert_eq!(staged_update(home), Some(shipit.join("ShipItState.plist")));
-        std::fs::create_dir_all(caches.join("com.google.antigravity/pending")).unwrap();
-        assert_eq!(
-            staged_update(home),
-            Some(caches.join("com.google.antigravity/pending"))
-        );
-    }
-
-    /// Conversation ids come from the summaries' keys and from id fields.
-    #[test]
-    fn conversation_ids_are_read_from_the_answer() {
-        let a = "11111111-2222-3333-4444-555555555555";
-        let b = "21111111-2222-3333-4444-555555555555";
-        let answer = serde_json::json!({
-            "trajectorySummaries": { a: { "summary": "x" }, "not-a-uuid": {} },
-            "other": [ { "cascadeId": b }, { "cascadeId": "nope" } ],
-        });
-        let ids: Vec<String> = conversation_ids_in(&answer).into_iter().collect();
-        assert_eq!(ids, [a, b]);
-        assert!(conversation_ids_in(&serde_json::json!({})).is_empty());
     }
 
     #[tokio::test]
