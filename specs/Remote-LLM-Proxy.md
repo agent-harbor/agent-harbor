@@ -690,7 +690,7 @@ name an event (`account_bindings_total`, `account_health_cause`,
 `account_refused_since_timestamp_seconds` and the `account_refusal_*`
 families) has a series per event. A query that sums, counts
 or computes on a reading drops the NaN first (`>= 0`); a comparison drops it
-on its own. _(Operator, 2026-12-19; q-20261219T124356-87ec84.)_
+on its own. _(Operator, 2026-12-19; q-20261219T122751-c001fe.)_
 
 `account_live_sessions{agent,account}` counts the open capture sessions bound
 to the account that are live load (Credentials-Management.md `MAS-AREQ10`):
