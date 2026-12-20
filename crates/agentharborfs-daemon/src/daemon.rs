@@ -3936,6 +3936,7 @@ impl AgentHarborFsDaemon {
                 | Request::DaemonStateStats(_)
                 | Request::DaemonStateFilesystem(_)
                 | Request::DaemonStateBackstore(_)
+                | Request::HandlesList(_)
         )
     }
 
@@ -4069,6 +4070,11 @@ impl AgentHarborFsDaemon {
             }
             Request::DaemonStateBackstore(_) => {
                 return refuse(BoundRefusal::DaemonScope("backstore.status"));
+            }
+            // The open file handles of every branch and process: not a
+            // request about the caller's own subtree.
+            Request::HandlesList(_) => {
+                return refuse(BoundRefusal::DaemonScope("handles.list"));
             }
             Request::BranchDelete((_, req)) => match parse_branch_id_bytes(&req.branch) {
                 Ok(id) if id == root => return refuse(BoundRefusal::OwnBranchImmutable),
@@ -7714,6 +7720,19 @@ pub fn handle_client_connection_with_options(
                                         send_response(&mut stream, &response);
                                     }
                                 }
+                            }
+                            Request::HandlesList((_version, list_req)) => {
+                                // The open file handles under a path, in
+                                // detail: ids, owner PIDs, modes and paths
+                                // (`AgentHarborFS-Control-Messages.md`
+                                // § Operations). Only a daemon-scoped caller
+                                // gets the detail, and this connection is
+                                // one: the gate above refused the request on
+                                // a bound connection.
+                                let core = daemon.lock().unwrap().core().clone();
+                                let response =
+                                    core.lock().unwrap().handles_list_detail_reply(&list_req);
+                                send_response(&mut stream, &response);
                             }
                             _ => {
                                 let response = Response::error(

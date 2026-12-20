@@ -817,6 +817,7 @@ fn daemon_wide_requests(_snapshot: &str) -> Vec<(&'static str, Request)> {
         ),
         ("daemon_state.processes", Request::daemon_state_processes()),
         ("daemon_state.stats", Request::daemon_state_stats()),
+        ("handles.list", Request::handles_list("/".into())),
         (
             "daemon_state.filesystem",
             Request::daemon_state_filesystem(2, false, 0),

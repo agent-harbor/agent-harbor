@@ -1,4 +1,4 @@
-<!-- cspell:words pidversion -->
+<!-- cspell:words munmap pidversion -->
 
 ## AgentHarborFS — FSKit Adapter (macOS)
 
@@ -51,8 +51,8 @@ Implement FSKit’s volume operations by delegating to `FsCore`. Concrete method
   - `FsCore::readdir(path)`; return as FSKit directory entries with attributes when requested.
 
 - Read/Write operations (FSVolume.ReadWriteOperations)
-  - read(from:item:at:offset:length:buffer) → `FsCore::open` (if no handle), `FsCore::read`, `FsCore::close` (if transient).
-  - write(contents:to:item:at:offset) → `FsCore::write` on an open handle; handle truncation when needed via `FsCore::truncate`.
+  - read(from:item:at:offset:length:buffer) → `FsCore::read` on the caller's open record opened for reading, else on a transient handle (`FsCore::open`, `FsCore::read`, `FsCore::close`); see [§ Open Records](#open-records).
+  - write(contents:to:item:at:offset) → `FsCore::write` on the caller's open record opened for writing, else on a transient handle, as for read; handle truncation when needed via `FsCore::truncate`.
 
 - Xattrs (FSVolume.XattrOperations)
   - xattr(named:of:) → `FsCore::xattr_get`
@@ -88,9 +88,41 @@ Each operation runs under the identity of the process that made it ([AgentHarbor
 - The identity comes from FSKit's per-call `FSAuditToken`: `pid`, `pidversion`, `euid` and `egid`, with the process's supplementary groups. A token that cannot be read counts as no token.
 - The adapter registers the identity with the core without parent or branch inheritance (the branch comes from the path, § Branch Directory Model), and caches the registration under `(pid, pidversion)`, so a later process that reuses the PID is registered again.
 
-### Open Calls Belong to Their Caller
+A call has no caller identity when it carries no token, or when the core refuses to register the token's identity. What such a call does depends on whether the core enforces permissions:
 
-An open is bound to the process that made it. A read or write is served for the process that makes the call, under that process's own identity and with the access mode it asked for; it is never served through an open that another process made, and a close ends only an open of the closing process. This is required behaviour of the adapter (SEC-984).
+- When the core enforces permissions, the call fails with `EPERM`, unless it is a close or a reclaim (below). It creates no open record and selects none ([§ Open Records](#open-records)).
+- When the core does not enforce permissions, the call runs under the extension's own identity, so a mount used by one user works without caller identities. If the core refuses to register the extension's own identity as well, the call fails with `EPERM`: a call never runs under a PID the core has not registered.
+
+A close (`closeItem`) and a reclaim (`reclaimItem`) never fail for want of a caller identity. A close without one retires a record by the kept modes alone, preferring no identity's records, and hands no handle on; a reclaim retires all of the item's records ([§ Open Records](#open-records)). Neither serves data or decides access, and refusing them would leave records and their core handles open until the volume is unmounted.
+
+The core enforces permissions when its `security.enforce_posix_permissions` setting is true ([AgentHarborFS-Permissions.md § Configuration](AgentHarborFS-Permissions.md#configuration)). The adapter takes that answer from the core, through a query of the core's API, and keeps no copy of the setting. When the core gives no answer (for example, for an unknown core handle), the adapter treats it as enforcing.
+
+Any setting that lets users other than the mount's owner reach a mount either turns enforcement on or is named in this rule beside it, as a further condition for `EPERM`.
+
+_Approved 2026-12-20 by ZK (SEC-984 F1; q-20261220T104059-eb9488)._
+
+### Open Records
+
+An open belongs to the caller identity that made it: a close may retire another identity's record but never hands that record's handle on to anyone, and a call that fails for want of a caller identity ([§ Caller Identity](#caller-identity)) creates and selects no record.
+
+The adapter keeps one open record per FSKit open of a regular file. The caller of an FSKit call is the identity [§ Caller Identity](#caller-identity) resolves for that call.
+
+- FSKit calls `openItem(_:modes:)` once per open file description, with that open's modes. It opens a core handle under the caller's identity with the requested modes and creates one record `{handle, caller identity, registered core PID, modes}`.
+- A read or write runs on a record whose identity is the caller's and whose modes allow the operation: a read needs a record opened for reading, a write one opened for writing. With no such record, the operation opens a transient handle under the caller's identity with the modes it needs and closes it on every exit path. The transient handle is opened by node id; only when that open fails without refusing access (as for a pass-through item) does the adapter open by path, and an access refusal (`EACCES` or `EPERM`) is returned as is, so a path that has since been renamed cannot bind a different file. A handle opened by one caller identity never serves another identity's I/O.
+- FSKit calls `closeItem(_:modes:)` once per open file description that is closed: by the close of its last descriptor, or by the `munmap` that ends a close deferred while a mapping of the file is alive. The call receives the modes the item keeps after this close (FSKit SDK header `FSVolume.h`, `closeItem:keepingModes:`). A close that keeps no mode retires every record of the item, whichever identity opened it. Any other close retires one record:
+  - one whose removal leaves the item's remaining records with the kept modes as the union of their modes; when the closing caller holds such a record, the retired record is one of the closing caller's;
+  - when no record qualifies, one of the closing caller's records, else any record of the item.
+- A close can retire another identity's record when the closing caller holds no qualifying record. Nothing is served across identities, but the holder loses that record: a read or write that none of its remaining records allows runs on a transient handle under its own identity.
+- Retiring a record closes its handle in the core under the registered PID that opened it.
+- The open records are the only store of open handles; `FSItem.userData` holds none. Reclaiming an item retires all its records.
+- Removing or renaming over an item retires none of its records: an item removed while open stays open for the identities that hold it, as POSIX requires for an unlinked open file, and their closes retire their records.
+- Every open is paired with a close. When a process exits, the kernel closes its descriptors and FSKit calls `closeItem` for each open file description it ends, so once the processes that opened an item are gone, none of their records remains. Each record holds one core handle opened by the item's path, so a record that outlives its opener is a core handle still open under that path: the `handles.list` control request (§ Control Plane) counts them, and the shared filesystem suite checks after every case on FSKit that the count under the case's directory reaches zero, allowing for the closes FSKit delivers after the case's processes have exited. The extension answers `handles.list` with counts only, never the handles' owners or paths, because it treats no caller of its control RPC as daemon-scoped; so an FSKit failure gives the case's directory and the number of handles left, and the same case on the interpose transport, whose daemon gives a daemon-scoped caller the detail, says which they are.
+
+_Approved 2026-12-19 by ZK (SEC-984 spec amendments)._
+
+_The section's lead sentence, the bullet on a close retiring another identity's record, and the transient handle's by-id-then-path rule: approved 2026-12-20 by ZK (q-20261220T104059-eb9488)._
+
+_The bullet on every open being paired with a close: approved 2026-12-20 by ZK (q-20261220T104059-eb9488)._
 
 ### Branch Directory Model
 
@@ -131,6 +163,7 @@ The FSKit adapter uses an **xattr-based RPC** mechanism on the pseudo-file `<mou
 - Creating snapshots
 - Creating branches from snapshots
 - Listing snapshots and branches
+- Counting the core's open file handles under a path, by mode (`handles.list`, [AgentHarborFS-Control-Messages](AgentHarborFS-Control-Messages.md) § Operations): the count reply only, which names no file, handle or process; the per-handle detail is the interpose daemon's, for a daemon-scoped caller
 
 **Note:** The `branch.bind` method does not exist in FSKit mode; branch resolution is path-based.
 
