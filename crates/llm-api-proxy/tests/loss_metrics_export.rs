@@ -420,7 +420,7 @@ async fn test_exporter_serves_the_loss_series_with_bounded_labels() {
         }
     }
 
-    // At most 400 series for ULL (LOSS-INV3), and the same bound in the
+    // At most 1000 series for ULL (LOSS-INV3), and the same bound in the
     // library's own count.
     assert!(found.len() <= MAX_SERIES, "{} series", found.len());
     assert!(!found.is_empty());
@@ -614,17 +614,17 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
         );
     }
     let found = gauges(&text);
-    // LOSS-T-7: the gauge is one minus the reading, and has no series without
-    // a reading (LOSS-INV1).
+    // LOSS-T-7: the gauge is one minus the reading, and NaN without a
+    // reading (LOSS-INV1: no value is invented;
+    // Remote-LLM-Proxy.md#every-account-on-every-series: the account is still on the series).
     near(
         gauge(&found, UNSPENT, "acct-05", "weekly"),
         0.75,
         "unspent of the read window",
     );
-    assert_eq!(
-        gauge(&found, UNSPENT, "acct-06", "weekly"),
-        None,
-        "a value was invented"
+    assert!(
+        gauge(&found, UNSPENT, "acct-06", "weekly").is_some_and(f64::is_nan),
+        "a value was invented, or the account left the series"
     );
     // LOSS-T-8: hours count down from the reset on the fake clock.
     near(
@@ -658,10 +658,10 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
             "{labels:?}"
         );
     }
-    // 33 accounts of two windows each, minus what has no reading: at most
-    // two series per account-window, inside the 400 of LOSS-INV3 beside the
-    // loss counters (66 account-windows, 132 gauge series).
-    assert!(found.len() <= 2 * 66, "{} gauge series", found.len());
+    // 33 accounts of two windows each, read or not: two series per
+    // account-window, inside the 1000 of LOSS-INV3 beside the loss counters
+    // (66 account-windows, 132 gauge series).
+    assert_eq!(found.len(), 2 * 66, "{} gauge series", found.len());
     assert_eq!(lost(&text, "acct-05"), 0.0, "a loss before the reset");
     assert_eq!(ended_loss(&text, "acct-05"), 0.0);
 
@@ -682,14 +682,17 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
 
     // The at-risk expression, evaluated by hand over the scrape (promtool is
     // not in the dev shell): the windows within 24 h and not yet reset are
-    // acct-05 (reading) and acct-06 (no reading, so nothing to sum).
+    // acct-05 (reading) and acct-06 (no reading: NaN, which `>= 0` drops).
     assert!(
-        AT_RISK_PROMQL_24H.contains("hours_to_reset > 0") && AT_RISK_PROMQL_24H.contains("<= 24")
+        AT_RISK_PROMQL_24H.contains("unspent_ratio >= 0")
+            && AT_RISK_PROMQL_24H.contains("hours_to_reset > 0")
+            && AT_RISK_PROMQL_24H.contains("<= 24")
     );
     let at_risk: f64 = found
         .iter()
-        .filter(|(family, labels, _)| {
+        .filter(|(family, labels, value)| {
             family == UNSPENT
+                && *value >= 0.0
                 && gauge(&found, HOURS, &labels["account"], &labels["window"])
                     .is_some_and(|hours| hours > 0.0 && hours <= 24.0)
         })
@@ -1173,6 +1176,7 @@ async fn test_the_first_loss_of_a_series_is_visible_to_increase() {
                 .find(|(name, labels, _)| {
                     name == family
                         && labels["account"] == "acct-first"
+                        && labels["window"] == "weekly"
                         && labels[label.0] == label.1
                 })
                 .cloned()
@@ -1408,11 +1412,11 @@ fn test_the_ledger_keeps_the_claimed_and_expired_split_monotone() {
     assert_eq!(first, ledger.absorb(&LossTotals::default()));
 }
 
-/// Zero-born series respect the 400-series bound (LOSS-INV3): the fleet of 33
-/// accounts with a weekly and a 5-hour window (66 account-windows) is seeded
-/// with six of the seven series each (396), and with a third, `other`, window
-/// per account (99 account-windows) the seeding gives way to four levels (396)
-/// instead of exceeding the bound.
+/// Zero-born series respect the 1000-series bound (LOSS-INV3): the fleet of
+/// 33 accounts with a weekly and a 5-hour window (66 account-windows) is
+/// seeded with all seven series each (462), and a fleet of 75 accounts (150
+/// account-windows) gives way to six levels (900) instead of exceeding the
+/// bound.
 #[tokio::test]
 async fn test_zero_born_series_stay_within_the_series_bound() {
     let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
@@ -1424,32 +1428,75 @@ async fn test_zero_born_series_stay_within_the_series_bound() {
     assert!(feed.set_history_source(hub.clone()));
     let accounts = fleet(now);
     let found = scrape(&feed, &accounts, now).await;
-    assert_eq!(found.len(), 66 * 6, "six levels of 66 account-windows");
+    assert_eq!(found.len(), 66 * 7, "seven levels of 66 account-windows");
     assert!(found.iter().all(|(_, _, value)| *value == 0.0));
     assert!(
         found
             .iter()
-            .all(|(_, labels, _)| labels.get("cause").map(String::as_str) != Some("claimed"))
+            .any(|(_, labels, _)| labels.get("cause").map(String::as_str) == Some("claimed"))
     );
     assert!(found.len() <= MAX_SERIES);
 
-    let mut three_kinds = fleet(now);
-    for account in &mut three_kinds {
-        let mut other = account.windows[0].clone();
-        other.window_kind = "per_minute".to_string();
-        account.windows.push(other);
-    }
+    // 75 accounts (150 account-windows): seven levels would be 1050, so the
+    // seeding gives way to six (900) instead of exceeding the bound.
+    let template = fleet(now);
+    let big: Vec<AccountStatus> = (0..75)
+        .map(|index| {
+            let mut account = template[index % template.len()].clone();
+            account.account = format!("acct-big-{index:02}");
+            account
+        })
+        .collect();
     let feed = LossFeed::default();
     assert!(feed.set_history_source(hub));
-    let found = scrape(&feed, &three_kinds, now).await;
-    assert_eq!(found.len(), 99 * 4, "four levels of 99 account-windows");
+    let found = scrape(&feed, &big, now).await;
+    assert_eq!(found.len(), 150 * 6, "six levels of 150 account-windows");
     assert!(found.len() <= MAX_SERIES);
     // The expired loss is the first level: every account-window has it.
     let expired = found
         .iter()
         .filter(|(family, labels, _)| family == ULL_FAMILIES[0] && labels["cause"] == "expired")
         .count();
-    assert_eq!(expired, 99);
+    assert_eq!(expired, 150);
+}
+
+/// An account served and never read (no window in the status) is on both loss families from the
+/// first scrape, at 0, for its weekly and 5-hour windows
+/// (Remote-LLM-Proxy.md#every-account-on-every-series), beside the read accounts of the fleet.
+#[tokio::test]
+async fn test_an_account_with_no_window_read_is_on_both_loss_families() {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+    let hub = Arc::new(FixtureHub::new(&fixture));
+    hub.pruned.store(true, Ordering::SeqCst);
+    let now = fixture.now_ms;
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub));
+    let mut accounts = fleet(now);
+    let mut unread = accounts[0].clone();
+    unread.account = "acct-unread".to_string();
+    unread.windows.clear();
+    accounts.push(unread);
+    let found = scrape(&feed, &accounts, now).await;
+    for window in ["weekly", "rolling_5h"] {
+        for family in ULL_FAMILIES {
+            let series: Vec<f64> = found
+                .iter()
+                .filter(|(name, labels, _)| {
+                    name == family
+                        && labels["account"] == "acct-unread"
+                        && labels["window"] == window
+                })
+                .map(|(_, _, value)| *value)
+                .collect();
+            assert!(
+                !series.is_empty() && series.iter().all(|value| *value == 0.0),
+                "{family} {window} of the unread account: {series:?}"
+            );
+        }
+    }
+    // Vacuity guard: the read accounts are there too, and the bound holds.
+    assert!(found.iter().any(|(_, labels, _)| labels["account"] == "acct-00"));
+    assert!(found.len() <= MAX_SERIES);
 }
 
 /// A fleet that grows after the first scrape keeps every series it exported
@@ -1467,7 +1514,7 @@ async fn test_a_growing_fleet_keeps_its_series_and_the_bound() {
 
     let accounts = fleet(now);
     let first = scrape(&feed, &accounts, now).await;
-    assert_eq!(first.len(), 66 * 6);
+    assert_eq!(first.len(), 66 * 7);
 
     // Eleven more accounts (22 account-windows) join before the next refresh.
     let mut grown = accounts.clone();
@@ -1490,7 +1537,7 @@ async fn test_a_growing_fleet_keeps_its_series_and_the_bound() {
             .iter()
             .filter(|(_, labels, _)| labels["account"] == account.account)
             .count()
-            == 12),
+            == 14),
         "the accounts of the first scrape lost or gained series"
     );
 }

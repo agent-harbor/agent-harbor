@@ -102,21 +102,21 @@
 //!
 //! # Series bound
 //!
-//! LOSS-INV3 allows at most [`MAX_SERIES`] (300) series for cold-cache loss
+//! LOSS-INV3 allows at most [`MAX_SERIES`] (600) series for cold-cache loss
 //! **as a whole**: the three families together, one series per label set in
 //! each. A label set is `(agent, account, cause)`, so that is 100 label sets.
-//! The tracker names at most [`MAX_NAMED_ACCOUNTS`] (32) `(agent, account)`
+//! The tracker names at most [`MAX_NAMED_ACCOUNTS`] (64) `(agent, account)`
 //! pairs, in the order each was first declared (the accounts the proxy
 //! serves, at every scrape: [`ColdCacheFeed::declare`]) or first paid a
 //! cold-turn loss, which is
-//! 32 x 3 causes = 96 label sets; every later pair is folded into the one
-//! pair `agent="other", account="other"` (3 label sets more, 99 in all, 297
+//! 64 x 3 causes = 192 label sets; every later pair is folded into the one
+//! pair `agent="other", account="other"` (3 label sets more, 195 in all, 585
 //! series). The fold adds to the same counters, so the totals across series
 //! are exactly what they would be unbounded (nothing is dropped), and a
 //! named pair keeps its series for the life of the process, so no counter
 //! ever disappears or decreases. Admission follows ledger order, so a rebuild
-//! from the ledger reproduces the same names. A fleet of 35 accounts therefore
-//! shows 32 by name and 3 as `other`.
+//! from the ledger reproduces the same names. A fleet of 67 accounts therefore
+//! shows 64 by name and 3 as `other`.
 //!
 //! # Rebuild
 //!
@@ -606,7 +606,7 @@ pub fn default_labels(entry: &AccountCacheLedgerEntry) -> ColdCacheLabels {
 
 /// LOSS-INV3: the most series cold-cache loss may export, all three families
 /// together.
-pub const MAX_SERIES: usize = 300;
+pub const MAX_SERIES: usize = 600;
 
 /// The metric families cold-cache loss exports.
 const FAMILIES: usize = 3;
@@ -616,7 +616,7 @@ const CAUSES: usize = 3;
 
 /// How many `(agent, account)` pairs are named in the series; later ones are
 /// folded into [`OTHER`]. See the module documentation, "Series bound".
-pub const MAX_NAMED_ACCOUNTS: usize = 32;
+pub const MAX_NAMED_ACCOUNTS: usize = 64;
 
 /// The `agent` and `account` label value of the folded pairs.
 pub const OTHER: &str = "other";
@@ -800,7 +800,7 @@ impl ColdCacheLossTracker {
     /// would name it, else folded into the `other` pair, so a declared series
     /// is exported at 0 before its first cold turn and `increase()` sees that
     /// turn. Adds nothing to any counter; the series bound holds as for
-    /// losses (at most 32 named pairs and `other`, 297 series).
+    /// losses (at most 64 named pairs and `other`, 585 series).
     pub fn declare(&mut self, pairs: impl IntoIterator<Item = ColdCacheLabels>) {
         for pair in pairs {
             let labels = self.admit(pair);

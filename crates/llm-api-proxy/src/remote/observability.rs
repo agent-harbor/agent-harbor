@@ -558,6 +558,31 @@ fn live_load_rows(
     rows
 }
 
+/// The account-wide windows every account carries on the window gauges,
+/// read or not (Remote-LLM-Proxy.md#every-account-on-every-series).
+const READING_WINDOW_KINDS: [&str; 2] = ["weekly", "rolling_5h"];
+
+/// Add a row at 0 sessions for every served account with no live session
+/// (Remote-LLM-Proxy.md#every-account-on-every-series), keeping agent and account order. A served
+/// account's row is under its own agent; a session of another agent bound to it keeps its own row.
+fn seed_live_load(rows: &mut Vec<LiveLoad>, served: &[(ah_domain_types::AgentSoftware, String)]) {
+    let present: std::collections::BTreeSet<(String, String)> =
+        rows.iter().map(|row| (row.agent.clone(), row.account.clone())).collect();
+    let idle: std::collections::BTreeSet<(String, String)> = served
+        .iter()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(agent, name)| (agent.cli_arg().to_string(), name.clone()))
+        .filter(|key| !present.contains(key))
+        .collect();
+    rows.extend(idle.into_iter().map(|(agent, account)| LiveLoad {
+        agent,
+        account,
+        sessions: 0,
+        by_idle: Default::default(),
+    }));
+    rows.sort_by(|a, b| (&a.agent, &a.account).cmp(&(&b.agent, &b.account)));
+}
+
 impl RemoteStatus {
     /// Take the document at `now`.
     pub(crate) async fn collect(sources: &StatusSources<'_>, now: DateTime<Utc>) -> Self {
@@ -573,12 +598,21 @@ impl RemoteStatus {
             permitted_optional_hosts: sources.permitted_optional_hosts.to_vec(),
         };
 
+        // Every account the vault holds, from the moment it is added
+        // (Remote-LLM-Proxy.md#every-account-on-every-series): each has a status and a live-load
+        // row, at 0 while idle, so every per-account series names it.
+        let served = accounts.source.served_accounts().await;
         let live = accounts.sessions.live_bindings(now);
-        let live_load = live_load_rows(&live, &accounts.sessions.live_idle_bindings(now));
+        let mut live_load = live_load_rows(&live, &accounts.sessions.live_idle_bindings(now));
+        seed_live_load(&mut live_load, &served);
         let attached_shims = accounts.coordinator.attached_count();
 
-        // Every account the proxy holds state about, keyed by account id.
+        // Every account the proxy serves or holds state about, keyed by
+        // account id.
         let mut by_id: BTreeMap<String, AccountStatus> = BTreeMap::new();
+        for (agent, name) in served.iter().filter(|(_, name)| !name.is_empty()) {
+            account_entry(&mut by_id, &ah_account_limits::account_id(*agent, name));
+        }
         for record in accounts.book.health().records() {
             let status = account_entry(&mut by_id, &record.account_id);
             status.state = record.state_at(now_ms);
@@ -679,7 +713,6 @@ impl RemoteStatus {
         let statuses: Vec<AccountStatus> = by_id.into_values().collect();
         // OBS-AREQ17: every agent the proxy serves is exported at 0 for its
         // closed label sets before its first event.
-        let served = accounts.source.served_accounts().await;
         accounts.selection_counters.seed_agents(
             served
                 .iter()
@@ -1540,30 +1573,57 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         labels.push(("scope", window.scope.clone()));
         labels
     };
+    // Every account carries its account-wide weekly and 5-hour windows
+    // (Remote-LLM-Proxy.md#every-account-on-every-series): the latest reading, or NaN while it has
+    // none. Windows of other kinds and scoped windows exist once read.
     let windows = || {
-        status
-            .accounts
-            .iter()
-            .flat_map(|account| account.windows.iter().map(move |window| (account, window)))
+        status.accounts.iter().flat_map(|account| {
+            let missing = READING_WINDOW_KINDS
+                .into_iter()
+                .filter(|kind| {
+                    !account
+                        .windows
+                        .iter()
+                        .any(|window| window.scope.is_empty() && window.window_kind == *kind)
+                })
+                .map(|kind| WindowStatus {
+                    window_kind: kind.to_string(),
+                    scope: String::new(),
+                    status: String::new(),
+                    utilization: None,
+                    reset_at_ms: None,
+                    observed_at_ms: 0,
+                });
+            account
+                .windows
+                .iter()
+                .cloned()
+                .chain(missing)
+                .map(move |window| (account, window))
+        })
     };
     text.family(
         "account_window_utilization_ratio",
         MetricKind::Gauge,
-        "Used share of the account's limit window (1 = the limit; above 1 while exceeded).",
-        windows().filter_map(|(account, window)| {
-            window
-                .utilization
-                .map(|utilization| (window_labels(account, window), utilization))
+        "Used share of the account's limit window (1 = the limit; above 1 while exceeded); NaN \
+         while the account has no reading.",
+        windows().map(|(account, window)| {
+            (
+                window_labels(account, &window),
+                window.utilization.unwrap_or(f64::NAN),
+            )
         }),
     );
     text.family(
         "account_window_reset_timestamp_seconds",
         MetricKind::Gauge,
-        "When the account's limit window resets, Unix seconds.",
-        windows().filter_map(|(account, window)| {
-            window
-                .reset_at_ms
-                .map(|reset| (window_labels(account, window), reset as f64 / 1000.0))
+        "When the account's limit window resets, Unix seconds; NaN while the account has no \
+         reading of its reset.",
+        windows().map(|(account, window)| {
+            (
+                window_labels(account, &window),
+                window.reset_at_ms.map_or(f64::NAN, |reset| reset as f64 / 1000.0),
+            )
         }),
     );
 

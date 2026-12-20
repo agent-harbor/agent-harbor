@@ -700,11 +700,11 @@ fn test_an_entry_observed_twice_or_out_of_order_is_refused() {
 
 #[test]
 fn test_the_label_sets_and_the_series_count_are_bounded() {
-    // LOSS-INV3 / LOSS-T-6 (CCL): 35 accounts x 3 causes stays within 300
+    // LOSS-INV3 / LOSS-T-6 (CCL): 67 accounts x 3 causes stays within 600
     // series across the three families together, and no label carries a
     // model, session, prompt or path. Every account gets all three causes,
     // the worst case.
-    const ACCOUNTS: usize = 35;
+    const ACCOUNTS: usize = 67;
     let account = |index: usize| format!("acct-{index:02}");
     let mut turns: Vec<Turn<'static>> = Vec::new();
     let sessions: Vec<(String, String, String, String)> = (0..ACCOUNTS)
@@ -771,7 +771,7 @@ fn test_the_label_sets_and_the_series_count_are_bounded() {
     let mut tracker = ColdCacheLossTracker::new();
     let (_, classes) = run(&turns, &mut tracker);
     let snapshot = tracker.snapshot();
-    // Every account paid every cause (35 x 3 = 105 label sets unbounded), but
+    // Every account paid every cause (67 x 3 = 201 label sets unbounded), but
     // only MAX_NAMED_ACCOUNTS are named: the rest are folded into `other`.
     let named: BTreeSet<&str> = snapshot
         .series
@@ -790,12 +790,12 @@ fn test_the_label_sets_and_the_series_count_are_bounded() {
     assert!(snapshot.series.len() <= (MAX_NAMED_ACCOUNTS + 1) * 3);
     // Admission follows the order in which pairs first paid a loss: account i
     // pays its gap loss, then its unknown loss, then (as the NEXT account) the
-    // switch of session i-1, so acct-00..acct-31 are named and acct-32..34 are
+    // switch of session i-1, so acct-00..acct-63 are named and acct-64..66 are
     // folded. A named pair keeps its own series for every cause, including a
     // loss it pays after the folding began (acct-00 pays the switch of the
     // last session, the very last turn of the fixture), and the folded pair
     // holds exactly what the three folded accounts paid: 3 causes x 3
-    // accounts = 9 turns, with 96 turns on the 32 named pairs.
+    // accounts = 9 turns, with 192 turns on the 64 named pairs.
     let turns_of = |wanted: &str, cause: ColdCause| -> u64 {
         snapshot
             .series
@@ -830,8 +830,8 @@ fn test_the_label_sets_and_the_series_count_are_bounded() {
     render_cold_cache_loss(&mut text, &snapshot);
     let text = text.finish();
     let sample_lines: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
-    // LOSS-INV3: at most 300 series for CCL AS A WHOLE, the three families
-    // together, at the worst case of the fleet (35 accounts x 3 causes).
+    // LOSS-INV3: at most 600 series for CCL AS A WHOLE, the three families
+    // together, at the worst case of the fleet (67 accounts x 3 causes).
     assert_eq!(sample_lines.len(), snapshot.series.len() * 3);
     assert!(
         sample_lines.len() <= MAX_SERIES,
@@ -857,8 +857,8 @@ fn test_the_label_sets_and_the_series_count_are_bounded() {
         snapshot.series.iter().map(|series| series.write_tokens).sum::<u64>(),
         cold_turns.iter().map(|turn| turn.1).sum::<u64>()
     );
-    // 70 turns of 10,000 5-minute tokens (10,000 * 1.25 - 10,000 * 0.1 =
-    // 11,500 each) and 35 of 10,000 1-hour tokens (10,000 * 2.0 - 10,000 *
+    // 134 turns of 10,000 5-minute tokens (10,000 * 1.25 - 10,000 * 0.1 =
+    // 11,500 each) and 67 of 10,000 1-hour tokens (10,000 * 2.0 - 10,000 *
     // 0.1 = 19,000 each).
     assert_eq!(
         snapshot
@@ -866,7 +866,7 @@ fn test_the_label_sets_and_the_series_count_are_bounded() {
             .iter()
             .map(|series| series.loss_input_token_equivalents)
             .sum::<f64>(),
-        70.0 * 11_500.0 + 35.0 * 19_000.0
+        134.0 * 11_500.0 + 67.0 * 19_000.0
     );
     for line in &sample_lines {
         let labels = line
@@ -1190,7 +1190,7 @@ fn test_a_reopened_feed_exports_the_cold_cache_counters_from_zero() {
 /// LOSS-T-25 (LOSS-AREQ3, LOSS-AREQ7): on a fresh state directory the first
 /// scrape exports every served account's cold-cache series (three families,
 /// three causes) at 0, and the first cold turn is then a rise of 1 that
-/// `increase()` sees; 33 served accounts are bounded at 297 series, 32 by
+/// `increase()` sees; 65 served accounts are bounded at 585 series, 64 by
 /// name and the `other` pair.
 #[test]
 fn test_a_fresh_feed_declares_every_served_account_at_zero() {
@@ -1272,14 +1272,14 @@ fn test_a_fresh_feed_declares_every_served_account_at_zero() {
         "the declared set did not grow: {after:?}"
     );
 
-    // The bound: 33 served accounts are 32 named pairs and `other`, 297 series.
-    let many: Vec<String> = (0..33).map(|index| format!("acct-{index:02}")).collect();
+    // The bound: 65 served accounts are 64 named pairs and `other`, 585 series.
+    let many: Vec<String> = (0..65).map(|index| format!("acct-{index:02}")).collect();
     let bounded = ColdCacheFeed::in_memory();
     bounded.declare(served(&many.iter().map(String::as_str).collect::<Vec<_>>()));
     let snapshot = bounded.snapshot();
     assert_eq!(
         snapshot.series.len() * 3,
-        297,
+        585,
         "{} label sets",
         snapshot.series.len()
     );
