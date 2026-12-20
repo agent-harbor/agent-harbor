@@ -3131,11 +3131,12 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
      `ah session transcript <prior-session-id>` (with `--turns` and `--since`) and
      `ah session logs <prior-session-id>`
      ([CLI/session.md → ah session transcript](CLI/session.md#ah-session-transcript)).
-   - Whether an entry the conversation's own session wrote counts as the journal
-     moving on. An entry the session wrote in a turn that overlapped no other is
-     known to it, and is neither counted nor carried in its next prompt
-     (_Manager decision 2026-12-21, open to the operator's veto_). _Until 2026-12-20 this was open for the operator: counted, a
-     conversation that records a decision would restart at its next message._
+   - ☐ Open, for the operator: whether an entry the conversation's own session wrote
+     counts as the journal moving on. ☐ Proposed (pending the operator,
+     q-20261220T233755-d75c2e): an entry the session wrote in a turn that
+     overlapped no other is known to it, and is neither counted nor carried in its
+     next prompt. Counted, a conversation that records a decision would restart
+     at its next message.
 
 <a id="capturing-operator-statements-areq-behavior-and-host-memory-distillation"></a>
 
@@ -3469,8 +3470,9 @@ the REST turn route, the ACP facade and the TUI.
   "Moved on" is measured by volume:
   - **What is counted.** The items recorded since the session's seed, of the
     kinds in `conversation-stickiness-ended-by`, estimated as the seed estimates
-    them (bytes / 4). An entry the session wrote in a turn that overlapped no
-    other is known to it and is not counted (_Manager decision 2026-12-21, open to the operator's veto_).
+    them (bytes / 4). ☐ Proposed (pending the operator,
+    q-20261220T233755-d75c2e): an entry the session wrote in a turn that
+    overlapped no other is known to it and is not counted.
   - **Kept.** While the count stays under
     `conversation-stickiness-journal-tokens`, the turn goes to the session, and
     its prompt carries the counted items recorded since the session's last
