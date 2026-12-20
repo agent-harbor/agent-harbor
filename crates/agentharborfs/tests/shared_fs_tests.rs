@@ -25,13 +25,16 @@
 
 use agentharborfs::config::{BackstoreSpec, ModeConfig};
 use agentharborfs::modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
-use agentharborfs::{AgentHarborFsError, AgentHarborFsMode};
+use agentharborfs::{AgentHarborFsError, AgentHarborFsMode, SetupResult};
 use ah_process_output::ReliableOutput;
 use ci_skip_tracker::skip_void;
 use rstest::rstest;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+mod open_pairing;
+use open_pairing::{CLOSE_DEADLINE, PairingCheck};
 
 /// Transport type for test parametrization. Variants are declared
 /// unconditionally so the supporting `transport_available` /
@@ -451,8 +454,14 @@ struct TestSetup {
     working_dir: PathBuf,
     /// None when reusing a pre-existing mount (FUSE or FSKit InMemory).
     mode: Option<Box<dyn AgentHarborFsMode>>,
+    /// The environment the transport runs commands with (empty for a
+    /// pre-existing mount).
+    env_vars: std::collections::HashMap<String, String>,
     /// True if working_dir is a subdirectory we created inside a pre-existing mount.
     is_subdir: bool,
+    /// The case's pairing check (`open_pairing`), on the transports that
+    /// run it; an error when it should run and cannot be set up.
+    pairing: Option<Result<PairingCheck, String>>,
 }
 
 impl TestSetup {
@@ -482,10 +491,14 @@ impl TestSetup {
                 minimum_reusable_fuse_capacity_bytes.filter(|_| transport == Transport::Fuse);
             if let Some(mount_point) = try_preexisting_mount_at(&mount_path, required_capacity) {
                 let subdir = create_test_subdir(&mount_point)?;
+                let pairing = (transport == Transport::FSKit)
+                    .then(|| PairingCheck::fskit(&mount_point, &subdir));
                 return Ok(Self {
                     working_dir: subdir,
                     mode: None,
+                    env_vars: Default::default(),
                     is_subdir: true,
+                    pairing,
                 });
             }
             if transport != Transport::Fuse {
@@ -499,12 +512,22 @@ impl TestSetup {
         }
 
         let mode = create_mode(transport);
-        let working_dir = setup_mode_with_backstore(mode.as_ref(), backstore).await?;
+        let setup = setup_mode_with_backstore(mode.as_ref(), backstore).await?;
         Ok(Self {
-            working_dir,
+            pairing: pairing_check_for_fresh_mount(transport, &setup),
+            working_dir: setup.working_dir,
+            env_vars: setup.env_vars,
             mode: Some(mode),
             is_subdir: false,
         })
+    }
+
+    /// The case's pairing check, after its command passed and before the
+    /// teardown: no open of a file under the case's directory is left once
+    /// its processes are gone (`open_pairing`). `Ok` on the transports that
+    /// do not run it.
+    async fn check_pairing(&self) -> Result<(), AgentHarborFsError> {
+        run_pairing_check(self.pairing.as_ref()).await
     }
 
     /// Run a test command against this setup.
@@ -559,6 +582,28 @@ impl TestSetup {
         }
 
         Ok(HelperOutcome::Passed)
+    }
+
+    /// Start the helper as a long-lived process in this setup's transport
+    /// (its environment and working directory), with piped stdin and
+    /// stdout, for a test that drives it step by step.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn spawn_helper(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<std::process::Child, String> {
+        let helper_path = find_test_helper_path()?;
+        std::process::Command::new(helper_path)
+            .args(args)
+            .envs(&self.env_vars)
+            .envs(extra_env.iter().copied())
+            .current_dir(&self.working_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("starting the test helper: {e}"))
     }
 
     /// Clean up the test environment.
@@ -775,7 +820,7 @@ mod helper_outcome_tests {
 async fn setup_mode_with_backstore(
     mode: &dyn AgentHarborFsMode,
     backstore: BackstoreConfig,
-) -> Result<PathBuf, AgentHarborFsError> {
+) -> Result<SetupResult, AgentHarborFsError> {
     // Create a temporary directory to use as the lower layer (base_dir).
     // This provides the initial filesystem state that the test commands see.
     let temp_dir = tempfile::Builder::new()
@@ -815,7 +860,38 @@ async fn setup_mode_with_backstore(
     // (it will be cleaned up when the test process exits)
     std::mem::forget(temp_dir);
 
-    Ok(result.working_dir)
+    Ok(result)
+}
+
+/// The pairing check of a case on a fresh mount (`open_pairing`): on the
+/// interpose transport of a POSIX host, through the case's own daemon; on
+/// FSKit, through the extension, for the whole mount (the case has it to
+/// itself). `None` on the transports that do not run it.
+fn pairing_check_for_fresh_mount(
+    transport: Transport,
+    setup: &SetupResult,
+) -> Option<Result<PairingCheck, String>> {
+    match transport {
+        Transport::Interpose if cfg!(unix) => Some(PairingCheck::interpose(&setup.env_vars)),
+        Transport::FSKit => Some(PairingCheck::fskit(&setup.working_dir, &setup.working_dir)),
+        _ => None,
+    }
+}
+
+/// Run a case's pairing check, if it has one.
+async fn run_pairing_check(
+    pairing: Option<&Result<PairingCheck, String>>,
+) -> Result<(), AgentHarborFsError> {
+    match pairing {
+        None => Ok(()),
+        Some(Err(e)) => Err(AgentHarborFsError::CommandFailed(format!(
+            "the pairing check could not be set up: {e}"
+        ))),
+        Some(Ok(check)) => check
+            .await_all_closed(CLOSE_DEADLINE)
+            .await
+            .map_err(|e| AgentHarborFsError::CommandFailed(format!("pairing check: {e}"))),
+    }
 }
 
 // =============================================================================
@@ -979,7 +1055,15 @@ async fn run_fs_test(
                 skip_void!(&msg);
             }
         };
-    let result = setup.run_command(cmd, &[setup.working_dir.to_str().unwrap()]).await;
+    let mut result = setup.run_command(cmd, &[setup.working_dir.to_str().unwrap()]).await;
+    // Every open of a file the command made must be closed once its
+    // processes are gone (`open_pairing`); checked before the teardown,
+    // while the mount and its server still exist.
+    if let Ok(HelperOutcome::Passed) = result {
+        if let Err(e) = setup.check_pairing().await {
+            result = Err(e);
+        }
+    }
     setup.teardown().await;
     match result {
         Ok(HelperOutcome::Passed) => {}
@@ -1149,10 +1233,13 @@ emit_full_transport_cases! {
         };
 
         let test_file = setup.working_dir.join("basic_open_test.txt");
-        let result = setup
+        let mut result = setup
             .run_command("basic-open", &[test_file.to_str().unwrap()])
             .await
             .and_then(HelperOutcome::require_passed);
+        if result.is_ok() {
+            result = setup.check_pairing().await;
+        }
         setup.teardown().await;
 
         result.unwrap_or_else(|e| {
@@ -1162,6 +1249,191 @@ emit_full_transport_cases! {
             )
         });
     }
+}
+
+// The pairing check sees an open while it is open, and stops seeing it
+// once it is closed, by an explicit close or by the exit of the process
+// that held it (`open_pairing`). Without this, a check that never saw any
+// handle (a wrong prefix, a server that lists nothing) would pass every
+// case. It runs on the transports that run the check.
+//
+// A helper process (`shared-open-peer script`, driven over its stdin and
+// stdout) creates `held-open` in the case's directory and holds it open
+// read-write. On interpose it runs in the shim's FD-less mode, in which the
+// daemon holds a core handle for each open the process holds: a
+// descriptor-passing open hands the process a host descriptor and closes
+// its core handle at once, so it has nothing for the check to see.
+#[cfg(unix)]
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[cfg_attr(
+    target_os = "macos",
+    case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)
+)]
+#[cfg_attr(
+    target_os = "macos",
+    case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)
+)]
+#[tokio::test]
+async fn test_pairing_check_sees_held_open(
+    #[case] transport: Transport,
+    #[case] backstore: BackstoreConfig,
+) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_pairing_check_sees_held_open for {transport} transport ({backstore:?} \
+             backstore): infrastructure not available"
+        ));
+    }
+    require_test_helper!(transport);
+    let setup = match TestSetup::new(transport, backstore, None).await {
+        Ok(s) => s,
+        Err(e) => skip_void!(&format!(
+            "test_pairing_check_sees_held_open for {transport} transport ({backstore:?} \
+             backstore): setup failed: {e}"
+        )),
+    };
+    let result = pairing_check_sees_held_open(&setup, transport).await;
+    setup.teardown().await;
+    result.unwrap_or_else(|e| {
+        panic!(
+            "test_pairing_check_sees_held_open failed for {transport} transport \
+             ({backstore:?} backstore): {e}"
+        )
+    });
+}
+
+#[cfg(unix)]
+async fn pairing_check_sees_held_open(
+    setup: &TestSetup,
+    transport: Transport,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+
+    const FILE_NAME: &str = "held-open";
+    let check = match &setup.pairing {
+        Some(Ok(check)) => check,
+        Some(Err(e)) => return Err(format!("the pairing check could not be set up: {e}")),
+        None => return Err(format!("the {transport} transport has no pairing check")),
+    };
+    let file = setup.working_dir.join(FILE_NAME);
+    let file = file.to_str().ok_or("the case directory is not UTF-8")?;
+
+    // The interpose shim's FD-less mode (`specs/SSH-Remote-Sessions.md`
+    // § 4.4), so the daemon holds a core handle for each open.
+    let extra_env: &[(&str, &str)] = if transport == Transport::Interpose {
+        &[("AGENTHARBORFS_INTERPOSE_REMOTE", "1")]
+    } else {
+        &[]
+    };
+    // One scripted peer: each command line is answered with `ok`.
+    let spawn = |setup: &TestSetup| -> Result<_, String> {
+        let mut child =
+            setup.spawn_helper(&["shared-open-peer", "script", file, "holder"], extra_env)?;
+        let stdin = child.stdin.take().ok_or("the helper has no stdin")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("the helper has no stdout")?);
+        Ok((child, stdin, stdout))
+    };
+    let step = |stdin: &mut std::process::ChildStdin,
+                stdout: &mut BufReader<std::process::ChildStdout>,
+                command: &str|
+     -> Result<(), String> {
+        writeln!(stdin, "{command}")
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("sending {command:?} to the helper: {e}"))?;
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("reading the helper's answer to {command:?}: {e}"))?;
+        match line.trim_end() {
+            "ok" => Ok(()),
+            "" => Err(format!(
+                "the helper exited before answering {command:?} (its stderr is above)"
+            )),
+            other => Err(format!("the helper answered {command:?} with {other:?}")),
+        }
+    };
+    // The interpose daemon gives the check the detail, so the held file
+    // must be listed by name; the FSKit extension gives counts, so it must
+    // count one open for writing.
+    let held_here = |reply: &open_pairing::Reply| match reply {
+        open_pairing::Reply::Detail(reply) => reply
+            .handles
+            .iter()
+            .any(|h| h.write && Path::new(&*String::from_utf8_lossy(&h.path)).ends_with(FILE_NAME)),
+        open_pairing::Reply::Count(reply) => reply.total == 1 && reply.write == 1,
+    };
+
+    // Held open: the check's query sees it, and the check fails naming it
+    // (on FSKit, naming the case's directory and the count).
+    let (mut child, mut stdin, mut stdout) = spawn(setup)?;
+    step(&mut stdin, &mut stdout, "create initial")?;
+    step(&mut stdin, &mut stdout, "open-rw")?;
+    let reply = check.reply(CLOSE_DEADLINE).await?;
+    if !held_here(&reply) {
+        return Err(format!(
+            "with {FILE_NAME} held open read-write, handles.list {} answered {reply:?}",
+            check.prefix()
+        ));
+    }
+    let named: Vec<String> = match reply {
+        open_pairing::Reply::Detail(_) => vec![FILE_NAME.to_string()],
+        open_pairing::Reply::Count(_) => vec![
+            check.label().to_string(),
+            "1 open file handle(s)".to_string(),
+        ],
+    };
+    match check.await_all_closed(Duration::from_millis(500)).await {
+        Ok(()) => {
+            return Err(format!(
+                "the pairing check passed while {FILE_NAME} was held open"
+            ));
+        }
+        Err(e) if named.iter().all(|n| e.contains(n.as_str())) => {}
+        Err(e) => {
+            return Err(format!(
+                "the pairing check failed without naming {named:?}: {e}"
+            ));
+        }
+    }
+
+    // Closed explicitly, half a second after the check starts waiting: the
+    // check keeps asking until the close arrives, then passes. A check that
+    // judged on its first answer, or gave up before its deadline, fails
+    // here. The delay only orders the close after the check's first query;
+    // the check itself never sleeps a fixed time.
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let closed = step(&mut stdin, &mut stdout, "close");
+        (stdin, stdout, closed)
+    });
+    let waited = check.await_all_closed(CLOSE_DEADLINE).await;
+    let closed;
+    (stdin, stdout, closed) = closer.join().map_err(|_| "the closing thread panicked")?;
+    closed?;
+    waited.map_err(|e| format!("after an explicit close: {e}"))?;
+
+    // Held open again, then the process is killed, so it never closes the
+    // descriptor itself (an orderly exit would: the helper closes what it
+    // holds when its input ends). The filesystem closes it (FSKit: the
+    // kernel's close of the dead process's descriptors reaches closeItem;
+    // interpose: the daemon when the process's connection ends), and the
+    // check passes once it has.
+    step(&mut stdin, &mut stdout, "open-ro")?;
+    let reply = check.reply(CLOSE_DEADLINE).await?;
+    if reply.total() == 0 {
+        return Err(format!(
+            "with {FILE_NAME} held open read-only, handles.list {} listed nothing",
+            check.prefix()
+        ));
+    }
+    child.kill().map_err(|e| format!("killing the helper: {e}"))?;
+    child.wait().map_err(|e| format!("waiting for the killed helper: {e}"))?;
+    drop(stdin);
+    check
+        .await_all_closed(CLOSE_DEADLINE)
+        .await
+        .map_err(|e| format!("after the holder was killed holding it open: {e}"))
 }
 
 // Note: test_large_file and test_multiple_files are excluded because they require
@@ -1459,7 +1731,7 @@ async fn setup_overlay_test(
     mode: &dyn AgentHarborFsMode,
     backstore: BackstoreConfig,
     transport: Transport,
-) -> Result<PathBuf, AgentHarborFsError> {
+) -> Result<SetupResult, AgentHarborFsError> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("agentharborfs-overlay-test-");
     let temp_dir = match overlay_lower_root_base(transport) {
@@ -1503,7 +1775,7 @@ async fn setup_overlay_test(
 
     let result = mode.setup(&config).await?;
     std::mem::forget(temp_dir);
-    Ok(result.working_dir)
+    Ok(result)
 }
 
 /// Run a single overlay-flavoured test through the overlay-specific
@@ -1526,8 +1798,8 @@ async fn run_overlay_fs_test(
         );
     }
     let mode = create_mode(transport);
-    let working_dir = match setup_overlay_test(mode.as_ref(), backstore, transport).await {
-        Ok(dir) => dir,
+    let setup = match setup_overlay_test(mode.as_ref(), backstore, transport).await {
+        Ok(setup) => setup,
         Err(e) => {
             skip_void!(&format!(
                 "{} for {} transport ({:?} backstore): overlay setup failed: {}",
@@ -1535,14 +1807,18 @@ async fn run_overlay_fs_test(
             ));
         }
     };
-    let result = run_test_command(
+    let working_dir = &setup.working_dir;
+    let mut result = run_test_command(
         mode.as_ref(),
-        &working_dir,
+        working_dir,
         cmd,
         &[working_dir.to_str().unwrap()],
     )
     .await
     .and_then(HelperOutcome::require_passed);
+    if result.is_ok() {
+        result = run_pairing_check(pairing_check_for_fresh_mount(transport, &setup).as_ref()).await;
+    }
     let _ = mode.teardown().await;
     result.unwrap_or_else(|e| {
         panic!(

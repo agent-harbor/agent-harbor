@@ -116,10 +116,13 @@ The adapter keeps one open record per FSKit open of a regular file. The caller o
 - Retiring a record closes its handle in the core under the registered PID that opened it.
 - The open records are the only store of open handles; `FSItem.userData` holds none. Reclaiming an item retires all its records.
 - Removing or renaming over an item retires none of its records: an item removed while open stays open for the identities that hold it, as POSIX requires for an unlinked open file, and their closes retire their records.
+- Every open is paired with a close. When a process exits, the kernel closes its descriptors and FSKit calls `closeItem` for each open file description it ends, so once the processes that opened an item are gone, none of their records remains. Each record holds one core handle opened by the item's path, so a record that outlives its opener is a core handle still open under that path: the `handles.list` control request (§ Control Plane) counts them, and the shared filesystem suite checks after every case on FSKit that the count under the case's directory reaches zero, allowing for the closes FSKit delivers after the case's processes have exited. The extension answers `handles.list` with counts only, never the handles' owners or paths, because it treats no caller of its control RPC as daemon-scoped; so an FSKit failure gives the case's directory and the number of handles left, and the same case on the interpose transport, whose daemon gives a daemon-scoped caller the detail, says which they are.
 
 _Approved 2026-12-19 by ZK (SEC-984 spec amendments)._
 
 _The section's lead sentence and the bullet on a close retiring another identity's record: manager decision 2026-12-20 (security review), open to the operator's veto._
+
+_The bullet on every open being paired with a close: added 2026-12-20 (SEC-984), awaiting the operator's approval._
 
 ### Branch Directory Model
 
@@ -160,6 +163,7 @@ The FSKit adapter uses an **xattr-based RPC** mechanism on the pseudo-file `<mou
 - Creating snapshots
 - Creating branches from snapshots
 - Listing snapshots and branches
+- Counting the core's open file handles under a path, by mode (`handles.list`, [AgentHarborFS-Control-Messages](AgentHarborFS-Control-Messages.md) § Operations): the count reply only, which names no file, handle or process; the per-handle detail is the interpose daemon's, for a daemon-scoped caller
 
 **Note:** The `branch.bind` method does not exist in FSKit mode; branch resolution is path-based.
 

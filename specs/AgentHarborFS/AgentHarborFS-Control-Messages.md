@@ -12,6 +12,11 @@ AgentHarborFS exposes a small control plane to manage snapshots and branches on 
 - branch.create — create a writable branch from a snapshot (optional name)
 - branch.list — list existing branches (at version 2, each with its genesis parent; see Versioning)
 - host.identity — which host process serves this mount: `-> { pid: u32, instance_nonce: bytes }`, the nonce being the `--instance-nonce` the host was started with (empty without one). A launcher reports a host it started ready only when the mount answers with that host's pid and nonce ([AgentHarborFS-WinFsp-Adapter](AgentHarborFS-WinFsp-Adapter.md) § "Host Startup and Readiness"). Served by the WinFsp host; other servers answer it with an error.
+- handles.list — the server core's open file handles that lie under a path. The request is `{ path_prefix }`; which reply a caller gets depends on who the caller is, never on what it asks, because the detail names other processes and the files they hold open:
+  - **Detail**, only for a daemon-scoped caller (an unbound connection to the interpose daemon): `{ path_prefix, total, handles: [{ handle, owner, read, write, path }] }`. `owner` is the core PID the handle was opened under; `handles` lists the matching handles in ascending handle id only while the reply's SSZ encoding stays within 2048 bytes, and `total` counts all of them. On a bound channel the request is `daemon_scope_refused` (§ Bound control channels).
+  - **Counts**, for every other caller: `{ path_prefix, total, read, write }` — how many open file handles lie under the path, and how many of them are open for reading and for writing. It names no file, handle or process. This is the reply of the FSKit extension's control RPC and of the FSKit host's control service: neither treats any caller as daemon-scoped. The server resolves `path_prefix` as it resolves any path a caller names: on an FSKit mount, `/branches/<id>/…` is a path in branch `<id>`, `/branches/<id>` that branch, `/` and `/branches` every branch, and any other path a path in the default branch (the FSKit extension; the FSKit host serves files only under `/branches`). A handle counts only in the branch it was opened in, so a count never includes another branch's opens of the same path.
+
+  In both, `path_prefix` is an absolute path of at most 1024 bytes of UTF-8, compared with each handle's path component by component; `/` covers every open file handle. A handle's path is the path, within its branch, it was opened by: a rename or removal of the file does not change it, so a file removed while open still counts under the directory it was opened in. Directory handles do not count. The reply echoes `path_prefix`, so a client can tell its reply from the reply to another request; a count reply fits the FSKit extension's 4096-byte control response buffer whatever the prefix. A prefix that is not an absolute UTF-8 path, or is longer than 1024 bytes, is refused with `EINVAL` (22). Served by the interpose daemon (detail), the FSKit extension and the FSKit host's control service (counts); other servers answer it with an error. A test uses it to check that every open of a file it made was closed ([AgentHarborFS-FsKit-Adapter](AgentHarborFS-FsKit-Adapter.md) § Open Records). The request and both replies are variants appended to their unions (§ Versioning), so a server that predates them answers the request as an unknown request.
 
 **Branch Directory Model:**
 
@@ -184,12 +189,15 @@ that begins with the name:
 | `own_branch_immutable`    | `branch.delete`, `close_session`, a policy or name change, or `branch.endpoint` revocation naming the caller's own branch                                                                                                                                                                                                                              |
 | `outside_branch_scope`    | any request naming a branch or snapshot not in `S`: an ancestor of `B` (the baseline among them), a sibling, an unrelated branch, or an id the server does not hold (an unknown id gets the same answer, so the error reveals nothing); `branch.create` with an empty `from` (a blank branch reads the lower layer, that is, the baseline or the host) |
 | `branch_policy_inherited` | `branch.create` that names a `path_policy` or `workspace_prefix`; a child takes its parent's                                                                                                                                                                                                                                                           |
-| `daemon_scope_refused`    | `interpose.set`, `policy.set`, `backstore.*`, `snapshot.export` and its release, and the `daemon_state.*` queries                                                                                                                                                                                                                                      |
+| `daemon_scope_refused`    | `interpose.set`, `policy.set`, `backstore.*`, `snapshot.export` and its release, the `daemon_state.*` queries and `handles.list`                                                                                                                                                                                                                       |
 
 An unbound channel is not restricted by this section. The server applies these
 checks itself; a client-side check in `ah` is a convenience, not the boundary.
 
 Approved by Zahary Karadjov, 2026-11-25 (WA3b v5, D2).
+
+`handles.list` in the `daemon_scope_refused` row: added 2026-12-20 (SEC-984),
+awaiting the operator's approval.
 
 Implementation status (2026-11-25): on Linux and macOS the interpose daemon
 enforces this section: the kernel-attested caller (pid, parent, uid and gid;
@@ -200,8 +208,8 @@ or under a short per-user directory in `/tmp` when a path beside it would
 not fit a Unix socket path, and revoked when its branch is deleted), `bound_connection_rebind`,
 `outside_branch_scope`, `branch_policy_inherited`, `own_branch_immutable`
 (`branch.delete`, `close_session`), `daemon_scope_refused` (`interpose.set`,
-`snapshot.export` and its release, the `daemon_state.*` queries and
-`backstore.status`), `branch.delete` (a strict descendant only on a bound
+`snapshot.export` and its release, the `daemon_state.*` queries,
+`backstore.status` and `handles.list`), `branch.delete` (a strict descendant only on a bound
 channel; a branch a live process is bound to is `EBUSY` without `force`) and
 the scoped lists, and `created_within` kept in the persistent store with
 each branch and snapshot (`d2c29f77c01` for the four defects of

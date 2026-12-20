@@ -18,14 +18,14 @@ use agentharborfs_core::{
     CachePolicy, CaseSensitivity, FsConfig, FsCore, FsLimits, MemoryPolicy, OpenOptions,
 };
 use agentharborfs_proto::{
-    BranchGenesisInfo, BranchInfo, Request, Response, SnapshotCreateRequest, SnapshotGenesisInfo,
-    SnapshotInfo, SnapshotListRequest,
+    BranchGenesisInfo, BranchInfo, HandlesListRequest, Request, Response, SnapshotCreateRequest,
+    SnapshotGenesisInfo, SnapshotInfo, SnapshotListRequest,
 };
 use ssz::{Decode, Encode};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
@@ -899,11 +899,46 @@ fn handle_control_request(core: &FsCore, request: Request) -> Response {
         ),
         Request::BranchDelete((_, req)) => handle_branch_delete(core, req),
         Request::SnapshotDelete((_, req)) => handle_snapshot_delete(core, req),
+        // How many open file handles lie under a path, and nothing more
+        // (`AgentHarborFS-Control-Messages.md` § Operations): no caller of
+        // this path is daemon-scoped, so it gets counts, never the owners,
+        // ids or paths of other processes' opens.
+        Request::HandlesList((_, req)) => handles_count_reply(core, &req),
         Request::BranchBind((_, _)) => Response::error(
             "BranchBind not supported in FSKit mode. Use branch directories instead.".into(),
             Some(95),
         ),
         _ => Response::error("Unsupported control operation".into(), Some(95)),
+    }
+}
+
+/// The reply to a `handles.list` control request on this library's control
+/// path (`af_control_request`, which the FSKit extension serves through the
+/// mount's `user.afs.rpc` extended attribute): counts only
+/// (`AgentHarborFS-Control-Messages.md` § Operations). The prefix is
+/// resolved by [`handles_count_scope`], as [`af_open`] resolves a path.
+pub fn handles_count_reply(core: &FsCore, request: &HandlesListRequest) -> Response {
+    core.handles_count_reply(request, handles_count_scope)
+}
+
+/// The open file handles a `handles.list` prefix covers on this library's
+/// mount layout, resolved as [`af_open`] resolves a path (see
+/// [`resolve_branch_path`]): `/branches/<id>/…` is a path in branch `<id>`,
+/// `/branches/<id>` that whole branch, and `/` and `/branches` hold every
+/// branch. Any other path is a path in the default branch, where a control
+/// request, which names no process, resolves it (`FsCore::open` resolves a
+/// path in the opener's bound branch, and an unbound one in the default).
+pub fn handles_count_scope(prefix: &str) -> agentharborfs_core::OpenHandleScope {
+    use agentharborfs_core::OpenHandleScope;
+    match resolve_branch_path(prefix) {
+        ResolvedBranchPath::Root | ResolvedBranchPath::BranchesContainer => OpenHandleScope::Every,
+        ResolvedBranchPath::BranchRoot(branch) => OpenHandleScope::Branch(branch),
+        ResolvedBranchPath::BranchPath(branch, path) => {
+            OpenHandleScope::Under(branch, PathBuf::from(path))
+        }
+        ResolvedBranchPath::Regular => {
+            OpenHandleScope::Under(agentharborfs_core::BranchId::DEFAULT, PathBuf::from(prefix))
+        }
     }
 }
 
@@ -3623,6 +3658,222 @@ mod tests {
             other => panic!("Expected SnapshotCreate, got: {:?}", other),
         }
 
+        unsafe { af_fs_destroy(fs) };
+    }
+
+    /// `af_open` with `options` as `pid`, returning the handle.
+    fn open_as(fs: u64, pid: u32, path: &str, options: &str) -> u64 {
+        let path_c = CString::new(path).unwrap();
+        let options = CString::new(options).unwrap();
+        let mut handle = 0u64;
+        assert_eq!(
+            unsafe { af_open(fs, pid, path_c.as_ptr(), options.as_ptr(), &mut handle) } as i32,
+            0,
+            "open {path}"
+        );
+        handle
+    }
+
+    /// The raw reply of `af_control_request` to `handles.list prefix`, in
+    /// the 4096-byte buffer the FSKit extension uses.
+    fn handles_list_raw(fs: u64, prefix: &str) -> Vec<u8> {
+        let request = Request::handles_list(prefix.to_string()).as_ssz_bytes();
+        let mut buffer = vec![0u8; 4096];
+        let mut len = 0usize;
+        let rc = unsafe {
+            af_control_request(
+                fs,
+                request.as_ptr(),
+                request.len(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc as i32, 0, "af_control_request for handles.list {prefix}");
+        buffer.truncate(len);
+        buffer
+    }
+
+    /// The count reply to `handles.list prefix` on the control path.
+    fn handles_count(fs: u64, prefix: &str) -> agentharborfs_proto::HandlesCountResponse {
+        match Response::from_ssz_bytes(&handles_list_raw(fs, prefix)).expect("an SSZ reply") {
+            Response::HandlesCount(reply) => {
+                assert_eq!(reply.path_prefix, prefix.as_bytes(), "the prefix is echoed");
+                reply
+            }
+            other => panic!("expected a handles.list count reply for {prefix}, got {other:?}"),
+        }
+    }
+
+    const CREATE_RW: &str = r#"{"read":true,"write":true,"create":true}"#;
+    const OPEN_RW: &str = r#"{"read":true,"write":true}"#;
+    const OPEN_RO: &str = r#"{"read":true}"#;
+
+    /// `handles.list` through the control entry point the FSKit extension
+    /// calls (`af_control_request`): an open made by `af_open` counts under
+    /// its directory, by mode, until its `af_close`. The shared filesystem
+    /// suite relies on this to check, after each case on FSKit, that every
+    /// open of a file was closed.
+    #[test]
+    fn handles_list_counts_an_open_until_its_close() {
+        let fs = create_test_fs();
+        let dir = CString::new("/pairing").unwrap();
+        assert_eq!(unsafe { af_mkdir(fs, 1, dir.as_ptr(), 0o755) } as i32, 0);
+
+        let created = open_as(fs, 1, "/pairing/held", CREATE_RW);
+        assert_eq!(unsafe { af_close(fs, 1, created) } as i32, 0);
+        assert_eq!(
+            handles_count(fs, "/pairing").total,
+            0,
+            "the create's handle was closed"
+        );
+
+        let rw = open_as(fs, 1, "/pairing/held", OPEN_RW);
+        let ro = open_as(fs, 2, "/pairing/held", OPEN_RO);
+        let reply = handles_count(fs, "/pairing");
+        assert_eq!((reply.total, reply.read, reply.write), (2, 2, 1));
+        assert_eq!(
+            handles_count(fs, "/pairing/held").total,
+            2,
+            "the file itself"
+        );
+        assert_eq!(
+            handles_count(fs, "/").total,
+            2,
+            "the root covers every open"
+        );
+        assert_eq!(
+            handles_count(fs, "/other").total,
+            0,
+            "another directory has none"
+        );
+        assert_eq!(handles_count(fs, "/pair").total, 0, "compared by component");
+
+        assert_eq!(unsafe { af_close(fs, 1, rw) } as i32, 0);
+        let reply = handles_count(fs, "/pairing");
+        assert_eq!((reply.total, reply.read, reply.write), (1, 1, 0));
+        assert_eq!(unsafe { af_close(fs, 2, ro) } as i32, 0);
+        assert_eq!(handles_count(fs, "/pairing").total, 0, "closed");
+
+        // Many opens of long paths: the reply is counts, whatever the paths.
+        let long = format!("/pairing/{}", "n".repeat(200));
+        let mut handles = vec![open_as(fs, 1, &long, CREATE_RW)];
+        for _ in 0..40 {
+            handles.push(open_as(fs, 1, &long, OPEN_RW));
+        }
+        assert_eq!(handles_count(fs, "/pairing").total, 41);
+        for handle in handles {
+            assert_eq!(unsafe { af_close(fs, 1, handle) } as i32, 0);
+        }
+        assert_eq!(handles_count(fs, "/pairing").total, 0);
+
+        // The longest accepted prefix still fits the extension's buffer; a
+        // longer one, a relative one and a non-UTF-8 one are refused.
+        let longest = format!(
+            "/{}",
+            "p".repeat(agentharborfs_proto::HANDLES_LIST_MAX_PREFIX_BYTES - 1)
+        );
+        assert_eq!(handles_count(fs, &longest).total, 0);
+        for refused in [format!("{longest}q"), "pairing".to_string()] {
+            match Response::from_ssz_bytes(&handles_list_raw(fs, &refused)).unwrap() {
+                Response::Error(err) => assert_eq!(err.code, Some(22), "{refused}"),
+                other => panic!("{refused} must be refused, got {other:?}"),
+            }
+        }
+
+        unsafe { af_fs_destroy(fs) };
+    }
+
+    /// No caller of the control path is daemon-scoped, so its `handles.list`
+    /// reply carries counts only: no path, no owner PID, no handle id. Checked on
+    /// the bytes the extension would hand back, so a reply of any shape
+    /// that leaks a name or a PID fails it.
+    #[test]
+    fn handles_list_on_the_control_path_names_no_file_handle_or_process() {
+        const SECRET_NAME: &str = "secret-name-7c1e";
+        const OWNER: u32 = 0x5EC0_4D3C;
+        let fs = create_test_fs();
+        let dir = CString::new("/pairing").unwrap();
+        assert_eq!(unsafe { af_mkdir(fs, 1, dir.as_ptr(), 0o755) } as i32, 0);
+        let path = format!("/pairing/{SECRET_NAME}");
+        let created = open_as(fs, OWNER, &path, CREATE_RW);
+        let held = open_as(fs, OWNER, &path, OPEN_RO);
+
+        let contains = |haystack: &[u8], needle: &[u8]| {
+            haystack.windows(needle.len()).any(|window| window == needle)
+        };
+        for prefix in ["/", "/pairing"] {
+            let raw = handles_list_raw(fs, prefix);
+            let reply = Response::from_ssz_bytes(&raw).expect("an SSZ reply");
+            assert!(
+                matches!(reply, Response::HandlesCount(ref r) if r.total == 2),
+                "handles.list {prefix} on the control path must be a count reply of 2, got {reply:?}"
+            );
+            assert!(
+                !contains(&raw, SECRET_NAME.as_bytes()),
+                "handles.list {prefix} disclosed an open file's name: {reply:?}"
+            );
+            assert!(
+                !contains(&raw, &OWNER.to_le_bytes()) && !contains(&raw, &OWNER.to_be_bytes()),
+                "handles.list {prefix} disclosed an opener's PID: {reply:?}"
+            );
+        }
+
+        assert_eq!(unsafe { af_close(fs, OWNER, held) } as i32, 0);
+        assert_eq!(unsafe { af_close(fs, OWNER, created) } as i32, 0);
+        unsafe { af_fs_destroy(fs) };
+    }
+
+    /// A prefix is resolved as `af_open` resolves a path: `/branches/<id>/…`
+    /// is a path in that branch, any other path one in the default branch.
+    /// So a count covers only what lies under the path named: another
+    /// branch's opens of the same path never count, `/branches/<id>` covers
+    /// that branch alone, and `/` and `/branches` cover every branch.
+    #[test]
+    fn handles_list_counts_only_what_lies_under_the_path_in_its_branch() {
+        let fs = create_test_fs();
+        let dir = CString::new("/case").unwrap();
+        assert_eq!(unsafe { af_mkdir(fs, 1, dir.as_ptr(), 0o755) } as i32, 0);
+        let snapshot = match do_control_request(fs, Request::snapshot_create(None, None)) {
+            Response::SnapshotCreate(resp) => String::from_utf8(resp.snapshot.id).unwrap(),
+            other => panic!("expected SnapshotCreate, got {other:?}"),
+        };
+        let branch = match do_control_request(fs, Request::branch_create(snapshot, None)) {
+            Response::BranchCreate(resp) => String::from_utf8(resp.branch.id).unwrap(),
+            other => panic!("expected BranchCreate, got {other:?}"),
+        };
+
+        // One open of /case/f in the default branch, two in the new branch.
+        let default_open = open_as(fs, 1, "/case/f", CREATE_RW);
+        let in_branch = format!("/branches/{branch}/case/f");
+        let branch_opens = [
+            open_as(fs, 1, &in_branch, CREATE_RW),
+            open_as(fs, 1, &in_branch, OPEN_RO),
+        ];
+
+        assert_eq!(
+            handles_count(fs, "/case").total,
+            1,
+            "the default branch's only"
+        );
+        assert_eq!(
+            handles_count(fs, &format!("/branches/{branch}/case")).total,
+            2
+        );
+        assert_eq!(handles_count(fs, &format!("/branches/{branch}")).total, 2);
+        assert_eq!(
+            handles_count(fs, &format!("/branches/{branch}/other")).total,
+            0
+        );
+        assert_eq!(handles_count(fs, "/branches").total, 3, "every branch");
+        assert_eq!(handles_count(fs, "/").total, 3, "every branch");
+
+        assert_eq!(unsafe { af_close(fs, 1, default_open) } as i32, 0);
+        for handle in branch_opens {
+            assert_eq!(unsafe { af_close(fs, 1, handle) } as i32, 0);
+        }
+        assert_eq!(handles_count(fs, "/").total, 0);
         unsafe { af_fs_destroy(fs) };
     }
 
