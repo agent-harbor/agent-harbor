@@ -56,8 +56,11 @@ prek run cspell        # Spell checking
 prek run shfmt         # Shell formatting
 prek run rustfmt       # Rust formatting
 
-# Stage the auto-fixed files and commit
-git add -A
+# Review what the hooks changed, stage only those files, and commit
+git status --short
+git diff
+git add -- <files the hooks fixed>
+git diff --cached
 git commit -m "style(scope): Apply pre-commit formatting fixes"
 ```
 

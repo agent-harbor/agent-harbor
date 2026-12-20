@@ -136,6 +136,9 @@ struct ViewerSessionParts {
     acp_agent_name: Option<String>,
     shared_view_banner: Option<String>,
     recorded_replay: Option<crate::session_viewer_deps::RecordedReplay>,
+    /// The recorded session's events, folded into its Session Analytics view
+    /// ([`AgentSessionDependencies::recorded_session_events`]).
+    recorded_session_events: Vec<ah_rest_api_contract::SessionEvent>,
     /// The session whose workspace tools the viewer opens, and its
     /// workspace ([`AgentSessionDependencies::workspace_tools_session_id`]
     /// with the viewer's workspace root); `None` leaves every tool
@@ -226,6 +229,7 @@ fn build_viewer_session(
         acp_agent_name,
         shared_view_banner,
         recorded_replay,
+        recorded_session_events,
         workspace_tools,
     } = parts;
     let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
@@ -325,6 +329,9 @@ fn build_viewer_session(
     if let Some(replay) = recorded_replay {
         apply_recorded_replay(&mut session, replay);
     }
+    if !recorded_session_events.is_empty() {
+        session.set_session_events(&recorded_session_events);
+    }
     (session, native_terminal_state)
 }
 
@@ -391,6 +398,7 @@ pub fn build_session_viewer_switchable(
         acp_agent_name: None,
         shared_view_banner: deps.shared_view_banner.clone(),
         recorded_replay: deps.recorded_replay.clone(),
+        recorded_session_events: deps.recorded_session_events.clone(),
         workspace_tools: deps.workspace_tools_session_id.clone().zip(deps.workspace_root.clone()),
     })
     .0
@@ -442,6 +450,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.backlog_floor_rx,
         deps.follower_updates_rx,
         deps.recorded_replay,
+        deps.recorded_session_events,
     )
     .await
 }
@@ -543,6 +552,7 @@ pub fn build_follower_session_view_deps(
         // alongside it.
         has_native_view: true,
         recorded_replay: None,
+        recorded_session_events: Vec::new(),
     }
 }
 
@@ -652,6 +662,7 @@ pub fn build_shared_view_session_deps(
         // A joined shared view is structured-only: no terminal, no switch.
         has_native_view: false,
         recorded_replay: None,
+        recorded_session_events: Vec::new(),
     }
 }
 
@@ -887,8 +898,9 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         0,
         None,
         None,
-        // Not a replayed recording.
+        // Not a replayed recording, and no recorded events to fold.
         None,
+        Vec::new(),
     )
 }
 
@@ -990,6 +1002,7 @@ fn run_agent_activity_loop_sync(
     // `ah agent replay --viewer --ui`: the recording's session events, folded
     // into the Activity model before the loop starts (`apply_recorded_replay`).
     recorded_replay: Option<crate::session_viewer_deps::RecordedReplay>,
+    recorded_session_events: Vec<ah_rest_api_contract::SessionEvent>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -1035,6 +1048,7 @@ fn run_agent_activity_loop_sync(
             acp_agent_name,
             shared_view_banner,
             recorded_replay,
+            recorded_session_events,
             workspace_tools: workspace_tools_session_id.zip(workspace_root.clone()),
         });
 
@@ -1883,6 +1897,7 @@ async fn run_agent_activity_loop(
     backlog_floor_rx: Option<chan::Receiver<u64>>,
     follower_updates_rx: Option<chan::Receiver<crate::follower_updates::FollowerUpdate>>,
     recorded_replay: Option<crate::session_viewer_deps::RecordedReplay>,
+    recorded_session_events: Vec<ah_rest_api_contract::SessionEvent>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1942,6 +1957,7 @@ async fn run_agent_activity_loop(
             backlog_floor_rx,
             follower_updates_rx,
             recorded_replay,
+            recorded_session_events,
         )
     })
     .await?

@@ -124,6 +124,7 @@ mod windows_tests {
                 .chain(&plan.read_write)
                 .chain(&plan.dirs_to_create)
                 .chain(&plan.guarded_ancestors)
+                .chain(&plan.override_dirs)
             {
                 assert!(
                     path.starts_with(scratch),
@@ -538,7 +539,8 @@ mod windows_tests {
     /// the workload starts and cannot be moved away, and Agent Harbor's own
     /// directories above them refuse new entries, so a workload cannot put
     /// a directory of its own where Agent Harbor will store a secret.
-    /// (A missing directory named by an override is a residual, SEC-699 N5.)
+    /// (A missing directory named by an override: see
+    /// `a_missing_override_place_is_created_and_refuses_the_workload`.)
     ///
     /// Falsified by dropping the create-deny of `create_guarded` (the
     /// planted directory and file are then created).
@@ -589,6 +591,529 @@ mod windows_tests {
         f.assert_hidden(&hiding, &secret);
     }
 
+    /// A hidden entry that is a junction stays in place: the workload can
+    /// neither delete the junction nor open it to change its permissions,
+    /// nor move away the directory its target is in, and what the target
+    /// holds stays hidden (a file in it and one level deeper).
+    ///
+    /// Falsified by dropping `guard_link` from `prepare`: the junction can
+    /// then be deleted and opened to change its permissions, and the
+    /// target's directory renamed.
+    #[test]
+    #[serial]
+    fn a_hidden_entry_that_is_a_link_stays_in_place() {
+        let f = Fixture::new();
+        let target_dir = f.profile().join("elsewhere");
+        let target = target_dir.join("dotfiles-keys");
+        let key = f.put(&target.join("hub.apikey"), "ahk_secret");
+        let deeper = f.put(&target.join(r"sub\device.token"), "ahk_deeper");
+        let config = f.profile().join(r".config\agent-harbor");
+        std::fs::create_dir_all(&config).expect("config dir");
+        let link = config.join("keys");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+        let hiding = f.prepare(&[f.work()]);
+        let link_text = link.to_string_lossy().into_owned();
+        let target_dir_text = target_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            f.probe_with(&hiding, "delete", &link_text, &[]),
+            DENIED,
+            "delete the junction"
+        );
+        assert_eq!(
+            f.probe_with(&hiding, "open-link-dac", &link_text, &[]),
+            DENIED,
+            "open the junction to change its permissions"
+        );
+        assert_eq!(
+            f.probe_with(&hiding, "rename", &target_dir_text, &[]),
+            DENIED,
+            "rename the target's directory"
+        );
+        f.assert_hidden(&hiding, &key);
+        f.assert_hidden(&hiding, &deeper);
+        // Still the same junction to the same target.
+        assert_eq!(
+            std::fs::canonicalize(&link).expect("the junction resolves"),
+            std::fs::canonicalize(&target).expect("the target resolves")
+        );
+    }
+
+    /// An override place that does not exist yet is created by the launch:
+    /// the recordings directory is hidden whole, and the database's directory
+    /// refuses new entries from the workload, so the workload can create
+    /// neither the database nor anything else there first.
+    ///
+    /// Falsified by dropping the override-directory loop of `prepare` (the
+    /// database's directory is then missing, so the workload's probe fails
+    /// for a missing directory, not as a refusal).
+    #[test]
+    #[serial]
+    fn a_missing_override_place_is_created_and_refuses_the_workload() {
+        let f = Fixture::new();
+        let overrides = f.profile().parent().expect("scratch root").join("overrides");
+        let recordings = overrides.join("rec");
+        let db_dir = overrides.join("db");
+        std::env::set_var("AH_RECORDINGS_DIR", &recordings);
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let hiding = f.prepare(&[f.work()]);
+        assert!(recordings.is_dir(), "the recordings directory is created");
+        assert!(db_dir.is_dir(), "the database's directory is created");
+        assert_eq!(
+            f.probe(&hiding, "list", &recordings),
+            DENIED,
+            "list the recordings"
+        );
+        assert_eq!(
+            f.probe(&hiding, "write", &recordings.join("s1.ahr")),
+            DENIED,
+            "write into the recordings"
+        );
+        assert_eq!(
+            f.probe(&hiding, "write", &db_dir.join("daemon.sqlite")),
+            DENIED,
+            "create the database first"
+        );
+        assert_eq!(
+            f.probe(&hiding, "mkdir", &db_dir.join("sub")),
+            DENIED,
+            "add a directory"
+        );
+        assert_eq!(
+            f.probe(&hiding, "rename", &db_dir),
+            DENIED,
+            "move the directory away"
+        );
+    }
+
+    /// An override place that already exists is the user's and is left as it
+    /// is: the workload may still add its own files there, while the entries
+    /// the override names (the database, the recordings) stay hidden.
+    #[test]
+    #[serial]
+    fn an_existing_override_place_is_left_to_the_user_with_its_entries_hidden() {
+        let f = Fixture::new();
+        let overrides = f.profile().parent().expect("scratch root").join("overrides");
+        let recordings = overrides.join("rec");
+        let db_dir = overrides.join("db");
+        let capture = f.put(&recordings.join("s1.ahr"), "voice");
+        let database = f.put(&db_dir.join("daemon.sqlite"), "SQLite format 3");
+        std::env::set_var("AH_RECORDINGS_DIR", &recordings);
+        std::env::set_var("AH_DAEMON_DB_PATH", &database);
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &capture);
+        f.assert_hidden(&hiding, &database);
+        assert_eq!(
+            f.probe(&hiding, "write", &db_dir.join("workload-notes.txt")),
+            ALLOWED,
+            "the user's existing directory still takes new files"
+        );
+    }
+
+    /// An existing override place no launch recorded as created is not
+    /// taken for one, whatever it is called, even when it bears Agent
+    /// Harbor's own name: it is not hidden whole (the workload may still list
+    /// it), and only the entries the override names are hidden.
+    ///
+    /// Falsified by trusting an existing place by its name (it is then
+    /// hidden whole and the workload's listing is refused).
+    #[test]
+    #[serial]
+    fn an_existing_place_no_launch_created_is_the_users_whatever_its_name() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\agent-harbor");
+        let database = f.put(&db_dir.join("daemon.sqlite"), "SQLite format 3");
+        std::env::set_var("AH_DAEMON_DB_PATH", &database);
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &database);
+        assert_eq!(
+            f.probe(&hiding, "list", &db_dir),
+            ALLOWED,
+            "a place named agent-harbor that no launch created is not hidden whole"
+        );
+    }
+
+    /// What a launch recognises as a place it created is its own record (by
+    /// file ID, out of every workload's reach), not anything on the
+    /// directory: one made before the launch and given the entries a created
+    /// place carries, including a deny for a SID derived from Agent Harbor's
+    /// public labels, is still the user's and is left as it is (named in a
+    /// warning), not hidden whole as a place a launch created.
+    ///
+    /// Falsified by recognising a place by an entry on it (the forged place is
+    /// then hidden whole and the write below is refused).
+    #[test]
+    #[serial]
+    fn a_place_forged_to_look_created_is_left_as_the_users() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\db");
+        std::fs::create_dir_all(&db_dir).expect("the forged place");
+        // icacls refuses a SID no account maps to; .NET's Set-Acl takes it.
+        for label in ["override-place-v1", "hidden"] {
+            let sid = state_hiding::sid_string(&state_hiding::derived_sid(label));
+            let script = format!(
+                "$acl = Get-Acl -LiteralPath '{dir}'; \
+                 $sid = New-Object System.Security.Principal.SecurityIdentifier '{sid}'; \
+                 $acl.AddAccessRule((New-Object \
+                 System.Security.AccessControl.FileSystemAccessRule($sid, 'ReadData', 'Deny'))); \
+                 Set-Acl -LiteralPath '{dir}' -AclObject $acl",
+                dir = db_dir.display()
+            );
+            let status = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("run powershell");
+            assert!(status.success(), "forge a deny for {sid} with Set-Acl");
+        }
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let hiding = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&hiding, "write", &db_dir.join("notes.txt")),
+            ALLOWED,
+            "a forged place is not taken for one a launch created"
+        );
+    }
+
+    /// A place a launch created that is later replaced by another directory
+    /// under the same name is no longer recognised: the record holds the
+    /// created directory's file ID, which the replacement does not have.
+    ///
+    /// Falsified by recognising a recorded place by its path alone (the
+    /// replacement is then hidden whole and the write below is refused).
+    #[test]
+    #[serial]
+    fn a_created_place_replaced_under_its_name_is_not_recognised() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let _ = f.prepare(&[f.work()]);
+        // The user (this process) moves the created place away and makes a
+        // directory of their own under its name.
+        std::fs::rename(&db_dir, db_dir.with_file_name("db.old")).expect("move the place away");
+        std::fs::create_dir(&db_dir).expect("the replacement");
+        let hiding = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&hiding, "write", &db_dir.join("notes.txt")),
+            ALLOWED,
+            "the replacement is the user's"
+        );
+    }
+
+    /// The outermost directory a launch created above an override place
+    /// cannot be moved away and replaced, at the launch that created it and
+    /// at every later one: the directory holding it refuses the workload
+    /// deleting a child.
+    ///
+    /// Falsified by guarding only the place's immediate parent (the top
+    /// created level can then be renamed).
+    #[test]
+    #[serial]
+    fn the_outermost_created_level_cannot_be_moved_away() {
+        let f = Fixture::new();
+        let top = f.profile().parent().expect("scratch root").join("overrides");
+        let db_dir = top.join(r"a\b\db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let first = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&first, "rename", &top),
+            DENIED,
+            "move the top level away"
+        );
+        let later = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&later, "rename", &top),
+            DENIED,
+            "move the top level away at a later launch"
+        );
+        assert_eq!(
+            f.probe(&later, "rename", &top.join("a")),
+            DENIED,
+            "move a middle level away at a later launch"
+        );
+    }
+
+    /// An override place the launch creates is hidden whole, so the database
+    /// Agent Harbor creates there during the session is hidden from the
+    /// moment it exists, not only from the next launch on.
+    ///
+    /// Falsified by creating the place without the inheritable denies (the
+    /// database is then readable until the next launch).
+    #[test]
+    #[serial]
+    fn a_file_agent_harbor_creates_later_in_an_override_place_is_hidden() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let hiding = f.prepare(&[f.work()]);
+        // Agent Harbor (this process, the launcher's identity) creates the
+        // database after the launch was prepared.
+        let database = f.put(&db_dir.join("daemon.sqlite"), "SQLite format 3");
+        f.assert_hidden(&hiding, &database);
+        // The next launch accepts the place it created and checks it whole.
+        let again = f.prepare(&[f.work()]);
+        f.assert_hidden(&again, &database);
+    }
+
+    /// Every missing directory above an override place is created with its
+    /// protection: the workload can add nothing to it and can neither move
+    /// it nor change its permissions. Agent Harbor itself can still write
+    /// the place.
+    ///
+    /// Falsified by creating the levels without their descriptors (the
+    /// workload can then add a directory to an upper level).
+    #[test]
+    #[serial]
+    fn every_missing_level_above_an_override_place_refuses_the_workload() {
+        let f = Fixture::new();
+        let upper = f.profile().parent().expect("scratch root").join("overrides");
+        let middle = upper.join("a");
+        let db_dir = middle.join(r"b\db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let hiding = f.prepare(&[f.work()]);
+        for level in [&upper, &middle, &middle.join("b")] {
+            assert_eq!(
+                f.probe(&hiding, "mkdir", &level.join("planted")),
+                DENIED,
+                "add a directory to {}",
+                level.display()
+            );
+            assert_eq!(
+                f.probe(&hiding, "write", &level.join("planted.txt")),
+                DENIED,
+                "add a file to {}",
+                level.display()
+            );
+            assert_eq!(
+                f.probe(&hiding, "set-dacl", level),
+                DENIED,
+                "change the permissions of {}",
+                level.display()
+            );
+        }
+        assert_eq!(
+            f.probe(&hiding, "rename", &middle),
+            DENIED,
+            "move an upper level away"
+        );
+        std::fs::write(db_dir.join("daemon.sqlite"), "SQLite format 3")
+            .expect("Agent Harbor writes the place it created");
+    }
+
+    /// An override place that is a junction is not Agent Harbor's, whatever
+    /// it is called: it is left as it is (named in a warning), and its
+    /// target is not taken over.
+    ///
+    /// Falsified by hiding an existing place whole without checking it (the
+    /// junction's target, the workload's own directory, is then taken over).
+    #[test]
+    #[serial]
+    fn an_override_place_that_is_a_link_is_not_trusted() {
+        let f = Fixture::new();
+        let elsewhere = f.work().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("the junction's target");
+        let parent = f.profile().parent().expect("scratch root").join(r"overrides\agent-harbor");
+        std::fs::create_dir_all(&parent).expect("the place's parent");
+        let db_dir = parent.join("db");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&db_dir)
+            .arg(&elsewhere)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let hiding = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&hiding, "write", &elsewhere.join("notes.txt")),
+            ALLOWED,
+            "the junction's target (the workload's own directory) is not hidden"
+        );
+    }
+
+    /// An override place an earlier launch created is in its record, and a
+    /// later launch hides it whole again (a file added between the launches
+    /// with permissions of its own is hidden too).
+    ///
+    /// Falsified by not recording the created place (the later launch then
+    /// leaves the place as the user's).
+    #[test]
+    #[serial]
+    fn an_override_place_an_earlier_launch_created_stays_hidden_whole() {
+        let f = Fixture::new();
+        let db_dir = f.profile().parent().expect("scratch root").join(r"overrides\db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db_dir.join("daemon.sqlite"));
+        let _ = f.prepare(&[f.work()]);
+        let key = f.put(&db_dir.join("chat-history.key"), "k");
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &key);
+        assert_eq!(
+            f.probe(&hiding, "write", &db_dir.join("planted.txt")),
+            DENIED,
+            "add a file to the place"
+        );
+    }
+
+    /// From the launcher's side, a workload's own token denies every other
+    /// sandbox: its DACL holds a deny of the sandbox SID covering every token
+    /// right, before the user's allow, and the `OWNER RIGHTS` entry grants
+    /// only reading the permissions.
+    ///
+    /// Falsified by dropping the default DACL of the sandbox token.
+    #[test]
+    #[serial]
+    fn a_workloads_token_denies_other_sandboxes_from_the_launchers_side() {
+        let f = Fixture::new();
+        let hiding = f.prepare(&[f.work()]);
+        let pid_file = f.work().join("w.pid");
+        let pid_arg = pid_file.to_string_lossy().into_owned();
+        let work = f.work();
+        let helper = find_helper_path();
+        let workload = std::thread::spawn(move || {
+            let env: Vec<(String, String)> = std::env::vars().collect();
+            let command = vec![
+                helper.to_string_lossy().into_owned(),
+                "probe".to_string(),
+                "pid-sleep".to_string(),
+                pid_arg,
+            ];
+            ah_sandbox_windows::run_in_job_object_with_dlls_hiding_state(
+                &command,
+                &work,
+                &env,
+                &[],
+                &hiding,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the workload never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let entries = token_dacl_of(pid);
+        let hidden = state_hiding::hidden_sid();
+        // TOKEN_ALL_ACCESS: what GENERIC_ALL maps to on a token.
+        const TOKEN_ALL: u32 = 0x000F_01FF;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const OWNER_RIGHTS: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
+        let deny = entries
+            .iter()
+            .position(|(allow, mask, sid)| {
+                !allow && sid == &hidden && mask & TOKEN_ALL == TOKEN_ALL
+            })
+            .unwrap_or_else(|| panic!("no deny of the sandbox SID in {entries:?}"));
+        let first_wide_allow = entries
+            .iter()
+            .position(|(allow, mask, sid)| {
+                *allow
+                    && mask & TOKEN_ALL == TOKEN_ALL
+                    && sid != &hidden
+                    && sid.get(..8) != Some(&[1, 4, 0, 0, 0, 0, 0, 9][..])
+            })
+            .unwrap_or(usize::MAX);
+        assert!(
+            deny < first_wide_allow,
+            "the sandbox deny comes after a broad allow: {entries:?}"
+        );
+        for (allow, mask, sid) in &entries {
+            if sid[..] == OWNER_RIGHTS[..] {
+                assert!(
+                    *allow && *mask == READ_CONTROL,
+                    "OWNER RIGHTS grants {mask:#x}"
+                );
+            }
+        }
+        let _ = workload.join();
+    }
+
+    /// The entries of the DACL of process `pid`'s token, as (allow, mask,
+    /// SID bytes), read with this process's own identity.
+    fn token_dacl_of(pid: u32) -> Vec<(bool, u32, Vec<u8>)> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+            PSECURITY_DESCRIPTOR,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const ACCESS_ALLOWED: u8 = 0;
+        const ACCESS_DENIED: u8 = 1;
+        // SAFETY: plain handle and security calls on handles this function
+        // owns and closes; every pointer is checked before use.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            assert!(!process.is_null(), "open the workload process");
+            let mut token: HANDLE = std::ptr::null_mut();
+            let opened = OpenProcessToken(process, READ_CONTROL, &mut token);
+            CloseHandle(process);
+            assert!(
+                opened != 0,
+                "open the workload's token for reading its DACL"
+            );
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let rc = GetSecurityInfo(
+                token,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            CloseHandle(token);
+            assert_eq!(rc, 0, "read the token's DACL");
+            assert!(!dacl.is_null(), "the token has a DACL");
+            let mut info = ACL_SIZE_INFORMATION {
+                AceCount: 0,
+                AclBytesInUse: 0,
+                AclBytesFree: 0,
+            };
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            );
+            let mut entries = Vec::new();
+            for index in 0..info.AceCount {
+                let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+                if GetAce(dacl, index, &mut raw) == 0 || raw.is_null() {
+                    continue;
+                }
+                let header = &*(raw as *const ACE_HEADER);
+                if header.AceType != ACCESS_ALLOWED && header.AceType != ACCESS_DENIED {
+                    continue;
+                }
+                let body = &*(raw as *const ACCESS_ALLOWED_ACE);
+                let sid_ptr = std::ptr::addr_of!(body.SidStart) as *mut std::ffi::c_void;
+                let len = GetLengthSid(sid_ptr) as usize;
+                let sid = std::slice::from_raw_parts(sid_ptr as *const u8, len).to_vec();
+                entries.push((header.AceType == ACCESS_ALLOWED, body.Mask, sid));
+            }
+            LocalFree(sd);
+            entries
+        }
+    }
+
     /// A file moved into a hidden root keeps the permissions it had; the next
     /// launch hides it.
     #[test]
@@ -623,11 +1148,54 @@ mod windows_tests {
         assert_eq!(f.probe_with(&hiding, "open-thread-ctx", &me, &[]), DENIED);
         // Nor its token (querying the process alone would open it).
         assert_eq!(f.probe_with(&hiding, "open-token", &me, &[]), DENIED);
-        // Positive control: the workload opens its own process.
+        // Positive control: the workload opens its own process, and its own
+        // token (whose permissions are the workload's, not the launcher's).
         assert_eq!(f.probe_with(&hiding, "open-process", "self", &[]), ALLOWED);
+        assert_eq!(f.probe_with(&hiding, "open-token", "self", &[]), ALLOWED);
         assert_eq!(
             f.probe_with(&hiding, "open-process-dac", "self", &[]),
             ALLOWED
+        );
+    }
+
+    /// A helper process the launcher starts after it protected itself is
+    /// refused to the workload from the moment it exists: its process and its
+    /// thread take the launcher's default permissions, which deny the sandbox.
+    ///
+    /// Falsified by dropping the default-DACL step of
+    /// `protect_current_process`.
+    #[test]
+    #[serial]
+    fn a_helper_the_launcher_starts_later_is_refused_to_the_workload() {
+        let f = Fixture::new();
+        let hiding = f.prepare(&[f.work()]);
+        /// The helper, stopped however the test ends.
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        // `pid-sleep` writes its pid there and sleeps.
+        let pid_file = f.work().join("helper.pid");
+        let helper = KillOnDrop(
+            std::process::Command::new(env!("CARGO_BIN_EXE_sandbox_test_helper"))
+                .args(["probe", "pid-sleep"])
+                .arg(&pid_file)
+                .spawn()
+                .expect("start a helper process"),
+        );
+        let pid = helper.0.id().to_string();
+        assert_eq!(
+            f.probe_with(&hiding, "open-process", &pid, &[]),
+            DENIED,
+            "open the helper process"
+        );
+        assert_eq!(
+            f.probe_with(&hiding, "open-thread-ctx", &pid, &[]),
+            DENIED,
+            "open the helper's thread"
         );
     }
 

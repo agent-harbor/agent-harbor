@@ -1130,6 +1130,7 @@ dependencies = [
  "ah-badge-attribution",
  "ah-command-trace-server",
  "ah-config-types",
+ "ah-credentials",
  "ah-domain-types",
  "ah-hang-diag",
  "ah-llm-cost",
@@ -1502,6 +1503,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
@@ -1568,6 +1570,7 @@ dependencies = [
  "ah-breakage-report",
  "ah-browser-detect",
  "ah-cache-algebra",
+ "ah-canvas-replay",
  "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-sessions",
@@ -3146,6 +3149,7 @@ dependencies = [
 name = "ah-hub-metrics"
 version = "0.6.29"
 dependencies = [
+ "ah-domain-types",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4637,6 +4641,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cache-algebra",
+ "ah-canvas-replay",
  "ah-cli",
  "ah-cloud-sessions",
  "ah-command-trace-proto",
@@ -4926,6 +4931,7 @@ name = "ah-sandbox-windows"
 version = "0.6.29"
 dependencies = [
  "ah-domain-types",
+ "ah-ipc",
  "ah-proc-contain",
  "ah-sandbox",
  "ah-sandbox-supervisor-proto",

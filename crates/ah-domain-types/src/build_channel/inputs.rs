@@ -39,6 +39,20 @@ pub const RESOLVED_CHECKOUT_ID_VARIABLE: &str = "AH_RESOLVED_CHECKOUT_ID";
 /// How many hex digits of the SHA-256 digest form a checkout id.
 pub const CHECKOUT_ID_HEX_DIGITS: usize = 12;
 
+/// The variable a Nix dev derivation sets to the commit it builds (the
+/// flake's `self.rev`; unset for an uncommitted tree). It names a dev build in
+/// the `ah_build_info` series. A packaged (release-channel) build and a Cargo
+/// build leave it unset: they report the bare workspace version, which every
+/// fleet build bumps.
+pub const SOURCE_REVISION_VARIABLE: &str = "AH_BUILD_SOURCE_REVISION";
+
+/// The compile-time variable through which the build script hands the
+/// abbreviated source revision to the library; empty when none was given.
+pub const RESOLVED_SOURCE_REVISION_VARIABLE: &str = "AH_RESOLVED_SOURCE_REVISION";
+
+/// How many leading hex digits of the source revision a build carries.
+pub const SOURCE_REVISION_HEX_DIGITS: usize = 12;
+
 /// The longest checkout revision accepted. A git revision is 40 hex digits
 /// (64 for SHA-256 repositories) plus `-dirty`; a Nix NAR hash is about 52
 /// characters. The bound only rejects values that cannot be a revision.
@@ -93,6 +107,10 @@ pub enum BuildInputError {
     InvalidCheckoutRevision { value: String },
     /// `AH_BUILD_CHECKOUT_REVISION` is not valid Unicode.
     NonUnicodeCheckoutRevision,
+    /// `AH_BUILD_SOURCE_REVISION` is set but is not a full git commit hash.
+    InvalidSourceRevision { value: String },
+    /// `AH_BUILD_SOURCE_REVISION` is not valid Unicode.
+    NonUnicodeSourceRevision,
     /// The workspace root could not be canonicalized.
     UnresolvableWorkspaceRoot { path: PathBuf, error: String },
 }
@@ -118,6 +136,14 @@ impl fmt::Display for BuildInputError {
             ),
             BuildInputError::NonUnicodeCheckoutRevision => {
                 write!(f, "{CHECKOUT_REVISION_VARIABLE} is not valid Unicode")
+            }
+            BuildInputError::InvalidSourceRevision { value } => write!(
+                f,
+                "{SOURCE_REVISION_VARIABLE}={value:?} is not a commit; expected a full \
+                 git commit hash (40 or 64 lowercase hex digits), or leave it unset"
+            ),
+            BuildInputError::NonUnicodeSourceRevision => {
+                write!(f, "{SOURCE_REVISION_VARIABLE} is not valid Unicode")
             }
             BuildInputError::UnresolvableWorkspaceRoot { path, error } => write!(
                 f,
@@ -162,6 +188,27 @@ pub fn parse_checkout_revision(raw: Option<&OsStr>) -> Result<Option<String>, Bu
         Ok(Some(value.to_owned()))
     } else {
         Err(BuildInputError::InvalidCheckoutRevision {
+            value: value.to_owned(),
+        })
+    }
+}
+
+/// Parse `AH_BUILD_SOURCE_REVISION` into its first
+/// [`SOURCE_REVISION_HEX_DIGITS`] hex digits. Unset means "no revision".
+/// A set value must be a full git commit hash (SHA-1 or SHA-256), so that a
+/// dirty revision, a NAR hash or an empty interpolation fails the build
+/// instead of naming a commit that does not exist.
+pub fn parse_source_revision(raw: Option<&OsStr>) -> Result<Option<String>, BuildInputError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = raw.to_str().ok_or(BuildInputError::NonUnicodeSourceRevision)?;
+    let is_commit = matches!(value.len(), 40 | 64)
+        && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if is_commit {
+        Ok(Some(value[..SOURCE_REVISION_HEX_DIGITS].to_owned()))
+    } else {
+        Err(BuildInputError::InvalidSourceRevision {
             value: value.to_owned(),
         })
     }

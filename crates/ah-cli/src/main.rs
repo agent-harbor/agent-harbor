@@ -1602,6 +1602,9 @@ async fn run() -> Result<()> {
             .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
+        Some(Commands::Replay { subcommand }) => {
+            ah_cli::replay_canvas::run(&subcommand, cli.json).await
+        }
         Some(Commands::ForeignHelper(args)) => args.run(),
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,

@@ -317,6 +317,185 @@ fn test_reproos_client_pipelines_a_cancellation() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_reproos_client_keeps_host_events_and_reads_typed_result_keys() {
+    use ah_reproos_protocol::client::HostEvent;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let mut log = TestLog::new("test_reproos_client_keeps_host_events_and_reads_typed_result_keys");
+    let (client_end, mut host_end) = UnixStream::pair().unwrap();
+    let pid = plan_id(&sample_plan());
+    let host = std::thread::spawn(move || {
+        let _ = read_frame(&mut host_end).unwrap().expect("a request");
+        // An event the host sends while the request is outstanding (the
+        // consent surface captured an intent), then the response.
+        let captured = cbor::encode(&Value::text_map([
+            ("kind", Value::text("intent.captured")),
+            ("intent", Value::Bytes(vec![9u8; 32])),
+            ("text", Value::text("make it blue")),
+        ]));
+        host_end.write_all(&frame(&captured).unwrap()).unwrap();
+        let executed = ok(
+            vec![(
+                "results",
+                Value::Array(vec![Value::text_map([
+                    ("status", Value::text("completed")),
+                    ("detail", Value::text("generation=gen-2 previous=gen-1")),
+                    ("output", Value::Bytes(vec![])),
+                    ("result", Value::Bytes(vec![0x5a; 32])),
+                    ("generation", Value::text("gen-2")),
+                    ("previous", Value::text("gen-1")),
+                ])]),
+            )],
+            7,
+        );
+        host_end.write_all(&frame(&executed).unwrap()).unwrap();
+        // With no request outstanding: the user's decision on a plan.
+        let decided = cbor::encode(&Value::text_map([
+            ("kind", Value::text("plan.decided")),
+            ("plan", Value::Bytes(pid.to_vec())),
+            ("decision", Value::text("approved")),
+            ("approval", Value::text("a-1")),
+        ]));
+        host_end.write_all(&frame(&decided).unwrap()).unwrap();
+    });
+    let mut client = ProviderClient::from_stream(client_end);
+    let r = client
+        .call(&ProviderRequest::Execute {
+            plan_id: pid,
+            approval: None,
+        })
+        .unwrap();
+    log.line(format!("execute {:?}", r.body));
+    let ResponseBody::Executed { results } = r.body else {
+        panic!("not an execution: {:?}", r.body);
+    };
+    assert_eq!(results[0].generation.as_deref(), Some("gen-2"));
+    assert_eq!(results[0].previous.as_deref(), Some("gen-1"));
+    assert_eq!(results[0].workspace, None);
+    assert_eq!(results[0].release, None);
+    // The event read before the response was kept, not taken for it.
+    assert_eq!(
+        client.next_event().unwrap(),
+        HostEvent::IntentCaptured {
+            intent: [9u8; 32],
+            text: "make it blue".into(),
+        }
+    );
+    assert_eq!(
+        client.next_event().unwrap(),
+        HostEvent::PlanDecided {
+            plan: pid,
+            approval: Some("a-1".into()),
+        }
+    );
+    assert!(client.take_events().is_empty());
+    host.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_reproos_client_caps_the_events_it_keeps() {
+    use ah_reproos_protocol::client::{ClientError, MAX_PENDING_EVENTS};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let mut log = TestLog::new("test_reproos_client_caps_the_events_it_keeps");
+    let event = frame(&cbor::encode(&Value::text_map([
+        ("kind", Value::text("intent.captured")),
+        ("intent", Value::Bytes(vec![9u8; 32])),
+        ("text", Value::text("again")),
+    ])))
+    .unwrap();
+    let pid = plan_id(&sample_plan());
+
+    // Exactly the cap while one request is outstanding: every event is kept.
+    let (client_end, mut host_end) = UnixStream::pair().unwrap();
+    let full = event.clone();
+    let host = std::thread::spawn(move || {
+        let _ = read_frame(&mut host_end).unwrap().expect("a request");
+        for _ in 0..MAX_PENDING_EVENTS {
+            host_end.write_all(&full).unwrap();
+        }
+        let answer = ok(vec![("results", Value::Array(vec![]))], 3);
+        host_end.write_all(&frame(&answer).unwrap()).unwrap();
+    });
+    let mut client = ProviderClient::from_stream(client_end);
+    client
+        .call(&ProviderRequest::Execute {
+            plan_id: pid,
+            approval: None,
+        })
+        .unwrap();
+    assert_eq!(client.take_events().len(), MAX_PENDING_EVENTS);
+    host.join().unwrap();
+
+    // One more: the call fails instead of buffering without bound.
+    let (client_end, mut host_end) = UnixStream::pair().unwrap();
+    let host = std::thread::spawn(move || {
+        let _ = read_frame(&mut host_end).unwrap().expect("a request");
+        for _ in 0..=MAX_PENDING_EVENTS {
+            if host_end.write_all(&event).is_err() {
+                return;
+            }
+        }
+    });
+    let mut client = ProviderClient::from_stream(client_end);
+    let err = client
+        .call(&ProviderRequest::Execute {
+            plan_id: pid,
+            approval: None,
+        })
+        .unwrap_err();
+    log.line(format!("overflow {err}"));
+    assert!(matches!(
+        err,
+        ClientError::EventBacklog {
+            limit: MAX_PENDING_EVENTS
+        }
+    ));
+    drop(client);
+    host.join().unwrap();
+}
+
+#[test]
+fn test_reproos_client_decodes_events_and_refuses_bad_ones() {
+    use ah_reproos_protocol::client::{HostEvent, decode_event};
+    let rejected = cbor::encode(&Value::text_map([
+        ("kind", Value::text("plan.decided")),
+        ("plan", Value::Bytes(vec![1u8; 32])),
+        ("decision", Value::text("rejected")),
+    ]));
+    assert_eq!(
+        decode_event(&rejected).unwrap(),
+        HostEvent::PlanDecided {
+            plan: [1u8; 32],
+            approval: None,
+        }
+    );
+    for bad in [
+        // A response is not an event.
+        ok(vec![], 0),
+        // An approval without its handle.
+        cbor::encode(&Value::text_map([
+            ("kind", Value::text("plan.decided")),
+            ("plan", Value::Bytes(vec![1u8; 32])),
+            ("decision", Value::text("approved")),
+        ])),
+        cbor::encode(&Value::text_map([
+            ("kind", Value::text("plan.decided")),
+            ("plan", Value::Bytes(vec![1u8; 31])),
+            ("decision", Value::text("rejected")),
+        ])),
+        cbor::encode(&Value::text_map([("kind", Value::text("plan.vanished"))])),
+    ] {
+        let e = decode_event(&bad).expect_err("refused");
+        assert_eq!(e.reason, RefusalReason::Malformed);
+    }
+}
+
 #[test]
 fn test_reproos_client_refuses_malformed_responses() {
     let mut log = TestLog::new("test_reproos_client_refuses_malformed_responses");

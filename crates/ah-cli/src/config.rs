@@ -1066,6 +1066,27 @@ fn reconcile_auto_answer_key(json: &mut serde_json::Value) {
     }
 }
 
+/// The keys under `section` (the section itself included) whose value a layer
+/// other than the host's own (built-in defaults, system, managed and user
+/// files) supplied, as the merged configuration's provenance records them.
+///
+/// A consumer of a setting that chooses what runs uses this to take the
+/// setting only from the host, in addition to the key scopes that already keep
+/// the other layers out (`specs/Configuration.md` § Key scopes).
+pub(crate) fn keys_set_outside_host_layers<'a>(
+    provenance: &'a config_core::provenance::Provenance,
+    section: &str,
+) -> Vec<&'a String> {
+    let nested = format!("{section}.");
+    provenance
+        .winner
+        .iter()
+        .filter(|(key, _)| key.as_str() == section || key.starts_with(&nested))
+        .filter(|(_, scope)| scope.layer_class() != ah_config_types::key_scopes::LayerClass::Host)
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// Extract subsystem configuration objects from the root config
 impl Config {
     /// Get startup configuration

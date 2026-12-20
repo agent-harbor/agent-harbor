@@ -771,6 +771,14 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=account_limits_daemon_feed)'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 
+# ICSR M4's 4K60 determinism test renders 2 seconds (120 frames) at native
+# 3840x2160 twice in independent headless Chromium instances using software
+# SwiftShader WebGL2 + lossless PNG decode + ffmpeg H.264 encoding (240 4K
+# frames total, ~4-9 minutes depending on host load).
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=replay_canvas_export_determinism)'
+slow-timeout = { period = "120s", terminate-after = 8, grace-period = "10s" }
+
 # ── the shim's fork-exec-window test ─────────────────────────────────────
 # `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
 # program that forks 3600 children under the shim. It tells a hang by no

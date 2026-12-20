@@ -1,0 +1,31 @@
+#+TITLE: No producer emits the command-trace shim's FileWrite, so the edit-drought detector cannot count a traced command's writes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agents @ b923e9740b
+  :area: command-trace shim (FileWrite); crates/ah-command-trace-server (anti-halting monitor); crates/ah-rest-server (edit-drought detector)
+  :END:
+
+* Observed
+
+  The anti-halting monitor accepts the shim's =FileWrite=, but nothing
+  produces it: the shim's =write= hook watches the standard streams only
+  ([[file:../specs/Agent-Anti-Halting.md::*How it is wired, and what "meaningful progress" means here][Agent-Anti-Halting.md § How it is wired]]
+  says the agent's own edits are today the only live source). So a file
+  that a traced command writes (a formatter, a code generator, a build
+  that rewrites a lockfile) is not an edit for the recorder's progress
+  counter, and reaches the hub as no event at all.
+
+* Expected
+
+  [[file:../specs/Agent-Anti-Halting.md::*Edit Drought Detector][Agent-Anti-Halting.md § Edit Drought Detector]]
+  counts "the command-trace shim's =FileWrite=" as an edit, so a session
+  whose work is done by traced commands that write files keeps its drought
+  restarted.
+
+* Notes
+
+  Recorded as an NI-M10 follow-up
+  ([[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][Needs-Input-Classifier milestones]]).

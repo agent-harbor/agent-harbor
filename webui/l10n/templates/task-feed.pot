@@ -936,6 +936,10 @@ msgid ""
 "* {{{$count} files changed: {$details}}}"
 msgstr ""
 
+#: webui/app/src/components/task-feed/TaskFeedHeader.tsx:152
+msgid "Replay in Canvas"
+msgstr ""
+
 #: webui/app/src/components/changes-sidebar/changes-vm.ts:398
 msgctxt "AREQ stage"
 msgid "landed on mainline"

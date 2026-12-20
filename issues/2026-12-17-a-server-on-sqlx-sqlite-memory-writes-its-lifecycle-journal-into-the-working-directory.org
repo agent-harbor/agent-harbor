@@ -1,0 +1,43 @@
+#+TITLE: A server on sqlx's "sqlite::memory:" database writes its lifecycle journal into the working directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-17
+  :observed_in: agent-harbor @ 3710f32853 (SEC-858), running =crates/ah-rest-server/tests/host_guard.rs=
+  :area: =crates/ah-rest-server/src/session_lifecycle_persist.rs= (=journal_path=)
+  :END:
+
+* Observed
+
+  =journal_path= puts the session lifecycle journal beside the database
+  file, and returns =None= for a database without a file. It recognises an
+  in-memory database only by the spellings =:memory:= and =file::memory=.
+  sqlx's URL form =sqlite::memory:=, which tests use as
+  =ServerConfig::database_path=, is taken for a file path, so a server built
+  on it writes =sqlite::memory:.lifecycle-journal.json= into the process's
+  working directory.
+
+  Under =cargo nextest= that directory is the crate's: after a test run,
+  =crates/ah-rest-server/sqlite::memory:.lifecycle-journal.json= is an
+  untracked file in the checkout. It made the pre-push =repro check= refuse
+  a push as a dirty tree.
+
+* Reproduction
+
+  #+begin_src sh
+  just test-rust-package-focused ah-rest-server --test host_guard
+  git status --short crates/ah-rest-server
+  # ?? crates/ah-rest-server/sqlite::memory:.lifecycle-journal.json
+  #+end_src
+
+  Any test whose =ServerConfig= has =database_path: "sqlite::memory:"= and
+  whose server persists the journal (=Server::new= / =Server::with_state=)
+  does the same.
+
+* Expected
+
+  An in-memory database in any spelling sqlx accepts (=sqlite::memory:=,
+  =sqlite://:memory:=, a URL with =mode=memory=) has no journal file, as
+  =:memory:= has none, and a regression test in
+  =session_lifecycle_persist_tests.rs= covers each spelling.

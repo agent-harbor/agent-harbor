@@ -32,6 +32,10 @@ msgstr ""
 msgid "scheduled {$cron} {$timezone}"
 msgstr ""
 
+#: webui/app/src/routes/(app)/replay/canvas.tsx:296
+msgid "Dashboard"
+msgstr ""
+
 #: webui/app/src/viewmodel/org-chart-vm.ts:478
 msgid "No live session"
 msgstr ""
@@ -96,6 +100,10 @@ msgstr ""
 msgid "Sign in required"
 msgstr ""
 
+#: webui/app/src/routes/(app)/replay/canvas.tsx:308
+msgid "Index Local Recordings"
+msgstr ""
+
 #: webui/app/src/components/common/InboxNavigation.tsx:428
 #: webui/app/src/components/common/InboxNavigation.tsx:438
 msgid "Waiting for you"
@@ -133,6 +141,10 @@ msgstr ""
 msgid "Overview"
 msgstr ""
 
+#: webui/app/src/routes/(app)/replay/canvas.tsx:322
+msgid "Open a multi-session campaign from Fleet Campaigns or index local session recordings to explore them on the infinite canvas."
+msgstr ""
+
 #: webui/app/src/components/common/InboxNavigation.tsx:487
 msgid "Nothing waits for you."
 msgstr ""
@@ -157,6 +169,14 @@ msgstr ""
 
 #: webui/app/src/pages/home/HomeFleetSidebar.tsx:177
 msgid "Available"
+msgstr ""
+
+#: webui/app/src/routes/(app)/replay/canvas.tsx:107
+msgid "Preparing infinite-canvas session replay…"
+msgstr ""
+
+#: webui/app/src/routes/(app)/replay/canvas.tsx:128
+msgid "Loading canvas replay engine…"
 msgstr ""
 
 #: webui/app/src/pages/home/HomeFleetSidebar.tsx:136
@@ -227,6 +247,10 @@ msgstr ""
 #. A sample status chip in a theme preview: running
 #: webui/app/src/components/common/ThemePreview.tsx:31
 msgid "Run"
+msgstr ""
+
+#: webui/app/src/routes/(app)/replay/canvas.tsx:353
+msgid "Unable to load canvas replay"
 msgstr ""
 
 #: webui/app/src/components/common/InboxNavigation.tsx:413
@@ -305,6 +329,10 @@ msgid ""
 ".match $__n\n"
 "one {{{$count} directory}}\n"
 "* {{{$count} directories}}"
+msgstr ""
+
+#: webui/app/src/routes/(app)/replay/canvas.tsx:331
+msgid "Build Replay from Recordings"
 msgstr ""
 
 #. reason: the error the server or the network reported
@@ -585,6 +613,10 @@ msgid ""
 ".match $__n\n"
 "one {{{$count} outstanding AREQ of {$total}. Click to browse.}}\n"
 "* {{{$count} outstanding AREQs of {$total}. Click to browse.}}"
+msgstr ""
+
+#: webui/app/src/routes/(app)/replay/canvas.tsx:281
+msgid "Infinite-Canvas Session Replay — Agent Harbor"
 msgstr ""
 
 #: webui/app/src/viewmodel/org-chart-vm.ts:129
@@ -969,6 +1001,10 @@ msgstr ""
 msgid "Oracle consensus answers questions; a human is paged only when a spend circuit-breaker trips."
 msgstr ""
 
+#: webui/app/src/routes/(app)/replay/canvas.tsx:285
+msgid "Interactive multi-session infinite-canvas replay across fleet recordings"
+msgstr ""
+
 #: webui/app/src/components/common/AppErrorBoundary.tsx:110
 msgctxt "verb"
 msgid "Reload"
@@ -1319,9 +1355,17 @@ msgstr ""
 msgid "You are still signed in, but the hub did not accept this request from this page."
 msgstr ""
 
+#: webui/app/src/routes/(app)/replay/canvas.tsx:171
+msgid "Indexing session recordings into replay canvas bundle…"
+msgstr ""
+
 #. title: the conversation’s title; the browser tab’s title
 #: webui/app/src/pages/home/HomePageView.tsx:422
 msgid "{$title} — Agent Harbor"
+msgstr ""
+
+#: webui/app/src/routes/(app)/replay/canvas.tsx:299
+msgid "Infinite-Canvas Session Replay"
 msgstr ""
 
 #. title: the start of a message the operator sent

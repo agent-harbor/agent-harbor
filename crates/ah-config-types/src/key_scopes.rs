@@ -298,6 +298,9 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     // from `AH_USER_CONFIG_LOCATION`.
     KeyScopeEntry::host("user-config-location").admitting("AH_USER_CONFIG_LOCATION"),
     // The per-user daemon's own settings.
+    // The Active Proxy question rewrite (specs/Active-Proxy.md): read only from
+    // the host's own files, never from a repository, workspace or database layer.
+    KeyScopeEntry::host("active-proxy"),
     KeyScopeEntry::host("daemon"),
     KeyScopeEntry::host("daemon.idle-timeout-secs")
         .admitting("`ah server start --idle-timeout` flag"),

@@ -145,8 +145,33 @@ pub mod leaf {
     pub const PROXY_RATE_LIMIT: &str = "proxy.rate_limit";
     /// Rate-limit absorbed, for a capacity or overload answer.
     pub const PROXY_OVERLOAD: &str = "proxy.overload";
-    /// Credential rotation succeeded.
-    pub const PROXY_ROTATION: &str = "proxy.rotation";
+    /// Credential rotation succeeded after a usage limit: the rotation's
+    /// `trigger_status` is `429` (PHM-AREQ3).
+    pub const PROXY_ROTATION_LIMIT: &str = "proxy.rotation_limit";
+    /// Credential rotation succeeded after a sign-in failure: `trigger_status`
+    /// `401` or `403` (PHM-AREQ3; see [`rotation_leaf_key`] for a status the
+    /// proxy never records).
+    pub const PROXY_ROTATION_AUTH: &str = "proxy.rotation_auth";
+    /// The `trigger_status` of a rotation the proxy made because the account
+    /// hit a usage limit. The proxy's fault classifier recognises a usage limit
+    /// only in this status (`ah_credentials::classify_upstream_fault`), and
+    /// switches on a refused credential (`401`, `403`) otherwise.
+    pub const USAGE_LIMIT_STATUS: u16 = 429;
+
+    /// The leaf of a credential rotation triggered by `trigger_status`
+    /// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names",
+    /// rule "A rotation's leaf is decided by the status that triggered it").
+    pub fn rotation_leaf_key(trigger_status: u16) -> &'static str {
+        match trigger_status {
+            USAGE_LIMIT_STATUS => PROXY_ROTATION_LIMIT,
+            401 | 403 => PROXY_ROTATION_AUTH,
+            // No producer records another status: the proxy rotates only on
+            // the three above. A rotation recorded with one still counts once,
+            // as "not a usage limit"; a producer that rotates on a new status
+            // gets a leaf named in the spec first.
+            _ => PROXY_ROTATION_AUTH,
+        }
+    }
     /// The overload resume of Halt-Discovery HD-AREQ6: an overload-resume
     /// episode the recorder resumed ([`super::source::OVERLOAD_RESUME`]).
     pub const PROXY_OVERLOAD_RESUME: &str = "proxy.overload_resume";
@@ -195,7 +220,16 @@ pub mod leaf {
     pub const LEAVES: &[Leaf] = &[
         leaf(PROXY_RATE_LIMIT, "Rate limit waited out", GROUP_PROXY),
         leaf(PROXY_OVERLOAD, "Provider overload waited out", GROUP_PROXY),
-        leaf(PROXY_ROTATION, "Switched to another account", GROUP_PROXY),
+        leaf(
+            PROXY_ROTATION_LIMIT,
+            "Switched accounts after a usage limit",
+            GROUP_PROXY,
+        ),
+        leaf(
+            PROXY_ROTATION_AUTH,
+            "Switched accounts after a sign-in failure",
+            GROUP_PROXY,
+        ),
         leaf(
             PROXY_OVERLOAD_RESUME,
             "Resumed after a provider outage",
@@ -322,7 +356,8 @@ pub mod leaf {
             for key in [
                 PROXY_RATE_LIMIT,
                 PROXY_OVERLOAD,
-                PROXY_ROTATION,
+                PROXY_ROTATION_LIMIT,
+                PROXY_ROTATION_AUTH,
                 PROXY_OVERLOAD_RESUME,
                 LOOP_DISPATCHER_RESTART,
                 MANAGER_ANSWER,
@@ -356,7 +391,13 @@ pub mod leaf {
             assert_eq!(group_of(SAFETY_PROMPT), None);
             assert_eq!(order_of(PROXY_RATE_LIMIT), Some(0));
             assert_eq!(order_of(SAFETY_PROMPT), Some(LEAVES.len() - 1));
-            assert_eq!(counter_bucket(PROXY_ROTATION), "leaf=proxy.rotation");
+            assert_eq!(
+                counter_bucket(PROXY_ROTATION_LIMIT),
+                "leaf=proxy.rotation_limit"
+            );
+            assert_eq!(rotation_leaf_key(429), PROXY_ROTATION_LIMIT);
+            assert_eq!(rotation_leaf_key(401), PROXY_ROTATION_AUTH);
+            assert_eq!(rotation_leaf_key(403), PROXY_ROTATION_AUTH);
         }
     }
 }
@@ -518,10 +559,10 @@ impl PreventedHaltsDerivation {
         let (leaf_key, source_row, dedup_key) = match event {
             // Credential rotation succeeded — dedup
             // `(session_id, upstream_request_id, account_rotated_to)`. The
-            // event records no rotation reason that `proxy.rotation` could
-            // split by (M7 D2 checks whether the proxy can record one).
+            // status that triggered it picks the leaf: a usage limit or a
+            // sign-in failure (PHM-AREQ3). Every recorded rotation carries it.
             SessionEvent::ProxyCredentialRotated(e) => (
-                leaf::PROXY_ROTATION,
+                leaf::rotation_leaf_key(e.trigger_status),
                 source::PROXY_ROTATION,
                 format!(
                     "{}\u{1f}{}",
@@ -615,6 +656,16 @@ impl PreventedHaltsDerivation {
             source: source_row,
             dedup_key,
         })
+    }
+
+    /// Whether the derivation reads `event` at all: a counted source event, a
+    /// refinement of one, or an overload-resume record (whose closed episode
+    /// may count). A host that forwards only some events to the fold it hosts
+    /// forwards at least these, or its count misses episodes.
+    pub fn reads(event: &SessionEvent) -> bool {
+        Self::episode_of(event).is_some()
+            || Self::refinement_of(event).is_some()
+            || matches!(event, SessionEvent::OverloadResume(_))
     }
 
     /// The refinement `event` records, if it is one: which counted episode it
@@ -1129,7 +1180,7 @@ mod otel_export {
     /// the leaf (each leaf belongs to exactly one Counted-Events row).
     pub fn recovery_source(leaf: &leaf::Leaf) -> &'static str {
         match leaf.key {
-            leaf::PROXY_ROTATION => "proxy_credential_rotation",
+            leaf::PROXY_ROTATION_LIMIT | leaf::PROXY_ROTATION_AUTH => "proxy_credential_rotation",
             leaf::PROXY_RATE_LIMIT | leaf::PROXY_OVERLOAD => "proxy_rate_limit_absorb",
             leaf::PROXY_OVERLOAD_RESUME => "proxy_overload_resume",
             leaf::LOOP_DISPATCHER_RESTART => "dispatcher_restart",
@@ -1784,7 +1835,7 @@ mod otel_verification {
                 some(leaf::LOOP_DISPATCHER_RESTART, "dispatcher_restart"),
                 some(leaf::MANAGER_CONTINUE, "manager_reply"),
                 some(leaf::PROXY_RATE_LIMIT, "proxy_rate_limit_absorb"),
-                some(leaf::PROXY_ROTATION, "proxy_credential_rotation"),
+                some(leaf::PROXY_ROTATION_AUTH, "proxy_credential_rotation"),
                 some(leaf::STALL_INTERACTIVE, "anti_halting_resume"),
             ]
         );

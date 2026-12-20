@@ -1060,3 +1060,7 @@
 *** Pending
     - Not yet put to the operator: the edit drought's agent-proposed details (the rest of the working-time rule, one wake per drought and its closure, what the wake says, a floor on lowering after, a monitoring session launched with edit_drought off).
     - Not yet put to the operator: that expectations are recorded in the Manager's journal, and whether they survive a relaunch.
+
+*** Outstanding Tasks
+    - Count a push the session made as an edit: the hub sees pushes only as workspace-level branch.advanced feed events, which name no session ([[file:../issues/2026-12-19-the-hub-counts-no-push-as-a-sessions-edit.org][issue]]).
+    - Count the command-trace shim's FileWrite as an edit: nothing produces it yet ([[file:../issues/2026-12-19-no-producer-emits-the-shims-filewrite-so-the-edit-drought-detector-cannot-count-it.org][issue]]).

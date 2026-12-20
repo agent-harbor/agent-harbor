@@ -305,6 +305,7 @@ async fn spawn_export_server(
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
+        canvas_replay: Default::default(),
     };
 
     let server = Server::with_state(config, state).await?;

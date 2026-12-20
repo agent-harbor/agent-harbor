@@ -719,7 +719,10 @@ impl HubMetrics {
 }
 
 /// `ah_hub_build_info{version}`: always 1, so a dashboard can show which build
-/// a scrape came from.
+/// a scrape came from. The version is the workspace version plus the
+/// abbreviated source revision when the build names one
+/// ([`ah_domain_types::build_info_version`]), so every commit a hub is moved
+/// to shows as a change.
 struct BuildInfo;
 
 impl Render for BuildInfo {
@@ -728,7 +731,7 @@ impl Render for BuildInfo {
         out.push_str("# TYPE ah_hub_build_info gauge\n");
         out.push_str(&format!(
             "ah_hub_build_info{{version=\"{}\"}} 1\n",
-            env!("CARGO_PKG_VERSION")
+            ah_domain_types::build_info_version()
         ));
     }
 }
@@ -881,6 +884,20 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hub's build series carries the same version label as the
+    /// daemon's and the proxy's `ah_build_info`.
+    #[test]
+    fn hub_build_info_carries_the_shared_build_version() {
+        let text = HubMetrics::new().render();
+        assert!(
+            text.contains(&format!(
+                "ah_hub_build_info{{version=\"{}\"}} 1\n",
+                ah_domain_types::build_info_version()
+            )),
+            "{text}"
+        );
+    }
 
     /// HHP-M6: the counters with no labels are exported at 0 before their
     /// first use.

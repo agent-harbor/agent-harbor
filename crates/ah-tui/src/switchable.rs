@@ -456,6 +456,22 @@ pub enum SwitchMouseOutcome {
     Ignored,
 }
 
+/// The scope key a session host's own analytics fold files the session
+/// under. The host shows one session, so the key only has to be the same for
+/// the fold and the view built from it; no other session shares the store.
+pub(crate) const HOSTED_SESSION_SCOPE: &str = "hosted-session";
+
+/// The id a session host's analytics fold files the session under: the id the
+/// recording names, else the one the host was told, else
+/// [`HOSTED_SESSION_SCOPE`].
+pub(crate) fn hosted_fold_id(recorded: Option<&str>, viewed: Option<&str>) -> String {
+    recorded
+        .or(viewed)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(HOSTED_SESSION_SCOPE)
+        .to_string()
+}
+
 /// Co-owns both view models and drives the runtime switch between them.
 ///
 /// The struct is deliberately terminal-agnostic: rendering targets any
@@ -588,6 +604,22 @@ pub struct SwitchableSession {
     /// SVSB-AREQ11): the context breakdown, the cost popup, the version popup
     /// or a contributed widget's panel. While it is open it takes every key and every click.
     status_popup: Option<StatusPopup>,
+    /// The session's analytics, folded from every contract event this session
+    /// is given ([`Self::feed_contract_session_event`],
+    /// [`Self::set_session_events`]) as it arrives, so no event list is kept:
+    /// what the halts popup's `Open analytics` draws
+    /// (`specs/Session-Viewer-Status-Bar.md` § "Open analytics in the recorder
+    /// and the viewers").
+    analytics_fold: ah_analytics::SessionAnalyticsFold,
+    /// Whether this session is given its events to fold: the live recorder
+    /// from its start, any other host once it is fed one
+    /// ([`Self::feed_contract_session_event`], [`Self::set_session_events`]).
+    /// A viewer fed only converted events (a joined shared session, a
+    /// follower) is not, and its Session Analytics view says so.
+    analytics_fed: bool,
+    /// The open Session Analytics view, drawn over the whole terminal. While
+    /// it is open it takes every key and every click; `Esc` closes it.
+    analytics: Option<crate::view_model::AnalyticsViewModel>,
     /// The timing of the confirmation a popup link from the operating system
     /// shows (M9i, `specs/Intents.md` § Deciding, "Asking"): the 500 ms
     /// arming, the 60 s timeout and one confirmation at a time.
@@ -855,6 +887,9 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             status_popup: None,
+            analytics_fold: ah_analytics::SessionAnalyticsFold::new(HOSTED_SESSION_SCOPE),
+            analytics: None,
+            analytics_fed: false,
             link_gate: ah_intents::confirm::OsConfirmationGate::new(),
             pinned_instant: None,
             account_switch: None,
@@ -918,6 +953,9 @@ impl SwitchableSession {
             true,
         );
         session.live = true;
+        // The recorder feeds this session every event it records from the
+        // start, so an empty fold is a session with nothing to show yet.
+        session.analytics_fed = true;
         // The live recorder runs the usage feed (LRC-AREQ1), so `N% ctx` is
         // shown from the first frame (SVSB-AREQ3).
         session.activity.attach_usage_source();
@@ -933,6 +971,10 @@ impl SwitchableSession {
         &mut self,
         event: ah_rest_api_contract::SessionEvent,
     ) -> bool {
+        // Every recorded event is analytics input, whether or not it is a
+        // card; the fold ignores the derived prevented-halts publication.
+        self.analytics_fold.observe(&event);
+        self.analytics_fed = true;
         // Agent Harbor's lifecycle records are no card (AAT-AREQ5).
         if !crate::view_model::hydration::shown_in_timeline(&event) {
             return false;
@@ -1212,7 +1254,7 @@ impl SwitchableSession {
             PopupAction::CancelLink => self.answer_link_confirmation(false),
             PopupAction::OpenAnalytics => {
                 self.close_status_popup();
-                self.native.activate_analytics_deeplink();
+                self.open_session_analytics();
             }
         }
     }
@@ -1225,10 +1267,65 @@ impl SwitchableSession {
 
     /// Open the halts popup over either view (SVSB-AREQ19): a click on the
     /// halts indicator. Its `Open analytics` row, and its `Enter`, close it
-    /// and emit the Session Analytics deep-link
-    /// ([`SessionViewerViewModel::activate_analytics_deeplink`]).
+    /// and open the Session Analytics view ([`Self::open_session_analytics`]).
     pub fn open_halts_popup(&mut self) {
         self.status_popup = Some(crate::view::halts_popup::halts_popup());
+    }
+
+    /// Give the session's recorded events to its analytics, replacing what
+    /// was folded before: the post-record viewer, which is not fed the
+    /// session's events one by one, is given the finished recording's
+    /// (`specs/Session-Viewer-Status-Bar.md` § "Open analytics in the recorder
+    /// and the viewers").
+    pub fn set_session_events(&mut self, events: &[ah_rest_api_contract::SessionEvent]) {
+        let mut fold = ah_analytics::SessionAnalyticsFold::new(hosted_fold_id(
+            crate::replay::contract_session_id(events).as_deref(),
+            self.viewed_session.as_deref(),
+        ));
+        for event in events {
+            fold.observe(event);
+        }
+        self.analytics_fold = fold;
+        self.analytics_fed = true;
+    }
+
+    /// Open the Session Analytics view over the whole terminal: the halts
+    /// popup's `Open analytics` (SVSB-AREQ19). It shows the session as folded
+    /// so far, with the snapshot count and size the changes segment shows.
+    pub fn open_session_analytics(&mut self) {
+        let indicators = match self.active {
+            ActiveUi::Activity => self.activity.footer_indicators(),
+            ActiveUi::Native => self.native.status_bar_indicators(),
+        };
+        let footprint = ah_analytics::SnapshotFootprintInput {
+            snapshot_count: indicators.changes_recorded as u64,
+            total_nominal_bytes: indicators.disk_bytes,
+            total_reclaimable_bytes: 0,
+        };
+        self.palette = None;
+        self.leader_pending = false;
+        self.analytics = Some(if self.analytics_fed {
+            crate::view_model::AnalyticsViewModel::for_session(&self.analytics_fold, footprint)
+        } else {
+            crate::view_model::AnalyticsViewModel::without_session_events()
+        });
+    }
+
+    /// Whether the Session Analytics view is open.
+    pub fn analytics_open(&self) -> bool {
+        self.analytics.is_some()
+    }
+
+    /// A key while the Session Analytics view is open: it takes every key,
+    /// and `Esc` closes it.
+    fn handle_analytics_key(&mut self, key: KeyEvent) {
+        use crate::view_model::AnalyticsOverlayKey;
+        let Some(analytics) = self.analytics.as_mut() else {
+            return;
+        };
+        if analytics.handle_overlay_key(key.code) == AnalyticsOverlayKey::Close {
+            self.analytics = None;
+        }
     }
 
     /// Whether the inbox list is open (operator decision Q1 of 2026-11-21).
@@ -1408,6 +1505,16 @@ impl SwitchableSession {
     /// on (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets).
     pub fn set_viewed_session(&mut self, session: Option<String>) {
         self.viewed_session = session.filter(|s| !s.is_empty());
+        // The analytics fold files the session under its id: the derivations
+        // that read a session id from the event (the badge derivations) count
+        // only events of the session they fold. Named before any event
+        // arrived, the fold takes the name.
+        if self.analytics_fold.is_empty() {
+            self.analytics_fold = ah_analytics::SessionAnalyticsFold::new(hosted_fold_id(
+                None,
+                self.viewed_session.as_deref(),
+            ));
+        }
     }
 
     /// Apply what the plugin host sent since the last frame and give both
@@ -1433,6 +1540,9 @@ impl SwitchableSession {
             self.link_gate.timed_out(now);
             self.status_popup = None;
         }
+        // What an intent opens is drawn over the session's view, so an open
+        // Session Analytics view, which covers it, closes first.
+        self.analytics = None;
         match intent {
             ViewerIntent::AskFirst { popup } => {
                 // A confirmation the viewer no longer shows (another popup
@@ -2003,8 +2113,13 @@ impl SwitchableSession {
     /// Track the mouse position so the hovered file-path link is underlined.
     /// Returns `true` when a redraw is warranted.
     pub fn handle_mouse_move(&mut self, col: u16, row: u16) -> bool {
-        // Motion under an open status-row popup does nothing (SVSB-AREQ11).
-        if !self.click_to_open || !self.active.is_native() || self.status_popup.is_some() {
+        // Motion under an open status-row popup or the Session Analytics view
+        // does nothing (SVSB-AREQ11).
+        if !self.click_to_open
+            || !self.active.is_native()
+            || self.status_popup.is_some()
+            || self.analytics.is_some()
+        {
             return false;
         }
         let changed = self.native.hover_cell != Some((col, row));
@@ -2263,6 +2378,23 @@ impl SwitchableSession {
         self.refresh_live_status();
         self.sync_native_usage();
         self.pump_status_widgets();
+        // The Session Analytics view covers the whole terminal and owns the
+        // frame: no cursor, nothing of the session's view drawn under it.
+        if let Some(analytics) = self.analytics.as_mut() {
+            let theme = &self.theme;
+            let last_area = &mut self.last_area;
+            let frame_cursor = &mut self.frame_cursor;
+            terminal.draw(|f| {
+                let area = f.area();
+                *last_area = area;
+                crate::view::analytics_view::render_analytics_screen(f, analytics, area, theme);
+                let cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                apply_frame_cursor(f, cursor);
+                theme.finish_frame(f.buffer_mut());
+                *frame_cursor = cursor;
+            })?;
+            return Ok(());
+        }
         let status_widgets = &mut self.status_widgets;
         // Split the field borrows so the primary view model, its hit registry,
         // the compositor, and `last_area` can all be used inside the single
@@ -2684,6 +2816,11 @@ impl SwitchableSession {
         key: KeyEvent,
         switch: &mut S,
     ) -> io::Result<SwitchKeyOutcome> {
+        // The Session Analytics view takes every key.
+        if self.analytics.is_some() {
+            self.handle_analytics_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
         // The account picker over the account popup takes every key.
         if self.account_switch.is_some() {
             self.handle_account_switch_key(key);
@@ -2849,6 +2986,10 @@ impl SwitchableSession {
         row: u16,
         switch: &mut S,
     ) -> io::Result<SwitchMouseOutcome> {
+        // The Session Analytics view takes every click and has no target.
+        if self.analytics.is_some() {
+            return Ok(SwitchMouseOutcome::Composited);
+        }
         // M5: a click inside an open disambiguation popup selects + opens that
         // candidate (or dismisses when clicking outside it).
         if self.disambig.is_some() {
@@ -3542,6 +3683,11 @@ impl SwitchableSession {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return Ok(LiveKeyOutcome::Consumed);
         }
+        // The Session Analytics view takes every key, the leader included.
+        if self.analytics.is_some() {
+            self.handle_analytics_key(key);
+            return Ok(LiveKeyOutcome::Consumed);
+        }
         if self.account_switch.is_some() {
             self.handle_account_switch_key(key);
             return Ok(LiveKeyOutcome::Consumed);
@@ -3681,9 +3827,10 @@ impl SwitchableSession {
     /// case nothing reaches the agent and this returns `true`. Otherwise it
     /// returns `false` and the recorder handles the paste as before.
     pub fn handle_live_paste(&mut self, text: &str) -> bool {
-        // An open status-row popup takes every key, so a paste reaches
-        // neither the agent nor anything else (SVSB-AREQ11, "Focus").
-        if self.status_popup.is_some() {
+        // An open status-row popup, or the Session Analytics view, takes every
+        // key, so a paste reaches neither the agent nor anything else
+        // (SVSB-AREQ11, "Focus").
+        if self.status_popup.is_some() || self.analytics.is_some() {
             return true;
         }
         if let Some(palette) = self.palette.as_mut() {
@@ -3748,6 +3895,11 @@ impl SwitchableSession {
     ) -> io::Result<LiveMouseOutcome> {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let left_click = matches!(event.kind, MouseEventKind::Down(MouseButton::Left));
+        // The Session Analytics view takes every mouse event and has no
+        // click target.
+        if self.analytics.is_some() {
+            return Ok(LiveMouseOutcome::Consumed);
+        }
         if self.status_popup.is_some() || self.palette.is_some() || self.active.is_activity() {
             if left_click {
                 if let SwitchMouseOutcome::Activity(Some(msg)) =

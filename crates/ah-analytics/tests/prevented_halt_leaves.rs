@@ -119,10 +119,17 @@ struct Case {
 /// prompt.
 fn counted_cases() -> Vec<Case> {
     let mut cases = vec![
+        // The status that triggered the switch picks the leaf (PHM-AREQ3;
+        // `rotation_trigger_status_picks_limit_or_auth` covers it).
         Case {
-            what: "Credential rotation succeeded".into(),
+            what: "Credential rotation succeeded after a usage limit (429)".into(),
             event: SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 429, 10),
-            leaf: "proxy.rotation",
+            leaf: "proxy.rotation_limit",
+        },
+        Case {
+            what: "Credential rotation succeeded after a sign-in failure (401)".into(),
+            event: SessionEvent::proxy_credential_rotated("req-1a", "anthropic", "acct-c", 401, 10),
+            leaf: "proxy.rotation_auth",
         },
         // Recorded alone, as every producer did before M7 D2, the absorbed
         // hold does not say whether it was a rate limit or an overload, so it
@@ -686,4 +693,179 @@ fn leaf_names_come_from_one_table() {
             log.at()
         );
     }
+}
+
+// ===========================================================================
+// M8: an account switch is counted as a usage limit or a sign-in failure
+// ===========================================================================
+
+/// A rotation counts as `proxy.rotation_limit` when a usage limit (`429`)
+/// triggered it and as `proxy.rotation_auth` when a refused credential
+/// (`401`, `403`) did (`specs/Prevented-Halts-Metric.md` PHM-AREQ3, rule "A
+/// rotation's leaf is decided by the status that triggered it"). A status the
+/// proxy never records still is not a usage limit. The retries of one switch
+/// count once, and a switch of another request is another episode.
+///
+/// The second half ties the split to the proxy's own decision: for each
+/// upstream answer the proxy switches accounts on — classified by the real
+/// `classify_upstream_fault` and decided by the real `decide_rate_limit_action`
+/// with an alternate account permitted — the lineage reason the proxy records
+/// on `SessionAccountSwitched` (`RateLimit` or `AuthFailure`) is the reason the
+/// leaf of a rotation recorded with that answer's status says. A control
+/// answer the proxy does not switch on (an overload) is checked to be one.
+#[test]
+fn rotation_trigger_status_picks_limit_or_auth() {
+    let mut log = TestLog::new("rotation_trigger_status_picks_limit_or_auth");
+    let rotated = |request: &str, account: &str, status: u16, at: u64| {
+        SessionEvent::proxy_credential_rotated(request, "anthropic", account, status, at)
+    };
+    let episodes = [
+        Episode {
+            what: "usage limit (429)",
+            events: vec![rotated("req-l", "acct-b", 429, 50)],
+            leaf: Some("proxy.rotation_limit"),
+        },
+        Episode {
+            what: "credential refused (401)",
+            events: vec![rotated("req-a", "acct-b", 401, 51)],
+            leaf: Some("proxy.rotation_auth"),
+        },
+        Episode {
+            what: "account-level refusal (403)",
+            events: vec![rotated("req-f", "acct-b", 403, 52)],
+            leaf: Some("proxy.rotation_auth"),
+        },
+        Episode {
+            what: "a status the proxy never records (500) is no usage limit",
+            events: vec![rotated("req-u", "acct-b", 500, 53)],
+            leaf: Some("proxy.rotation_auth"),
+        },
+        Episode {
+            what: "a status the proxy never records (402) is no usage limit",
+            events: vec![rotated("req-p402", "acct-b", 402, 53)],
+            leaf: Some("proxy.rotation_auth"),
+        },
+        Episode {
+            what: "usage limit, retried records of the same switch",
+            events: vec![
+                rotated("req-r", "acct-c", 429, 54),
+                rotated("req-r", "acct-c", 429, 55),
+                rotated("req-r", "acct-c", 429, 56),
+            ],
+            leaf: Some("proxy.rotation_limit"),
+        },
+    ];
+    for episode in &episodes {
+        assert_episode(&mut log, episode);
+    }
+    // Negative control: two switches of different requests are two episodes,
+    // one in each leaf.
+    let mut store = AnalyticsStore::new();
+    processor().process(
+        &SessionContext::new("sess-two"),
+        &[
+            rotated("req-1", "acct-b", 429, 60),
+            rotated("req-2", "acct-c", 403, 61),
+        ],
+        &mut store,
+    );
+    assert_eq!(
+        leaf_counters(&store, "sess-two"),
+        vec![
+            (leaf::counter_bucket("proxy.rotation_auth"), 1),
+            (leaf::counter_bucket("proxy.rotation_limit"), 1),
+        ],
+        "one switch of each cause {}",
+        log.at()
+    );
+    // The retired key counts nothing.
+    assert!(
+        leaf::find("proxy.rotation").is_none(),
+        "proxy.rotation is retired {}",
+        log.at()
+    );
+
+    // The proxy's own decision agrees with the leaf.
+    use ah_domain_types::AccountLineageReason;
+    use llm_api_proxy::proxy::{RateLimitDecision, decide_rate_limit_action};
+    use llm_api_proxy::rate_limit_wait::RateLimitWaitPolicy;
+    use std::collections::HashMap;
+    const NOW_MS: u64 = 1_800_000_000_000;
+    // Never wait a limit out, so every limit with an alternate is a switch.
+    let policy = RateLimitWaitPolicy {
+        wait_out_up_to: std::time::Duration::ZERO,
+        client_hold_limit: std::time::Duration::ZERO,
+    };
+    let headers = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    };
+    let switched_on = [
+        (
+            "usage limit without a reset",
+            429,
+            headers(&[]),
+            r#"{"error":{"type":"rate_limit_error","message":"usage limit reached"}}"#,
+        ),
+        (
+            "usage limit with Retry-After",
+            429,
+            headers(&[("Retry-After", "7200")]),
+            r#"{"error":{"message":"You have hit your weekly limit"}}"#,
+        ),
+        (
+            "bare 429 with no hint",
+            429,
+            headers(&[]),
+            r#"{"error":{"message":"Too many requests"}}"#,
+        ),
+        (
+            "expired token",
+            401,
+            headers(&[]),
+            r#"{"error":{"type":"authentication_error"}}"#,
+        ),
+        (
+            "suspended account",
+            403,
+            headers(&[]),
+            r#"{"error":{"message":"This account is suspended"}}"#,
+        ),
+    ];
+    for (what, status, headers, body) in &switched_on {
+        let fault = ah_credentials::classify_upstream_fault(*status, headers, body, NOW_MS, None);
+        let decision = decide_rate_limit_action(&fault, NOW_MS, &policy, true);
+        log.line(format!("{what}: {status} -> {fault:?} -> {decision:?}"));
+        let RateLimitDecision::SwitchAccount { reason } = decision else {
+            panic!("{what}: the proxy switches accounts on it {}", log.at());
+        };
+        let expected = match reason {
+            AccountLineageReason::RateLimit => "proxy.rotation_limit",
+            AccountLineageReason::AuthFailure => "proxy.rotation_auth",
+            other => panic!("{what}: a switch recorded as {other:?} {}", log.at()),
+        };
+        let event = rotated("req-p", "acct-b", *status, 70);
+        assert_eq!(
+            PreventedHaltsDerivation::leaf_of(&event).map(|l| l.key),
+            Some(expected),
+            "{what}: the leaf of a {status} switch matches the proxy's {reason:?} {}",
+            log.at()
+        );
+    }
+    // Control: the proxy does not switch on an overload, so it never records
+    // a rotation for one.
+    let overload = ah_credentials::classify_upstream_fault(
+        529,
+        &headers(&[]),
+        r#"{"error":{"type":"overloaded_error"}}"#,
+        NOW_MS,
+        None,
+    );
+    assert!(
+        !matches!(
+            decide_rate_limit_action(&overload, NOW_MS, &policy, true),
+            RateLimitDecision::SwitchAccount { .. }
+        ),
+        "an overload is no account switch {}",
+        log.at()
+    );
 }

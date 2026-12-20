@@ -545,7 +545,7 @@ def markdown(export: dict, stem: str) -> str:
     d = pk.get("dictation")
     if d:
         lines += ["", f"Dictation corpus at the pick: {d['early_at_pick']}/{d['pauses']} early read-backs (rate "
-                  f"{_f(d['rate_at_pick'], 3)}; the rule's rate on the turn corpus is {_f(d['allowed_rate'], 3)}). "
+                  f"{_f(d['rate_at_pick'], 3)}; the rule allows at most a rate of {_f(d['allowed_rate'], 3)} on the turn corpus). "
                   + ("**It disagrees**: " if d["disagrees"] else "It agrees: ")
                   + ("its own smallest value within that rate is "
                      + (f"{d['smallest_value_within_rate']} ms." if d["smallest_value_within_rate"] is not None

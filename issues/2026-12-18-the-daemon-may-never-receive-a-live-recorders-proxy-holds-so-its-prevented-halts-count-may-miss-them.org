@@ -1,0 +1,49 @@
+#+TITLE: The daemon may never receive a live recorder's proxy holds, so its prevented-halts count may miss them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor =agents= @ 4e792f5b6a (code read)
+  :area: =crates/ah-tui/src/record.rs= (=sent_to_daemon=, =record_listener_event=, =record_overload_resume_event=), =crates/ah-rest-server/src/handlers/sessions.rs= (=build_session_event_sse=)
+  :spec: [[file:../specs/Prevented-Halts-Metric.md][Prevented-Halts-Metric.md]] PHM-AREQ1, § "Implementation Status" (the daemon host)
+  :kind: suspected defect
+  :severity: medium if confirmed (the daemon's count and the WebUI chip leave out absorbed holds and resumed overloads)
+  :END:
+
+* Observed
+
+  The live recorder gets the proxy's absorbed holds from its notification
+  listener. It writes them, and their reasons, to the AHR with
+  =record_listener_event=, which sends the daemon only the kinds
+  =sent_to_daemon= names: =LlmRequest=, =LlmUsage= and the traffic-source
+  =Orchestration= records. =record_overload_resume_event= writes the
+  overload-resume records and sends them nowhere.
+
+  So the daemon's fold over the events it receives from that recorder sees
+  no =ProxyRateLimitAbsorbed=, no =ProxyRateLimitAbsorbedReason= and no
+  =OverloadResume=. That fold is =build_session_event_sse=, which the WebUI
+  and the TUI's REST task manager read. Unless another path brings them to
+  the daemon, its count misses =proxy.rate_limit=, =proxy.overload= and
+  =proxy.overload_resume=. Possible other paths are an AHR upload, the hub's
+  ingest of the recording, or an executor frame.
+
+  Found during Session-Analytics M9. The recorder's own live view had the
+  same gap, and M9 closed it there: =listener_event_route= shows those events
+  to the live view without sending them to the daemon. Whether the daemon
+  should get them is left open here. =sent_to_daemon= keeps the daemon's
+  upload small on purpose ([[file:../specs/LLM-Traffic-Sources.md][LLM-Traffic-Sources.md]]
+  § "To the hub").
+
+* Expected
+
+  PHM-AREQ1: the count a surface shows is computed once, over the session's
+  events, by the process that hosts it. A daemon-served surface and the
+  recorder's own viewer should show the same count for the same session.
+
+* Confirmation
+
+  Not confirmed. Record a session through a daemon with a proxy that
+  absorbs one 429. Then compare the =PreventedHalts= level on
+  =GET /api/v1/sessions/{id}/events= with the recorder viewer's indicator.
+  If the daemon shows 0 and the viewer shows 1, the defect is confirmed.

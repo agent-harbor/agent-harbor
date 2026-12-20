@@ -44,6 +44,7 @@ use crate::recordings_index_writer::RecordingIndexUpdater;
 use crate::session_adoption::{LatestLifecycle, RecordedLifecycle, startup_reconciliation_mark};
 use crate::uploader::{AhrUploader, EncodedFrame};
 use ah_ipc::BoxedIpcStream;
+use ah_session_supervision::runner_beats::RunnerBeatLedger;
 use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
@@ -170,6 +171,10 @@ struct RecordingAggregatorInner {
     /// Set once the daemon's shutdown has begun ([`RecordingAggregator::begin_shutdown`]):
     /// from then on a recorder's disconnect stops no session.
     shutting_down: std::sync::atomic::AtomicBool,
+    /// The runners' latest heartbeats and when they arrived (RA-M12,
+    /// `specs/Agent-Session-Supervision.md` §3.3 rule 3): a beat is written
+    /// to the obligation only when the ledger says so.
+    runner_beats: Arc<RunnerBeatLedger>,
     /// How long the startup reconciliation waits for recorders to return
     /// ([`DEFAULT_STARTUP_RECONCILIATION_GRACE`]).
     startup_reconciliation_grace: Duration,
@@ -373,6 +378,7 @@ impl RecordingAggregator {
                 session_connections: Mutex::new(HashMap::new()),
                 disconnected_recorder_grace,
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
+                runner_beats: Arc::new(RunnerBeatLedger::new(std::time::Instant::now())),
                 startup_reconciliation_grace,
                 adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
@@ -2498,8 +2504,15 @@ impl RecordingAggregator {
         let Some(index) = &self.inner.recordings_index else {
             return;
         };
-        use ah_session_supervision::runner_reports::{CarriedReport, store_carried_report};
-        match store_carried_report(index.db().pool(), session_id, report_json).await {
+        use ah_session_supervision::runner_reports::CarriedReport;
+        // One ledger for both of the daemon's sockets (RA-M12): a beat the
+        // stored one equals but for its time is held in memory.
+        let stored = self
+            .inner
+            .runner_beats
+            .store_carried(index.db().pool(), session_id, report_json)
+            .await;
+        match stored {
             Ok(CarriedReport::Recorded(outcome)) => {
                 debug!(session_id = %session_id, ?outcome, "runner report");
             }
@@ -2514,10 +2527,50 @@ impl RecordingAggregator {
             Ok(CarriedReport::NoSessionRow) => {
                 debug!(session_id = %session_id, "no session row; the runner report is not stored");
             }
+            Ok(CarriedReport::Held) => {}
             Err(error) => {
                 warn!(session_id = %session_id, %error, "could not store the runner report");
             }
         }
+    }
+
+    /// Whether the runner of `session_id` is stale, by the heartbeats this
+    /// daemon holds in memory (§3.3 rules 2 and 3): a daemon that has not
+    /// heard of it, soon after it started, answers unknown.
+    pub fn runner_judgement(
+        &self,
+        session_id: &str,
+    ) -> ah_session_supervision::runner_beats::Judgement {
+        self.inner.runner_beats.judge(session_id, std::time::Instant::now())
+    }
+
+    /// Write each session's latest heartbeat that was kept in memory, at the
+    /// daemon's shutdown (§3.3 rule 3), so the next daemon reads the column as
+    /// fresh as this one held it. Call after [`Self::begin_shutdown`].
+    pub async fn flush_runner_beats(&self) {
+        if let Some(index) = &self.inner.recordings_index {
+            self.inner.runner_beats.flush(index.db().pool()).await;
+        }
+    }
+
+    /// The runners' heartbeat ledger, shared with the daemon's task executor.
+    #[must_use]
+    pub fn runner_beats(&self) -> Arc<RunnerBeatLedger> {
+        Arc::clone(&self.inner.runner_beats)
+    }
+
+    /// Use `ledger` for the runners' heartbeats, the one the daemon's task
+    /// executor also holds, so both sockets gate alike (RA-M12). Call before
+    /// the aggregator is cloned or serves a connection.
+    #[must_use]
+    pub fn with_runner_beats(mut self, ledger: Arc<RunnerBeatLedger>) -> Self {
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => inner.runner_beats = ledger,
+            None => tracing::warn!(
+                "the runner heartbeat ledger was given to a shared aggregator; it keeps its own"
+            ),
+        }
+        self
     }
 
     /// Decide whether the runner on a registering control connection of

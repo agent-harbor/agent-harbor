@@ -3735,6 +3735,10 @@ pub struct LaunchAffinityState {
     /// runs on. Filled by `run` once the account's credential is projected;
     /// `None` records nothing.
     pub account_limits_recording: Option<crate::agent_launchers::AccountLimitsRecording>,
+    /// Where the capture wrapper records the organization refusal
+    /// ([`AgentStartArgs::account_health_for_launch`]), whatever the limit
+    /// recording; `None` records none.
+    pub account_health: Option<crate::agent_launchers::LaunchAccountHealth>,
     /// The control connection a sandboxed launch's connection-bound
     /// limit-ingest token lives on (milestone AL2c,
     /// [`LimitIngestLeaseConnection`]): held with the launch, so the daemon
@@ -6686,10 +6690,10 @@ impl AgentStartArgs {
         // Account Limits Dashboard AL2b: and the limit recorder, which writes
         // the limit headers and usage-call bodies of the session's responses
         // to the daemon database, attributed to the launch's stored account.
-        let proxy_args = crate::agent_launchers::with_account_limits_args(
-            proxy_args,
-            self.launch_affinity.account_limits_recording.as_ref(),
-        );
+        let recording = self.launch_affinity.account_limits_recording.as_ref();
+        let proxy_args = crate::agent_launchers::with_account_limits_args(proxy_args, recording);
+        let health = self.launch_affinity.account_health.as_ref();
+        let proxy_args = crate::agent_launchers::with_account_health_args(proxy_args, health);
         // AL2c: a sandboxed launch's recorder gets its ingest coordinates in
         // the wrapper's environment, set after the agent's own below.
         let mut account_limits_env = crate::agent_launchers::with_account_limits_env(
@@ -10507,6 +10511,10 @@ impl AgentStartArgs {
         self.launch_affinity.account_limits_recording = self
             .account_limits_recording_for_launch(agent_software, projected_account.as_deref())
             .await;
+        // Credentials-Management.md § Accounts their organization refuses:
+        // where the wrapper records the refusal, whatever the recording.
+        self.launch_affinity.account_health =
+            self.account_health_for_launch(agent_software, projected_account.as_deref());
         if self.remote_llm_proxy.is_some() {
             config = super::remote_llm_proxy::launch_config(config);
         }
@@ -13585,171 +13593,6 @@ impl AgentStartArgs {
         })
     }
 
-    /// What this launch's transparent-capture wrapper records limits with
-    /// (Account Limits Dashboard AL2b, spec § "Rank 1: passive recording in
-    /// the proxy"): the daemon database this launch resolved, this device's
-    /// id ([`Self::proxy_limit_device_id`], the one the base-URL path uses)
-    /// and `projected_account`, the stored account whose registry credential
-    /// [`Self::build_agent_config_projecting`] projected into the agent's
-    /// home, for `agent_software`. An account picked by selection (no
-    /// `--account`: a policy, the highest remaining limit, a continuation's
-    /// re-binding) is projected, and so recorded, exactly as a named one.
-    ///
-    /// `None` — nothing is recorded — without a projected account: an
-    /// environment-credential launch (a host-home launch on the host login
-    /// included), and an implicit account whose unreadable credential fell
-    /// back to the environment's or the host login, present a credential
-    /// Agent Harbor cannot name. A
-    /// launch that is not capture-wrapped never uses the recording, so its
-    /// device id is not resolved either.
-    ///
-    /// A launch on the host records into the daemon database (sink (a)). A
-    /// sandboxed launch runs its capture wrapper inside the sandbox, where
-    /// every profile hides `daemon.sqlite` (`specs/Sensitive-Data-Sources.md`
-    /// § "The sandbox removes every other path"), so on Linux and macOS it
-    /// posts to the daemon's ingest route instead (sink (b), milestone AL2c)
-    /// with a limit-ingest token the daemon mints for it; on Linux that token
-    /// lives on a control connection this launch holds in
-    /// `launch_affinity.account_limits_ingest_lease`, so it dies with the
-    /// launch. A devcontainer or VM has no route to this host's session
-    /// listener and records nothing, rather than writing behind a mask.
-    async fn account_limits_recording_for_launch(
-        &mut self,
-        agent_software: AgentSoftware,
-        projected_account: Option<&str>,
-    ) -> Option<crate::agent_launchers::AccountLimitsRecording> {
-        if !self.request_capture_should_wrap_agent(agent_software) {
-            return None;
-        }
-        match self.execution_target() {
-            // Sink (a): the wrapper runs on the host and writes the daemon
-            // database (milestone AL2b).
-            ExecutionTarget::Host => {
-                // RA-M1b S3: while a daemon answers it commits the proxy's
-                // observations (the capability it mints); without one the
-                // wrapper writes the database itself, as before.
-                let session_id = self
-                    .session_id
-                    .clone()
-                    .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
-                let lease = std::sync::Mutex::new(None);
-                let recording =
-                    crate::agent_launchers::AccountLimitsRecording::for_launch_via_daemon(
-                        agent_software,
-                        projected_account,
-                        self.launch_affinity.daemon_database.as_deref(),
-                        |account| async {
-                            match mint_limit_ingest_capability(
-                                session_id,
-                                account,
-                                LIMIT_INGEST_BIND_TO_CONNECTION,
-                            )
-                            .await
-                            {
-                                LimitIngestMint::Minted(capability, connection) => {
-                                    if let Ok(mut slot) = lease.lock() {
-                                        *slot = connection;
-                                    }
-                                    crate::agent_launchers::CapabilityAnswer::Minted(capability)
-                                }
-                                LimitIngestMint::NotReached => {
-                                    crate::agent_launchers::CapabilityAnswer::NotReached
-                                }
-                                LimitIngestMint::Refused => {
-                                    crate::agent_launchers::CapabilityAnswer::Refused
-                                }
-                            }
-                        },
-                        Self::proxy_limit_device_id,
-                    )
-                    .await;
-                // Held for as long as this launch runs; dropped with it.
-                self.launch_affinity.account_limits_ingest_lease =
-                    lease.into_inner().ok().flatten();
-                // AL22: the wrapper on the host also reports breakage over the
-                // daemon's outbox route, while reporting is on.
-                if recording.is_some() {
-                    self.launch_affinity.breakage_outbox_lease =
-                        crate::breakage_reports_cmd::breakage_outbox_lease_for_launch().await;
-                }
-                recording
-            }
-            // Sink (b): the wrapper runs inside the sandbox, which hides
-            // `daemon.sqlite` (SDS1), so it posts to the daemon's session
-            // listener instead (milestone AL2c). The Linux arm carries the
-            // listener across the sandbox as it carries the session's own
-            // (SDS5), and the macOS arm passes the wrapper's environment
-            // through unchanged.
-            ExecutionTarget::LocalSandbox
-                if cfg!(any(target_os = "linux", target_os = "macos")) =>
-            {
-                let session_id = self
-                    .session_id
-                    .clone()
-                    .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
-                let lease = std::sync::Mutex::new(None);
-                let recording =
-                    crate::agent_launchers::AccountLimitsRecording::for_session_listener(
-                        agent_software,
-                        projected_account,
-                        |account| async {
-                            let LimitIngestMint::Minted(capability, connection) =
-                                mint_limit_ingest_capability(
-                                    session_id,
-                                    account,
-                                    LIMIT_INGEST_BIND_TO_CONNECTION,
-                                )
-                                .await
-                            else {
-                                return None;
-                            };
-                            if let Ok(mut slot) = lease.lock() {
-                                *slot = connection;
-                            }
-                            Some(capability)
-                        },
-                        Self::proxy_limit_device_id,
-                    )
-                    .await;
-                // Held for as long as this launch runs; dropped with it.
-                self.launch_affinity.account_limits_ingest_lease =
-                    lease.into_inner().ok().flatten();
-                recording
-            }
-            target => {
-                // A devcontainer or VM runs the wrapper away from this host's
-                // loopback session listener (and the Windows sandbox has no
-                // route to it), so such a launch records nothing.
-                tracing::debug!(
-                    agent = %agent_software,
-                    target = ?target,
-                    "account limits: this launch's capture wrapper reaches neither the daemon \
-                     database nor its session listener, so it records no limits"
-                );
-                None
-            }
-        }
-    }
-
-    /// This device's id for the proxy's limit observations
-    /// (`specs/Account-Limits-Dashboard.md` § Rank 1), or `None` when it
-    /// cannot be resolved: the session then runs without passive limit
-    /// recording, never without its proxy.
-    fn proxy_limit_device_id() -> Option<String> {
-        let resolved = crate::config::load_config(None, None, None)
-            .and_then(|config| crate::servers_proxy::this_device_id(&config));
-        match resolved {
-            Ok(device_id) => Some(device_id),
-            Err(error) => {
-                tracing::debug!(
-                    error = %format!("{error:#}"),
-                    "account limits: no device id, so the proxy records no limit headers"
-                );
-                None
-            }
-        }
-    }
-
     async fn proxy_credential_materials(
         &self,
         agent: &dyn AgentExecutor,
@@ -15633,7 +15476,7 @@ impl AgentStartArgs {
             });
         }
 
-        let mut account_notice = None;
+        let account_notice;
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = match &self.remote_llm_proxy {
             Some(remote) => {
@@ -15662,6 +15505,9 @@ impl AgentStartArgs {
                         );
                     }
                 }
+                account_notice = remote.selected_account().map(|account| {
+                    super::account_resolution::AccountNotice::announce_remote(&self.agent, account)
+                });
                 ResolvedCredentials::EnvironmentFallback
             }
             None => {
@@ -22269,6 +22115,10 @@ mod launch_transcript;
 // A launch's Extensions, connector credentials and connector session.
 #[path = "start_launch_extras.rs"]
 mod launch_extras;
+
+// What a launch's capture wrapper records limits with (AL2b/AL2c).
+#[path = "start_account_limits.rs"]
+mod account_limits_recording;
 
 // ANC-AREQ7's idle backstop (M16).
 #[path = "start_idle_backstop.rs"]

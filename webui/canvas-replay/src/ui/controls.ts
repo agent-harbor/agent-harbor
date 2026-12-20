@@ -248,19 +248,30 @@ export class ReplayController {
    */
   focusAndInspectSession(
     sessionId: string,
-    options: { openDrawer?: boolean; nowMs?: number; paddingPx?: number } = {},
+    options: {
+      openDrawer?: boolean;
+      nowMs?: number;
+      paddingPx?: number;
+      /** Lock & fly camera onto the pane (default: `true`). Set `false` for explicit URL-hash camera poses. */
+      lockCamera?: boolean;
+    } = {},
   ): boolean {
     const session = this.manifest.sessions.find(s => s.session_id === sessionId);
     if (!session) return false;
 
-    const nowMs = options.nowMs ?? Date.now();
-    const rect = this.resolvePaneRect(sessionId);
-    if (rect) {
-      const pose = this.camera.computeFitPose(rect, options.paddingPx ?? 64);
-      this.camera.flyTo(pose, nowMs);
+    const lockCamera = options.lockCamera ?? true;
+    if (lockCamera) {
+      const nowMs = options.nowMs ?? Date.now();
+      const rect = this.resolvePaneRect(sessionId);
+      if (rect) {
+        const pose = this.camera.computeFitPose(rect, options.paddingPx ?? 64);
+        this.camera.flyTo(pose, nowMs);
+      }
+      this.lockedSessionId = sessionId;
+    } else {
+      this.lockedSessionId = null;
     }
 
-    this.lockedSessionId = sessionId;
     const shouldOpen = options.openDrawer ?? this.openInspectorOnPaneClick;
     if (shouldOpen) {
       this.inspectedSessionId = sessionId;

@@ -28,15 +28,15 @@
   processes keep other sessions out through the token's default DACL. Not
   covered yet:
 
-  - threads the launcher and the daemon create afterwards (both run Tokio
-    thread pools, so such a thread is always available);
-  - Agent Harbor's helper processes (the session-file writer helpers, the
-    LLM proxy, others), which keep the default permissions;
-  - a hidden entry that is a junction or link: the link itself and its
-    target's parent are not guarded, so a workload can swap or move it;
-  - a missing override directory (=AH_RECORDINGS_DIR=, the directory of
-    =AH_DAEMON_DB_PATH= or =AH_CHAT_HISTORY_KEY_FILE=), which a workload can
-    create first;
+  - (fixed, SEC-699 N2) threads the launcher and the daemon create
+    afterwards;
+  - (fixed for helpers the launcher or the daemon starts, SEC-699 N2;
+    the rest: SEC-855) Agent Harbor's helper processes;
+  - (fixed, SEC-699 N2; the rest: SEC-855) a hidden entry that is a
+    junction or link;
+  - (fixed, SEC-699 N2; the rest: SEC-855) a missing override directory
+    (=AH_RECORDINGS_DIR=, the directory of =AH_DAEMON_DB_PATH= or
+    =AH_CHAT_HISTORY_KEY_FILE=);
   - the launcher's inheritable handles, which every workload inherits;
   - a removal path for the access-control entries a launch leaves on the
     user's profile (they stay after Agent Harbor is uninstalled);
