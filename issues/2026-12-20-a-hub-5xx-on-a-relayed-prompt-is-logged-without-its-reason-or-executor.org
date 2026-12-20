@@ -1,0 +1,52 @@
+#+TITLE: A hub 5xx on a relayed prompt is logged without its reason or executor
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-20
+  :observed_in: a production hub whose journal keeps only the performance target
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=prompt_session=, the =FleetUpstreamError::Unavailable= to =ServiceUnavailable= mapping), =crates/ah-rest-server/src/fleet_upstream.rs= (=prompt_session=), =crates/ah-rest-server/src/perf.rs= (=log_slow_request=)
+  :spec: =specs/REST-Service/API.md= (Send Prompt to Existing Session), =specs/Fleet-Monitoring.md=
+  :END:
+
+* Observed
+
+  =POST /api/v1/sessions/{id}/prompt= returned 503 seven times in about
+  seven hours, each after 33-39 s, while every successful request on the
+  route finished within 18 s and the hub's own pool wait stayed under
+  3 s. They were prompts to sessions executed on more than one fleet
+  daemon, each slow at the time, so the hub most likely gave up
+  delivering to the executor (=FleetUpstreamError::Unavailable=, mapped
+  to =ServiceUnavailable=).
+
+  The hub could not say so. The only line it kept for each request is the
+  performance target's "slow request" line (=perf.rs=), which carries the
+  route, status, duration and pool wait, but not the error's reason class
+  nor the executor it was relaying to; the =Unavailable= detail reaches
+  the client's response body and no log the hub keeps. The 5xx counter
+  (=ah_hub_http_requests_total{status_class="5xx"}=) has no status or
+  reason label either. Telling a delivery deadline from a pool timeout, a
+  lock or a hub fault took reading the executor host's own log.
+
+* Expected
+
+  - Every 5xx the hub answers is logged on the target the hub's journal
+    keeps, with the request id, the route, the error's reason class
+    (delivery deadline, executor unreachable, pool timeout, lock wait,
+    internal), and for a relayed request the executor server it was
+    relaying to and how long it waited on it. No session content and no
+    secrets are logged.
+  - The 5xx counter carries the reason class as a label (a small fixed
+    set), so a rate can be read per cause.
+
+* Test (red first)
+
+  - A hub test with a fake upstream executor that does not answer a
+    relayed prompt within the delivery deadline: the request is answered
+    503, and the captured log on the performance target has one line for
+    it naming the reason class "delivery deadline", the executor server
+    and the request id (red today: only the slow-request line, with
+    neither).
+  - The counter for that request increments under the delivery-deadline
+    reason label (red today: no reason label).
+  - Negative control: a prompt the fake executor accepts logs no 5xx line.
