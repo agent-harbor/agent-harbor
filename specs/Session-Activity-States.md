@@ -1817,7 +1817,15 @@ such sessions? I guess this may be an optional cheap pre-filter".
 
 ☐ **A session without a Manager.** _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._
 A signal meant for a session's Manager goes to the operator's inbox, as an
-item of the session, when the session has no Manager. That covers its edit
+item of the session, when the session has no Manager. A session has no
+Manager when it carries no `manager` block (it consented to none, as the
+operator's own interactive sessions do), or when its workspace has no running
+Manager at that moment (_Manager decision 2026-12-19, open to the operator's veto_; [Manager-Agent.md § Triggers](Manager-Agent.md#triggers),
+"The Manager a wake is for"). A passed `expect_input_by` of such a session raises an
+item of its own kind, `input_overdue`, not a `stalled_session`: the operator
+set the expectation, and sees that it passed
+(_Manager decision 2026-12-20, open to the operator's veto_;
+[Inbox-Prioritization.md → Inbox Items](Inbox-Prioritization.md#inbox-items)). That covers its edit
 drought and its attention signals, a passed `expect_input_by` (_Manager
 decision 2026-12-19, open to the operator's veto_; only the operator's
 credentials set it on such a session,

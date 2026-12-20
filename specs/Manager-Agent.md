@@ -3711,6 +3711,17 @@ seeds as the journal entry it writes. The wake itself is never fed into the base
 This relies on the baseline host forking between two notifications, which is itself
 still pending.
 
+**The Manager a wake is for** (_Manager decision 2026-12-19, open to the operator's veto_). A session is under a Manager when it
+consented to one: it carries the `manager` block
+([The consent boundary and the `--auto-answer` knob](#the-consent-boundary-and-the---auto-answer-knob)).
+Its Manager is then the hub Manager of the session's workspace and tenant, wherever that
+Manager runs ([FM-AREQ51](#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)).
+The wake is addressed to the conversation that started the session, which the session
+carries as its label `ah.conversation=<id>`
+([FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)),
+and to the Manager's main conversation when it carries none. No field of its own records
+a session's Manager: the consent and the label say it.
+
 ### Abstract `HeartbeatPolicy` Trait
 
 ```typescript
