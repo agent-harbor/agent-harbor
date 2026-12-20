@@ -33,6 +33,85 @@ Bundling costs a few seconds on the edit-one-test loop and saves most of
 every other build: the binary that loop rebuilds compiles all 33 files, but
 the link, which dominates, happens once.
 
+### 36 crates, one bundle each, 2026-12-20
+
+36 crates with 363 integration-test files (`ah-credentials` among them;
+`ah-plugin-host` once its helper stopped exporting a macro), on the same
+host and settings, each tree built from an empty target directory
+(`cargo build --tests -j 8 -p …`), then listed and run with nextest
+(default profile, `--test-threads 8`, the workspace's own
+`.config/nextest.toml`, rewritten by `scripts/bundled_filters.py` for the
+bundled tree).
+
+| quantity                              | per-file         | bundled |
+| ------------------------------------- | ---------------- | ------- |
+| test binaries (integration)           | 420 (363)        | 93 (36) |
+| integration-test binaries, total size | 10.4 GiB         | 2.1 GiB |
+| build from an empty target, wall      | 1,089 s, 1,163 s | 1,110 s |
+| tests listed                          | 5,345            | 5,381   |
+| tests run (not `#[ignore]`d)          | 5,335            | 5,371   |
+| nextest run, wall                     | 400 s            | 419 s   |
+
+The bundled tree lists the same 5,345 tests, each under its new name, with no
+change to which tests are ignored. The 36 extra tests are the
+`every_test_file_is_bundled` guards. The build from an empty target is
+dominated by the dependencies and does not change. The saving is in what
+the integration-test binaries occupy and in every rebuild after a library
+change (see `ah-credentials` above).
+
+Test by test, 7 of the per-file passes failed bundled. 4, in
+`ah-session-supervision`, were caused by bundling: the tests re-run
+themselves through `ah_proc_contain::contract::isolated` with a bare test
+name (see "Tests that re-run their own binary"), and the script now
+refuses that crate until they use `module_path!()`. The other 3 do not
+depend on the layout. `ah-credentials`'
+weekly admission test (X15) took 42 s of its 60 s timeout per-file
+and timed out bundled, and `ah-l10n-tests`' two `build_matrix` tests race on
+a fixture directory that every test process recreates.
+Every other failure (81 per-file, 86 bundled, the same tests) comes from the
+host and the run's environment, not from bundling: helper binaries that
+`just build-rust-test-binaries` builds, rendering snapshots of
+`agent-activity-integration`, a login browser and a delegated systemd
+scope.
+
+### `ah-cli` and `ah-rest-server`: bundle size, 2026-12-19 and 2026-12-20
+
+Each row builds one test target of the crate, its library and dependencies
+already built, `-j 8`. A "bundle of N" declares N consecutive test files as
+modules; a per-file binary is one file's own target.
+Unit times are Cargo's timings for the test target alone.
+
+| crate (test files)     | target                              | size      | unit time |
+| ---------------------- | ----------------------------------- | --------- | --------- |
+| `ah-rest-server` (458) | per-file binary, mean of 12         | 461 MiB   | 11.1 s    |
+|                        | bundle of 35                        | 604 MiB   | 20.9 s    |
+|                        | bundle of 35, one file touched      | 604 MiB   | 22.4 s    |
+|                        | per-file binary, that file touched  | 520 MiB   | 8.0 s     |
+| `ah-cli` (565)         | per-file binary, mean of 24         | 143 MiB   | 7.0 s     |
+|                        | bundle of 18                        | 557 MiB   | 12.9 s    |
+|                        | bundle of 35                        | 604 MiB   | 20.0 s    |
+|                        | bundle of 18, one file touched      | 557 MiB   | 14.0 s    |
+|                        | bundle of 35, one file touched      | 604 MiB   | 20.5 s    |
+|                        | per-file binaries, one file touched | 2–562 MiB | 2.0–8.8 s |
+
+35 files cost one 604 MiB binary and about 20 s, against about 16 GiB and
+390 s (`ah-rest-server`) or 5 GiB and 245 s (`ah-cli`) as per-file binaries.
+In the edit-one-test loop a bundle of 35 recompiles in about 20 s, against
+2 to 9 s for that file's own binary. The `ah-cli` bundle of 70 could not be
+built: it declares test files that include `llm-api-proxy`'s test helpers,
+which use `crate::` paths (see "Test helpers' macros stay in textual
+scope").
+
+In `ah-cli`, touching any test file also re-ran the crate's build script
+and rebuilt its library and binaries, about 160 s of the 200 s wall time,
+bundled or not: `crates/ah-cli/build.rs` prints no `cargo:rerun-if-changed`,
+so Cargo reruns it when any file of the package changes
+(<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>).
+`ah-tui`, `ah-local-db`, `ah-command-trace-e2e-tests`,
+`ah-notification-routing`, `ah-key-custody`, `ah-vault` and `ah-l10n-tests`
+have the same gap. It costs more in that loop than bundling saves or
+adds, and is fixed separately.
+
 ## Requirements
 
 IDs in this document use the namespace `ITB` (Integration Test Bundling).
@@ -122,8 +201,8 @@ the bundle root once bundled.
 `ah-cli` and `ah-rest-server` hold about 870k lines of integration tests.
 One bundle each would put every test file into one compilation unit, whose
 front end is serial, so a one-line test edit would recompile hundreds of
-thousands of lines. They are split into K bundles each; K and its numbers
-are recorded below once measured.
+thousands of lines. They are split into K bundles each, K chosen from the
+bundle-size measurements above (ITB-AREQ1).
 
 ### Focused runs build one bundle
 
