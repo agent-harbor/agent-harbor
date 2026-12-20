@@ -51,3 +51,15 @@
   - =ah workspace migrate= (=crates/ah-cli/src/workspace_migrate.rs=) reports
     a workspace-scope key =""= as unresolved and never moves it, because no
     workspace can be inferred from it.
+
+* Update 2026-12-20
+
+  Still reproduces at agents @ 030943a2fa, at the renamed path
+  =crates/ah-cli/src/extensions/options.rs=. The database half is fixed: both
+  functions now open the daemon database (=Database::open_daemon_default=,
+  =:167= and =:242=). The scope key is not: every scope still passes =""=
+  (=:174=, =:250=), so a value set with =--scope team=, =workspace= or
+  =repo= is stored under a key no resolution reads. The same unkeyed write
+  exists on the server side for =PUT /api/v1/extensions/defaults= at team
+  scope without an active team
+  (=issues/2026-12-20-put-extensions-defaults-at-team-scope-without-an-active-team-writes-a-team-fragment-no-request-reads.org=).
