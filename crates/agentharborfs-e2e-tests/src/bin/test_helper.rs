@@ -88,6 +88,16 @@ fn main() {
         // FsCore.
         "m3-write" => m3_write(test_args),
         "m3-read" => m3_read(test_args),
+        // The cross-identity command is POSIX-only (its peers use POSIX
+        // descriptors and the interpose shim's FD-less mode). Elsewhere it is
+        // reported unavailable, so the suite records the case as skipped
+        // rather than passed.
+        #[cfg(not(unix))]
+        "cross-identity-open-not-shared-ops" => agentharborfs_test_helper::report_unavailable(
+            command,
+            "the command's processes use POSIX descriptors, which this platform's helper does \
+             not build",
+        ),
         _ => {
             // Try unix-specific commands first
             #[cfg(unix)]
@@ -237,6 +247,7 @@ fn handle_unix_command(command: &str, test_args: &[String]) -> bool {
         "close-during-other-process-dirty-mapping-ops" => {
             shared_open_ops::test_close_during_other_process_dirty_mapping_ops(test_args)
         }
+        shared_open_ops::CROSS_IDENTITY_COMMAND => cross_identity_open_not_shared(test_args),
         shared_open_ops::PEER_COMMAND => shared_open_ops::run_peer(test_args),
         "ctime-update-ops" => special::test_ctime_update_ops(test_args),
         "rename-open-fd-ops" => special::test_rename_open_fd_ops(test_args),
@@ -385,6 +396,9 @@ fn print_usage(program: &str) {
     );
     eprintln!(
         "  close-during-other-process-dirty-mapping-ops - A close succeeds while another process holds a dirty shared mapping"
+    );
+    eprintln!(
+        "  cross-identity-open-not-shared-ops - One caller identity's open never serves another identity's reads or writes"
     );
     eprintln!("  error-path-ops     - Test POSIX error conditions for path operations");
     eprintln!("  fd-lifecycle-ops   - Test fd lifecycle edge cases (dup2, shared positions)");
@@ -754,4 +768,25 @@ fn handle_macos_command(command: &str, test_args: &[String]) -> bool {
         _ => return false,
     }
     true
+}
+
+/// `cross-identity-open-not-shared-ops`: run the command with the transport's
+/// per-process branches, or report it unavailable where the transport has
+/// none.
+#[cfg(unix)]
+fn cross_identity_open_not_shared(test_args: &[String]) {
+    use agentharborfs_e2e_tests::process_branches::InterposeProcessBranches;
+    use agentharborfs_test_helper::shared_open_ops::ProcessBranches;
+
+    let mut branches = match InterposeProcessBranches::from_env() {
+        Ok(branches) => branches,
+        Err(e) => {
+            eprintln!("{}: FAILED: {e}", shared_open_ops::CROSS_IDENTITY_COMMAND);
+            std::process::exit(1);
+        }
+    };
+    shared_open_ops::test_cross_identity_open_not_shared_ops(
+        test_args,
+        branches.as_mut().map(|b| b as &mut dyn ProcessBranches),
+    );
 }

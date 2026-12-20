@@ -508,7 +508,11 @@ impl TestSetup {
     }
 
     /// Run a test command against this setup.
-    async fn run_command(&self, test_name: &str, args: &[&str]) -> Result<(), AgentHarborFsError> {
+    async fn run_command(
+        &self,
+        test_name: &str,
+        args: &[&str],
+    ) -> Result<HelperOutcome, AgentHarborFsError> {
         if let Some(ref mode) = self.mode {
             run_test_command(mode.as_ref(), &self.working_dir, test_name, args).await
         } else {
@@ -522,7 +526,7 @@ impl TestSetup {
         working_dir: &std::path::Path,
         test_name: &str,
         args: &[&str],
-    ) -> Result<(), AgentHarborFsError> {
+    ) -> Result<HelperOutcome, AgentHarborFsError> {
         let helper_path = find_test_helper_path().map_err(AgentHarborFsError::CommandFailed)?;
 
         let mut full_args = vec![test_name];
@@ -539,17 +543,22 @@ impl TestSetup {
                 AgentHarborFsError::CommandFailed(format!("Failed to execute test helper: {}", e))
             })?;
 
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let exit_code = output.status.code().unwrap_or(-1);
+        if let Some(outcome) = HelperOutcome::unavailable(exit_code, &stdout) {
+            return Ok(outcome);
+        }
         if !output.status.success() {
             return Err(AgentHarborFsError::CommandFailed(format!(
                 "Test command '{}' failed with exit code {}\nstdout: {}\nstderr: {}",
                 test_name,
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stdout),
+                exit_code,
+                stdout,
                 String::from_utf8_lossy(&output.stderr),
             )));
         }
 
-        Ok(())
+        Ok(HelperOutcome::Passed)
     }
 
     /// Clean up the test environment.
@@ -662,7 +671,7 @@ async fn run_test_command(
     working_dir: &std::path::Path,
     test_name: &str,
     args: &[&str],
-) -> Result<(), AgentHarborFsError> {
+) -> Result<HelperOutcome, AgentHarborFsError> {
     let helper_path = find_test_helper_path().map_err(AgentHarborFsError::CommandFailed)?;
 
     let mut full_args = vec![test_name];
@@ -672,6 +681,9 @@ async fn run_test_command(
         .execute_command(helper_path.to_str().unwrap(), &full_args, working_dir)
         .await?;
 
+    if let Some(outcome) = HelperOutcome::unavailable(output.exit_code, &output.stdout_utf8()) {
+        return Ok(outcome);
+    }
     if !output.success() {
         return Err(AgentHarborFsError::CommandFailed(format!(
             "Test command '{}' failed with exit code {}\nstdout: {}\nstderr: {}",
@@ -682,7 +694,81 @@ async fn run_test_command(
         )));
     }
 
-    Ok(())
+    Ok(HelperOutcome::Passed)
+}
+
+/// How a helper command that did not fail ended.
+#[derive(Debug, PartialEq, Eq)]
+enum HelperOutcome {
+    /// The command ran and its checks passed.
+    Passed,
+    /// The command could not run on this transport, for the reason it gave
+    /// (`agentharborfs_test_helper::report_unavailable`). The case is recorded
+    /// as skipped, never as passed.
+    Unavailable(String),
+}
+
+impl HelperOutcome {
+    /// The helper's exit status for an unavailable command
+    /// (`agentharborfs_test_helper::EXIT_UNAVAILABLE`).
+    const EXIT_UNAVAILABLE: i32 = 77;
+    /// The prefix of the helper's line that gives the reason
+    /// (`agentharborfs_test_helper::UNAVAILABLE_PREFIX`).
+    const UNAVAILABLE_PREFIX: &str = "UNAVAILABLE: ";
+
+    /// `Some(Unavailable(reason))` when the helper exited with
+    /// [`Self::EXIT_UNAVAILABLE`] and printed a line starting with
+    /// [`Self::UNAVAILABLE_PREFIX`]; the reason is the text after it.
+    ///
+    /// Both are required: a command reports itself unavailable only through
+    /// `report_unavailable`, which prints the line and then exits. An exit
+    /// status of 77 without the line came from something else, and the caller
+    /// treats it as the failure it is.
+    fn unavailable(exit_code: i32, stdout: &str) -> Option<Self> {
+        if exit_code != Self::EXIT_UNAVAILABLE {
+            return None;
+        }
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(Self::UNAVAILABLE_PREFIX))
+            .map(|reason| Self::Unavailable(reason.to_string()))
+    }
+
+    /// For the callers whose commands never report themselves unavailable:
+    /// such a report is a failure there.
+    fn require_passed(self) -> Result<(), AgentHarborFsError> {
+        match self {
+            Self::Passed => Ok(()),
+            Self::Unavailable(reason) => Err(AgentHarborFsError::CommandFailed(format!(
+                "the command reported itself unavailable: {reason}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod helper_outcome_tests {
+    use super::HelperOutcome;
+
+    #[test]
+    fn other_exit_codes_are_not_unavailable() {
+        assert_eq!(HelperOutcome::unavailable(0, "UNAVAILABLE: x: y\n"), None);
+        assert_eq!(HelperOutcome::unavailable(1, "UNAVAILABLE: x: y\n"), None);
+    }
+
+    #[test]
+    fn unavailable_reason_is_the_prefixed_line() {
+        assert_eq!(
+            HelperOutcome::unavailable(77, "noise\nUNAVAILABLE: cmd: no views\nmore\n"),
+            Some(HelperOutcome::Unavailable("cmd: no views".to_string()))
+        );
+    }
+
+    #[test]
+    fn exit_77_without_a_prefixed_line_is_not_unavailable() {
+        assert_eq!(HelperOutcome::unavailable(77, "  something else\n"), None);
+        assert_eq!(HelperOutcome::unavailable(77, ""), None);
+    }
 }
 
 /// Setup a mode with a specific backstore configuration and return the working directory.
@@ -895,12 +981,32 @@ async fn run_fs_test(
         };
     let result = setup.run_command(cmd, &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
-    result.unwrap_or_else(|e| {
-        panic!(
+    match result {
+        Ok(HelperOutcome::Passed) => {}
+        // The interpose transport on POSIX hosts gives the helper everything
+        // a command can ask for (POSIX descriptors, per-process branches), so
+        // an unavailable report there means the transport's setup is broken,
+        // and the case fails instead of being recorded as skipped.
+        Ok(HelperOutcome::Unavailable(reason))
+            if cfg!(unix) && transport == Transport::Interpose =>
+        {
+            panic!(
+                "{} failed for {} transport ({:?} backstore): the command reported itself \
+                 unavailable, which this transport must never do: {}",
+                cmd, transport, backstore, reason
+            )
+        }
+        Ok(HelperOutcome::Unavailable(reason)) => {
+            skip_void!(&format!(
+                "{} for {} transport ({:?} backstore): unavailable: {}",
+                test_fn_name, transport, backstore, reason
+            ));
+        }
+        Err(e) => panic!(
             "{} failed for {} transport ({:?} backstore): {}",
             cmd, transport, backstore, e
-        )
-    });
+        ),
+    }
 }
 
 /// Generate a standard filesystem test that runs a named test-helper
@@ -1043,7 +1149,10 @@ emit_full_transport_cases! {
         };
 
         let test_file = setup.working_dir.join("basic_open_test.txt");
-        let result = setup.run_command("basic-open", &[test_file.to_str().unwrap()]).await;
+        let result = setup
+            .run_command("basic-open", &[test_file.to_str().unwrap()])
+            .await
+            .and_then(HelperOutcome::require_passed);
         setup.teardown().await;
 
         result.unwrap_or_else(|e| {
@@ -1180,6 +1289,15 @@ fs_test!(
 fs_test!(
     test_close_during_other_process_dirty_mapping_ops,
     "close-during-other-process-dirty-mapping-ops"
+);
+// Two caller identities never share an open: a process bound to a branch made
+// from a snapshot, and one served from the default branch, open the same path,
+// and each one's reads and writes go through its own open. A transport that
+// binds branches by path reports the case unavailable, and it is recorded as
+// skipped (`agentharborfs_test_helper::shared_open_ops::ProcessBranches`).
+fs_test!(
+    test_cross_identity_open_not_shared_ops,
+    "cross-identity-open-not-shared-ops"
 );
 fs_test!(test_ctime_update_ops, "ctime-update-ops");
 fs_test!(test_rename_open_fd_ops, "rename-open-fd-ops");
@@ -1423,7 +1541,8 @@ async fn run_overlay_fs_test(
         cmd,
         &[working_dir.to_str().unwrap()],
     )
-    .await;
+    .await
+    .and_then(HelperOutcome::require_passed);
     let _ = mode.teardown().await;
     result.unwrap_or_else(|e| {
         panic!(

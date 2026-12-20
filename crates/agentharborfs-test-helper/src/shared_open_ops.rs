@@ -24,6 +24,12 @@
 //!   process B opens the file read-only and closes it, and that close succeeds
 //!   even when A's dirty page is written back during it; A's mapped bytes are
 //!   the file's content once A unmaps.
+//! - `cross-identity-open-not-shared-ops`: two processes that the transport
+//!   serves different views of the session (process B is bound to a branch
+//!   made from a snapshot, process A is not) open the same path; each one's
+//!   reads and writes go through its own open, so B reads the snapshot's bytes
+//!   while A holds the file open with newer ones, and neither one's write shows
+//!   through the other's open. See [`test_cross_identity_open_not_shared_ops`].
 //!
 //! The second process is this same helper binary started again with the
 //! `shared-open-peer` command (see [`run_peer`]), so it is a distinct OS
@@ -31,11 +37,12 @@
 //! variables, the working directory inside the mount). The two processes take
 //! turns through the peer's stdin and stdout, never through sleeps.
 //!
-//! On macOS every descriptor that moves file data sets `F_NOCACHE`, so a
-//! `pwrite`/`pread` goes to the filesystem instead of being absorbed by the
-//! unified buffer cache and written back later under some other descriptor.
-//! Elsewhere the writes are followed by `fsync`, which pushes them to the
-//! filesystem before the command checks the result.
+//! In the first three commands, on macOS every descriptor that moves file
+//! data sets `F_NOCACHE`, so a `pwrite`/`pread` goes to the filesystem instead
+//! of being absorbed by the unified buffer cache and written back later under
+//! some other descriptor. Elsewhere the writes are followed by `fsync`, which
+//! pushes them to the filesystem before the command checks the result. The
+//! cross-identity command's peers need neither (see its documentation).
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
@@ -53,6 +60,9 @@ pub const PEER_COMMAND: &str = "shared-open-peer";
 const PEER_ROLE_WRITER: &str = "writer";
 /// Peer role: open read-only and close again.
 const PEER_ROLE_READER_OPEN_CLOSE: &str = "reader-open-close";
+/// Peer role: run one command per stdin line and answer each with
+/// [`LINE_OK`] (see [`peer_script`]).
+const PEER_ROLE_SCRIPT: &str = "script";
 
 /// Protocol lines, one per line on the peer's stdout (peer → coordinator) or
 /// stdin (coordinator → peer).
@@ -60,6 +70,7 @@ const LINE_OPENED: &str = "opened";
 const LINE_WRITE: &str = "write";
 const LINE_WRITTEN: &str = "written";
 const LINE_CLOSED: &str = "closed";
+const LINE_OK: &str = "ok";
 
 type TestResult<T = ()> = Result<T, String>;
 
@@ -75,6 +86,22 @@ fn initial_content() -> Vec<u8> {
 /// the file cannot be mistaken for one that did.
 fn written_pattern() -> Vec<u8> {
     (0..FILE_LEN).map(|i| b'A' + (i % 26) as u8).collect()
+}
+
+/// The bytes a second writer puts into the file. Differs from both
+/// [`initial_content`] and [`written_pattern`] from the first byte on.
+fn second_written_pattern() -> Vec<u8> {
+    (0..FILE_LEN).map(|i| b'z' - (i % 26) as u8).collect()
+}
+
+/// The content a scripted peer's `create`, `write` and `expect` commands name.
+fn named_content(name: &str) -> TestResult<Vec<u8>> {
+    match name {
+        "initial" => Ok(initial_content()),
+        "a" => Ok(written_pattern()),
+        "b" => Ok(second_written_pattern()),
+        other => Err(format!("unknown content name {other:?}")),
+    }
 }
 
 fn errno_text(what: &str) -> String {
@@ -324,22 +351,44 @@ struct Peer {
 
 impl Peer {
     fn spawn(role: &'static str, path: &str) -> TestResult<Self> {
+        Self::spawn_with(role, &[PEER_COMMAND, role, path], &[])
+    }
+
+    /// A [`PEER_ROLE_SCRIPT`] peer called `name` in messages, run with the
+    /// extra environment `env`.
+    fn spawn_script(name: &'static str, path: &str, env: &[(String, String)]) -> TestResult<Self> {
+        Self::spawn_with(name, &[PEER_COMMAND, PEER_ROLE_SCRIPT, path, name], env)
+    }
+
+    fn spawn_with(name: &'static str, args: &[&str], env: &[(String, String)]) -> TestResult<Self> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let mut child = Command::new(&exe)
-            .args([PEER_COMMAND, role, path])
+            .args(args)
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("spawn {} {PEER_COMMAND} {role}: {e}", exe.display()))?;
+            .map_err(|e| format!("spawn {} {args:?}: {e}", exe.display()))?;
         let stdin = child.stdin.take().ok_or("peer stdin was not piped")?;
         let stdout = child.stdout.take().ok_or("peer stdout was not piped")?;
         Ok(Self {
             child,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
-            role,
+            role: name,
         })
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Have a scripted peer run `command` and wait for its [`LINE_OK`].
+    fn step(&mut self, command: &str) -> TestResult {
+        self.send(command)?;
+        self.expect(LINE_OK)
+            .map_err(|e| format!("{} could not {command:?}: {e}", self.role))
     }
 
     /// Wait for the peer to report `expected`. A peer that exits first has
@@ -553,6 +602,135 @@ pub fn test_close_during_other_process_dirty_mapping_ops(args: &[String]) {
     );
 }
 
+/// The command name of [`test_cross_identity_open_not_shared_ops`].
+pub const CROSS_IDENTITY_COMMAND: &str = "cross-identity-open-not-shared-ops";
+
+/// Why [`test_cross_identity_open_not_shared_ops`] cannot run on a transport
+/// that offers no [`ProcessBranches`].
+pub const NO_PROCESS_VIEWS_REASON: &str = "the transport resolves no distinct caller identities \
+     that are served different content: it binds branches by path, not by process, so every \
+     process that opens one path sees the same view";
+
+/// What [`test_cross_identity_open_not_shared_ops`] needs from a transport:
+/// a way to serve one process a view of the session of its own.
+///
+/// Two processes that open the same path are two caller identities, and the
+/// opens each one makes belong to it. When both are served the same view,
+/// one identity's open serving the other's reads would return the very bytes
+/// its own open would, so nothing could tell the difference. A process bound
+/// to its own branch reads that branch's bytes through its own open, and
+/// another identity's open of the same path holds different ones.
+///
+/// The interpose transport binds processes to branches; its implementation
+/// lives with the helper binary (`agentharborfs-e2e-tests`), which owns the
+/// connection to the daemon. Transports that bind branches by path have none.
+pub trait ProcessBranches {
+    /// Snapshot the session's default branch as it is now and create a branch
+    /// from that snapshot. Returns the new branch's id.
+    fn branch_from_snapshot(&mut self) -> Result<String, String>;
+
+    /// Bind process `pid` to `branch`: from then on the session serves that
+    /// process, and each open it makes, from `branch`.
+    fn bind(&mut self, branch: &str, pid: u32) -> Result<(), String>;
+
+    /// Extra environment for the peer processes, so that the session holds
+    /// each of their opens on that process's behalf and serves every read and
+    /// write through it.
+    fn peer_env(&self) -> Vec<(String, String)>;
+}
+
+/// Two caller identities never share an open: one identity's open never
+/// serves another identity's reads or writes.
+///
+/// Process A, served from the default branch, creates the file with
+/// [`initial_content`]; the session is snapshotted and a branch made from the
+/// snapshot. A opens the file read-write, writes [`written_pattern`] and holds
+/// it open. Process B, bound to the branch, opens the same path: its reads
+/// must return the snapshot's bytes, not A's. B's read-only open must refuse a
+/// write (negative control); B then opens the file read-write and writes
+/// [`second_written_pattern`], and A's open still reads A's bytes. Process C,
+/// served from the default branch like A, must read A's bytes through an open
+/// of its own (control: the read path does see A's write wherever the view is
+/// A's). After every descriptor is closed, a new open by A reads A's bytes and
+/// a new open by B reads B's.
+///
+/// A transport that served B's open, read or write through A's open, or A's
+/// through B's, fails one of these reads: the three contents differ from the
+/// first byte on.
+///
+/// The peers' transfers do not set `F_NOCACHE` or `fsync`: on the interpose
+/// transport each of their opens is held by the daemon and every read and
+/// write is a request to it (see [`ProcessBranches::peer_env`]), so no page
+/// cache sits between a peer and the open that serves it.
+///
+/// Without [`ProcessBranches`] the command reports itself unavailable
+/// ([`crate::report_unavailable`]) instead of passing.
+pub fn test_cross_identity_open_not_shared_ops(
+    args: &[String],
+    branches: Option<&mut dyn ProcessBranches>,
+) {
+    let Some(branches) = branches else {
+        crate::report_unavailable(CROSS_IDENTITY_COMMAND, NO_PROCESS_VIEWS_REASON);
+    };
+    run(CROSS_IDENTITY_COMMAND, args, |dir| {
+        cross_identity_open_not_shared(dir, branches)
+    });
+}
+
+fn cross_identity_open_not_shared(dir: &str, branches: &mut dyn ProcessBranches) -> TestResult {
+    let path = format!("{dir}/cross_identity_open.bin");
+    let env = branches.peer_env();
+
+    let mut a = Peer::spawn_script("process A (default branch)", &path, &env)?;
+    a.step("create initial")?;
+    let branch = branches.branch_from_snapshot()?;
+    println!("branch {branch} made from a snapshot that holds the initial content");
+
+    // Vacuity guard: A's write is in A's open before B opens anything, so a
+    // B that were served through A's open would read A's bytes.
+    a.step("open-rw")?;
+    a.step("write a")?;
+    a.step("expect a")?;
+
+    // B is bound before it opens anything: it is blocked on its stdin until
+    // its first command.
+    let mut b = Peer::spawn_script("process B (bound to the branch)", &path, &env)?;
+    branches.bind(&branch, b.pid())?;
+    println!("process B (pid {}) bound to branch {branch}", b.pid());
+
+    b.step("open-ro")?;
+    b.step("expect initial")?;
+    // Negative control: a refused write through B's read-only open is
+    // detected as one.
+    b.step("refuse-write")?;
+    b.step("close")?;
+
+    b.step("open-rw")?;
+    b.step("write b")?;
+    b.step("expect b")?;
+    a.step("expect a")?;
+
+    // Control: an identity served A's view reads A's bytes through an open of
+    // its own, so B's reads above saw the snapshot because B's opens are B's.
+    let mut c = Peer::spawn_script("process C (default branch)", &path, &env)?;
+    c.step("open-ro")?;
+    c.step("expect a")?;
+    c.step("close")?;
+    c.finish()?;
+
+    b.step("close")?;
+    a.step("close")?;
+
+    a.step("open-ro")?;
+    a.step("expect a")?;
+    a.step("close")?;
+    b.step("open-ro")?;
+    b.step("expect b")?;
+    b.step("close")?;
+    a.finish()?;
+    b.finish()
+}
+
 /// Entry point of the second process: `shared-open-peer <role> <path>`.
 ///
 /// - `writer`: opens the file read-write and reports `opened`; on `write`,
@@ -560,21 +738,25 @@ pub fn test_close_during_other_process_dirty_mapping_ops(args: &[String]) {
 ///   `written`.
 /// - `reader-open-close`: opens the file read-only, closes it and reports
 ///   `closed`.
+/// - `script <path> <name>`: runs the commands it reads, one per line, and
+///   answers each with `ok` (see [`peer_script`]); `name` labels its errors.
 ///
 /// Any failure goes to stderr and exits 1, which the coordinator sees as the
 /// peer exiting before its next line.
 pub fn run_peer(args: &[String]) {
     let (Some(role), Some(path)) = (args.first(), args.get(1)) else {
-        eprintln!("Usage: {PEER_COMMAND} <role> <path>");
+        eprintln!("Usage: {PEER_COMMAND} <role> <path> [<name>]");
         std::process::exit(1);
     };
+    let name = args.get(2).map_or(role.as_str(), String::as_str);
     let result = match role.as_str() {
         PEER_ROLE_WRITER => peer_writer(path),
         PEER_ROLE_READER_OPEN_CLOSE => peer_reader_open_close(path),
+        PEER_ROLE_SCRIPT => peer_script(path),
         other => Err(format!("unknown peer role {other:?}")),
     };
     if let Err(e) = result {
-        eprintln!("{PEER_COMMAND} {role}: {e}");
+        eprintln!("{PEER_COMMAND} {name}: {e}");
         std::process::exit(1);
     }
 }
@@ -620,4 +802,72 @@ fn peer_reader_open_close(path: &str) -> TestResult {
     let fd = Fd::open(path, libc::O_RDONLY, "process B's read-only descriptor")?;
     fd.close()?;
     report(LINE_CLOSED)
+}
+
+/// A scripted peer: holds at most one descriptor of `path` and runs the
+/// commands it reads from stdin, one per line, answering each with
+/// [`LINE_OK`]:
+///
+/// - `create <content>`: create or truncate the file, write `<content>`, close;
+/// - `open-ro` / `open-rw`: open the file read-only / read-write and hold it;
+/// - `write <content>`: write `<content>` through the held descriptor;
+/// - `expect <content>`: read through the held descriptor; it must be `<content>`;
+/// - `refuse-write`: a write through the held descriptor must fail with `EBADF`;
+/// - `close`: close the held descriptor.
+///
+/// `<content>` is `initial`, `a` or `b` ([`named_content`]). The first failing
+/// command ends the peer with an error. It exits when its stdin closes.
+fn peer_script(path: &str) -> TestResult {
+    let mut held: Option<Fd> = None;
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|e| format!("reading a command: {e}"))?;
+        let (verb, operand) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        match verb {
+            "create" => {
+                let fd = Fd::open(
+                    path,
+                    libc::O_CREAT | libc::O_TRUNC | libc::O_RDWR,
+                    "creating descriptor",
+                )?;
+                fd.pwrite_page(&named_content(operand)?)?;
+                fd.close()?;
+            }
+            "open-ro" | "open-rw" => {
+                if held.is_some() {
+                    return Err(format!("{line:?} while a descriptor is already open"));
+                }
+                held = Some(if verb == "open-ro" {
+                    Fd::open(path, libc::O_RDONLY, "read-only descriptor")?
+                } else {
+                    Fd::open(path, libc::O_RDWR, "read-write descriptor")?
+                });
+            }
+            "write" => held_descriptor(&held, &line)?.pwrite_page(&named_content(operand)?)?,
+            "expect" => {
+                let fd = held_descriptor(&held, &line)?;
+                expect_content(
+                    &format!("read through the {}", fd.label),
+                    &fd.pread_page()?,
+                    &named_content(operand)?,
+                )?;
+            }
+            "refuse-write" => held_descriptor(&held, &line)?.expect_write_refused()?,
+            "close" => match held.take() {
+                Some(fd) => fd.close()?,
+                None => return Err(no_descriptor(&line)),
+            },
+            _ => return Err(format!("unknown command {line:?}")),
+        }
+        report(LINE_OK)?;
+    }
+    Ok(())
+}
+
+/// The scripted peer's held descriptor, which the command `line` needs.
+fn held_descriptor<'a>(held: &'a Option<Fd>, line: &str) -> TestResult<&'a Fd> {
+    held.as_ref().ok_or_else(|| no_descriptor(line))
+}
+
+fn no_descriptor(line: &str) -> String {
+    format!("{line:?} with no descriptor open")
 }

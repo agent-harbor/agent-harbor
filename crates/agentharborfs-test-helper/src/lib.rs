@@ -527,6 +527,27 @@ impl CommandResult {
     }
 }
 
+/// Exit status of a command that cannot run on this transport because the
+/// transport lacks what the command needs (for example a way to give two
+/// processes different views of one path). 77 is the status Automake's test
+/// harness reads as "skipped"
+/// (<https://www.gnu.org/software/automake/manual/html_node/Scripts_002dbased-Testsuites.html>).
+///
+/// The shared suite records such a case as skipped, with the reason the
+/// command printed, so it is visible in the skip report instead of passing.
+pub const EXIT_UNAVAILABLE: i32 = 77;
+
+/// The prefix of the line [`report_unavailable`] prints on stdout; the text
+/// after it is the reason.
+pub const UNAVAILABLE_PREFIX: &str = "UNAVAILABLE: ";
+
+/// Report that `command` cannot run on this transport, and why, then exit
+/// with [`EXIT_UNAVAILABLE`].
+pub fn report_unavailable(command: &str, reason: &str) -> ! {
+    println!("{UNAVAILABLE_PREFIX}{command}: {reason}");
+    std::process::exit(EXIT_UNAVAILABLE);
+}
+
 /// List of all available test commands.
 ///
 /// This is useful for displaying help information and for test harnesses
