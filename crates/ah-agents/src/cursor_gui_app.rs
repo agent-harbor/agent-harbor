@@ -72,6 +72,7 @@
 //!   `CURSOR_CONFIG_DIR` only `permissions.json`. A private home or profile
 //!   starts the app signed out.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use ah_process_output::ReliableOutput as _;
@@ -355,20 +356,51 @@ where
 /// The `cursor` command on `PATH` that a launch may run when the session
 /// can write `session_dirs` ([`path_command_among`]; the directories are
 /// compared by their canonical paths, and one that does not exist holds
-/// nothing), or why there is none. On a system without file owners the
-/// first `cursor` on `PATH` is taken as before.
+/// nothing), or why there is none. Only `PATH`'s absolute directories are
+/// searched ([`path_candidates`]). On a system without file owners the
+/// first `cursor` found there is taken.
 pub fn path_command(session_dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    let path = std::env::var_os("PATH");
+    let candidates = path_candidates(path.as_deref());
     let Some(uid) = current_uid() else {
-        return which::which("cursor").map_err(|e| format!("no `cursor` on PATH: {e}"));
+        return candidates.into_iter().next().ok_or_else(|| "no `cursor` on PATH".to_string());
     };
-    let candidates: Vec<PathBuf> =
-        which::which_all("cursor").map(Iterator::collect).unwrap_or_default();
     if candidates.is_empty() {
         return Err("no `cursor` on PATH".to_string());
     }
     let dirs: Vec<PathBuf> = session_dirs.iter().filter_map(|dir| canonical_path(dir)).collect();
     path_command_among(candidates, &dirs, uid, canonical_path, ownership_of)
         .map_err(|refused| refused.join("; "))
+}
+
+/// The directories of the `PATH` value `path` that a `cursor` may be taken
+/// from: its absolute entries, in order. An empty entry names the current
+/// directory and a relative one is resolved against it (POSIX, XBD 8.3,
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap08.html>),
+/// and the launcher's own current directory need not be the launch's: the
+/// daemon and the REST server start launches for other directories. Both
+/// are therefore skipped.
+pub fn absolute_path_dirs(path: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path).filter(|dir| dir.is_absolute()).collect()
+}
+
+/// Every executable `cursor` in the absolute directories of the `PATH`
+/// value `path` ([`absolute_path_dirs`]), in their order. None when `path`
+/// is unset or names no absolute directory: an empty search list would
+/// make the lookup fall back to the current directory.
+pub fn path_candidates(path: Option<&OsStr>) -> Vec<PathBuf> {
+    let dirs = path.map(absolute_path_dirs).unwrap_or_default();
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let Ok(search) = std::env::join_paths(&dirs) else {
+        return Vec::new();
+    };
+    // Every directory searched is absolute, so the working directory given
+    // here resolves nothing; it is required by the signature only.
+    which::which_in_all("cursor", Some(search), Path::new("/"))
+        .map(Iterator::collect)
+        .unwrap_or_default()
 }
 
 /// `path` with every symbolic link resolved (`realpath(3)`), or `None` when
@@ -1130,6 +1162,65 @@ Cursor  4712 user   35u  IPv4 0x6      0t0  UDP 192.168.1.5:5353->224.0.0.251:53
         };
         assert_eq!(owned_by(0), Ok(good.clone()), "root");
         assert!(owned_by(uid.wrapping_add(1)).is_err(), "another user");
+    }
+
+    /// An empty or relative `PATH` entry names a directory relative to the
+    /// launcher's own current directory, which need not be the launch's, so
+    /// only the absolute entries are searched for `cursor`, in their order.
+    #[test]
+    fn empty_and_relative_path_entries_are_not_searched() {
+        let (sep, good, other) = if cfg!(windows) {
+            (";", r"C:\good", r"C:\other")
+        } else {
+            (":", "/good", "/other")
+        };
+        let dirs = |path: String| absolute_path_dirs(OsStr::new(&path));
+        for path in [
+            format!("{sep}{good}"),
+            format!("bin{sep}{good}"),
+            format!("{good}{sep}"),
+            format!(".{sep}bin{sep}..{sep}{good}{sep}{sep}"),
+        ] {
+            assert_eq!(dirs(path.clone()), vec![PathBuf::from(good)], "{path:?}");
+        }
+        assert_eq!(
+            dirs(format!("{other}{sep}bin{sep}{good}")),
+            vec![PathBuf::from(other), PathBuf::from(good)]
+        );
+        for path in ["", "bin", sep] {
+            assert!(dirs(path.to_string()).is_empty(), "{path:?}");
+        }
+    }
+
+    /// The lookup over a real directory: with `PATH` `:<dir>` or
+    /// `bin:<dir>`, the one `cursor` found is the one in `<dir>`, and a
+    /// `PATH` with no absolute entry finds none rather than searching the
+    /// current directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_cursor_is_looked_up_only_in_absolute_path_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, root) = canonical_tempdir();
+        let good = root.join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        let cursor = good.join("cursor");
+        std::fs::write(&cursor, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&cursor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let good = good.display();
+        for path in [format!(":{good}"), format!("bin:{good}"), format!("{good}")] {
+            assert_eq!(
+                path_candidates(Some(OsStr::new(&path))),
+                vec![cursor.clone()],
+                "{path:?}"
+            );
+        }
+        for path in ["", ":", "bin", "bin:."] {
+            assert!(
+                path_candidates(Some(OsStr::new(path))).is_empty(),
+                "{path:?}"
+            );
+        }
+        assert!(path_candidates(None).is_empty());
     }
 
     #[test]
