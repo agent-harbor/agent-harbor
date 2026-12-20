@@ -651,10 +651,10 @@ Q-1344	codetracer-pm, metacraft-pm	inbox/ed068-new.md followup-1	From Q-1203: ma
 Q-1345	codetracer-pm	inbox/r15d002.md r15d002-Q1	What does macOS whole-program svc-capture do with code that becomes executable outside an image load?	open	needs-operator		
 Q-1346	agent-harbor	inbox/r15d001.md R15-Q1	Does a CA rotation end the running sessions, or does the proxy serve the old CA to them for a while?	open	needs-operator		
 Q-1347	agent-harbor	inbox/r15d001.md R15-Q2	How does a renewed device token reach the relays already running on the device?	open	needs-operator		
-Q-1348	agent-harbor	inbox/r15d001.md R15-Q3	Does an account removed from the pool stop serving open tunnels, or only new ones?	open	needs-operator		
-Q-1349	agent-harbor	inbox/r15d001.md R15-Q4	What does a launch do when Claude Code's settings would bring back a routing variable the launch removed?	open	needs-operator		
-Q-1350	agent-harbor	inbox/r15d001.md R15-Q5	Should the daemon refuse to send a server credential over plain HTTP to a non-loopback host, as Q29 does for proxy tokens?	open	needs-operator		
-Q-1351	agent-harbor	inbox/r15d001.md R15-Q6	Should the Cloud Code `/v1internal:` namespace become an allowlist of observed methods?	open	needs-operator		
+Q-1348	agent-harbor	inbox/r15d001.md R15-Q3	Which connections follow a change in an account's pool membership?	open	needs-operator		
+Q-1349	agent-harbor	inbox/r15d001.md R15-Q4	How does a launch treat settings that set variables the launch manages?	open	needs-operator		
+Q-1350	agent-harbor	inbox/r15d001.md R15-Q5	Should one shared rule state which server URLs a client may use?	open	needs-operator		
+Q-1351	agent-harbor	inbox/r15d001.md R15-Q6	Should the Cloud Code method rule be a list of observed methods?	open	needs-operator		
 Q-1352	reprobuild-pm	inbox/r15d003.md Q-r15d003-1	Must the adapters downstream lane test generic-observation behaviour against the candidate?	open	needs-operator		
 Q-1353	reprobuild-pm	inbox/r15d003.md Q-r15d003-2	How does a personal-cloud instance keep or regain its credentials across a reboot, and how does its initrd reach a user device?	open	needs-operator		
 Q-1354	reprobuild-pm	inbox/r15d003.md Q-r15d003-3	Is an HCR patch set all-or-none, or best-effort with skipped functions?	open	needs-operator		
