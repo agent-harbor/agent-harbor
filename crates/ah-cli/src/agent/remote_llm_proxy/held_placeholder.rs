@@ -142,6 +142,59 @@ const CLAUDE_HELD_LOGIN_REMOVALS: &[&str] = &[
 /// `specs/3rd-Party-Agents/AntiGravity.md` § Where `agy` keeps its login).
 const AGY_JETSKI_TOKEN_FILE: &str = "jetski-standalone-oauth-token";
 
+/// agy's state file in an app data directory (agy 1.5.18): among other
+/// things, the onboarding steps the user has finished.
+const AGY_STATE_FILE: &str = "jetski_state.pbtxt";
+
+/// agy's settings file in an app data directory.
+const AGY_SETTINGS_FILE: &str = "settings.json";
+
+/// agy's onboarding cache in an app data directory's `cache`.
+const AGY_ONBOARDING_FILE: &str = "onboarding.json";
+
+/// The state file a held-login agy home is seeded with: every onboarding
+/// step finished, so agy opens no first-run dialog (whose data-sharing
+/// consent is pre-ticked yes), and nothing else: no installation id, no
+/// account (`specs/Remote-LLM-Proxy-Google-Logins.md`, agy's session-scoped
+/// home).
+const AGY_SEEDED_STATE: &str = "post_onboarding: {
+  completed_steps: POST_ONBOARDING_STEP_TYPE_MANAGER_WELCOME
+  completed_steps: POST_ONBOARDING_STEP_TYPE_USAGE_MODE
+  completed_steps: POST_ONBOARDING_STEP_TYPE_AGENT_CONFIGURATION
+  completed_steps: POST_ONBOARDING_STEP_TYPE_ADD_WORKSPACE
+}
+";
+
+/// The onboarding cache a held-login agy home is seeded with, as Agent
+/// Harbor seeds a home it owns (`ah_agents::antigravity`).
+const AGY_SEEDED_ONBOARDING: &str = r#"{
+  "consumerOnboardingComplete": true,
+  "enterpriseOnboardingComplete": false,
+  "onboardingComplete": true
+}
+"#;
+
+/// The settings of a held-login agy home's app data directory: telemetry
+/// (agy's usage-data sharing) off. The prepared directory's own settings
+/// (`source`) are kept only when the prepared home is one Agent Harbor owns
+/// (`owned`), which holds the launch's non-interactive settings; the
+/// device's own home's settings are never copied.
+fn agy_session_settings(source: &Path, owned: bool) -> anyhow::Result<Vec<u8>> {
+    let mut settings = owned
+        .then(|| std::fs::read(source).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(settings) = settings.as_object_mut() {
+        settings.insert(
+            "enableTelemetry".to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    serde_json::to_vec_pretty(&settings).context("serialise the session's agy settings")
+}
+
 /// The environment of a device's OpenCode running with `descriptor`, at
 /// `now`: `OPENCODE_AUTH_CONTENT` holding the placeholder in OpenCode's
 /// `auth.json` layout
@@ -633,8 +686,11 @@ fn agy_rebuilt_dirs(
             skip(parent.clone(), &[name.as_str()]);
             parent.push(&name);
         }
-        skip(dir.clone(), &["cache", login_file]);
-        skip(dir.join("cache"), &[marker]);
+        skip(
+            dir.clone(),
+            &["cache", login_file, AGY_STATE_FILE, AGY_SETTINGS_FILE],
+        );
+        skip(dir.join("cache"), &[marker, AGY_ONBOARDING_FILE]);
     }
     rebuilt
 }
@@ -682,8 +738,31 @@ fn write_agy_placeholder_home(
         #[cfg(not(unix))]
         let _ = (&source_home, skipped, &target);
     }
+    // The source home is the device's own when the launch runs on it; its
+    // agy settings are then never copied.
+    let owned_source = source_home
+        .as_deref()
+        .is_some_and(|home| home.is_absolute() && !ah_core::is_callers_own_home(home));
     for login_dir in &login_dirs {
-        write_private_file(&dir.join(login_dir).join(cli_login), login)?;
+        let app_data = dir.join(login_dir);
+        write_private_file(&app_data.join(cli_login), login)?;
+        // Its own onboarding state and settings, never links to the prepared
+        // ones: a session never writes through to the device's own agy
+        // profile, and agy opens no first-run dialog.
+        write_private_file(&app_data.join(AGY_STATE_FILE), AGY_SEEDED_STATE.as_bytes())?;
+        let prepared_settings =
+            source_home.as_deref().map(|home| home.join(login_dir).join(AGY_SETTINGS_FILE));
+        write_private_file(
+            &app_data.join(AGY_SETTINGS_FILE),
+            &agy_session_settings(
+                prepared_settings.as_deref().unwrap_or(Path::new("")),
+                owned_source && prepared_settings.is_some(),
+            )?,
+        )?;
+        write_private_file(
+            &app_data.join("cache").join(AGY_ONBOARDING_FILE),
+            AGY_SEEDED_ONBOARDING.as_bytes(),
+        )?;
     }
     write_private_file(&dir.join(".gemini").join(AGY_JETSKI_TOKEN_FILE), login)?;
     let markers: std::collections::BTreeSet<PathBuf> = login_dirs
