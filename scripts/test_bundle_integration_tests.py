@@ -139,6 +139,20 @@ class Refusals(unittest.TestCase):
         )
         self.assert_refused({"integration.rs": "", "a.rs": "", "b.rs": ""}, "already a test file of its own")
 
+    def test_a_test_that_reruns_itself_through_a_library_helper_is_refused(self) -> None:
+        # ah-session-supervision's tests pass `const NAME = "<own test fn>"`
+        # to ah_proc_contain::contract::isolated(), which re-runs the binary
+        # with --exact NAME: in a bundle the test is `<stem>::<fn>`, so the
+        # child ran nothing (2026-12-20, the 36-crate run).
+        source = (
+            "use ah_proc_contain::contract::{isolated, Isolation};\n"
+            'const NAME: &str = "test_oom";\n'
+            "#[test]\nfn test_oom() {\n    let Some(_env) = isolated(NAME, Isolation::DelegatedScope) else { return };\n}\n"
+        )
+        self.assert_refused(
+            {"a.rs": source, "b.rs": ""}, "a.rs: re-runs itself through ah_proc_contain::contract without module_path!()"
+        )
+
     def test_helpers_included_from_outside_tests_are_checked_too(self) -> None:
         # ah-cli's tests include llm-api-proxy's test helpers by #[path];
         # their `crate::support` named the including file's root and would
@@ -163,6 +177,10 @@ class Refusals(unittest.TestCase):
         crate = Crate({
             "a.rs": "//! See `crate::x` in the server.\n// Not #[macro_export]: the helper is #[macro_use].\n",
             "b.rs": 'fn f() { std::env::current_exe(); let _ = (module_path!(), "--exact"); }\n',
+            # A test naming itself (a log label), or re-running through the
+            # helper with a name built from module_path!(), is fine.
+            "c.rs": '#[test]\nfn t_c() { log("t_c"); }\n',
+            "d.rs": 'use ah_proc_contain::contract::isolated;\n#[test]\nfn t_d() { isolated(&format!("{}::t_d", module_path!()), I); }\n',
         })
         self.addCleanup(crate.close)
         self.assertEqual(problems_of(crate.root, ["integration"]), [])

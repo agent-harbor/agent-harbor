@@ -65,6 +65,13 @@ import sys
 # `#[macro_export]` (also inside `cfg_attr`), which puts a macro at the crate root.
 MACRO_EXPORT = re.compile(r"#\[\s*(cfg_attr\s*\(.*,\s*)?macro_export\b")
 
+# Library entry points that re-run the calling test binary with
+# `--exact <test name>` (found by the 36-crate bundled run, 2026-12-20:
+# ah-session-supervision passes its bare test names to
+# ah_proc_contain::contract::isolated). A test file using one must build the
+# name from module_path!().
+REEXEC_HELPERS = ("ah_proc_contain::contract",)
+
 MODULE_SAFE_INNER_ATTRIBUTES = {"allow", "cfg", "cfg_attr", "deny", "doc", "expect", "forbid", "warn"}
 
 
@@ -120,6 +127,13 @@ def problems_of(crate: pathlib.Path, names: list[str]) -> list[str]:
             problems.append(f"{path.name}: defines fn main")
         if "current_exe()" in source and "--exact" in source and "module_path!()" not in source:
             problems.append(f"{path.name}: re-runs its own executable with --exact")
+        if "module_path!()" not in source:
+            # Library helpers that re-run the test binary with --exact <name>
+            # for the caller: in a bundle the caller's test is
+            # `<stem>::<name>`, so a bare name re-runs nothing.
+            for helper in REEXEC_HELPERS:
+                if helper in source:
+                    problems.append(f"{path.name}: re-runs itself through {helper} without module_path!()")
     # Helper modules that test files include, under tests/<dir>/ or by
     # `#[path]` from anywhere (another crate's test support): `crate::`
     # there named the test file's root, and would name the bundle root; a

@@ -94,6 +94,13 @@ path, derived from `module_path!()`, so the child runs that test whether the
 file is its own binary or a module of a bundle. The script refuses a crate
 until its tests do this.
 
+The same holds for a test that re-runs itself through a library helper,
+such as `ah_proc_contain::contract::isolated(<name>, …)`, which re-executes
+the test binary with `--exact <name>` to enter a delegated systemd scope.
+Given a bare function name in a bundle, the child matches no test and exits
+0, so the test fails without its body ever running. The script refuses a
+test file that uses such a helper (it keeps a list) without `module_path!()`.
+
 ### Test helpers' macros stay in textual scope
 
 A `#[macro_export]` macro in a test file or a helper module is exported at
