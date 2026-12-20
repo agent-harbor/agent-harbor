@@ -1843,9 +1843,11 @@ FC10 covers.
      imports markers, walking the store's own launch records (never the capture root, so a marker
      another store's launch made is never touched): for each record it reads the marker in the
      record's capture directory, if any. The marker is read through the file it opens, never by
-     path: the capture directory is opened without following a symbolic link, the marker is
-     opened through it without following one and without blocking (a FIFO in its place never
-     holds the import), checked to be a regular file on the opened descriptor, read up to 1 KiB
+     path: the capture directory is opened without following a symbolic link in any component of
+     its path (each component through the one before it, from `/`; the launch record holds the
+     directory as it resolved when the launcher wrote it, so a link a sandboxed agent puts in
+     place of a parent is refused), the marker is opened through it without following one and
+     without blocking (a FIFO in its place never holds the import), checked to be a regular file on the opened descriptor, read up to 1 KiB
      and one byte, and removed through the directory's handle. A marker is parsed strictly and
      honoured only when it names the account id its launch record names; it is then recorded as
      above and removed, the whole import under the file's lock, so each marker is consumed once. A
