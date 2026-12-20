@@ -79,11 +79,11 @@ public struct OpenRecord: Hashable, Sendable {
 /// ## Ownership and thread safety
 ///
 /// `OpenRecordTable` is a value type with no internal synchronization. The
-/// volume holds one instance and touches it only on its serial handle-state
-/// queue, the queue that already serializes the volume's other handle state.
-/// One owner and one queue keep each operation atomic with respect to the
-/// others: `retireOnClose` decides which record goes and removes it in a
-/// single mutating call, so two concurrent closes cannot pick the same record.
+/// volume's `OpenRecordFlow` holds one instance and touches it only on the
+/// flow's private serial queue. One owner and one queue keep each operation
+/// atomic with respect to the others: `retireOnClose` decides which record
+/// goes and removes it in a single mutating call, so two concurrent closes
+/// cannot pick the same record.
 /// A lock inside the table would add a second synchronization domain for the
 /// same state without making any compound volume step atomic.
 ///
@@ -162,11 +162,17 @@ public struct OpenRecordTable: Sendable {
     ///   retired, else any record of the item, so the number of records still
     ///   follows the number of closes.
     ///
+    /// A nil `closingIdentity` is a close for which no caller identity could
+    /// be resolved (§ Caller Identity). It is never refused: it retires a
+    /// record by the same kept-modes rule with no preference for any
+    /// identity's records, so the kernel's close still ends one record, and
+    /// the retired handle is only closed, never handed to anyone.
+    ///
     /// The caller closes each returned handle in the core under the record's
     /// `registeredPid`. Returns an empty array when `item` has no records.
     public mutating func retireOnClose(
         of item: ItemKey,
-        closingIdentity: CallerIdentityKey,
+        closingIdentity: CallerIdentityKey?,
         keeping kept: OpenRecordModes
     ) -> [OpenRecord] {
         guard let records = recordsByItem[item], !records.isEmpty else {
@@ -195,11 +201,16 @@ public struct OpenRecordTable: Sendable {
     /// order `retireOnClose` documents. `records` is non-empty.
     private static func indexToRetire(
         from records: [OpenRecord],
-        closingIdentity: CallerIdentityKey,
+        closingIdentity: CallerIdentityKey?,
         keeping kept: OpenRecordModes
     ) -> Int {
         let qualifying = indicesWhoseRemovalLeaves(kept, in: records)
-        let isClosers = { (index: Int) in records[index].identity == closingIdentity }
+        // With no closing identity no record is the closer's, so only the
+        // kept-modes rule and the newest-first tie-break decide.
+        let isClosers = { (index: Int) -> Bool in
+            guard let closingIdentity else { return false }
+            return records[index].identity == closingIdentity
+        }
 
         // Each candidate list is in insertion order, so `last` is the newest.
         if let index = qualifying.last(where: isClosers) ?? qualifying.last {

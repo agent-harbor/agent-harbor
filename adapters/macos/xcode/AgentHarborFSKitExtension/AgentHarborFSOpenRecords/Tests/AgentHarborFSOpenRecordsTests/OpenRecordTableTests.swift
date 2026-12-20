@@ -330,6 +330,51 @@ private func handles(_ records: [OpenRecord]) -> [UInt64] {
     #expect(t.isEmpty)
 }
 
+// MARK: - Close with no closing identity (§ Caller Identity)
+
+@Test func closeWithNoClosingIdentityRetiresAQualifyingRecordWithoutPreferringAnyIdentity() {
+    // A's read-only record is older than B's. With A closing, A's record
+    // goes; with no closing identity, the newest qualifying record (B's)
+    // goes: the kept modes and the tie-break decide, no identity does.
+    var withCloser = table([record(1, procA, readOnly), record(2, procB, readOnly)])
+    #expect(handles(withCloser.retireOnClose(of: itemX, closingIdentity: procA, keeping: readOnly)) == [1])
+
+    var withoutCloser = table([record(1, procA, readOnly), record(2, procB, readOnly)])
+    let retired = withoutCloser.retireOnClose(of: itemX, closingIdentity: nil, keeping: readOnly)
+    #expect(retired == [record(2, procB, readOnly)])
+    #expect(withoutCloser.recordCount(of: itemX) == 1)
+    #expect(withoutCloser.selectRecord(for: itemX, identity: procA, needing: .read)?.handle == 1)
+}
+
+@Test func closeWithNoClosingIdentityStillAppliesTheKeptModes() {
+    // Keeping read|write, only A's read-only record qualifies, though B's
+    // record is newer.
+    var t = table([record(1, procA, readOnly), record(2, procB, readWrite)])
+
+    let retired = t.retireOnClose(of: itemX, closingIdentity: nil, keeping: readWrite)
+
+    #expect(handles(retired) == [1])
+    #expect(t.selectRecord(for: itemX, identity: procB, needing: .write)?.handle == 2)
+}
+
+@Test func closeWithNoClosingIdentityAndNoQualifyingRecordRetiresExactlyOne() {
+    var t = table([record(1, procA, readOnly), record(2, procB, readOnly)])
+
+    let retired = t.retireOnClose(of: itemX, closingIdentity: nil, keeping: readWrite)
+
+    #expect(handles(retired) == [2])
+    #expect(t.recordCount(of: itemX) == 1)
+}
+
+@Test func finalCloseWithNoClosingIdentityRetiresEveryRecord() {
+    var t = table([record(1, procA, readOnly), record(2, procB, readWrite)])
+
+    let retired = t.retireOnClose(of: itemX, closingIdentity: nil, keeping: keepNothing)
+
+    #expect(retired == [record(1, procA, readOnly), record(2, procB, readWrite)])
+    #expect(t.isEmpty)
+}
+
 @Test func closeOfAnItemWithoutRecordsRetiresNothing() {
     var t = OpenRecordTable()
 

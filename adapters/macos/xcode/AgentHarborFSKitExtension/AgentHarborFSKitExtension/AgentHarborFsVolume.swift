@@ -161,27 +161,42 @@ func af_set_memory_limit(_ fs: UInt64, _ max_bytes: UInt64) -> Int32
 @_silgen_name("af_capacity_bytes")
 func af_capacity_bytes(_ fs: UInt64) -> UInt64
 
-@available(macOS 15.4, *)
-private struct ProcessIdentity {
-    let pid: pid_t
-    let pidVersion: UInt32
-    let uid: uid_t
-    let gid: gid_t
+/// Whether the core enforces POSIX permissions (`security.enforce_posix_permissions`):
+/// 1 when it does, 0 when it does not, -1 for an unknown handle. The volume
+/// asks it for each call that has no caller identity and keeps no copy
+/// (specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md § Caller Identity).
+@_silgen_name("af_fs_enforces_permissions")
+func af_fs_enforces_permissions(_ fs: UInt64) -> Int32
 
-    /// The key the caller's open records and its core registration are kept
-    /// under: `(pid, pidversion)`, so a later process that reuses the PID is a
-    /// different caller.
-    var key: CallerIdentityKey {
-        CallerIdentityKey(pid: pid, pidVersion: pidVersion)
+/// The core's handle operations, as `OpenRecordFlow` needs them: the C API's
+/// `af_open_by_id`, `af_open` and `af_close`, with the open options
+/// `OpenRecordModes.coreOpenOptionsJSON` gives for exactly the requested modes.
+private struct FFICoreHandles: CoreHandleOperations {
+    let fs: UInt64
+
+    func open(nodeID: UInt64, modes: OpenRecordModes, pid: UInt32) -> Result<UInt64, CoreError> {
+        var handle: UInt64 = 0
+        let result = modes.coreOpenOptionsJSON.withCString { options in
+            af_open_by_id(fs, pid, nodeID, options, &handle)
+        }
+        return result == 0 ? .success(handle) : .failure(CoreError(code: result))
     }
-}
 
-/// The caller of one FSKit call, resolved once for that call: its identity
-/// key and the PID the core registered for it.
-@available(macOS 15.4, *)
-private struct ResolvedCaller {
-    let identity: CallerIdentityKey
-    let registeredPid: UInt32
+    func open(path: [UInt8], modes: OpenRecordModes, pid: UInt32) -> Result<UInt64, CoreError> {
+        var handle: UInt64 = 0
+        let cPath = path.map { CChar(bitPattern: $0) } + [0]
+        let result = modes.coreOpenOptionsJSON.withCString { options in
+            cPath.withUnsafeBufferPointer { pathPtr in
+                af_open(fs, pid, pathPtr.baseAddress, options, &handle)
+            }
+        }
+        return result == 0 ? .success(handle) : .failure(CoreError(code: result))
+    }
+
+    func close(handle: UInt64, pid: UInt32) -> CoreError? {
+        let result = af_close(fs, pid, handle)
+        return result == 0 ? nil : CoreError(code: result)
+    }
 }
 
 @available(macOS 15.4, *)
@@ -209,75 +224,6 @@ class AgentHarborFsVolume: FSVolume {
         }
         output.append(contentsOf: name.data)
         return output
-    }
-
-    /// The handle a read or write by the current caller runs on, the PID to run
-    /// it under, and whether the handle is transient (§ Open Records).
-    ///
-    /// The caller's own open record whose modes include `needed` serves the
-    /// operation, under the registered PID that opened it. A record of another
-    /// caller identity never serves it, whatever its modes. With no such
-    /// record, a transient handle is opened under the caller's registered PID
-    /// with exactly `needed`; `read` and `write` close a transient handle on
-    /// every exit path.
-    private func obtainHandle(
-        for item: AgentHarborFsItem,
-        needing needed: OpenRecordModes
-    ) throws -> (handle: UInt64, pid: UInt32, transient: Bool) {
-        let caller = resolveCaller()
-        let key = openRecordKey(of: item)
-        if let record = handleStateQueue.sync(execute: {
-            openRecords.selectRecord(for: key, identity: caller.identity, needing: needed)
-        }) {
-            return (record.handle, record.registeredPid, false)
-        }
-
-        var handle: UInt64 = 0
-        let pid = caller.registeredPid
-        let optionsJson = needed.coreOpenOptionsJSON
-        var result = {
-            optionsJson.withCString { options_cstr in
-                af_open_by_id(fsHandle, pid, item.attributes.fileID.rawValue, options_cstr, &handle)
-            }
-}()
-
-        if result != 0 && !item.pathBytes.isEmpty {
-            // Opening by identity cannot work for an overlay PASS-THROUGH file:
-            // such a path exists only in the lower layer, so there is no upper
-            // node for an id to name. Only the path-based `af_open` runs
-            // `copy_up_from_lower`, which materializes the lower content into the
-            // upper layer and makes subsequent reads return real bytes.
-            //
-            // Without this fallback a lower-only file opened for read produced a
-            // handle-less item: the kernel had already cached the size from the
-            // read-through `getattr`, so it issued a read for that many bytes,
-            // got nothing back, and zero-filled the range. `ls -l` showed the
-            // right size while `cat` returned NUL bytes — silently wrong data,
-            // not an error. Exposed by the overlay corpus once it was allowed to
-            // run against FSKit (`test_overlay_read_lower` and friends).
-            let byIdResult = result
-            result = {
-                optionsJson.withCString { options_cstr in
-                    withNullTerminatedCStr(item.pathBytes) { cPath in
-                        af_open(fsHandle, pid, cPath, options_cstr, &handle)
-                    }
-                }
-}()
-            if result == 0 {
-                logger.debug(
-                    "obtainHandle: af_open_by_id failed (\(byIdResult)) for a pass-through item; opened by path instead"
-                )
-            }
-        }
-
-        if result != 0 {
-            if let error = afResultToFSKitError(result) {
-                throw error
-            }
-            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
-        }
-
-        return (handle, pid, true)
     }
 
     /// Convert AfResult error codes to FSKit errors
@@ -323,6 +269,21 @@ class AgentHarborFsVolume: FSVolume {
         }
     }
 
+    /// The FSKit error for an error thrown through the open-record flow: a
+    /// call with no caller identity while the core enforces permissions is
+    /// `EPERM` (§ Caller Identity), a core error maps as `afResultToFSKitError`
+    /// maps it, and any other error passes through unchanged.
+    fileprivate func fskitError(for error: Error) -> Error {
+        switch error {
+        case is NoCallerIdentity:
+            return fs_errorForPOSIXError(POSIXError.EPERM.rawValue)
+        case let core as CoreError:
+            return afResultToFSKitError(core.code) ?? fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        default:
+            return error
+        }
+    }
+
     // MARK: - Control file (.agentharborfs/control) support
     //
     // The control pseudo-file provides an xattr-based RPC interface for SSZ-encoded
@@ -364,8 +325,8 @@ class AgentHarborFsVolume: FSVolume {
     // than no construct.
     //
     // The queues below are DIFFERENT: they are serial and they protect real
-    // adapter-owned state (the item cache, the handle tables, the per-PID control
-    // RPC slots). They stay.
+    // adapter-owned state (the item cache, the per-PID control RPC slots; the
+    // open records are guarded by `OpenRecordFlow`'s own serial queue). They stay.
     private let controlQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.control")
     /// Next synthetic handle ID for control file opens.
     private var nextControlHandle: UInt64 = 0xAF_00_0001
@@ -456,12 +417,12 @@ class AgentHarborFsVolume: FSVolume {
     private let root: AgentHarborFsItem
     private var processCache: [CallerIdentityKey: UInt32] = [:] // caller identity -> registered PID
     private let processCacheLock = NSLock()
-    /// Every open core handle of a regular file: one record per FSKit open,
-    /// with the caller identity that opened it, its registered PID and its
-    /// modes (§ Open Records). It is the only store of open handles; `FSItem`
-    /// holds none. Read and written only on `handleStateQueue`.
-    private var openRecords = OpenRecordTable()
-    private let handleStateQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.handleState")
+    /// The open-record flow: every open core handle of a regular file, one
+    /// record per FSKit open with the caller identity that opened it, its
+    /// registered PID and its modes, and the rules `openItem`, `closeItem`,
+    /// `reclaimItem`, `read` and `write` follow (§ Open Records). It is the
+    /// only store of open handles; `FSItem` holds none.
+    private let openRecordFlow: OpenRecordFlow
 
     /// Item cache: FSKit requires the SAME FSItem object for the same file across
     /// lookups. Each kernel vnode maps 1:1 to an FSItem instance. Returning
@@ -486,6 +447,9 @@ class AgentHarborFsVolume: FSVolume {
         self.resource = resource
         self.blockDeviceResource = resource as? FSBlockDeviceResource
         self.coreHandle = coreHandle
+        self.openRecordFlow = OpenRecordFlow(
+            core: FFICoreHandles(fs: coreHandle.map { UInt64(UInt(bitPattern: $0)) } ?? 0)
+        )
 
         // Create root item with fixed attributes
         self.root = AgentHarborFsItem.createRoot()
@@ -507,10 +471,11 @@ class AgentHarborFsVolume: FSVolume {
         }
     }
 
-    /// Attempt to resolve the caller identity from FSKit's thread-local audit token.
+    /// The identity in FSKit's thread-local audit token for the current call,
+    /// or nil when the call carries no token or it cannot be read.
     /// Uses KVC (value(forKey:)) instead of perform() because the token properties
     /// return primitive types (Int32, UInt32), not objects. KVC auto-wraps them in NSNumber.
-    private func resolveAuditTokenIdentity() -> ProcessIdentity? {
+    private func resolveAuditTokenIdentity() -> CallerProcessIdentity? {
         guard
             let cls = AgentHarborFsVolume.auditTokenClass,
             let tokenUnmanaged = cls.perform(AgentHarborFsVolume.selToken),
@@ -523,24 +488,26 @@ class AgentHarborFsVolume: FSVolume {
             return nil
         }
 
-        return ProcessIdentity(
-            pid: pid_t(pidValue.int32Value),
+        return CallerProcessIdentity(
+            pid: pidValue.int32Value,
             pidVersion: pidVersionValue.uint32Value,
-            uid: uid_t(uidValue.uint32Value),
-            gid: gid_t(gidValue.uint32Value)
+            uid: uidValue.uint32Value,
+            gid: gidValue.uint32Value
         )
     }
 
-    /// Get the calling process identity, falling back to the extension process when unavailable.
-    private func getCallingProcessIdentity() -> ProcessIdentity {
-        if let identity = resolveAuditTokenIdentity() {
-            return identity
-        }
-        return ProcessIdentity(pid: getpid(), pidVersion: 0, uid: getuid(), gid: getgid())
-    }
+    /// The extension process's own identity: what a call with no caller
+    /// identity runs as when the core does not enforce permissions.
+    private static let extensionIdentity = CallerProcessIdentity(
+        pid: getpid(),
+        pidVersion: 0,
+        uid: getuid(),
+        gid: getgid()
+    )
 
-    /// Get or register a process and return the registered PID.
-    private func getRegisteredPid(for identity: ProcessIdentity) -> UInt32 {
+    /// The PID the core registered for `identity`, registering it on first
+    /// use; nil when the core refuses the registration.
+    private func registeredPid(for identity: CallerProcessIdentity) -> UInt32? {
         let key = identity.key
 
         // Check cache under lock
@@ -555,27 +522,19 @@ class AgentHarborFsVolume: FSVolume {
         var registeredPid: UInt32 = 0
         let result = af_register_process(
             fsHandle,
-            UInt32(identity.pid),
+            UInt32(bitPattern: identity.pid),
             0,
-            UInt32(identity.uid),
-            UInt32(identity.gid),
+            identity.uid,
+            identity.gid,
             &registeredPid
         )
 
         if result != 0 {
-            // Registration failed, so the core has no identity for this process.
-            // Falling back to the raw host pid means every downstream permission
-            // check and per-process branch lookup runs against an identity the
-            // core never registered.
-            //
-            // Deliberately do NOT cache this fallback: caching it pinned the bogus
-            // value for the lifetime of the volume, so registration was never
-            // retried even after the transient cause cleared. Leaving the cache
-            // empty makes the next call retry.
+            // A refusal is not cached, so the next call asks the core again.
             logger.error(
-                "Failed to register PID \(identity.pid)@\(identity.pidVersion); result=\(result). Falling back to the raw host pid for THIS call only — core-side identity is absent, so permission checks are unreliable until registration succeeds."
+                "Failed to register PID \(identity.pid)@\(identity.pidVersion); result=\(result). The call has no caller identity (§ Caller Identity)."
             )
-            return UInt32(identity.pid)
+            return nil
         }
 
         logger.debug("Registered PID \(identity.pid)@\(identity.pidVersion) as \(registeredPid) uid=\(identity.uid) gid=\(identity.gid)")
@@ -585,17 +544,34 @@ class AgentHarborFsVolume: FSVolume {
         return registeredPid
     }
 
-    /// Get the calling process PID, registering it if necessary.
-    fileprivate func getCallingPid() -> UInt32 {
-        let identity = getCallingProcessIdentity()
-        return getRegisteredPid(for: identity)
+    /// The caller resolution of the current FSKit call (§ Caller Identity):
+    /// the audit token's identity, registered with the core; with no usable
+    /// token, no caller when the core enforces permissions and the
+    /// extension's own identity when it does not. The core's setting is
+    /// asked through `af_fs_enforces_permissions` when it matters, never
+    /// cached here.
+    private func callerResolution() -> CallerResolution {
+        let fs = fsHandle
+        return CallerResolution(
+            token: resolveAuditTokenIdentity(),
+            extensionIdentity: AgentHarborFsVolume.extensionIdentity,
+            coreEnforcesPermissions: {
+                CallerResolution.coreEnforcesPermissions(queryAnswer: af_fs_enforces_permissions(fs))
+            },
+            register: { [self] identity in registeredPid(for: identity) }
+        )
     }
 
-    /// Resolve the caller of the current FSKit call once: the identity its open
-    /// records are kept under and the PID the core registered for it.
-    private func resolveCaller() -> ResolvedCaller {
-        let identity = getCallingProcessIdentity()
-        return ResolvedCaller(identity: identity.key, registeredPid: getRegisteredPid(for: identity))
+    /// The registered PID of the current call's caller, for an
+    /// identity-dependent core call. Throws `EPERM` when the call has no
+    /// caller identity and the core enforces permissions, or when not even
+    /// the extension's identity is registered: such a call never runs under
+    /// a PID the core has not registered.
+    fileprivate func getCallingPid() throws -> UInt32 {
+        guard let caller = callerResolution().resolve() else {
+            throw fs_errorForPOSIXError(POSIXError.EPERM.rawValue)
+        }
+        return caller.registeredPid
     }
 
     /// The key of `item`'s open records: the raw value of its file ID.
@@ -603,16 +579,21 @@ class AgentHarborFsVolume: FSVolume {
         item.attributes.fileID.rawValue
     }
 
-    /// Close the handles of retired open records in the core, each under the
-    /// registered PID that opened it, whichever caller's call retired it.
-    /// `operation` names the FSKit call for the log.
-    private func closeRetiredRecords(_ records: [OpenRecord], operation: String) {
-        for record in records {
-            let result = af_close(fsHandle, record.registeredPid, record.handle)
-            if result != 0 {
-                logger.warning("\(operation, privacy: .public): failed to close handle \(record.handle), error: \(result)")
+    /// `item` as the open-record flow sees it: its key, which is also the
+    /// core node a by-ID open names, and its path bytes.
+    private func openRecordItem(of item: AgentHarborFsItem) -> OpenRecordItem {
+        OpenRecordItem(key: openRecordKey(of: item), path: [UInt8](item.pathBytes))
+    }
+
+    /// Log the core's answer to closing each retired record's handle, which
+    /// the flow closed under the registered PID that opened it. `operation`
+    /// names the FSKit call for the log.
+    private func logClosedRecords(_ closed: [ClosedRecord], operation: String) {
+        for entry in closed {
+            if let error = entry.closeError {
+                logger.warning("\(operation, privacy: .public): failed to close handle \(entry.record.handle), error: \(error.code)")
             } else {
-                logger.debug("\(operation, privacy: .public): closed handle \(record.handle) under PID \(record.registeredPid)")
+                logger.debug("\(operation, privacy: .public): closed handle \(entry.record.handle) under PID \(entry.record.registeredPid)")
             }
         }
     }
@@ -779,8 +760,8 @@ extension AgentHarborFsVolume: FSVolume.Operations {
 
     fileprivate func fetchAttributesFor(_ agentItem: AgentHarborFsItem) throws -> FSItem.Attributes {
         var buffer = [CChar](repeating: 0, count: 64)
+        let callingPid = try getCallingPid()
         let ok = {
-            let callingPid = getCallingPid()
             return withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                 af_getattr(fsHandle, callingPid, cPath, &buffer, buffer.count)
             } == 0
@@ -870,13 +851,14 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         on item: FSItem
     ) async throws -> FSItem.Attributes {
         guard let agentItem = item as? AgentHarborFsItem else { throw fs_errorForPOSIXError(POSIXError.EIO.rawValue) }
+        let callingPid = try getCallingPid()
 
         // Handle size change (truncate) — this is how macOS translates ftruncate() on FSKit volumes
         if newAttributes.isValid(.size) {
             let newSize = newAttributes.size
             let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
-                    af_truncate(fsHandle, getCallingPid(), cPath, newSize)
+                    af_truncate(fsHandle, callingPid, cPath, newSize)
                 }
 }()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
@@ -886,7 +868,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
             let mode = newAttributes.mode
             let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
-                    af_set_mode(fsHandle, getCallingPid(), cPath, mode)
+                    af_set_mode(fsHandle, callingPid, cPath, mode)
                 }
 }()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
@@ -897,7 +879,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
             let gid = newAttributes.gid
             let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
-                    af_set_owner(fsHandle, getCallingPid(), cPath, uid, gid)
+                    af_set_owner(fsHandle, callingPid, cPath, uid, gid)
                 }
 }()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
@@ -916,7 +898,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         if needTimes {
             let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
-                    af_set_times(fsHandle, getCallingPid(), cPath, atime, mtime, ctime, birthtime)
+                    af_set_times(fsHandle, callingPid, cPath, atime, mtime, ctime, birthtime)
                 }
 }()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
@@ -998,11 +980,12 @@ extension AgentHarborFsVolume: FSVolume.Operations {
             return (item, name)
         }
 
+        let callingPid = try getCallingPid()
         var nodeId: UInt64 = 0
         var parentId: UInt64 = 0
         let resolveResult = {
             withNullTerminatedCStr(fullPathBytes) { cPath in
-                af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+                af_resolve_id(fsHandle, callingPid, cPath, &nodeId, &parentId)
             }
 }()
         if resolveResult != 0 {
@@ -1013,8 +996,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         var buffer = [CChar](repeating: 0, count: 64)
         let result = {
             withNullTerminatedCStr(fullPathBytes) { cPath in
-                let callingPid = getCallingPid()
-                return af_getattr(fsHandle, callingPid, cPath, &buffer, buffer.count)
+                af_getattr(fsHandle, callingPid, cPath, &buffer, buffer.count)
             }
 }()
 
@@ -1133,10 +1115,8 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         }
 
         // A reclaimed item has no opens left in the kernel: retire every
-        // record it still has.
-        let key = openRecordKey(of: agentItem)
-        let retired = handleStateQueue.sync { openRecords.retireAll(of: key) }
-        closeRetiredRecords(retired, operation: "reclaimItem")
+        // record it still has. A reclaim needs no caller identity.
+        logClosedRecords(openRecordFlow.reclaim(openRecordKey(of: agentItem)), operation: "reclaimItem")
 
         agentItem.data = nil
     }
@@ -1150,10 +1130,11 @@ extension AgentHarborFsVolume: FSVolume.Operations {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
+        let callingPid = try getCallingPid()
         var buffer = [CChar](repeating: 0, count: 4096)
         let result = {
             withNullTerminatedCStr(agentItem.pathBytes) { cPath in
-                af_readlink(fsHandle, getCallingPid(), cPath, &buffer, buffer.count)
+                af_readlink(fsHandle, callingPid, cPath, &buffer, buffer.count)
             }
 }()
 
@@ -1194,7 +1175,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         // Build the full path for the new item (includes branch prefix if inside /branches/<id>/)
         let pathBytes = constructPathBytes(for: name, in: directory)
         let fullPath = String(decoding: pathBytes, as: UTF8.self)
-        let callingPid = getCallingPid()
+        let callingPid = try getCallingPid()
         let mode = UInt32(newAttributes.mode)
 
         if type == .directory {
@@ -1247,7 +1228,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         // we cannot hand the kernel a usable item. Swallowing the failure left
         // `createdNodeId` at 0, which produced an uncached item with
         // `fileID == .invalid` — and every such item aliases onto the single
-        // `.invalid` key of the open-record table, so `obtainHandle` could
+        // `.invalid` key of the open-record table, so a read or write could
         // select a record belonging to a different file. We just created this
         // item, so the core must be able to resolve it; failing here means
         // genuine inconsistency, and reporting EIO is safer than publishing a
@@ -1301,11 +1282,12 @@ extension AgentHarborFsVolume: FSVolume.Operations {
 
         let linkBytes = constructPathBytes(for: name, in: directory)
         let targetCString = contents.string ?? ""
+        let callingPid = try getCallingPid()
 
         let result = {
             withNullTerminatedCStr(linkBytes) { link_cstr in
                 targetCString.withCString { target_cstr in
-                    af_symlink(fsHandle, getCallingPid(), target_cstr, link_cstr)
+                    af_symlink(fsHandle, callingPid, target_cstr, link_cstr)
                 }
             }
 }()
@@ -1327,7 +1309,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         var symlinkParentId: UInt64 = 0
         let symlinkResolveResult: Int32 = {
             withNullTerminatedCStr(linkBytes) { cPath in
-                af_resolve_id(fsHandle, getCallingPid(), cPath, &symlinkNodeId, &symlinkParentId)
+                af_resolve_id(fsHandle, callingPid, cPath, &symlinkNodeId, &symlinkParentId)
             }
 }()
         if symlinkResolveResult != 0 || symlinkNodeId == 0 {
@@ -1372,11 +1354,12 @@ extension AgentHarborFsVolume: FSVolume.Operations {
 
         let oldPathBytes = sourceItem.pathBytes
         let newPathBytes = constructPathBytes(for: name, in: destDir)
+        let callingPid = try getCallingPid()
 
         let result: Int32 = {
             withNullTerminatedCStr(oldPathBytes) { cOld in
                 withNullTerminatedCStr(newPathBytes) { cNew in
-                    af_link(fsHandle, getCallingPid(), cOld, cNew)
+                    af_link(fsHandle, callingPid, cOld, cNew)
                 }
             }
 }()
@@ -1419,7 +1402,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         dbg("removeItem: path=\(debugPath) type=\(agentItem.attributes.type)")
 
         let itemType = agentItem.attributes.type
-        let pid = getCallingPid()
+        let pid = try getCallingPid()
         let result: Int32 = {
             withNullTerminatedCStr(itemBytes) { cPath in
                 if itemType == .directory {
@@ -1495,10 +1478,11 @@ extension AgentHarborFsVolume: FSVolume.Operations {
 
         // The VFS rename() handles overwrites atomically — no need to pre-remove
         // the destination. FSKit passes overItem when the destination exists.
+        let callingPid = try getCallingPid()
         let result = {
             withNullTerminatedCStr(sourceBytes) { src_cstr in
                 withNullTerminatedCStr(destBytes) { dst_cstr in
-                    af_rename(fsHandle, getCallingPid(), src_cstr, dst_cstr)
+                    af_rename(fsHandle, callingPid, src_cstr, dst_cstr)
                 }
             }
 }()
@@ -1572,6 +1556,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         }
 
         let dirBytes = directory.pathBytes
+        let callingPid = try getCallingPid()
         var buffer = [UInt8](repeating: 0, count: 16_384)
         var outLen: size_t = 0
         let result: Int32 = buffer.withUnsafeMutableBytes { bufPtr in
@@ -1580,7 +1565,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
                 withNullTerminatedCStr(dirBytes) { cDir in
                     af_readdir(
                         fsHandle,
-                        getCallingPid(),
+                        callingPid,
                         cDir,
                         bufPtr.bindMemory(to: CChar.self).baseAddress,
                         byteCount,
@@ -1656,7 +1641,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
                         withNullTerminatedCStr(entryPathBytes) { cPath in
                             af_getattr(
                                 fsHandle,
-                                getCallingPid(),
+                                callingPid,
                                 cPath,
                                 statPtr.bindMemory(to: CChar.self).baseAddress,
                                 statCount
@@ -1706,7 +1691,7 @@ extension AgentHarborFsVolume: FSVolume.Operations {
                 var parentId: UInt64 = 0
                 let resolveRes: Int32 = {
                     withNullTerminatedCStr(entryPathBytes) { cPath in
-                        af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+                        af_resolve_id(fsHandle, callingPid, cPath, &nodeId, &parentId)
                     }
 }()
                 if resolveRes != 0 || nodeId == 0 {
@@ -1847,39 +1832,21 @@ extension AgentHarborFsVolume: FSVolume.OpenCloseOperations {
             return
         }
 
-        // One open(2), one record (§ Open Records): the caller is resolved once,
-        // the core handle is opened under its registered PID with exactly the
-        // requested modes, and the record keeps all three. `FSVolume.OpenModes`
-        // and `OpenRecordModes` share FSKit's raw values (read 1, write 2).
-        let caller = resolveCaller()
+        // One open, one record (§ Open Records): the flow resolves the caller
+        // once, opens the core handle under its registered PID with exactly
+        // the requested modes, and records all three. A call with no caller
+        // identity while the core enforces permissions fails with EPERM and
+        // records nothing. `FSVolume.OpenModes` and `OpenRecordModes` share
+        // FSKit's raw values (read 1, write 2).
         let requested = OpenRecordModes(rawValue: modes.rawValue)
-        let optionsJson = requested.coreOpenOptionsJSON
-
-        var handle: UInt64 = 0
-        let result: Int32 = withNullTerminatedCStr(agentItem.pathBytes) { cPath in
-            optionsJson.withCString { options_cstr in
-                af_open(fsHandle, caller.registeredPid, cPath, options_cstr, &handle)
-            }
+        let record: OpenRecord
+        do {
+            record = try openRecordFlow.open(openRecordItem(of: agentItem), modes: requested, caller: callerResolution())
+        } catch {
+            logger.error("open: failed to open handle for id=\(agentItem.attributes.fileID.rawValue), error: \(String(describing: error))")
+            throw fskitError(for: error)
         }
-
-        if result != 0 {
-            logger.error("open: failed to open handle for id=\(agentItem.attributes.fileID.rawValue), error: \(result)")
-            if let error = afResultToFSKitError(result) {
-                throw error
-            } else {
-                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
-            }
-        }
-
-        let record = OpenRecord(
-            handle: handle,
-            identity: caller.identity,
-            registeredPid: caller.registeredPid,
-            modes: requested
-        )
-        let key = openRecordKey(of: agentItem)
-        handleStateQueue.sync { openRecords.add(record, to: key) }
-        logger.debug("open: opened handle \(handle) for id=\(key) with PID \(caller.registeredPid)")
+        logger.debug("open: opened handle \(record.handle) for id=\(self.openRecordKey(of: agentItem)) with PID \(record.registeredPid)")
     }
 
     func closeItem(_ item: FSItem, modes: FSVolume.OpenModes) async throws {
@@ -1905,22 +1872,20 @@ extension AgentHarborFsVolume: FSVolume.OpenCloseOperations {
         // `modes` is the union of the modes the item KEEPS open after this
         // close, not the modes being closed (FSKit SDK header `FSVolume.h`,
         // `closeItem:keepingModes:`); keeping no mode is the item's final
-        // close. The table picks the record this close ends from the kept
-        // modes and the closing caller (§ Open Records), and each retired
-        // handle is closed under the PID that opened it. Only the caller's
-        // identity is needed here, so the close registers nothing with the core.
-        let closingIdentity = getCallingProcessIdentity().key
+        // close. The flow picks the record this close ends from the kept
+        // modes and the closing caller (§ Open Records), and closes each
+        // retired handle under the PID that opened it. A close never fails
+        // for want of a caller identity: with none, the kept modes alone
+        // decide.
         let kept = OpenRecordModes(rawValue: modes.rawValue)
         let key = openRecordKey(of: agentItem)
-        let retired = handleStateQueue.sync {
-            openRecords.retireOnClose(of: key, closingIdentity: closingIdentity, keeping: kept)
-        }
-        if retired.isEmpty {
+        let closed = openRecordFlow.close(key, keeping: kept, caller: callerResolution())
+        if closed.isEmpty {
             logger.debug("close: no open record for id=\(key)")
         }
         // A failed core close is logged, not thrown: the kernel has closed the
         // file either way.
-        closeRetiredRecords(retired, operation: "close")
+        logClosedRecords(closed, operation: "close")
     }
 }
 
@@ -1962,41 +1927,40 @@ extension AgentHarborFsVolume: FSVolume.ReadWriteOperations {
 
         logger.debug("Read operation: \(agentItem.name), offset: \(offset), length: \(length)")
 
-        let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, needing: .neededForRead)
-        defer {
-            if transient {
-                _ = af_close(fsHandle, pidForHandle, handle)
-            }
-        }
-
-        var bytesRead: UInt32 = 0
-        var readData = Data(count: length)
-        let result = {
-            return readData.withUnsafeMutableBytes { bufferPtr in
-                af_read(fsHandle, pidForHandle, handle, UInt64(offset), bufferPtr.baseAddress, UInt32(length), &bytesRead)
-            }
-}()
-
-        if result != 0 {
-            if let error = afResultToFSKitError(result) {
-                throw error
-            } else {
-                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
-            }
-        }
-
-        // Copy data to the FSKit buffer using the correct method
-        let actualBytesRead = Int(bytesRead)
-        if actualBytesRead > 0 {
-            let dataToCopy = readData.prefix(actualBytesRead)
-            _ = dataToCopy.withUnsafeBytes { srcPtr in
-                buffer.withUnsafeMutableBytes { dstPtr in
-                    memcpy(dstPtr.baseAddress, srcPtr.baseAddress, actualBytesRead)
+        // The caller's own record opened for reading, else a transient handle
+        // the flow opens under the caller's PID and closes on every exit
+        // path; EPERM for a call with no caller identity while the core
+        // enforces permissions (§ Open Records, § Caller Identity).
+        do {
+            return try openRecordFlow.withHandle(
+                for: openRecordItem(of: agentItem),
+                needing: .neededForRead,
+                caller: callerResolution()
+            ) { io in
+                var bytesRead: UInt32 = 0
+                var readData = Data(count: length)
+                let result = readData.withUnsafeMutableBytes { bufferPtr in
+                    af_read(fsHandle, io.pid, io.handle, UInt64(offset), bufferPtr.baseAddress, UInt32(length), &bytesRead)
                 }
-            }
-        }
+                if result != 0 {
+                    throw CoreError(code: result)
+                }
 
-        return actualBytesRead
+                // Copy data to the FSKit buffer using the correct method
+                let actualBytesRead = Int(bytesRead)
+                if actualBytesRead > 0 {
+                    let dataToCopy = readData.prefix(actualBytesRead)
+                    _ = dataToCopy.withUnsafeBytes { srcPtr in
+                        buffer.withUnsafeMutableBytes { dstPtr in
+                            memcpy(dstPtr.baseAddress, srcPtr.baseAddress, actualBytesRead)
+                        }
+                    }
+                }
+                return actualBytesRead
+            }
+        } catch {
+            throw fskitError(for: error)
+        }
     }
 
     // Async/throws version for write
@@ -2040,28 +2004,26 @@ extension AgentHarborFsVolume: FSVolume.ReadWriteOperations {
 
         logger.debug("Write operation: \(agentItem.name), offset: \(offset), length: \(data.count)")
 
-        let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, needing: .neededForWrite)
-        defer {
-            if transient {
-                _ = af_close(fsHandle, pidForHandle, handle)
+        // As for read, on a record or transient handle opened for writing.
+        let written: Int
+        do {
+            written = try openRecordFlow.withHandle(
+                for: openRecordItem(of: agentItem),
+                needing: .neededForWrite,
+                caller: callerResolution()
+            ) { io in
+                var bytesWritten: UInt32 = 0
+                let result = data.withUnsafeBytes { bufferPtr in
+                    af_write(fsHandle, io.pid, io.handle, UInt64(offset), bufferPtr.baseAddress, UInt32(data.count), &bytesWritten)
+                }
+                if result != 0 {
+                    throw CoreError(code: result)
+                }
+                return Int(bytesWritten)
             }
+        } catch {
+            throw fskitError(for: error)
         }
-        var bytesWritten: UInt32 = 0
-        let result = {
-            return data.withUnsafeBytes { bufferPtr in
-                af_write(fsHandle, pidForHandle, handle, UInt64(offset), bufferPtr.baseAddress, UInt32(data.count), &bytesWritten)
-            }
-}()
-
-        if result != 0 {
-            if let error = afResultToFSKitError(result) {
-                throw error
-            } else {
-                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
-            }
-        }
-
-        let written = Int(bytesWritten)
         // Refresh attributes after write so FSKit sees updated size/times promptly
         do {
             let _ = try fetchAttributesFor(agentItem)
@@ -2092,7 +2054,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
             // bytes — and both calls must observe the same response.
             // Concurrent clients are isolated by PID; a subsequent
             // `setxattr` from the same caller overwrites the slot.
-            let pid = getCallingPid()
+            let pid = try getCallingPid()
             guard let response = controlQueue.sync(execute: { controlRpcResponsesByPid[pid] }) else {
                 throw fs_errorForPOSIXError(POSIXError.ENOATTR.rawValue)
             }
@@ -2101,6 +2063,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
 
         var nameBytes = [UInt8](name.data)
         nameBytes.append(0)
+        let callingPid = try getCallingPid()
 
         var capacity = 4096
         while true {
@@ -2113,7 +2076,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
                         nameBytes.withUnsafeBytes { namePtr in
                             af_xattr_get(
                                 fsHandle,
-                                getCallingPid(),
+                                callingPid,
                                 cPath,
                                 namePtr.bindMemory(to: CChar.self).baseAddress,
                                 bufPtr.baseAddress,
@@ -2175,6 +2138,10 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
             }
             let payload = data.subdata(in: 4..<expectedTotal)
             AgentHarborFsVolume.debugLog("setXattr RPC: v2 inlined, payload \(payload.count) bytes")
+            // The response is stored under the caller's registered PID, so the
+            // caller is resolved before the request runs: a call refused for
+            // want of a caller identity (EPERM) runs no control operation.
+            let callingPid = try getCallingPid()
             // Inline the FFI call directly to isolate crash point
             let handleId = coreHandleId
             AgentHarborFsVolume.debugLog("setXattr RPC: handleId=\(handleId)")
@@ -2210,7 +2177,6 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
             framedResponse.append(responsePayload)
             // Per-PID storage: a concurrent client must not observe this
             // response when it issues its own `getxattr`.
-            let callingPid = getCallingPid()
             controlQueue.sync { controlRpcResponsesByPid[callingPid] = framedResponse }
             AgentHarborFsVolume.debugLog("setXattr RPC: stored \(framedResponse.count) byte response for pid=\(callingPid), returning success")
             return
@@ -2293,6 +2259,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
         }
         var nameBytes = [UInt8](name.data)
         nameBytes.append(0)
+        let callingPid = try getCallingPid()
         let rc: Int32 = {
             withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                 nameBytes.withUnsafeBytes { namePtr in
@@ -2300,7 +2267,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
                         return value.withUnsafeBytes { bufPtr in
                             af_xattr_set(
                                 fsHandle,
-                                getCallingPid(),
+                                callingPid,
                                 cPath,
                                 namePtr.bindMemory(to: CChar.self).baseAddress,
                                 bufPtr.baseAddress,
@@ -2310,7 +2277,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
                     } else {
                         return af_xattr_set(
                             fsHandle,
-                            getCallingPid(),
+                            callingPid,
                             cPath,
                             namePtr.bindMemory(to: CChar.self).baseAddress,
                             nil,
@@ -2326,6 +2293,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
     func xattrs(of item: FSItem) async throws -> [FSFileName] {
         logger.debug("listXattrs: \(item)")
         guard let agentItem = item as? AgentHarborFsItem else { throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue) }
+        let callingPid = try getCallingPid()
         var capacity = 4096
         while true {
             var buffer = [UInt8](repeating: 0, count: capacity)
@@ -2336,7 +2304,7 @@ extension AgentHarborFsVolume: FSVolume.XattrOperations {
                     withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                         af_xattr_list(
                             fsHandle,
-                            getCallingPid(),
+                            callingPid,
                             cPath,
                             bufPtr.baseAddress,
                             byteCount,

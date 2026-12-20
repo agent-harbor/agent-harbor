@@ -2774,6 +2774,32 @@ pub unsafe extern "C" fn af_capacity_bytes(fs: AfFs) -> u64 {
     }
 }
 
+/// The answer [`af_fs_enforces_permissions`] gives for a handle it does not
+/// know: no answer, as distinct from either setting.
+pub const AF_ENFORCES_PERMISSIONS_UNKNOWN_HANDLE: i32 = -1;
+
+/// Whether the core behind `fs` enforces POSIX permissions: its
+/// `security.enforce_posix_permissions` setting
+/// (`specs/AgentHarborFS/AgentHarborFS-Permissions.md` § Configuration).
+///
+/// The FSKit adapter decides with it what a call that carries no caller
+/// identity does (`specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md`
+/// § Caller Identity, SEC-984): it asks the core each time and keeps no copy,
+/// so the core's configuration is the only place the setting lives.
+///
+/// Returns 1 when the core enforces permissions, 0 when it does not, and
+/// [`AF_ENFORCES_PERMISSIONS_UNKNOWN_HANDLE`] (-1) for an unknown handle.
+#[no_mangle]
+pub unsafe extern "C" fn af_fs_enforces_permissions(fs: AfFs) -> i32 {
+    match get_core(fs) {
+        Some(core) => i32::from(core.config().security.enforce_posix_permissions),
+        None => {
+            tracing::error!("af_fs_enforces_permissions: fs handle {} not found", fs);
+            AF_ENFORCES_PERMISSIONS_UNKNOWN_HANDLE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3785,5 +3811,77 @@ mod tests {
         );
 
         unsafe { af_fs_destroy(fs_id) };
+    }
+
+    /// Register a core built from `config` under a fresh handle, as
+    /// `af_fs_create` does for the configuration it parses. `af_fs_create`
+    /// takes no security settings, so a test that needs a core enforcing
+    /// permissions builds it here.
+    fn register_test_core(config: agentharborfs_core::FsConfig) -> u64 {
+        let fs_core = agentharborfs_core::FsCore::new(config).unwrap();
+        let mut instances = FS_INSTANCES.lock().unwrap();
+        let mut next_id = NEXT_ID.lock().unwrap();
+        let id = *next_id;
+        *next_id += 1;
+        instances.insert(id, Arc::new(fs_core));
+        id
+    }
+
+    /// `af_fs_enforces_permissions` reports the core's own
+    /// `security.enforce_posix_permissions`: 1 for a core built to enforce
+    /// permissions, 0 for the core `af_fs_create` builds (SEC-984). The FSKit
+    /// adapter refuses identity-less calls only on the strength of this answer.
+    #[test]
+    fn test_af_fs_enforces_permissions_reports_the_core_setting() {
+        let enforcing = register_test_core(agentharborfs_core::FsConfig {
+            security: agentharborfs_core::config::SecurityPolicy {
+                enforce_posix_permissions: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let default_core = create_test_fs();
+
+        assert_eq!(
+            unsafe { af_fs_enforces_permissions(enforcing) },
+            1,
+            "a core configured with enforce_posix_permissions must report 1"
+        );
+        assert_eq!(
+            unsafe { af_fs_enforces_permissions(default_core) },
+            0,
+            "the core af_fs_create builds does not enforce permissions and must report 0"
+        );
+
+        unsafe { af_fs_destroy(enforcing) };
+        unsafe { af_fs_destroy(default_core) };
+    }
+
+    /// An unknown handle (never issued, or destroyed) gets the defined
+    /// no-answer value, never 0 or 1, so a caller cannot read a missing core
+    /// as either setting.
+    #[test]
+    fn test_af_fs_enforces_permissions_rejects_an_unknown_handle() {
+        let destroyed = register_test_core(agentharborfs_core::FsConfig {
+            security: agentharborfs_core::config::SecurityPolicy {
+                enforce_posix_permissions: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(unsafe { af_fs_enforces_permissions(destroyed) }, 1);
+        unsafe { af_fs_destroy(destroyed) };
+
+        assert_eq!(
+            unsafe { af_fs_enforces_permissions(destroyed) },
+            AF_ENFORCES_PERMISSIONS_UNKNOWN_HANDLE,
+            "a destroyed handle must get the unknown-handle answer"
+        );
+        assert_eq!(
+            unsafe { af_fs_enforces_permissions(u64::MAX) },
+            AF_ENFORCES_PERMISSIONS_UNKNOWN_HANDLE,
+            "a handle that was never issued must get the unknown-handle answer"
+        );
+        assert_eq!(AF_ENFORCES_PERMISSIONS_UNKNOWN_HANDLE, -1);
     }
 }
