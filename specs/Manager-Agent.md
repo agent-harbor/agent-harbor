@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-26
 ---
 
-<!-- cspell:ignore jornal makese overriden principes reivewed shoudl usuing aksing -->
+<!-- cspell:ignore jornal makese overriden principes reivewed shoudl usuing aksing distilation -->
 
 # Manager Agent
 
@@ -447,8 +447,13 @@ delegated result before reporting it (operator, 2026-12-04).
 ### FM-AREQ27: Sticky Manager conversations, restarted from the latest journal
 
 Active back-and-forth conversations remain sticky to their spawned Manager session
-within the stickiness window. After the window, or when the journal has moved on
-since that session was spawned, the developer's next message spawns a fresh Manager
+by time and journal volume. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+Inside `conversation-stickiness-secs`, a message goes to the session serving the
+conversation while that session is alive and the journal items recorded since its
+seed stay under `conversation-stickiness-journal-tokens`. The session's next
+prompt carries the items recorded since its last turn
+([The turn router](#the-turn-router)). After the window, or once those items reach
+the volume, the developer's next message spawns a fresh Manager
 session from the latest journal baseline, and its restart prompt tells it which
 Agent Harbor commands retrieve the previous conversation's history, so the resumed
 thread acts on up-to-date workspace state and a warm prompt cache (operator decision,
@@ -460,7 +465,12 @@ latest journal seed, whose kick-off prompt names it and its history
 [Manager Conversations](#manager-conversations)). Stickiness is independent of
 `manager-event-forking-ttl` and `manager-max-tokens-in-fork` (FM-AREQ25): a
 conversation's session is not an event fork, keeps its own
-`conversation-stickiness-secs`, and is never handed other events.
+`conversation-stickiness-secs` and `conversation-stickiness-journal-tokens`, and is
+never handed other events. The operator (2026-12-20, answering
+q-20261220T215936-bd8b20): "The journal
+will be always moving. What's why the stickiness is based on time and journal
+volume." _Until 2026-12-20, any new journal item ended stickiness ("when the
+journal has moved on since that session was spawned")._
 
 <a id="fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill"></a>
 
@@ -479,8 +489,21 @@ check whether it contains durable statements that should be captured in:
 3. **Host-specific memory files** (`.ah/host-memory/<hostname>.md` — the rarest case,
    used strictly for machine-specific facts about the current host and **never** for
    project- or workspace-specific information).
-   When the distillation session makes updates, it records a journal entry, which
-   the next spawned Manager session reads.
+
+_Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **Distillation writes no
+journal entry.** Its edits are commits, one per edit, and their commit messages are
+the record; they reach every Manager session as commit deltas
+([Commit deltas](#commit-deltas)). The session ends with a verdict:
+`NO_DISTILLATION_NEEDED`, or the edits it made or staged. A positive verdict becomes
+a notification to the Manager session serving the conversation (§ Dual Mechanism).
+The spawned session is the default (`mode = "spawn"`); the in-prompt guidance
+stays available for comparison. The operator (2026-12-20, answering q-20261220T215936-bd8b20): "the distillation
+process's aim is to amend specs, propose areqs, etc. It's not about adding new
+entries to the manager journal." And: "One possible design here is that
+distilation agent can provide a verdict that ends up as a notification for the
+manager agent (when positive, indicating that spec and areq updates are
+necessary)." _Until 2026-12-20: "When the distillation session makes updates,
+it records a journal entry, which the next spawned Manager session reads."_
 
 ### FM-AREQ29: At-a-glance review and post-hoc undo/refinement for AREQ and wide-blast-radius changes
 
@@ -2779,9 +2802,14 @@ news (commits, journal entries, other deltas, etc)."
   session, that is already running (FM-AREQ25: no journal delta is delivered to
   a live fork). The baseline takes one notification at a time. A fork is
   started from the baseline between two notifications, never during one. The
-  next spawn has every item recorded before it.
+  next spawn has every item recorded before it. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ A conversation's session kept under the volume rule
+  ([The turn router](#the-turn-router)) gets the items recorded since its last
+  turn in its next turn's prompt, never during a turn.
 - **Stickiness.** A commit delta is news the conversation's session does not
-  have, so by default it ends stickiness like an entry. The operator: "Yes,
+  have, so by default it ends stickiness like an entry. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ It counts toward
+  `conversation-stickiness-journal-tokens` like an entry, and stickiness ends
+  when the counted items reach that volume. `0` keeps the rule above, where any
+  counted item ends it (_Manager decision 2026-12-21, open to the operator's veto_). The operator: "Yes,
   we'll tweak the stickiness parameters after gaining experience with the
   manager. A fresh fork doesn't really have high cost. The risk is that the
   manager forgets detail from the sticky conversation, but this is why we seed
@@ -2791,10 +2819,16 @@ news (commits, journal entries, other deltas, etc)."
   - `conversation-stickiness-secs` (FM-AREQ27);
   - `conversation-stickiness-ended-by`: the item kinds whose arrival ends a
     conversation's stickiness. It is a list of `entry`, `index-delta`,
-    `behavior-delta` and `repo-commit`, and defaults to all four.
+    `behavior-delta` and `repo-commit`, and defaults to all four. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ For a conversation, they are the kinds
+    counted toward `conversation-stickiness-journal-tokens`;
+  - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+    `conversation-stickiness-journal-tokens` (FM-AREQ27): the volume of counted
+    items, recorded since the session's seed, at which stickiness ends.
 
   _Manager decision 2026-12-19, open to the operator's veto._ The same list governs the live event fork
-  (`manager-event-forking-ttl`, FM-AREQ25). The fresh fork that follows is seeded as
+  (`manager-event-forking-ttl`, FM-AREQ25). For the event fork the list keeps
+  its meaning: any item of a listed kind retires it, and the volume does not
+  apply (_Manager decision 2026-12-21, open to the operator's veto_). The fresh fork that follows is seeded as
   [FM-AREQ47](#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)
   says. Its kick-off carries:
   - the conversation's last `manager.conversation-kickoff-turns` turns
@@ -3067,14 +3101,27 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
      - **High signal only**: Record decisions, state transitions, premise changes,
        cross-campaign interventions, and resolved or newly discovered blockers; never
        log raw tool output or routine no-op checks.
+     - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **Not what a commit
+       records**: no entry is written for what a commit message already records,
+       written to the commit message guidelines; the commit reaches every Manager
+       session as a commit delta ([Commit deltas](#commit-deltas)). An entry is
+       written only for what no commit carries: a decision, a state transition, a
+       hand-off. The operator (2026-12-20, answering q-20261220T215936-bd8b20): "The
+       manager should generally have a guidelines for how to write journal entries.
+       This guideline should state that if anything was already recorded in a
+       commit message (according to our commit message guidelines), separate
+       journal entries are not needed."
 5. **Sticky conversations and resuming stale Manager threads (`FM-AREQ27`)**:
    - While an operator is actively conversing with the Manager (within the
-     conversation stickiness window, default 30 minutes, and while the journal has
-     not moved on since the conversation's session was spawned), follow-up messages
+     conversation stickiness window, default 30 minutes, and while the journal items
+     recorded since the conversation's session was seeded stay under
+     `conversation-stickiness-journal-tokens`), follow-up messages
      continue in that spawned session, so back-and-forth chat feels immediate and
-     preserves conversational flow.
-   - After the window, or once an entry has been appended to the journal since the
-     session was spawned, continuing in it would miss recent fleet and spec state.
+     preserves conversational flow. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ The volume bound is approved with its delivery rule: each follow-up's prompt carries the items
+     recorded since the session's last turn, so the session acts on them.
+   - After the window, or once the items recorded since the session was seeded
+     reach that volume, continuing in it would carry too much the session has not
+     seen.
      The next message **spawns a fresh Manager session from the latest journal
      baseline** (operator decision, 2026-11-13, replacing "forks the latest state of
      the canonical Manager session").
@@ -3084,9 +3131,11 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
      `ah session transcript <prior-session-id>` (with `--turns` and `--since`) and
      `ah session logs <prior-session-id>`
      ([CLI/session.md → ah session transcript](CLI/session.md#ah-session-transcript)).
-   - ☐ Open, for the operator: whether an entry the conversation's own session wrote
-     counts as the journal moving on. Counted, a conversation that records a decision
-     would restart at its next message.
+   - Whether an entry the conversation's own session wrote counts as the journal
+     moving on. An entry the session wrote in a turn that overlapped no other is
+     known to it, and is neither counted nor carried in its next prompt
+     (_Manager decision 2026-12-21, open to the operator's veto_). _Until 2026-12-20 this was open for the operator: counted, a
+     conversation that records a decision would restart at its next message._
 
 <a id="capturing-operator-statements-areq-behavior-and-host-memory-distillation"></a>
 
@@ -3110,7 +3159,15 @@ Harbor solves this by evaluating **every developer/operator message** against a 
 
 Agent Harbor supports capturing operator statements through two complementary mechanisms
 (configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both" | "off"`,
-default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13):
+default `"spawn"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13).
+_Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ The default is `"spawn"`: the duty runs in a session whose only
+job it is, so a turn busy with other tasks cannot crowd it out. `"inline"` and
+`"both"` stay available for comparison, and `"both"` is kept only if a measurement
+shows the in-prompt guidance catches statements the spawned session misses. The
+operator (2026-12-20, answering q-20261220T215936-bd8b20) on the in-prompt design:
+"this has a higher risk that the manager may fail to perform this duties when
+asked to perform many other tasks as well." _Until 2026-12-20 the default was
+`"both"`._
 
 1. **In-prompt guidance in the Manager's system instructions**: The Manager Agent's
    shared system prompt defines the three-destination taxonomy above so that when the
@@ -3126,12 +3183,43 @@ default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-
      at once with `NO_DISTILLATION_NEEDED` (costing only a cached read of the seed).
    - If the message states a durable requirement, behavior rule, or host constraint not
      yet recorded, the session edits the target `AREQ` spec section, Manager behavior
-     file, or `.ah/host-memory/<hostname>.md` file and records a 2-line Manager Journal
-     entry pointing to the diff. Distillation sessions can run concurrently, so each
+     file, or `.ah/host-memory/<hostname>.md` file. Distillation sessions can run concurrently, so each
      edit is its own commit made on the head the session read; when the file has
      changed since, the session re-reads it and redoes the edit, never overwriting a
-     newer version. Undo reverts that commit alone. The next spawned Manager session's seed carries both
-     (a behavior-file edit as a delta; [The seed](#the-seed-fixed-order-append-only)).
+     newer version. Undo reverts that commit alone. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+     The session writes no Manager Journal entry: the commit message is the record,
+     and the commit reaches the Manager as a commit delta
+     ([Commit deltas](#commit-deltas); a behavior-file edit also as a delta,
+     [The seed](#the-seed-fixed-order-append-only)). _Until 2026-12-20 the session
+     also recorded a 2-line Manager Journal entry pointing to the diff._
+   - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **The verdict.** The session's final message is its
+     verdict: `NO_DISTILLATION_NEEDED`, or the edits it made or staged, each with its
+     file, its AREQ or section, and its commit.
+
+     _Manager decision 2026-12-21, open to the operator's veto._ The positive verdict's form is `DISTILLED` followed by one
+     line per edit:
+
+     ```text
+     DISTILLED
+     - made <repo>@<commit> <path> <NS-AREQn | § section> [approval-needed]
+     - staged <proposal-id> <path> <NS-AREQn | § section> approval-needed
+     ```
+
+     `made` is an edit that landed as a commit; `approval-needed` marks one that
+     landed `[status:proposed]` (FM-AREQ50). `staged` is a patch staged under
+     `approval = "require-approval"`, which waits for the developer.
+
+   - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **The notification.** A positive verdict becomes a
+     notification to the Manager session serving the conversation whose turn started
+     the distillation: spec or AREQ updates were made, or approval is needed, with
+     the verdict's lines. `NO_DISTILLATION_NEEDED` notifies nobody.
+
+     _Manager decision 2026-12-21, open to the operator's veto._ The server, not the session, sends the notification: only the
+     server knows which session serves the conversation now. It is delivered once
+     that session's current turn ends, never during one. When the conversation has
+     no live serving session, the next session that serves it gets the notification
+     in its kick-off. A verdict in neither form is a failed distillation, logged as
+     such, and notifies nobody.
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)
 
@@ -3359,7 +3447,22 @@ the REST turn route, the ACP facade and the TUI.
 - **Within the window.** Inside `conversation-stickiness-secs` of the
   conversation's last Manager turn, a turn goes to the session that served that
   turn, provided it is still alive and the journal has not moved on since its
-  seed (FM-AREQ27).
+  seed (FM-AREQ27). _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+  "Moved on" is measured by volume:
+  - **What is counted.** The items recorded since the session's seed, of the
+    kinds in `conversation-stickiness-ended-by`, estimated as the seed estimates
+    them (bytes / 4). An entry the session wrote in a turn that overlapped no
+    other is known to it and is not counted (_Manager decision 2026-12-21, open to the operator's veto_).
+  - **Kept.** While the count stays under
+    `conversation-stickiness-journal-tokens`, the turn goes to the session, and
+    its prompt carries the counted items recorded since the session's last
+    turn, ahead of the operator's message.
+  - **Fresh.** Once the count reaches that volume, the turn goes to a fresh
+    fork, as below. `0` restores the earlier rule: any counted item ends
+    stickiness (_Manager decision 2026-12-21, open to the operator's veto_).
+
+  _Until 2026-12-20, any new item ended stickiness._
+
 - **Otherwise.** The turn goes to a fresh fork from the latest journal seed,
   whose kick-off prompt names the conversation (FM-AREQ47).
 - **Distillation.** Every operator turn also starts the FM-AREQ28 distillation
@@ -3466,6 +3569,7 @@ A Manager session holds nothing the next one needs. Its memory is files, in laye
 | **Agent notes**                         | What agents noted for themselves, unconfirmed ([Agent Memory](Agent-Memory.md))                                                                                                        | `.ah/memory/`                                                                                                                                 | Read on demand (`expertise.md` by the `judgement` approval policy) and searched with `ah search --memory`                                                                       |
 
 - **Pointers, not copies.** A journal entry points into the long-term layers and does not restate them. A fact that must outlive the journal's tail is written to the document that owns it, by the taxonomy of [FM-AREQ28](#fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill), and the entry names that document.
+- **Not what a commit records.** _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ A journal entry is not written for what a commit message already records: the commit reaches the Manager as a commit delta ([Commit deltas](#commit-deltas)). An entry records what no commit carries: a decision, a state transition, a hand-off ([FM-AREQ26](#fm-areq26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries)).
 - **Only the seed layers are in the cached prefix.** Everything else is read on demand, which keeps the prefix byte-stable across spawns ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
 - **Notes become knowledge by confirmation.** An agent note enters the knowledge base only through an operator interview.
 
@@ -5061,7 +5165,11 @@ manager-journal-dir = ".ah/manager-journal" # optional override
 manager-journal-window-tokens = 40000   # the seed's journal part past which a spawn makes a rolling restart (FM-AREQ24)
 manager-journal-retain-tokens = 20000   # the journal a rolling restart keeps in the new seed
 conversation-stickiness-secs = 1800     # idle window before a chat message spawns from the latest journal
-conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # item kinds whose arrival ends stickiness (FM32)
+conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # item kinds whose arrival ends stickiness (FM32); for a conversation, the kinds counted toward the volume below
+# Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d).
+# Manager decision 2026-12-21, open to the operator's veto: the default 8000 is a starting
+# value, to be measured; 0 ends stickiness on any counted item.
+conversation-stickiness-journal-tokens = 8000  # volume of counted items since the session's seed at which a chat message spawns from the latest journal
 # agent and model: the Manager session's are manager.agent and manager.model
 # (Configuration.md → [manager] Section; operator decision, 2026-11-10)
 
@@ -5070,13 +5178,14 @@ conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "r
 manager-journal-window-tokens = 30000
 manager-journal-retain-tokens = 15000
 conversation-stickiness-secs = 1800
+conversation-stickiness-journal-tokens = 8000
 
 # ☐ Proposed (operator, 2026-11-18): the event-fork knobs of FM-AREQ25 are keys of
 # Configuration.md's [manager] section, which owns them.
 
 # ☐ Proposed: operator message distillation (FM-AREQ28, FM-AREQ29)
 [manager_agent.distillation]
-mode = "both"                           # "spawn" | "inline" | "both" | "off"
+mode = "spawn"                          # "spawn" | "inline" | "both" | "off"
 approval = "post-hoc-review"            # "post-hoc-review" | "require-approval"
 
 # ☐ Proposed: self-adjusting autonomy signals (FM-AREQ30)

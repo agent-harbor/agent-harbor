@@ -80,7 +80,10 @@ system fills with the situation's context. Conventions:
      resolves a blocker, it records at most 1–2 short (2–6 line), pointer-rich Org-mode entries
      in `{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (validated by
      `ah lint`), which the next spawn's seed carries, while its intermediate tool calls stay
-     in its own history.
+     in its own history. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+     It writes no entry for what a commit message already records, since the commit reaches
+     the next session as a commit delta; an entry carries what no commit does: a decision, a
+     state transition, a hand-off.
 
 ## Invocation Situations
 
@@ -100,7 +103,7 @@ system fills with the situation's context. Conventions:
 | ☐ Turn executive summary            | A turn that needs the user parks while the user's GUI style is Executive ([Executive-Turn-Summary.md → ETS-AREQ4](Executive-Turn-Summary.md#ets-areq4-when-the-manager-is-asked)) | `manager/Write-Executive-Turn-Summary.md`                                                                     | Publish a responsive HTML executive summary of the turn, written for the reader hints, and record whether the plan's `:executive_summary:` was reused                                             |
 | ☐ Initiative intake                 | The operator asks the fleet manager for new work                                                                                                                                  | `manager/Initiative-Intake.md`                                                                                | Start the initiative pipeline: a spec-writing session on a branch, the approval request, later the plan and the campaign manager                                                                  |
 | ☐ Fleet wake                        | The fleet manager's unread feed events, capacity signals, account events or halts, batched ([Triggers](Manager-Agent.md#triggers))                                                | `manager/Fleet-Wake.md`                                                                                       | Act on what changed: interventions on conflicting work, fix tasks, more work where there is room, reassignments, a report to the operator                                                         |
-| ☐ Operator message distillation     | Immediately after any developer/operator message turn (`FM-AREQ28`)                                                                                                               | `manager/Distill-Operator-Message.md`                                                                         | Fork the Manager session to evaluate whether the message states durable `AREQs`, Manager behavior rules, or rare host-specific memory; edit the target files and notify the Manager               |
+| ☐ Operator message distillation     | Immediately after any developer/operator message turn (`FM-AREQ28`)                                                                                                               | `manager/Distill-Operator-Message.md`                                                                         | Fork the Manager session to evaluate whether the message states durable `AREQs`, Manager behavior rules, or rare host-specific memory; commit each edit and end with a verdict for the Manager    |
 | ☐ Conversation kick-off             | An operator message in a Manager conversation whose live fork cannot take it (`FM-AREQ27`, `FM-AREQ47`)                                                                           | `manager/Conversation-Kickoff.md`                                                                             | Continue the named conversation from the latest journal, reading its history as needed                                                                                                            |
 | ☐ Conversation summary              | A settled conversation is about to be hidden and `manager.conversation-summarize-on-expiry` is on (`FM-AREQ48`)                                                                   | `manager/Summarize-Conversation.md`                                                                           | Write the conversation's summary and a journal entry pointing to it                                                                                                                               |
 | ☐ Stale conversation resumption     | The operator resumes a Manager conversation after the stickiness window or after a canonical Manager rollover (`FM-AREQ27`)                                                       | `manager/Resume-Stale-Conversation.md` (or header prepended to the channel/chat template)                     | Fork the latest canonical Manager state with a reference and tail excerpt of the old conversation so the thread acts on current workspace state                                                   |
@@ -398,9 +401,17 @@ executive-summary publish` after `ah agent executive-summary check`
   3. **Host-specific memory** (`.ah/host-memory/{{HOSTNAME}}.md`, strictly for machine-specific
      facts about the current host; never for project or workspace information).
      If none apply, exit immediately with `NO_DISTILLATION_NEEDED`. If updates are needed, read
-     the target file, apply the minimal edit (or stage a pending approval card when `approval =
-"require-approval"`), record a short Manager Journal entry citing the file path, and notify the
-     Manager session (`ah agent command message` + automatic `ah agent notifications` file delta).
+     the target file, apply the minimal edit as its own commit (or stage a pending approval card
+     when `approval = "require-approval"`), and end with the `DISTILLED` verdict, one line per
+     edit made or staged: file, AREQ or section, and commit
+     ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
+     _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ The session writes no Manager Journal entry and
+     messages no session: its commits reach the Manager as commit deltas
+     ([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)), and a positive verdict
+     becomes a notification to the Manager session serving the conversation. The server, not
+     the session, sends that notification (_Manager decision 2026-12-21, open to the operator's veto_).
+     _Until 2026-12-20 it recorded a short Manager Journal entry citing the file path and
+     notified the Manager session (`ah agent command message`)._
 - **Context sufficiency.** The session is spawned from the journal seed (Workspace Index,
   behavior files, journal; `FM-AREQ28`), so it holds no conversation of its own: the message,
   its author and grants, and the conversation id arrive injected, and an invocation missing any
@@ -419,6 +430,10 @@ executive-summary publish` after `ah agent executive-summary check`
 - **Where it runs.** When the operator sends a message to a Manager conversation thread that
   has been idle longer than `conversation-stickiness-secs` (or whose parent canonical Manager
   session has since rolled over or accumulated `ah agent notifications` deltas; `FM-AREQ27`).
+  _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ The deltas end stickiness only once they reach
+  `conversation-stickiness-journal-tokens`; under that volume the message stays in the
+  conversation's session, whose next prompt carries them
+  ([Manager-Agent.md → The turn router](Manager-Agent.md#the-turn-router)).
 - **Injected context.** Runs as a fresh fork of the **current canonical Manager session** (so
   it holds the latest Workspace Index, Manager Behavior Files, and Manager Journal in its warm
   cache), with `{{PRIOR_SESSION_ID}}`, `{{PRIOR_TRANSCRIPT_PATH}}`, and

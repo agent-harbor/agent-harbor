@@ -8487,7 +8487,8 @@ makes it `active` again (FM-AREQ46). The turn router decides where an
 operator turn goes
 ([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router);
 FM-AREQ27, FM-AREQ47). Within `conversation-stickiness-secs` it goes to the
-conversation's own session. Once the conversation has gone quiet, it goes to a
+conversation's own session, while the journal items recorded since that session's seed stay
+under `conversation-stickiness-journal-tokens`. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ Once the conversation has gone quiet, it goes to a
 fresh fork from the latest journal, whose kick-off prompt names the conversation
 and its history (the template is
 `ah-lib/agents/manager/Conversation-Kickoff.md`). When the server runs no

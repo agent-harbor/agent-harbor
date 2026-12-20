@@ -2584,6 +2584,39 @@ the operator asked for the hide delay and the summary knob and accepted
   `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
 - **Precedence and validation** as for `event-forking-ttl`.
 
+How long a conversation stays with the session serving it is set per Manager, in
+`[fleet_manager]` for the fleet manager and in `[manager_agent.campaign]` for a
+campaign manager
+([Manager-Agent.md → The turn router](Manager-Agent.md#the-turn-router)). The full
+block is in [Manager-Agent.md → Configuration](Manager-Agent.md#configuration):
+
+```toml
+[fleet_manager]                                # and [manager_agent.campaign]
+conversation-stickiness-secs = 1800            # idle window after which a message goes to a fresh fork
+conversation-stickiness-journal-tokens = 8000  # journal volume since the session's seed after which it does
+conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # [fleet_manager] only: the item kinds counted
+
+[manager_agent.distillation]
+mode = "spawn"                                 # "spawn" | "inline" | "both" | "off"
+```
+
+- `conversation-stickiness-secs`: seconds since the conversation's last Manager
+  turn; default `1800`.
+- `conversation-stickiness-journal-tokens`: _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+  A token count, estimated as the seed estimates it (bytes / 4), of the counted
+  items recorded since the serving session's seed. While the count stays under
+  it, the turn goes to that session and its prompt carries the items recorded
+  since its last turn; at or above it, the turn goes to a fresh fork. `0` ends
+  stickiness on any counted item, and the default `8000` is a starting value, to
+  be measured (_Manager decision 2026-12-21, open to the operator's veto_).
+- `conversation-stickiness-ended-by`: the item kinds counted toward the volume
+  ([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)); default
+  all four.
+- `manager_agent.distillation.mode`: _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+  default `"spawn"`, a Manager session spawned after each operator turn;
+  `"inline"` and `"both"` stay for comparison
+  ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
+
 ☐ Proposed: the answering timeline adds three keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 

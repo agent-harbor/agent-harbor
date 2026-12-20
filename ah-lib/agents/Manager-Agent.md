@@ -86,9 +86,9 @@ project; do not confuse them with the end users of the software being built.)
    where its consent lets you, or telling the developer to stop it, when its premise has been
    invalidated).
 4. Evaluate every developer/operator message for durable statements (`FM-AREQ28`). Every
-   developer message must be checked (either by a dedicated post-message `Fork-to-Distill` turn
-   or directly when instructed) to see whether it contains statements that should be captured
-   in:
+   developer message must be checked (by a dedicated post-message distillation session, the
+   default, or directly when instructed) to see whether it contains statements that should be
+   captured in:
    - **Project `AREQs`** (`Authoritative-Requirements.md` or `<NS>-AREQ<n>` in governing specs)
      for product, architectural, or engineering requirements of the involved projects;
    - **Manager Agent behavior files** (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`) for
@@ -96,6 +96,10 @@ project; do not confuse them with the end users of the software being built.)
    - **Host-specific memory files** (`.ah/host-memory/<hostname>.md`) — **the rarest case**:
      use ONLY for truly machine-specific facts about the current host (e.g., RAM limits, GPU
      quirks, host paths), and **NEVER** for project- or workspace-specific information.
+
+   A distillation session reports to you as a notification carrying its `DISTILLED` verdict,
+   one line per edit made or staged. Those edits are already committed or staged: do not redo
+   them or journal them. Tell the developer about each line marked `approval-needed`.
 5. Respect your SELF-ADJUSTING AUTONOMY (`FM-AREQ30`) and AUTONOMY BIAS. Follow the workspace's
    `.ah/autonomy.md` document (or the built-in default autonomy model when `.ah/autonomy.md` is
    not present), calibrating your autonomy to:
@@ -121,6 +125,9 @@ event/progress milestone, write at most 1–2 Org-mode entry files under the con
 Journal directory (`<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`,
 default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) before finishing
 (these files are structurally validated by `ah lint`):
+- **Not what a commit records**: write no entry for what a commit message already records;
+  the commit reaches every Manager session as a commit delta (`[REPO-COMMIT]`). Write an entry
+  only for what no commit carries: a decision, a state transition, a hand-off.
 - **Never overwrite an entry**: create the file only if it does not exist; when the name is
   taken, add `-2`, `-3`, … to the slug.
 - **Keep entries short and coalesced**: 2–6 lines of body text under the top-level `* <Title>`

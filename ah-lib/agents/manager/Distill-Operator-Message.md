@@ -82,7 +82,7 @@ Check the developer's message against these three destinations **in strict order
 1. **Fast exit when nothing durable was stated**: If the developer's message is a routine
    status question, a one-off tactical command ("attach to session X", "ship milestone M2"), or
    is already captured in the existing `AREQs` / behavior files, do **not** touch any file.
-   Output `NO_DISTILLATION_NEEDED` and exit immediately.
+   End with the verdict `NO_DISTILLATION_NEEDED` (rule 5) at once.
 2. **Read before editing (`FM-AREQ26`)**: Before modifying any spec or behavior file, read the
    relevant section of that file to preserve its structure, numbering, and surrounding context.
    Other distillation sessions may edit the same file at the same time: land each edit as its
@@ -91,15 +91,34 @@ Check the developer's message against these three destinations **in strict order
 3. **Respect the distillation governance policy (`DISTILLATION_APPROVAL_MODE`)** for edits to
    Manager and workspace behavior files and host memory (Destinations 2 and 3); an AREQ follows
    the approval policy above instead:
-   - When `post-hoc-review` (default, `FM-AREQ29`): Apply the edit directly, write a short
-     (2–4 line) Org-mode Manager Journal entry in
-     `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-distill-<slug>.org` citing the
-     exact file path and `<NS>-AREQ<n>` or section updated in `:REFS:`, and notify the active
-     Manager session (`ah agent command message`) so both the Manager and the developer's
-     **Spec Changes** review sidebar see the update at a glance (with 1-click Undo / Request
-     Changes).
+   - When `post-hoc-review` (default, `FM-AREQ29`): Apply the edit directly, as its own commit.
+     The commit message is the record: name the file, the `<NS>-AREQ<n>` or section, and the
+     developer statement it captures, following the repository's commit message guidelines.
+     The commit reaches the Manager as a commit delta and the developer's review sidebar shows
+     it (with 1-click Undo / Request Changes).
    - When `require-approval`: Stage the proposed patch via the distillation-proposal tool so
      the developer can approve it with one click in the UI.
+4. **Write no Manager Journal entry, and message no session.** Your commits and your verdict are
+   the whole record.
+5. **End with your verdict** as your final message, in exactly one of these forms:
+   - nothing durable was stated:
+
+     ```text
+     NO_DISTILLATION_NEEDED
+     ```
+
+   - you made or staged edits, one line per edit (`approval-needed` on a `made` line when the
+     AREQ landed `[status:proposed]`; a `staged` line always needs approval):
+
+     ```text
+     DISTILLED
+     - made <repo>@<commit> <path> <NS-AREQn | § section> [approval-needed]
+     - staged <proposal-id> <path> <NS-AREQn | § section> approval-needed
+     ```
+
+   Agent Harbor delivers a `DISTILLED` verdict to the Manager session serving the conversation
+   as a notification; it tells the Manager that spec or AREQ updates were made, or that the
+   developer's approval is needed.
 
 ## Injected Context
 
@@ -108,7 +127,6 @@ Check the developer's message against these three destinations **in strict order
 - Developer expertise profile path: {{EXPERTISE_PROFILE_PATH}}
 - Recent conversation turns: {{RECENT_CONVERSATION_TURNS}}
 - Governed repositories and spec roots: {{GOVERNED_REPOS}} / {{SPEC_ROOT}}
-- Manager Journal directory (default `.ah/manager-journal` in the workspace root repository): {{MANAGER_JOURNAL_DIR}}
 - Workspace Manager behavior files: {{MANAGER_BEHAVIOR_FILES}}
 - Workspace autonomy file path: {{AUTONOMY_DOC_PATH}}
 - Current host name and host-memory path: {{HOSTNAME}} / `.ah/host-memory/{{HOSTNAME}}.md`
