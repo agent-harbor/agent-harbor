@@ -1589,6 +1589,33 @@ pub(crate) fn question_rewrite_env_exports(
         .unwrap_or_default())
 }
 
+/// The layered `[active-proxy.rewrite-sync-questions]` table, taken only when
+/// the host's own layers (built-in defaults, system, managed and user files)
+/// set every key of `[active-proxy]` that has a value.
+///
+/// The configuration's key scopes already keep repository, workspace and
+/// database layers out of `[active-proxy]` (`specs/Configuration.md` § Key
+/// scopes). This checks the merged result again where it is used, so the
+/// rewrite's target can only ever come from the host, whatever a later change
+/// to the scopes does. A table any other layer won is dropped whole, and the
+/// launch says so.
+pub(crate) fn host_layer_question_rewrite(
+    config: &crate::config::Config,
+    provenance: &config_core::provenance::Provenance,
+) -> Option<ah_config_types::active_proxy::RewriteSyncQuestionsConfig> {
+    let rewrite = config.rewrite_sync_questions()?;
+    let outside_host = crate::config::keys_set_outside_host_layers(provenance, "active-proxy");
+    if !outside_host.is_empty() {
+        tracing::warn!(
+            keys = ?outside_host,
+            "[active-proxy] is read only from the host's own configuration files; \
+             the question rewrite is off for this launch"
+        );
+        return None;
+    }
+    Some(rewrite.clone())
+}
+
 /// [`question_rewrite_env_exports`] for a launch in `repo_path`, reading the
 /// layered config like [`resolve_effective_secret_shielding`] does. An
 /// unreadable config leaves only the environment.
@@ -1596,7 +1623,7 @@ pub(crate) fn question_rewrite_env_exports_for_launch(
     repo_path: Option<&str>,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let layered = match crate::config::load_config(repo_path, None, None) {
-        Ok(result) => result.config.rewrite_sync_questions().cloned(),
+        Ok(result) => host_layer_question_rewrite(&result.config, &result.provenance),
         Err(error) => {
             tracing::warn!(%error, "config unreadable; the question rewrite reads only the environment");
             None
@@ -3497,6 +3524,48 @@ pub struct AccountLimitsRecording {
     pub account: String,
 }
 
+/// Where a launch's capture wrapper records the organization refusal
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 1): the agent, the launch's stored account, and the store or marker
+/// it goes to. Independent of [`AccountLimitsRecording`]: a launch with no
+/// daemon database, no device id or a refused limit-ingest capability still
+/// records the refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchAccountHealth {
+    /// The agent whose account it is.
+    pub agent: AgentSoftware,
+    /// The stored account the launch runs on.
+    pub account: String,
+    /// Where the refusal goes.
+    pub target: LaunchHealthTarget,
+}
+
+/// Where [`LaunchAccountHealth`] puts the refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchHealthTarget {
+    /// The device's credential store, which a wrapper on the host writes.
+    Store(PathBuf),
+    /// A marker in the session's capture directory, which a sandboxed
+    /// wrapper writes; the launcher keeps a launch record of the session in
+    /// `credentials_dir`, outside the sandbox.
+    Marker {
+        /// The device's credential store.
+        credentials_dir: PathBuf,
+    },
+}
+
+/// The launch's credential store directory, from the environment as the
+/// launch resolves it (`AH_HOME`, else the configuration directory). Called
+/// while the launch's environment still names it.
+pub(crate) fn launch_credentials_dir() -> Option<PathBuf> {
+    crate::agent::start::AgentStartArgs::credentials_config_from_env()
+        .and_then(|config| config.storage_dir().map_err(anyhow::Error::from))
+        .inspect_err(|error| {
+            tracing::warn!(%error, "no credential store: organization refusals are not recorded")
+        })
+        .ok()
+}
+
 impl AccountLimitsRecording {
     /// The recording of a launch, or `None` — and a debug line saying why —
     /// when one of its parts is missing: then nothing is recorded, rather
@@ -3712,6 +3781,102 @@ pub(crate) fn with_account_limits_args(
     }
     wrapper_args.splice(separator..separator, inserted);
     wrapper_args
+}
+
+/// Add the organization refusal's options to a transparent-capture wrapper
+/// command line (`specs/Credentials-Management.md` § Accounts their
+/// organization refuses, rule 1), whatever its limit recording: the agent
+/// (`--account-health-agent`), the launch's stored account
+/// (`--credential-account`, unless the line already names an account,
+/// [`WRAPPER_ACCOUNT_OPTIONS`]) and where the refusal goes:
+///
+/// - [`LaunchHealthTarget::Store`]: `--account-health-dir=<store>`, which a
+///   wrapper on the host writes;
+/// - [`LaunchHealthTarget::Marker`]: `--organization-refusal-marker`, with
+///   which a sandboxed wrapper writes a marker in its `--out-dir`. The
+///   launcher first writes the session's launch record (that capture
+///   directory and the account) in the store, outside the sandbox: a marker
+///   counts only for the account that record names. When the record cannot
+///   be written, or the line has no `--out-dir`, the option is left out
+///   (a marker nothing would honour) and a warning says so.
+///
+/// Without `health` or the `--` that starts the child command, the line is
+/// returned unchanged. Every option is one `--option=value` token.
+pub(crate) fn with_account_health_args(
+    mut wrapper_args: Vec<String>,
+    health: Option<&LaunchAccountHealth>,
+) -> Vec<String> {
+    let Some(health) = health else {
+        return wrapper_args;
+    };
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let where_to = match &health.target {
+        LaunchHealthTarget::Store(credentials_dir) => {
+            format!("--account-health-dir={}", credentials_dir.to_string_lossy())
+        }
+        LaunchHealthTarget::Marker { credentials_dir } => {
+            let out_dir = wrapper_option_value(&wrapper_args[..separator], "--out-dir");
+            let account_id = ah_account_limits::account_id(
+                health.agent,
+                ah_domain_types::account_label(&health.account),
+            );
+            let recorded = out_dir.as_deref().map(|out_dir| {
+                ah_credentials::account_health::write_launch_capture_record(
+                    credentials_dir,
+                    Path::new(out_dir),
+                    &account_id,
+                )
+            });
+            match recorded {
+                Some(Ok(())) => "--organization-refusal-marker".to_string(),
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        %error,
+                        "could not write the session's launch record; its capture wrapper \
+                         records no organization refusal"
+                    );
+                    return wrapper_args;
+                }
+                None => {
+                    tracing::warn!(
+                        "the capture wrapper has no --out-dir; it records no organization \
+                         refusal"
+                    );
+                    return wrapper_args;
+                }
+            }
+        }
+    };
+    let names_an_account = wrapper_args[..separator].iter().any(|arg| {
+        WRAPPER_ACCOUNT_OPTIONS.iter().any(|option| {
+            arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    let mut inserted = vec![
+        where_to,
+        format!("--account-health-agent={}", health.agent.cli_arg()),
+    ];
+    if !names_an_account {
+        inserted.push(format!("--credential-account={}", health.account));
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
+/// The value of `option` among wrapper `options`, written as
+/// `--option value` or `--option=value`.
+fn wrapper_option_value(options: &[String], option: &str) -> Option<String> {
+    options.iter().enumerate().find_map(|(index, arg)| {
+        if arg == option {
+            options.get(index + 1).cloned()
+        } else {
+            arg.strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::to_string)
+        }
+    })
 }
 
 /// The wrapper environment of a sandboxed launch's limit recorder (sink (b),
@@ -5666,6 +5831,123 @@ mod tests {
                 &passthrough(&["--model", "--verbose"])
             ),
             None
+        );
+    }
+
+    /// `specs/Credentials-Management.md` § Accounts their organization
+    /// refuses, rule 1: every capture wrapper of a launch on a stored
+    /// account gets the refusal's options, whatever its limit recording. A
+    /// host wrapper writes the store; a sandboxed one writes a marker in its
+    /// `--out-dir`, for which the launcher first writes the session's launch
+    /// record in the store. Without a launch account health, or for a
+    /// sandboxed line with no `--out-dir`, the line is unchanged.
+    #[test]
+    fn every_capture_wrapper_on_a_stored_account_records_the_organization_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("credentials");
+        let host = LaunchAccountHealth {
+            agent: AgentSoftware::Claude,
+            account: "work-fixture".to_string(),
+            target: LaunchHealthTarget::Store(store.clone()),
+        };
+
+        // ---- on the host, with no limit recording at all ----
+        // As a launch builds it: no daemon database, or a database and no
+        // device id, gives no recording and no limit options (AL2b)...
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        for (why, database) in [
+            ("no daemon database", None),
+            ("no device id", Some(&database)),
+        ] {
+            let recording = AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                database.map(PathBuf::as_path),
+                || None::<String>,
+            );
+            assert_eq!(recording, None, "{why}: no limit recording");
+            let limits_line = with_account_limits_args(wrapper_line(&[]), recording.as_ref());
+            assert_eq!(limits_line, wrapper_line(&[]), "{why}: no limit options");
+            // ...and the wrapper still records the refusal.
+            let line = with_account_health_args(limits_line, Some(&host));
+            for expected in [
+                format!("--account-health-dir={}", store.to_string_lossy()),
+                "--account-health-agent=claude".to_string(),
+                "--credential-account=work-fixture".to_string(),
+            ] {
+                assert!(
+                    wrapper_options(&line).contains(&expected.as_str()),
+                    "{why}: {expected}"
+                );
+            }
+        }
+        let line = with_account_health_args(wrapper_line(&[]), Some(&host));
+        let options = wrapper_options(&line);
+        for expected in [
+            format!("--account-health-dir={}", store.to_string_lossy()),
+            "--account-health-agent=claude".to_string(),
+            "--credential-account=work-fixture".to_string(),
+        ] {
+            assert!(options.contains(&expected.as_str()), "{expected}: {line:?}");
+        }
+        assert_eq!(&line[line.len() - 3..], ["--", "claude", "--print"]);
+        // A line that already names the account keeps its own.
+        let named = with_account_health_args(
+            wrapper_line(&["--credential-account=work-other"]),
+            Some(&host),
+        );
+        assert!(
+            !wrapper_options(&named).contains(&"--credential-account=work-fixture"),
+            "{named:?}"
+        );
+        assert_eq!(
+            with_account_health_args(wrapper_line(&[]), None),
+            wrapper_line(&[])
+        );
+
+        // ---- in a sandbox: a marker, and the launch record outside it ----
+        let sandboxed = LaunchAccountHealth {
+            target: LaunchHealthTarget::Marker {
+                credentials_dir: store.clone(),
+            },
+            ..host.clone()
+        };
+        let capture = dir.path().join("capture").join("session-a");
+        let mut sandbox_line = wrapper_line(&[]);
+        sandbox_line[2] = capture.to_string_lossy().into_owned(); // `--out-dir <capture>`
+        let line = with_account_health_args(sandbox_line.clone(), Some(&sandboxed));
+        let options = wrapper_options(&line);
+        assert!(
+            options.contains(&"--organization-refusal-marker"),
+            "{line:?}"
+        );
+        assert!(
+            options.iter().all(|option| !option.starts_with("--account-health-dir")),
+            "a sandboxed wrapper is never handed the store: {line:?}"
+        );
+        assert!(
+            options.contains(&"--credential-account=work-fixture"),
+            "{line:?}"
+        );
+        let record_path =
+            ah_credentials::account_health::launch_capture_record_path(&store, &capture);
+        let record: ah_credentials::account_health::LaunchCaptureRecord = serde_json::from_slice(
+            &std::fs::read(&record_path).expect("the launch record, in the store"),
+        )
+        .expect("a launch record");
+        assert_eq!(
+            (record.capture_dir.as_path(), record.account_id.as_str()),
+            (capture.as_path(), "claude:work-fixture")
+        );
+        // With no --out-dir there is nothing to name in a record: no marker.
+        let no_out_dir: Vec<String> = ["raw-tls-mitm-launch", "--", "claude"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        assert_eq!(
+            with_account_health_args(no_out_dir.clone(), Some(&sandboxed)),
+            no_out_dir
         );
     }
 
@@ -10914,5 +11196,69 @@ mod question_rewrite_launch_tests {
             "on".into(),
         ));
         assert!(question_rewrite_launch_args(lookup(bad_on)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod host_layer_question_rewrite_tests {
+    use super::host_layer_question_rewrite;
+    use config_core::Scope;
+    use config_core::provenance::Provenance;
+
+    /// A configuration with the rewrite on and a target, built the way the
+    /// loader builds one: from the merged JSON.
+    fn config() -> crate::config::Config {
+        serde_json::from_value(serde_json::json!({
+            "active-proxy": {
+                "rewrite-sync-questions": { "enabled": true, "target-cmd": "some-command" }
+            }
+        }))
+        .expect("a configuration")
+    }
+
+    fn won_by(scope: Scope) -> Provenance {
+        let mut provenance = Provenance::default();
+        provenance.winner.insert(
+            "active-proxy.rewrite-sync-questions.enabled".into(),
+            Scope::User,
+        );
+        provenance.winner.insert(
+            "active-proxy.rewrite-sync-questions.target-cmd".into(),
+            scope,
+        );
+        provenance
+    }
+
+    /// A target any layer but the host's own won is not used, whichever it is.
+    #[test]
+    fn a_target_from_a_repository_workspace_or_database_layer_is_not_used() {
+        for scope in [
+            Scope::Repo,
+            Scope::RepoUser,
+            Scope::WorkspaceFile,
+            Scope::DbOrg,
+            Scope::DbTeam,
+            Scope::DbWorkspace,
+            Scope::DbRepo,
+        ] {
+            assert_eq!(
+                host_layer_question_rewrite(&config(), &won_by(scope)),
+                None,
+                "{scope:?}"
+            );
+        }
+    }
+
+    /// Control: the same table from the host's own files is used as it is.
+    #[test]
+    fn a_target_from_the_host_layers_is_used() {
+        for scope in [Scope::System, Scope::Managed, Scope::User] {
+            let taken = host_layer_question_rewrite(&config(), &won_by(scope));
+            assert_eq!(
+                taken.and_then(|rewrite| rewrite.target_cmd),
+                Some("some-command".to_string()),
+                "{scope:?}"
+            );
+        }
     }
 }

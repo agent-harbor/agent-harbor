@@ -981,3 +981,86 @@
       negative_control: the organization refusal's 401 and a 200 on the same session are not marked
       falsifying_mutation: the injection's pass-through, the capture log, the relay mapping and the recorder's batch reading, each reverted, turned a test red
       status: passing (2026-12-11)
+
+** NI-M10: Monitors, wakeups, the edit drought and session expectations (operator decisions, 2026-12-18)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NI-M9
+   :END:
+
+   The operator's decisions of 2026-12-18 on NI-OD1 and NI-OD2, and the
+   detector and the per-session expectations his answer asked for, and his
+   decisions of 2026-12-19: the attention signals' optional pre-filter, the
+   signals of a session without a Manager, the 15-minute threshold and how
+   the wakes are delivered. NI-M0 closes once the items still pending are
+   decided.
+
+*** Spec Changes
+    - spec: specs/Session-Activity-States.md
+      sections: Signals (T2); NI-OD1; NI-OD2; the blocking table
+      summary: A running Monitor keeps a session out of the inbox, except the notifications Monitor the proxy synthesised, which the ledger leaves out of watchers by its recorded tool-call id; a pending ScheduleWakeup is work in flight.
+      commits: b770753b0e
+      approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
+    - spec: specs/Agent-Anti-Halting.md
+      sections: AAH-AREQ6; Edit Drought Detector
+      summary: No edit for [anti_halting.edit_drought] after (default 15m) wakes the session's Manager as a stalled task; it runs on the hub and is never an inbox item.
+      commits: b770753b0e
+      approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ56; Triggers
+      summary: A Manager sets quiet_until, edit_drought off and expect_input_by on a session (REST and ah session expect, on the card, cleared at session end); an edit drought and a passed expect_input_by wake it.
+      commits: b770753b0e
+      approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
+    - spec: specs/Session-Activity-States.md
+      sections: NI-OD2; Agent-Anti-Halting.md Edit Drought Detector; Manager-Agent.md FM-AREQ56, Triggers; Workspace-Feed.md What the feed carries
+      summary: An optional Claude Haiku 5.5 pre-filter in front of the Manager's event fork drops a working attention signal; a session without a Manager raises its edit drought and attention signals in the operator's inbox; the threshold stays 15m; both wakes are workspace feed events delivered as fork triggers.
+      commits: fe3e446a57 and the commit that records these decisions
+      approval: approved 2026-12-19 by ZK (NI wake delivery; NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)
+
+*** Deliverables
+    - [ ] The proxy records the tool-call id of the notifications Monitor it synthesises in its first-response bootstrap, and ClaudeTaskLedger (crates/ah-agent-activity/src/claude_ledger.rs, which today counts every Monitor) leaves exactly the task that call started out of watchers.
+    - [ ] A pending ScheduleWakeup counts as work in flight in the inbox's wait (NI-OD8), with its fire time on the card.
+    - [ ] The edit-drought detector on the hub: an edit is a successful file-edit tool call, the shim's FileWrite, a commit or a push; [anti_halting.edit_drought] after, default 15m; a stalled-task wake of the session's Manager, only while the session is not waiting on the operator, never an inbox item.
+    - [ ] Session expectations: quiet_until, edit_drought off and expect_input_by, through the REST API and ah session expect; shown on the session card, cleared at session end; a passed expect_input_by wakes the Manager.
+    - [ ] The wakes: session.edit_drought and session.input_overdue are workspace feed events, delivered to the Manager as fork triggers and never fed into its baseline; a session without a Manager raises its edit drought and a passed expect_input_by in the operator's inbox (the latter a Manager decision 2026-12-19, open to the operator's veto).
+    - [ ] The attention signals (a wakeup turn repeating its report, a prose wait): each wakes the Manager's event fork, or the operator's inbox for a session without a Manager; the optional Claude Haiku 5.5 pre-filter ([manager.attention_pre_filter] enabled, true by default: a Manager decision 2026-12-19, open to the operator's veto) drops a working one.
+
+*** Verification
+    - test_name: the_bootstrapped_notifications_monitor_is_not_a_watcher
+      description: In crates/ah-agent-activity, a transcript whose Monitor call carries the recorded bootstrap tool-call id leaves the session's turn end needing input, as if nothing ran.
+      negative_control: an agent-armed Monitor running ah agent notifications, with any other id, is a watcher and keeps the session waiting_on_background
+      falsifying_mutation: ignoring the recorded id counts the bootstrapped Monitor again
+      status: pending
+    - test_name: a_pending_wakeup_is_work_in_flight
+      description: A session-state scenario where a turn ends with a ScheduleWakeup pending stays waiting_on_background until scheduled_task_fire, and its card carries the fire time.
+      status: pending
+    - test_name: an_edit_drought_wakes_the_manager_after_15_minutes
+      description: On the hub, a working session with no edit for 15 minutes raises one stalled-task wake for its Manager and no inbox item; an edit-tool write, a shim FileWrite, a commit and a push each reset it.
+      vacuity_guard: the wake reaches the Manager's trigger queue
+      negative_control: a session that edits every few minutes raises nothing, and neither does one waiting on the operator
+      status: pending
+    - test_name: edit_drought_off_and_quiet_until_hold_the_wake
+      description: edit_drought off prevents the wake for that session only; quiet_until delays it to the time given and silences nothing else.
+      status: pending
+    - test_name: expect_input_by_wakes_the_manager
+      description: A session that has neither asked nor finished by expect_input_by wakes its Manager; one that asked or finished first does not.
+      status: pending
+    - test_name: session_expectations_are_shown_and_cleared
+      description: ah session expect and the REST route set each expectation; the session card shows it, and it is gone after the session ends.
+      status: pending
+    - test_name: the_wakes_are_feed_events_that_fork_the_manager
+      description: An edit drought and a passed expect_input_by are recorded as session.edit_drought and session.input_overdue feed events for the session's Manager, and a session without a Manager raises each as an operator inbox item instead.
+      negative_control: the Manager's baseline is never fed the wake itself
+      status: pending
+    - test_name: the_attention_pre_filter_drops_only_working_signals
+      description: With [manager.attention_pre_filter] enabled, a signal the pre-filter answers working wakes nothing, and waiting_on_operator or stuck wakes the Manager's event fork with the answer attached; with it off, every signal wakes the fork.
+      falsifying_mutation: letting the pre-filter raise an inbox item itself fails it
+      status: pending
+
+*** Pending
+    - Not yet put to the operator: the edit drought's agent-proposed details (the rest of the working-time rule, one wake per drought and its closure, what the wake says, a floor on lowering after, a monitoring session launched with edit_drought off).
+    - Not yet put to the operator: that expectations are recorded in the Manager's journal, and whether they survive a relaunch.
+
+*** Outstanding Tasks
+    - Count a push the session made as an edit: the hub sees pushes only as workspace-level branch.advanced feed events, which name no session ([[file:../issues/2026-12-19-the-hub-counts-no-push-as-a-sessions-edit.org][issue]]).
+    - Count the command-trace shim's FileWrite as an edit: nothing produces it yet ([[file:../issues/2026-12-19-no-producer-emits-the-shims-filewrite-so-the-edit-drought-detector-cannot-count-it.org][issue]]).

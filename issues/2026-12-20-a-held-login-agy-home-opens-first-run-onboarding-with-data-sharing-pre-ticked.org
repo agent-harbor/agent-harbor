@@ -1,0 +1,77 @@
+#+TITLE: A held-login agy home opens agy's first-run onboarding, with data sharing pre-ticked
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-20
+  :observed_in: agents @ 707a409eee
+  :area: crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs (write_agy_placeholder_home); crates/ah-agents/src/antigravity.rs (seed_session_settings)
+  :END:
+
+* Observed
+
+  Every agy launch on a held login (remote mode, a placeholder login in a
+  session-scoped =held-login-<id>= home) opens agy's first-run onboarding
+  dialog. The session home's agy onboarding state is empty: agy's state file
+  (=.gemini/antigravity-cli/jetski_state.pbtxt= in agy 1.5.18, whose
+  =post_onboarding.completed_steps= record the finished onboarding) is not
+  there. The only onboarding state Agent Harbor seeds is
+  =cache/onboarding.json=, which agy does not take as finished onboarding on
+  its own. The dialog's data-sharing consent is
+  pre-ticked yes. Any keystroke that confirms the dialog, such as an Enter
+  sent by an automation or a supervisor, opts the account in to data
+  sharing. It was seen on two launches in one evening and unticked by hand
+  both times.
+
+  Side finding: when the held home mirrors the device's own home, its
+  =.gemini/antigravity-cli= links the operator's real =jetski_state.pbtxt=
+  and =settings.json=. A held-login session can therefore write through to
+  the operator's real agy profile. It also means whether the dialog shows
+  depends on that profile's history: on a device where the operator once
+  finished agy's onboarding, the linked state file records it and the dialog
+  is skipped; elsewhere it shows.
+
+  The data-sharing choice may not be a local setting at all: agy 1.5.18
+  carries a =GetTelemetryEnabled= / =SetTelemetryEnabled= pair, which
+  suggests the choice is stored per account on the provider's side. A
+  confirmed dialog would then opt the account in everywhere, not only in the
+  held home.
+
+* Expected
+
+  - A held-login agy home links neither the operator's =jetski_state.pbtxt=
+    nor their =settings.json=. It holds seeded copies of its own instead:
+    onboarding complete and data sharing explicitly off, in the format the
+    installed agy reads, built from a minimal state and never from the
+    operator's files. A session therefore never writes through to the
+    operator's profile. Nothing else of the device's own agy profile is
+    copied into it beyond what the held login already links.
+  - Agent Harbor never answers agy's onboarding or data-sharing dialog on the
+    user's behalf. If agy shows it anyway, the session waits for a person.
+  - Red test: a fresh held-login agy home, read back, says onboarding complete
+    and data sharing off, and its state and settings files are its own (not
+    links). A mutant that skips the seeding fails it.
+
+* Open question for the operator
+
+  If agy stores the data-sharing choice per account on the provider's side
+  (=SetTelemetryEnabled=), seeding a local file does not set it. The open
+  question is what Agent Harbor does about the account-level setting: leave
+  it to the account's owner, or check it and warn when it is on.
+
+* Owning specs
+
+  - [[file:../specs/Remote-LLM-Proxy-Google-Logins.md][Remote-LLM-Proxy-Google-Logins.md]]
+    specifies the agy session-scoped home of a held login (which entries are
+    rebuilt, linked or written). The seeding rule belongs there.
+  - [[file:../specs/3rd-Party-Agents/AntiGravity.md][3rd-Party-Agents/AntiGravity.md]]
+    specifies the onboarding and settings seeds Agent Harbor writes into a
+    home it owns. It gains the data-sharing setting and the state file.
+  - [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]
+    lists the Antigravity CLI's dialog recognizers; the onboarding and
+    data-sharing dialog is one Agent Harbor never answers.
+
+* Notes
+
+  Data sharing is a privacy choice of the account's owner, so the safe
+  default is off and only a person may turn it on.

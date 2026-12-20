@@ -1,0 +1,51 @@
+#+TITLE: The sign-in throttle test fails on a loaded host because its one-second backoff expires between its requests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor =origin/agents= =7b57246e9e=, with and without SEC-858 commit 2 merged in; a 32-core host at load 250-380
+  :area: crates/ah-rest-server/tests/webui_password_sign_in.rs (=repeated_failures_are_throttled_and_the_right_password_waits_too=, line 271)
+  :END:
+
+* Observed
+
+  The test fails at =webui_password_sign_in.rs:271=:
+
+  #+begin_example
+  assertion `left == right` failed
+    left: 204
+   right: 429
+  #+end_example
+
+  Run alone (=just test-rust-package-focused ah-rest-server --test
+  webui_password_sign_in repeated_failures_are_throttled_and_the_right_password_waits_too=)
+  three times on the =origin/agents= code: fail, pass, pass. Three times on
+  the same tree with SEC-858 commit 2 merged in: fail, pass, fail. In three
+  runs of a larger =ah-rest-server= test selection it failed twice. A
+  failing run of the test took 15 to 33 s; its own work is well under a
+  second.
+
+* Cause
+
+  The throttle (=crates/ah-rest-server/src/webui_password.rs=) lets an
+  address try again =backoff_after(failures)= after its last failure: one
+  second after the first. The test signs in with a wrong password (=401=),
+  signs in with another (=429=, inside the backoff), then signs in with the
+  right password and expects =429= again ("the right password does not get
+  past the wait either"). That third request must reach the server within
+  one second of the first failure. Each sign-in verifies an argon2id hash on
+  a blocking thread; on a host at several times its core count each step
+  takes seconds, so the third request arrives after the backoff has ended
+  and is admitted (=204=), as the throttle intends.
+
+  The throttle behaves as specified; the test's assumption about elapsed
+  time does not hold on a loaded host.
+
+* Expected
+
+  The test proves the same three facts without depending on wall-clock
+  speed: for example an injectable clock for the throttle, or a backoff for
+  the test long enough that the three requests always fit, with the "after
+  the wait" step advancing the clock instead of sleeping. It passes
+  reliably at any load.

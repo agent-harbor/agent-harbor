@@ -24,6 +24,7 @@ pub mod replacement_stop;
 pub mod requirements;
 #[cfg(target_os = "linux")]
 pub mod runner_adoption;
+pub mod runner_beats;
 pub mod runner_reports;
 pub mod runner_settings;
 #[cfg(target_os = "linux")]

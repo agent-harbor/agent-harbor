@@ -29,8 +29,9 @@
 //!   that was handed the path holds that SID.
 //! - The launcher and the daemon deny the sandbox SID every dangerous access
 //!   to their process object and to the threads running when they protect
-//!   themselves ([`protect_current_process`]); threads created later and
-//!   Agent Harbor's helper processes are not covered (the spec's residual).
+//!   themselves ([`protect_current_process`]), and make their own token's
+//!   default DACL deny it first, so the threads and helper processes they
+//!   create afterwards are denied to the workload from their creation.
 //!   Every such deny comes with an `OWNER RIGHTS` entry, since the workload
 //!   runs as the owner and would otherwise keep the right to rewrite the
 //!   object's permissions.
@@ -43,58 +44,19 @@
 
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
 use ah_domain_types::windows_state_hiding::path_key;
 
-/// The identifier authority of the derived SIDs:
-/// `SECURITY_RESOURCE_MANAGER_AUTHORITY` (5-9), whose SIDs belong to no
-/// account and to no well-known group.
-const DERIVED_SID_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 9];
-
-/// A domain separator, so these SIDs never coincide with another derivation.
-const DERIVED_SID_CONTEXT: &[u8] = b"agent-harbor/windows-sandbox-sid/v1\0";
-
-/// The binary SID derived from `label`: `S-1-9-a-b-c-d`, the four
-/// sub-authorities the first 16 bytes of SHA-256 over the label.
-pub fn derived_sid(label: &str) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(DERIVED_SID_CONTEXT);
-    hasher.update(label.as_bytes());
-    let digest = hasher.finalize();
-    let mut sid = Vec::with_capacity(8 + 16);
-    sid.push(1); // revision
-    sid.push(4); // sub-authority count
-    sid.extend_from_slice(&DERIVED_SID_AUTHORITY);
-    sid.extend_from_slice(&digest[..16]);
-    sid
-}
-
-/// The SID every Windows sandbox token restricts to and every hidden path
-/// denies.
-pub fn hidden_sid() -> Vec<u8> {
-    derived_sid("hidden")
-}
+/// The sandbox SID and its derivation live with the hiding plan in
+/// `ah_domain_types::windows_state_hiding`, so every holder of Agent
+/// Harbor state that denies the sandbox (the hidden paths here, the key
+/// files of `ah-key-custody`) names the one SID (SEC-761).
+pub use ah_domain_types::windows_state_hiding::{derived_sid, hidden_sid, sid_string};
 
 /// The SID of the carve-out `path`, read-write or read-only: held by the
 /// tokens of the launches handed that path with that access, allowed on it.
 pub fn carve_out_sid(path: &Path, read_write: bool) -> Vec<u8> {
     let access = if read_write { "rw" } else { "ro" };
     derived_sid(&format!("carve-out:{access}:{}", path_key(path)))
-}
-
-/// `sid` in the `S-1-…` string form, for messages.
-pub fn sid_string(sid: &[u8]) -> String {
-    if sid.len() < 8 {
-        return "S-?".to_string();
-    }
-    let authority = sid[2..8].iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
-    let mut out = format!("S-{}-{authority}", sid[0]);
-    for chunk in sid[8..].chunks_exact(4) {
-        let value = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        out.push_str(&format!("-{value}"));
-    }
-    out
 }
 
 /// The hiding plan of a launch from this process, whose environment names
@@ -203,7 +165,7 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetEntriesInAclW,
         SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
@@ -213,15 +175,19 @@ mod windows_impl {
         GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
         InitializeAcl, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
         PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES,
-        SecurityImpersonation, SetFileSecurityW, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
-        TOKEN_USER, TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenUser,
+        SecurityImpersonation, SetFileSecurityW, SetKernelObjectSecurity,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetTokenInformation,
+        TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_USER, TokenDefaultDacl, TokenGroups,
+        TokenImpersonation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
-        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_TRAVERSE, FILE_WRITE_DATA, GetDriveTypeW, GetVolumePathNameW,
-        READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        CreateDirectoryW, CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+        FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_ID_128, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumePathNameW,
+        OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -342,6 +308,17 @@ mod windows_impl {
     /// renaming itself, deleting or renaming a child through it, and
     /// changing its permissions or owner (which would undo the rest).
     const GUARD_DENY: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER;
+    /// What the workload is denied on a hidden entry that is a link (a
+    /// junction or a symbolic link), on the link itself: deleting or renaming
+    /// it, rewriting it (its reparse data needs write access) and changing its
+    /// permissions or owner, so it keeps naming the target that is hidden.
+    const LINK_DENY: u32 = DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES;
     /// What the parent of a missing hidden entry also denies the sandbox:
     /// creating the entry first.
     const GUARD_CREATE_DENY: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
@@ -393,6 +370,7 @@ mod windows_impl {
     }
 
     /// One access-control entry to have on a path.
+    #[derive(Clone, Copy)]
     struct Ace<'a> {
         allow: bool,
         sid: &'a [u8],
@@ -442,6 +420,74 @@ mod windows_impl {
             }
         }
 
+        // Override places (the directory of an override file). A missing one
+        // is created with its protection in the create call, every missing
+        // level above it guarded, and hidden whole, so what Agent Harbor
+        // writes there later is hidden from its creation; each directory it
+        // creates is recorded by file ID where no workload reaches. One that
+        // exists is Agent Harbor's only when that record names it with the
+        // identity it has now; it is then hidden whole again. Any other one
+        // (whatever it is called or carries) is left as it is and named in a
+        // warning on every launch; the entries the plan hides in it stay
+        // hidden.
+        let mut record = PlaceRecord::load(plan.place_record.as_deref());
+        for dir in &plan.override_dirs {
+            match std::fs::symlink_metadata(dir) {
+                Err(_) => {
+                    let created = create_override_place(dir, &hidden)?;
+                    for level in &created {
+                        record.add(level)?;
+                    }
+                    changed_paths += created.len();
+                }
+                Ok(meta) if is_plain_dir(&meta) => {
+                    if !record.holds(dir)? {
+                        tracing::warn!(
+                            target: "ah::sandbox::windows",
+                            dir = %dir.display(),
+                            "Windows sandbox: an override's directory already exists and was \
+                             not created by Agent Harbor, so it is left as it is: an entry \
+                             missing there is not protected until Agent Harbor creates it"
+                        );
+                        continue;
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        target: "ah::sandbox::windows",
+                        dir = %dir.display(),
+                        "Windows sandbox: an override's directory is a file or a link, not a \
+                         directory Agent Harbor can protect; it is left as it is"
+                    );
+                    continue;
+                }
+            }
+            changed_paths += usize::from(hide_path(dir, &hidden)?);
+            // And the directory holding the outermost level a launch created
+            // for it (its parent when nothing above it was created), as a
+            // hidden entry's parent is, so neither the place nor a created
+            // level above it can be moved away and replaced.
+            let top = record.outermost(dir)?;
+            if let Some(parent) = top.parent().filter(|p| p.parent().is_some()) {
+                let parent_aces = [
+                    Ace {
+                        allow: false,
+                        sid: &hidden,
+                        mask: GUARD_DENY,
+                        inheritance: NO_INHERITANCE,
+                    },
+                    Ace {
+                        allow: true,
+                        sid: &OWNER_RIGHTS_SID,
+                        mask: OWNER_RIGHTS_ALLOW,
+                        inheritance: NO_INHERITANCE,
+                    },
+                ];
+                changed_paths += usize::from(ensure_aces_here(parent, &parent_aces)?);
+            }
+        }
+        record.save(plan.place_record.as_deref())?;
+
         // Shallow paths first, so a parent's inherited entries reach a
         // child before the child's own are added.
         let mut hidden_paths: Vec<&PathBuf> = plan.hidden.iter().collect();
@@ -462,7 +508,9 @@ mod windows_impl {
                     ),
                 });
             }
-            let result = check_local(path).and_then(|()| hide_path(path, &hidden));
+            let result = check_local(path)
+                .and_then(|()| hide_path(path, &hidden))
+                .and_then(|changed| Ok(changed | guard_link(path, &hidden)?));
             match result {
                 Ok(changed) => changed_paths += usize::from(changed),
                 Err(e) if plan.is_third_party(path) => {
@@ -574,6 +622,159 @@ mod windows_impl {
         Ok(prepared)
     }
 
+    /// For a hidden entry that is a link (a junction or a symbolic link),
+    /// keep the link itself in place ([`LINK_DENY`] on the link, opened
+    /// without following it, set without propagating anything below it) and
+    /// guard the directories above its target as a hidden entry's are
+    /// ([`GUARD_DENY`]: its parent always, and up to the user's profile for a
+    /// target inside it): the denies [`hide_path`] puts on the target do not
+    /// stop the link being deleted or rewritten, or the target being moved
+    /// away with a directory above it. Returns whether anything changed;
+    /// `false` for an entry that is not a link.
+    fn guard_link(path: &Path, hidden: &[u8]) -> Result<bool, HidingError> {
+        let is_link = std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            return Ok(false);
+        }
+        let wide = wide(path);
+        // SAFETY: `wide` is NUL-terminated; the handle is closed by `OwnedHandle`.
+        let link = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if link == INVALID_HANDLE_VALUE {
+            return Err(HidingError::Os {
+                call: "CreateFileW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let link = OwnedHandle::new(link);
+        let owner_rights = Ace {
+            allow: true,
+            sid: &OWNER_RIGHTS_SID,
+            mask: OWNER_RIGHTS_ALLOW,
+            inheritance: NO_INHERITANCE,
+        };
+        let link_aces = [
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: LINK_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            owner_rights,
+        ];
+        let mut changed = ensure_link_aces(link.raw(), path, &link_aces)?;
+        let target = std::fs::canonicalize(path).map_err(|error| HidingError::Os {
+            call: "canonicalize",
+            path: path.display().to_string(),
+            error,
+        })?;
+        let dir_aces = [
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: GUARD_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            owner_rights,
+        ];
+        let profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        for (index, dir) in target.ancestors().skip(1).enumerate() {
+            if dir.parent().is_none() {
+                break; // a drive or share root
+            }
+            let within_profile = profile.as_deref().is_some_and(|home| dir.starts_with(home));
+            if index > 0 && !within_profile {
+                break;
+            }
+            changed |= ensure_aces_here(dir, &dir_aces)?;
+        }
+        Ok(changed)
+    }
+
+    /// Add `aces` to the DACL of the link `link` (opened without following
+    /// it) when missing, written with `SetKernelObjectSecurity`, which sets
+    /// the link's own DACL and propagates nothing to what the link names.
+    fn ensure_link_aces(link: HANDLE, path: &Path, aces: &[Ace<'_>]) -> Result<bool, HidingError> {
+        let what = path.display().to_string();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `link` is valid with READ_CONTROL; the descriptor is freed
+        // by `LocalBox`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                link,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let sd = LocalBox(sd);
+        if rc != ERROR_SUCCESS {
+            return Err(HidingError::Os {
+                call: "GetSecurityInfo",
+                path: what,
+                error: std::io::Error::from_raw_os_error(rc as i32),
+            });
+        }
+        refuse_null_dacl(path, dacl)?;
+        let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let new_acl = merged_acl(&what, dacl, &missing)?;
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd` is the descriptor `GetSecurityInfo` returned.
+        unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) };
+        let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+        // SAFETY: `absolute` is a zeroed descriptor of the right size; the
+        // ACL outlives the call below.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(absolute_ptr, 1) != 0
+                && SetSecurityDescriptorDacl(absolute_ptr, 1, new_acl.0 as *const ACL, 0) != 0
+                && SetSecurityDescriptorControl(
+                    absolute_ptr,
+                    SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED,
+                    control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED),
+                ) != 0
+        };
+        if !ok {
+            return Err(HidingError::Os {
+                call: "InitializeSecurityDescriptor",
+                path: what,
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        // SAFETY: `link` is valid with WRITE_DAC; `absolute` is a valid descriptor.
+        if unsafe { SetKernelObjectSecurity(link, DACL_SECURITY_INFORMATION, absolute_ptr) } == 0 {
+            return Err(HidingError::Os {
+                call: "SetKernelObjectSecurity",
+                path: what,
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(true)
+    }
+
     /// Hide `path`: on a directory (a junction or link to one included, whose
     /// target the entries land on), a deny of everything but attributes and
     /// traversal on itself and on every directory below it, a deny of
@@ -589,33 +790,7 @@ mod windows_impl {
             })?
             .is_dir();
         if is_dir {
-            let aces = [
-                Ace {
-                    allow: false,
-                    sid: hidden,
-                    mask: HIDDEN_DIR_DENY,
-                    inheritance: NO_INHERITANCE,
-                },
-                Ace {
-                    allow: false,
-                    sid: hidden,
-                    mask: HIDDEN_DIR_DENY,
-                    inheritance: CONTAINER_INHERIT | INHERIT_ONLY,
-                },
-                Ace {
-                    allow: false,
-                    sid: hidden,
-                    mask: HIDDEN_FILE_DENY,
-                    inheritance: OBJECT_INHERIT | INHERIT_ONLY,
-                },
-                Ace {
-                    allow: true,
-                    sid: &OWNER_RIGHTS_SID,
-                    mask: OWNER_RIGHTS_ALLOW,
-                    inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
-                },
-            ];
-            ensure_aces_propagated(path, &aces)
+            ensure_aces_propagated(path, &hidden_dir_aces(hidden))
         } else {
             let aces = [
                 Ace {
@@ -633,6 +808,309 @@ mod windows_impl {
             ];
             ensure_aces_here(path, &aces)
         }
+    }
+
+    /// The entries that hide a directory whole: a deny of everything but
+    /// attributes and traversal on itself and on every directory below it, a
+    /// deny of everything on every file below it, and the `OWNER RIGHTS`
+    /// entry, all inheritable, so whatever is created in it later is hidden
+    /// from its creation.
+    fn hidden_dir_aces(hidden: &[u8]) -> [Ace<'_>; 4] {
+        [
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: HIDDEN_DIR_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: HIDDEN_DIR_DENY,
+                inheritance: CONTAINER_INHERIT | INHERIT_ONLY,
+            },
+            Ace {
+                allow: false,
+                sid: hidden,
+                mask: HIDDEN_FILE_DENY,
+                inheritance: OBJECT_INHERIT | INHERIT_ONLY,
+            },
+            Ace {
+                allow: true,
+                sid: &OWNER_RIGHTS_SID,
+                mask: OWNER_RIGHTS_ALLOW,
+                inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+            },
+        ]
+    }
+
+    /// The identity of the directory at `path`: its volume's serial number
+    /// and its 128-bit file ID, read from a handle that does not follow a
+    /// reparse point, as `<serial>:<file id>` in hexadecimal. A directory
+    /// moved away and replaced by another under the same name has another
+    /// identity.
+    fn dir_identity(path: &Path) -> Result<String, HidingError> {
+        let wide = wide(path);
+        // SAFETY: `wide` is NUL-terminated; the handle is closed by `OwnedHandle`.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(HidingError::Os {
+                call: "CreateFileW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let handle = OwnedHandle::new(handle);
+        let mut info = FILE_ID_INFO {
+            VolumeSerialNumber: 0,
+            FileId: FILE_ID_128 {
+                Identifier: [0; 16],
+            },
+        };
+        // SAFETY: `info` is a FILE_ID_INFO of the size passed; the handle is open.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.raw(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(HidingError::Os {
+                call: "GetFileInformationByHandleEx",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let id: String = info.FileId.Identifier.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("{:016x}:{id}", info.VolumeSerialNumber))
+    }
+
+    /// The override-place record: each directory a launch created for an
+    /// override place (the place and every level above it it created), with
+    /// its [`dir_identity`]. It is kept in a state root hidden whole
+    /// ([`WindowsHidePlan::place_record`]), out of every workload's reach, so
+    /// it is the only thing that makes an existing directory Agent Harbor's:
+    /// nothing a workload can put on a directory it made does.
+    #[derive(Default)]
+    struct PlaceRecord {
+        entries: Vec<(PathBuf, String)>,
+        changed: bool,
+    }
+
+    impl PlaceRecord {
+        /// One line per directory: `<identity>\t<path>`.
+        fn load(record: Option<&Path>) -> Self {
+            let Some(record) = record else {
+                return Self::default();
+            };
+            let text = match std::fs::read_to_string(record) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    // Unreadable: no existing place is recognised, so each is
+                    // left as it is and warned about (never trusted).
+                    tracing::warn!(
+                        target: "ah::sandbox::windows",
+                        record = %record.display(),
+                        error = %error,
+                        "Windows sandbox: the record of created override places cannot be read"
+                    );
+                    String::new()
+                }
+            };
+            let entries = text
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .map(|(identity, path)| (PathBuf::from(path), identity.to_string()))
+                .collect();
+            Self {
+                entries,
+                changed: false,
+            }
+        }
+
+        /// Whether the directory at `path` is one a launch created: the
+        /// record names it with the identity it has now.
+        fn holds(&self, path: &Path) -> Result<bool, HidingError> {
+            let Some((_, identity)) = self.entries.iter().find(|(p, _)| same_path(p, path)) else {
+                return Ok(false);
+            };
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if is_plain_dir(&meta) => Ok(dir_identity(path)? == *identity),
+                _ => Ok(false),
+            }
+        }
+
+        /// Record the directory at `path`, which this launch just created.
+        fn add(&mut self, path: &Path) -> Result<(), HidingError> {
+            let identity = dir_identity(path)?;
+            self.entries.retain(|(p, _)| !same_path(p, path));
+            self.entries.push((path.to_path_buf(), identity));
+            self.changed = true;
+            Ok(())
+        }
+
+        /// The outermost directory a launch created for the override place
+        /// `dir`: `dir` itself, or the highest of the consecutive recorded
+        /// levels above it. The directory holding it must refuse the sandbox
+        /// deleting a child, or the whole chain could be moved away and
+        /// replaced.
+        fn outermost(&self, dir: &Path) -> Result<PathBuf, HidingError> {
+            let mut top = dir.to_path_buf();
+            for level in dir.ancestors().skip(1) {
+                if level.parent().is_none() || !self.holds(level)? {
+                    break;
+                }
+                top = level.to_path_buf();
+            }
+            Ok(top)
+        }
+
+        /// Write the record back when this launch added to it, as a whole new
+        /// file renamed over the old one. With no place for it, the created
+        /// places are not recognised by a later launch (which then leaves
+        /// them as they are and names them in a warning).
+        fn save(&self, record: Option<&Path>) -> Result<(), HidingError> {
+            if !self.changed {
+                return Ok(());
+            }
+            let Some(record) = record else {
+                tracing::warn!(
+                    target: "ah::sandbox::windows",
+                    "Windows sandbox: no hidden state root can keep the record of created \
+                     override places, so a later launch will not recognise them"
+                );
+                return Ok(());
+            };
+            let mut text = String::new();
+            for (path, identity) in &self.entries {
+                text.push_str(identity);
+                text.push('\t');
+                text.push_str(&path.to_string_lossy());
+                text.push('\n');
+            }
+            let staged = record.with_extension("tmp");
+            let os = |call: &'static str, error: std::io::Error| HidingError::Os {
+                call,
+                path: record.display().to_string(),
+                error,
+            };
+            std::fs::write(&staged, text).map_err(|e| os("write", e))?;
+            std::fs::rename(&staged, record).map_err(|e| os("rename", e))
+        }
+    }
+
+    /// Create the override place `dir` and every missing directory above it,
+    /// each with its protection in the create call itself, so no moment
+    /// passes without it: a missing level above `dir` refuses the sandbox new
+    /// entries and denies it deleting itself or a child and changing its
+    /// permissions ([`GUARD_DENY`], [`GUARD_CREATE_DENY`]); `dir` is hidden
+    /// whole ([`hidden_dir_aces`]).
+    /// Each level also grants the user and SYSTEM everything, so the place
+    /// stays usable to Agent Harbor whether or not Windows merges the
+    /// parent's inheritable entries into an explicit descriptor. Returns the
+    /// directories it created, outermost first.
+    fn create_override_place(dir: &Path, hidden: &[u8]) -> Result<Vec<PathBuf>, HidingError> {
+        let user = current_user_sid()?;
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|level| std::fs::symlink_metadata(level).is_err())
+            .collect();
+        for level in missing.iter().rev() {
+            let usable = [
+                Ace {
+                    allow: true,
+                    sid: &user,
+                    mask: FILE_ALL_ACCESS,
+                    inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+                },
+                Ace {
+                    allow: true,
+                    sid: &SYSTEM_SID,
+                    mask: FILE_ALL_ACCESS,
+                    inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+                },
+            ];
+            let mut aces: Vec<Ace<'_>> = usable.to_vec();
+            if same_path(level, dir) {
+                aces.extend(hidden_dir_aces(hidden));
+            } else {
+                aces.push(Ace {
+                    allow: false,
+                    sid: hidden,
+                    mask: GUARD_DENY | GUARD_CREATE_DENY,
+                    inheritance: NO_INHERITANCE,
+                });
+                aces.push(Ace {
+                    allow: true,
+                    sid: &OWNER_RIGHTS_SID,
+                    mask: OWNER_RIGHTS_ALLOW,
+                    inheritance: NO_INHERITANCE,
+                });
+            }
+            create_dir_with_aces(level, &aces)?;
+        }
+        Ok(missing.iter().rev().map(|level| level.to_path_buf()).collect())
+    }
+
+    /// Create the directory `path` whose DACL holds `aces` from the moment it
+    /// exists (a descriptor passed to `CreateDirectoryW`). A directory that
+    /// appeared since it was found missing is refused: it was not created
+    /// with the protection.
+    fn create_dir_with_aces(path: &Path, aces: &[Ace<'_>]) -> Result<(), HidingError> {
+        let entries: Vec<&Ace<'_>> = aces.iter().collect();
+        let acl = merged_acl(&path.display().to_string(), std::ptr::null(), &entries)?;
+        let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+        // SAFETY: `absolute` is a zeroed descriptor of the right size; the
+        // ACL outlives the `CreateDirectoryW` call below.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(absolute_ptr, 1) != 0
+                && SetSecurityDescriptorDacl(absolute_ptr, 1, acl.0 as *const ACL, 0) != 0
+        };
+        if !ok {
+            return Err(HidingError::Os {
+                call: "InitializeSecurityDescriptor",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: absolute_ptr,
+            bInheritHandle: 0,
+        };
+        let name = wide(path);
+        // SAFETY: `name` is NUL-terminated; `attributes` points at a valid
+        // descriptor for the duration of the call.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+            return Err(HidingError::Os {
+                call: "CreateDirectoryW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether `meta` is a plain directory's: not a file, and not a reparse
+    /// point (a junction or a symbolic link) whose target could be swapped.
+    fn is_plain_dir(meta: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
 
     /// Refuse `path` when it lies on a network volume: the file server checks
@@ -708,6 +1186,26 @@ mod windows_impl {
                     "Windows sandbox: another program's store is not fully hidden from the workload"
                 ),
                 Err(e) => return Err(e),
+            }
+        }
+        // Every override place that is Agent Harbor's (the record names it)
+        // is hidden whole: it and each direct child deny the token every right.
+        let record = PlaceRecord::load(plan.place_record.as_deref());
+        for dir in &plan.override_dirs {
+            if record.holds(dir)? {
+                check_hidden_dir(&impersonation, plan, dir, hidden, &in_carve_out)?;
+                // Nor can the outermost level a launch created for it be moved
+                // away and replaced.
+                let top = record.outermost(dir)?;
+                if let Some(parent) = top.parent().filter(|p| p.parent().is_some()) {
+                    if access_granted(&impersonation, parent, FILE_DELETE_CHILD)? {
+                        return Err(HidingError::Unenforced {
+                            path: parent.display().to_string(),
+                            right: "delete a child",
+                            verdict: "still has",
+                        });
+                    }
+                }
             }
         }
         for dir in &plan.guarded_ancestors {
@@ -798,9 +1296,9 @@ mod windows_impl {
     /// each with an
     /// `OWNER RIGHTS` entry so the workload, which runs as the owner, cannot
     /// rewrite the permissions instead. The launcher calls it before it starts
-    /// a workload, the daemon at start-up. Threads the process creates later
-    /// keep the default permissions, and Agent Harbor's helper processes are
-    /// not covered: the residual the spec names.
+    /// a workload, the daemon at start-up. It also makes the process token's
+    /// default DACL deny the sandbox SID first, so the threads and the helper
+    /// processes this process creates afterwards are denied to the workload.
     ///
     /// # Errors
     ///
@@ -825,6 +1323,7 @@ mod windows_impl {
         // SAFETY: the pseudo-handle of this process is always valid.
         ensure_object_aces(
             unsafe { GetCurrentProcess() },
+            SE_KERNEL_OBJECT,
             "this process",
             &deny_process,
         )?;
@@ -857,7 +1356,93 @@ mod windows_impl {
                 inheritance: NO_INHERITANCE,
             },
         ];
-        ensure_object_aces(token.raw(), "this process's token", &deny_token)?;
+        ensure_object_aces(
+            token.raw(),
+            SE_KERNEL_OBJECT,
+            "this process's token",
+            &deny_token,
+        )?;
+
+        // And what this process creates from now on: its token's default
+        // DACL denies the sandbox SID everything first, so a thread or a
+        // helper process it creates later (with no descriptor of its own) is
+        // denied to a workload from the moment it exists, and the
+        // `OWNER RIGHTS` entry (the workload runs as the owner), in front of
+        // the entries the default DACL already has. Objects a workload must
+        // open (the named pipes it talks to) carry explicit descriptors.
+        let mut adjust: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own token, opened to set its default DACL.
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_DEFAULT | TOKEN_QUERY,
+                &mut adjust,
+            )
+        } == 0
+        {
+            return Err(HidingError::Os {
+                call: "OpenProcessToken",
+                path: "this process".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let adjust = OwnedHandle::new(adjust);
+        // Extend the default DACL the process has (it may hold Administrators
+        // when elevated, or the logon session), not replace it.
+        let existing = token_information(adjust.raw(), TokenDefaultDacl)?;
+        // SAFETY: the buffer holds a `TOKEN_DEFAULT_DACL` as returned above.
+        let existing_dacl =
+            unsafe { (*existing.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+        let deny_all = Ace {
+            allow: false,
+            sid: &hidden,
+            mask: GENERIC_ALL,
+            inheritance: NO_INHERITANCE,
+        };
+        let owner_read = Ace {
+            allow: true,
+            sid: &OWNER_RIGHTS_SID,
+            mask: READ_CONTROL,
+            inheritance: NO_INHERITANCE,
+        };
+        let user_sid = current_user_sid()?;
+        // A null default DACL (objects get no DACL at all) becomes the user
+        // and SYSTEM, so the deny has something to stand in front of.
+        let base = if existing_dacl.is_null() {
+            Some(build_acl(&[
+                (true, GENERIC_ALL, user_sid.as_ptr()),
+                (true, GENERIC_ALL, SYSTEM_SID.as_ptr()),
+            ])?)
+        } else {
+            None
+        };
+        let base_dacl = base
+            .as_ref()
+            .map_or(existing_dacl.cast_const(), |acl| acl.as_ptr().cast::<ACL>());
+        let merged = merged_acl(
+            "this process's default DACL",
+            base_dacl,
+            &[&deny_all, &owner_read],
+        )?;
+        let default_dacl = TOKEN_DEFAULT_DACL {
+            DefaultDacl: merged.0.cast::<ACL>(),
+        };
+        // SAFETY: `default_dacl` points at `merged`, which outlives the call.
+        if unsafe {
+            SetTokenInformation(
+                adjust.raw(),
+                TokenDefaultDacl,
+                (&default_dacl as *const TOKEN_DEFAULT_DACL).cast(),
+                std::mem::size_of::<TOKEN_DEFAULT_DACL>() as u32,
+            )
+        } == 0
+        {
+            return Err(HidingError::Os {
+                call: "SetTokenInformation(TokenDefaultDacl)",
+                path: "this process".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
 
         // SAFETY: a snapshot of every thread; closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -891,8 +1476,12 @@ mod windows_impl {
                 let thread = unsafe { OpenThread(READ_CONTROL | WRITE_DAC, 0, entry.th32ThreadID) };
                 if !thread.is_null() {
                     let thread = OwnedHandle::new(thread);
-                    let _ =
-                        ensure_object_aces(thread.raw(), "a thread of this process", &deny_thread);
+                    let _ = ensure_object_aces(
+                        thread.raw(),
+                        SE_KERNEL_OBJECT,
+                        "a thread of this process",
+                        &deny_thread,
+                    );
                 }
             }
             // SAFETY: as above.
@@ -1235,7 +1824,12 @@ mod windows_impl {
 
     /// Add `aces` to the DACL of the kernel object `handle` (a process or a
     /// thread) when missing.
-    fn ensure_object_aces(handle: HANDLE, what: &str, aces: &[Ace<'_>]) -> Result<(), HidingError> {
+    fn ensure_object_aces(
+        handle: HANDLE,
+        object_type: SE_OBJECT_TYPE,
+        what: &str,
+        aces: &[Ace<'_>],
+    ) -> Result<(), HidingError> {
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `handle` is valid with READ_CONTROL; the descriptor is
@@ -1243,7 +1837,7 @@ mod windows_impl {
         let rc = unsafe {
             GetSecurityInfo(
                 handle,
-                SE_KERNEL_OBJECT,
+                object_type,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -1269,7 +1863,7 @@ mod windows_impl {
         let rc = unsafe {
             SetSecurityInfo(
                 handle,
-                SE_KERNEL_OBJECT,
+                object_type,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -1475,6 +2069,9 @@ mod windows_impl {
         }
         let restricted = OwnedHandle::new(restricted);
 
+        // A process started with this token gets its own copy of it, whose
+        // permissions come from this default DACL, as the process's own do; so
+        // the workload reaches its own token and no other session does.
         // The default DACL, in this order (non-canonical on purpose): the
         // session first, so the workload reaches its own processes; then a
         // deny of every sandbox, so no other session does; then `OWNER

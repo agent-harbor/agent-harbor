@@ -54,5 +54,13 @@ export function sourceAliases(configDir: string): Alias[] {
       find: /^@agent-harbor\/webui-shared\/(.*)$/,
       replacement: `${sharedSourceRoot}/$1`,
     },
+    {
+      find: /^@agent-harbor\/canvas-replay$/,
+      replacement: resolve(configDir, '../canvas-replay/src/index.ts'),
+    },
+    {
+      find: /^@agent-harbor\/canvas-replay\/(.*)$/,
+      replacement: `${resolve(configDir, '../canvas-replay/src')}/$1`,
+    },
   ];
 }

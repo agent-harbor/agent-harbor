@@ -136,6 +136,13 @@ fn report(session_id: &str, epoch: u64, sent_at_ms: u64) -> RunnerReport {
     }
 }
 
+fn report_like(base: &RunnerReport, sent_at_ms: u64) -> RunnerReport {
+    RunnerReport {
+        sent_at_ms,
+        ..base.clone()
+    }
+}
+
 fn carrier(report: &RunnerReport) -> TaskManagerMessage {
     TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::runner_report_carrier(
         &report.to_json().expect("a valid report"),
@@ -282,11 +289,94 @@ async fn test_session_supervision_runner_report_is_stored_from_the_attested_runn
         .write_to(&mut control)
         .await
         .expect("write");
-    let newer = report(session_id, EPOCH, 6);
+    // §3.3 rule 3 (amended 2026-12-14): a report that differs from the stored
+    // one in more than its time (here an OOM counter that moved) is written
+    // at once.
+    let mut newer = report(session_id, EPOCH, 6);
+    newer.containment.oom_kill = Some(1);
     carrier(&newer).write_to(&mut control).await.expect("write");
     let ok = stored(&store, session_id, &newer).await;
     lines.push(format!("after the refused reports: newer stored {ok}"));
     assert!(ok, "the newer report was not stored");
+
+    // 3b. The same beat again but for its time is held in memory: the stored
+    //     report and its arrival time stay as they were, and the daemon still
+    //     judges the runner alive. A later changed report is written, so the
+    //     held one was read, not lost.
+    let arrival_before =
+        store.latest_runner_report(session_id).await.expect("read").expect("stored").1;
+    carrier(&report_like(&newer, 5006)).write_to(&mut control).await.expect("write");
+    let mut changed = report_like(&newer, 5011);
+    changed.containment.populated = Some(false);
+    carrier(&changed).write_to(&mut control).await.expect("write");
+    assert!(
+        stored(&store, session_id, &changed).await,
+        "a changed report after a held one was not written"
+    );
+    assert_eq!(
+        aggregator.runner_judgement(session_id),
+        ah_session_supervision::runner_beats::Judgement::Alive,
+        "a runner whose beats arrive is judged alive"
+    );
+    let arrival_after =
+        store.latest_runner_report(session_id).await.expect("read").expect("stored").1;
+    assert_ne!(
+        arrival_before, arrival_after,
+        "the changed report did not move the arrival time"
+    );
+    let newer = changed;
+    lines.push("held beat: not written; changed beat after it: written".into());
+
+    // 3c. The task executor's socket stores through the same ledger
+    //     (`RunnerBeatLedger::store_carried`): a beat arriving by that path is
+    //     gated identically, and the aggregator's judgement sees it.
+    let executor_path = aggregator.runner_beats();
+    let identical = report_like(&newer, 5016).to_json().expect("a valid report");
+    let held = executor_path
+        .store_carried(db.pool(), session_id, identical.as_bytes())
+        .await
+        .expect("store through the executor path");
+    assert_eq!(
+        held,
+        ah_session_supervision::runner_reports::CarriedReport::Held,
+        "an unchanged beat by the executor path was written"
+    );
+    let mut moved = report_like(&newer, 5021);
+    moved.containment.oom_kill = Some(2);
+    let written = executor_path
+        .store_carried(
+            db.pool(),
+            session_id,
+            moved.to_json().expect("valid").as_bytes(),
+        )
+        .await
+        .expect("store through the executor path");
+    assert_eq!(
+        written,
+        ah_session_supervision::runner_reports::CarriedReport::Recorded(
+            ah_local_db::RunnerReportRecording::Stored
+        ),
+        "a changed beat by the executor path was not written"
+    );
+    // The mutation: the same beat for another session's connection is not
+    // taken for this session's (it is refused, never held as this one's).
+    let other = executor_path
+        .store_carried(
+            db.pool(),
+            "another-session",
+            moved.to_json().expect("valid").as_bytes(),
+        )
+        .await
+        .expect("store through the executor path");
+    assert!(
+        matches!(
+            other,
+            ah_session_supervision::runner_reports::CarriedReport::OtherSession(_)
+        ),
+        "a report naming another session was taken: {other:?}"
+    );
+    let newer = moved;
+    lines.push("executor path: held, written, refused alike".into());
     let row = store.get(session_id).await.expect("read").expect("the obligation");
     lines.push(format!(
         "revision {}, heartbeat at {:?}",

@@ -1241,6 +1241,33 @@ enum Commands {
         #[arg(long = "account-limits-ingest")]
         account_limits_ingest: bool,
 
+        /// Record the organization refusal the session's account's own
+        /// provider answers its login with (its organization turned off the
+        /// agent's subscription access) in the launch health file of the
+        /// credential store at this directory, so the launcher's selection
+        /// excludes the account (`specs/Credentials-Management.md` § Accounts
+        /// their organization refuses). The account is `--credential-account`,
+        /// of the agent `--account-health-agent` (else `--account-limits-agent`)
+        /// names. A write that fails is logged and never affects the request.
+        #[arg(
+            long = "account-health-dir",
+            value_name = "PATH",
+            conflicts_with = "organization_refusal_marker"
+        )]
+        account_health_dir: Option<PathBuf>,
+
+        /// The agent whose accounts `--account-health-dir` and
+        /// `--organization-refusal-marker` record refusals for (`claude`, …);
+        /// defaults to `--account-limits-agent`.
+        #[arg(long = "account-health-agent", value_name = "AGENT")]
+        account_health_agent: Option<String>,
+
+        /// A sandboxed session's form of `--account-health-dir`: write the
+        /// organization refusal as a marker (`organization-refusal.json`) in
+        /// `--out-dir`, which the next local launch imports.
+        #[arg(long = "organization-refusal-marker")]
+        organization_refusal_marker: bool,
+
         /// Collection mode for `AGENT` (`claude`, `codex` or `gemini`;
         /// Account Limits Dashboard AL19): the MITM forwards only that agent's
         /// allow-list of non-inference requests (its usage call) and answers
@@ -1348,7 +1375,8 @@ enum Commands {
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "manager_feed",
+                "account_limits_ingest", "account_health_dir", "account_health_agent",
+                "organization_refusal_marker", "monitor_bootstrap", "manager_feed",
                 "prefix_normalization", "proxy_note", "agent_config_delivery",
                 "rewrite_sync_questions", "collection_mode",
             ]
@@ -1916,6 +1944,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             account_limits_device_id,
             account_limits_agent,
             account_limits_ingest,
+            account_health_dir,
+            account_health_agent,
+            organization_refusal_marker,
             collection_mode,
             monitor_bootstrap,
             agent_overload_timing,
@@ -2040,6 +2071,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_device_id,
                     account_limits_agent,
                     account_limits_ingest,
+                    account_health_dir,
+                    account_health_agent,
+                    organization_refusal_marker,
                 },
                 monitor_bootstrap,
                 agent_overload_timing,
@@ -3161,6 +3195,12 @@ struct AccountCacheCliArgs {
     account_limits_agent: Option<String>,
     /// `--account-limits-ingest`.
     account_limits_ingest: bool,
+    /// `--account-health-dir`.
+    account_health_dir: Option<PathBuf>,
+    /// `--account-health-agent`.
+    account_health_agent: Option<String>,
+    /// `--organization-refusal-marker`.
+    organization_refusal_marker: bool,
 }
 
 /// Where the ledger and its summary live under `--out-dir`.
@@ -3213,11 +3253,54 @@ fn build_account_cache_capture(
         None
     };
     let limits = build_account_limit_recorder(args)?;
+    let organization_refusals = build_organization_refusal_recorder(args, out_dir)?;
     Ok(llm_api_proxy::mitm::AccountCacheCapture {
         rewriter,
         ledger,
         limits,
+        organization_refusals,
     })
+}
+
+/// The MITM's recorder of organization refusals
+/// (`specs/Credentials-Management.md` § Accounts their organization refuses,
+/// rule 1): `--account-health-dir` names the credential store, or
+/// `--organization-refusal-marker` has a sandboxed session write a marker in
+/// `out_dir`; `--account-health-agent` (else `--account-limits-agent`) names
+/// the agent whose accounts they record.
+fn build_organization_refusal_recorder(
+    args: &AccountCacheCliArgs,
+    out_dir: &std::path::Path,
+) -> Result<
+    Option<std::sync::Arc<llm_api_proxy::launch_health::OrganizationRefusalRecorder>>,
+    Box<dyn std::error::Error>,
+> {
+    use llm_api_proxy::launch_health::{OrganizationRefusalRecorder, RefusalTarget};
+    let target = match (&args.account_health_dir, args.organization_refusal_marker) {
+        (Some(dir), _) => RefusalTarget::Store(dir.clone()),
+        (None, true) => RefusalTarget::Marker(out_dir.to_path_buf()),
+        (None, false) => return Ok(None),
+    };
+    let invalid = |message: String| -> Box<dyn std::error::Error> {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
+    };
+    let agent = args
+        .account_health_agent
+        .as_deref()
+        .or(args.account_limits_agent.as_deref())
+        .ok_or_else(|| {
+            invalid(
+                "--account-health-dir and --organization-refusal-marker need \
+                 --account-health-agent (or --account-limits-agent)"
+                    .to_string(),
+            )
+        })?;
+    let agent: ah_domain_types::AgentSoftware = agent
+        .parse()
+        .map_err(|_| invalid(format!("unknown agent '{agent}' for organization refusals")))?;
+    Ok(Some(std::sync::Arc::new(OrganizationRefusalRecorder::new(
+        target, agent,
+    ))))
 }
 
 /// The MITM's limit-header recorder (Account Limits Dashboard AL2), writing

@@ -341,3 +341,99 @@ async fn a_single_owner_database_admits_the_owner_principal_and_refuses_the_empt
     db.pool().close().await;
     database.drop().await;
 }
+
+/// FHA-M9 G2 on a single-owner PostgreSQL hub: a session that ends loses its
+/// executor route row, through either status write, whether the session
+/// store is built on the hub's pool (as its replicas build it) or on its
+/// `Database`; a session that stays live keeps it. This is the hub mode where
+/// multi-replica HA runs, so the route rows must not outlive their sessions
+/// here (SEC-890 confines the delete to the hubs that keep route rows; this
+/// fails if that confinement also stops it on a single-owner hub).
+#[tokio::test]
+async fn a_single_owner_hub_deletes_an_ended_sessions_executor_route() {
+    use ah_local_db::{
+        ExecutorSessionRoute, ExecutorSessionRouteStore, SessionRecord, SessionStore, TenantContext,
+    };
+
+    let database = OwnedDatabase::create("so_routes").await;
+    let db = Database::open_single_owner_postgres(&database.url, &pool())
+        .await
+        .expect("open the single-owner database");
+    assert!(db.is_single_owner_postgres());
+    let tenant = TenantContext::default();
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) \
+         VALUES (CAST($1 AS UUID), 'single owner', 'sec890-single-owner', 'active') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(tenant.org_id().as_str())
+    .execute(db.pool())
+    .await
+    .expect("the default organization");
+
+    let routes = ExecutorSessionRouteStore::new(db.pool());
+    for (label, store) in [
+        ("pool", SessionStore::new(db.pool(), &tenant)),
+        ("database", SessionStore::for_database(&db, &tenant)),
+    ] {
+        assert!(
+            store.keeps_hub_routes(),
+            "{label}: a single-owner hub keeps its route rows"
+        );
+        let ended_by_update = format!("{label}-ended-by-update");
+        let ended_by_swap = format!("{label}-ended-by-swap");
+        let still_running = format!("{label}-still-running");
+        for id in [&ended_by_update, &ended_by_swap, &still_running] {
+            store
+                .insert(&SessionRecord::new(
+                    id.as_str(),
+                    "running",
+                    "2026-12-18T00:00:00Z",
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: insert {id}: {error}"));
+            routes
+                .upsert(&ExecutorSessionRoute {
+                    session_id: id.clone(),
+                    org_id: None,
+                    executor_id: "exec".to_string(),
+                    executor_session_id: id.clone(),
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{label}: route {id}: {error}"));
+        }
+        store
+            .update_status(&ended_by_update, "completed", Some("2026-12-18T01:00:00Z"))
+            .await
+            .unwrap_or_else(|error| panic!("{label}: update_status: {error}"));
+        assert!(
+            store
+                .compare_and_set_status(&ended_by_swap, &["running"], "failed")
+                .await
+                .unwrap_or_else(|error| panic!("{label}: compare_and_set_status: {error}")),
+            "{label}: the session moved to failed"
+        );
+        store
+            .update_status(&still_running, "running", None)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: keep running: {error}"));
+
+        assert_eq!(
+            routes.get(&ended_by_update).await.expect("read route"),
+            None,
+            "{label}: update_status to a terminal status deletes the route"
+        );
+        assert_eq!(
+            routes.get(&ended_by_swap).await.expect("read route"),
+            None,
+            "{label}: compare_and_set_status to a terminal status deletes the route"
+        );
+        assert!(
+            routes.get(&still_running).await.expect("read route").is_some(),
+            "{label}: a live session keeps its route"
+        );
+    }
+
+    db.close().await;
+    database.drop().await;
+}

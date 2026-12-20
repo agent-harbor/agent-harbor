@@ -22,7 +22,6 @@ use crate::{acp::AcpGateway, config::ServerConfig, error::ServerError};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::HeaderValue,
     middleware::from_fn,
     routing::{delete, get, patch, post, put},
 };
@@ -1291,15 +1290,23 @@ impl Server {
             },
         );
         let compression = compression_layer();
+        // CORS answers only the origins the Origin check accepts from another
+        // origin (crate::host_guard::origin_policy: the configured origins,
+        // and any loopback one with `enable_cors`), so no preflight from a
+        // foreign page succeeds.
+        let cors_origins = std::sync::Arc::new(crate::host_guard::origin_policy(config));
+        let allowed_origin = tower_http::cors::AllowOrigin::predicate(move |origin, _parts| {
+            origin.to_str().is_ok_and(|origin| cors_origins.accepts_listed(origin))
+        });
         let cors = {
             if config.enable_cors {
-                CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
+                CorsLayer::new()
+                    .allow_origin(allowed_origin)
+                    .allow_methods(Any)
+                    .allow_headers(Any)
             } else {
                 CorsLayer::new()
-                    .allow_origin(vec![
-                        HeaderValue::from_static("http://localhost:3000"),
-                        HeaderValue::from_static("http://127.0.0.1:3000"),
-                    ])
+                    .allow_origin(allowed_origin)
                     .allow_methods([
                         axum::http::Method::GET,
                         axum::http::Method::POST,
@@ -1455,6 +1462,12 @@ impl Server {
             app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
         }
 
+        // The JSON-body routes that read a raw body refuse any other media
+        // type (crate::json_body_guard), whatever the request's origin.
+        app = app.layer(axum::middleware::from_fn(
+            crate::json_body_guard::json_body_guard,
+        ));
+
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
         // forced-RLS hosted serving cell) onto the assembled app, then wrap the
         // WHOLE app with the M15-G1 front-door layer. The platform router's
@@ -1485,14 +1498,19 @@ impl Server {
             // return-target. The return-target signing key is DERIVED from the JWT
             // secret (validated non-empty above) via the front-door KDF, so no
             // separate secret needs provisioning.
+            // The Origin check (crate::host_guard; a multi-tenant deployment
+            // has no Host check): a WebUI cookie is an ambient credential.
+            // Inside the front door, which redirects alias hosts first.
+            app = crate::host_guard::guard(app, config);
             let front_door = hosted_front_door_config(config);
             app = ah_platform_api::front_door::front_door_layer(front_door, app);
         } else {
             // Every listener serving this application (REST, TLS, the
             // token-only session listener) of a single-user server refuses a
-            // host it does not answer to, before any route or other
-            // middleware (crate::host_guard; a multi-tenant deployment's
-            // front door owns its host policy).
+            // host it does not answer to, and a browser request from another
+            // origin, before any route or other middleware
+            // (crate::host_guard; a multi-tenant deployment's front door owns
+            // its host policy).
             app = crate::host_guard::guard(app, config);
         }
 
@@ -3175,6 +3193,24 @@ impl Server {
                 "/sessions/:id/recording/keyframes",
                 get(handlers::recording_rpc::recording_keyframes),
             )
+            // ICSR M5: Infinite-Canvas Multi-Session Replay bundle build,
+            // manifest, status, and HTTP Range chunk endpoints (ICSR-AREQ10).
+            .route(
+                "/replay/canvas/build",
+                post(handlers::canvas_replay::build_canvas_replay_bundle),
+            )
+            .route(
+                "/replay/canvas/:bundle_id/status",
+                get(handlers::canvas_replay::get_canvas_replay_status),
+            )
+            .route(
+                "/replay/canvas/:bundle_id/manifest",
+                get(handlers::canvas_replay::get_canvas_replay_manifest),
+            )
+            .route(
+                "/replay/canvas/:bundle_id/chunks/*path",
+                get(handlers::canvas_replay::get_canvas_replay_chunk),
+            )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))
@@ -4410,6 +4446,17 @@ impl Server {
             .merge(matrix_appservice_routes)
             .merge(permalink_routes)
             .nest("/", openapi_routes);
+
+        // `GET /metrics`: this server's `ah_build_info` series, on a server
+        // that names its component (the per-user daemon;
+        // `ServerConfig::build_info_component`). A hub serves its metrics on
+        // the separate `--metrics-listen` listener instead.
+        if let Some(component) = config.build_info_component {
+            router = router.route(
+                "/metrics",
+                get(move || async move { handlers::health::build_info_metrics(component) }),
+            );
+        }
 
         // Notification-Routing A.1: prepare the sub-router; it is merged
         // into the main router after `with_state(state)` below (it is
@@ -7763,16 +7810,25 @@ mod tests {
 /// brotli already.
 pub(crate) fn compression_layer() -> CompressionLayer<
     tower_http::compression::predicate::And<
-        tower_http::compression::predicate::DefaultPredicate,
+        tower_http::compression::predicate::And<
+            tower_http::compression::predicate::DefaultPredicate,
+            tower_http::compression::predicate::NotForContentType,
+        >,
         tower_http::compression::predicate::NotForContentType,
     >,
 > {
     use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
     CompressionLayer::new()
         .quality(tower_http::CompressionLevel::Fastest)
-        .compress_when(DefaultPredicate::new().and(NotForContentType::const_new(
-            ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
-        )))
+        .compress_when(
+            DefaultPredicate::new()
+                .and(NotForContentType::const_new(
+                    ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
+                ))
+                // Binary range-addressable chunks (`AHCF`/`AHCR`) are already
+                // compressed and must keep `Accept-Ranges: bytes` + `Content-Length`.
+                .and(NotForContentType::const_new("application/octet-stream")),
+        )
 }
 
 #[cfg(test)]

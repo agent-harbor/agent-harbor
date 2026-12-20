@@ -97,7 +97,7 @@ fn test_prevented_halts_counting_rule() {
     processor.process(&ctx, &events, &mut store);
 
     // Each qualifying source counted exactly once.
-    assert_eq!(count(&store, "sess-rule", leaf::PROXY_ROTATION), 1);
+    assert_eq!(count(&store, "sess-rule", leaf::PROXY_ROTATION_AUTH), 1);
     assert_eq!(count(&store, "sess-rule", leaf::PROXY_RATE_LIMIT), 1);
     assert_eq!(count(&store, "sess-rule", leaf::LOOP_DISPATCHER_RESTART), 1);
     assert_eq!(count(&store, "sess-rule", leaf::STALL_INTERACTIVE), 1);
@@ -140,7 +140,7 @@ fn test_prevented_halts_idempotent_episode() {
     processor.process(&ctx, &events, &mut store);
 
     assert_eq!(count(&store, "sess-dedup", leaf::PROXY_RATE_LIMIT), 1);
-    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_ROTATION), 1);
+    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_ROTATION_AUTH), 1);
     assert_eq!(
         count(&store, "sess-dedup", leaf::LOOP_DISPATCHER_RESTART),
         1
@@ -162,7 +162,7 @@ fn test_prevented_halts_idempotent_episode() {
         2
     );
     // Same request but a different target account is a new rotation episode.
-    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_ROTATION), 2);
+    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_ROTATION_AUTH), 2);
 }
 
 // ===========================================================================
@@ -237,7 +237,7 @@ fn e2e_prevented_halts_counted_per_source() {
 
     // Each of the five sources contributes exactly one count.
     assert_eq!(
-        count(&store, session_id, leaf::PROXY_ROTATION),
+        count(&store, session_id, leaf::PROXY_ROTATION_LIMIT),
         1,
         "proxy rotation"
     );
@@ -474,7 +474,7 @@ fn test_prevented_halts_history_publication_matches_the_store_counters() {
         SessionEvent::prevented_halts(
             vec![
                 ah_rest_api_contract::SessionPreventedHaltLeafCount::new("proxy.rate_limit", 1),
-                ah_rest_api_contract::SessionPreventedHaltLeafCount::new("proxy.rotation", 1),
+                ah_rest_api_contract::SessionPreventedHaltLeafCount::new("proxy.rotation_auth", 1),
                 ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
                     "loop.dispatcher_restart",
                     1

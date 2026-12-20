@@ -24,6 +24,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::agent_harbor_state::{
     EnvLookup, SENSITIVE_CONFIG_DIR_NAMES, SENSITIVE_CREDENTIAL_DIR_NAMES, StatePlatform,
     agent_harbor_protected_config, agent_harbor_state_roots, xdg_state_roots,
@@ -83,7 +85,32 @@ pub struct WindowsHidePlan {
     /// State roots kept entry by entry rather than hidden whole, with why
     /// ([`whole_root_blocker`]).
     pub kept_entry_by_entry: Vec<(PathBuf, &'static str)>,
+    /// The directories of the override files (`AH_DAEMON_DB_PATH` and its
+    /// companions, `AH_CHAT_HISTORY_KEY_FILE`) outside every hidden root. The
+    /// launcher creates a missing one hidden whole, so no entry can be
+    /// created there first, and records it ([`Self::place_record`]); an
+    /// existing one the record does not name is the user's directory and is
+    /// left as it is (the launcher names it in a warning).
+    pub override_dirs: Vec<PathBuf>,
+    /// Override entries whose directory the workload must be able to write
+    /// (a drive or share root, the user's home or a directory holding it, the
+    /// workload's home or a read-write grant, or a directory holding or inside
+    /// one), each with the reason: nothing there can refuse new entries, so a
+    /// missing entry is not protected from being created first. Named in a
+    /// warning.
+    pub unguarded_overrides: Vec<(PathBuf, &'static str)>,
+    /// Where the launcher records the override places it creates (by file
+    /// ID), so a later launch recognises only those as Agent Harbor's: a
+    /// file in the first state root hidden whole that holds no read-write
+    /// carve-out, out of every workload's reach. `None` when there is no
+    /// such root; a created place is then not recognised by a later launch,
+    /// which leaves it as it is and names it in a warning.
+    pub place_record: Option<PathBuf>,
 }
+
+/// The name of the override-place record in a hidden state root
+/// ([`WindowsHidePlan::place_record`]).
+pub const PLACE_RECORD_FILE: &str = "override-places-v1.txt";
 
 impl WindowsHidePlan {
     /// Every carve-out of the plan with its access: `true` for read-write.
@@ -174,6 +201,40 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
             push_unique(&mut dirs_to_create, dir);
         }
     }
+    // The overrides name places outside the state roots. The recordings
+    // directory (`AH_RECORDINGS_DIR`) is created when missing, so it is hidden
+    // whole before anything is recorded there. The directory of every other
+    // override (a file, or the connector proposal directory, beside the daemon
+    // database or the chat-history key) goes to `override_dirs`: created and
+    // made to refuse new entries when missing, left as the user's when it
+    // exists.
+    let recordings = crate::agent_harbor_state::absolute_var(env, "AH_RECORDINGS_DIR");
+    let mut override_dirs = Vec::new();
+    for path in &state.explicit_paths {
+        if inside_root(path) {
+            continue;
+        }
+        if recordings.as_deref().is_some_and(|dir| same_path(dir, path)) {
+            push_unique(&mut dirs_to_create, path.clone());
+            continue;
+        }
+        // The parent the Windows way (`\` or `/`), whatever the host.
+        let Some(dir) = ancestors(path).pop() else {
+            continue;
+        };
+        if inside_root(&dir) {
+            continue;
+        }
+        match override_dir_blocker(
+            &dir,
+            launch.read_write_grants,
+            user_home.as_deref(),
+            launch.workload_home,
+        ) {
+            Some(reason) => plan.unguarded_overrides.push((path.clone(), reason)),
+            None => push_unique(&mut override_dirs, dir),
+        }
+    }
     plan.dirs_to_create = dirs_to_create;
 
     let inside_hidden = |path: &Path| plan.hidden.iter().any(|h| strictly_inside(path, h));
@@ -217,9 +278,17 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
         .filter(|dir| is_agent_harbor_dir(dir) && !homes.iter().any(|h| same_path(h, dir)))
         .cloned()
         .collect();
+    plan.override_dirs = override_dirs;
     plan.guarded_ancestors = guarded;
     plan.read_only = read_only;
     plan.read_write = read_write;
+    plan.place_record = plan
+        .hidden_roots
+        .iter()
+        .find(|root| {
+            !plan.read_write.iter().any(|w| same_path(w, root) || strictly_inside(w, root))
+        })
+        .map(|root| root.join(PLACE_RECORD_FILE));
     plan
 }
 
@@ -252,6 +321,36 @@ pub fn whole_root_blocker(
     }
     if workload_home.is_some_and(|home| same_path(home, root)) {
         return Some("the root is the workload's home");
+    }
+    None
+}
+
+/// Why the directory `dir` of an override file cannot refuse new entries
+/// from the workload, or `None` when it can: a drive or share root, the
+/// user's home or a directory holding it, or a directory that is, holds or
+/// is inside the workload's home or a read-write grant (the workload must be
+/// able to create entries there).
+fn override_dir_blocker(
+    dir: &Path,
+    grants: &[PathBuf],
+    user_home: Option<&Path>,
+    workload_home: Option<&Path>,
+) -> Option<&'static str> {
+    let unc = is_unc(dir);
+    if components(dir).len() <= if unc { 2 } else { 1 } {
+        return Some("the directory is a drive or share root");
+    }
+    if user_home.is_some_and(|home| same_path(home, dir) || strictly_inside(home, dir)) {
+        return Some("the directory is the user's home or holds it");
+    }
+    let touches = |other: &Path| {
+        same_path(other, dir) || strictly_inside(other, dir) || strictly_inside(dir, other)
+    };
+    if workload_home.is_some_and(touches) {
+        return Some("the directory is, holds or is inside the workload's home");
+    }
+    if grants.iter().any(|grant| touches(grant)) {
+        return Some("the directory is, holds or is inside a read-write grant");
     }
     None
 }
@@ -346,6 +445,52 @@ fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
     if !out.iter().any(|p| same_path(p, &path)) {
         out.push(path);
     }
+}
+
+// The sandbox SID (SEC-699, SEC-761): one derivation for every holder of
+// Agent Harbor state that denies the sandbox.
+
+/// The identifier authority of the derived SIDs:
+/// `SECURITY_RESOURCE_MANAGER_AUTHORITY` (5-9), whose SIDs belong to no
+/// account and to no well-known group.
+const DERIVED_SID_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 9];
+
+/// A domain separator, so these SIDs never coincide with another derivation.
+const DERIVED_SID_CONTEXT: &[u8] = b"agent-harbor/windows-sandbox-sid/v1\0";
+
+/// The binary SID derived from `label`: `S-1-9-a-b-c-d`, the four
+/// sub-authorities the first 16 bytes of SHA-256 over the label.
+pub fn derived_sid(label: &str) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(DERIVED_SID_CONTEXT);
+    hasher.update(label.as_bytes());
+    let digest = hasher.finalize();
+    let mut sid = Vec::with_capacity(8 + 16);
+    sid.push(1); // revision
+    sid.push(4); // sub-authority count
+    sid.extend_from_slice(&DERIVED_SID_AUTHORITY);
+    sid.extend_from_slice(&digest[..16]);
+    sid
+}
+
+/// The SID every Windows sandbox token restricts to and every hidden path
+/// denies.
+pub fn hidden_sid() -> Vec<u8> {
+    derived_sid("hidden")
+}
+
+/// `sid` in the `S-1-…` string form, for messages.
+pub fn sid_string(sid: &[u8]) -> String {
+    if sid.len() < 8 {
+        return "S-?".to_string();
+    }
+    let authority = sid[2..8].iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+    let mut out = format!("S-{}-{authority}", sid[0]);
+    for chunk in sid[8..].chunks_exact(4) {
+        let value = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        out.push_str(&format!("-{value}"));
+    }
+    out
 }
 
 #[cfg(test)]

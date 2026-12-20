@@ -79,7 +79,24 @@ pub fn render_analytics_screen(
     let chunks = screen_chunks(inner, has_plugins);
 
     render_scope_tabs(frame, view_model, chunks[0], theme);
-    render_sections(frame, view_model.current_view(), chunks[2], theme);
+    if let Some(notice) = view_model.notice() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                notice,
+                Style::default().fg(theme.muted),
+            )))
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+            chunks[2],
+        );
+    } else {
+        render_sections(
+            frame,
+            view_model.current_view(),
+            view_model.reclaimable_known(),
+            chunks[2],
+            theme,
+        );
+    }
 
     // Experimental Plugin Framework (X7c): composite the plugin panel container
     // into its host-allocated `Rect` (VT-parsing the streamed ANSI frame into
@@ -136,7 +153,13 @@ fn render_scope_tabs(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_sections(frame: &mut Frame<'_>, view: &AnalyticsView, area: Rect, theme: &Theme) {
+fn render_sections(
+    frame: &mut Frame<'_>,
+    view: &AnalyticsView,
+    reclaimable_known: bool,
+    area: Rect,
+    theme: &Theme,
+) {
     let mut lines: Vec<Line> = Vec::new();
 
     // Prevented halts.
@@ -226,11 +249,18 @@ fn render_sections(frame: &mut Frame<'_>, view: &AnalyticsView, area: Rect, them
     ));
     lines.push(metric_line(
         "disk",
-        &format!(
-            "{} MB nominal · {} MB reclaimable",
-            view.snapshots.total_nominal_bytes / (1024 * 1024),
-            view.snapshots.total_reclaimable_bytes / (1024 * 1024)
-        ),
+        &if reclaimable_known {
+            format!(
+                "{} MB nominal · {} MB reclaimable",
+                view.snapshots.total_nominal_bytes / (1024 * 1024),
+                view.snapshots.total_reclaimable_bytes / (1024 * 1024)
+            )
+        } else {
+            format!(
+                "{} MB nominal · reclaimable unknown",
+                view.snapshots.total_nominal_bytes / (1024 * 1024)
+            )
+        },
         theme,
     ));
 

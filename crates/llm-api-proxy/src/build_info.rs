@@ -10,8 +10,11 @@
 //! the mechanism `ah --version` already reads (`crates/ah-cli/src/version.rs`).
 //! A build that sets neither reports the commit `unknown`: a plain
 //! `cargo build`, and the Nix packages, which by the operator's decision of
-//! 2026-11-04 embed no commit (every fleet build bumps the version instead;
+//! 2026-11-04 set neither (every fleet build bumps the version instead;
 //! `issues/2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart.org`).
+//! The `ah_build_info` series reads its own input, `AH_BUILD_SOURCE_REVISION`
+//! (`ah_domain_types::build_info_version`), which only the Nix dev outputs set;
+//! the packaged `llm-api-proxy` builds embed no commit there either.
 //! No git command runs at build time
 //! (the reason is in `crates/ah-cli/build.rs`): a commit or a checkout never
 //! forces a rebuild, and a dirty tree is never reported as its commit.

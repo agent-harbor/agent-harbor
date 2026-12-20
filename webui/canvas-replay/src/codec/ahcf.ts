@@ -595,7 +595,7 @@ function decodeKeyframeAt(
     grid.medLodRaster = res.raster;
     pos = res.nextOffset;
   } else {
-    grid.medLodRaster = undefined;
+    delete grid.medLodRaster;
   }
 
   return { grid, nextOffset: pos };

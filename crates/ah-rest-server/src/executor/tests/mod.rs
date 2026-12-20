@@ -8294,6 +8294,111 @@ async fn pty_stream_backlog_and_live_updates_are_recorded() -> anyhow::Result<()
     Ok(())
 }
 
+/// RA-M12 (Agent Session Supervision §3.3 rule 3): a runner's report that
+/// arrives on the task executor's own socket is stored through the daemon's
+/// heartbeat ledger, as on the aggregator's: the ledger the routes hold sees
+/// each beat (a handler that stored without it leaves the ledger empty, and
+/// this fails) and judges the runner alive. The obligation takes the first beat
+/// and the second (unchanged but for its send time) is held, unwritten. That
+/// the ledger holds an unchanged beat and writes a changed one is
+/// `session_supervision_runner_report_is_stored_from_the_attested_runner`
+/// (step 3c), which stores through the same `store_carried`.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn executor_socket_stores_a_runner_report_through_the_heartbeat_ledger() -> anyhow::Result<()>
+{
+    use ah_domain_types::session_supervision::{
+        RUNNER_REPORT_SCHEMA, RunnerContainmentState, RunnerReport, RunnerReportKind,
+    };
+    use ah_session_supervision::runner_beats::Judgement;
+    let mut log = ExecutorFailureLog::new("executor-socket-runner-report-ledger");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+    // An open obligation: a beat that names none is refused and forgotten.
+    ah_local_db::SessionObligationStore::for_database(&db, &TenantContext::default())
+        .admit_start(&supervised_settlement::managed_obligation(&session_id))
+        .await?;
+    let routes = RecorderRoutes::for_tests(
+        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(crate::task_socket::TaskSocketHub::new()),
+    );
+    let ledger = Arc::clone(&routes.runner_beats);
+    assert_eq!(
+        ledger.judge(
+            &session_id,
+            std::time::Instant::now() + Duration::from_secs(60)
+        ),
+        Judgement::Stale,
+        "the ledger starts with no beat of the session"
+    );
+    let (mut recorder, recorder_server, peer) = attested_test_pair();
+    let handler = tokio::spawn(handle_recorder_connection(
+        recorder_server,
+        peer,
+        routes,
+        PromptSubscriberRegistry::new(),
+        store,
+        Some(db.pool().clone()),
+        None,
+    ));
+    assert_eq!(
+        open_recorder_control(&mut recorder, &session_id).await?,
+        TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+        )
+    );
+    let beat = |sent_at_ms: u64| RunnerReport {
+        schema: RUNNER_REPORT_SCHEMA,
+        kind: RunnerReportKind::Heartbeat,
+        session_id: session_id.clone(),
+        execution_epoch: Some(0),
+        runner_pid: 4242,
+        host_boot_id: "boot-fixture".to_string(),
+        sent_at_ms,
+        containment: RunnerContainmentState {
+            populated: Some(true),
+            oom_kill: Some(0),
+            ..RunnerContainmentState::default()
+        },
+        end: None,
+    };
+    for sent_at_ms in [1, 5001] {
+        let report = beat(sent_at_ms);
+        TaskManagerMessage::SessionEventSeq(
+            ah_core::task_manager_wire::SessionEventSeqPayload::runner_report_carrier(
+                &report.to_json()?,
+                sent_at_ms,
+            ),
+        )
+        .write_to(&mut recorder)
+        .await?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut judged = Judgement::Unknown;
+    while std::time::Instant::now() < deadline {
+        judged = ledger.judge(&session_id, std::time::Instant::now());
+        if judged == Judgement::Alive {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let _ = writeln!(log.file, "judgement after two beats: {judged:?}");
+    assert_eq!(
+        judged,
+        Judgement::Alive,
+        "the executor's handler did not store the runner's beats through the ledger"
+    );
+    assert_eq!(
+        ledger.unwritten(std::time::Instant::now()).len(),
+        1,
+        "the second beat differs only in its send time: held in memory, unwritten"
+    );
+    recorder.shutdown().await?;
+    let _ = timeout(Duration::from_secs(5), handler).await;
+    Ok(())
+}
+
 /// A claim made the way every listener makes one, for this (unsandboxed)
 /// test process.
 fn test_claim(

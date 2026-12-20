@@ -62,6 +62,10 @@ export interface SceneRenderFrame {
   readonly clusters?: readonly ClusterHalo[];
   readonly edges?: readonly SpawnEdge[];
   readonly timeRings?: readonly TimeRingContour[];
+  /** Optional spotlight dimming multiplier in `[0, 1]` applied to non-focused panes. */
+  readonly spotlightDim?: number;
+  /** Optional focused session ID spared from spotlight dimming. */
+  readonly focusedSessionId?: string | null;
 }
 
 export type RendererBackend = 'webgl2' | 'canvas2d';
@@ -71,6 +75,8 @@ export interface SceneRenderer {
   resize(width: number, height: number, dpr: number): void;
   render(frame: SceneRenderFrame): void;
   flush?(): void;
+  /** Read back top-down RGBA framebuffer bytes (`width * height * 4`) when supported. */
+  readRgbaPixels?(): Uint8Array | null;
   dispose(): void;
 }
 
@@ -191,9 +197,16 @@ export class Canvas2DRenderer implements SceneRenderer {
     }
 
     // 4. Draw visible panes according to LOD tier & deterministic lifecycle transform
+    const spotlightDim = frame.spotlightDim ?? 1;
+    const focusedSessionId = frame.focusedSessionId ?? null;
     for (const item of frame.visiblePanes) {
       if (!item.lifecycle.visible || item.lifecycle.opacity <= 0.001) continue;
-      this.drawPane(ctx, item, frame.videoTimeS, camera.zoom);
+      const dimMul =
+        focusedSessionId !== null && item.session.session_id !== focusedSessionId
+          ? spotlightDim
+          : 1;
+      if (dimMul <= 0.001) continue;
+      this.drawPane(ctx, item, frame.videoTimeS, camera.zoom, dimMul);
     }
 
     ctx.restore();
@@ -201,6 +214,20 @@ export class Canvas2DRenderer implements SceneRenderer {
 
   flush(): void {
     // Canvas2D draws synchronously; nothing to flush.
+  }
+
+  readRgbaPixels(): Uint8Array | null {
+    const w = this.canvas ? this.canvas.width : Math.floor(this.width * this.dpr);
+    const h = this.canvas ? this.canvas.height : Math.floor(this.height * this.dpr);
+    if (w <= 0 || h <= 0 || typeof this.ctx.getImageData !== 'function') {
+      return null;
+    }
+    const imageData = this.ctx.getImageData(0, 0, w, h);
+    return new Uint8Array(
+      imageData.data.buffer,
+      imageData.data.byteOffset,
+      imageData.data.byteLength,
+    );
   }
 
   dispose(): void {
@@ -362,13 +389,14 @@ export class Canvas2DRenderer implements SceneRenderer {
     item: RenderPaneItem,
     videoTimeS: number,
     zoom: number,
+    spotlightMul = 1,
   ): void {
     const { rect, lifecycle, lod } = item;
     const centerX = rect.x + rect.width / 2;
     const centerY = rect.y + rect.height / 2;
 
     ctx.save();
-    ctx.globalAlpha = lifecycle.opacity;
+    ctx.globalAlpha = lifecycle.opacity * spotlightMul;
     if (lifecycle.scale !== 1) {
       ctx.translate(centerX, centerY);
       ctx.scale(lifecycle.scale, lifecycle.scale);

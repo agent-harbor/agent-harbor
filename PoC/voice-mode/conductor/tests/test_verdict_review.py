@@ -187,6 +187,16 @@ def test_undo_after_ten_seconds_changes_nothing():
     assert ledger.state(1) == "discarded"
 
 
+def test_change_leaves_the_verdict_to_the_callers_amendment():
+    """A correction is answered by amending the verdict (amended()); the answer itself sends
+    nothing, opens no undo window, and leaves the verdict under review."""
+    ledger = VerdictLedger(Clock())
+    ledger.written(1, VERDICT, delegated=False)
+    assert ledger.answer(1, "change") == []
+    assert ledger.state(1) == "to_confirm" and ledger.text(1) == VERDICT
+    assert ledger.answer(1, "undo") == []  # nothing to take back
+
+
 def test_later_leaves_it_to_confirm_and_says_so():
     ledger = VerdictLedger(Clock())
     ledger.written(2, VERDICT, delegated=False)

@@ -284,7 +284,7 @@ pub enum SessionViewerMouseAction {
     /// Click on the runway segment: open the account popup (SVSB-AREQ7).
     OpenAccountPopup,
     /// Click on the halts indicator: open the halts popup (SVSB-AREQ19),
-    /// whose `Open analytics` row emits the Session Analytics deep-link.
+    /// whose `Open analytics` row opens the host's Session Analytics view.
     OpenHaltsPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
@@ -2129,8 +2129,11 @@ impl SessionViewerViewModel {
         .with_halts_leaves(self.halts_leaves.clone())
     }
 
-    /// Emit a deep-link into the Analytics session view: the halts popup's
-    /// `Open analytics` (SVSB-AREQ19).
+    /// Emit a deep-link into the Analytics session view, for a host that
+    /// draws that view elsewhere (the dashboard's
+    /// `ViewModel::activate_analytics_deeplink`). The recorder and the viewers
+    /// draw their own instead (`specs/Session-Viewer-Status-Bar.md` § "Open
+    /// analytics in the recorder and the viewers").
     pub fn activate_analytics_deeplink(&mut self) {
         self.pending_nav = Some(SessionViewerNavIntent::OpenAnalyticsForSession {
             session_id: self.session_id.clone(),

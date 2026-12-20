@@ -482,6 +482,7 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
+        canvas_replay: Default::default(),
     };
 
     ah_rest_server::recording_summaries::start(&state);

@@ -21,11 +21,12 @@
 //! What a request must carry, in this order (each refusal is audited as
 //! `handoff_view_refused` with its reason):
 //!
-//! 1. **A `Host` this daemon answers to** ([`host_is_allowed`]): an IP literal,
-//!    `localhost`, the host of the configured public base URL or canonical
-//!    origin, or one listed in `AH_DAEMON_ALLOWED_HOSTS`. A DNS-rebinding
-//!    page names its own host and is refused (`421`), as the view itself
-//!    refuses a foreign `Host`.
+//! 1. **A `Host` this daemon answers to** ([`host_is_allowed`]): the
+//!    allow-list every listener of the server applies
+//!    ([`crate::host_guard::host_allow_list`]: IP literals, `localhost`,
+//!    configured names, `AH_DAEMON_ALLOWED_HOSTS`, this machine's name over
+//!    its own TLS). A DNS-rebinding page names its own host and is refused
+//!    (`421`), as the view itself refuses a foreign `Host`.
 //! 2. **No foreign `Origin`**: when present it must be this `Host`'s origin
 //!    (`http` or `https`); the WebSocket must present one (`403`). This is the
 //!    cross-site WebSocket hijacking defence the view applies to its own
@@ -160,8 +161,8 @@ fn refuse(refusal: Refusal, id: &str) -> Response {
 /// Whether `authority` (a `Host` header) names this daemon (module docs).
 /// IP literals are always accepted: DNS rebinding needs a name the attacker
 /// controls, and a page served under an IP literal is of that origin.
-pub fn host_is_allowed(state: &AppState, authority: &str) -> bool {
-    crate::host_guard::HostAllowList::from_config(&state.config).allows(authority)
+pub fn host_is_allowed(state: &AppState, authority: &str, over_tls: bool) -> bool {
+    crate::host_guard::host_allow_list(&state.config).allows(authority, over_tls)
 }
 
 /// Whether `origin` is `authority`'s own origin, over either scheme (the
@@ -178,7 +179,8 @@ fn check_host<'a>(state: &AppState, headers: &'a HeaderMap) -> Result<&'a str, R
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .ok_or(Refusal::Host)?;
-    if !host_is_allowed(state, host) {
+    let over_tls = headers.contains_key(crate::tls_serve::TLS_MARKER_HEADER);
+    if !host_is_allowed(state, host, over_tls) {
         return Err(Refusal::Host);
     }
     Ok(host)

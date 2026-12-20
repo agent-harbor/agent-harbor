@@ -1,0 +1,44 @@
+#+TITLE: PUT extensions/defaults at team scope without an active team writes a team fragment no request reads
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-20
+  :observed_in: agents @ 030943a2fa
+  :area: crates/ah-rest-server/src/handlers/extensions_defaults.rs
+  :spec: specs/Configuration.md § Database layers (Team layer)
+  :END:
+
+* Observed
+
+  =resolve_scope= maps =scope=team= to =FragmentScope::Team= with the
+  caller's active team as the scope key, falling back to the empty string
+  when the request carries no team context
+  (=team_ctx.team().map(...).unwrap_or_default()=,
+  =crates/ah-rest-server/src/handlers/extensions_defaults.rs:99-102=). The
+  =PUT= then writes the =extensions= fragment at team scope with key =""=
+  and answers success.
+
+* Expected
+
+  =specs/Configuration.md= § Database layers: the team layer holds "values
+  for the caller's *active team*, selected by the request's team context".
+  A request with no active team has no team layer, so no request ever reads
+  a team fragment keyed =""=: the administrator's change is accepted and
+  then has no effect. The workspace and repository scopes already refuse a
+  missing selector with =400= (=scope=workspace requires workspaceId=,
+  =scope=repo requires repoId=, same function).
+
+* Suggested direction
+
+  Refuse =scope=team= without an active team with =400= (for example
+  =scope=team requires an active team=), the same way as the other two
+  scopes. Regression test: a =PUT= at team scope with no team context is
+  refused and writes no fragment; with a team context it writes the
+  fragment keyed by that team.
+
+* Related
+
+  - =issues/2026-10-12-ah-extras-options-scope-workspace-writes-an-unkeyed-fragment-to-state-db.org=:
+    the CLI's =ah extensions options --scope team|workspace|repo= writes the
+    same kind of unkeyed fragment.

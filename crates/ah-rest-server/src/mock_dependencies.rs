@@ -330,6 +330,7 @@ impl MockServerDependencies {
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
+            canvas_replay: Arc::new(crate::handlers::canvas_replay::CanvasReplayStore::new()),
             credentials,
             session_store: session_store.clone(),
             background_session_store: Arc::clone(&session_store),
@@ -2585,6 +2586,7 @@ impl RealAgentDependencies {
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
+            canvas_replay: Arc::new(crate::handlers::canvas_replay::CanvasReplayStore::new()),
             credentials: Some(Arc::new(
                 crate::credentials_provider::InMemoryCredentialsProvider::new(),
             )),

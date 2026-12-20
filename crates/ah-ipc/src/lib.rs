@@ -57,7 +57,7 @@ impl IpcListener {
         #[cfg(windows)]
         {
             let pipe_name = to_pipe_name(path);
-            let pending = ServerOptions::new().first_pipe_instance(true).create(&pipe_name)?;
+            let pending = create_pipe_instance(&pipe_name, true)?;
             Ok(Self { pipe_name, pending })
         }
     }
@@ -119,7 +119,7 @@ impl IpcListener {
         #[cfg(windows)]
         {
             self.pending.connect().await?;
-            let next = ServerOptions::new().create(&self.pipe_name)?;
+            let next = create_pipe_instance(&self.pipe_name, false)?;
             let connected = std::mem::replace(&mut self.pending, next);
             Ok((Box::new(connected), PeerProcess::unknown()))
         }
@@ -429,5 +429,140 @@ mod owner_only_bind_tests {
             bad.is_empty(),
             "directories created during the binds got the wrong mode (expected {expected:o}): {bad:?}"
         );
+    }
+}
+
+/// One instance of the named pipe `name`, with an explicit descriptor that
+/// grants SYSTEM and the user running this process all access
+/// ([`UserAndSystemDescriptor`]), so the pipe's permissions never come from this process's default
+/// DACL, which a sandboxing launcher or the daemon may narrow
+/// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.3.1). Processes of
+/// the same user, sandboxed ones included, connect as before.
+#[cfg(windows)]
+fn create_pipe_instance(
+    name: &str,
+    first: bool,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let security = UserAndSystemDescriptor::new()?;
+    let mut attributes = security.attributes();
+    // SAFETY: `attributes` points at a valid descriptor that outlives the call.
+    unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .create_with_security_attributes_raw(
+                name,
+                (&raw mut attributes).cast::<std::ffi::c_void>(),
+            )
+    }
+}
+
+/// A self-relative security descriptor owned by the user running this
+/// process and granting that user and SYSTEM all access
+/// (`O:<user>D:P(A;;GA;;;SY)(A;;GA;;;<user>)`), freed on drop: the explicit
+/// descriptor of a named pipe (or other object) the same user's processes,
+/// sandboxed ones included, must open, so its permissions never come from
+/// the creating process's default DACL, which a sandboxing launcher or the
+/// daemon narrows (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
+/// § 5.3.1). The user is named, not the owner, so it holds when this process
+/// runs elevated (whose default owner is Administrators).
+#[cfg(windows)]
+pub struct UserAndSystemDescriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl UserAndSystemDescriptor {
+    /// The descriptor for the user running this process.
+    pub fn new() -> io::Result<Self> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let user = current_user_sid_string()?;
+        let sddl: Vec<u16> = format!("O:{user}D:P(A;;GA;;;SY)(A;;GA;;;{user})")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; the descriptor is freed on drop.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(descriptor))
+    }
+
+    /// `SECURITY_ATTRIBUTES` naming this descriptor (not inheritable); valid
+    /// while `self` lives.
+    pub fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+/// The string form (`S-1-…`) of the SID of the user running this process.
+#[cfg(windows)]
+fn current_user_sid_string() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle of this process; `token` is closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut needed = 0_u32;
+    // SAFETY: the documented size probe (null buffer, zero length).
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    // `u64` units keep the buffer aligned for `TOKEN_USER`.
+    let mut buffer = vec![0_u64; (needed as usize).div_ceil(8).max(1)];
+    // SAFETY: the buffer holds at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    // SAFETY: a handle this function opened.
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the buffer holds an aligned `TOKEN_USER` whose SID points into
+    // it; `text` is allocated by the system and freed below.
+    if unsafe {
+        ConvertSidToStringSidW((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `text` is a NUL-terminated string the system allocated.
+    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+    // SAFETY: `len` UTF-16 units precede the NUL.
+    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) });
+    // SAFETY: allocated by `ConvertSidToStringSidW`.
+    unsafe { LocalFree(text.cast()) };
+    sid.map_err(|_| io::Error::other("the user SID is not UTF-16 text"))
+}
+
+#[cfg(windows)]
+impl Drop for UserAndSystemDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor was allocated by
+        // `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
     }
 }
