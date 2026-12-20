@@ -676,6 +676,8 @@ digest, credential, device id or capture session id is exported.
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
 
+<a id="every-account-on-every-series"></a>
+
 Every account the proxy's vault holds is on every per-account family (the
 families with an `account` label) from the first scrape after it is added
 until it is removed, used or not: a count or a state reads its idle value
@@ -688,7 +690,7 @@ name an event (`account_bindings_total`, `account_health_cause`,
 `account_refused_since_timestamp_seconds` and the `account_refusal_*`
 families) has a series per event. A query that sums, counts
 or computes on a reading drops the NaN first (`>= 0`); a comparison drops it
-on its own.
+on its own. _(Operator, 2026-12-19; q-20261219T124356-87ec84.)_
 
 `account_live_sessions{agent,account}` counts the open capture sessions bound
 to the account that are live load (Credentials-Management.md `MAS-AREQ10`):

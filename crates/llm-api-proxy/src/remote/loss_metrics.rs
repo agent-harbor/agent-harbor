@@ -83,20 +83,19 @@
 //!
 //! # Cardinality (LOSS-INV3)
 //!
-//! Every account served has its `weekly` and `rolling_5h` account-windows
-//! declared, read or not (OBS-AREQ22). Seeding all seven series of an
-//! account-window (`expired`, `claimed`, five outcomes) needs 560 series for
-//! 40 accounts, within the 1000 of
-//! [LOSS-INV3](../../../../specs/Loss-Metrics.md#loss-invs), which holds all
-//! seven levels for up to 71 account-windows. Past that, the seeds are added
-//! in priority order, a whole level at a time, while the total stays within
-//! [`MAX_SERIES`]; `claimed`, which no production source can produce yet, is
-//! the first left to be born on its first occurrence. The account-windows
-//! first declared in one scrape are granted the same number of levels, and keep
-//! them for the life of the process (a level is never taken back, so a series
-//! never flips off); account-windows that appear later are granted what the
-//! bound still allows, which can be fewer. Seeding never takes the total past
-//! the bound, and a warning is logged when real series do.
+//! Every account served has its `weekly` and `rolling_5h` account-windows declared, read or not
+//! (Remote-LLM-Proxy.md#every-account-on-every-series). Seeding all seven series of an
+//! account-window (`expired`, `claimed`, five outcomes) needs 560 series for 40 accounts, within
+//! the 1000 of [LOSS-INV3](../../../../specs/Loss-Metrics.md#loss-invs), which holds all seven
+//! levels for up to 142 account-windows (71 accounts with both windows). Past that, the seeds are
+//! added in priority order, a whole level at a time, while the total stays within
+//! [`MAX_SERIES`]; `claimed`, which no production source can produce yet, is the first left to be
+//! born on its first occurrence. A series the bound leaves unseeded is born at its first event,
+//! and `increase()` does not count that first event (it has no earlier sample to rise from). The
+//! account-windows first declared in one scrape are granted the same number of levels, and keep
+//! them for the life of the process (a level is never taken back, so a series never flips off);
+//! account-windows that appear later are granted what the bound still allows, which can be fewer.
+//! Seeding never takes the total past the bound, and a warning is logged when real series do.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -620,7 +619,7 @@ fn account_windows(
 /// The account-windows declared at 0 (LOSS-AREQ7): every account-wide window
 /// read of `accounts`, and the `weekly` and `rolling_5h` windows of every
 /// account, read or not, so an account is on both families from the moment
-/// it is served (OBS-AREQ22).
+/// it is served (Remote-LLM-Proxy.md#every-account-on-every-series).
 fn declared_windows(accounts: &[AccountStatus]) -> BTreeSet<AccountWindow> {
     account_windows(accounts)
         .map(|(.., window)| window)
@@ -712,8 +711,9 @@ fn render_refresh(text: &mut PrometheusText, loss: &LossStatus) {
 /// instead); `>= 0` drops an unspent share that is NaN (no reading yet) and
 /// `hours > 0` an unknown reset, so an account without a reading contributes
 /// nothing (LOSS-INV1) and never turns the sum into NaN. The recording
-/// rule `ah:unspent_at_risk_ratio:24h` and its alert live in infra (LSM6);
-/// the exporter takes no `N`.
+/// rule `ah:unspent_at_risk_ratio:24h` lives in infra (LSM6), with the same
+/// `>= 0` filter; it records only, with no alert (LD-2). The exporter takes
+/// no `N`.
 pub const AT_RISK_PROMQL_24H: &str = "sum by (window) ((ah_llm_proxy_account_unspent_ratio >= 0) \
 and on (agent, account, window) \
 ((ah_llm_proxy_account_hours_to_reset > 0) <= 24))";
@@ -726,8 +726,8 @@ const MS_PER_HOUR: f64 = 3_600_000.0;
 /// - `unspent_ratio` is `1 - utilization` of the account-wide window's latest
 ///   reading, floored at 0 for a window that was exceeded. A window with no
 ///   reading is **NaN** (LOSS-INV1: nothing is invented), so the account is
-///   still on the series (OBS-AREQ22). It is a share of the window, never
-///   tokens or money (LOSS-INV4).
+///   still on the series (Remote-LLM-Proxy.md#every-account-on-every-series).
+///   It is a share of the window, never tokens or money (LOSS-INV4).
 /// - `hours_to_reset` counts down from the window's reset timestamp to
 ///   `now_ms` (the scrape's clock, injectable through
 ///   `RemoteStatus::generated_at_ms`) and is 0 once the reset has passed; NaN
@@ -740,9 +740,9 @@ const MS_PER_HOUR: f64 = 3_600_000.0;
 /// counters, whose detector reads the account-wide window only. Labels are
 /// `agent`, `account`, `window` (LOSS-INV3), four series per account.
 pub fn render_at_risk(text: &mut PrometheusText, accounts: &[AccountStatus], now_ms: i64) {
-    // Every account of the status has both classes (OBS-AREQ22): the latest
-    // reading of its account-wide window of that class, or `None` while it
-    // has none, which is written NaN.
+    // Every account of the status has both classes
+    // (Remote-LLM-Proxy.md#every-account-on-every-series): the latest reading of its account-wide
+    // window of that class, or `None` while it has none, which is written NaN.
     let windows = || {
         accounts.iter().flat_map(|account| {
             AT_RISK_CLASSES.into_iter().map(move |class| {

@@ -559,13 +559,12 @@ fn live_load_rows(
 }
 
 /// The account-wide windows every account carries on the window gauges,
-/// read or not (OBS-AREQ22).
+/// read or not (Remote-LLM-Proxy.md#every-account-on-every-series).
 const READING_WINDOW_KINDS: [&str; 2] = ["weekly", "rolling_5h"];
 
 /// Add a row at 0 sessions for every served account with no live session
-/// (OBS-AREQ22), keeping agent and account order. A served account's row is
-/// under its own agent; a session of another agent bound to it keeps its own
-/// row.
+/// (Remote-LLM-Proxy.md#every-account-on-every-series), keeping agent and account order. A served
+/// account's row is under its own agent; a session of another agent bound to it keeps its own row.
 fn seed_live_load(rows: &mut Vec<LiveLoad>, served: &[(ah_domain_types::AgentSoftware, String)]) {
     let present: std::collections::BTreeSet<(String, String)> =
         rows.iter().map(|row| (row.agent.clone(), row.account.clone())).collect();
@@ -600,8 +599,8 @@ impl RemoteStatus {
         };
 
         // Every account the vault holds, from the moment it is added
-        // (OBS-AREQ22): each has a status and a live-load row, at 0 while
-        // idle, so every per-account series names it.
+        // (Remote-LLM-Proxy.md#every-account-on-every-series): each has a status and a live-load
+        // row, at 0 while idle, so every per-account series names it.
         let served = accounts.source.served_accounts().await;
         let live = accounts.sessions.live_bindings(now);
         let mut live_load = live_load_rows(&live, &accounts.sessions.live_idle_bindings(now));
@@ -1575,8 +1574,8 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         labels
     };
     // Every account carries its account-wide weekly and 5-hour windows
-    // (OBS-AREQ22): the latest reading, or NaN while it has none. Windows of
-    // other kinds and scoped windows exist once read.
+    // (Remote-LLM-Proxy.md#every-account-on-every-series): the latest reading, or NaN while it has
+    // none. Windows of other kinds and scoped windows exist once read.
     let windows = || {
         status.accounts.iter().flat_map(|account| {
             let missing = READING_WINDOW_KINDS

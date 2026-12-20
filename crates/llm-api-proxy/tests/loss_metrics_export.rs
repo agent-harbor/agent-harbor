@@ -615,8 +615,8 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
     }
     let found = gauges(&text);
     // LOSS-T-7: the gauge is one minus the reading, and NaN without a
-    // reading (LOSS-INV1: no value is invented; OBS-AREQ22: the account is
-    // still on the series).
+    // reading (LOSS-INV1: no value is invented;
+    // Remote-LLM-Proxy.md#every-account-on-every-series: the account is still on the series).
     near(
         gauge(&found, UNSPENT, "acct-05", "weekly"),
         0.75,
@@ -1460,9 +1460,9 @@ async fn test_zero_born_series_stay_within_the_series_bound() {
     assert_eq!(expired, 150);
 }
 
-/// An account served and never read (no window in the status) is on both
-/// loss families from the first scrape, at 0, for its weekly and 5-hour
-/// windows (OBS-AREQ22), beside the read accounts of the fleet.
+/// An account served and never read (no window in the status) is on both loss families from the
+/// first scrape, at 0, for its weekly and 5-hour windows
+/// (Remote-LLM-Proxy.md#every-account-on-every-series), beside the read accounts of the fleet.
 #[tokio::test]
 async fn test_an_account_with_no_window_read_is_on_both_loss_families() {
     let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
