@@ -27,7 +27,7 @@
   | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
   | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | completed |
   | H7 | =gpu-server-002= | =overload-resume@anti-halting-mgr= | =~/ah/overload-resume/agent-harbor= | completed |
-  | H8-H9 | =gpu-server-002= | =hd-defaults@anti-halting-mgr= | =~/ah/hd-defaults/agent-harbor= | completed |
+  | H8-H9 | | | | completed |
 
 * Milestones
 
