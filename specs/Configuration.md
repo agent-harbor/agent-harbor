@@ -2586,7 +2586,7 @@ the operator asked for the hide delay and the summary knob and accepted
 
 ☐ Proposed: the answering timeline adds three keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline).
-☐ PROPOSED (not yet approved): the two keys below the timeline's, `notification-hold` (the urgency-scaled
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the two keys below the timeline's, `notification-hold` (the urgency-scaled
 hold) and `situation-limit` (the soft `situation` limit of 1200, an ordinary workspace
 configuration value), and how `situation-limit` is resolved.
 

@@ -3592,8 +3592,8 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   the consent boundary or the held rule did not carry out, records none.
   The record goes with the item: a session's next wait is a new item, with
   none.
-- `enhancement` (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending:
-  when it is present (the operator's rework of 2026-12-18);
+- `enhancement` (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ When it is present:
+  _Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_;
   [Manager-Agent.md → Enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented)):
   the Manager's enhancement of the question, present once a Manager fork started to
   enhance it before presenting it, with the fields `state` (`studying`, `refining` or

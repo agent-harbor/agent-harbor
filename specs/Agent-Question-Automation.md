@@ -576,8 +576,8 @@ above is held while the Manager prepares what it will present, for at most
 `manager.notification-hold` at `normal` effective priority; the holds of the other
 levels scale from it, and an `urgent` item is notified at once. The timeline's times
 still count from entry. _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the
-urgency-scaled hold. What ends the hold and the key's name: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending (the
-operator's rework of 2026-12-18): when the Manager enhances.
+urgency-scaled hold. What ends the hold and the key's name: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ When the Manager enhances:
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)._
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved

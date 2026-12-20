@@ -1398,7 +1398,7 @@ takes one action:
 | Both                                                                    | the draft step, then the answer step                                                                   | the draft step writes the proposal and may reframe or pass on; the answer step follows, and a pass-on at the draft step does not end it                 |
 | Neither                                                                 | —                                                                                                      | the Manager is not spawned; the item is the sub-agent's own                                                                                             |
 
-☐ Pending (the operator's rework of 2026-12-18). Under FM-AREQ59 the fork
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)._ Under FM-AREQ59 the fork
 [enhances](#enhancing-a-question-before-it-is-presented) a question before it presents
 it to the operator, and only then: before a proposal, a reframe or a pass-on, never
 before an answer it delivers. It may ask the asker to refine the question first, and the
@@ -1491,7 +1491,7 @@ syntax: [CLI/manager.md → ah manager ask](CLI/manager.md#ah-manager-ask).
 Origin: operator, 2026-12-17, the mgr-ask request; reworked by the operator 2026-12-18.
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the enhancement itself, the
 decision bundle, the urgency-scaled hold, the indicator and answering at any time.
-☐ Pending: that the Manager, not a separate Secretary, does it, and only before it
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: that the Manager, not a separate Secretary, does it, and only before it
 presents a question (FM-AREQ59).
 
 Before the Manager presents a question to the operator, it **enhances** it: it studies
@@ -1525,9 +1525,9 @@ limit is no different than any other workspace configuration value. It should be
 handled through the existing means for configuring the workspace." (2026-12-18). Design:
 [Enhancing a question before it is presented](#enhancing-a-question-before-it-is-presented).
 
-### FM-AREQ59: The Manager enhances a question only when it presents it, and auto-drafting presents every question enhanced with a proposed answer `[status:proposed]`
+### FM-AREQ59: The Manager enhances a question only when it presents it, and auto-drafting presents every question enhanced with a proposed answer `[status:approved]`
 
-Origin: operator, 2026-12-17 and 2026-12-18, the mgr-ask request. ☐ Pending: this text,
+Origin: operator, 2026-12-17 and 2026-12-18, the mgr-ask request. _Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: this text,
 written from the operator's rework of 2026-12-18.
 
 The enhancement is a step of the Manager's own evaluation, not a separate agent or
@@ -4191,8 +4191,8 @@ stay with `ah agent notifications`.
 _Serves: `FM-AREQ58`, `FM-AREQ59`._ Not built. _Approved 2026-12-17 by ZK (manager ask and
 the Secretary)_: what one enhancement does, the negotiation with the asker, the decision
 bundle, the urgency-scaled hold, the indicator, opening and answering an item at any
-time. What ends the hold and the names below: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending (the operator's rework of
-2026-12-18): when the Manager enhances.
+time. What ends the hold and the names below: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ When the Manager enhances:
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)._
 
 **A step of the Manager's evaluation.** Before the Manager presents a question to the
 operator, it **enhances** it: it makes the question well-formed and attaches a
@@ -4277,7 +4277,7 @@ the three layouts at one width: the question asks the operator to choose between
   ([Inbox-Prioritization.md → Order](Inbox-Prioritization.md#order), rule 1;
   `effectivePriority` on the item). `manager.notification-hold` (default `15m`; the
   name: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._) sets the `normal` hold, and the others scale from it
-  (☐ PROPOSED (not yet approved): the `high` hold as a third of it and the `low` hold as twice it):
+  (_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the `high` hold as a third of it and the `low` hold as twice it):
 
   | Effective priority | Hold                                   | With the default |
   | ------------------ | -------------------------------------- | ---------------- |
