@@ -16,7 +16,7 @@
 //! events on its own initiative (spec §"Messages": `plan.decided`,
 //! `intent.captured`); an event carries `kind` and no `outcome`. The
 //! client keeps the events it reads while waiting for a response, for
-//! [`ProviderClient::next_event`].
+//! [`ProviderClient::next_event`], up to [`MAX_PENDING_EVENTS`].
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -25,6 +25,13 @@ use crate::cbor::{self, Value};
 use crate::error::{Refusal, RefusalReason};
 use crate::model::{self, Digest32, MAX_FRAME_BYTES, Plan};
 use crate::vocab::{Family, OpStatus};
+
+/// The most events the client keeps unread. A host that sends more while
+/// a response is outstanding, or before the provider takes them, gets
+/// [`ClientError::EventBacklog`] instead of an unbounded buffer. The spec
+/// sends events to the current attachment only and never queues them, so
+/// a conforming host sends a handful per request.
+pub const MAX_PENDING_EVENTS: usize = 1024;
 
 /// The `protocol` value of `hello`.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -406,6 +413,8 @@ pub enum ClientError {
     Protocol(#[from] Refusal),
     #[error("the host closed the connection without a response")]
     Closed,
+    #[error("the host sent more than {limit} events that were not taken")]
+    EventBacklog { limit: usize },
 }
 
 /// A connection to `provider.sock`. One response frame per request frame,
@@ -441,6 +450,11 @@ impl<S: Read + Write> ProviderClient<S> {
         loop {
             let bytes = read_frame(&mut self.stream)?.ok_or(ClientError::Closed)?;
             if is_event(&model::decode_record(&bytes)?) {
+                if self.events.len() >= MAX_PENDING_EVENTS {
+                    return Err(ClientError::EventBacklog {
+                        limit: MAX_PENDING_EVENTS,
+                    });
+                }
                 self.events.push_back(decode_event(&bytes)?);
                 continue;
             }

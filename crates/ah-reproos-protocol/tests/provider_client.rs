@@ -395,6 +395,71 @@ fn test_reproos_client_keeps_host_events_and_reads_typed_result_keys() {
     host.join().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn test_reproos_client_caps_the_events_it_keeps() {
+    use ah_reproos_protocol::client::{ClientError, MAX_PENDING_EVENTS};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let mut log = TestLog::new("test_reproos_client_caps_the_events_it_keeps");
+    let event = frame(&cbor::encode(&Value::text_map([
+        ("kind", Value::text("intent.captured")),
+        ("intent", Value::Bytes(vec![9u8; 32])),
+        ("text", Value::text("again")),
+    ])))
+    .unwrap();
+    let pid = plan_id(&sample_plan());
+
+    // Exactly the cap while one request is outstanding: every event is kept.
+    let (client_end, mut host_end) = UnixStream::pair().unwrap();
+    let full = event.clone();
+    let host = std::thread::spawn(move || {
+        let _ = read_frame(&mut host_end).unwrap().expect("a request");
+        for _ in 0..MAX_PENDING_EVENTS {
+            host_end.write_all(&full).unwrap();
+        }
+        let answer = ok(vec![("results", Value::Array(vec![]))], 3);
+        host_end.write_all(&frame(&answer).unwrap()).unwrap();
+    });
+    let mut client = ProviderClient::from_stream(client_end);
+    client
+        .call(&ProviderRequest::Execute {
+            plan_id: pid,
+            approval: None,
+        })
+        .unwrap();
+    assert_eq!(client.take_events().len(), MAX_PENDING_EVENTS);
+    host.join().unwrap();
+
+    // One more: the call fails instead of buffering without bound.
+    let (client_end, mut host_end) = UnixStream::pair().unwrap();
+    let host = std::thread::spawn(move || {
+        let _ = read_frame(&mut host_end).unwrap().expect("a request");
+        for _ in 0..=MAX_PENDING_EVENTS {
+            if host_end.write_all(&event).is_err() {
+                return;
+            }
+        }
+    });
+    let mut client = ProviderClient::from_stream(client_end);
+    let err = client
+        .call(&ProviderRequest::Execute {
+            plan_id: pid,
+            approval: None,
+        })
+        .unwrap_err();
+    log.line(format!("overflow {err}"));
+    assert!(matches!(
+        err,
+        ClientError::EventBacklog {
+            limit: MAX_PENDING_EVENTS
+        }
+    ));
+    drop(client);
+    host.join().unwrap();
+}
+
 #[test]
 fn test_reproos_client_decodes_events_and_refuses_bad_ones() {
     use ah_reproos_protocol::client::{HostEvent, decode_event};
