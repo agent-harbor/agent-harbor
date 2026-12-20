@@ -1,0 +1,48 @@
+#+TITLE: The dashboard's Analytics screen is built from an empty store
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor =agents= @ 4e792f5b6a (code read)
+  :area: =crates/ah-tui/src/dashboard_loop.rs= (the =Ctrl+G= handler and =maybe_open_analytics_on_start=)
+  :owner: [[file:../specs/TUI-PRD.md][TUI-PRD.md]] (Analytics Button), [[file:../specs/Session-Analytics.md][Session-Analytics.md]]
+  :related: [[file:../milestones/Session-Analytics.milestones.org][Session-Analytics.milestones.org]] M5 (=snapshot_tui_analytics_screen=, =e2e_tui_analytics_screen_from_dashboard=)
+  :severity: medium (the screen opens and every number on it is zero)
+  :END:
+
+* Observed
+
+  Both ways the dashboard opens its Analytics screen build the view model
+  from an empty store, with no session or project scope:
+  =AnalyticsViewModel::from_rollup(&ah_analytics::AnalyticsStore::new(), None, None, SnapshotFootprintInput::default())=.
+  The first is the =Ctrl+G= handler (=dashboard_loop.rs=, the key branch
+  after the analytics-open check). The second is
+  =maybe_open_analytics_on_start= (=AH_TUI_OPEN_ANALYTICS_ON_START=). Neither
+  asks the daemon's =GET /api/v1/analytics=, which serves the rollup. So
+  the screen shows only the Global tab, and every counter on it is zero.
+
+  M5 marks the screen delivered. Its snapshot tests render view models built
+  from seeded stores, and its end-to-end test is =#[ignore]=, so no test
+  exercises the dashboard's own data path.
+
+  Found while doing Session-Analytics M9. M9 gives the recorder and the
+  viewers their own Session Analytics view, folded from the session's events.
+  The dashboard has no session's events, and needs the daemon's rollup.
+
+* Expected
+
+  TUI-PRD § Analytics Button: the screen "presents per-session, per-project,
+  and global metric views", from the data
+  [[file:../specs/Session-Analytics.md][Session-Analytics.md]] describes. The
+  dashboard should request =GET /api/v1/analytics= at the tier the screen
+  shows, through the REST client it already holds. It should show the answer,
+  and say so when there is none.
+
+* Confirmation
+
+  Not yet confirmed by a test. What would demonstrate it: a dashboard
+  integration test (=crates/ah-tui/tests/dashboard_integration_tests.rs=)
+  with a mock REST client whose =GET /api/v1/analytics= returns non-zero
+  prevented halts. Press =Ctrl+G= and assert that the screen shows them; it
+  shows =0=. Control: the same test with an empty rollup shows =0=.

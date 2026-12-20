@@ -69,6 +69,31 @@ pub struct AnalyticsViewModel {
     /// Present **only** when `experimental.plugins` is on; `None` on the default
     /// product so the Analytics screen renders exactly as today with the flag off.
     plugin_surface: Option<crate::view::plugin_panel::AnalyticsPluginSurface>,
+    /// Whether the snapshot footprint's reclaimable bytes are known. A host
+    /// that draws the session view itself ([`Self::for_session`]) does not
+    /// ask the snapshot store, so the screen says `reclaimable unknown`
+    /// rather than a made-up `0 MB`.
+    reclaimable_known: bool,
+    /// Drawn in place of the metric sections when the host has nothing to
+    /// show them from ([`Self::without_session_events`]).
+    notice: Option<&'static str>,
+}
+
+/// The line a session host's Analytics screen shows when the host is given
+/// none of the session's events (`specs/Session-Viewer-Status-Bar.md`
+/// § "Open analytics in the recorder and the viewers").
+pub const NO_SESSION_EVENTS_NOTICE: &str =
+    "This viewer is not given the session's events, so it has no analytics to show.";
+
+/// What a key did to an Analytics screen a session host draws over its view
+/// ([`AnalyticsViewModel::handle_overlay_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalyticsOverlayKey {
+    /// `Esc`: the host closes the screen and draws its view again.
+    Close,
+    /// Any other key: the screen took it (a tab switch, or nothing), and it
+    /// reaches nothing under the screen.
+    Taken,
 }
 
 impl AnalyticsViewModel {
@@ -107,7 +132,88 @@ impl AnalyticsViewModel {
             selected: 0,
             session_id,
             plugin_surface: None,
+            reclaimable_known: true,
+            notice: None,
         }
+    }
+
+    /// The Session Analytics session view of a host that holds one session and
+    /// no daemon: the live recorder, the post-record viewer and the `.ahr`
+    /// replay viewer (`specs/Session-Viewer-Status-Bar.md` § "Open analytics in
+    /// the recorder and the viewers").
+    ///
+    /// `fold` has observed the session's recorded events in order with the
+    /// derivations `GET /api/v1/analytics` replays each session through
+    /// ([`ah_analytics::SessionAnalyticsFold`]), so the two agree. The screen
+    /// has the Session tab only: the host knows no other session, and a
+    /// "global" tier would only repeat this one. `footprint` is what the
+    /// host's changes segment shows; its reclaimable bytes are not known.
+    pub fn for_session(
+        fold: &ah_analytics::SessionAnalyticsFold,
+        footprint: SnapshotFootprintInput,
+    ) -> Self {
+        let session_id = fold.session_id().to_string();
+        let view = build_view(
+            &fold.store(),
+            &Scope::Session(session_id.clone()),
+            footprint,
+        );
+        Self {
+            scopes: vec![ScopeEntry {
+                tier: AnalyticsScopeTier::Session,
+                view,
+            }],
+            selected: 0,
+            session_id: Some(session_id),
+            plugin_surface: None,
+            reclaimable_known: false,
+            notice: None,
+        }
+    }
+
+    /// The session view of a host given none of the session's events (a
+    /// joined shared session, a follower of a recorder): the Session tab with
+    /// [`NO_SESSION_EVENTS_NOTICE`] instead of zeros it cannot vouch for.
+    pub fn without_session_events() -> Self {
+        Self {
+            scopes: vec![ScopeEntry {
+                tier: AnalyticsScopeTier::Session,
+                view: AnalyticsView::default(),
+            }],
+            selected: 0,
+            session_id: None,
+            plugin_surface: None,
+            reclaimable_known: false,
+            notice: Some(NO_SESSION_EVENTS_NOTICE),
+        }
+    }
+
+    /// The line drawn in place of the metric sections, if any.
+    pub fn notice(&self) -> Option<&'static str> {
+        self.notice
+    }
+
+    /// Whether the snapshot footprint's reclaimable bytes are known (see
+    /// [`Self::for_session`]).
+    pub fn reclaimable_known(&self) -> bool {
+        self.reclaimable_known
+    }
+
+    /// A key pressed while a session host draws this screen over its view:
+    /// `Esc` closes it; Left/Right/Tab/BackTab switch tabs, as on the
+    /// dashboard; every other key is taken and does nothing.
+    pub fn handle_overlay_key(
+        &mut self,
+        code: ratatui::crossterm::event::KeyCode,
+    ) -> AnalyticsOverlayKey {
+        use ratatui::crossterm::event::KeyCode;
+        match code {
+            KeyCode::Esc => return AnalyticsOverlayKey::Close,
+            KeyCode::Right | KeyCode::Tab => self.select_next(),
+            KeyCode::Left | KeyCode::BackTab => self.select_prev(),
+            _ => {}
+        }
+        AnalyticsOverlayKey::Taken
     }
 
     /// The focused session id (from the deep-link), if any.

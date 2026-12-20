@@ -430,6 +430,7 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
       sessionId,
       upstreamRequestId: 'req-rotate-1',
       accountRotatedTo: 'acct-2',
+      triggerStatus: 429,
       ts: '2026-01-26T10:24:20Z',
     } as unknown as SessionEvent,
     {
@@ -437,7 +438,7 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
       count: 2,
       leaves: [
         { leaf: 'proxy.rate_limit', count: 1 },
-        { leaf: 'proxy.rotation', count: 1 },
+        { leaf: 'proxy.rotation_limit', count: 1 },
       ],
       timestamp: Date.parse('2026-01-26T10:24:20Z'),
     } as unknown as SessionEvent,

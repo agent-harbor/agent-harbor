@@ -175,10 +175,10 @@ describe('test_webui_task_details_health_chips_store', () => {
           leaves: [
             { leaf: 'stall.network', count: 0 },
             { leaf: 'stall.deadlock', count: -1 },
-            { leaf: 'proxy.rotation', count: 1 },
+            { leaf: 'proxy.rotation_limit', count: 1 },
           ],
         }),
-      ).toEqual([{ leaf: 'proxy.rotation', count: 1 }]);
+      ).toEqual([{ leaf: 'proxy.rotation_limit', count: 1 }]);
     });
   });
 

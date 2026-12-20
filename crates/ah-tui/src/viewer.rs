@@ -255,8 +255,8 @@ pub struct ViewerContextBreakdown {
     versions: crate::view_model::version_popup::VersionPopupModel,
     /// The halts popup's `Open analytics` ran (SVSB-AREQ19) and the view
     /// model it belongs to has not been told yet: the host that owns the
-    /// view model takes it ([`Self::take_analytics_request`]) and emits the
-    /// Session Analytics deep-link there.
+    /// view model takes it ([`Self::take_analytics_request`]) and opens its
+    /// Session Analytics view.
     analytics_requested: bool,
 }
 
@@ -383,8 +383,7 @@ impl ViewerContextBreakdown {
     }
 
     /// Whether the halts popup's `Open analytics` ran since the last call:
-    /// the host emits the Session Analytics deep-link on its view model
-    /// ([`SessionViewerViewModel::activate_analytics_deeplink`]).
+    /// the host then opens its Session Analytics view.
     pub fn take_analytics_request(&mut self) -> bool {
         std::mem::take(&mut self.analytics_requested)
     }
@@ -538,7 +537,7 @@ impl ViewerContextBreakdown {
             | PopupAction::ConfirmLink
             | PopupAction::CancelLink => {}
             // The halts popup's `Open analytics`: it closes, and the host
-            // emits the deep-link on the view model it owns.
+            // opens its Session Analytics view.
             PopupAction::OpenAnalytics => {
                 self.close_popup();
                 self.analytics_requested = true;
@@ -776,6 +775,14 @@ pub struct ReplayViewer {
     /// its only way to a tool. Every tool is unconfigured, and no chip shown,
     /// until one is set ([`Self::set_workspace_tools`]).
     workspace_tools: Box<dyn crate::workspace_tools::WorkspaceTools>,
+    /// The recording's analytics, folded from its session events
+    /// ([`Self::set_session_events`]): what the halts popup's `Open
+    /// analytics` draws (`specs/Session-Viewer-Status-Bar.md` § "Open
+    /// analytics in the recorder and the viewers").
+    analytics_fold: ah_analytics::SessionAnalyticsFold,
+    /// The open Session Analytics view, drawn over the whole terminal. While
+    /// it is open it takes every key and every mouse event; `Esc` closes it.
+    analytics: Option<crate::view_model::AnalyticsViewModel>,
     theme: Theme,
 }
 
@@ -791,8 +798,46 @@ impl ReplayViewer {
             leader_form: crate::live_keys::LeaderForm::default(),
             leader_pending: false,
             workspace_tools: Box::new(crate::workspace_tools::UnconfiguredWorkspaceTools),
+            analytics_fold: ah_analytics::SessionAnalyticsFold::new(
+                crate::switchable::HOSTED_SESSION_SCOPE,
+            ),
+            analytics: None,
             theme,
         }
+    }
+
+    /// Give the recording's session events, in order, to its analytics,
+    /// replacing what was folded before.
+    pub fn set_session_events(&mut self, events: &[ah_rest_api_contract::SessionEvent]) {
+        let mut fold = ah_analytics::SessionAnalyticsFold::new(crate::switchable::hosted_fold_id(
+            crate::replay::contract_session_id(events).as_deref(),
+            self.context.viewed_session(),
+        ));
+        for event in events {
+            fold.observe(event);
+        }
+        self.analytics_fold = fold;
+    }
+
+    /// Whether the Session Analytics view is open.
+    pub fn analytics_open(&self) -> bool {
+        self.analytics.is_some()
+    }
+
+    /// Open the Session Analytics view over the whole terminal (SVSB-AREQ19),
+    /// with the snapshot count and size the changes segment shows.
+    fn open_session_analytics(&mut self) {
+        let indicators = self.view_model.status_bar_indicators();
+        let footprint = ah_analytics::SnapshotFootprintInput {
+            snapshot_count: indicators.changes_recorded as u64,
+            total_nominal_bytes: indicators.disk_bytes,
+            total_reclaimable_bytes: 0,
+        };
+        self.leader_pending = false;
+        self.analytics = Some(crate::view_model::AnalyticsViewModel::for_session(
+            &self.analytics_fold,
+            footprint,
+        ));
     }
 
     /// Open the workspace tools of the recorded session through `tools`:
@@ -873,6 +918,18 @@ impl ReplayViewer {
     /// Draw the frame: the status row with the leader caption, or the
     /// leader-mode row while leader mode is active, then the open popup.
     pub fn render(&mut self, frame: &mut Frame) {
+        // The Session Analytics view covers the whole terminal.
+        if let Some(analytics) = self.analytics.as_mut() {
+            let area = frame.area();
+            crate::view::analytics_view::render_analytics_screen(
+                frame,
+                analytics,
+                area,
+                &self.theme,
+            );
+            self.theme.finish_frame(frame.buffer_mut());
+            return;
+        }
         let keymap = self.settings.keymap();
         self.view_model.status_shortcuts = crate::view::status_bar::StatusShortcuts {
             tools: crate::live_keys::keyless_tool_chips(&self.workspace_tools.configured()),
@@ -898,6 +955,15 @@ impl ReplayViewer {
         if key.kind == KeyEventKind::Release {
             return ReplayKeyOutcome::Taken;
         }
+        // The Session Analytics view takes every key; `Esc` closes it.
+        if let Some(analytics) = self.analytics.as_mut() {
+            if analytics.handle_overlay_key(key.code)
+                == crate::view_model::AnalyticsOverlayKey::Close
+            {
+                self.analytics = None;
+            }
+            return ReplayKeyOutcome::Taken;
+        }
         // The open popup takes every key (§ Popups).
         if self.context.handle_key(&key) {
             self.follow_analytics_request();
@@ -921,12 +987,13 @@ impl ReplayViewer {
         self.handle_view_key(key)
     }
 
-    /// The halts popup's `Open analytics` (SVSB-AREQ19): emit the Session
-    /// Analytics deep-link on the view model (nothing in the replay viewer
-    /// consumes it yet; see the SVSB Implementation notes).
+    /// The halts popup's `Open analytics` (SVSB-AREQ19): open the Session
+    /// Analytics view of the recording
+    /// (`specs/Session-Viewer-Status-Bar.md` § "Open analytics in the recorder
+    /// and the viewers").
     fn follow_analytics_request(&mut self) {
         if self.context.take_analytics_request() {
-            self.view_model.activate_analytics_deeplink();
+            self.open_session_analytics();
         }
     }
 
@@ -1118,6 +1185,11 @@ impl ReplayViewer {
     /// popup is open only a left click does anything (SVSB-AREQ11, "Clicks"):
     /// the wheel scrolls nothing under it.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        // The Session Analytics view takes every mouse event and has no
+        // click target.
+        if self.analytics.is_some() {
+            return;
+        }
         let left_press = matches!(
             mouse.kind,
             event::MouseEventKind::Down(event::MouseButton::Left)

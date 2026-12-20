@@ -25,7 +25,8 @@ export const HAND_ROLLUP: AnalyticsRollup = {
     // The store's `leaf=<key>` buckets (specs/Prevented-Halts-Metric.md
     // § "Publication of the leaves"); the tile names them from the leaf table.
     { metric: 'prevented_halt', bucket: 'leaf=proxy.rate_limit', value: 9 },
-    { metric: 'prevented_halt', bucket: 'leaf=proxy.rotation', value: 5 },
+    { metric: 'prevented_halt', bucket: 'leaf=proxy.rotation_limit', value: 4 },
+    { metric: 'prevented_halt', bucket: 'leaf=proxy.rotation_auth', value: 1 },
     { metric: 'prevented_halt', bucket: 'leaf=manager.continue', value: 6 },
     { metric: 'prevented_halt', bucket: 'leaf=stall.interactive', value: 2 },
     { metric: 'prevented_halt', bucket: 'leaf=safety.prompt', value: 1 },

@@ -8,8 +8,8 @@
 //! - **N halts prevented** — running count of prevented halts for the session
 //!   (see `specs/Prevented-Halts-Metric.md`). Clicking it opens the halts
 //!   popup (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ19,
-//!   [`crate::view::halts_popup`]), whose `Open analytics` deep-links into
-//!   the Analytics session view.
+//!   [`crate::view::halts_popup`]), whose `Open analytics` opens the host's
+//!   Session Analytics view.
 //! - **N changes recorded · S MB** — number of recorded changes (filesystem
 //!   snapshots, one per top-level tool execution) and the disk they consume
 //!   (see `specs/Session-Analytics.md`). Activating it opens the

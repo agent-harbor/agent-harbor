@@ -65,7 +65,7 @@ Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
 attach-viewer parts approved 2026-11-17; and of 2026-11-19, refined
 2026-11-21 (SVSB-AREQ14, implemented); and of 2026-12-02 (SVSB-AREQ15 to
 SVSB-AREQ18, and SVSB-AREQ7 and SVSB-AREQ14 amended by them); and of
-2026-12-04 (SVSB-AREQ19); and of 2026-12-09 (SVSB-AREQ20, amending
+2026-12-04 (SVSB-AREQ19, with its TUI destination decided 2026-12-07); and of 2026-12-09 (SVSB-AREQ20, amending
 SVSB-AREQ14). SVSB-AREQ13 is
 still proposed; its widget is live in the live recorder and the post-record
 viewer (the replay viewer is given no port that configures a tool yet).
@@ -605,6 +605,16 @@ popups being displayed for the other TUI status bar items, showing
 per-category counts? … the popup I described should work both for the TUI
 session view and the WebUI." _Observed_: on 2026-12-04 the indicator showed
 only `N halts prevented`, and a click opened the analytics view.
+
+_Amended by the operator 2026-12-07:_ asked whether to give the TUI a
+working analytics destination, since `Open analytics` reached no analytics
+view in the live recorder, the post-record viewer or the `.ahr` replay viewer,
+the operator answered "Yes, small milestone". In those hosts `Open analytics`
+opens the session view of [Open analytics in the recorder and the
+viewers](#open-analytics-in-the-recorder-and-the-viewers), which the host
+draws itself. _Observed_ (2026-12-07, `agents` at `96ebc1aac0`): `Open
+analytics` closed the popup and opened nothing in those hosts
+(`issues/2026-12-06-open-analytics-in-the-halts-popup-reaches-no-analytics-view-in-the-recorder-and-viewers.org`).
 
 <a id="svsb-areq20"></a>
 
@@ -1658,6 +1668,47 @@ names come from the one table in code, which the WebUI reads from
 ([REST-Service/API.md § Prevented-Halt Leaf Names](REST-Service/API.md#prevented-halt-leaf-names)).
 The WebUI shows the same rows in its shared popup, anchored to the halts chip.
 
+#### Open analytics in the recorder and the viewers
+
+Serves: SVSB-AREQ19 (amended 2026-12-07).
+
+The live recorder (both views), the post-record viewer and the `.ahr` replay
+viewer are not hosted by the dashboard and have no daemon to ask for a
+rollup, so each draws the Session Analytics session view itself: the
+Analytics screen of [TUI-PRD.md](TUI-PRD.md) (the dashboard's, drawn by the
+same code) with its **Session** tab only. A host knows one session, so it
+shows no Project or Global tab rather than a "global" that is this session
+again.
+
+- **Its data.** The host folds the session's recorded events, in order, as
+  it is given them, with the derivations `GET /api/v1/analytics` replays each
+  session through (registered in one place; [Session-Analytics.md](Session-Analytics.md)):
+  the live recorder every event it records, the post-record viewer the
+  finished recording's, the replay viewer the `.ahr` file's. It keeps no list
+  of the events, so a long session costs it no more memory than its
+  analytics. `Open analytics` draws the session as folded then; the view does
+  not follow new events, and opening it again shows the newer ones. Its halts section
+  therefore lists the leaves the halts popup lists, with the same counts,
+  because both come from `PreventedHaltsDerivation` over the same events in
+  the process that hosts the session ([Prevented-Halts-Metric.md
+  PHM-AREQ1](Prevented-Halts-Metric.md#phm-areq1)).
+- **Changes recorded.** The snapshot count and the disk size are the ones the
+  row's changes segment shows. The host does not ask the snapshot store what
+  could be reclaimed, so `reclaimable` reads `unknown`.
+- **Drawing and keys.** It covers the whole terminal, as on the dashboard.
+  While it is open it takes every key and every mouse event: `Esc` closes it
+  and the view the popup was opened from is drawn again; any other key, the
+  leader included, does nothing and never reaches the session. `Esc` closes
+  only the analytics view: it does not also close the recorder after the
+  agent has exited. The recorded session keeps running underneath. A popup
+  an intent delivered to the viewer opens ([Intents.md](Intents.md)) closes
+  the view first, so the popup is seen.
+- **A viewer given no events.** A viewer that is given only the published
+  level, not the session's events (`ah session join`, a follower of a
+  recorder), has nothing to fold: its view shows the Session tab with
+  `This viewer is not given the session's events, so it has no analytics to
+show.` instead of zeros.
+
 ### The version popup in the attach viewer
 
 Serves: SVSB-AREQ12.
@@ -1951,19 +2002,23 @@ opens nothing, and its plugins send it only unaddressed content.
   content (SVSB-AREQ19), laid out from the published leaves the view models
   hold (`SessionIndicatorsViewModel::halts_leaves`) and the leaf table
   `ah_analytics::prevented_halts::leaf`, which holds every name, group and
-  note. Its `Open analytics` emits the Session Analytics deep-link
-  (`SessionViewerViewModel::activate_analytics_deeplink`, which nothing
-  called before the popup;
-  `SessionViewerNavIntent::OpenAnalyticsForSession`), which no recorder or
-  viewer host hands on yet: in the live recorder's views, the post-record
-  viewer and the `.ahr` replay viewer `Open analytics` closes the popup and
-  opens nothing. The intent's one consumer is the dashboard's
-  `ViewModel::activate_analytics_deeplink`
-  (`view_model/agents_selector_model.rs`), which no production
-  path calls either. Before the popup these hosts gave the halts indicator no
-  click target at all, so a click there opened nothing, not the analytics
-  view: SVSB-AREQ19's _Observed_ line does not hold for these hosts. Tracked in
-  `issues/2026-12-06-open-analytics-in-the-halts-popup-reaches-no-analytics-view-in-the-recorder-and-viewers.org`.
+  note. Its `Open analytics` (`PopupAction::OpenAnalytics`) opens the host's
+  session view ([Open analytics in the recorder and the
+  viewers](#open-analytics-in-the-recorder-and-the-viewers)):
+  `SwitchableSession` (the live recorder and the post-record viewer,
+  `crates/ah-tui/src/switchable.rs`) and `ReplayViewer`
+  (`crates/ah-tui/src/viewer.rs`) fold each session event as they are given
+  it into an `ah_analytics::SessionAnalyticsFold`
+  (`crates/ah-analytics/src/pipeline.rs`), which keeps no event list (only
+  the lifecycle transitions the activity model reads) and runs
+  `session_analytics_processor`, the processor `GET /api/v1/analytics` builds
+  too; `AnalyticsViewModel::for_session` (`view_model/analytics_model.rs`)
+  builds the screen from it. The post-record viewer and `ah agent replay
+--viewer --ui` are given the recording's events
+  (`AgentSessionDependencies::recorded_session_events`); the post-record
+  viewer is also given the recording's prevented-halts level
+  (`record::post_record_viewer_feed`), which it was not before, so its halts
+  indicator read `0`.
 - `crates/ah-tui/src/view_model/version_popup.rs` and
   `view/version_popup.rs`: the version popup's rows, its request for the
   daemon's hub connections and its `GET /api/v1/version` requests;

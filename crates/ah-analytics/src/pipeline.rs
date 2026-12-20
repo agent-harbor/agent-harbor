@@ -30,6 +30,85 @@ use crate::processor::{MetricProcessor, SessionContext};
 use crate::store::{AnalyticsStore, Metric, SamplePoint, Scope};
 use ah_rest_api_contract::SessionEvent;
 
+/// The processor every session-tier replay of the Session Analytics screen
+/// runs: the generic derivations, the prevented halts
+/// (`specs/Prevented-Halts-Metric.md`) and the badge derivations
+/// (`specs/Public-Telemetry-Badges.md` § "Analytics Store & Rollup
+/// Extensions"). `GET /api/v1/analytics` and the session hosts that draw the
+/// session view themselves ([`SessionAnalyticsFold`]) both build it here, so
+/// they register the same derivations.
+pub fn session_analytics_processor() -> MetricProcessor {
+    let mut processor = MetricProcessor::with_default_generic_derivations();
+    processor.register(Box::new(crate::PreventedHaltsDerivation::new()));
+    processor.register(Box::new(crate::GitThroughputDerivation::new()));
+    processor.register(Box::new(crate::DeepResearchDerivation::new()));
+    processor
+}
+
+/// One session's analytics, folded from its events as they arrive: what
+/// [`ingest_session`] computes from the whole list, without keeping the list.
+///
+/// A host that shows one live session and draws its Session Analytics view
+/// itself (the live recorder, the post-record and replay viewers;
+/// `specs/Session-Viewer-Status-Bar.md` § "Open analytics in the recorder and
+/// the viewers") feeds it every event. The derivations observe one event at a
+/// time and keep their own dedup state, so each event is processed once; only
+/// the lifecycle transitions the Session Activity Model reads are kept, a few
+/// per turn, and the activity metrics are computed from them when the store is
+/// read ([`Self::store`]).
+pub struct SessionAnalyticsFold {
+    ctx: SessionContext,
+    processor: MetricProcessor,
+    store: AnalyticsStore,
+    lifecycle: Vec<SessionEvent>,
+    observed: bool,
+}
+
+impl SessionAnalyticsFold {
+    /// An empty fold for `session_id`, with [`session_analytics_processor`].
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            ctx: SessionContext::new(session_id),
+            processor: session_analytics_processor(),
+            store: AnalyticsStore::new(),
+            lifecycle: Vec::new(),
+            observed: false,
+        }
+    }
+
+    /// Whether the fold has observed no event yet.
+    pub fn is_empty(&self) -> bool {
+        !self.observed
+    }
+
+    /// The session the fold files its records under.
+    pub fn session_id(&self) -> &str {
+        &self.ctx.session_id
+    }
+
+    /// Fold the session's next event.
+    pub fn observe(&mut self, event: &SessionEvent) {
+        self.observed = true;
+        self.processor.process(&self.ctx, std::slice::from_ref(event), &mut self.store);
+        if activity::is_lifecycle_transition(event) {
+            self.lifecycle.push(event.clone());
+        }
+    }
+
+    /// The session-tier store: every derivation's records so far, and the
+    /// activity metrics of the lifecycle seen so far, as [`ingest_session`]
+    /// writes them for the same events.
+    pub fn store(&self) -> AnalyticsStore {
+        let mut store = self.store.clone();
+        write_activity(
+            &activity::reconstruct(&self.lifecycle),
+            &Scope::Session(self.ctx.session_id.clone()),
+            &mut store,
+        );
+        store
+    }
+}
+
 /// One recorded event row as it lands from the durable `session_events` log: a
 /// `kind` discriminator plus the JSON `payload` of the serialized
 /// [`SessionEvent`]. This is the shape `ah-local-db`'s `SessionEventStore`
@@ -76,8 +155,17 @@ pub fn ingest_session(
 
     // 2. Session Activity Model → NonIdle / Turn / Idle records.
     let session_activity = activity::reconstruct(events);
-    let scope = Scope::Session(ctx.session_id.clone());
+    write_activity(
+        &session_activity,
+        &Scope::Session(ctx.session_id.clone()),
+        store,
+    );
+    session_activity
+}
 
+/// Write the Session Activity Model's interval durations for `scope` as the
+/// `NonIdleMs`, `TurnMs` and `IdleMs` metrics.
+fn write_activity(session_activity: &SessionActivity, scope: &Scope, store: &mut AnalyticsStore) {
     // Total non-idle time as a summable counter (ms).
     let non_idle_ms = session_activity.non_idle_secs().saturating_mul(1000);
     if non_idle_ms > 0 {
@@ -105,8 +193,6 @@ pub fn ingest_session(
             value: (idle.duration_secs().saturating_mul(1000)) as f64,
         });
     }
-
-    session_activity
 }
 
 /// Convenience: ingest a session directly from durable-log rows, decoding then
@@ -155,6 +241,59 @@ mod tests {
         });
         let decoded = decode_events(&rows);
         assert_eq!(decoded.len(), 1);
+    }
+
+    /// The incremental fold leaves the store [`ingest_session`] writes for the
+    /// same events, with the same processor: counters, samples and the
+    /// activity metrics. Negative control: a fold that missed one event
+    /// differs.
+    #[test]
+    fn session_analytics_fold_equals_ingest_session() {
+        let events = [
+            SessionEvent::session_started(0),
+            SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 429, 5),
+            SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 429, 6),
+            SessionEvent::session_awaiting_input("fr-1", 10),
+            SessionEvent::session_resumed(SessionDeliverer::Human, 30),
+            SessionEvent::anti_halting_resume_confirmed("iv-1", "deadlock", 31),
+            SessionEvent::session_ended(SessionEndOutcome::Completed, 40),
+        ];
+        let snapshot = |store: &AnalyticsStore| {
+            let mut counters: Vec<String> = store.counters().map(|c| format!("{c:?}")).collect();
+            let mut samples: Vec<String> = store.samples().map(|s| format!("{s:?}")).collect();
+            counters.sort();
+            samples.sort();
+            (counters, samples)
+        };
+        let mut whole = AnalyticsStore::new();
+        ingest_session(
+            &session_analytics_processor(),
+            &SessionContext::new("s1"),
+            &events,
+            &mut whole,
+        );
+        let mut fold = SessionAnalyticsFold::new("s1");
+        for event in &events {
+            fold.observe(event);
+        }
+        let folded = fold.store();
+        assert_eq!(snapshot(&folded), snapshot(&whole));
+        let scope = Scope::Session("s1".into());
+        assert_eq!(folded.counter(&scope, &Metric::NonIdleMs, ""), 20_000);
+        assert_eq!(
+            folded.counter(&scope, &Metric::PreventedHalt, "leaf=proxy.rotation_limit"),
+            1
+        );
+        assert_eq!(
+            folded.counter(&scope, &Metric::PreventedHalt, "leaf=stall.deadlock"),
+            1
+        );
+
+        let mut partial = SessionAnalyticsFold::new("s1");
+        for event in &events[..events.len() - 1] {
+            partial.observe(event);
+        }
+        assert_ne!(snapshot(&partial.store()), snapshot(&whole));
     }
 
     #[test]

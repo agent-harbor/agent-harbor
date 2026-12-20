@@ -1129,6 +1129,7 @@ dependencies = [
  "ah-badge-attribution",
  "ah-command-trace-server",
  "ah-config-types",
+ "ah-credentials",
  "ah-domain-types",
  "ah-hang-diag",
  "ah-llm-cost",

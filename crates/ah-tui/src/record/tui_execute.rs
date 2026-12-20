@@ -2726,7 +2726,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         initial_attribution,
     );
     for closed in &abandoned_resumes {
-        record_overload_resume_event(&session, closed, &mut agent_event_idx);
+        record_overload_resume_event(&session, &mut daemon_client, closed, &mut agent_event_idx);
     }
     // The last cache report recorded; a repeat of it is not recorded again.
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
@@ -2852,7 +2852,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             attended_at_ns.load(Ordering::Acquire),
             overload_resume_driver::now_ms(),
         ) {
-            record_overload_resume_event(&session, &closed, &mut agent_event_idx);
+            record_overload_resume_event(
+                &session,
+                &mut daemon_client,
+                &closed,
+                &mut agent_event_idx,
+            );
         }
 
         // Handle all events in unified tokio select (truly event-driven). The
@@ -3059,6 +3064,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         let overlay_open = {
                                             let vm = switchable.native();
                                             switchable.active().is_native()
+                                                && !switchable.analytics_open()
                                                 && switchable.palette().is_none()
                                                 && !switchable.leader_pending()
                                                 && (vm.task_entry_visible
@@ -3120,6 +3126,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         } else if pressed
                                             && key.code == crossterm::event::KeyCode::Esc
                                             && switchable.active().is_native()
+                                            // `Esc` closes an open Session Analytics view
+                                            // and nothing more (SVSB § "Open analytics in
+                                            // the recorder and the viewers").
+                                            && !switchable.analytics_open()
+                                            // ...and an open status-row popup
+                                            // takes `Esc` to close itself.
+                                            && switchable.status_popup().is_none()
                                             && switchable.palette().is_none()
                                             && !switchable.leader_pending()
                                             && resolve_esc_action(false, false, exited)
@@ -3629,7 +3642,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         ) {
                             match action {
                                 overload_resume_driver::ResumeAction::Record(event) => {
-                                    record_overload_resume_event(&session, &event, &mut agent_event_idx);
+                                    record_overload_resume_event(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
                                 overload_resume_driver::ResumeAction::Type(bytes) => {
                                     write_injected_input(
@@ -5513,7 +5526,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // not the session's end; the next runner records the rest.
     if !handed_over {
         if let Some(closed) = overload_resume.session_ended(overload_resume_driver::now_ms()) {
-            record_overload_resume_event(&session, &closed, &mut agent_event_idx);
+            record_overload_resume_event(
+                &session,
+                &mut daemon_client,
+                &closed,
+                &mut agent_event_idx,
+            );
         }
     }
     llm_request_events_written =
@@ -5858,6 +5876,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             crate::switchable::ActiveUi::Activity => AgentSessionUiMode::AgentActivity,
             crate::switchable::ActiveUi::Native => AgentSessionUiMode::SessionViewer,
         };
+        // The finished recording's session events: the post-record viewer's
+        // prevented-halts level and its Session Analytics view are folded
+        // from them.
+        let recorded_events = out_file.as_deref().map(recorded_session_events).unwrap_or_default();
         let deps = AgentSessionDependencies {
             recording_terminal_state: terminal_state,
             viewer_config,
@@ -5929,12 +5951,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // earlier sessions the local daemon's store holds (the lineage
             // total, LRC-AREQ2).
             live_session_event_rx: match out_file.as_deref() {
-                Some(path) => recorded_usage_event_feed_with_lineage(path).await,
+                Some(path) => Some(post_record_viewer_feed(path, &recorded_events).await),
                 None => None,
             },
             shared_view_banner: None,
             has_native_view: true,
             recorded_replay: None,
+            // The finished recording's events, for the Session Analytics view
+            // its halts popup opens (`specs/Session-Viewer-Status-Bar.md`
+            // § "Open analytics in the recorder and the viewers").
+            recorded_session_events: recorded_events,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

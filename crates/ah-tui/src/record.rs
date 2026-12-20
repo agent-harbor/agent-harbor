@@ -2460,6 +2460,7 @@ pub async fn recorded_usage_event_feed_with_lineage(
 /// (`overload_resume_driver`) in the AHR, as the next agent event.
 fn record_overload_resume_event(
     session: &RecordingSession,
+    sinks: &mut impl SessionEventSink,
     event: &SessionEvent,
     event_idx: &mut u32,
 ) {
@@ -2467,6 +2468,9 @@ fn record_overload_resume_event(
     if let Err(error) = write_session_event_record(session, event, *event_idx, tag) {
         warn!(%error, "Failed to record an overload-resume event");
     }
+    // The live view's fold counts a resumed overload
+    // (`specs/Prevented-Halts-Metric.md`, "Resumed after an overload").
+    sinks.show(event.clone());
     *event_idx = event_idx.saturating_add(1);
 }
 
@@ -2500,9 +2504,10 @@ fn write_session_event_record(
 }
 
 /// Write one event of the notification listener (an `LlmRequest`, a body
-/// chunk, a traffic-source record, …) to the AHR, and send it to the daemon
-/// when the hub needs it ([`sent_to_daemon`]). The daemon gets it even when
-/// the AHR write fails, whose error is returned.
+/// chunk, a traffic-source record, …) to the AHR, and send it on by
+/// [`listener_event_route`]: to the daemon and the live view when the hub
+/// needs it, to the live view alone when the prevented-halts fold reads it.
+/// It is sent even when the AHR write fails, whose error is returned.
 fn record_listener_event(
     session: &RecordingSession,
     daemon: &mut impl SessionEventSink,
@@ -2510,8 +2515,10 @@ fn record_listener_event(
     event_idx: u32,
 ) -> Result<()> {
     let written = write_session_event_record(session, event, event_idx, EVENT_TAG_AGENT_MESSAGE);
-    if sent_to_daemon(event) {
-        daemon.deliver(event.clone());
+    match listener_event_route(event) {
+        ListenerEventRoute::Deliver => daemon.deliver(event.clone()),
+        ListenerEventRoute::Show => daemon.show(event.clone()),
+        ListenerEventRoute::RecordOnly => {}
     }
     written
 }
@@ -4005,6 +4012,15 @@ mod live_usage_log_tests;
 // (LRC-AREQ1) live in `record/remote_usage_feed.rs`.
 mod remote_usage_feed;
 use self::remote_usage_feed::*;
+
+// Where a notification-listener event goes besides the recording, and the
+// post-record viewer's recorded events and feed
+// (`specs/Session-Viewer-Status-Bar.md` § "Open analytics in the recorder
+// and the viewers").
+mod listener_route;
+use self::listener_route::*;
+mod post_record_feed;
+pub use self::post_record_feed::{post_record_viewer_feed, recorded_session_events};
 
 /// Write one usage record the live usage feed passed on to the recording,
 /// and send it to the live view and the daemon (LRC-AREQ1).
@@ -6369,7 +6385,11 @@ impl DaemonEventForwarder {
 /// A destination for the structured `SessionEvent`s the recorder emits besides
 /// the AHR (which `write_session_event_record` writes).
 trait SessionEventSink {
+    /// Send `event` to every destination: the daemon and the live view.
     fn deliver(&mut self, event: SessionEvent);
+    /// Send `event` to the live view only (and the recorder's own fold behind
+    /// it), not to the daemon. A sink with no live view does nothing.
+    fn show(&mut self, _event: SessionEvent) {}
 }
 
 impl SessionEventSink for Option<DaemonEventForwarder> {
@@ -6404,13 +6424,18 @@ struct RecorderEventSinks {
 
 impl SessionEventSink for RecorderEventSinks {
     fn deliver(&mut self, event: SessionEvent) {
+        self.show(event.clone());
+        self.daemon.deliver(event);
+    }
+
+    fn show(&mut self, event: SessionEvent) {
         // Publish the count the event moved, immediately after it, so the
         // viewer's indicator is live and never trails the episode that
         // changed it.
         let publication = self.prevented_halts.publish_after(&event);
         if let Some(tx) = &self.live_view {
             // A closed receiver means the viewer is gone; nothing to tell it.
-            if tx.send(event.clone()).is_err() {
+            if tx.send(event).is_err() {
                 self.live_view = None;
             }
         }
@@ -6421,7 +6446,6 @@ impl SessionEventSink for RecorderEventSinks {
                 }
             }
         }
-        self.daemon.deliver(event);
     }
 }
 
