@@ -76,7 +76,12 @@ predicate by predicate: `binary(<m>)` gains
 `binary_id(=<pkg>::<bundle>) & test(/^<stem>::/)` for each bundled file
 whose old binary `<m>` matched, and a `test()` matcher that the new
 `<stem>::` prefix could fool (an exact name, an anchored regex, a substring)
-is applied after that prefix inside the bundles. For each filterset it keeps
+is applied after that prefix inside the bundles that hold a test the
+filterset selected. nextest refuses a configuration in which a `binary()`
+matcher matches no binary of the workspace ("operator didn't match any
+binary names"), so a `binary()` predicate whose matcher named only bundled
+files is dropped; whether a matcher still matches is read from the
+workspace's targets (`cargo metadata`). For each filterset it keeps
 the smallest rewrite under which the old filterset over the old test ids and
 the new one over the bundled ids select the same tests, and reports any
 filterset it cannot rewrite exactly.

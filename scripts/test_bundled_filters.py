@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bundled_filters import (  # noqa: E402
     Bundled, TestId, Unrewritable, evaluate, migrate, parse, regex_escape, rewrite, same_selection, unbundled,
+    workspace_binaries,
 )
 
 BUNDLED = Bundled({
@@ -52,8 +53,8 @@ def now_ids() -> list[TestId]:
 
 
 class Rewrites(unittest.TestCase):
-    def assert_same(self, expression: str, rewrite_tests: bool) -> str:
-        new = rewrite(expression, BUNDLED, rewrite_tests)
+    def assert_same(self, expression: str, rewrite_tests: bool, binaries: set[str] | None = None) -> str:
+        new = rewrite(expression, BUNDLED, rewrite_tests, binaries)
         ids = now_ids()
         self.assertEqual(same_selection(expression, new, ids, unbundled(ids, BUNDLED)), [], new)
         return new
@@ -87,6 +88,16 @@ class Rewrites(unittest.TestCase):
         self.assert_same("binary_id(=ah-cli::tui_b) - test(=t2)", True)
         self.assert_same("!binary(tui_a) and not test(/t[12]$/)", True)
         self.assert_same("test(/^inner::/)", True)
+
+    def test_a_binary_matcher_that_now_matches_no_binary_is_dropped(self) -> None:
+        # nextest refuses a binary() matcher that matches no binary name
+        # ("operator didn't match any binary names"), so one that only named
+        # bundled files must go; one another binary still answers to stays.
+        binaries = {test.binary_name for test in now_ids()}  # gw_ops is gone; other::tui_a is not
+        new = self.assert_same("package(ah-cli) & binary(/^(gw_ops|sandbox_x)$/)", False, binaries)
+        self.assertNotIn("binary(/", new)
+        self.assertIn("binary_id(=ah-cli::integration_01) & test(/^gw_ops::/)", new)
+        self.assertIn("binary(=tui_a)", self.assert_same("binary(=tui_a)", False, binaries))
 
     def test_matchers_that_cannot_be_shifted_exactly_are_refused(self) -> None:
         for expression in ("test(/^a|b/)", "test(/x^y/)", "test(#glob*)"):
@@ -128,6 +139,22 @@ class Migration(unittest.TestCase):
         self.assertIn("filter = 'package(=elsewhere)'", new)
         self.assertIn("  package(=other)\n  | (binary(=tui_b) | (binary_id(=ah-cli::integration_02)", new)
         self.assertEqual(report, ["line 2: rewritten", "line 4: rewritten"])
+
+    def test_a_shifted_test_matcher_names_only_the_bundles_it_selects_in(self) -> None:
+        config = "filter = 'package(=ah-cli) & test(=e2e_op)'\n"
+        new, report = migrate(config, now_ids(), BUNDLED)
+        self.assertEqual(report, ["line 1: rewritten"])
+        self.assertIn("ah-cli::integration_01", new)
+        self.assertNotIn("integration_02", new)
+
+    def test_workspace_binaries_follow_nextests_names(self) -> None:
+        import json
+
+        metadata = {"packages": [{"targets": [
+            {"name": "ah-cli", "kind": ["lib"]}, {"name": "ah", "kind": ["bin"]},
+            {"name": "integration_01", "kind": ["test"]}, {"name": "build-script-build", "kind": ["custom-build"]},
+        ]}]}
+        self.assertEqual(workspace_binaries(json.dumps(metadata)), {"ah_cli", "ah", "integration_01"})
 
     def test_bundles_are_read_from_their_roots(self) -> None:
         import json

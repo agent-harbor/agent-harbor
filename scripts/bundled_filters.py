@@ -15,10 +15,14 @@ exactly the tests it selected before:
 
 * `binary(<m>)` stays, minus any bundle binary `<m>` happens to match, and
   for each bundled file whose old binary name `<m>` matched, gains
-  `binary_id(=<pkg>::<bundle>) & test(/^<stem>::/)`;
+  `binary_id(=<pkg>::<bundle>) & test(/^<stem>::/)`. It stays only while
+  `<m>` still matches a binary of the workspace: nextest refuses a `binary()`
+  matcher that matches no binary name, so one that only named bundled files
+  is dropped (the workspace's binaries come from `cargo metadata`);
 * `test(<m>)` stays for tests outside the bundles, and inside them becomes
   the same matcher applied after the `<stem>::` prefix:
-  `(test(<m>) - B) | (test(<m'>) & B)` with B the bundle binaries. It is
+  `(test(<m>) - B) | (test(<m'>) & B)` with B the bundle binaries that hold
+  a test the filterset selected (all bundles if that does not prove). It is
   only rewritten in a filterset that can select a bundled test, and only
   when `<m>` could tell the difference (an exact name, an anchored regex,
   or a substring the prefix could complete);
@@ -70,9 +74,12 @@ class Bundled:
 
     def bundle_regex(self) -> str:
         """A binary_id regex that matches exactly the bundle binaries."""
-        alternatives = "|".join(
-            sorted(regex_escape(f"{package}::{bundle}") for package, bundle in self.bundles)
-        )
+        return self.regex_of(self.bundles)
+
+    @staticmethod
+    def regex_of(bundles: set[tuple[str, str]]) -> str:
+        """A binary_id regex that matches exactly the given (package, bundle) binaries."""
+        alternatives = "|".join(sorted(regex_escape(f"{package}::{bundle}") for package, bundle in bundles))
         return f"^(?:{alternatives})$"
 
 
@@ -353,13 +360,28 @@ class Unrewritable(Exception):
     pass
 
 
-def rewrite(expression: str, bundled: Bundled, rewrite_tests: bool) -> str:
+def rewrite(
+    expression: str,
+    bundled: Bundled,
+    rewrite_tests: bool,
+    binaries: set[str] | None = None,
+    test_bundles: set[tuple[str, str]] | None = None,
+) -> str:
     """`expression` with its binary() predicates (and, when `rewrite_tests`,
     its test() predicates) rewritten for the bundled files; unchanged text
-    elsewhere. Raises Unrewritable for a matcher it cannot shift exactly."""
+    elsewhere. Raises Unrewritable for a matcher it cannot shift exactly.
+
+    `binaries`: the binary names of the whole workspace after bundling (the
+    bundles included). When given, a `binary()` predicate is kept only if
+    its matcher still matches one of them; otherwise it is always kept.
+    `test_bundles`: the bundles a shifted `test()` matcher is applied in
+    (default: every bundle)."""
     tree = parse(expression)
     bundles_re = bundled.bundle_regex()
     in_bundle = f"binary_id(/{bundles_re}/)"
+    in_test_bundles = in_bundle
+    if test_bundles:
+        in_test_bundles = f"binary_id(/{Bundled.regex_of(test_bundles)}/)"
     replacements: list[tuple[int, int, str]] = []
     for atom in atoms(tree):
         if atom.function == "binary":
@@ -372,14 +394,21 @@ def rewrite(expression: str, bundled: Bundled, rewrite_tests: bool) -> str:
             if not matched and not hits_bundle:
                 continue
             original = expression[atom.start:atom.end]
-            terms = [f"({original} - {in_bundle})" if hits_bundle else original]
+            bundle_names = {bundle for _, bundle in bundled.bundles}
+            still_matches = binaries is None or any(
+                matches("binary", atom.matcher, name) for name in binaries - bundle_names
+            )
+            terms = []
+            if still_matches:
+                terms.append(f"({original} - {in_bundle})" if hits_bundle else original)
             by_bundle: dict[tuple[str, str], list[str]] = {}
             for package, stem, bundle in matched:
                 by_bundle.setdefault((package, bundle), []).append(stem)
             for (package, bundle), stems in sorted(by_bundle.items()):
                 modules = stems[0] if len(stems) == 1 else "(?:" + "|".join(stems) + ")"
                 terms.append(f"(binary_id(={package}::{bundle}) & test(/^{modules}::/))")
-            replacements.append((atom.start, atom.end, "(" + " | ".join(terms) + ")"))
+            replacement = "(" + " | ".join(terms) + ")" if len(terms) > 1 else terms[0] if terms else "none()"
+            replacements.append((atom.start, atom.end, replacement))
         elif atom.function == "binary_id":
             m = atom.matcher.lstrip("=")
             if "::" in m and not atom.matcher.startswith("/"):
@@ -397,7 +426,7 @@ def rewrite(expression: str, bundled: Bundled, rewrite_tests: bool) -> str:
                 raise Unrewritable(f"test matcher {atom.matcher!r}")
             original = expression[atom.start:atom.end]
             replacements.append(
-                (atom.start, atom.end, f"(({original} - {in_bundle}) | (test({shifted}) & {in_bundle}))")
+                (atom.start, atom.end, f"(({original} - {in_test_bundles}) | (test({shifted}) & {in_test_bundles}))")
             )
     for start, end, text in sorted(replacements, reverse=True):
         expression = expression[:start] + text + expression[end:]
@@ -438,6 +467,24 @@ def load_list(path: str) -> tuple[list[TestId], Bundled]:
     return ids, Bundled(files)
 
 
+def workspace_binaries(metadata_json: str) -> set[str]:
+    """The names nextest gives the test binaries of a workspace, from its
+    `cargo metadata` (https://doc.rust-lang.org/cargo/commands/cargo-metadata.html):
+    a library's unit tests are named after the library with `-` as `_`,
+    every other target by its name."""
+    import json
+
+    names = set()
+    for package in json.loads(metadata_json)["packages"]:
+        for target in package["targets"]:
+            kinds = set(target["kind"])
+            if kinds & {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}:
+                names.add(target["name"].replace("-", "_"))
+            if kinds & {"bin", "test", "bench", "example"}:
+                names.add(target["name"])
+    return names
+
+
 def unbundled(ids: list[TestId], bundled: Bundled) -> dict[TestId, TestId]:
     """Each bundled test's id as it was before bundling, keyed by its id now."""
     bundles = bundled.bundles
@@ -463,10 +510,22 @@ def same_selection(old: str, new: str, ids: list[TestId], before: dict[TestId, T
     return differences
 
 
-def migrate(text: str, ids: list[TestId], bundled: Bundled) -> tuple[str, list[str]]:
+def selected_bundles(expression: str, ids: list[TestId], before: dict[TestId, TestId]) -> set[tuple[str, str]]:
+    """The bundles holding a test that `expression` selected before bundling."""
+    tree = parse(expression)
+    return {
+        (test.package, test.binary_name)
+        for test, old in before.items()
+        if evaluate_tree(tree, old)
+    }
+
+
+def migrate(
+    text: str, ids: list[TestId], bundled: Bundled, binaries: set[str] | None = None
+) -> tuple[str, list[str]]:
     """`text` (a nextest configuration) with each filterset that needs it
     rewritten, and a report line per filterset that changed or could not be
-    rewritten exactly."""
+    rewritten exactly. `binaries`: see `rewrite`."""
     before = unbundled(ids, bundled)
     report: list[str] = []
     pieces: list[tuple[int, int, str]] = []
@@ -475,9 +534,13 @@ def migrate(text: str, ids: list[TestId], bundled: Bundled) -> tuple[str, list[s
         start = match.start(3) if match.group(3) is not None else match.start(4) if match.group(4) is not None else match.start(5)
         line = text.count("\n", 0, match.start()) + 1
         chosen = None
-        for rewrite_tests in (False, True):
+        narrow = selected_bundles(expression, ids, before)
+        # Smallest first: binary() only; then test() shifted in the bundles
+        # the filterset selected from; then in every bundle.
+        attempts = [(False, None), (True, narrow or None), (True, None)]
+        for rewrite_tests, test_bundles in attempts:
             try:
-                candidate = rewrite(expression, bundled, rewrite_tests)
+                candidate = rewrite(expression, bundled, rewrite_tests, binaries, test_bundles)
             except Unrewritable as reason:
                 report.append(f"line {line}: cannot rewrite exactly ({reason}); fix by hand")
                 break
@@ -505,11 +568,26 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Rewrite a nextest configuration's filtersets for bundled tests.")
     parser.add_argument("config", type=pathlib.Path, help="the nextest configuration to rewrite in place")
     parser.add_argument("--list", required=True, help="`cargo nextest list --message-format json` of the bundled packages")
+    parser.add_argument(
+        "--metadata",
+        help="`cargo metadata --no-deps --format-version 1` of the bundled workspace "
+        "(default: run it in the workspace that holds the configuration)",
+    )
     parser.add_argument("--check", action="store_true", help="report only; exit 1 if anything would change")
     args = parser.parse_args(argv)
     ids, bundled = load_list(args.list)
+    if args.metadata:
+        metadata = pathlib.Path(args.metadata).read_text()
+    else:
+        import subprocess
+
+        root = args.config.resolve().parent.parent
+        metadata = subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", str(root / "Cargo.toml")],
+            check=True, capture_output=True, text=True,
+        ).stdout
     text = args.config.read_text()
-    new, report = migrate(text, ids, bundled)
+    new, report = migrate(text, ids, bundled, workspace_binaries(metadata))
     for line in report:
         print(f"{args.config}: {line}")
     if args.check:
