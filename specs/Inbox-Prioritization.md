@@ -260,6 +260,34 @@ _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item); the operato
 "one item per note. The priority at creation should be configurable. low by default is
 OK")._
 
+An **overdue input** (`input_overdue`) is a session without a Manager whose
+`expect_input_by` passed while it had neither asked nor finished
+([Manager-Agent.md → FM-AREQ56](Manager-Agent.md#fm-areq56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it);
+[Session-Activity-States.md → NI-OD2](Session-Activity-States.md#ni-od2-scheduled-wakeups),
+"A session without a Manager"). _Manager decision 2026-12-20, open to the operator's veto_.
+
+- **It is the operator's.** A session with a Manager wakes its Manager instead and
+  raises no item. Only the operator's credentials set the expectation on a session
+  without one, so the item tells the operator that an expectation they set passed.
+  It is a kind of its own, not a `stalled_session` (a session without a Manager that
+  made no edit for `[anti_halting.edit_drought] after`): a missed deadline the
+  operator set is not a stall.
+- **One item per deadline.** It enters when the deadline passes and leaves when the
+  session asks (a question, a permission or login prompt, an ended turn), when its
+  `expect_input_by` changes or is cleared, or when the session ends. A new deadline
+  can raise a new item; the same deadline never raises a second.
+- **It does not await input.** The session's agent keeps running, so the item raises
+  no `SessionCacheExpiring` and gets no cache boost. Its level is the session's
+  priority, and it sorts with the async feedback requests in rule 4
+  ([Order](#order)). It ranks with a `stalled_session` of the same level; when one
+  session has both, its `input_overdue` comes first, because the operator asked for
+  that input and the stall is only its symptom.
+- **What it shows.** Its explanation is its level and how long ago the input was
+  expected ("Normal priority · input expected 20 minutes ago").
+- **Only the user acts on it**: the user messages the session, sets a new
+  expectation (`ah session expect`), or ends it. The Manager's evaluation scheduler
+  never claims it.
+
 ## Session Priority
 
 ### Levels

@@ -1017,6 +1017,12 @@
       commits: fe3e446a57 and the commit that records these decisions
       approval: approved 2026-12-19 by ZK (NI wake delivery; NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)
 
+    - spec: specs/Manager-Agent.md
+      sections: Triggers (The Manager a wake is for); Session-Activity-States.md NI-OD2 (A session without a Manager); Inbox-Prioritization.md Inbox Items (input_overdue)
+      summary: Manager decisions of 2026-12-19 and 2026-12-20, open to the operator's veto. A session's Manager is the hub Manager of its workspace and tenant when it carries the manager block, and a wake is addressed to its ah.conversation label, else the main conversation. A session has no Manager when it carries no manager block or its workspace runs none. Such a session's passed expect_input_by is an input_overdue inbox item of its own kind, which ranks before a stalled_session of the same session.
+      commits: 9037b3d639 and the commit that defines input_overdue
+      approval: pending (the operator's veto)
+
 *** Deliverables
     - [ ] The proxy records the tool-call id of the notifications Monitor it synthesises in its first-response bootstrap, and ClaudeTaskLedger (crates/ah-agent-activity/src/claude_ledger.rs, which today counts every Monitor) leaves exactly the task that call started out of watchers.
     - [ ] A pending ScheduleWakeup counts as work in flight in the inbox's wait (NI-OD8), with its fire time on the card.
