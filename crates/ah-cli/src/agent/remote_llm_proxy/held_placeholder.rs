@@ -1464,12 +1464,6 @@ mod tests {
         );
     }
 
-    /// Decision Q58: agy reads its login from the app data directory its
-    /// `--app_data_dir` names (`$HOME/.gemini/<value>`), so the placeholder
-    /// is written there as well as in the default directory, in every
-    /// directory the arguments may select. The prepared home's own login
-    /// there is neither linked nor changed; the directory's other entries
-    /// are links.
     /// A held-login agy home holds its own onboarding state, settings and
     /// onboarding cache, never links to the prepared home's: agy's state file
     /// records every onboarding step finished (so agy shows no first-run
@@ -1477,6 +1471,7 @@ mod tests {
     /// say telemetry off, and nothing of the prepared state file (its
     /// installation id) is copied. The prepared home's files are unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_placeholder_home_seeds_its_own_onboarding_with_data_sharing_off() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = temp.path().join("managed");
@@ -1546,6 +1541,51 @@ mod tests {
         );
     }
 
+    /// On the device's own home (the launch runs on it), a held-login agy
+    /// home copies nothing of the device's agy settings: its settings are
+    /// only `enableTelemetry` off, and its state file is the seeded one.
+    #[test]
+    #[serial_test::serial(env)]
+    fn agy_placeholder_home_on_the_devices_own_home_copies_no_settings() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let own_home = temp.path().join("own-home");
+        let cli = own_home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(cli.join("cache")).expect("cache");
+        std::fs::create_dir_all(own_home.join(".gemini/cache")).expect("login cache");
+        let own_settings = r#"{"toolPermission":"always-proceed","model":"fixture-model"}"#;
+        std::fs::write(cli.join("settings.json"), own_settings).expect("settings");
+        // The launch runs on the device's own home.
+        std::env::set_var("HOME", &own_home);
+        assert!(ah_core::is_callers_own_home(&own_home));
+        let mut prepared = std::process::Command::new("agy");
+        prepared.env("HOME", &own_home).env("GEMINI_DIR", own_home.join(".gemini"));
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::AntiGravity,
+            &PlaceholderDescriptor::agy_google(),
+            temp.path(),
+            now(),
+        )
+        .expect("placeholder home");
+        assert!(!home.dir.starts_with(&own_home), "{}", home.dir.display());
+        let settings_path = home.dir.join(".gemini/antigravity-cli/settings.json");
+        assert!(!std::fs::symlink_metadata(&settings_path).expect("settings").is_symlink());
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings_path).expect("read")).expect("json");
+        assert_eq!(settings, serde_json::json!({"enableTelemetry": false}));
+        assert_eq!(
+            std::fs::read_to_string(cli.join("settings.json")).expect("own"),
+            own_settings
+        );
+    }
+
+    /// Decision Q58: agy reads its login from the app data directory its
+    /// `--app_data_dir` names (`$HOME/.gemini/<value>`), so the placeholder
+    /// is written there as well as in the default directory, in every
+    /// directory the arguments may select. The prepared home's own login
+    /// there is neither linked nor changed; the directory's other entries
+    /// are links.
     #[test]
     #[serial_test::parallel(env)]
     fn agy_placeholder_follows_every_app_data_dir_the_arguments_name() {

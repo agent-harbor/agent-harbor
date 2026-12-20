@@ -42,8 +42,8 @@ held login's session-scoped home seeds its own state file
 instead of linking them
 ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md)),
 so agy never opens its first-run dialog there, whose data-sharing consent is
-pre-ticked yes. Agent Harbor never answers that dialog: its agy screen
-recognizers read only tool-approval gates. A
+pre-ticked yes. Nothing in Agent Harbor confirms the onboarding or
+data-sharing dialog automatically. A
 `--home-isolation host` launch runs `agy` in the caller's own home, or with
 `--account` in a projection home whose entries are links into it, so the
 files there are the caller's own agy settings: the launch leaves them
