@@ -56,6 +56,7 @@ bundle declares it. The first bundle root therefore carries a test,
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import sys
@@ -119,17 +120,48 @@ def problems_of(crate: pathlib.Path, names: list[str]) -> list[str]:
             problems.append(f"{path.name}: defines fn main")
         if "current_exe()" in source and "--exact" in source and "module_path!()" not in source:
             problems.append(f"{path.name}: re-runs its own executable with --exact")
-    # Helper modules under tests/<dir>/ that test files include: `crate::`
+    # Helper modules that test files include, under tests/<dir>/ or by
+    # `#[path]` from anywhere (another crate's test support): `crate::`
     # there named the test file's root, and would name the bundle root; a
     # `#[macro_export]` there was exported once per test binary, and would be
     # exported to the bundle root once per including file.
-    for path in sorted((crate / "tests").glob("*/**/*.rs")):
+    tests = crate / "tests"
+    for path in helper_files(tests, test_files(crate, names)):
         code = code_of(path.read_text())
+        shown = os.path.relpath(path, tests)
         if re.search(r"\bcrate::", code):
-            problems.append(f"{path.relative_to(crate / 'tests')}: uses crate:: paths")
+            problems.append(f"{shown}: uses crate:: paths")
         if MACRO_EXPORT.search(code):
-            problems.append(f"{path.relative_to(crate / 'tests')}: uses #[macro_export]")
+            problems.append(f"{shown}: uses #[macro_export]")
     return problems
+
+
+PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+
+
+def helper_files(tests: pathlib.Path, roots: list[pathlib.Path]) -> list[pathlib.Path]:
+    """The helper modules the test files can include: every `.rs` file under
+    a subdirectory of `tests`, and every file a `#[path]` attribute names,
+    followed from the test files and from those helpers. A `#[path]` is
+    resolved against the including file's directory, which is what rustc
+    does for a crate root and for a file itself loaded by `#[path]`
+    (https://doc.rust-lang.org/reference/items/modules.html#the-path-attribute).
+    A path that names no file is left to the compiler."""
+    found = {p.resolve() for p in tests.glob("*/**/*.rs")}
+    pending = [p.resolve() for p in roots] + sorted(found)
+    seen: set[pathlib.Path] = set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        for target in PATH_ATTRIBUTE.findall(code_of(path.read_text())):
+            included = (path.parent / target).resolve()
+            if included.is_file() and included not in found:
+                found.add(included)
+                pending.append(included)
+    roots_set = {p.resolve() for p in roots}
+    return sorted(found - roots_set)
 
 
 def partition(files: list[pathlib.Path], count: int) -> list[list[pathlib.Path]]:

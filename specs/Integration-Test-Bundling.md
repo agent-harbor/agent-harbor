@@ -104,6 +104,12 @@ such macros without `#[macro_export]`, and test files include the helper as
 `#[macro_use] mod <helper>;`, which works in both layouts. The script
 refuses a crate that still exports one.
 
+Both rules cover every helper a test file can include: the files under
+`tests/<dir>/`, and any file a `#[path]` attribute names, followed
+transitively, wherever it lives. `ah-cli`'s tests include
+`llm-api-proxy`'s test helpers that way, and their `crate::support` names
+the bundle root once bundled.
+
 ### Large crates get several bundles
 
 `ah-cli` and `ah-rest-server` hold about 870k lines of integration tests.

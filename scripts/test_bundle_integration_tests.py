@@ -139,6 +139,26 @@ class Refusals(unittest.TestCase):
         )
         self.assert_refused({"integration.rs": "", "a.rs": "", "b.rs": ""}, "already a test file of its own")
 
+    def test_helpers_included_from_outside_tests_are_checked_too(self) -> None:
+        # ah-cli's tests include llm-api-proxy's test helpers by #[path];
+        # their `crate::support` named the including file's root and would
+        # name the bundle's (found by the ah-cli K=70 bundle, 2026-12-20).
+        include = '#[path = "../shared/h.rs"]\nmod h;\n'
+        self.assert_refused(
+            {"a.rs": include, "b.rs": "", "../shared/h.rs": "use crate::support::*;\n"},
+            "../shared/h.rs: uses crate:: paths",
+        )
+        # Followed through a helper that includes another one.
+        self.assert_refused(
+            {
+                "a.rs": include,
+                "b.rs": "",
+                "../shared/h.rs": '#[path = "deeper.rs"]\nmod deeper;\n',
+                "../shared/deeper.rs": "#[macro_export]\nmacro_rules! m { () => {} }\n",
+            },
+            "../shared/deeper.rs: uses #[macro_export]",
+        )
+
     def test_comments_and_module_path_names_are_fine(self) -> None:
         crate = Crate({
             "a.rs": "//! See `crate::x` in the server.\n// Not #[macro_export]: the helper is #[macro_use].\n",
