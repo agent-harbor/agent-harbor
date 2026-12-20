@@ -1,0 +1,66 @@
+#+TITLE: One host's ah sessions are missing from the hub session list, so land-queue bounces to them are lost
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-20
+  :observed_in: agent-harbor =agents= @ 7c0b370f016f; a fleet hub and nine other fleet hosts whose sessions it lists
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (list_sessions), the direct-session path to the hub (see the 2026-10-27 issue below), scripts/land_queue.py (=_verify_handles=, the =register= handle check)
+  :END:
+
+* Observed
+
+  On 2026-12-20, =ah session list --server <hub>= returned 50 sessions from
+  nine fleet hosts and none from a tenth. That host was running an
+  interactive session launched through =ah= with a session name, so its
+  land-queue handle had the form =<host>:<window>@<manager>=.
+
+  - The hub knows no session under that handle. Land-queue notices sent to
+    it fail with "Session Not Found".
+  - Two bounces for branches registered under that handle (20:40 and
+    21:57 EET) were therefore never delivered to the session that wrote the
+    branches.
+  - =land_queue.py register= accepts such a handle. When the hub answers
+    404 for it and the handle names a tmux window on the registering host,
+    =_verify_handles= lets the registration through with only a warning that
+    notices reach it through the queue's =--remote-notify= route. Nothing
+    tells the registering session that a later bounce will not be
+    delivered.
+
+  Sessions launched the same way on the other nine hosts are listed by the
+  hub, so this is specific to one host. It is not the general gap that
+  [[file:2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org][the 2026-10-27 issue]]
+  describes.
+
+* Expected
+
+  Proposed, grounded in metacraft-dev-guidelines
+  =policies/agents-landing-queue.md= §5: a bounce "is ... sent to the
+  session's address from the registry". One of these holds:
+  - a session launched through =ah= on any fleet host is listed by the hub
+    and reachable by its handle; or
+  - =register= refuses a handle the hub cannot reach, unless the queue's
+    =--remote-notify= route is confirmed to deliver to it. In either case it
+    never records a registration whose bounces go nowhere.
+
+  An undeliverable bounce still reaches the registration's =--manager=
+  handle, as the =register --manager= help promises for "any notice the
+  session certainly did not get", and the failure is logged with its
+  reason.
+
+* Evidence
+
+  - =ah session list --server <hub>= output of 2026-12-20: 50 rows, none
+    from the affected host.
+  - Land-queue notice failures "Session Not Found" for the two bounces above.
+  - =scripts/land_queue.py= =_verify_handles= at 7c0b370f016f: a handle the
+    hub answers 404 for and that names a local tmux window registers with a
+    warning instead of a refusal.
+
+* Related
+
+  - =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=
+    (the general direct-session gap; here the other hosts' sessions are
+    listed and one host's are not).
+  - =issues/2026-11-30-landing-notices-are-left-typed-and-unsubmitted-in-a-drivers-composer.org=
+    (another way a landing notice fails to reach its session).
