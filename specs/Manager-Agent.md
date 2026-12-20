@@ -316,6 +316,16 @@ mechanism (§ How a Manager Session Is Made), with the event's prompt after
 the seed. The events are:
 
 - an inbox item coming due for evaluation;
+- ☐ an inbox voice mode verdict to relay (`inbox_verdict_confirmed`, raised by
+  the hub; proposed 2026-12-17). Once the inbox voice mode's
+  call has ended, the hub raises it once for each item whose verdict the user
+  confirmed (or delegated, recorded as decided), and at once for a verdict
+  confirmed after the end; never while the mode is on. Its fields: `call_id`,
+  `n` (the item's number in the call), `item_id`, `session_id`, `question`
+  (the item's question) and `decision` (the verdict's confirmed text). The
+  fork relays the decision to the session through the session's owning
+  manager, as an ordinary answer to its question, and journals it
+  ([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode));
 - an inbox item's brief needed for the inbox voice mode
   (`inbox_item_brief_needed`, raised by the hub; _Approved 2026-12-17 by
   ZK (inbox voice brief event and toggle)._). The hub raises it for the first item when

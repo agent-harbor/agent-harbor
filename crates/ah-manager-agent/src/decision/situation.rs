@@ -42,6 +42,13 @@ pub enum ManagerSituation {
     /// stores on the item, and delivers nothing (`specs/Manager-Agent.md`
     /// FM-AREQ25; `specs/Voice-Channel.md` § The Inbox Voice Mode).
     InboxItemBrief,
+    /// An inbox voice mode call has ended with an item's verdict confirmed
+    /// (`inbox_verdict_confirmed`, raised by the hub) →
+    /// `Relay-Inbox-Verdict.md`. Runs in the Manager's event fork, relays the
+    /// decision to the item's session through its owning manager as an
+    /// ordinary answer, and journals it (`specs/Manager-Agent.md` FM-AREQ25;
+    /// `specs/Voice-Channel.md` § The Inbox Voice Mode).
+    InboxVerdictRelay,
 }
 
 impl ManagerSituation {
@@ -58,11 +65,12 @@ impl ManagerSituation {
             ManagerSituation::FeedbackRecommendation => "Feedback-Recommendation",
             ManagerSituation::DraftAnswer => "Draft-Answer",
             ManagerSituation::InboxItemBrief => "Inbox-Item-Brief",
+            ManagerSituation::InboxVerdictRelay => "Relay-Inbox-Verdict",
         }
     }
 
     /// Every situation, in a stable order (used by tests that iterate the set).
-    pub const ALL: [ManagerSituation; 8] = [
+    pub const ALL: [ManagerSituation; 9] = [
         ManagerSituation::NewTaskTriage,
         ManagerSituation::HeartbeatDecision,
         ManagerSituation::AnswerImplementerQuestion,
@@ -71,6 +79,7 @@ impl ManagerSituation {
         ManagerSituation::FeedbackRecommendation,
         ManagerSituation::DraftAnswer,
         ManagerSituation::InboxItemBrief,
+        ManagerSituation::InboxVerdictRelay,
     ];
 }
 

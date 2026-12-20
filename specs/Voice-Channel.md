@@ -1111,7 +1111,10 @@ is reviewed depends on the surface ([The verdict, by surface](#the-verdict-by-su
 is written to the Manager journal and nothing is relayed while the mode is on, even for a verdict
 confirmed during it. After the mode ends, the Manager relays each confirmed decision to its
 session through the session's owning manager, as an ordinary answer to its question, and
-journals it. A verdict left unconfirmed stays an inbox item, "A verdict to confirm".
+journals it. A verdict left unconfirmed stays an inbox item, "A verdict to confirm". ☐ _Proposed
+(2026-12-17):_ the hub hands each such decision to the Manager as the event
+`inbox_verdict_confirmed` ([Manager Agent → FM-AREQ25](Manager-Agent.md)), raised when the call
+has ended, or at once for a verdict confirmed after the end, once per verdict.
 
 **Between items** (the working design): each item gets a fresh live-responder conversation and a
 fresh thinking-assistant session. The new item opens with a short "so far" summary (the items done,

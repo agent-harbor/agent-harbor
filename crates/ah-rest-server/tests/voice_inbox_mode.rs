@@ -24,17 +24,24 @@
 //!   own summary and says so; it is never passed off as the Manager's brief.
 //!   With no Manager at all the mode still runs, every item on its summary.
 //! - **`DELETE /voice/inbox-mode` ends it at once**, as `user_requested`.
+//! - **Nothing is relayed while the mode is on.** A verdict confirmed during
+//!   it reaches the Manager only once the call has ended, as one
+//!   `inbox_verdict_confirmed` event per confirmed item (FM-AREQ25); one
+//!   confirmed after the end reaches it at once; each one once, and a
+//!   discarded or unconfirmed one never.
 //! - **Nothing waits:** turning the mode on is refused (409).
 //!
 //! # Mocks
 //!
 //! - **The call engine is scripted:** a WebSocket server in this test that
 //!   answers an inbox call as `PoC/voice-mode/conductor/call_server.py` does
-//!   (`warming` after `prepare`; `item` 1 after `answer`; `ended`, `done`
-//!   after `hangup`) and records every frame the hub sends. The real engine
+//!   (`warming` after `prepare`; `item` 1 after `answer`; the current item's
+//!   `verdict`, `ended`, `done` after `hangup`) and records every frame the
+//!   hub sends. The real engine
 //!   needs a GPU talker, the STT and the thinking assistant. One liberty: the
 //!   engine moves to item 2 when the surface sends it audio, standing in for
-//!   the user saying "next", which the real engine decides from speech.
+//!   the user saying "next", which the real engine decides from speech; the
+//!   item just done then has its verdict, "Decision n".
 //! - **The Manager LLM is `ScriptedManagerLlm`,** the decision framework's
 //!   replayable double, as in `evaluation_scheduler_rest.rs`: a live provider
 //!   is not deterministic. It records each prompt, so the test reads which
@@ -143,6 +150,11 @@ impl EngineLog {
     }
 }
 
+/// Item `n`'s verdict as the engine writes it: "Decision n".
+fn verdict(n: usize) -> Value {
+    json!({ "type": "verdict", "n": n, "state": "written", "text": format!("Decision {n}") })
+}
+
 /// The scripted engine (module docs).
 async fn scripted_engine() -> (SocketAddr, EngineLog) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind engine");
@@ -197,10 +209,18 @@ async fn scripted_engine() -> (SocketAddr, EngineLog) {
                                         json!({ "type": "item", "n": 1, "of": items, "title": "first" }),
                                     ]
                                 }
-                                Some("hangup") => vec![
-                                    json!({ "type": "ended", "reason": value["reason"] }),
-                                    json!({ "type": "done" }),
-                                ],
+                                Some("hangup") => {
+                                    // The current item's verdict, then the end.
+                                    let mut frames = Vec::new();
+                                    if current >= 1 {
+                                        frames.push(verdict(current));
+                                    }
+                                    frames.push(
+                                        json!({ "type": "ended", "reason": value["reason"] }),
+                                    );
+                                    frames.push(json!({ "type": "done" }));
+                                    frames
+                                }
                                 _ => vec![],
                             }
                         }
@@ -211,6 +231,8 @@ async fn scripted_engine() -> (SocketAddr, EngineLog) {
                                 current += 1;
                                 vec![
                                     json!({ "type": "item_done", "reason": "user_next", "decisions": [] }),
+                                    // The item just done has its verdict.
+                                    verdict(current - 1),
                                     json!({ "type": "item", "n": current, "of": items, "title": "next" }),
                                 ]
                             } else {
@@ -317,6 +339,50 @@ impl Hub {
             .collect()
     }
 
+    /// The waiting items' ids and their sessions, in the inbox's order.
+    async fn inbox_items(&self) -> Vec<(String, String)> {
+        self.harness.cache_warmth.settled().await;
+        let (status, inbox) = self.send(self.client.get(self.url("/inbox"))).await;
+        assert_eq!(status, StatusCode::OK, "{inbox}");
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| {
+                (
+                    item["id"].as_str().expect("id").to_string(),
+                    item["session"]["id"].as_str().expect("session").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Confirms or discards verdict `n` of `call`, once the engine has written it.
+    async fn answer_verdict(&self, call: &str, n: usize, action: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, body) = self
+                    .send(
+                        self.client
+                            .post(self.url(&format!("/voice/calls/{call}/verdicts/{n}")))
+                            .json(&json!({ "action": action })),
+                    )
+                    .await;
+                if status == StatusCode::OK {
+                    return body;
+                }
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "verdict {n} not written yet: {body}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("verdict {n} was written in time"))
+    }
+
     async fn start_mode(&self, surface: &str) -> (StatusCode, Value) {
         self.send(
             self.client.post(self.url("/voice/inbox-mode")).json(&json!({
@@ -373,6 +439,16 @@ fn briefed(manager: &ScriptedManagerLlm, ids: &[String]) -> Vec<String> {
         .collect();
     asked.sort();
     asked
+}
+
+/// The relay events `manager` was handed, in order: each prompt.
+fn relayed(manager: &ScriptedManagerLlm) -> Vec<String> {
+    manager
+        .recorded_prompts()
+        .into_iter()
+        .filter(|(situation, _)| *situation == ManagerSituation::InboxVerdictRelay)
+        .map(|(_, prompt)| prompt)
+        .collect()
 }
 
 fn sorted(ids: &[String]) -> Vec<String> {
@@ -603,4 +679,87 @@ async fn vcp_1f_turning_the_mode_on_when_nothing_waits_is_refused() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "a surface is named: {body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_confirmed_verdicts_reach_the_manager_only_after_the_mode_ends() {
+    let mut log = TestLog::new("relay-after-end");
+    let (engine_addr, engine) = scripted_engine().await;
+    let manager = Arc::new(
+        ScriptedManagerLlm::new()
+            .with(ManagerSituation::InboxItemBrief, MANAGER_BRIEF)
+            .with(
+                ManagerSituation::InboxVerdictRelay,
+                "Relayed and journaled.",
+            ),
+    );
+    let hub = Hub::start(engine_addr, Some(manager.clone())).await;
+    for prompt in [
+        "Fix the flaky upload test",
+        "Rename the config key",
+        "Bump the toolchain",
+    ] {
+        hub.waiting_item(prompt).await;
+    }
+    let items = hub.inbox_items().await;
+    log.line(format!("items: {items:?}"));
+    let (status, body) = hub.start_mode("laptop").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let call = body["callId"].as_str().expect("callId").to_string();
+    let mut media = hub.media(&call, "laptop").await;
+    engine.wait_for_type("answer").await;
+
+    // Items 1 and 2 are done; the user confirms 1 and discards 2, mid-call.
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    let confirmed = hub.answer_verdict(&call, 1, "confirm").await;
+    assert_eq!(confirmed["verdict"]["state"], "confirmed", "{confirmed}");
+    hub.answer_verdict(&call, 2, "discard").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        relayed(&manager).is_empty(),
+        "nothing is relayed while the mode is on"
+    );
+
+    // The mode ends: item 1's decision reaches the Manager, once.
+    let (status, body) = hub.send(hub.client.delete(hub.url("/voice/inbox-mode"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    eventually("item 1's decision is relayed", || {
+        relayed(&manager).len() == 1
+    })
+    .await;
+    let prompt = relayed(&manager).remove(0);
+    log.line(format!("relay 1: {prompt}"));
+    assert!(
+        prompt.contains(items[0].0.as_str()),
+        "it names item 1: {prompt}"
+    );
+    assert!(
+        prompt.contains(items[0].1.as_str()),
+        "it names item 1's session: {prompt}"
+    );
+    assert!(
+        prompt.contains("Decision 1"),
+        "it carries the decision: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Decision 2"),
+        "a discarded verdict is not relayed: {prompt}"
+    );
+
+    // Item 3's verdict, written at the hang-up, is confirmed after the end:
+    // relayed at once. Confirming item 1 again relays nothing more.
+    hub.answer_verdict(&call, 3, "confirm").await;
+    eventually("item 3's decision is relayed", || {
+        relayed(&manager).len() == 2
+    })
+    .await;
+    let prompt = relayed(&manager).remove(1);
+    assert!(
+        prompt.contains(items[2].0.as_str()) && prompt.contains("Decision 3"),
+        "{prompt}"
+    );
+    hub.answer_verdict(&call, 1, "confirm").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(relayed(&manager).len(), 2, "each decision is relayed once");
 }

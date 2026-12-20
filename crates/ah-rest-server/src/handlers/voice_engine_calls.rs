@@ -319,6 +319,11 @@ fn relayed_turn(title: &str, verdict: &str) -> String {
 /// record only; neither fails the confirm, nor does a conversation the post
 /// cannot reach (logged).
 fn relay_confirmed(state: &AppState, call: &EngineCall, verdict: &CallVerdict) {
+    // An inbox voice mode call's verdicts go to the Manager only once the
+    // call has ended (`crate::voice_inbox_mode`).
+    if crate::voice_inbox_mode::verdict_confirmed(state, call, verdict) {
+        return;
+    }
     let Some(text) = verdict.text.as_deref() else {
         return;
     };

@@ -156,6 +156,19 @@ struct Active {
     asked: HashSet<usize>,
 }
 
+/// An inbox voice mode call, kept from its start: its items (a verdict's
+/// `n` names one), whether it has ended, and the verdicts already handed to
+/// the Manager.
+#[derive(Debug)]
+struct ModeCall {
+    tenant: String,
+    items: Vec<ModeItem>,
+    /// The call has ended: a decided verdict is relayed at once.
+    over: bool,
+    /// The verdict numbers (1-based) already relayed.
+    relayed: HashSet<u64>,
+}
+
 /// The hub's inbox voice mode calls and the briefs written for them.
 #[derive(Debug, Default)]
 pub struct InboxModes {
@@ -163,6 +176,79 @@ pub struct InboxModes {
     briefs: Mutex<HashMap<(String, String), InboxBrief>>,
     /// Tenant → its running inbox call.
     active: Mutex<HashMap<String, Active>>,
+    /// Call id → every inbox call since the hub started (kept as the hub
+    /// keeps its answered calls, in memory).
+    calls: Mutex<HashMap<String, ModeCall>>,
+}
+
+/// The `inbox_verdict_confirmed` event (`specs/Manager-Agent.md` FM-AREQ25).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerdictToRelay {
+    pub call_id: String,
+    /// The item's number in the call, 1-based (the verdict's `n`).
+    pub n: u64,
+    pub item_id: String,
+    pub session_id: Option<String>,
+    pub question: Option<String>,
+    /// The verdict's confirmed text.
+    pub decision: String,
+}
+
+/// The relay event's name (`specs/Manager-Agent.md` FM-AREQ25).
+pub const RELAY_EVENT: &str = "inbox_verdict_confirmed";
+/// The relay event's prompt template, under `agents/manager/`.
+pub const RELAY_TEMPLATE: &str = "Relay-Inbox-Verdict";
+
+/// Whether a verdict carries a decision to relay: confirmed, or delegated
+/// (recorded as decided), with its text.
+fn decided(verdict: &crate::voice_engine::CallVerdict) -> Option<&str> {
+    use crate::voice_engine::VerdictState;
+    match verdict.state {
+        VerdictState::Confirmed | VerdictState::Delegated => verdict.text.as_deref(),
+        _ => None,
+    }
+}
+
+impl InboxModes {
+    /// The call has ended: each decided verdict not yet relayed is
+    /// returned, marked relayed.
+    fn end(&self, call: &EngineCall) -> Vec<VerdictToRelay> {
+        let mut calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = calls.get_mut(&call.call_id) else {
+            return Vec::new();
+        };
+        entry.over = true;
+        let mut out = Vec::new();
+        for verdict in call.verdicts() {
+            if let Some(event) = Self::take(entry, &call.call_id, &verdict) {
+                out.push(event);
+            }
+        }
+        out
+    }
+
+    /// Marks `verdict` of an ended call relayed and returns its event, unless
+    /// it carries no decision, names no item, or was relayed already.
+    fn take(
+        entry: &mut ModeCall,
+        call_id: &str,
+        verdict: &crate::voice_engine::CallVerdict,
+    ) -> Option<VerdictToRelay> {
+        let decision = decided(verdict)?;
+        let index = usize::try_from(verdict.n.checked_sub(1)?).ok()?;
+        let item = entry.items.get(index)?;
+        if !entry.relayed.insert(verdict.n) {
+            return None;
+        }
+        Some(VerdictToRelay {
+            call_id: call_id.to_string(),
+            n: verdict.n,
+            item_id: item.item_id.clone(),
+            session_id: item.session_id.clone(),
+            question: item.question.clone(),
+            decision: decision.to_string(),
+        })
+    }
 }
 
 /// Why the mode could not start.
@@ -436,6 +522,15 @@ pub fn start(
             .engine
             .start_inbox(answered, prepare)
             .ok_or(StartRefused::NoEngine)?;
+        modes.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
+            call.call_id.clone(),
+            ModeCall {
+                tenant: tenant.to_string(),
+                items: items.clone(),
+                over: false,
+                relayed: HashSet::new(),
+            },
+        );
         active.insert(
             tenant.to_string(),
             Active {
@@ -460,6 +555,7 @@ fn follow(state: &AppState, tenant: &str, call: &Arc<EngineCall>) {
     let state = state.clone();
     let tenant = tenant.to_string();
     let call_id = call.call_id.clone();
+    let call = Arc::clone(call);
     tokio::spawn(async move {
         let on_frame = |frame: &crate::voice_engine::CallFrame| -> bool {
             if frame.event == "item" {
@@ -471,7 +567,14 @@ fn follow(state: &AppState, tenant: &str, call: &Arc<EngineCall>) {
                     }
                 }
             }
-            frame.event == "done"
+            if frame.event == "done" {
+                // The call has ended: its decided verdicts go to the Manager now.
+                for event in state.voice_rings.inbox_modes.end(&call) {
+                    raise_relay(&state, &tenant, event);
+                }
+                return true;
+            }
+            false
         };
         for frame in &replay {
             if on_frame(frame) {
@@ -489,6 +592,92 @@ fn follow(state: &AppState, tenant: &str, call: &Arc<EngineCall>) {
                     tracing::warn!(missed, "the inbox voice mode missed call events");
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+}
+
+/// A verdict of `call` was just confirmed. Returns whether `call` is an
+/// inbox voice mode call, whose verdicts only this module relays: nothing
+/// while the mode is on (they go when the call ends), and at once once it
+/// has ended (`specs/Voice-Channel.md` § The Inbox Voice Mode).
+pub fn verdict_confirmed(
+    state: &AppState,
+    call: &EngineCall,
+    verdict: &crate::voice_engine::CallVerdict,
+) -> bool {
+    let modes = &state.voice_rings.inbox_modes;
+    let event = {
+        let mut calls = modes.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = calls.get_mut(&call.call_id) else {
+            return false;
+        };
+        if !entry.over {
+            // Nothing is relayed while the mode is on: it goes at the end.
+            return true;
+        }
+        InboxModes::take(entry, &call.call_id, verdict).map(|e| (entry.tenant.clone(), e))
+    };
+    if let Some((tenant, event)) = event {
+        raise_relay(state, &tenant, event);
+    }
+    true
+}
+
+/// The relay event's prompt: the Manager's role prompt, then `template` with
+/// the event filled in.
+pub fn render_relay_prompt(role_prompt: &str, template: &str, event: &VerdictToRelay) -> String {
+    let body = template
+        .replace("{{CALL_ID}}", &event.call_id)
+        .replace("{{N}}", &event.n.to_string())
+        .replace("{{ITEM_ID}}", &event.item_id)
+        .replace(
+            "{{SESSION_ID}}",
+            event.session_id.as_deref().unwrap_or("none"),
+        )
+        .replace("{{QUESTION}}", event.question.as_deref().unwrap_or("none"))
+        .replace("{{DECISION}}", &event.decision);
+    if role_prompt.trim().is_empty() {
+        body
+    } else {
+        format!("{role_prompt}\n\n{body}")
+    }
+}
+
+/// Raises `inbox_verdict_confirmed`: the Manager relays the decision to the
+/// item's session through its owning manager and journals it, in an event
+/// fork. With no Manager for the tenant the decision stays in the call's
+/// record.
+fn raise_relay(state: &AppState, tenant: &str, event: VerdictToRelay) {
+    tracing::info!(event = RELAY_EVENT, call = %event.call_id, item = %event.item_id, n = event.n, "raised");
+    let state = state.clone();
+    let tenant = tenant.to_string();
+    tokio::spawn(async move {
+        crate::manager_fresh_spawn::ensure_installed(&state, &tenant).await;
+        let Some(setup) = crate::manager_fresh_spawn::slot_for(&state, &tenant).get() else {
+            tracing::warn!(item = %event.item_id, "no Manager runs for this tenant: the decision stays in the call's record");
+            return;
+        };
+        let template = match ah_lib_loader::AhLib::embedded().manager_template(RELAY_TEMPLATE) {
+            Ok(template) => template,
+            Err(error) => {
+                tracing::warn!(%error, "the relay prompt is missing; the decision stays in the call's record");
+                return;
+            }
+        };
+        let role_prompt = state
+            .config
+            .manager_spawn
+            .as_ref()
+            .map(|spawn| spawn.seed.role_prompt.clone())
+            .unwrap_or_default();
+        let prompt = render_relay_prompt(&role_prompt, &template, &event);
+        match setup.llm.respond(ManagerSituation::InboxVerdictRelay, &prompt).await {
+            Ok(_) => {
+                tracing::info!(item = %event.item_id, "the Manager took an inbox decision to relay")
+            }
+            Err(error) => {
+                tracing::warn!(item = %event.item_id, %error, "the Manager could not take an inbox decision to relay")
             }
         }
     });
@@ -559,6 +748,24 @@ mod tests {
             &item("s1@5", Some("Ship it?")),
         );
         assert_eq!(prompt, "ROLE\n\ns1@5: Item 2 of 3 (c1) r1 Ship it?");
+    }
+
+    #[test]
+    fn the_relay_prompt_carries_the_item_its_session_and_the_decision() {
+        let event = VerdictToRelay {
+            call_id: "c1".into(),
+            n: 2,
+            item_id: "s1@5".into(),
+            session_id: Some("s1".into()),
+            question: Some("Ship it?".into()),
+            decision: "Ship it on Monday.".into(),
+        };
+        let prompt = render_relay_prompt(
+            "",
+            "{{CALL_ID}} {{N}} {{ITEM_ID}} {{SESSION_ID}} {{QUESTION}} | {{DECISION}}",
+            &event,
+        );
+        assert_eq!(prompt, "c1 2 s1@5 s1 Ship it? | Ship it on Monday.");
     }
 
     #[test]
