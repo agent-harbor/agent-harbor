@@ -179,7 +179,9 @@ fn verify_extra_translator_materializes_native_artifacts() {
         assert!(!mcp_path.exists());
     }
 
-    // ---- Antigravity (GUI): .gemini/config/mcp_config.json ----------------
+    // ---- Antigravity (GUI): nothing (SEC-915) -----------------------------
+    // Its MCP servers are read from the user's own ~/.gemini, which no
+    // launch writes: the server is reported, and nothing is materialized.
     {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
@@ -188,18 +190,20 @@ fn verify_extra_translator_materializes_native_artifacts() {
             outcome.unsupported.iter().any(|d| d.piece == ExtensionPieceKind::Skill),
             "Antigravity must honestly report the unhostable skill"
         );
-        assert_eq!(outcome.mcp_servers.len(), 1, "one MCP server");
+        assert!(
+            outcome.unsupported.iter().any(|d| d.piece == ExtensionPieceKind::Mcp),
+            "Antigravity must report the MCP server it cannot be given: {:?}",
+            outcome.unsupported
+        );
+        assert!(outcome.mcp_servers.is_empty(), "no MCP server is applied");
 
-        materialize(&outcome, root).unwrap();
-
-        let mcp_path = root.join(".gemini/config/mcp_config.json");
-        assert!(mcp_path.is_file(), "Antigravity MCP config must exist");
-        let mcp = read_mcp_servers(&mcp_path);
-        let figma = mcp.mcp_servers.get("figma").expect("figma server present");
-        assert_eq!(figma.url.as_deref(), Some("https://mcp.figma.com/mcp"));
-
+        assert!(materialize(&outcome, root).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_dir(root).unwrap().count(),
+            0,
+            "nothing written"
+        );
         teardown(&outcome, root).unwrap();
-        assert!(!mcp_path.exists());
     }
 
     // ---- Codex: config.toml ----------------------------------------------
@@ -345,11 +349,13 @@ fn verify_request_inspection_helper_detects_tool_and_skill() {
 // GUI-class agents (AG5 / CU5)
 // ---------------------------------------------------------------------------
 
-/// AG5: an Extra's MCP server must land in Antigravity's native config,
-/// `~/.gemini/config/mcp_config.json`, without clobbering entries the user
-/// already had.
+/// SEC-915: the Antigravity GUI launcher writes nothing in the user's own
+/// ~/.gemini. An Extension's MCP server is reported `unsupported`
+/// (`no-session-private-location`), and materializing the translation leaves
+/// a `~/.gemini/config/mcp_config.json` under the root byte for byte as it was
+/// (it used to be merged into).
 #[test]
-fn verify_extra_mcp_translates_into_antigravity_config() {
+fn an_extensions_mcp_server_never_reaches_the_antigravity_guis_user_config() {
     let dir = figma_fixture_dir();
     let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
     let sources = [ExtensionPayload::new(&extra, &dir)];
@@ -357,34 +363,28 @@ fn verify_extra_mcp_translates_into_antigravity_config() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
 
-    // Seed a pre-existing user entry; translation must preserve it.
+    // The user's own entry.
     let mcp_path = root.join(".gemini/config/mcp_config.json");
     std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &mcp_path,
-        r#"{"mcpServers":{"weather":{"type":"http","url":"http://localhost:8080"}}}"#,
-    )
-    .unwrap();
+    let before = r#"{"mcpServers":{"weather":{"type":"http","url":"http://localhost:8080"}}}"#;
+    std::fs::write(&mcp_path, before).unwrap();
 
     let outcome = translate(&sources, AgentSoftware::Antigravity, "Antigravity 2.3.0").unwrap();
-    assert_eq!(outcome.mcp_servers.len(), 1);
+    assert!(outcome.mcp_servers.is_empty());
+    let mcp = outcome
+        .unsupported
+        .iter()
+        .find(|diagnostic| diagnostic.piece == ExtensionPieceKind::Mcp)
+        .expect("the MCP server is reported");
+    assert_eq!(mcp.reason, UnsupportedReason::Unsupported, "{mcp:?}");
     materialize(&outcome, root).unwrap();
-
-    let config: McpServersConfig =
-        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
-    assert!(
-        config.mcp_servers.contains_key("weather"),
-        "a pre-existing user entry must survive translation"
-    );
-    assert!(
-        config.mcp_servers.keys().any(|name| name != "weather"),
-        "the Extra's MCP server must be added alongside it"
-    );
+    teardown(&outcome, root).unwrap();
+    assert_eq!(std::fs::read_to_string(&mcp_path).unwrap(), before);
 }
 
 /// AG5: Antigravity has no skill-file surface, so an Extra carrying a skill
 /// must report that piece as unsupported — naming the agent and the piece —
-/// while the MCP piece still applies.
+/// and (SEC-915) its MCP piece too.
 #[test]
 fn verify_unsupported_extra_pieces_reported_honestly() {
     let dir = figma_fixture_dir();
@@ -405,12 +405,17 @@ fn verify_unsupported_extra_pieces_reported_honestly() {
         "the skill piece must surface as an explicit diagnostic, not a silent drop: {:?}",
         outcome.unsupported
     );
-    // The supported piece still translates.
-    assert_eq!(
-        outcome.mcp_servers.len(),
-        1,
-        "MCP is hostable and must apply"
+    // SEC-915: so is the MCP server, whose only location is the user's own
+    // ~/.gemini.
+    assert!(
+        outcome
+            .unsupported
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.piece, ExtensionPieceKind::Mcp)),
+        "{:?}",
+        outcome.unsupported
     );
+    assert!(outcome.mcp_servers.is_empty());
 }
 
 /// CU5: the Cursor GUI shares the CLI's native surfaces, so an Extra

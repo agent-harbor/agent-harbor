@@ -53,11 +53,11 @@ use ah_domain_types::AgentSoftware as A;
 use super::capabilities::VersionScope;
 use super::config_facet::ConfigSupport::{Partial, Supported, Unsupported, Unverified};
 use super::config_facet::{
-    ANTIGRAVITY_GUI_LAUNCHER, ANTIGRAVITY_GUI_NO_SESSION_SETTINGS, ANTIGRAVITY_GUI_NOT_MEASURED,
-    ANTIGRAVITY_GUI_RULES_VERSION, AgentsMdStep, Basis, CURSOR_GUI_EARLIER_RELEASE,
-    CURSOR_GUI_MEASURED_VERSION, CURSOR_GUI_NOT_MEASURED_KEY, ConfigFacetEntry, ConfigSupport,
-    HookDialect, HookRegistration, NO_PATHS, NativeForm, RuleFile, ValueMapping, Via,
-    measured_sac_m9, measured_sac_m9_cursor,
+    ANTIGRAVITY_GUI_LAUNCHER, ANTIGRAVITY_GUI_NO_SESSION_MCP, ANTIGRAVITY_GUI_NO_SESSION_SETTINGS,
+    ANTIGRAVITY_GUI_NOT_MEASURED, ANTIGRAVITY_GUI_RULES_VERSION, AgentsMdStep, Basis,
+    CURSOR_GUI_EARLIER_RELEASE, CURSOR_GUI_MEASURED_VERSION, CURSOR_GUI_NOT_MEASURED_KEY,
+    ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS, NativeForm, RuleFile,
+    ValueMapping, Via, measured_sac_m9, measured_sac_m9_cursor,
 };
 
 /// The facet keys, relative to `agent-config.` (the `<agent>` keys are
@@ -1248,14 +1248,25 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unverified("the agent has the surface, but Agent Harbor does not deliver to it yet"),
         pieces("2026-12-04"),
     ),
+    // SEC-915: the Antigravity GUI launcher writes nothing in the user's own
+    // ~/.gemini. The application's MCP servers are read from the user's
+    // `~/.gemini/config/mcp_config.json` and a plugin's `mcp_config.json`
+    // (its bundled MCP documentation, language server 2.42.0), and
+    // `ah antigravity` runs the user's own application, so no server has a
+    // session-private location. A workspace `.agents/mcp_config.json` is
+    // documented for the CLI but not measured in the GUI.
     r(
         A::Antigravity,
-        VersionScope::From("2.2.1"),
+        ANTIGRAVITY_GUI,
         MCP_SERVERS,
-        Supported,
-        pieces("2026-07-17"),
-    )
-    .form(file("~/.gemini/config/mcp_config.json")),
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_MCP),
+        Basis::Documented {
+            source: "the Antigravity GUI launcher (crates/ah-agents/src/antigravity_gui.rs: the \
+                     user's own application) and the MCP documentation bundled in Antigravity \
+                     2.42.0's language server",
+            date: "2026-12-19",
+        },
+    ),
     // ---- subagents: SAC-M4's measured records,
     // `super::config_facet::SUBAGENT_RECORDS`.
     // ---- model-tiers

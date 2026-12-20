@@ -31,7 +31,7 @@ fn seed_project(home: &Path, project_id: &str, folder: &Path) {
     .unwrap();
 }
 
-/// AG1: with a fabricated app-home, `resolve_project` returns the expected id
+/// AG1: with a fabricated app-home, `find_project` returns the expected id
 /// and every path is read from the isolated home rather than the real one.
 #[test]
 fn verify_discovery_module_against_fixture_home() {
@@ -43,10 +43,11 @@ fn verify_discovery_module_against_fixture_home() {
     seed_project(home, "11111111-2222-3333-4444-555555555555", &workspace);
 
     let module = DiscoveryModule::new(home);
-    let resolved = module.resolve_project(&workspace).expect("resolves");
+    let resolved = module.find_project(&workspace);
 
     assert_eq!(
-        resolved, "11111111-2222-3333-4444-555555555555",
+        resolved.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555"),
         "an existing project covering the workspace must be reused, not duplicated"
     );
 
@@ -54,39 +55,34 @@ fn verify_discovery_module_against_fixture_home() {
     assert!(home.join(".gemini/config/projects").exists());
 }
 
-/// AG1: an unmapped workspace gets a correctly-shaped project scoped to that
-/// directory, and resolving again is idempotent.
+/// AG1, SEC-915: the launcher writes nothing in the user's own ~/.gemini, so
+/// an unmapped workspace gets no project from it (the old launcher wrote
+/// `config/projects/<id>.json` and rewrote `projects.json`): the lookup
+/// answers none, repeatedly, and the home's registry is left as it was.
 #[test]
-fn verify_project_creation_for_unmapped_workspace() {
+fn an_unmapped_workspace_gets_no_project_and_the_registry_is_untouched() {
     let tmp = tempdir().unwrap();
     let home = tmp.path();
     let workspace = home.join("branches/feature-b/repo");
     std::fs::create_dir_all(&workspace).unwrap();
 
     let module = DiscoveryModule::new(home);
-    let created = module.resolve_project(&workspace).expect("creates a project");
-    assert!(!created.is_empty());
-
-    // The project file exists and points at THIS workspace.
-    let project_file = home.join(format!(".gemini/config/projects/{created}.json"));
-    let contents = std::fs::read_to_string(&project_file).expect("project file written");
-    let parsed: serde_json::Value = serde_json::from_str(&contents).unwrap();
-    assert_eq!(
-        parsed["projectResources"]["resources"][0]["folderUri"],
-        format!("file://{}", workspace.display())
+    assert_eq!(module.find_project(&workspace), None);
+    assert_eq!(module.find_project(&workspace), None);
+    assert!(
+        !home.join(".gemini").exists(),
+        "nothing is created in the home"
     );
-
-    // Resolving again must return the same id rather than creating a second
-    // project for the same directory.
-    let again = module.resolve_project(&workspace).expect("resolves");
-    assert_eq!(created, again);
 }
 
 /// AG2: the session must bind to a dedicated per-branch project even when a
 /// pre-existing project covers the workspace's PARENT directory.
 ///
 /// This is the project-scoped half of the window-isolation guarantee: a
-/// conversation must never land in a pre-existing project's context.
+/// conversation must never land in a pre-existing project's context. Since
+/// SEC-915 the launcher does not create the dedicated project itself, so a
+/// parent's project answers none (the launch is then refused) and the
+/// registry keeps exactly the parent's file.
 #[test]
 fn verify_session_never_binds_to_preexisting_project() {
     let tmp = tempdir().unwrap();
@@ -100,21 +96,16 @@ fn verify_session_never_binds_to_preexisting_project() {
     seed_project(home, "99999999-8888-7777-6666-555555555555", &parent);
 
     let module = DiscoveryModule::new(home);
-    let resolved = module.resolve_project(&workspace).expect("resolves");
-
-    assert_ne!(
-        resolved, "99999999-8888-7777-6666-555555555555",
+    assert_eq!(
+        module.find_project(&workspace),
+        None,
         "the session must not bind to a project scoped to a parent directory"
     );
-
-    // And the dedicated project points at the branch workspace exactly.
-    let project_file = home.join(format!(".gemini/config/projects/{resolved}.json"));
-    let parsed: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(project_file).unwrap()).unwrap();
-    assert_eq!(
-        parsed["projectResources"]["resources"][0]["folderUri"],
-        format!("file://{}", workspace.display())
-    );
+    let files: Vec<_> = std::fs::read_dir(home.join(".gemini/config/projects"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files.len(), 1, "no project was added: {files:?}");
 }
 
 /// AG2: the capability registry must describe a GUI agent honestly —
@@ -139,18 +130,17 @@ fn verify_capability_model_reports_gui_agent_facets() {
         )
     );
 
-    // Extras: MCP is hostable; skills are unverified (Antigravity reads
-    // `.agents/skills`, but Agent Harbor writes none for it yet), reported
-    // rather than silently dropped, per the Extras honest-unknown convention.
-    // Both read from the configuration facet, as the Extensions translator
-    // reads them (SAC-M10).
+    // Extras: MCP is unsupported (SEC-915: its only location is the user's
+    // own ~/.gemini/config/mcp_config.json, which the launcher never
+    // writes); skills are unverified (Antigravity reads `.agents/skills`, but
+    // Agent Harbor writes none for it yet), reported rather than silently
+    // dropped, per the Extras honest-unknown convention. Both read from the
+    // configuration facet, as the Extensions translator reads them (SAC-M10).
     use ah_agents::extensions_translate::{ExtensionPieceKind, extension_piece_support};
-    assert!(
-        matches!(
-            extension_piece_support(gui, ExtensionPieceKind::Mcp),
-            ah_domain_types::ExtensionPieceSupport::Supported { .. }
-        ),
-        "Antigravity hosts MCP servers via ~/.gemini/config/mcp_config.json"
+    assert_eq!(
+        extension_piece_support(gui, ExtensionPieceKind::Mcp),
+        ah_domain_types::ExtensionPieceSupport::Unsupported,
+        "the Antigravity GUI's MCP servers have no session-private location"
     );
     assert!(matches!(
         extension_piece_support(gui, ExtensionPieceKind::Skill),
@@ -163,7 +153,7 @@ fn verify_capability_model_reports_gui_agent_facets() {
     assert_eq!(AgentSoftware::AntiGravity.cli_arg(), "agy");
 }
 
-/// AG2: the launch sequence is discovery → project resolution, with no GUI
+/// AG2: the launch sequence is discovery → project lookup, with no GUI
 /// spawned in a non-interactive context.
 #[tokio::test]
 async fn verify_ah_antigravity_launch_sequence_dry_run() {

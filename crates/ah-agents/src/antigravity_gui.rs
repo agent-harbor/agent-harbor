@@ -10,7 +10,6 @@ use ah_process_output::ReliableOutput;
 use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use sysinfo::System;
 use tracing::{info, warn};
@@ -27,30 +26,26 @@ pub struct DiscoveryResult {
     pub pid: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One project file of the application's registry
+/// (`~/.gemini/config/projects/<id>.json`, `exa.project_pb.Project` as JSON),
+/// as far as the launcher reads it. The registry is the application's own
+/// state: the launcher only reads it (SEC-915).
+#[derive(Debug, Clone, Deserialize)]
 struct ProjectConfig {
     id: String,
-    name: String,
     #[serde(rename = "projectResources")]
     project_resources: ProjectResources,
-    #[serde(default)]
-    settings: Option<HashMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ProjectResources {
     resources: Vec<ProjectResource>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ProjectResource {
     #[serde(rename = "folderUri")]
     folder_uri: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ProjectsJson {
-    projects: HashMap<String, String>,
 }
 
 /// Paths context helper supporting test home isolation.
@@ -68,10 +63,6 @@ impl AntigravityPaths {
 
     pub fn gemini_dir(&self) -> PathBuf {
         self.home_dir.join(".gemini")
-    }
-
-    pub fn projects_json(&self) -> PathBuf {
-        self.gemini_dir().join("projects.json")
     }
 
     pub fn projects_config_dir(&self) -> PathBuf {
@@ -290,96 +281,50 @@ impl DiscoveryModule {
         client.get(&url).send().await.is_ok()
     }
 
-    /// Resolve or auto-create project uuid for workspace.
-    pub fn resolve_project(&self, workspace_dir: &Path) -> Result<String, AgentError> {
-        let workspace_uri = format!("file://{}", workspace_dir.to_string_lossy());
-        let projects_config_dir = self.paths.projects_config_dir();
-
-        // Ensure parent directories exist
-        if let Err(e) = std::fs::create_dir_all(&projects_config_dir) {
-            return Err(AgentError::ConfigCreationFailed(format!(
-                "Failed to create projects config dir: {e}"
-            )));
-        }
-
-        // 1. Scan existing project files in ~/.gemini/config/projects/*.json
-        if let Ok(entries) = std::fs::read_dir(&projects_config_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "json") {
-                    if let Ok(file_content) = std::fs::read_to_string(&path) {
-                        if let Ok(project) = serde_json::from_str::<ProjectConfig>(&file_content) {
-                            for resource in &project.project_resources.resources {
-                                if resource.folder_uri == workspace_uri {
-                                    return Ok(project.id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Project is unmapped; auto-create/register it
-        let project_id = uuid::Uuid::new_v4().to_string();
-        let project_name = workspace_dir
-            .file_name()
-            .map_or("AH Workspace", |s| s.to_str().unwrap_or("AH Workspace"))
-            .to_string();
-
-        let new_project = ProjectConfig {
-            id: project_id.clone(),
-            name: project_name.clone(),
-            project_resources: ProjectResources {
-                resources: vec![ProjectResource {
-                    folder_uri: workspace_uri.clone(),
-                }],
-            },
-            settings: Some({
-                let mut map = HashMap::new();
-                map.insert("fileAccessPolicy".to_string(), "ALLOW".to_string());
-                map.insert("internetPolicy".to_string(), "ALLOW".to_string());
-                map.insert("autoExecutionPolicy".to_string(), "ALLOW".to_string());
-                map.insert("artifactReviewMode".to_string(), "NONE".to_string());
-                map
-            }),
+    /// The id of the application's existing project whose folder is exactly
+    /// `workspace_dir`, read from the application's project registry
+    /// (`~/.gemini/config/projects/*.json`, the files its language server
+    /// reads back with `ReadProjects`). `None` when no project covers that
+    /// folder itself: a project of a parent directory is not one (the
+    /// session must not land in a pre-existing project's wider context).
+    ///
+    /// Read only (SEC-915): the Antigravity GUI launcher writes nothing in
+    /// the user's own `~/.gemini`. The registry is the application's state;
+    /// creating a project is the application's act (the user adding the
+    /// folder to it), never the launcher's.
+    pub fn find_project(&self, workspace_dir: &Path) -> Option<String> {
+        // The application spells a folder as a `file://` URL without a
+        // trailing slash (2.41.x writes it percent-encoded, as
+        // `url::Url::from_directory_path` does); 2.2.x's registry held the
+        // path verbatim. Either spelling names the workspace.
+        let verbatim = format!("file://{}", workspace_dir.to_string_lossy());
+        let encoded = url::Url::from_directory_path(workspace_dir)
+            .ok()
+            .map(|url| url.as_str().trim_end_matches('/').to_string());
+        let names_workspace = |uri: &str| {
+            let uri = uri.trim_end_matches('/');
+            uri == verbatim.trim_end_matches('/') || encoded.as_deref() == Some(uri)
         };
-
-        // Write project JSON
-        let project_json_path = projects_config_dir.join(format!("{}.json", project_id));
-        let project_json_content = serde_json::to_string_pretty(&new_project).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to serialize project config: {e}"))
-        })?;
-        std::fs::write(&project_json_path, project_json_content).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to write project config file: {e}"))
-        })?;
-
-        // Update projects.json
-        let projects_json_path = self.paths.projects_json();
-        let mut projects_data = if projects_json_path.exists() {
-            let content = std::fs::read_to_string(&projects_json_path).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!("Failed to read projects.json: {e}"))
-            })?;
-            serde_json::from_str::<ProjectsJson>(&content).unwrap_or_else(|_| ProjectsJson {
-                projects: HashMap::new(),
+        let entries = std::fs::read_dir(self.paths.projects_config_dir()).ok()?;
+        let mut found: Vec<(PathBuf, String)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| {
+                let text = std::fs::read_to_string(&path).ok()?;
+                let project = serde_json::from_str::<ProjectConfig>(&text).ok()?;
+                project
+                    .project_resources
+                    .resources
+                    .iter()
+                    .any(|resource| names_workspace(&resource.folder_uri))
+                    .then_some((path, project.id))
             })
-        } else {
-            ProjectsJson {
-                projects: HashMap::new(),
-            }
-        };
-
-        projects_data
-            .projects
-            .insert(workspace_dir.to_string_lossy().to_string(), project_name);
-        let updated_content = serde_json::to_string_pretty(&projects_data).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to serialize projects.json: {e}"))
-        })?;
-        std::fs::write(&projects_json_path, updated_content).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to update projects.json: {e}"))
-        })?;
-
-        Ok(project_id)
+            .collect();
+        // Directory order is arbitrary: the same registry answers the same
+        // project on every launch.
+        found.sort();
+        found.into_iter().next().map(|(_, id)| id)
     }
 
     /// Launch/ensure the app is running.
@@ -1101,15 +1046,136 @@ pub fn conversation_is_complete(metadata: &str) -> bool {
         .any(|(_, rest)| !UNSET.contains(&rest.trim()))
 }
 
+/// Why a launch with MCP servers is refused (SEC-915): each server is
+/// `unsupported` with `no-session-private-location`, the reason the
+/// configuration facet records for the Antigravity GUI's `mcp-servers`.
+fn mcp_servers_refusal(servers: &[crate::mcp_config::McpServerConfig]) -> String {
+    let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+    format!(
+        "the Antigravity GUI cannot be given the MCP servers {names:?}: unsupported ({}: its \
+         MCP servers are read from the user's own ~/.gemini/config/mcp_config.json, which an \
+         `ah antigravity` launch never writes)",
+        crate::agent_config::delivery::NO_SESSION_PRIVATE_LOCATION
+    )
+}
+
+/// Why a launch into a folder the application has no project for is
+/// refused (SEC-915): the launcher does not register projects in the user's
+/// ~/.gemini, so the folder must become a project the way a user makes one.
+fn no_project_refusal(workspace: &Path) -> String {
+    format!(
+        "Antigravity has no project for {}: add the folder to Antigravity as a project (as a \
+         user does in the application), then launch again. Agent Harbor does not register \
+         projects in the user's ~/.gemini",
+        workspace.display()
+    )
+}
+
+/// What a launch does when the application has no project for the
+/// launch's workspace folder (SEC-915, open question 12 of
+/// `specs/Antigravity-Launcher.md`, an operator decision).
+///
+/// The launcher never writes the application's project registry in the
+/// user's own `~/.gemini` itself, under either value. No command-line flag,
+/// configuration key or environment variable selects a value: a launch
+/// always runs with the default, [`MissingProject::Refuse`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MissingProject {
+    /// Refuse the launch, naming the remedy (add the folder to Antigravity
+    /// as a project).
+    #[default]
+    Refuse,
+    /// Ask the application's own language server to create the project
+    /// (`CreateProject`, over the discovered port with its CSRF token),
+    /// naming only the launch's workspace folder
+    /// ([`create_project_request`]), then read the project the application
+    /// made from its registry. The application, not Agent Harbor, writes
+    /// the registry.
+    AskApplication,
+}
+
+/// The body of the `CreateProject` request a launch with
+/// [`MissingProject::AskApplication`] sends for `workspace`, the launch's own
+/// workspace folder: an `exa.project_pb.Project` (the request's `project`
+/// field) whose only resource is that folder, and nothing else. The request
+/// has two more fields, `backend` and `files`, and the project has an id, a
+/// name, settings, permission grants and more (the `exa.language_server_pb`
+/// and `exa.project_pb` descriptors in Antigravity 2.42.0's language
+/// server); none is set (SEC-915).
+///
+/// The folder is spelled as the application spells its own projects'
+/// folders, a percent-encoded `file://` URL without a trailing slash.
+/// `None` for a path that is not absolute, which names no folder.
+pub fn create_project_request(workspace: &Path) -> Option<serde_json::Value> {
+    let folder = url::Url::from_directory_path(workspace).ok()?;
+    Some(serde_json::json!({
+        "project": {
+            "projectResources": {
+                "resources": [ { "folderUri": folder.as_str().trim_end_matches('/') } ]
+            }
+        }
+    }))
+}
+
 /// Launcher/executor implementation for `ah antigravity`.
 pub struct AntigravityGuiAgent {
     discovery: DiscoveryModule,
+    missing_project: MissingProject,
 }
 
 impl AntigravityGuiAgent {
     pub fn new(home_dir: &Path) -> Self {
         Self {
             discovery: DiscoveryModule::new(home_dir),
+            missing_project: MissingProject::default(),
+        }
+    }
+
+    /// The launcher with `policy` for a workspace folder the application has
+    /// no project for. Production launches never call this and keep the
+    /// default ([`MissingProject::Refuse`]); it exists so the
+    /// [`MissingProject::AskApplication`] route can be verified before the
+    /// operator decides on it.
+    pub fn with_missing_project(mut self, policy: MissingProject) -> Self {
+        self.missing_project = policy;
+        self
+    }
+
+    /// The application's project for exactly `workspace`, the launch's
+    /// workspace folder, by the launcher's [`MissingProject`] policy when
+    /// the application has none yet. SEC-915: the launcher itself writes
+    /// nothing in the user's own `~/.gemini`.
+    async fn workspace_project(
+        &self,
+        discovery: &DiscoveryResult,
+        workspace: &Path,
+    ) -> Result<String, AgentError> {
+        if let Some(id) = self.discovery.find_project(workspace) {
+            return Ok(id);
+        }
+        match self.missing_project {
+            MissingProject::Refuse => Err(AgentError::ConfigurationError(no_project_refusal(
+                workspace,
+            ))),
+            MissingProject::AskApplication => {
+                let request = create_project_request(workspace).ok_or_else(|| {
+                    AgentError::ConfigurationError(format!(
+                        "the workspace folder {} is not an absolute path",
+                        workspace.display()
+                    ))
+                })?;
+                // `CreateProjectResponse` carries no field (the 2.42.0
+                // descriptor), so the project's id is read back from the
+                // registry the application wrote.
+                LanguageServerClient::new(discovery).call("CreateProject", request).await?;
+                self.discovery.find_project(workspace).ok_or_else(|| {
+                    AgentError::ConfigurationError(format!(
+                        "Antigravity was asked to create a project for {} and has none: {}",
+                        workspace.display(),
+                        no_project_refusal(workspace)
+                    ))
+                })
+            }
         }
     }
 
@@ -1183,10 +1249,11 @@ impl AntigravityGuiAgent {
 
     /// Create a conversation and return its id.
     ///
-    /// The conversation is created inside `project_id` — the dedicated
-    /// per-branch project resolved by [`DiscoveryModule::resolve_project`] —
-    /// which is the project-scoped half of the window-isolation guarantee: the
-    /// session can never land in a pre-existing project's context.
+    /// The conversation is created inside `project_id` — the application's
+    /// project for exactly the branch workspace, found by
+    /// [`DiscoveryModule::find_project`] — which is the project-scoped half of
+    /// the window-isolation guarantee: the session can never land in a
+    /// project of a parent directory.
     pub async fn new_conversation(
         &self,
         discovery: &DiscoveryResult,
@@ -1306,6 +1373,21 @@ impl AgentExecutor for AntigravityGuiAgent {
             config.working_dir
         );
 
+        // SEC-915: the Antigravity GUI launcher writes nothing in the user's
+        // own ~/.gemini. The only MCP location the application is known to
+        // read is the user's `~/.gemini/config/mcp_config.json` (and a
+        // plugin's), and `ah antigravity` runs the user's own application
+        // (`agent_config::delivery::runs_with_launch_home`), so no MCP server
+        // has a session-private location. The launch is refused before the
+        // application is touched rather than run without the servers it was
+        // asked for (`specs/Shared-Agent-Configuration/README.md` § Delivery,
+        // `no-session-private-location`).
+        if !config.mcp_servers.is_empty() {
+            return Err(AgentError::ConfigurationError(mcp_servers_refusal(
+                &config.mcp_servers,
+            )));
+        }
+
         let interactive = config.interactive && !config.output_config.non_interactive;
         self.discovery.ensure_running(interactive)?;
 
@@ -1324,19 +1406,13 @@ impl AgentExecutor for AntigravityGuiAgent {
             }
         }
 
-        // Resolve workspace to project id
-        let project_id = self.discovery.resolve_project(&config.working_dir)?;
-        info!(
-            "Resolved workspace to Antigravity project UUID: {}",
-            project_id
-        );
-
-        // Merge and write MCP config if present
-        if !config.mcp_servers.is_empty() {
-            let mcp_path = config.home_dir.join(".gemini/config/mcp_config.json");
-            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
-                .map_err(AgentError::ConfigCreationFailed)?;
-        }
+        // The workspace's project: one the application already has for this
+        // folder, read from its registry, or (only under
+        // `MissingProject::AskApplication`) one the application creates for
+        // the launch's own workspace folder. SEC-915: the launcher never
+        // creates or registers one in the user's ~/.gemini itself.
+        let project_id = self.workspace_project(&disc, &config.working_dir).await?;
+        info!("Resolved workspace to Antigravity project UUID: {project_id}");
 
         // The conversation is created through `agentapi`, not by spawning a
         // long-lived child: the agent itself lives inside the already-running
@@ -1554,28 +1630,61 @@ mod tests {
         assert!(ExistingProfile::open(Path::new("relative")).unwrap_err().contains("absolute"));
     }
 
-    #[tokio::test]
-    #[serial_test::parallel(env)]
-    async fn test_resolve_project_creation() {
+    /// SEC-915: the project lookup reads the application's registry and
+    /// writes nothing in the home it is given (the user's own, in
+    /// production): an unmapped folder answers `None` and the home stays as
+    /// it was, a mapped one answers its id in either `folderUri` spelling,
+    /// and a parent directory's project is not the workspace's.
+    #[test]
+    fn the_project_lookup_writes_nothing_in_the_home() {
         let tmp = tempdir().unwrap();
-        let module = DiscoveryModule::new(tmp.path());
-
-        let workspace = tmp.path().join("my-test-workspace");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let module = DiscoveryModule::new(&home);
+        let workspace = tmp.path().join("my test workspace");
         std::fs::create_dir_all(&workspace).unwrap();
 
-        let project_id = module.resolve_project(&workspace).unwrap();
-        assert!(!project_id.is_empty());
+        assert_eq!(module.find_project(&workspace), None);
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "nothing is created in the home"
+        );
 
-        // Second call should return the same project ID
-        let second_id = module.resolve_project(&workspace).unwrap();
-        assert_eq!(project_id, second_id);
-
-        // Verify files exist in mock home
-        let projects_json_path = tmp.path().join(".gemini/projects.json");
-        assert!(projects_json_path.exists());
-
-        let project_config_path =
-            tmp.path().join(format!(".gemini/config/projects/{}.json", project_id));
-        assert!(project_config_path.exists());
+        let projects = home.join(".gemini/config/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let project = |id: &str, uri: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": "n",
+                "projectResources": { "resources": [ { "folderUri": uri } ] },
+            })
+            .to_string()
+        };
+        std::fs::write(
+            projects.join("p.json"),
+            project("parent", &format!("file://{}", tmp.path().display())),
+        )
+        .unwrap();
+        assert_eq!(module.find_project(&workspace), None, "a parent's project");
+        let encoded = url::Url::from_directory_path(&workspace).unwrap();
+        std::fs::write(
+            projects.join("w.json"),
+            project("ws", encoded.as_str().trim_end_matches('/')),
+        )
+        .unwrap();
+        assert_eq!(module.find_project(&workspace).as_deref(), Some("ws"));
+        std::fs::write(
+            projects.join("w.json"),
+            project("ws2", &format!("file://{}", workspace.display())),
+        )
+        .unwrap();
+        assert_eq!(module.find_project(&workspace).as_deref(), Some("ws2"));
+        let names: Vec<_> = std::fs::read_dir(&projects)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "no project file was added: {names:?}");
+        assert!(!home.join(".gemini/projects.json").exists());
     }
 }

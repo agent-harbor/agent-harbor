@@ -544,6 +544,10 @@ pub fn antigravity() -> antigravity::AntiGravityAgent {
     antigravity::AntiGravityAgent::new()
 }
 
+/// The Antigravity GUI launcher on the user's real home, where the user's
+/// running application keeps its logs and project registry. The launcher
+/// only reads there (SEC-915: it writes nothing in the user's own
+/// `~/.gemini`).
 pub fn antigravity_gui() -> antigravity_gui::AntigravityGuiAgent {
     let home = ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
     antigravity_gui::AntigravityGuiAgent::new(&home)
@@ -613,6 +617,7 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
         "antigravity" => {
+            // Read only (SEC-915), as in `antigravity_gui()`.
             let home =
                 ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
             Some(Box::new(antigravity_gui::AntigravityGuiAgent::new(&home)))

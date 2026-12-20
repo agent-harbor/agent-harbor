@@ -720,6 +720,15 @@ pub(super) const ANTIGRAVITY_GUI_NO_SESSION_SETTINGS: &str = "no-session-private
      Antigravity GUI is one running application whose settings (~/.gemini/config) every session \
      shares, and its launcher passes it no setting of the session's own";
 
+/// Why an MCP server is `unsupported` in the Antigravity GUI (SEC-915): the
+/// application reads its MCP servers from the user's own
+/// `~/.gemini/config/mcp_config.json` (and a plugin's), the launcher reaches
+/// the user's own application, and it writes nothing in the user's
+/// `~/.gemini`.
+pub(super) const ANTIGRAVITY_GUI_NO_SESSION_MCP: &str = "no-session-private-location: the \
+     Antigravity GUI reads MCP servers from the user's own ~/.gemini/config/mcp_config.json, \
+     which an `ah antigravity` launch never writes";
+
 /// The basis of an Antigravity GUI record that follows from how the launcher
 /// starts the application rather than from one release.
 pub(super) const ANTIGRAVITY_GUI_LAUNCHER: Basis = Basis::Documented {

@@ -917,10 +917,10 @@ fn mcp_config_target(agent: AgentSoftware, root: &Path) -> Option<McpConfigTarge
             path: root.join(".codex").join("config.toml"),
             format: McpConfigFormat::CodexToml,
         }),
-        AgentSoftware::Antigravity => Some(McpConfigTarget {
-            path: root.join(".gemini").join("config").join("mcp_config.json"),
-            format: McpConfigFormat::Json,
-        }),
+        // The Antigravity GUI has none (SEC-915): its MCP servers are read
+        // from the user's own `~/.gemini/config/mcp_config.json`, which is
+        // never written, and its configuration facet reports each server
+        // `unsupported` (`no-session-private-location`).
         _ => None,
     }
 }

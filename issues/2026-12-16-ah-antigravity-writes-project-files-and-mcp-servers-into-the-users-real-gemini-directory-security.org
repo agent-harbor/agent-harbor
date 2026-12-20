@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-20
   :recorded: 2026-12-16
   :observed_in: agent-harbor origin/agents 43050df963 and sac b7ffb88ea1 (SAC-M9, same code in both; code reading), with the locations confirmed on Antigravity.app 2.41.1 (m3, macOS 26.5.1)
   :area: crates/ah-agents/src/antigravity_gui.rs (=AntigravityGuiAgent::prepare_launch=, =DiscoveryModule::resolve_project=); crates/ah-agents/src/lib.rs (=antigravity_gui=, =agent_by_name= "antigravity"); crates/ah-agents/src/mcp_config.rs (=merge_and_write_mcp_config=)
@@ -124,6 +125,32 @@
   - Both: a test that runs =prepare_launch= against a stand-in home, with
     =resolve_real_user_home= pointed at it, and asserts that nothing under
     =.gemini/= is created or changed.
+
+* Resolution (2026-12-20, SEC-915)
+
+  The Antigravity GUI launcher writes nothing in the user's own =~/.gemini=.
+
+  - *Projects.* The launcher only reads the application's project registry
+    (=DiscoveryModule::find_project=) and uses the project whose folder is
+    exactly the launch's workspace folder, never a parent directory's
+    project. A folder the application has no project for is refused, and
+    the refusal names the remedy: add the folder to Antigravity as a
+    project, then launch again. No project file is created and
+    =projects.json= is not rewritten.
+  - *MCP servers.* MCP servers are not delivered to the Antigravity GUI. Its
+    configuration facet reports each one =unsupported= with
+    =no-session-private-location=, so a =required= server fails the launch;
+    MCP servers given to the launch refuse it before the application is
+    reached; an Extension's MCP server is reported and nothing is written for
+    it. The user's =mcp_config.json= is left as it was.
+  - Commands and rules are delivered into the workspace as before, and torn
+    down at the end of the session.
+
+  Tests: =crates/ah-agents/tests/antigravity_gui_users_home.rs= runs a
+  launch's preparation and its teardown against a stand-in user's home and
+  compares every file and directory under it byte for byte, for a launch
+  with commands and rules, one with MCP servers and one into a folder
+  without a project.
 
 * Related
 
