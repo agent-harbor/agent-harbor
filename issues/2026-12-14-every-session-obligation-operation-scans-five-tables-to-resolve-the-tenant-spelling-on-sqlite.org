@@ -1,0 +1,37 @@
+#+TITLE: Every session-obligation operation on SQLite scans five tables to resolve the tenant's UUID spelling
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-14
+  :observed_in: crates/ah-local-db/src/session_obligations.rs, =SessionObligationStore::operation_org_id=, agents at 73b33d2b9f
+  :area: crates/ah-local-db (session obligations, SQLite)
+  :END:
+
+* Observed
+
+  =begin_operation= calls =operation_org_id= first. On SQLite it acquires a
+  pooled connection and runs one =SELECT DISTINCT org_id FROM <table> WHERE
+  lower(org_id) IN (?, ?, ?, ?)= for each of =orgs=,
+  =session_obligations=, =session_recovery_attempts=,
+  =session_continuation_operations=, =executor_session_assignments= and
+  =session_recovery_evidence=, to find which spelling of the tenant's UUID
+  the database uses and to refuse ambiguous or conflicting ones. =lower()=
+  on the column prevents any index from serving the lookup, so each is a
+  table scan. The result is not remembered: the stores are built per call.
+
+* Cost
+
+  Every obligation operation pays it, not only the runner heartbeat found in
+  the RA-M4 follow-up (one per session every 5 s, about 13 statements per
+  beat before the heartbeat fast path). On a daemon with many sessions and
+  large ledgers it grows with the table sizes.
+
+* Fix sketch
+
+  Resolve the spelling once per database and tenant (on the =Database=, or
+  at open), re-resolving when a write introduces a new spelling; or
+  normalise the stored spelling in a migration and compare =org_id= directly
+  (PostgreSQL already does: =operation_org_id= returns the canonical form at
+  once). Keep the refusal of ambiguous aliases, which is a tenant-isolation
+  guard, at the one place the spelling is resolved.
