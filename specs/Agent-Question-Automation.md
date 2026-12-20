@@ -558,10 +558,26 @@ timeline, measured from the moment it entered the inbox:
 | `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived |
 | `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`           |
 | `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`     | `10m`          |
+| `manager.notification-hold`     | `--notification-hold <DURATION>` / `AH_NOTIFICATION_HOLD`         | duration                       | `15m`          |
 
-All three are precedence-participating, with defaults applied after the layers merge,
+All four are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
-(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m" } }`).
+(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m",
+"notificationHold": "15m" } }`).
+
+Before the Manager presents an item to the operator (a draft, a reframe or a pass-on),
+it enhances the question: it makes it well-formed and attaches a decision bundle; it
+does not when it answers the item itself
+([Manager-Agent.md → Enhancing a question before it is presented](Manager-Agent.md#enhancing-a-question-before-it-is-presented)).
+`auto-draft` is therefore the mode in which the operator gets every question enhanced
+with a proposed answer, and there is no separate setting for it. For an item whose
+category is in `auto-draft` or `auto-answer`, the notification at time 0 in the table
+above is held while the Manager prepares what it will present, for at most
+`manager.notification-hold` at `normal` effective priority; the holds of the other
+levels scale from it, and an `urgent` item is notified at once. The timeline's times
+still count from entry. _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the
+urgency-scaled hold. ☐ Pending (the operator's rework of 2026-12-18): when the Manager
+enhances, what ends the hold, and the key's name.
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved

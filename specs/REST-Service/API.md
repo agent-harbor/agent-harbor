@@ -3592,6 +3592,23 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   the consent boundary or the held rule did not carry out, records none.
   The record goes with the item: a session's next wait is a new item, with
   none.
+- `enhancement` (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ ☐ Pending:
+  the field's name, and when it is present (the operator's rework of 2026-12-18);
+  [Manager-Agent.md → Enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented)):
+  the Manager's enhancement of the question, present once a Manager fork started to
+  enhance it before presenting it, with the fields `state` (`studying`, `refining` or
+  `ready`), `bundle` (a `DecisionBundle` or `null`), `forkSessionId`, `rounds`,
+  `holdUntil`, `since` and `updatedAt`. `studying` is set when the fork starts the
+  enhancement, `refining` and `ready` by the bundle's verdict, and `rounds` counts the
+  `refine` verdicts. An item the Manager answers without presenting it has no record. An
+  item whose notification is held while the Manager prepares it is listed all the same;
+  `holdUntil` is when the hold ends at the latest (by the item's `effectivePriority` and
+  `manager.notification-hold`), recomputed when that priority changes, and `null` once
+  the notification is sent or for an item that is not held. While `state` is `studying`
+  or `refining`, a client shows the "Manager preparing" indicator and labels `bundle`
+  partial (_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ for the
+  indicator, the partial bundle and the urgency-scaled hold; ☐ pending: the indicator's
+  label). The record goes with the item, as `managerDisposition` does.
 - `lastMessage` (2026-12-04, the inbox page's ended-turn card in
   WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
   agent's last message of the turn (its thinking left out), kept to 2000
@@ -3911,6 +3928,30 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
   session, over the daemon's fleet connection, and that server's answer or
   refusal is relayed. In both cases the relaying server cancels its own
   scheduler's evaluation of the item after the owner answered.
+
+#### Attach the Manager's bundle to an item
+
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)_ (☐ pending: the route's name)
+([Manager-Agent.md → Enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented);
+`ah agent bundle`).
+
+- `PUT /api/v1/inbox/items/{itemId}/enhancement`, body
+  `{"bundle": DecisionBundle}` (§ Manager Conversations, `Turn`).
+- `200 OK` with the item's `enhancement` record. The bundle replaces any earlier
+  one; `verdict: ready` sets `ready`, and the held notification is released when the
+  Manager presents the item (its draft, reframe or pass-on); `refine` sets
+  `refining`. `400` for a malformed bundle, and for `refine` on an item with no
+  revisable feedback request (a held question). `404` when the item is not waiting.
+  `409` when the operator holds the item (the user's send or `stop-manager`): the
+  operator's answer ends the Manager's work on it.
+- Who may call: a Manager's token, while the item's claim is held for that
+  Manager's evaluation (§ Claim an inbox item); the route is on the Manager
+  token's allowlist and needs no consent from the item's session. Every other
+  credential is `403`.
+- The `refine` comment to the asker is a separate call,
+  `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/comments`
+  ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
+  which the server records with author `manager` for a Manager's token.
 
 <a id="deliver-a-manager-decision"></a>
 
@@ -8297,6 +8338,9 @@ router is refused until it is listed. The allowlist
   the Manager session's id and only on an item whose session consented to its act
   (_Approved 2026-12-06 by ZK (Manager session's own claim)._;
   [Claim an inbox item → A Manager session's own claim](#a-manager-sessions-own-claim)).
+- _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ The Manager's bundle,
+  `PUT /inbox/items/{itemId}/enhancement`, with no consent check (§ Attach the Manager's
+  bundle to an item).
 
 A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
 `[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
@@ -8354,8 +8398,11 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 {
   "id": "conv_01JD2X...",
   "title": "AREQ ledger in the TUI",
-  "origin": "operator" | "event" | "schedule" | "split",
+  "origin": "operator" | "event" | "schedule" | "split" | "agent",
   "originReason": null,                 // free text from the Manager for event/schedule
+  "agent": "manager",                   // the journal-mode agent whose conversation this is: "manager" or a voice app's id
+  "askedBy": null,                      // origin = agent: { "sessionId"?, "label"? }, the asking session or a relayed label
+  "mandate": "answer",                  // "answer" | "enhance", fixed at creation
   "originEvent": null,                  // { kind, title, url?, at? } of an event origin (HOME-22)
   "splitFrom": null,                    // conversation id when origin = split
   "state": "active" | "settled" | "hidden",
@@ -8375,22 +8422,60 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 }
 ```
 
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ `origin: "agent"` and
+`askedBy`; _approved 2026-12-18 by ZK (manager ask and the Secretary)_: `agent` and `mandate`
+([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)).
+`agent` names the agent operated in journal mode that the conversation belongs to: the
+routes below serve the conversations of every such agent, and the Manager's are those
+with `"agent": "manager"`. An `agent` conversation is the asking agent's
+(_Approved 2026-12-17 by ZK (mgr-ask ruling 1: an agent's thread is the asking agent's conversation)._):
+it is never announced in the main conversation and makes no inbox item for being started.
+Its Manager turns wait on the asker, so their ending makes none either.
+
 ###### `Turn`
 
 ```text
 {
   "seq": 3,                              // 1-based, dense per conversation
-  "author": "operator" | "manager" | "system",
+  "author": "operator" | "manager" | "system" | "agent",
   "text": "Markdown",
   "at": "...",
-  "forkSessionId": null                  // the event fork that served a manager turn
+  "forkSessionId": null,                 // the event fork that served a manager turn
+  "bundle": null                         // a manager turn of an enhance conversation: its DecisionBundle
 }
 ```
+
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ `author: "agent"` is the
+asker's turn in an `agent` conversation. It starts no distillation session (FM-AREQ28
+reads the operator's turns only). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ `bundle`, a `DecisionBundle`
+([Manager-Agent.md → The decision bundle](../Manager-Agent.md#the-decision-bundle)):
+
+```text
+{
+  "verdict": "ready" | "refine",
+  "links": [ { "target": "specs/Inbox-Prioritization.md#next-item-selector", "label": "Next-item selector", "why": "owns the order" } ],
+  "situation": "a few lines, soft limit manager.situation-limit (default 1200 characters): who and what the decision affects, what each option does",
+  "gaps": [ "string" ],
+  "requests": [ "string" ]               // verdict = refine: what the asker must add or change
+}
+```
+
+A bundle with any other field is `400`. The `situation` limit is soft
+(_Approved 2026-12-17 by ZK (manager ask and the Secretary)._): a `situation` longer than
+`manager.situation-limit` (default 1200 characters; a workspace configuration value,
+[Configuration.md → `[manager]` Section](../Configuration.md#manager-section)) is
+stored whole, and the answer that accepted it (`201 Turn`, or the `200` of
+`PUT /inbox/items/{itemId}/enhancement`) carries
+`"warnings": [{"code": "situation_over_limit", "limit": 1200, "length": 1534}]`. An
+answer with no warning has no `warnings` field.
 
 ###### `GET /api/v1/manager/conversations`
 
 Query: `state=active|settled|hidden|all` (default: what the tree shows =
-active + settled that are not yet hidden). `200`:
+active + settled that are not yet hidden). ☐ Proposed (2026-12-17), approval pending:
+`agent=<name>` lists that journal-mode agent's conversations (default `manager`),
+`origin=agent` lists `agent` conversations, which are left out otherwise, and `askedBy=<sessionId>` lists the conversations that
+session asked. `200`:
 
 ```text
 {
@@ -8408,6 +8493,47 @@ chars). The Manager (`ah agent conversation start`) sends `origin` and its
 first message becomes a `manager` turn. `201` `Conversation` (=
 `ConversationSummary` + `"turns": [Turn]`). `400` when `origin = split` without
 `splitFrom`, or `splitFrom` unknown.
+
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)_ (`ah manager ask`,
+FM-AREQ57), except the points marked ☐ pending. The body also takes
+`"agent"?: string`, `"mandate"?: "answer"|"enhance"` (default `answer`; ☐ pending: the value `enhance`) and
+`"asker"?: string` (_approved 2026-12-18 by ZK (manager ask and the Secretary)_).
+
+- **Which agent** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). `agent` (default `manager`) names the journal-mode agent
+  the conversation belongs to: `manager`, or a journal-mode voice app's `[[voice_apps]]`
+  `id`. The ACP facade offers each of these agents as its own agent
+  ([ACP.md → The Manager's conversations as ACP sessions](../ACP.md#the-managers-conversations-as-acp-sessions)).
+  `404 {"code": "unknown_agent"}` when the server operates no agent by that name,
+  `400 {"code": "not_journal_mode"}` for an agent operated in `session` mode, and `400`
+  for `mandate: "enhance"` with an agent other than the Manager. Every later route
+  takes the conversation id alone.
+- **A session asks.** A session capability token (`AhSessionToken`) may create a
+  conversation. The server sets `origin: "agent"` and `askedBy.sessionId` to the
+  token's session, whatever the body says, and the message is an `agent` turn. With
+  that token the session may read the conversations it asked (`GET` the conversation,
+  `turns` and `events`) and add `agent` turns to them; every other conversation is
+  `404` to it, and the other conversation routes are `403`.
+- **A user relays an agent's question** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). With a user credential, `asker` sets
+  `origin: "agent"` and `askedBy.label`, and the message is an `agent` turn.
+  `asker` with a session token is `400`.
+- ☐ Pending: a Manager's token may not create an `agent` conversation (`403`, `asker`
+  or not).
+- **Forwarded to the hub.** _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+  The hub's Manager answers the questions of the sessions on every executor of the hub,
+  a hub it cannot reach is `502` (`hub_unreachable`, CLI exit 5), and a session the hub
+  does not know, or a server connected to no hub, is answered by that server's own
+  Manager
+  ([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask),
+  "Which Manager"). ☐ Pending (how the call crosses): a daemon forwards the conversation
+  calls a session token makes on its session listener (this route, `GET` the
+  conversation, `turns` and `events`), for a session the hub placed or that is
+  registered with the hub, to the same route on the hub over its fleet connection, as a
+  server-to-server call with the fleet-connection credential, the way the scheduler's
+  decisions and a relayed prompt travel (§ Claim an inbox item), and streams the hub's
+  answer back. The forwarded call names the asking session; the hub sets
+  `askedBy.sessionId` from that name only for a session on the forwarding executor and
+  refuses any other with `403`. The conversation lives on the hub under the hub's id. A
+  user's create is not forwarded: the user names a hub with `ah manager ask --hub`.
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
 
@@ -8481,7 +8607,12 @@ delivered, and none twice. The same stream is served at
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
 Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
-The WebUI sends only `text` (an operator turn). The Manager's
+The WebUI sends only `text` (an operator turn). _Approved 2026-12-17 by ZK (manager ask
+and the Secretary)._ In an `agent` conversation a turn without `author: "manager"` is an
+`agent` turn, and a session token adds only `agent` turns to the conversations it asked
+(`403` for `author: "manager"`). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+`"bundle"?: DecisionBundle` comes with a `manager` turn of an `enhance` conversation,
+which requires it (`400` without it, and `400` for a bundle elsewhere). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
 makes it `active` again (FM-AREQ46). The turn router decides where an
 operator turn goes

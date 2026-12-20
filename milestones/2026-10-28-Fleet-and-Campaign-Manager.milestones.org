@@ -110,6 +110,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
 - [ ] FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
+- [ ] FM28: ah manager ask: One-Shot Questions, Follow-Up Threads and Enhance Threads
+- [ ] FM29: The Old-School Fleet Workflow Asks the Manager Through ah manager ask
+- [ ] FM30: Comments and In-Place Revisions of Feedback Requests (AFB-AREQ4, AFB-AREQ5)
+- [ ] FM31: The Manager Enhances an Inbox Item Before Presenting It
 - [ ] FM32: Commits Reach the Manager as Deltas in Its Pre-Fork Baseline
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
@@ -4487,6 +4491,339 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: ScriptedManagerLlm; a manual clock
       negative_control: a turn inside the window after the journal moved on also gets a fresh fork
+
+** FM28: ah manager ask: One-Shot Questions, Follow-Up Threads and Enhance Threads
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM17 FM25 FM27
+   :complexity: high
+   :END:
+
+   The operator's request of 2026-12-17 (=specs/Manager-Agent.md= =FM-AREQ57=..=FM-AREQ59=): a CLI API to the Manager for one-shot questions with follow-up threads, and the enhancement of a question before it is presented (a well-formed question with a decision bundle). This milestone builds =ah manager ask= and its =enhance= threads; the enhancement of inbox items is FM31. =ah manager ask= is one more entry point into the routing every message to the Manager takes: it resolves its sender and calls the conversation routes and the turn router, as the WebUI, the TUI, the ACP facade and channel bindings do, and adds no route or router of its own (the operator's direction of 2026-12-18).
+
+   Approvals, all relayed by fm-mgr. 2026-12-17: an agent's thread is the asking agent's conversation (agent origin, no main-conversation announcement, no inbox item for being started, opened from the asking session); the command blocks until the answer, prints only the thread id on =--timeout= (default =10m=, exit 3) and =--thread <id> --wait= collects the answer; agent turns are untrusted input and start no distillation; in an agent's thread the Manager takes no consent-guarded act or product decision and sends the asker to a feedback request; =--agent <name>= asks any journal-mode agent; one Manager per hub answers the questions of every executor's sessions, may run on any executor and is pinned by =[manager] executor=; the =situation= limit is soft, default 1200. 2026-12-18: =--file=, =--mandate= and its threads, =--title=, =--asker=, =--hub=, =--json=, the names =--agent= takes with its refusals and the =agent= field, the other exit statuses and FM29's flow; that a daemon forwards a session's question to the hub, an unreachable hub exits 5, and a session the hub does not know or a server with no hub is answered by its own Manager; the =situation= limit as an ordinary workspace configuration value. Pending: the mandate value =enhance= (the word "Secretary" leaves every API name, the operator's rework of 2026-12-18); how the forwarded call crosses to the hub and names the asking session; the session listener admitting the conversation routes; the statement of the shared routing; the conversation list filters; the refusal of an =agent= conversation to a Manager's token.
+
+   This milestone does not need FM30's comments and revisions of feedback requests: only the negotiation over a feedback request does, and that is FM31's. The disagreement between chat dispatch and the Manager's main conversation (=issues/2026-12-18-chat-dispatch-and-the-manager-main-conversation-disagree.org=) does not block it: =ah manager ask= already uses the conversation routes and the turn router.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ57; The turn router; Manager Conversations (Questions from the command line); Enhancing a question before it is presented (The decision bundle)
+      summary: ah manager ask is one more entry point into the routing every message to the Manager or a journal-mode agent takes: it resolves its sender (the user, an agent session by its capability token, a relayed label) and calls the same conversation routes and turn router. A question is a conversation turn and follows every conversation rule; --agent asks any journal-mode agent under the same rules. An agent's thread has origin agent, is the asking agent's conversation, and its turns start no distillation; in it the agent takes no consent-guarded act and sends the asker to a feedback request. A session's question goes to its hub's Manager, which answers the sessions of every executor and may itself run on any executor; the session's daemon forwards the conversation calls to the hub over its fleet connection, naming the asking session. An enhance thread's Manager turns carry a decision bundle of links and a short situation, never an answer; the situation's limit is soft (manager.situation-limit, default 1200, a workspace configuration value). Approved 2026-12-17 and 2026-12-18 by ZK (relayed by fm-mgr) as the description lists; pending: the mandate value enhance, how the forwarded call crosses and names the session, and the statement of the shared routing.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/CLI/manager.md
+      sections: ah manager ask; ah agent conversation (reply --bundle-file)
+      summary: ah manager ask is a thin client of the conversation routes with --thread, --wait, --timeout (default 10m), --agent, --mandate answer|enhance, --asker and --hub, printing the answer and the thread id, only the thread id on a timeout, and exit statuses 0 to 5. --agent names a journal-mode agent (manager, or a journal-mode voice app's id); an unknown or session-mode agent is refused by the server (exit 4), and --mandate enhance with another agent is a usage error (exit 2). Inside a session the hub's Manager answers through the session's own listener; an unreachable hub exits 5. A bundle whose situation is over manager.situation-limit is sent with the server's warning printed on stderr. Approved 2026-12-17 and 2026-12-18; pending: the mandate value enhance and how the call crosses to the hub.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Manager Conversations (ConversationSummary, Turn, DecisionBundle, GET and POST /manager/conversations, POST turns)
+      summary: Conversations gain origin agent, askedBy, agent and mandate (answer or enhance); the conversation routes serve every journal-mode agent's conversations, chosen by agent on creation and listing (404 unknown_agent, 400 not_journal_mode); turns gain author agent and a bundle; a session capability token creates and follows only its own agent conversations; a daemon forwards a session's conversation calls to the hub over its fleet connection, naming the session, which the hub accepts only for a session on that executor (502 hub_unreachable); a situation over manager.situation-limit is stored with a situation_over_limit warning. Approved 2026-12-17 and 2026-12-18: origin agent, askedBy, author agent, the session-token rules, agent, mandate, bundle, asker, the forwarding to the hub and its 502, and the soft situation limit; pending: the value enhance, how the forwarded call crosses and names the session, the list filters, and the refusal of an agent conversation to a Manager's token.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/Sensitive-Data-Sources.md
+      sections: Session listener: the only daemon port a sandbox reaches
+      summary: The session listener admits a session token on the Manager conversation routes a session asks on, for ah manager ask.
+      commits: the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: [manager] Section (answering timeline keys: situation-limit)
+      summary: manager.situation-limit, the soft limit on a decision bundle's situation (default 1200 characters), an ordinary workspace configuration value resolved through the system, user, repo and repo-user layers for the workspace whose Manager writes the bundle; a longer situation is accepted with a warning. Approved 2026-12-17 and 2026-12-18 by ZK (relayed by fm-mgr).
+      commits: cf0e8667d7 and the commit that applies the operator's rework of 2026-12-18
+      approval: approved 2026-12-18 by ZK (relayed by fm-mgr)
+
+*** Deliverables
+    - [ ] Slice 1, =ah manager ask= with the =answer= mandate: the agent origin, =askedBy= and =agent= turns in the conversation store and routes; the session-token rules; the session listener admitting the conversation routes for a session token; no distillation for agent turns; agent turns through the same turn router as operator turns; agent conversations left out of the default list and listed with the asking session; the kick-off naming the asker and the mandate; the CLI with its output, =--json=, timeout, =--wait= and exit statuses. Built on FM27's turn router, with no route or router of its own.
+    - [ ] Slice 1, =--agent <name>=: =agent= on =ConversationSummary=, on =POST /manager/conversations= and as a list filter; resolution by name among the journal-mode agents the server operates (=manager=, a journal-mode voice app's id); =unknown_agent= and =not_journal_mode= refusals; =--mandate enhance= with another agent refused; the CLI flag and its exit statuses.
+    - [ ] Slice 1, the hub's Manager answers every executor's sessions: a daemon connected to a hub forwards the conversation calls of a session the hub placed or registered to the same routes on the hub over its fleet connection, naming the asking session, and streams the answer back; the hub accepts the name only for a session on the forwarding executor; =502 hub_unreachable= when the hub cannot be reached; a session the hub does not know, or a server with no hub, is answered by its own Manager.
+    - [ ] Slice 2, =enhance= threads: =mandate=, =DecisionBundle= validation, =ah agent conversation reply --bundle-file=, and the bundle printed by =ah manager ask=; the soft =situation= limit (=manager.situation-limit=, default 1200, resolved from the workspace's configuration layers) with the =situation_over_limit= warning on the answer and on the tool's stderr.
+    - [ ] The template =ah-lib/agents/manager/Enhance-Question.md= and its invocation for an =enhance= thread in =specs/Manager-Agent-Invocations.md= (a spec change of its own, recorded here when written), and the kick-off template's mandate instructions (FM-AREQ49).
+    - [ ] The WebUI and TUI open an agent's threads from the asking session's page; designed in Storybook first.
+
+*** Verification
+    - test_name: an_agents_question_opens_a_conversation_that_is_never_announced_and_never_an_inbox_item
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. A session token's POST /manager/conversations makes an agent conversation naming that session, whatever origin the body claims. The main conversation gets no announcement, the inbox gets no item when it starts or when the Manager's turn ends, and the default list leaves it out while askedBy=<session> lists it.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the Manager's replies
+      negative_control: an operator conversation created the same way is listed by default and its ended Manager turn enters the inbox
+    - test_name: a_session_token_reads_and_follows_only_the_conversations_it_asked
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. With its token a session reads, streams and adds agent turns to its own conversations; another session's conversation is 404, an operator conversation is 404, and settle, reopen and a manager-authored turn are 403.
+      status: pending
+      allowed_mocks: none; the real server and its session capability tokens
+    - test_name: an_agent_turn_starts_no_distillation_session
+      file: crates/ah-rest-server/tests/manager_turn_router.rs
+      description: Slice 1. An agent turn goes through the turn router like an operator turn (sticky within the window, a fresh fork after it) and starts no distillation session; an operator turn in the same setup starts one.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+      falsifying_mutation: routing agent turns through the operator-turn path starts a distillation session and fails the assertion
+    - test_name: the_kickoff_names_the_asker_and_the_mandate
+      file: crates/ah-rest-server/src/manager_conversation_reply.rs
+      description: Slice 1 and 2. A fresh fork's kick-off for an agent conversation names the asking session or label and the mandate; for an operator conversation it names neither.
+      status: pending
+      allowed_mocks: none (template rendering)
+    - test_name: ah_manager_ask_prints_the_answer_and_the_thread_and_follows_up_like_the_ui
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. Against a real local daemon, ah manager ask prints the Manager turn and thread: <id>, and --json carries thread, status, turn, author, answer and servedBy. A --thread follow-up within the stickiness window is served by the same session and after it by a fresh fork, with the same lineage frames a WebUI turn gets.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the Manager's replies; no other mock
+    - test_name: ah_manager_ask_on_timeout_prints_only_the_thread_and_wait_collects_the_answer
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. With a reply delayed past --timeout the command prints exactly the thread id and exits 3; the reply lands as a turn; ah manager ask --thread <id> --wait then prints it and exits 0, and prints it at once when run again.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm with a scripted delay
+      vacuity_guard: asserts stdout is the single line <id> and that the later --wait output contains the delayed reply's text
+    - test_name: ah_manager_ask_exit_statuses
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. A system turn (no Manager) exits 1 with its text on stderr; --wait without --thread, --mandate with --thread and --hub inside a session exit 2; another session's thread exits 4; an unreachable hub exits 5; inside a Manager session the command is refused.
+      status: pending
+      allowed_mocks: none; a daemon without a Manager LLM gives the system turn
+    - test_name: an_enhance_thread_accepts_only_bundles
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 2. A manager turn of an enhance conversation without a bundle, or with an extra field (answer, recommendation), is 400; a valid bundle is stored and streamed; a bundle on an answer conversation is 400; ah manager ask prints the bundle's links one per line.
+      status: pending
+      allowed_mocks: none
+    - test_name: conversations_of_a_journal_mode_agent_are_created_and_listed_by_agent
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. POST /manager/conversations with agent naming a journal-mode voice app creates that app's conversation (agent on the summary), listed with agent=<id> and not in the Manager's list; an unknown name is 404 unknown_agent, a session-mode app is 400 not_journal_mode, and mandate enhance with the app is 400. A session token's question to the app is an agent conversation with the same rules as the Manager's.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm standing in for the app's model
+    - test_name: ah_manager_ask_agent_reaches_a_journal_mode_agent
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. ah manager ask --agent <app> prints the app's answer and the thread id, and --thread follows up in the app's conversation; --agent with --thread and --mandate enhance --agent <app> exit 2; an unknown name and a session-mode app exit 4 naming unknown_agent and not_journal_mode on stderr.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the app's replies; no other mock
+    - test_name: a_situation_over_the_soft_limit_is_kept_with_a_warning
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 2. With the default limit, a bundle whose situation is 1534 characters is stored whole and its 201 Turn carries warnings [{code situation_over_limit, limit 1200, length 1534}]; a 1200-character situation carries no warnings field; with manager.situation-limit = 2000 the 1534-character situation carries none; ah agent conversation reply --bundle-file prints the warning on stderr and exits 0.
+      status: pending
+      allowed_mocks: none
+      negative_control: a server that refuses an over-limit situation (the hard limit this replaces) answers 400 and fails the stored-whole assertion
+    - test_name: an_executor_sessions_question_is_answered_by_the_hubs_manager
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. With a hub running the Manager and a daemon connected to it, a session the hub placed on the daemon asks through its own session listener with its token; the daemon runs no Manager evaluation and forwards the call over its fleet connection; the conversation is created on the hub with askedBy naming the session, the answer comes back on the daemon's events route, and a --thread follow-up and GET of the thread through the daemon reach the hub's conversation. A forwarded call naming a session that is not on the forwarding executor is 403 on the hub. A session started on the daemon and never registered with the hub, and a daemon connected to no hub, are answered by the daemon's own Manager. With the hub stopped, the create is 502 hub_unreachable.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the hub Manager's replies; two real servers in one test
+      negative_control: a daemon that answers with its own Manager while connected to the hub leaves the hub with no conversation and fails the assertion
+    - test_name: an agent's thread opens from the asking session's page
+      file: webui/app/src/pages/task-details/__tests__/session-agent-threads.test.tsx
+      description: Slice 1. The task-details page of a session that asked lists its agent threads (GET /manager/conversations?origin=agent&askedBy=<session>) with their titles and states; opening one shows its turns with the agent turns labelled as the session's; the sidebar's conversations group does not list it; a session that asked nothing shows no thread list.
+      status: pending
+      allowed_mocks: the task-details page's service fixture (the page under test is the real component)
+      vacuity_guard: asserts the fixture holds an operator conversation too, and that it is not in the session's thread list
+    - test_name: the_tui_session_view_opens_the_sessions_agent_threads
+      file: crates/ah-tui/src/view_model/session_viewer_model.rs
+      description: Slice 1. The TUI session view of a session that asked lists its agent threads and opens one with its turns; the conversations list leaves it out.
+      status: pending
+      allowed_mocks: none (view-model test over constructed conversations)
+
+** FM29: The Old-School Fleet Workflow Asks the Manager Through ah manager ask
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM28
+   :complexity: medium
+   :END:
+
+   Later work, after FM28. The operator, 2026-12-17: "Once we have this, I think it would be possible to gradually start introducing the agent harbor manager as a helpful oracle in the old school fleet development workflow. [...] We'll then build the manager/secretary invocation within the old school fleet development workflow through the newly developed CLI for interacting with manager-like fork-to-answer agents in agent harbor." The first client is the =fleet-ask= prototype in the dotfiles repository (=docs/fleet-ask.md=, its manager-triage flow, § 6). The work lands in the dotfiles repository; this milestone tracks it because it consumes =ah manager ask=. It needs FM28's =enhance= threads, not FM31: a =refine= bundle becomes a comment in =fleet-ask='s own question store, not on an Agent Harbor feedback request. No spec of this repository changes. The operator approved this flow (S5) as drafted on 2026-12-18, relayed by fm-mgr.
+
+*** Deliverables
+    - [ ] On a driver's question entering triage, =fleet-ask= asks =ah manager ask --mandate enhance --asker <asker>= with the question and its packaged files, and records the thread id in =request.json=.
+    - [ ] A =refine= bundle becomes a comment on the question (its =comments.jsonl= and =notify-comment=); the driver's =push= follows up on the thread with =--thread=; a =ready= bundle is shown with the question in the questions app's sidebar as links.
+    - [ ] A manager in that workflow asks =ah manager ask= (the =answer= mandate) for spec questions, with =--thread= follow-ups.
+    - [ ] A timeout leaves the question in triage with the thread id, and a later =--thread <id> --wait= collects the bundle.
+
+*** Verification
+    - test_name: verify_fleet_ask_enhance_round_trip
+      file: tests/verify_fleet_ask.sh (the dotfiles repository)
+      description: In the dotfiles repository's tests/verify_fleet_ask.sh, against a local daemon with a scripted Manager, a triaged question asked with ah manager ask --mandate enhance gets a refine bundle as a comment, the pushed revision follows up on the same thread, and the ready bundle's links appear in request.json.
+      status: pending
+      allowed_mocks: a scripted Manager LLM on the local daemon
+
+** FM30: Comments and In-Place Revisions of Feedback Requests (AFB-AREQ4, AFB-AREQ5)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   The operator's requirements of 2026-12-16 (=specs/Agent-Feedback.md= =AFB-AREQ4=, =AFB-AREQ5=; operator-requests ledger R79): a person comments on a pending feedback request without answering it, the comment reaches the asking session on its notification channel, and the asker revises the request in place while every surface reloads it and keeps the person's draft. The design is =specs/Agent-Feedback.md= § Comments and in-place revisions, which also serves =AFB-AREQ3= (comments and revisions cross hosts). FM31's enhancement negotiates with the asker through both, so FM31 depends on this milestone.
+
+   No spec changes: the requirements and the design are already in the specs, and this milestone implements them as written. The design section is marked ☐ Proposed; its approval travels with R79, not with this milestone, and the work starts once it is approved. The spec names no CLI verb for posting a comment or for revising (the asker revises through =PATCH=), so none is built here. The notification channel's class 3 delivery and the content directory already exist (=2026-09-26-Agent-Notification-Channel.milestones.org= M7 and M17, completed).
+
+*** Deliverables
+    - [ ] Comments: the comment record (=id=, =ts=, =author= =user= or =agent=, =by=, =surface=, =revision=, =text=), kept in order with the request; =GET= and =POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/comments=; the request stays =pending=; the content directory's =comments.jsonl=, one comment per line; the wire types in =ah-rest-api-contract=.
+    - [ ] Delivery: a person's comment published to the asking session as the class 3 event =feedback.commented=, quoting at most 160 characters only inside a frame naming the commenter the hub vouches for, else a pointer alone; a session with no active channel gets it on its next turn through the durable inbox; =ah feedback show <id>= prints the thread, =--comments= asks for it, and the JSON form always has =comments=.
+    - [ ] Revisions: =PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}= from the asking session's task credentials; =409= with the current revision for a stale =revision=, and =409= for a request that is not =pending=; the new content staged beside the old and swapped in by renames, every entry but =comments.jsonl=, the request record last; the referenced files packaged again and the portable check run again; a =note= appended to the thread as the agent's comment; the =Revision N= entry in the =* Feedback Log=; the SSE event =feedback_updated=.
+    - [ ] A response carries the revision it was given on, and a response to a stale revision is =409=.
+    - [ ] Surfaces: the comment strip below the form on every surface that shows a pending request (the WebUI's feedback view and the inbox card); on =feedback_updated= the WebUI reloads the iframe or the native form at the new revision, restoring each field whose =name= and control type the revision kept, dropping a removed field's value and keeping a changed option field's value only while it is still an option; designed in Storybook first.
+    - [ ] Across hosts (=AFB-AREQ3=): a comment on, and a revision of, a request asked from a session on another server reach the server that shows the request and the asking session through the substrate.
+
+*** Verification
+    - test_name: a_comment_leaves_the_request_pending_and_keeps_its_order
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: POST /comments on a pending request returns the comment with the revision the person saw; GET /comments lists the thread in order; the request is still pending and is answered afterwards with POST /respond; comments.jsonl holds one line per comment.
+      status: pending
+      allowed_mocks: none; the real server and content directory
+    - test_name: a_persons_comment_reaches_the_asker_as_feedback_commented
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: A user's comment publishes one feedback.commented class 3 event to the asking session, naming ah feedback show <id> --comments; the quote is at most 160 characters and appears only inside the frame naming the commenter; a session with no active channel gets the comment on its next turn through the durable inbox.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: dropping the commenter frame and appending the raw text to the summary fails the frame assertion
+    - test_name: ah_feedback_show_prints_the_comment_thread
+      file: crates/ah-cli/tests/feedback_show.rs
+      description: ah feedback show <id> prints the thread whenever there is one, --comments asks for it, and --json always carries comments (empty when there are none).
+      status: pending
+      allowed_mocks: none; a real local daemon
+    - test_name: a_revision_replaces_the_request_in_place_and_keeps_the_thread
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: PATCH from the asking session bumps revision, swaps the content directory so a concurrent reader sees either the old or the new revision and never half of one, keeps comments.jsonl, appends the note as the agent's comment, re-packages the referenced files from the new page, re-runs the portable check, writes the Revision 2 entry in the Feedback Log and sends feedback_updated on SSE.
+      status: pending
+      allowed_mocks: none
+      vacuity_guard: asserts the referenced files differ between revision 1 and revision 2 pages, so re-packaging is observable
+    - test_name: a_stale_or_closed_revision_and_a_stale_response_are_409
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: A PATCH from a stale revision is 409 with the current revision; a PATCH of a responded, expired or withdrawn request is 409 and changes nothing; a response given on revision 1 after revision 2 is 409; another session's PATCH is refused.
+      status: pending
+      allowed_mocks: none
+    - test_name: feedback_comment_and_revision_wire_types_round_trip
+      file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
+      description: The comment, the PATCH body and response and the feedback_updated event serialize to the shapes the spec shows, and an unknown author is rejected.
+      status: pending
+      allowed_mocks: none (serde round trip)
+    - test_name: a_revision_reloads_the_form_and_keeps_the_draft_of_unchanged_fields
+      file: webui/app/src/components/task-details/__tests__/feedback-revision-reload.test.ts
+      description: On feedback_updated the form reloads at the new revision; a field with the same name and control type keeps its value, a removed field drops it, and a changed option field keeps it only while it is still an option.
+      status: pending
+      allowed_mocks: a scripted SSE source in the view-model test; the form rendering is real
+    - test_name: feedback comments and in-place revisions
+      file: webui/e2e-tests/tests/feedback-comments-and-revisions.spec.ts
+      description: Against the real server, a comment sent from the comment strip leaves the request pending, and an agent revision reloads the open request with revision 2 shown and the typed draft of an unchanged field kept.
+      status: pending
+      allowed_mocks: none; mock-agent stands in for the asking agent
+    - test_name: a_comment_and_a_revision_cross_hosts
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: AFB-AREQ3. With a hub and a daemon whose session asked the request, a comment given on the hub reaches the session on the daemon, and the session's revision reloads the request the hub shows.
+      status: pending
+      allowed_mocks: none; two real servers in one test
+
+** FM31: The Manager Enhances an Inbox Item Before Presenting It
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM28 FM30
+   :complexity: high
+   :END:
+
+   The enhancement of inbox items (=specs/Manager-Agent.md= =FM-AREQ58=, =FM-AREQ59=; § Enhancing a question before it is presented), split out of FM28 so that =ah manager ask= does not wait for FM30. Before the Manager presents an item to the operator (a draft, a reframe or a pass-on), its evaluation enhances the question: it studies it, negotiates its refinement with the asker through comments on the feedback request and its in-place revisions (FM30), and attaches a decision bundle. It does not enhance an item it answers itself. Under =auto-draft= (the operator's "secretary mode") the bundle sits beside the draft, so the operator judges the draft with it. The operator's notification is held, scaled by the item's effective priority, while the Manager prepares what it will present.
+
+   Approvals. The operator's answers of 2026-12-17 (relayed by fm-mgr) approved what one enhancement does, the decision bundle, the urgency-scaled hold, the "still working" indicator with the partial bundle, opening and answering an item at any time, and the soft =situation= limit; those of 2026-12-18 approved the bundle tool, the bundle route and the item's record as drafted, and the =situation= limit as an ordinary workspace configuration value. The operator's rework of 2026-12-18 (relayed by fm-mgr, verbatim in =FM-AREQ59=) removed the separate Secretary: no configuration key or API name says "Secretary", the Manager enhances only before presenting, and auto-drafting is the secretary mode. Pending: the text written from that rework (when the Manager enhances, what ends the hold) and the new names (=manager.notification-hold=, the item's =enhancement= record, =PUT /inbox/items/{itemId}/enhancement=, =ah agent bundle=, the comment author =manager=, the "Manager preparing" label).
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ55; FM-AREQ58; FM-AREQ59; Enhancing a question before it is presented (The decision bundle)
+      summary: Before the Manager presents a question to the operator it enhances it (studies it, gets it refined by the asker, attaches a decision bundle of links and a short situation), as a step of its FM-AREQ55 evaluation; it does not when it answers the item itself. Under auto-draft (the secretary mode) the bundle helps the operator judge the draft; with neither auto-draft nor auto-answer the item reaches the operator as it arrived. The notification is held while the Manager prepares what it presents, for an urgency-scaled hold from manager.notification-hold, and ends when the Manager presents or answers the item or the hold passes. An item being prepared is listed with a "Manager preparing" indicator and its partial bundle, and the operator may answer it at any time. Approved 2026-12-17 and 2026-12-18 by ZK (relayed by fm-mgr) as the section's note lists; pending: when the Manager enhances, what ends the hold, and the new names.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/CLI/manager.md
+      sections: ah agent bundle
+      summary: ah agent bundle attaches a bundle to an inbox item and, with refine, comments its requests on the item's feedback request; a situation over manager.situation-limit is attached with a warning on stderr. Approved 2026-12-18 by ZK (relayed by fm-mgr); pending: the command's name.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (enhancement); Attach the Manager's bundle to an item; Manager token allowlist
+      summary: Inbox items carry the Manager's enhancement record (state, bundle, fork session, rounds, holdUntil, times), set through PUT /inbox/items/{itemId}/enhancement, whose answer carries the situation_over_limit warning; an item the Manager answers without presenting it has none; while the state is studying or refining a client shows the "Manager preparing" indicator and labels the bundle partial. Approved 2026-12-17 and 2026-12-18; pending: the record's, route's and label's names, and when the record is present.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: pending
+    - spec: specs/Agent-Feedback.md
+      sections: Comments and in-place revisions
+      summary: A comment posted with a Manager's token has author manager and is delivered as the Manager's words, not the operator's. Approved 2026-12-17 by ZK (relayed by fm-mgr); pending: the author's name.
+      commits: 3c1e91ee64 and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/Agent-Question-Automation.md
+      sections: The answering timeline
+      summary: Adds manager.notification-hold (how long the notification waits while the Manager prepares what it presents, at normal effective priority, default 15m, from which the other levels scale), carried per task, and states that the Manager enhances what it presents and that auto-draft is the mode in which every question is enhanced with a proposed answer. Approved 2026-12-17: the urgency-scaled hold; pending: when the Manager enhances, what ends the hold, and the key's name.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: [manager] Section (answering timeline keys)
+      summary: Lists notification-hold and situation-limit beside the answering timeline's keys; situation-limit is an ordinary workspace configuration value (system, user, repo, repo-user layers; default 1200; soft). Approved 2026-12-17 and 2026-12-18; pending: the name of notification-hold.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: pending
+
+*** Deliverables
+    - [ ] Slice 1, enhancement before presenting: the FM-AREQ55 evaluation enhances the question at the draft step (=auto-draft=) and before a reframe or pass-on (=auto-answer=), and skips it when it answers (including an =auto= draft step that answers at once); the item's =enhancement= record; =PUT /inbox/items/{itemId}/enhancement=; =ah agent bundle=; the comment with author =manager=, through FM30's comment route; a revision while =refining= starts a new evaluation at once.
+    - [ ] Slice 1, the hold: =manager.notification-hold= through the precedence chain and =CreateTaskRequest=; for an item in =auto-draft= or =auto-answer=, the notification held from entry until the Manager presents it, answers it, or the hold for its =effectivePriority= passes (=urgent= none, =high= a third, =normal= the key, =low= twice), including the asker's boost; =holdUntil= recomputed on =PriorityChanged= and when a boost starts or ends, releasing at once when the new hold has passed.
+    - [ ] Slice 1, answering while the Manager prepares: the operator's send on a =studying= or =refining= item is accepted, cancels the evaluation and makes its later bundle =409=.
+    - [ ] Slice 1, =manager.situation-limit= resolved from the workspace's configuration layers for the bundle routes, with the =situation_over_limit= warning.
+    - [ ] The enhancement's instructions, =manager/Enhance-Question.md=, and their place in the draft and answer invocations of =specs/Manager-Agent-Invocations.md= (a spec change of its own, recorded here when written; FM-AREQ49).
+    - [ ] The WebUI and TUI show the enhancement's state and the bundle on an item, beside the draft under =auto-draft=; designed in Storybook first.
+    - [ ] The "Manager preparing" indicator on every surface that lists or opens an item (the WebUI and TUI inbox, the session's page, =ah inbox=) while its state is =studying= or =refining=; the item opens with its bundle so far labelled partial, and its answer controls stay enabled.
+
+*** Verification
+    - test_name: test_enhancement_runs_only_before_presenting
+      file: crates/ah-manager-agent/src/decision/enhancement.rs
+      description: Slice 1. Over every combination of auto-draft and auto-answer and every evaluation outcome (answer, draft, reframe, pass-on, an auto draft step that answers at once), the evaluation enhances exactly when it presents: at the draft step under auto-draft, before a reframe or pass-on under auto-answer, never before an answer; with neither set the Manager does not evaluate the item.
+      status: pending
+      allowed_mocks: none (pure function)
+    - test_name: a_drafted_item_is_presented_with_its_bundle_beside_the_draft
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. With auto-draft = all and auto-answer = none, an async feedback request enters listed and marked studying with its notification held; the draft step's refine bundle posts a manager comment that reaches the asker's ah agent notifications; the asker's revision starts a new evaluation whose ready bundle and draft are attached together, the notification is released then, and the item shows the bundle beside the draft.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the forks' decisions; a manual clock
+      negative_control: with auto-draft = none and auto-answer = none the same request is notified at entry and gets no enhancement record
+    - test_name: an_auto_answering_manager_that_answers_does_no_enhancement
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. With the item's category in auto-answer only, an evaluation that answers delivers the answer with no enhancement record, no bundle and no notification; an evaluation that passes the item on enhances it first and presents it with a ready bundle, releasing the notification then.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm
+      falsifying_mutation: enhancing before every evaluation leaves an enhancement record on the answered item and fails the assertion
+    - test_name: the_hold_presents_an_item_that_is_not_ready
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. An item still refining at manager.notification-hold is notified with the bundle so far; the answering timeline's times count from entry.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+    - test_name: test_notification_hold_per_effective_priority
+      file: crates/ah-manager-agent/src/decision/notification_hold.rs
+      description: Slice 1. The hold for urgent, high, normal and low with the default and with manager.notification-hold = 30m (0, 10m, 30m, 60m); a recomputation after a priority change that has already passed returns release-now.
+      status: pending
+      allowed_mocks: none (pure function)
+    - test_name: the_hold_scales_with_the_items_effective_priority
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. With auto-draft = all, items of urgent, high, normal and low sessions whose draft step keeps refining are notified at entry, at 5m, at 15m and at 30m; a low session's request the asker boosted is held for 15m; raising a held normal item to high at 7m notifies it at once, and lowering a high item to low at 2m moves holdUntil to 30m.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm keeping the evaluation refining; a manual clock
+      negative_control: with the hold computed from the session's own level instead of effectivePriority, the boosted low request is notified at 30m and the test fails
+    - test_name: the_operators_answer_ends_the_managers_preparation
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. The operator answers an item the Manager is studying, and another it is refining, before the hold ends; each answer is delivered, the evaluation is cancelled and its later PUT /enhancement is 409. A held question's refine is 400 and its ready bundle names the gaps.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm
+    - test_name: an_item_bundle_over_the_situation_limit_is_kept_with_a_warning
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. A PUT /enhancement whose situation is 1534 characters is stored whole and its 200 carries the situation_over_limit warning with limit 1200; with situation-limit = 2000 in the repo's configuration file it carries none; with 2000 in the user layer and 1000 in the repo-user layer the limit is 1000.
+      status: pending
+      allowed_mocks: none
+    - test_name: test_notification_hold_and_situation_limit_resolve_through_their_layers
+      file: crates/ah-cli/src/common_agent_flags.rs
+      description: Slice 1. manager.notification-hold resolves CLI > env > repo-user > repo > user > system with its default 15m applied after the merge and is carried on CreateTaskRequest as notificationHold; manager.situation-limit resolves repo-user > repo > user > system with default 1200 and has no CLI flag or environment variable; a malformed value is an error naming its layer.
+      status: pending
+      allowed_mocks: none (pure resolution over constructed layers)
+    - test_name: an item the Manager still prepares shows the indicator and the partial bundle
+      file: webui/app/src/pages/inbox/__tests__/inbox-page.test.tsx
+      description: An item whose enhancement.state is studying or refining shows "Manager preparing" in the list and on the opened card, with the bundle labelled partial and the reply controls enabled; a ready item shows the bundle beside its draft without the indicator or the label.
+      status: pending
+      allowed_mocks: the inbox page's service fixture (the view under test is the real component)
+    - test_name: the_tui_inbox_marks_an_item_the_manager_still_prepares
+      file: crates/ah-tui/src/view_model/dashboard_inbox_tests.rs
+      description: The TUI inbox row and its popup show the Manager-preparing marker and the partial bundle for a studying or refining item, and not for a ready one.
+      status: pending
+      allowed_mocks: none (view-model test over a constructed item)
+    - test_name: ah_inbox_list_marks_an_item_the_manager_still_prepares
+      file: crates/ah-cli/tests/manager_inbox_commands.rs
+      description: ah inbox lists a studying item with the Manager-preparing marker and its --json carries the enhancement record with holdUntil.
+      status: pending
+      allowed_mocks: none; a real local daemon with a seeded item
 
 ** FM32: Commits Reach the Manager as Deltas in Its Pre-Fork Baseline
    :PROPERTIES:
