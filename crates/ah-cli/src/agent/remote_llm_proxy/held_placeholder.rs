@@ -1369,12 +1369,7 @@ mod tests {
             assert!(!metadata.is_symlink(), "{}", marker.display());
             assert!(metadata.modified().expect("mtime").elapsed().expect("age").as_secs() < 60);
         }
-        for linked in [
-            home.dir.join(".config"),
-            session_cli.join("conversations"),
-            session_cli.join("settings.json"),
-            session_cli.join("cache/onboarding.json"),
-        ] {
+        for linked in [home.dir.join(".config"), session_cli.join("conversations")] {
             assert!(
                 std::fs::symlink_metadata(&linked).expect("linked").is_symlink(),
                 "{}",
@@ -1396,6 +1391,82 @@ mod tests {
     /// directory the arguments may select. The prepared home's own login
     /// there is neither linked nor changed; the directory's other entries
     /// are links.
+    /// A held-login agy home holds its own onboarding state, settings and
+    /// onboarding cache, never links to the prepared home's: agy's state file
+    /// records every onboarding step finished (so agy shows no first-run
+    /// dialog, whose data-sharing consent is pre-ticked yes), the settings
+    /// say telemetry off, and nothing of the prepared state file (its
+    /// installation id) is copied. The prepared home's files are unchanged.
+    #[test]
+    fn agy_placeholder_home_seeds_its_own_onboarding_with_data_sharing_off() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = temp.path().join("managed");
+        let cli = managed.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(cli.join("cache")).expect("cache");
+        std::fs::create_dir_all(managed.join(".gemini/cache")).expect("login cache");
+        let prepared_settings = r#"{"toolPermission":"always-proceed","enableTelemetry":true}"#;
+        std::fs::write(cli.join("settings.json"), prepared_settings).expect("settings");
+        let prepared_state = "installation_uuid: \"fixture-installation\"\n";
+        std::fs::write(cli.join("jetski_state.pbtxt"), prepared_state).expect("state");
+        std::fs::write(cli.join("cache/onboarding.json"), "{}").expect("onboarding");
+        let mut prepared = std::process::Command::new("agy");
+        prepared.env("HOME", &managed).env("GEMINI_DIR", managed.join(".gemini"));
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::AntiGravity,
+            &PlaceholderDescriptor::agy_google(),
+            temp.path(),
+            now(),
+        )
+        .expect("placeholder home");
+        let session_cli = home.dir.join(".gemini/antigravity-cli");
+        let own = |path: &Path| {
+            let metadata = std::fs::symlink_metadata(path).expect("seeded");
+            assert!(
+                metadata.is_file() && !metadata.is_symlink(),
+                "{}",
+                path.display()
+            );
+            std::fs::read_to_string(path).expect("read")
+        };
+
+        let state = own(&session_cli.join("jetski_state.pbtxt"));
+        for step in [
+            "POST_ONBOARDING_STEP_TYPE_MANAGER_WELCOME",
+            "POST_ONBOARDING_STEP_TYPE_USAGE_MODE",
+            "POST_ONBOARDING_STEP_TYPE_AGENT_CONFIGURATION",
+            "POST_ONBOARDING_STEP_TYPE_ADD_WORKSPACE",
+        ] {
+            assert!(
+                state.contains(&format!("completed_steps: {step}")),
+                "{step}: {state}"
+            );
+        }
+        assert!(!state.contains("fixture-installation"), "{state}");
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&own(&session_cli.join("settings.json"))).expect("json");
+        assert_eq!(
+            settings["enableTelemetry"],
+            serde_json::json!(false),
+            "{settings}"
+        );
+        assert_eq!(settings["toolPermission"], "always-proceed", "{settings}");
+
+        let onboarding: serde_json::Value =
+            serde_json::from_str(&own(&session_cli.join("cache/onboarding.json"))).expect("json");
+        assert_eq!(onboarding["onboardingComplete"], serde_json::json!(true));
+
+        assert_eq!(
+            std::fs::read_to_string(cli.join("settings.json")).expect("prepared"),
+            prepared_settings
+        );
+        assert_eq!(
+            std::fs::read_to_string(cli.join("jetski_state.pbtxt")).expect("prepared"),
+            prepared_state
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn agy_placeholder_follows_every_app_data_dir_the_arguments_name() {
@@ -1471,14 +1542,6 @@ mod tests {
                 named.join("conversations"),
             ),
             (
-                session_named.join("settings.json"),
-                named.join("settings.json"),
-            ),
-            (
-                session_named.join("cache/onboarding.json"),
-                named.join("cache/onboarding.json"),
-            ),
-            (
                 home.dir.join(".gemini/sub/other"),
                 managed.join(".gemini/sub/other"),
             ),
@@ -1488,6 +1551,20 @@ mod tests {
                 Some(target),
                 "{}",
                 linked.display()
+            );
+        }
+        // Every app data directory holds its own seeded state, settings and
+        // onboarding cache, never links to the prepared ones.
+        for seeded in [
+            session_named.join("jetski_state.pbtxt"),
+            session_named.join("settings.json"),
+            session_named.join("cache/onboarding.json"),
+        ] {
+            let metadata = std::fs::symlink_metadata(&seeded).expect("seeded");
+            assert!(
+                metadata.is_file() && !metadata.is_symlink(),
+                "{}",
+                seeded.display()
             );
         }
         assert!(!home.dir.join(".gemini/not-one").exists());
