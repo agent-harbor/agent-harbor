@@ -239,12 +239,35 @@ placeholder `StoredToken`:
   token file is the placeholder and its keyring-unavailable marker
   (`<directory>/cache/`) is fresh. The jetski file
   `.gemini/jetski-standalone-oauth-token` (none of the traced releases opened it)
-  is the placeholder too and its marker (`.gemini/cache/`) fresh; every
-  other entry, conversations and settings included, is a link to the
+  is the placeholder too and its marker (`.gemini/cache/`) fresh. Each app
+  data directory also holds **its own onboarding state and settings**,
+  never links to the prepared home's: its state file `jetski_state.pbtxt`
+  (agy 1.5.18) records every onboarding step finished
+  (`post_onboarding.completed_steps`: the manager welcome, the usage mode,
+  the agent configuration and the added workspace) and nothing else, no
+  installation id and no account; its `settings.json` sets
+  `enableTelemetry` to `false` (agy's usage-data sharing off), on top of the
+  prepared directory's settings when the prepared home is one Agent Harbor
+  owns, never the device's own home's; and its `cache/onboarding.json` says
+  onboarding is complete. So agy opens no first-run onboarding dialog, whose
+  data-sharing consent is pre-ticked yes and which an automated keystroke
+  could confirm, and a session never writes through to the device's own agy
+  profile. Every other entry, conversations included, is a link to the
   managed home's own. `HOME`, `USERPROFILE` and `GEMINI_DIR` point into it.
   The managed home's own login is never written, so the device's
   non-remote agy launches keep their lineage, and the placeholder is never
-  imported (`is_placeholder_login`).
+  imported (`is_placeholder_login`). Sources of the seeded keys: the
+  `post_onboarding.completed_steps` names are the
+  `POST_ONBOARDING_STEP_TYPE_*` values in agy 1.5.18's binary, and the
+  shape is that of the state file of an agy whose onboarding was finished;
+  `enableTelemetry` is a settings key in the same binary, the one Agent
+  Harbor already seeds in a home it owns. Limits, open for the operator:
+  whether `enableTelemetry` is the same choice as the dialog's
+  data-sharing tick is not known (the binary also syncs a telemetry
+  setting from its server, `syncTelemetryFromServer`, with a
+  `SetTelemetryEnabled` call), so agy may keep the data-sharing choice per
+  account on Google's side, which a local seed does not change; and
+  whether Agent Harbor checks that account-level setting is not decided.
 - **Which app data directories** (decision Q58). The default one, and the
   one each `--app_data_dir` among agy's arguments names — the operator's
   arguments after `--` (`ah agy … -- --app_data_dir=antigravity`, as
