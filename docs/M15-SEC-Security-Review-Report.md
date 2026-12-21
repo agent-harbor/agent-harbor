@@ -310,20 +310,20 @@ The implementation follows secure coding practices with no CRITICAL or HIGH seve
 
 **Reviewed Files:**
 
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/admin/TenantDetail.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/admin/TenantList.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/admin/ApiKeyManager.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/admin/AuditLogViewer.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/admin/QuotaEditor.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/admin/UsageChart.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/index.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/index.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].api-keys.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].usage.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].quotas.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/new.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/audit.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/settings.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/services/admin/types.ts`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/services/admin/api.ts`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/admin/TenantDetail.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/admin/TenantList.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/admin/ApiKeyManager.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/admin/AuditLogViewer.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/admin/QuotaEditor.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/admin/UsageChart.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/index.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/index.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].api-keys.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].usage.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/[id].quotas.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/tenants/new.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/audit.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/admin/settings.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/services/admin/types.ts`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/services/admin/api.ts`

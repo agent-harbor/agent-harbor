@@ -23,27 +23,27 @@ The portal implementation demonstrates strong security practices with proper ten
 
 **Components:**
 
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalDashboard.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalApiKeyManager.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalUsageChart.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalDocs.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/SupportTicketForm.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/index.ts`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalDashboard.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalApiKeyManager.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalUsageChart.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalDocs.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/portal/SupportTicketForm.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/portal/index.ts`
 
 **Routes:**
 
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/index.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/api-keys.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/usage.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/docs.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/support.tsx`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/billing.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/index.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/api-keys.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/usage.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/docs.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/support.tsx`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/billing.tsx`
 
 **Services:**
 
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/services/portal/types.ts`
-- `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/services/portal/api.ts`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/services/portal/types.ts`
+- `/home/user/blocksense/agent-harbor/fleets/webui/app/src/services/portal/api.ts`
 
 ---
 
@@ -226,7 +226,7 @@ The portal implementation demonstrates strong security practices with proper ten
 
 ### LOW-01: Missing Explicit Logout Functionality
 
-**Location:** `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal.tsx`
+**Location:** `/home/user/blocksense/agent-harbor/fleets/webui/app/src/routes/portal.tsx`
 
 **Description:** The portal layout does not include an explicit logout button. Users can only navigate "Back to Agent Harbor" but cannot explicitly end their session from the portal.
 
@@ -242,7 +242,7 @@ The portal implementation demonstrates strong security practices with proper ten
 
 ### LOW-02: Missing Description Length Limit in Support Form
 
-**Location:** `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/SupportTicketForm.tsx:263-271`
+**Location:** `/home/user/blocksense/agent-harbor/fleets/webui/app/src/components/portal/SupportTicketForm.tsx:263-271`
 
 **Description:** The support ticket description textarea had no `maxLength` constraint, while the subject field has `maxLength={200}`.
 
@@ -256,7 +256,7 @@ Added `maxLength={10000}` to the description textarea to match the recommendatio
 
 ### LOW-03: Missing CSRF Protection Indicators
 
-**Location:** `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/services/portal/api.ts`
+**Location:** `/home/user/blocksense/agent-harbor/fleets/webui/app/src/services/portal/api.ts`
 
 **Description:** The API client does not include explicit CSRF token handling. While the use of JSON Content-Type and Authorization headers provides some protection, explicit CSRF tokens would strengthen security.
 

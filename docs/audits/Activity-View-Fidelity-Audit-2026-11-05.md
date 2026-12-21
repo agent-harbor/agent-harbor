@@ -40,7 +40,7 @@ card work for hub-hosted sessions).
 
 # Audit: information preservation in the AH TUI Activity view
 
-Repo `/home/zahary/ah/activity-fidelity/agent-harbor`, branch `activity-fidelity`. Read-only audit.
+Repo `/home/user/ah/activity-fidelity/agent-harbor`, branch `activity-fidelity`. Read-only audit.
 All test paths are relative to `crates/ah-tui/tests/` unless noted; source paths relative to `crates/ah-tui/src/`.
 Evidence labels: **[verified]** read in a golden or in code; **[inferred]** follows from code but no run was done.
 I did not run any build or test.
@@ -276,7 +276,7 @@ Score key: PRESERVES / LOSES DETAIL / WRONG.
 
 # WebUI / Electron activity timeline: information-preservation audit
 
-Repo: /home/zahary/ah/activity-fidelity/agent-harbor (branch activity-fidelity, HEAD d99fdcbdc64). Read-only audit, nothing run.
+Repo: /home/user/ah/activity-fidelity/agent-harbor (branch activity-fidelity, HEAD d99fdcbdc64). Read-only audit, nothing run.
 All `webui/app/src/{viewmodel,state,hooks}/activity*` files are 6-line re-exports. The real code is in `webui/shared/src/` (abbreviated `S/` below). `A/` = `webui/app/src/`.
 
 Confidence tags: [CODE] read directly in source; [INFERRED] follows from code but I did not execute it; [UNVERIFIED] needs a live check.
@@ -600,7 +600,7 @@ Uncertainties:
 
 # Audit: scenario files and native-TUI terminal-stream fixtures (activity-fidelity)
 
-Repo: /home/zahary/ah/activity-fidelity/agent-harbor (read-only survey; nothing was built or run).
+Repo: /home/user/ah/activity-fidelity/agent-harbor (read-only survey; nothing was built or run).
 Paths below are relative to that repo unless absolute. "UNCERTAIN" marks things I inferred but did not verify by running.
 
 Legend for matrix cells:

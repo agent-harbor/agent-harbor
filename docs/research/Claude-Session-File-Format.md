@@ -798,7 +798,7 @@ Tool results are captured with full context including success/failure status, ou
 
 ```bash
 # Pretty print session with jq
-jq -C . ~/.claude/projects/-Users-zahary-project/session-uuid.jsonl
+jq -C . ~/.claude/projects/-Users-user-project/session-uuid.jsonl
 
 # Extract all user messages
 jq 'select(.type == "user") | .message.content' session.jsonl

@@ -3115,10 +3115,9 @@ HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
   format would write the request line with it, and the `Referer` of the next
   page, to disk. Its error log is held to the same rule as the breakage-ingest
   origin's ([Breakage-Ingestion-API.md § Deployment](../Breakage-Ingestion-API.md#deployment)).
-- The fleet hub's TLS front is the nginx of infra #2387 (awaiting review): HTTP/2
-  enabled, and a certificate for `macbook-2012.home.arpa` from the organisation's
-  dev root CA. Once it deploys the WebUI is served at
-  `https://macbook-2012.home.arpa`, and port 39030 stays open for executors.
+- The fleet hub's TLS front is an nginx with HTTP/2 enabled and a certificate
+  for the hub's host name from the organisation's dev root CA. The WebUI is
+  served at `https://<hub host>`, and port 39030 stays open for executors.
   M12a's tests do not wait for that deploy: they run on their own fixtures.
 - A plain `listen 80` deployment and direct access to the hub stay on HTTP/1.1,
   and the WebUI uses the fallback there.

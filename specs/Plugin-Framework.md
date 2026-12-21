@@ -224,7 +224,7 @@ The operator opens the up-to-date promotions page from any of their computers
 that is logged in to the central hub.
 
 The operator, verbatim, 2026-12-17, in the promotions manager's session on m4
-(`/Users/zahary/.claude/projects/-Users-zahary-dotfiles/a84781b6-7386-4d9c-8b63-37116d1e084e.jsonl`):
+(`/Users/user/.claude/projects/-Users-user-dotfiles/a84781b6-7386-4d9c-8b63-37116d1e084e.jsonl`):
 
 - line 137921: "I'd like to be able to look at the up-to-date promotions page
   within agent harbor on m1-mini."

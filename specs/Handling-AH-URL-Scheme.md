@@ -773,8 +773,8 @@ command-line tool, which an app started from the Dock does not find on `PATH`.
   `devcontainer`) opens nothing and says so; see Devcontainers below.
 - **Another machine**: the SSH destination is `workspace.host` when the
   session names the machine that ran it; else the host name of the connected
-  server's URL (`GET /api/v1/fleet/servers`, `macbook-2012.home.arpa` for
-  `http://macbook-2012.home.arpa:39030`). A `workspace.host` equal to the
+  server's URL (`GET /api/v1/fleet/servers`, `hub.home.arpa` for
+  `http://hub.home.arpa:39030`). A `workspace.host` equal to the
   server's name names no machine (the daemon's stand-in for a session of a
   server it cannot reach) and the URL's host is used. Nothing opens, with the
   reason, when the server is not in the list, when its URL host is a loopback

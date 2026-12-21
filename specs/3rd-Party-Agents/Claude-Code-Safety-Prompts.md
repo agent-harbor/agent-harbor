@@ -134,7 +134,7 @@ space where there is one and mid-token otherwise:
    S1 catalogue candidate
 
  │ Dangerous rm operation on working directory or its ancestor:
- │ /home/zahary/.cache/ah/cargo-target/da79f0fade0122b5/tmp/ah-safety-UGW4RK/rw
+ │ /home/user/.cache/ah/cargo-target/da79f0fade0122b5/tmp/ah-safety-UGW4RK/rw
  │ /runs/cwd_dot/work
 
  Do you want to proceed?

@@ -515,7 +515,7 @@ Changed files for the clarification:
 
 Verification commands run for the clarification:
 
-- `scripts/run-test-suite.sh bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="/home/zahary/blocksense/agent-harbor/3" CARGO_PROFILE_DEV_DEBUG=0 cargo nextest run -p ah-voice --profile single -E "test(/persistent_call/)"'`
+- `scripts/run-test-suite.sh bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="/home/user/blocksense/agent-harbor/3" CARGO_PROFILE_DEV_DEBUG=0 cargo nextest run -p ah-voice --profile single -E "test(/persistent_call/)"'`
   - Result: passed; 2 tests passed, 0 ignored. Nextest reported 88 skipped
     because the command intentionally filtered to the new persistent-call tests.
 - `cargo fmt --package ah-voice --check`

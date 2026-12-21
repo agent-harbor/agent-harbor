@@ -86,7 +86,7 @@ written for `--orphan-age-days` (default 14).
 same project that is a _separate clone_ is invisible to it and is classified as
 unowned. That is not hypothetical here:
 
-- `35074382290185b5` is `/Users/zahary/ah/dev/agent-harbor` — a live checkout,
+- `35074382290185b5` is `/Users/user/ah/dev/agent-harbor` — a live checkout,
   35 GB, **not** a worktree of this repository.
 - Run from this checkout, `--orphans` classifies it as having no reachable
   owner. The only thing standing between it and deletion is the 14-day idle

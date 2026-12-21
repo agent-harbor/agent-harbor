@@ -656,7 +656,7 @@ kubectl scale deployment agent-harbor --replicas=3 -n agent-harbor
 
 ### Backup CronJob
 
-Create `/home/zahary/blocksense/agent-harbor/fleets/deploy/kubernetes/postgres-backup-cronjob.yaml` with automated backup scheduling.
+Create `/home/user/blocksense/agent-harbor/fleets/deploy/kubernetes/postgres-backup-cronjob.yaml` with automated backup scheduling.
 
 **Features:**
 

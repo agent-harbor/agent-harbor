@@ -6369,7 +6369,7 @@ unchanged. No experiment became unnecessary.
 ##### Probes for the manager (read-only except P8, nothing secret printed)
 
 > **Decision (operator, 2026-11-15): the probes read the fleet's Prometheus, not the providers.**
-> Prometheus on `high-mem-server.home.arpa:9090` keeps 15 days of the exporter's series
+> The fleet's Prometheus keeps 15 days of the exporter's series
 > (`ah_llm_proxy_account_window_utilization_ratio`, `_window_reset_timestamp_seconds`,
 > `_live_sessions`, `_limited`, `_healthy`, scraped every minute). A probe that Prometheus can answer is
 > a read-only PromQL analysis (a script that takes a Prometheus URL and a time range, makes no
