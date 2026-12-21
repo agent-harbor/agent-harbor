@@ -61,8 +61,14 @@ const WizardApp = () => {
         setState(result.state);
         setStatus(result.status);
         setBrowserProfiles(result.browserProfiles ?? []);
+        const savedImport = result.state?.sessionImport ?? result.status?.session_import;
         advancedSettings.applySelection(
-          result.state?.sessionImport ?? result.status?.session_import,
+          savedImport || result.status?.session_import?.supported_agents
+            ? {
+                ...(savedImport ?? {}),
+                supported_agents: result.status?.session_import?.supported_agents,
+              }
+            : null,
         );
       } else {
         setError(result.error || 'Failed to initialize wizard');

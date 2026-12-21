@@ -10,7 +10,7 @@
  * seam (without the submodule, the contract's notice).
  */
 
-import type { JSX } from 'solid-js';
+import { Show, type JSX } from 'solid-js';
 import { OnboardingWizard } from '@agent-harbor/platform-contract/onboarding';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
@@ -28,6 +28,17 @@ export function OnboardingPageView(props: { vm: OnboardingPageVM }): JSX.Element
         <div class="fixed top-4 right-4 z-40">
           <AdvancedSettingsButton vm={props.vm.advancedSettings} />
         </div>
+        <Show when={props.vm.completionError()}>
+          {message => (
+            <div
+              role="alert"
+              data-testid="onboarding-completion-error"
+              class="fixed top-4 left-1/2 z-40 w-full max-w-lg -translate-x-1/2 rounded-md border border-status-error/50 bg-status-error-bg px-4 py-3 text-sm text-status-error-text shadow-md"
+            >
+              {message()}
+            </div>
+          )}
+        </Show>
         <OnboardingWizard
           api={props.vm.api}
           navigate={props.vm.navigate}

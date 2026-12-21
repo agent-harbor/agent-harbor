@@ -18,10 +18,14 @@ import { HOSTED_CAPABILITIES, LOCAL_CAPABILITIES, standInServices } from '../../
 import { createStandInOnboardingServices } from '../../stand-ins/onboarding';
 import { StorybookProviders } from '../MockProviders';
 
-function page(capabilities: PlatformCapabilities) {
+function page(
+  capabilities: PlatformCapabilities,
+  configure?: (vm: ReturnType<typeof createOnboardingPageVM>) => void,
+) {
   const vm = createOnboardingPageVM(standInServices(createStandInOnboardingServices()), {
     navigate: () => undefined,
   });
+  configure?.(vm);
   return (
     <StorybookProviders>
       <FixedPlatformProvider capabilities={capabilities}>
@@ -40,8 +44,36 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** A hosted deployment: the onboarding wizard. */
+/** A hosted deployment: the onboarding wizard with the non-mandatory Advanced settings trigger. */
 export const Hosted: Story = { render: () => page(HOSTED_CAPABILITIES) };
+
+/** Advanced settings dialog open in default collapsed "Import all" state. */
+export const AdvancedSettingsCollapsed: Story = {
+  render: () =>
+    page(HOSTED_CAPABILITIES, vm => {
+      vm.advancedSettings.open();
+    }),
+};
+
+/** Advanced settings dialog expanded with all third-party agents checked. */
+export const AdvancedSettingsExpandedAll: Story = {
+  render: () =>
+    page(HOSTED_CAPABILITIES, vm => {
+      vm.advancedSettings.setExpanded(true);
+      vm.advancedSettings.open();
+    }),
+};
+
+/** Advanced settings dialog expanded with partial selection (indeterminate root checkbox). */
+export const AdvancedSettingsPartial: Story = {
+  render: () =>
+    page(HOSTED_CAPABILITIES, vm => {
+      vm.advancedSettings.toggleAgent('cursor');
+      vm.advancedSettings.toggleAgent('windsurf');
+      vm.advancedSettings.setExpanded(true);
+      vm.advancedSettings.open();
+    }),
+};
 
 /** Local mode: onboarding is a platform feature, so the page is the upgrade card. */
 export const Local: Story = { render: () => page(LOCAL_CAPABILITIES) };

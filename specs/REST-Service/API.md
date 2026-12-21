@@ -10140,6 +10140,8 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
 
   `daemon`, `cliSymlink`, and `fskitExtension` are `null` on non-macOS platforms. `currentConfig` is `null` until the user has completed `POST /api/onboard/select-tools` at least once.
 
+  > ☐ Proposed 2026-12-21: `GET /api/onboard/status` also returns `session_import` (`{ "enabled": true, "agents": [...], "supported_agents": [{ "id": "claude-code", "display_name": "Claude Code" }, ...] }`) exposing the server's canonical `SessionFileAgent` catalog and persisted `[onboarding.session_import]` preference so onboarding clients hydrate their Advanced Settings session-import tree directly from the backend registry (`specs/User-Onboarding.md` ONB-ADV-2).
+
 - `POST /api/onboard/system-setup` → install the daemon and create the CLI symlink (macOS only).
 
   Request:
@@ -10237,18 +10239,38 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
 
   Individual per-profile failures surface as entries in `warnings`; the endpoint itself does not error out. `cookiesSkipped` counts cookies that already existed in the AH cookie jar.
 
-- `POST /api/onboard/complete` → mark onboarding as completed in config.
+- `POST /api/onboard/complete` → mark onboarding as completed in config, persist third-party session import preferences, and trigger local third-party session import when enabled.
+
+  > ☐ Proposed 2026-12-21: Accepts an optional JSON body `{ "session_import": { "enabled": true, "agents": ["claude-code", "codex", ...] } }` (omitting the body or `session_import` defaults to `"Import all"` for backwards compatibility; unknown agent IDs return `400 Bad Request`). Persists `[onboarding.session_import]` to `config.toml` and, on single-user local servers when `enabled` is `true` with a non-empty agent list, triggers `session_import_upload` filtered to `agents` and returns a `session_import` summary (`specs/User-Onboarding.md` ONB-ADV-5). Imported sessions are copied as-is (only git remote URLs are redacted), so tool outputs and environment dumps carrying secrets ARE imported.
+
+  Request (optional; omitting body or `session_import` defaults to `"Import all"`):
+
+  ```json
+  {
+    "session_import": {
+      "enabled": true,
+      "agents": ["claude-code", "codex"]
+    }
+  }
+  ```
 
   Response `200 OK`:
 
   ```json
   {
     "success": true,
-    "onboardingCompletedAt": "2026-04-25T12:00:00Z"
+    "onboarding_completed_at": "2026-12-21T12:00:00Z",
+    "session_import": {
+      "enabled": true,
+      "triggered": true,
+      "in_progress": false,
+      "imported": 2,
+      "skipped": 0,
+      "failed": 0,
+      "agents": ["claude-code", "codex"]
+    }
   }
   ```
-
-  > **Status: Stub.** Currently returns hardcoded values; persistence to config is pending.
 
 - `POST /api/onboard/enable-fskit` → request user approval to activate the AgentHarborFS FSKit extension (macOS only).
 

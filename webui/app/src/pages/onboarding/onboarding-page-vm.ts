@@ -10,7 +10,9 @@
  * onboarding lands.
  */
 
+import { createSignal } from 'solid-js';
 import type { OnboardingWizardProps } from '@agent-harbor/platform-contract/onboarding';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
   createOnboardingAdvancedSettingsVM,
@@ -29,6 +31,10 @@ export const ONBOARDING_SUCCESS_PATH = '/welcome?next=/portal';
 export interface OnboardingPageVM extends Required<OnboardingWizardProps> {
   /** Non-mandatory Advanced settings modal & third-party session import tree state. */
   advancedSettings: OnboardingAdvancedSettingsVM;
+  /** Error surfaced when `POST /api/onboard/complete` rejects (e.g. HTTP 400). */
+  completionError: () => string | null;
+  /** Clear any surfaced completion error. */
+  clearCompletionError: () => void;
   /**
    * Persist onboarding completion with the current third-party session import
    * selection (defaults to `"Import all"` if Advanced settings was never opened).
@@ -40,21 +46,49 @@ export function createOnboardingPageVM(
   services: OnboardingPageServices,
   options: { navigate: OnboardingWizardProps['navigate'] },
 ): OnboardingPageVM {
-  const advancedSettings = createOnboardingAdvancedSettingsVM();
+  let userTouchedSettings = false;
+  const [completionError, setCompletionError] = createSignal<string | null>(null);
+  const advancedSettings = createOnboardingAdvancedSettingsVM({
+    onSelectionChange: () => {
+      userTouchedSettings = true;
+      setCompletionError(null);
+    },
+  });
   let completionPromise: Promise<void> | null = null;
+
+  if (services.loadSessionImportStatus) {
+    void Promise.resolve(services.loadSessionImportStatus())
+      .then(status => {
+        if (!status || userTouchedSettings) return;
+        advancedSettings.applySelection(status);
+      })
+      .catch(() => undefined);
+  }
 
   const completeOnboarding = (): Promise<void> => {
     if (!completionPromise) {
-      completionPromise = Promise.resolve(
-        services.completeOnboarding?.(advancedSettings.selection()),
-      ).catch(() => undefined);
+      setCompletionError(null);
+      const pending = Promise.resolve(services.completeOnboarding?.(advancedSettings.selection()));
+      completionPromise = pending.catch((err: unknown) => {
+        completionPromise = null;
+        const message = err instanceof Error ? err.message : String(err);
+        setCompletionError(message || format(t`Failed to complete onboarding`));
+        throw err;
+      });
     }
     return completionPromise;
   };
 
   const navigate: OnboardingWizardProps['navigate'] = (path, opts) => {
-    if (path === ONBOARDING_SUCCESS_PATH) {
-      void completeOnboarding();
+    if (path === ONBOARDING_SUCCESS_PATH && services.completeOnboarding) {
+      void completeOnboarding()
+        .then(() => {
+          options.navigate(path, opts);
+        })
+        .catch(() => {
+          // Error is already recorded in `completionError`; stay on the wizard instead of navigating.
+        });
+      return;
     }
     options.navigate(path, opts);
   };
@@ -64,6 +98,8 @@ export function createOnboardingPageVM(
     navigate,
     successPath: ONBOARDING_SUCCESS_PATH,
     advancedSettings,
+    completionError,
+    clearCompletionError: () => setCompletionError(null),
     completeOnboarding,
   };
 }

@@ -138,24 +138,24 @@ export function AdvancedSettingsDialog(props: AdvancedSettingsDialogProps): JSX.
     if (state === 'all') {
       return {
         label: format(t`Import all`),
-        toneClass: 'bg-brand-primary/15 text-brand-primary border-brand-primary/25',
+        toneClass: 'bg-surface-overlay text-brand-primary border-brand-primary/40',
       };
     }
     if (state === 'none') {
       return {
         label: format(t`Off`),
-        toneClass: 'bg-surface-hover text-muted border-bdr-subtle',
+        toneClass: 'bg-surface-hover text-secondary border-bdr',
       };
     }
     const count = props.vm.selectedCount();
-    const total = props.vm.totalCount;
+    const total = props.vm.totalCount();
     return {
       label: format(
         t({
           comment: 'Selected count out of total supported third-party agents.',
         })`${count} of ${total}`,
       ),
-      toneClass: 'bg-surface-hover text-primary border-bdr',
+      toneClass: 'bg-surface-hover text-primary border-bdr-interactive',
     };
   };
 
@@ -173,14 +173,14 @@ export function AdvancedSettingsDialog(props: AdvancedSettingsDialogProps): JSX.
           <Show
             when={props.vm.isCustomized()}
             fallback={
-              <span class="text-xs text-muted">
+              <span class="text-xs text-secondary">
                 {format(t`Default: import sessions from all supported agents.`)}
               </span>
             }
           >
             <button
               type="button"
-              class="focus-ring inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-bdr bg-surface-hover/60 px-2.5 py-1 text-xs font-medium text-brand-primary transition-colors duration-fast hover:border-brand-primary/50 hover:bg-surface-hover"
+              class="focus-ring inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-bdr-interactive bg-surface-overlay px-2.5 py-1 text-xs font-medium text-brand-primary transition-colors duration-fast hover:border-brand-primary hover:bg-surface-hover"
               data-testid="session-import-reset"
               onClick={() => props.vm.resetToDefault()}
             >
@@ -206,23 +206,19 @@ export function AdvancedSettingsDialog(props: AdvancedSettingsDialogProps): JSX.
           </p>
 
           <div
-            role="tree"
+            role="group"
             aria-label={format(t`Third-party session import settings`)}
             class="rounded-lg border border-bdr bg-surface-card"
             data-testid="session-import-tree"
           >
-            <div
-              role="treeitem"
-              aria-expanded={props.vm.expanded()}
-              aria-selected={props.vm.parentCheckState() === 'all'}
-              class="flex flex-col"
-            >
+            <div class="flex flex-col">
               {/* Root node header: chevron, checkbox, title, and status pill on one crisp centerline */}
               <div class="flex flex-col gap-1 px-3 py-3">
                 <div class="flex items-center gap-2">
                   <button
                     type="button"
                     aria-expanded={props.vm.expanded()}
+                    aria-controls="session-import-tree-children"
                     aria-label={
                       props.vm.expanded()
                         ? format(t`Collapse third-party agents`)
@@ -259,8 +255,10 @@ export function AdvancedSettingsDialog(props: AdvancedSettingsDialogProps): JSX.
 
                   <button
                     type="button"
+                    aria-expanded={props.vm.expanded()}
+                    aria-controls="session-import-tree-children"
                     data-testid="session-import-summary"
-                    class={`focus-ring shrink-0 cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-fast hover:brightness-110 ${
+                    class={`focus-ring shrink-0 cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors duration-fast hover:brightness-105 ${
                       summaryBadge().toneClass
                     }`}
                     onClick={() => props.vm.toggleExpanded()}
@@ -280,33 +278,34 @@ export function AdvancedSettingsDialog(props: AdvancedSettingsDialogProps): JSX.
               {/* Expandable child nodes: individual supported third-party agents */}
               <Show when={props.vm.expanded()}>
                 <div
+                  id="session-import-tree-children"
                   role="group"
                   aria-label={format(t`Supported third-party agents`)}
                   data-testid="session-import-tree-children"
-                  class="border-t border-bdr-subtle px-3 pt-2.5 pb-3"
+                  class="border-t border-bdr px-3 pt-2.5 pb-3"
                 >
-                  <div class="ml-3 border-l border-bdr-subtle pl-4">
-                    <div class="grid grid-cols-1 gap-x-3 gap-y-1 sm:grid-cols-2">
-                      <For each={props.vm.agents}>
+                  <div class="ml-3 border-l border-bdr pl-4">
+                    <ul class="m-0 grid list-none grid-cols-1 gap-x-3 gap-y-1 p-0 sm:grid-cols-2">
+                      <For each={props.vm.agents()}>
                         {agent => (
-                          <label
-                            role="treeitem"
-                            aria-selected={props.vm.isAgentSelected(agent.id)}
-                            data-testid={`session-import-agent-row-${agent.id}`}
-                            class="flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-sm text-primary transition-colors duration-fast select-none hover:bg-surface-hover"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={props.vm.isAgentSelected(agent.id)}
-                              data-testid={`session-import-agent-${agent.id}`}
-                              class="focus-ring h-4 w-4 shrink-0 cursor-pointer rounded border-bdr-interactive accent-[var(--action-primary)]"
-                              onChange={() => props.vm.toggleAgent(agent.id)}
-                            />
-                            <span class="truncate">{agent.label}</span>
-                          </label>
+                          <li class="m-0 p-0">
+                            <label
+                              data-testid={`session-import-agent-row-${agent.id}`}
+                              class="flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-sm text-primary transition-colors duration-fast select-none hover:bg-surface-hover"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={props.vm.isAgentSelected(agent.id)}
+                                data-testid={`session-import-agent-${agent.id}`}
+                                class="focus-ring h-4 w-4 shrink-0 cursor-pointer rounded border-bdr-interactive accent-[var(--action-primary)]"
+                                onChange={() => props.vm.toggleAgent(agent.id)}
+                              />
+                              <span class="truncate">{agent.label}</span>
+                            </label>
+                          </li>
                         )}
                       </For>
-                    </div>
+                    </ul>
                   </div>
                 </div>
               </Show>
