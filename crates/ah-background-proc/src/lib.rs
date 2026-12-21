@@ -149,6 +149,9 @@ pub mod process;
 pub mod response;
 pub mod snapshot;
 
+/// A command the agent backgrounded itself: registered, never taken over.
+#[cfg(unix)]
+pub(crate) mod agent_owned;
 /// Process-tree containment for taken-over commands (`ah-proc-contain`).
 #[cfg(unix)]
 pub mod containment;
@@ -181,11 +184,11 @@ pub use response::{AgentResponse, DetailedAgentResponse, SnapshotInfo, available
 pub use snapshot::{DEFAULT_MAX_LINES, PtySnapshot, PtySnapshotData};
 
 #[cfg(unix)]
-pub use containment::{ContainmentError, TreeContainment};
+pub use containment::{ContainmentError, HostProcess, TreeContainment, host_process};
 #[cfg(unix)]
 pub use control::{
-    BackgroundControl, BackgroundEntry, ControlAnswer, ControlClientError, ControlEndpoint,
-    ControlOp, TerminalWatch, WatchFrame, WatchFrames, WatchOutcome,
+    BackgroundControl, BackgroundEntry, BackgroundOrigin, ControlAnswer, ControlClientError,
+    ControlEndpoint, ControlOp, TerminalWatch, WatchFrame, WatchFrames, WatchOutcome,
 };
 #[cfg(unix)]
 pub use handover::{

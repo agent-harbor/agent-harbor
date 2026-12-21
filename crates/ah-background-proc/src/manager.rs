@@ -63,6 +63,8 @@ use crate::process::{BackgroundProcess, ProcessStatus};
 use crate::snapshot::PtySnapshot;
 
 #[cfg(unix)]
+use crate::agent_owned::AgentOwned;
+#[cfg(unix)]
 use crate::containment::TreeContainment;
 #[cfg(unix)]
 use crate::handover::{
@@ -221,6 +223,15 @@ pub struct BackgroundProcessManager {
     #[cfg(unix)]
     taken_over: HashMap<Uuid, TakenOver>,
 
+    /// The tree of each command **the agent backgrounded itself**
+    /// ([`Self::register_agent_backgrounded`]), keyed by the same id as
+    /// `processes`. Such a command is registered, never taken over: its tree
+    /// is held where it stands, it has no deadline, and it is terminated only
+    /// by `kill` or session end (`specs/Agent-Anti-Halting.md` § "A command
+    /// the agent backgrounded itself").
+    #[cfg(unix)]
+    agent_owned: HashMap<Uuid, AgentOwned>,
+
     /// The session's crash-recovery lease, when the owner gave the manager
     /// one ([`Self::with_lease`]). Every taken-over root and every member the
     /// walker observes is recorded in it, and it is released only once
@@ -370,6 +381,14 @@ pub enum InteractError {
     /// no PTY to snapshot or send keys to.
     #[error("background process {0} has no interactive terminal")]
     NoTerminal(Uuid),
+    /// The agent backgrounded the process itself and it has neither a
+    /// terminal nor an output file to show.
+    #[error("background process {0} has neither a terminal nor an output file to show")]
+    NoView(Uuid),
+    /// No member of the process's tree is running any more: its pid, if it is
+    /// in use, names another process.
+    #[error("background process {0} has ended")]
+    Ended(Uuid),
     /// Writing to the terminal failed.
     #[error("terminal I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -400,6 +419,8 @@ impl BackgroundProcessManager {
             processes: HashMap::new(),
             #[cfg(unix)]
             taken_over: HashMap::new(),
+            #[cfg(unix)]
+            agent_owned: HashMap::new(),
             #[cfg(unix)]
             lease: None,
             #[cfg(unix)]
@@ -481,6 +502,114 @@ impl BackgroundProcessManager {
         let id = process.id;
         self.processes.insert(id, process);
         id
+    }
+
+    /// Register a command **the agent put in the background itself**, under
+    /// the id the agent's session knows it by (`specs/Agent-Anti-Halting.md`
+    /// § "A command the agent backgrounded itself").
+    ///
+    /// Nothing about the command changes: its tree is held where it stands
+    /// ([`TreeContainment::attach`], identity-pinned, no cgroup), it gets no
+    /// auto-termination deadline and does not count toward `max_concurrent`.
+    /// `start` is the process's start ([`crate::host_process`]) as read when
+    /// the command was first seen: a pid that names another process now is
+    /// refused, never adopted. `output_file` is the file the agent said its
+    /// standard output is written to; `pty-snapshot` shows its tail.
+    ///
+    /// A command already registered or taken over, by `command_id` or by its
+    /// root pid while that pid still names it, is not registered twice: its
+    /// existing id is returned and nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ContainmentError`] when `pid` names no running process (or a
+    /// zombie), another process than the one that started at `start`, or is
+    /// not a legal root, or when the session already holds the most such
+    /// commands (256); nothing is registered then.
+    #[cfg(unix)]
+    pub fn register_agent_backgrounded(
+        &mut self,
+        pid: u32,
+        start: u64,
+        name: String,
+        command_id: &str,
+        output_file: Option<&std::path::Path>,
+    ) -> Result<Uuid, crate::containment::ContainmentError> {
+        if let Some(existing) = self.registered_as(pid, command_id) {
+            return Ok(existing);
+        }
+        if self.agent_owned.len() >= crate::agent_owned::MAX_AGENT_OWNED {
+            // Entries whose trees ended since the last tick do not count.
+            self.end_agent_owned_that_ended();
+        }
+        if self.agent_owned.len() >= crate::agent_owned::MAX_AGENT_OWNED {
+            return Err(crate::containment::ContainmentError::Attach {
+                pid,
+                reason: format!(
+                    "the session already holds {} commands its agent backgrounded",
+                    crate::agent_owned::MAX_AGENT_OWNED
+                ),
+            });
+        }
+        let entry = AgentOwned::attach(pid, start, output_file)?;
+        // It has no deadline: the watchdog skips agent-owned entries
+        // (`cleanup_expired`) and list-background reports none. Its
+        // `deadline_suspended` stays false: that flag means "with a person".
+        let process =
+            BackgroundProcess::with_command_id(pid, name, self.config.default_timeout, command_id);
+        let id = process.id;
+        let identities = Self::identities_in(&entry.containment);
+        self.processes.insert(id, process);
+        self.agent_owned.insert(id, entry);
+        // Teardown after a crash reaps it through the lease, as it reaps a
+        // taken-over tree.
+        if let Some(lease) = self.lease.as_mut() {
+            lease.track(identities);
+        }
+        Ok(id)
+    }
+
+    /// The entry a registration of `pid` as `command_id` would duplicate: one
+    /// with that command id, or a taken-over or agent-owned tree whose root is
+    /// `pid` and still names the process it was registered as.
+    #[cfg(unix)]
+    fn registered_as(&self, pid: u32, command_id: &str) -> Option<Uuid> {
+        let command_id = command_id.trim();
+        if !command_id.is_empty() {
+            if let Some((key, _)) =
+                self.processes.iter().find(|(_, process)| process.command_id == command_id)
+            {
+                return Some(*key);
+            }
+        }
+        // `members()` leads with the root only while its identity holds.
+        let rooted_at_pid = |containment: &TreeContainment| {
+            containment.root_pid() == pid && containment.members().first() == Some(&pid)
+        };
+        self.taken_over
+            .iter()
+            .find(|(_, entry)| rooted_at_pid(&entry.containment))
+            .map(|(key, _)| *key)
+            .or_else(|| {
+                self.agent_owned
+                    .iter()
+                    .find(|(_, entry)| rooted_at_pid(&entry.containment))
+                    .map(|(key, _)| *key)
+            })
+    }
+
+    /// Whether `id` names a command the agent backgrounded itself.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn is_agent_owned(&self, id: Uuid) -> bool {
+        self.agent_owned.contains_key(&id)
+    }
+
+    /// How many commands the agent backgrounded itself are registered.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn agent_owned_count(&self) -> usize {
+        self.agent_owned.len()
     }
 
     /// Resolve the id a caller typed — the command id the `[AH-ANTI-HALT]`
@@ -663,6 +792,10 @@ impl BackgroundProcessManager {
                 );
             }
         }
+        // A command the agent backgrounded itself is the agent's: removing its
+        // registration leaves it running.
+        #[cfg(unix)]
+        self.agent_owned.remove(&id);
         self.processes.remove(&id)
     }
 
@@ -701,9 +834,14 @@ impl BackgroundProcessManager {
         // started (the fallback routing).
         #[cfg(unix)]
         self.route_to_a_person();
+        // A command the agent backgrounded itself is never expired; its entry
+        // ends once no member of its tree runs.
+        #[cfg(unix)]
+        self.end_agent_owned_that_ended();
         let expired_ids: Vec<Uuid> = self
             .processes
             .iter()
+            .filter(|(id, _)| !self.is_agent_owned_key(id))
             .filter(|(_, p)| {
                 p.is_expired() || (self.config.auto_remove_terminated && p.status.is_terminated())
             })
@@ -762,10 +900,25 @@ impl BackgroundProcessManager {
     /// Check if the manager has reached its process limit.
     ///
     /// If this returns `true`, consider calling `cleanup_expired` before
-    /// registering new processes.
+    /// registering new processes. A command the agent backgrounded itself
+    /// does not count: it is the agent's, not Agent Harbor's
+    /// (`specs/Agent-Anti-Halting.md` § "A command the agent backgrounded
+    /// itself").
     #[must_use]
     pub fn is_at_capacity(&self) -> bool {
-        self.processes.len() >= self.config.max_processes
+        self.processes.len().saturating_sub(self.agent_owned_len()) >= self.config.max_processes
+    }
+
+    /// How many registrations are agent-owned (none off Unix).
+    fn agent_owned_len(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.agent_owned.len()
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
     }
 
     /// Get the manager's configuration.
@@ -1031,6 +1184,24 @@ impl BackgroundProcessManager {
                 survivors.extend(left);
                 self.processes.remove(&id);
             }
+            // Session end reaps the commands the agent backgrounded itself
+            // too: nothing of the session outlives it.
+            let agent_owned: Vec<(Uuid, AgentOwned)> = self.agent_owned.drain().collect();
+            for (id, entry) in agent_owned {
+                let root = entry.containment.root_pid();
+                let left = entry.terminate();
+                if !left.is_empty() {
+                    tracing::warn!(
+                        component = "ah-background-proc",
+                        operation = "terminate_all",
+                        pid = root,
+                        ?left,
+                        "a tree the agent backgrounded had survivors at session end"
+                    );
+                }
+                survivors.extend(left);
+                self.processes.remove(&id);
+            }
             self.release_lease_if_clean(&survivors);
             survivors
         }
@@ -1055,6 +1226,11 @@ impl BackgroundProcessManager {
     /// [`InteractError::Io`].
     #[cfg(unix)]
     pub fn send_keys(&mut self, id: Uuid, keys: &KeySequence) -> Result<(), InteractError> {
+        if self.agent_owned.contains_key(&id) {
+            // No terminal of Agent Harbor's: keys have nowhere to go.
+            self.end_agent_owned_if_ended(id)?;
+            return Err(InteractError::NoTerminal(id));
+        }
         let entry = self.taken_over.get_mut(&id).ok_or(InteractError::NotFound(id))?;
         let terminal = entry.terminal.as_ref().ok_or(InteractError::NoTerminal(id))?;
         // A terminal's line discipline interprets the keys; a pipe-backed
@@ -1075,6 +1251,11 @@ impl BackgroundProcessManager {
     /// [`InteractError::NotFound`] / [`InteractError::NoTerminal`].
     #[cfg(unix)]
     pub fn pty_snapshot(&self, id: Uuid) -> Result<PtySnapshot, InteractError> {
+        if let Some(entry) = self.agent_owned.get(&id) {
+            let (lines, total_bytes) =
+                Self::agent_owned_view(id, entry, crate::snapshot::DEFAULT_MAX_LINES)?;
+            return Ok(PtySnapshot::new(lines, total_bytes));
+        }
         let terminal = self
             .taken_over
             .get(&id)
@@ -1095,6 +1276,13 @@ impl BackgroundProcessManager {
     /// [`InteractError::NotFound`] if no taken-over process has this id.
     #[cfg(unix)]
     pub fn kill_taken_over(&mut self, id: Uuid) -> Result<Vec<u32>, InteractError> {
+        if self.agent_owned.contains_key(&id) {
+            self.end_agent_owned_if_ended(id)?;
+            let survivors =
+                self.agent_owned.remove(&id).map(|entry| entry.terminate()).unwrap_or_default();
+            self.processes.remove(&id);
+            return Ok(survivors);
+        }
         let mut entry = self.taken_over.remove(&id).ok_or(InteractError::NotFound(id))?;
         self.close_if_with_person(id, &mut entry);
         let survivors = entry.terminate();
@@ -1744,7 +1932,10 @@ impl BackgroundProcessManager {
                 processes: self.background_entries(),
             },
             ControlOp::PtySnapshot { id, max_lines } => match self.resolve(&id) {
-                Ok(key) => match self.pty_snapshot_lines(key, max_lines) {
+                Ok(key) => match self
+                    .end_agent_owned_if_ended(key)
+                    .and_then(|()| self.pty_snapshot_lines(key, max_lines))
+                {
                     Ok((lines, total_bytes)) => ControlAnswer::Snapshot {
                         id: self.command_id_of(key),
                         lines,
@@ -1881,6 +2072,7 @@ impl BackgroundProcessManager {
             .iter()
             .map(|(key, process)| {
                 let taken = self.taken_over.get(key);
+                let agent_owned = self.agent_owned.contains_key(key);
                 (
                     process.created_at,
                     crate::control::BackgroundEntry {
@@ -1890,7 +2082,14 @@ impl BackgroundProcessManager {
                         taken_over: taken.is_some(),
                         has_terminal: taken.is_some_and(|entry| entry.terminal.is_some()),
                         age_secs: process.age().as_secs(),
-                        auto_terminate_in_secs: process.time_remaining().as_secs(),
+                        // The agent's own command has no deadline.
+                        auto_terminate_in_secs: (!agent_owned)
+                            .then(|| process.time_remaining().as_secs()),
+                        origin: if agent_owned {
+                            crate::control::BackgroundOrigin::Agent
+                        } else {
+                            crate::control::BackgroundOrigin::AgentHarbor
+                        },
                         with_person_since_ms: taken
                             .and_then(|entry| entry.with_person.as_ref())
                             .map(|item| item.handed_over_at_ms),
@@ -1915,6 +2114,76 @@ impl BackgroundProcessManager {
         entries.into_iter().map(|(_, entry)| entry).collect()
     }
 
+    /// Whether `key` is a command the agent backgrounded itself (`false` off
+    /// Unix, where there are none).
+    fn is_agent_owned_key(&self, key: &Uuid) -> bool {
+        #[cfg(unix)]
+        {
+            self.agent_owned.contains_key(key)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    /// End the agent-owned entry `key` if no member of its tree runs any more,
+    /// refusing the action that asked with [`InteractError::Ended`]. Every
+    /// action on such a command checks this first, so one whose pid now names
+    /// another process is never acted on.
+    #[cfg(unix)]
+    fn end_agent_owned_if_ended(&mut self, key: Uuid) -> Result<(), InteractError> {
+        if self.agent_owned.get(&key).is_some_and(AgentOwned::has_ended) {
+            self.agent_owned.remove(&key);
+            self.processes.remove(&key);
+            return Err(InteractError::Ended(key));
+        }
+        Ok(())
+    }
+
+    /// The watchdog's pass over the commands the agent backgrounded itself:
+    /// every one whose tree no longer runs leaves the manager.
+    #[cfg(unix)]
+    fn end_agent_owned_that_ended(&mut self) {
+        let ended: Vec<Uuid> = self
+            .agent_owned
+            .iter()
+            .filter(|(_, entry)| entry.has_ended())
+            .map(|(key, _)| *key)
+            .collect();
+        for key in ended {
+            self.agent_owned.remove(&key);
+            if let Some(process) = self.processes.remove(&key) {
+                tracing::debug!(
+                    component = "ah-background-proc",
+                    operation = "cleanup_expired",
+                    pid = process.pid,
+                    command_id = %process.command_id,
+                    "a command the agent backgrounded has ended"
+                );
+            }
+        }
+    }
+
+    /// What `pty-snapshot` shows of an agent-owned command: the tail of its
+    /// output file, or a refusal when it has none.
+    #[cfg(unix)]
+    fn agent_owned_view(
+        key: Uuid,
+        entry: &AgentOwned,
+        max_lines: usize,
+    ) -> Result<(Vec<String>, u64), InteractError> {
+        if entry.has_ended() {
+            return Err(InteractError::Ended(key));
+        }
+        entry
+            .output
+            .as_ref()
+            .and_then(|output| output.tail(max_lines))
+            .ok_or(InteractError::NoView(key))
+    }
+
     /// The id the agent knows `key` by.
     #[cfg(unix)]
     fn command_id_of(&self, key: Uuid) -> String {
@@ -1931,6 +2200,9 @@ impl BackgroundProcessManager {
         key: Uuid,
         max_lines: usize,
     ) -> Result<(Vec<String>, u64), InteractError> {
+        if let Some(entry) = self.agent_owned.get(&key) {
+            return Self::agent_owned_view(key, entry, max_lines.clamp(1, 1000));
+        }
         let terminal = self
             .taken_over
             .get(&key)
@@ -1978,11 +2250,16 @@ impl BackgroundProcessManager {
     /// matches nothing, which costs the sweep one identity check.
     #[cfg(unix)]
     pub fn refresh_lease_members(&mut self) {
-        if self.lease.is_none() || self.taken_over.is_empty() {
+        if self.lease.is_none() || (self.taken_over.is_empty() && self.agent_owned.is_empty()) {
             return;
         }
-        let members: Vec<crate::lease::ProcessIdentity> =
-            self.taken_over.values().flat_map(Self::identities_of).collect();
+        let members: Vec<crate::lease::ProcessIdentity> = self
+            .taken_over
+            .values()
+            .map(|entry| &entry.containment)
+            .chain(self.agent_owned.values().map(|entry| &entry.containment))
+            .flat_map(Self::identities_in)
+            .collect();
         if let Some(lease) = self.lease.as_mut() {
             lease.track(members);
         }
@@ -1992,8 +2269,15 @@ impl BackgroundProcessManager {
     /// root and everything the containment handle currently sees below it.
     #[cfg(unix)]
     fn identities_of(entry: &TakenOver) -> Vec<crate::lease::ProcessIdentity> {
-        std::iter::once(entry.containment.root_pid())
-            .chain(entry.containment.members())
+        Self::identities_in(&entry.containment)
+    }
+
+    /// The identities of the tree `containment` holds: its root and every
+    /// member it currently sees.
+    #[cfg(unix)]
+    fn identities_in(containment: &TreeContainment) -> Vec<crate::lease::ProcessIdentity> {
+        std::iter::once(containment.root_pid())
+            .chain(containment.members())
             .filter_map(crate::lease::ProcessIdentity::of)
             .collect()
     }
@@ -2004,7 +2288,7 @@ impl BackgroundProcessManager {
     /// `ah` a sweep, one removed early loses the tree for ever.
     #[cfg(unix)]
     fn release_lease_if_clean(&mut self, survivors: &[u32]) {
-        if !survivors.is_empty() || !self.taken_over.is_empty() {
+        if !survivors.is_empty() || !self.taken_over.is_empty() || !self.agent_owned.is_empty() {
             return;
         }
         if let Some(lease) = self.lease.as_mut() {

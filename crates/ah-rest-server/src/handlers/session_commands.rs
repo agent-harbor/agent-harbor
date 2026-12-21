@@ -498,6 +498,7 @@ mod platform {
                             "hasTerminal": p.has_terminal,
                             "ageSecs": p.age_secs,
                             "autoTerminateInSecs": p.auto_terminate_in_secs,
+                            "origin": p.origin,
                             "status": p.status,
                             "withPersonSinceMs": p.with_person_since_ms,
                             "terminalWsPath": format!("/api/v1/sessions/{enc_sid}/subprocesses/{enc_cmd}/terminal"),

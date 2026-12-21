@@ -591,7 +591,11 @@ fn describe(session_id: &str, process: &BackgroundEntry) -> String {
             "with a person since {}, no auto-termination",
             utc_time(since_ms)
         ),
-        None => format!("auto-terminated in {}s", process.auto_terminate_in_secs),
+        None => match process.auto_terminate_in_secs {
+            Some(secs) => format!("auto-terminated in {secs}s"),
+            // The agent backgrounded it itself: it stays the agent's.
+            None => "backgrounded by the agent, no auto-termination".to_string(),
+        },
     };
     format!(
         "{id}  pid {pid}  {status}{terminal}  {age}s old, {deadline}  \

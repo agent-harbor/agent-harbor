@@ -316,6 +316,20 @@ impl ControlOp {
     }
 }
 
+/// Who put a background process in the background
+/// (`specs/Agent-Anti-Halting.md` § "A command the agent backgrounded
+/// itself").
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundOrigin {
+    /// Agent Harbor: a taken-over command, or one Agent Harbor registered.
+    #[default]
+    AgentHarbor,
+    /// The agent itself (its own background tool path); it stays the
+    /// agent's and is never auto-terminated.
+    Agent,
+}
+
 /// One background process as the endpoint describes it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundEntry {
@@ -333,8 +347,16 @@ pub struct BackgroundEntry {
     pub has_terminal: bool,
     /// How long it has been in the background, in seconds.
     pub age_secs: u64,
-    /// How long until it is auto-terminated without interaction, in seconds.
-    pub auto_terminate_in_secs: u64,
+    /// How long until it is auto-terminated without interaction, in seconds;
+    /// `None` for a command the agent backgrounded itself, which has no
+    /// deadline.
+    #[serde(default)]
+    pub auto_terminate_in_secs: Option<u64>,
+    /// Who put it in the background: Agent Harbor (taken over, or registered
+    /// by Agent Harbor) or the agent itself. Absent from an older recorder's
+    /// answer, which listed only Agent Harbor's.
+    #[serde(default)]
+    pub origin: BackgroundOrigin,
     /// Its status, as the manager tracks it.
     pub status: String,
     /// When it was handed to a person (`ask-user`), in milliseconds since the

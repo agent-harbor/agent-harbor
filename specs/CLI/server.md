@@ -2353,7 +2353,9 @@ DESCRIPTION
   long until it is auto-terminated without interaction
   (`[anti_halting.interactive_background] timeout`) — or, for a command handed to a
   person (`ah agent ask-user`), that it is with a person, since when (UTC), and that it is
-  not auto-terminated — and the command line. The command
+  not auto-terminated — and the command line. ☐ (BG5.) A command the agent put in the
+  background itself is listed too, with its origin (`agent`) and no time left: it is never
+  auto-terminated (anti-halting § "A command the agent backgrounded itself"). The command
   line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
 
 OPTIONS
@@ -2365,7 +2367,9 @@ OPTIONS
                                `with_person_since_ms`, the time it was handed over in
                                milliseconds since the Unix epoch; its
                                `auto_terminate_in_secs` is the full timeout it gets
-                               back.
+                               back. ☐ (BG5.) Each process has `origin`:
+                               `agent_harbor` or `agent`; an `agent` one has
+                               `auto_terminate_in_secs` null.
 
 EXIT STATUS
   0 with a listing, which may be empty. Non-zero when a session was named and no recorder
@@ -2397,9 +2401,14 @@ OPTIONS
   --json                       Output as JSON: the resolved id, the lines, and the total
                                bytes the process has written.
 
+  ☐ (BG5.) For a command the agent put in the background itself and that has no terminal
+  Agent Harbor owns, the view is the tail of the output file the agent's report named (Claude
+  Code's background commands), and is refused otherwise.
+
 EXIT STATUS
   Non-zero when no session has the id, when more than one does, or when the recorder
-  refuses — the process was taken over without an interactive terminal, or has ended.
+  refuses — the process was taken over without an interactive terminal, or has ended, or
+  (☐ BG5) the agent backgrounded it and it has neither a terminal nor a reported output file.
 ```
 
 ### ah agent send-keys

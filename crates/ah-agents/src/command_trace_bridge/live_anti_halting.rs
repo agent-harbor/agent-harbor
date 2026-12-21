@@ -1071,6 +1071,14 @@ struct LiveCommand {
     /// The process's start time when monitoring began (its identity across
     /// pid reuse), when it could be read.
     started_at: Option<SystemTime>,
+    /// The process's start as the host itself reported it when monitoring
+    /// began, in the containment's units (clock ticks on Linux): what a
+    /// registration of the command pins, so that it adopts this process and
+    /// not one that reused its pid since. `None` when the host's process with
+    /// this pid could not be shown to be the one monitored
+    /// ([`host_start_of`]); such a command is never registered.
+    #[cfg(unix)]
+    host_start: Option<u64>,
     /// When a check first found the process gone ([`GONE_GRACE`]).
     gone_since: Option<Instant>,
     /// The command tree's first standard-output bytes, until it is decided
@@ -1446,6 +1454,9 @@ struct LiveCommands {
     ladder: Option<LadderEventForwarder>,
     /// Background-launch reports no monitored command matched yet.
     pending_launches: VecDeque<(Instant, BackgroundLaunch)>,
+    /// How long a report in `pending_launches` waits before it is refused
+    /// ([`PENDING_LAUNCH_TTL`]; shorter in tests).
+    pending_launch_ttl: Duration,
     /// How many periodic checks ran: the idle floor's test counts them.
     checks_run: Arc<std::sync::atomic::AtomicU64>,
     /// The taken-over commands of an `auto_background` delivery: Agent Harbor
@@ -1712,6 +1723,7 @@ impl LiveCommands {
             clock,
             ladder,
             pending_launches: VecDeque::new(),
+            pending_launch_ttl: PENDING_LAUNCH_TTL,
             checks_run: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             background,
             takeover,
@@ -1959,6 +1971,8 @@ impl LiveCommands {
         // whose process here has another parent than the one reported is not
         // this process (the shim ran in a PID namespace): it cannot be
         // inspected, so it is not monitored.
+        #[cfg(unix)]
+        let host_before = ah_background_proc::host_process(pid);
         let started_at = match self.engine.inspector().get_process_info(pid) {
             Ok(info) if info.state == ProcessState::Zombie => return false,
             Ok(info) if ppid != 0 && info.ppid != ppid => {
@@ -1982,6 +1996,8 @@ impl LiveCommands {
             Err(InspectError::ProcessNotFound(_) | InspectError::ProcessExited(_)) => return false,
             Err(_) => None,
         };
+        #[cfg(unix)]
+        let host_start = host_start_of(pid, ppid, host_before);
         let mut monitor =
             AntiHaltingMonitor::with_engine(self.config.clone(), Arc::clone(&self.engine));
         if let Some(emitter) = &self.emitter {
@@ -2025,6 +2041,8 @@ impl LiveCommands {
                 monitor,
                 pid,
                 started_at,
+                #[cfg(unix)]
+                host_start,
                 gone_since: None,
                 stdout_probe: Some(Vec::new()),
                 exit_watch: exit_watch::ExitWatch::open(pid, started_at),
@@ -2385,6 +2403,7 @@ impl LiveCommands {
     /// One tick: notice commands whose process is gone, and check the rest.
     fn check(&mut self) {
         self.checks_run.fetch_add(1, Ordering::Relaxed);
+        self.refuse_expired_launches();
         let mut gone = Vec::new();
         let mut exited = Vec::new();
         for (key, command) in &mut self.commands {
@@ -2893,7 +2912,9 @@ impl LiveCommands {
                      matches yet; keeping the report"
                 );
                 if self.pending_launches.len() >= MAX_PENDING_LAUNCHES {
-                    self.pending_launches.pop_front();
+                    if let Some((_, dropped)) = self.pending_launches.pop_front() {
+                        self.refuse_launch(&dropped, "more reports wait than are kept");
+                    }
                 }
                 self.pending_launches.push_back((Instant::now(), launch));
             }
@@ -2916,7 +2937,7 @@ impl LiveCommands {
     /// Match the reports kept for `key`'s command (it just started, or was
     /// re-described), dropping those that waited too long.
     fn match_pending_launches(&mut self, key: u64) {
-        self.pending_launches.retain(|(at, _)| at.elapsed() < PENDING_LAUNCH_TTL);
+        self.refuse_expired_launches();
         let Some(command) = self.commands.get(&key) else {
             return;
         };
@@ -2933,10 +2954,50 @@ impl LiveCommands {
         }
     }
 
+    /// Refuse the kept reports that waited [`Self::pending_launch_ttl`]
+    /// without a monitored command matching them.
+    fn refuse_expired_launches(&mut self) {
+        if self.pending_launches.is_empty() {
+            return;
+        }
+        let ttl = self.pending_launch_ttl;
+        let (kept, expired): (VecDeque<_>, VecDeque<_>) =
+            std::mem::take(&mut self.pending_launches)
+                .into_iter()
+                .partition(|(at, _)| at.elapsed() < ttl);
+        self.pending_launches = kept;
+        for (_, launch) in expired {
+            self.refuse_launch(
+                &launch,
+                "no monitored command of this session, nor a member of one's tree, matched it \
+                 (or the agent's wording is not verified for the command's version)",
+            );
+        }
+    }
+
+    /// A background report that will register nothing: it named no command
+    /// of this session (`specs/Agent-Anti-Halting.md` § "What a background
+    /// report may register"). Logged with the agent whose wording it is and
+    /// what it named (never a command string, which can carry credentials).
+    fn refuse_launch(&self, launch: &BackgroundLaunch, why: &str) {
+        info!(
+            component = "ah-agents",
+            operation = "live_anti_halting",
+            session_id = %self.session_id,
+            agent = launch.reporting_agent(),
+            named = %launch.describe(),
+            why,
+            "refused a background report: nothing is registered for it"
+        );
+    }
+
     /// `key`'s command runs in the background: no foreground tool call waits
     /// on it.
     fn mark_background(&mut self, key: u64, launch: &BackgroundLaunch) {
         let Some(command) = self.commands.get_mut(&key) else {
+            // The placement still names a command that is no longer
+            // monitored (its root ended): nothing is left to register.
+            self.refuse_launch(launch, "the command it names has ended");
             return;
         };
         if matches!(command.launch, CommandLaunch::Background { .. }) {
@@ -2954,6 +3015,65 @@ impl LiveCommands {
         command.launch = CommandLaunch::Background {
             evidence: launch.describe(),
         };
+        #[cfg(unix)]
+        self.register_agent_backgrounded(key, launch);
+    }
+
+    /// Register `key`'s command — which the agent just reported it left in
+    /// the background — with the session's manager, so `list-background`,
+    /// `pty-snapshot` (its output file's tail) and `kill` reach it
+    /// (`specs/Agent-Anti-Halting.md` § "A command the agent backgrounded
+    /// itself"). Nothing about the command changes.
+    ///
+    /// Only a monitored command of this session gets here: the report was
+    /// matched to one by [`Self::command_launched_as`], which looks a pid up
+    /// among the session's commands and their trees and nothing else (§
+    /// "What a background report may register").
+    #[cfg(unix)]
+    fn register_agent_backgrounded(&mut self, key: u64, launch: &BackgroundLaunch) {
+        let Some(command) = self.commands.get(&key) else {
+            return;
+        };
+        let pid = command.pid;
+        // The manager holds the tree by what the host says the pid is now, so
+        // first make sure that is the process this command was monitored as:
+        // a pid the monitor knows only from the shim's report (or whose
+        // process has since been replaced) must never be adopted, or `kill`
+        // and session-end teardown would act on a stranger. The start pinned
+        // when monitoring began is checked again in the read that pins it.
+        let Some(host_start) = command.host_start else {
+            self.refuse_launch(
+                launch,
+                "the host's process with its command's pid is not the one monitored",
+            );
+            return;
+        };
+        let command_id = command.monitor.active_command_id().unwrap_or_default().to_string();
+        let name = command.monitor.active_command().unwrap_or_default().to_string();
+        let output_file = match launch {
+            BackgroundLaunch::OutputFile(path) => Some(path.as_path()),
+            _ => None,
+        };
+        match self.background.register_agent_backgrounded(
+            pid,
+            host_start,
+            name,
+            &command_id,
+            output_file,
+        ) {
+            Ok(_) => info!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                pid,
+                command_id = %command_id,
+                "registered a command the agent backgrounded with the session's background manager"
+            ),
+            Err(error) => self.refuse_launch(
+                launch,
+                &format!("its command could not be registered: {error}"),
+            ),
+        }
     }
 
     /// Record with the session's manager the exits the takeover transport's
@@ -3080,6 +3200,23 @@ impl LiveCommands {
     }
 }
 
+/// The start of the host's process `pid`, when it is shown to be the process
+/// the monitor was told of: the host reports the same process (start and
+/// parent) before and after the inspector read `before` was taken around, and
+/// its parent is the reported `ppid`. A pid known only from a report, a
+/// process replaced around the read, or one in another PID namespace has none,
+/// and its command is never registered (`specs/Agent-Anti-Halting.md` § "What
+/// a background report may register").
+#[cfg(unix)]
+fn host_start_of(
+    pid: u32,
+    ppid: u32,
+    before: Option<ah_background_proc::HostProcess>,
+) -> Option<u64> {
+    let after = ah_background_proc::host_process(pid)?;
+    (before == Some(after) && ppid != 0 && after.parent == ppid).then_some(after.start)
+}
+
 /// Whether the process `pid` monitoring started on is still running: present,
 /// not a zombie, and (when its start time was read) still the same process.
 /// A process that cannot be inspected is assumed running — its end will be
@@ -3159,6 +3296,16 @@ impl BackgroundLaunch {
                     && standard_output_is(inspector, command.pid, path)
             }
             Self::CommandString(text) => command.args.iter().skip(1).any(|arg| arg == text),
+        }
+    }
+
+    /// The agent whose wording this form is: each is read only in that
+    /// agent's results ([`AgentBackgroundLaunches::for_agent`]).
+    fn reporting_agent(&self) -> &'static str {
+        match self {
+            Self::Pid(_) => "gemini",
+            Self::OutputFile(_) => "claude_code",
+            Self::CommandString(_) => "codex",
         }
     }
 
@@ -9381,6 +9528,205 @@ mod tests {
         );
         live.finish().await;
         let _ = child.kill();
+    }
+
+    /// BG5 D5: a background report may register only one of the session's own
+    /// commands (`specs/Agent-Anti-Halting.md` § "What a background report may
+    /// register"). A Gemini CLI report naming a live process the test started
+    /// outside the session, or a pid that names nothing, registers nothing and
+    /// is refused in the log with the agent and the pid; the same report naming
+    /// the session's command's child registers that command.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_reported_pid_outside_the_session_is_refused_and_logged() {
+        use ah_background_proc::{BackgroundOrigin, ControlAnswer, ControlOp};
+        use ah_command_trace_server::anti_halting::ManualClock;
+        use ah_hang_diag::EngineConfig;
+        use std::io::BufRead;
+
+        const SESSION: &str = "ses_bg5_bound";
+        let logs = crate::test_support::CapturedLogs::start(tracing::Level::DEBUG);
+        let mut log = TakeoverLog::new("reported_pid_outside_the_session");
+        let started_at = |pid: u32| {
+            let secs = ah_proc_contain::identity::start_time(pid).expect("a running process");
+            std::time::UNIX_EPOCH + Duration::from_secs(secs)
+        };
+        // Running, not merely present: a killed child of the test stays in
+        // /proc as a zombie until it is reaped.
+        let alive = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
+            })
+        };
+
+        // The session's command, with a child in its tree.
+        let mut own = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the session's command");
+        let own_pid = own.id();
+        let mut first_line = String::new();
+        std::io::BufReader::new(own.stdout.take().expect("stdout"))
+            .read_line(&mut first_line)
+            .expect("the child's pid");
+        let child_pid: u32 = first_line.trim().parse().expect("a pid");
+        // A live process outside the session, and a pid that names nothing.
+        let mut outsider = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn the outsider");
+        let outsider_pid = outsider.id();
+        let mut gone = std::process::Command::new("true").spawn().expect("spawn");
+        let gone_pid = gone.id();
+        gone.wait().expect("reap");
+        // A session command the shim reported (and the inspector describes)
+        // with another parent than the host's process with its pid has: a pid
+        // known only from the shim's report — another PID namespace, or a
+        // process replaced since. It must never be adopted.
+        let mut mismatched = std::process::Command::new("sh")
+            .args(["-c", "exec sleep 300"])
+            .spawn()
+            .expect("spawn the mismatched command");
+        let mismatched_pid = mismatched.id();
+        let test_pid = std::process::id();
+
+        let backend = ah_hang_diag::engine::mock::MockBackend::new()
+            .with_process_started(own_pid, test_pid, "sh", started_at(own_pid))
+            .with_process_started(child_pid, own_pid, "sleep", started_at(child_pid))
+            .with_process_started(outsider_pid, test_pid, "sleep", started_at(outsider_pid))
+            .with_process_started(
+                mismatched_pid,
+                outsider_pid,
+                "sh",
+                started_at(mismatched_pid),
+            );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let config = AntiHaltingConfig::default().with_evidence_dir(evidence.path());
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_engine(engine)
+            .with_clock(Arc::new(ManualClock::new()));
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        live.pending_launch_ttl = Duration::from_millis(50);
+        live.started(
+            u64::from(own_pid),
+            own_pid,
+            test_pid,
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 300 & echo $!; wait"]),
+            StartMarks::default(),
+        );
+        live.started(
+            u64::from(child_pid),
+            child_pid,
+            own_pid,
+            "/bin/sleep",
+            &args(&["sleep", "300"]),
+            StartMarks::default(),
+        );
+        live.started(
+            u64::from(mismatched_pid),
+            mismatched_pid,
+            outsider_pid,
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "exec sleep 300"]),
+            StartMarks::default(),
+        );
+        assert!(
+            live.commands.contains_key(&u64::from(own_pid)),
+            "monitored: {log}"
+        );
+        assert!(
+            live.commands.contains_key(&u64::from(mismatched_pid)),
+            "vacuity guard: the mismatched command is monitored: {log}"
+        );
+        assert!(
+            live.commands[&u64::from(own_pid)].host_start.is_some(),
+            "vacuity guard: the session's command has its host start: {log}"
+        );
+
+        // Gemini CLI's "PID: n" naming the outsider, then a pid of nothing.
+        assert!(alive(outsider_pid), "vacuity guard: the outsider runs");
+        live.background_launched(BackgroundLaunch::Pid(outsider_pid));
+        live.background_launched(BackgroundLaunch::Pid(gone_pid));
+        live.background_launched(BackgroundLaunch::Pid(mismatched_pid));
+        std::thread::sleep(Duration::from_millis(100));
+        live.check();
+
+        let listed = |live: &mut LiveCommands| match live
+            .background
+            .answer_control(SESSION, ControlOp::ListBackground {})
+        {
+            ControlAnswer::Background { processes, .. } => processes,
+            other => panic!("a listing: {other:?}"),
+        };
+        let processes = listed(&mut live);
+        log.line(format!("after the refused reports: {processes:?}"));
+        assert!(processes.is_empty(), "nothing registered: {log}");
+        for op in [
+            ControlOp::Kill {
+                id: outsider_pid.to_string(),
+            },
+            ControlOp::SendKeys {
+                id: outsider_pid.to_string(),
+                keys: ah_background_proc::KeySequence::from_text("y"),
+            },
+        ] {
+            let answer = live.background.answer_control(SESSION, op);
+            assert!(
+                matches!(answer, ControlAnswer::Refused { .. }),
+                "{answer:?} {log}"
+            );
+        }
+        assert!(
+            !matches!(
+                live.commands[&u64::from(own_pid)].launch,
+                CommandLaunch::Background { .. }
+            ),
+            "the session's own command keeps its state: {log}"
+        );
+        let captured = logs.contents();
+        log.line(&captured);
+        for pid in [outsider_pid, gone_pid, mismatched_pid] {
+            assert!(
+                captured.lines().any(|line| line.contains("refused a background report")
+                    && line.contains("agent=\"gemini\"")
+                    && line.contains(&format!("pid {pid} "))),
+                "the refusal of pid {pid} is logged with the agent: {log}"
+            );
+        }
+
+        // Positive control through the same report path: the child's pid
+        // names the session's command, which is registered (once).
+        live.background_launched(BackgroundLaunch::Pid(child_pid));
+        live.background_launched(BackgroundLaunch::Pid(own_pid));
+        let processes = listed(&mut live);
+        log.line(format!("after the session's reports: {processes:?}"));
+        assert_eq!(processes.len(), 1, "{log}");
+        assert_eq!(processes[0].pid, own_pid, "{log}");
+        assert_eq!(processes[0].origin, BackgroundOrigin::Agent, "{log}");
+        assert!(
+            alive(outsider_pid),
+            "vacuity guard: the outsider still runs"
+        );
+
+        live.finish().await;
+        let _ = own.kill();
+        let _ = own.wait();
+        let _ = outsider.kill();
+        let _ = outsider.wait();
+        assert!(
+            alive(mismatched_pid),
+            "the mismatched command was never signalled"
+        );
+        let _ = mismatched.kill();
+        let _ = mismatched.wait();
     }
 
     /// With the real transport, a takeover the transport cannot complete — the

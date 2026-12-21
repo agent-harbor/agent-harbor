@@ -87,6 +87,25 @@ impl MockBackend {
         self
     }
 
+    /// Add a process that started at `start_time`: for a test whose process
+    /// is real, so that what the inspector reports matches what the host
+    /// says the pid is.
+    #[must_use]
+    pub fn with_process_started(
+        mut self,
+        pid: u32,
+        ppid: u32,
+        name: &str,
+        start_time: std::time::SystemTime,
+    ) -> Self {
+        let mut info = ProcessInfo::new(pid);
+        info.ppid = ppid;
+        info.cmdline = vec![name.to_string()];
+        info.start_time = start_time;
+        self.inspector.add_process(info);
+        self
+    }
+
     /// Add a process with its executable and argument vector (what an
     /// inspection of it reads back).
     #[must_use]

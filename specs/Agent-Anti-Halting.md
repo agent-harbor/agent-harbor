@@ -2088,6 +2088,60 @@ the recorder exports into every process it launches, so inside a session these w
 no flag; otherwise, for a command that names a process, whichever recorder on this host
 holds that id — refused when more than one does.
 
+#### A command the agent backgrounded itself
+
+☐ (BG5 of `milestones/2026-12-18-Agent-Backgrounding.milestones.org`.) _Serves `AAH-AREQ8`._
+A command the agent put in the background itself is **registered**, never taken over. Which
+reports may register what is bounded by § "What a background report may register" above. The
+registration is one of three kinds of manager entry, beside a taken-over command and a command
+with a person:
+
+- **When.** A command is registered when the agent's report of it is matched to one of the
+  session's monitored commands (`AgentBackgroundLaunches`), under that command's live
+  `COMMAND ID`. A Claude Code `Monitor` command is to be registered when the relay runs it in
+  place: the relay still refuses to take it over and still runs it in its own pid, but first
+  tells the recorder that it runs and as which command (☐ a relay frame specified with
+  AAH-AREQ9; until it exists, a `Monitor` command is not registered). A report that names a
+  command already registered or taken over changes nothing. A session holds at most 256 such
+  commands; a report beyond that is refused. ☐ A command whose root process has ended by the
+  time the agent reports it — a shell that started it with `&` and exited, Gemini CLI's usual
+  form — is not registered yet: the placement does not hold a command's surviving members past
+  its root's end, so the report is refused (and logged) as naming a command that has ended.
+- **Nothing about the command changes.** Its descriptors, process group, session, parent and
+  cgroup stay as the agent made them. The tree is walked, not moved into a containment cgroup.
+  What the agent reads, and when, is what it would read without Agent Harbor. A command that
+  has a recorder-owned controlling terminal (AAH-AREQ9) keeps it.
+- **It stays the agent's.** It has no auto-termination deadline, the watchdog never ends it,
+  it is never handed to a person by the fallback routing, and it does not count toward
+  `[anti_halting.interactive_background] max_concurrent`. `list-background` lists it with its
+  origin (`agent`) and no time left.
+- **What a person or the agent can do with it.** `kill` ends its process tree. `send-keys` and
+  `ask-user` need a terminal Agent Harbor owns and are refused without one. `pty-snapshot`
+  shows that terminal's screen; without one, it shows the tail of the command's output file —
+  the regular file the agent's report named (Claude Code's form) — and is refused otherwise.
+  The file is opened once, at registration, without blocking, following a link or acquiring a
+  controlling terminal; where the host shows each process's descriptors (Linux), it is opened
+  through the command's own standard output, and only when that already is the file the report
+  named (checked before the open, so a terminal, FIFO or device there is never opened, and again
+  after it). It is read through that descriptor from then on, so nothing put at the path later
+  is ever opened. Each operation on it runs off the recorder's monitor and is waited for at
+  most 2 s, and at most four such operations are outstanding in a recorder at once: a file on a
+  mount that stops answering loses its view, never the monitor, and costs a bounded number of
+  threads. Reaching a recorder-owned
+  controlling terminal never detaches the command, because a detach would end the agent's own
+  tool call: the keeper shares the terminal with the recorder for keys, the screen and a live
+  watch, and keeps relaying (a frame specified with AAH-AREQ9). Until that frame exists, such a
+  command gets the output-file view and its keys are refused. `kill`, `send-keys` and
+  `pty-snapshot` first check that a member of the registered tree still runs, each member held by
+  its pid and start time, so a recycled pid never counts; when none does, the action is refused
+  (the command has ended) and the entry ends. The hand-over operations refuse such a command
+  (`no_terminal`) before any check, since it has no terminal of Agent Harbor's.
+- **Its end.** The entry leaves the manager on the watchdog's next tick after no member of its
+  tree runs; the agent learns of the end through its own tool, as it would without Agent
+  Harbor. At session end the manager terminates a command still running, as it terminates a
+  taken-over one, and the session's lease names its tree, so a recorder that crashed leaves it
+  to the next sweep.
+
 #### Handing a command to a person
 
 ☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved);
@@ -2573,8 +2627,18 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   registered is **only ever one of this session's own monitored commands, or a member of one
   of their process trees** (the recorder's placement of the command's tree). A report that
   names anything else, such as a pid that belongs to no monitored command of the session, is
-  refused: nothing is registered, the command it was read for stays as it was, and the refusal
-  is logged with the agent, the pid or name, and why it matched no command. The text of a tool
+  refused: nothing is registered, no process is signalled or moved, and the refusal
+  is logged with the agent, the pid or name, and why it matched no command. A report can race
+  its command's start, so one that matches nothing yet waits up to 120 s for it; it is refused
+  when that time passes, or when more than 64 reports wait. The command is registered only
+  while the host's process with its pid is the one monitored. When the monitor first sees a
+  command it reads the host's process with its pid (start, in clock ticks where the host has
+  them, and parent) before and after its own inspection; the command has a host identity only
+  when both reads agree and the parent is the one the shim reported. Registration pins that
+  start, checked on Linux in the same read that pins the process and elsewhere just before it,
+  so a pid known only from a report, one in another PID namespace, or one whose process was
+  replaced is never adopted. A report that matched a command it could not register this way is refused
+  and logged the same way. The text of a tool
   result is never by itself the authority for which process the session may signal or type into.
   A registration holds the process by an identity a recycled pid cannot take over (a pidfd, or
   the pid together with the process's start time), and every later `kill`, `send-keys` or

@@ -2403,7 +2403,10 @@ export interface SessionSubprocessInfo {
   takenOver: boolean;
   hasTerminal: boolean;
   ageSecs: number;
-  autoTerminateInSecs: number;
+  /** Seconds until auto-termination; null for a command the agent backgrounded itself, which has no deadline. */
+  autoTerminateInSecs: number | null;
+  /** Who put it in the background: Agent Harbor (taken over) or the agent itself. */
+  origin: 'agent_harbor' | 'agent';
   status: string;
   withPersonSinceMs?: number;
   terminalWsPath: string;

@@ -2071,6 +2071,10 @@ notifications`, and the full
   taken-over subprocess managed by the session's Anti-Halting Monitor (the
   recorder's `BackgroundProcessManager`). Answer `200`
   `{"sessionId", "recorderAvailable", "subprocesses": [{ "id", "pid", "command", "takenOver", "hasTerminal", "withPersonSinceMs", "terminalWsPath", "ptySsePath", ... }]}`.
+  ☐ (BG5.) A command the agent put in the background itself is listed too, with
+  `"origin": "agent"` (otherwise `"agent_harbor"`), `"takenOver": false` and
+  `"autoTerminateInSecs": null`: it has no deadline (Agent-Anti-Halting.md
+  § "A command the agent backgrounded itself").
 - `GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` upgrades to a
   bidirectional WebSocket attached directly to a taken-over interactive
   subprocess's pseudo-terminal (via the recorder's background control
