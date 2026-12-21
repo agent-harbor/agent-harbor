@@ -675,13 +675,13 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
+  #
   # Pull requests build the four sites without deploying them; the deploys
   # run on the other events. The Cloudflare values are passed only on those
   # events, and reusable-deploy-site.yml skips its deploy step on a pull
   # request. Its `deploy-site` job still runs there, so the required
   # "Deploy <site> / deploy-site" checks still report.
-  #
-  # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
   deploy-docs-site:
     name: Deploy Docs site
     # On `push`, publish to the Cloudflare Pages production branch (`main`) when
