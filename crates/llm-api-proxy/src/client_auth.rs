@@ -15,8 +15,11 @@
 //! - `token-file:<PATH>` / `token-hashes:<PATH>`: a client token, read the
 //!   way the admin surface reads its own ([`crate::admin`]) into a table of
 //!   its own, opens the client routes ([`require_client_credential`]);
-//! - `none`: nobody is asked, on any address; only when an operator asks for
-//!   it by name, with a warning on a non-loopback one ([`warn_if_exposed`]).
+//! - `none`: nobody is asked, said by name; on a loopback address only, like
+//!   no flag at all.
+//!
+//! So a non-loopback listener always needs a token mode: the proxy never
+//! serves its key or backends to a network without authentication.
 //!
 //! # Where a client presents its token
 //!
@@ -424,73 +427,54 @@ fn refusal_response(code: &'static str, message: &'static str) -> Response {
 /// Why the forwarding proxy may not listen where it was asked to.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientListenError {
-    /// A non-loopback listener without `--client-auth`.
+    /// A non-loopback listener without a client token mode (no
+    /// `--client-auth`, or `--client-auth none`, which is loopback-only).
     #[error(
         "--host {0} is not a loopback address: without client authentication anyone who \
          reaches it could spend this proxy's provider key and local backends; pass \
-         --client-auth token-file:<PATH> or --client-auth token-hashes:<PATH>, bind a loopback \
-         --host, or pass --client-auth none to serve it unauthenticated on purpose"
+         --client-auth token-file:<PATH> or --client-auth token-hashes:<PATH>, or bind a \
+         loopback --host"
     )]
     NeedsClientAuth(std::net::IpAddr),
 }
 
 /// Decide whether the forwarding proxy may listen on `addr` with the client
-/// authentication `config` names (`None`: no `--client-auth`). Loopback is
-/// decided on the address itself, so a wildcard (`0.0.0.0`, `::`) or an
-/// IPv4-mapped IPv6 address counts as non-loopback.
+/// authentication `config` names (`None`: no `--client-auth`). A loopback
+/// address takes any mode; any other needs a token mode, so neither a
+/// missing flag nor `--client-auth none` opens one. Loopback is decided on
+/// the address itself, so a wildcard (`0.0.0.0`, `::`) or an IPv4-mapped
+/// IPv6 address counts as non-loopback.
 pub fn validate_listener(
     config: Option<&ClientAuthConfig>,
     addr: &SocketAddr,
 ) -> Result<(), ClientListenError> {
-    if config.is_none() && !addr.ip().is_loopback() {
+    let authenticates = matches!(
+        config,
+        Some(ClientAuthConfig::TokenFile { .. } | ClientAuthConfig::TokenHashes { .. })
+    );
+    if !authenticates && !addr.ip().is_loopback() {
         return Err(ClientListenError::NeedsClientAuth(addr.ip()));
     }
     Ok(())
 }
 
-/// Warn about a listener beyond loopback: `llm_proxy_client_auth_none` when
-/// it is unauthenticated by `--client-auth none` (naming what anyone who
-/// reaches it can spend), and that tokens cross the network in clear under a
-/// token mode (the listener is plain HTTP). Returns whether it warned about
-/// an unauthenticated listener.
-pub fn warn_if_exposed(
-    config: Option<&ClientAuthConfig>,
-    listen: &SocketAddr,
-    provider: &str,
-    backends: &[String],
-) -> bool {
-    if listen.ip().is_loopback() {
+/// Warn that client tokens cross the network in clear when a token mode
+/// serves a non-loopback listener (the listener is plain HTTP). Returns
+/// whether it warned.
+pub fn warn_if_tokens_in_clear(config: Option<&ClientAuthConfig>, listen: &SocketAddr) -> bool {
+    let token_mode = matches!(
+        config,
+        Some(ClientAuthConfig::TokenFile { .. } | ClientAuthConfig::TokenHashes { .. })
+    );
+    if !token_mode || listen.ip().is_loopback() {
         return false;
     }
-    match config {
-        Some(ClientAuthConfig::None) => {
-            let backends = backends
-                .iter()
-                .map(|url| crate::proxy_admin::redacted_url(url))
-                .collect::<Vec<_>>()
-                .join(",");
-            tracing::warn!(
-                event = "llm_proxy_client_auth_none",
-                listen = %listen,
-                provider,
-                backends = %backends,
-                "--client-auth none: the forwarding proxy serves every client that reaches this \
-                 non-loopback address with its provider key and local backends, without \
-                 authentication"
-            );
-            true
-        }
-        Some(ClientAuthConfig::TokenFile { .. } | ClientAuthConfig::TokenHashes { .. }) => {
-            tracing::warn!(
-                listen = %listen,
-                "the forwarding proxy's listener is plain HTTP: client tokens cross the network \
-                 to this non-loopback address in clear; use it on a trusted network or behind \
-                 TLS termination"
-            );
-            false
-        }
-        None => false,
-    }
+    tracing::warn!(
+        listen = %listen,
+        "the forwarding proxy's listener is plain HTTP: client tokens cross the network to this \
+         non-loopback address in clear; use it on a trusted network or behind TLS termination"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -654,12 +638,16 @@ mod tests {
     #[test]
     fn only_a_loopback_listener_may_go_without_client_auth() {
         let addr = |text: &str| text.parse::<SocketAddr>().expect("addr");
+        let none = ClientAuthConfig::None;
+        let hashes = ClientAuthConfig::TokenHashes { path: "/h".into() };
         for loopback in ["127.0.0.1:1", "127.9.9.9:1", "[::1]:1"] {
-            assert_eq!(
-                validate_listener(None, &addr(loopback)),
-                Ok(()),
-                "{loopback}"
-            );
+            for config in [None, Some(&none), Some(&hashes)] {
+                assert_eq!(
+                    validate_listener(config, &addr(loopback)),
+                    Ok(()),
+                    "{loopback} {config:?}"
+                );
+            }
         }
         for exposed in [
             "0.0.0.0:1",
@@ -667,39 +655,36 @@ mod tests {
             "192.168.1.5:1",
             "[::ffff:127.0.0.1]:1",
         ] {
-            assert!(
-                validate_listener(None, &addr(exposed)).is_err(),
-                "{exposed} accepted without client auth"
-            );
-            for config in [
-                ClientAuthConfig::None,
-                ClientAuthConfig::TokenHashes { path: "/h".into() },
-            ] {
-                assert_eq!(validate_listener(Some(&config), &addr(exposed)), Ok(()));
+            for config in [None, Some(&none)] {
+                assert_eq!(
+                    validate_listener(config, &addr(exposed)),
+                    Err(ClientListenError::NeedsClientAuth(addr(exposed).ip())),
+                    "{exposed} accepted with {config:?}"
+                );
             }
+            assert_eq!(validate_listener(Some(&hashes), &addr(exposed)), Ok(()));
+            let file = ClientAuthConfig::TokenFile { path: "/f".into() };
+            assert_eq!(validate_listener(Some(&file), &addr(exposed)), Ok(()));
         }
-        let message = validate_listener(None, &addr("0.0.0.0:1")).unwrap_err().to_string();
+        let message = validate_listener(Some(&none), &addr("0.0.0.0:1")).unwrap_err().to_string();
         assert!(message.contains("--client-auth") && message.contains("not a loopback address"));
+        assert!(
+            !message.contains("none"),
+            "the refusal never suggests an unauthenticated mode: {message}"
+        );
     }
 
     #[test]
-    fn only_explicit_none_beyond_loopback_warns_as_unauthenticated() {
+    fn only_a_token_mode_beyond_loopback_warns_of_tokens_in_clear() {
         let open: SocketAddr = "0.0.0.0:1".parse().expect("addr");
         let loopback: SocketAddr = "127.0.0.1:1".parse().expect("addr");
         let hashes = ClientAuthConfig::TokenHashes { path: "/h".into() };
-        assert!(warn_if_exposed(
+        assert!(warn_if_tokens_in_clear(Some(&hashes), &open));
+        assert!(!warn_if_tokens_in_clear(Some(&hashes), &loopback));
+        assert!(!warn_if_tokens_in_clear(
             Some(&ClientAuthConfig::None),
-            &open,
-            "p",
-            &[]
+            &loopback
         ));
-        assert!(!warn_if_exposed(
-            Some(&ClientAuthConfig::None),
-            &loopback,
-            "p",
-            &[]
-        ));
-        assert!(!warn_if_exposed(Some(&hashes), &open, "p", &[]));
-        assert!(!warn_if_exposed(None, &loopback, "p", &[]));
+        assert!(!warn_if_tokens_in_clear(None, &loopback));
     }
 }

@@ -784,56 +784,86 @@ async fn a_non_loopback_host_without_client_auth_refuses_to_start() {
             logged.contains("not a loopback address"),
             format!("the refusal of --host {host} says why"),
         );
+        log.check(
+            !logged.contains("--client-auth none"),
+            format!("the refusal of --host {host} never suggests --client-auth none"),
+        );
     }
     log.check(backend.drain().is_empty(), "nothing reached the backend");
 }
 
-/// `--client-auth none` asked for by name opens a non-loopback listener, with
-/// a warning naming the listener, the provider and the backends anyone
-/// reaching it can spend.
+/// `--client-auth none` is loopback-only: on any non-loopback `--host` it
+/// refuses to start exactly as a missing `--client-auth` does, so the
+/// proxy's key and backends are never served unauthenticated to a network.
+/// On `127.0.0.1` it starts and serves local callers without credentials.
 #[tokio::test]
-async fn explicit_none_on_a_non_loopback_host_starts_with_a_warning() {
-    let mut log = TestLog::new("explicit_none_non_loopback");
-    let work = tempfile::tempdir().expect("tempdir");
+async fn explicit_none_is_refused_beyond_loopback_and_serves_loopback() {
+    let mut log = TestLog::new("explicit_none_loopback_only");
     let backend = RecordingBackend::start().await;
+    // `192.0.2.1` (TEST-NET-1, RFC 5737) stands for a LAN address: the
+    // listener is judged before any bind, so the host need not own it.
+    for host in ["0.0.0.0", "::", "192.0.2.1", "::ffff:127.0.0.1"] {
+        let work = tempfile::tempdir().expect("tempdir");
+        let mut args = client_auth_args("none".to_string());
+        args.extend([
+            "--host".to_string(),
+            host.to_string(),
+            "--backends".to_string(),
+            backend.url.clone(),
+        ]);
+        if let Some(proxy) = ForwardingProxy::try_start(work.path(), &args).await {
+            let _ = tokio::time::timeout(Duration::from_secs(15), proxy.wait_for_backend(&mut log))
+                .await;
+            let response = proxy.send(&backend_chat(&[])).await;
+            log.fail(format!(
+                "proxy --host {host} --client-auth none started and served an unauthenticated \
+                 request with {} ({} request(s) reached the backend)",
+                response.status,
+                backend.drain().len()
+            ));
+        }
+        let logged = logged_in(work.path());
+        log.line(format!("--host {host} --client-auth none: {logged}"));
+        log.check(
+            logged.contains("not a loopback address") && logged.contains("token-hashes"),
+            format!("the refusal of --host {host} says why and names a token mode"),
+        );
+        log.check(
+            !logged.contains("--client-auth none"),
+            format!("the refusal of --host {host} never suggests --client-auth none"),
+        );
+        log.check(
+            !logged.contains(PROVIDER_KEY),
+            "the provider key is not logged",
+        );
+    }
+    log.check(backend.drain().is_empty(), "nothing reached the backend");
+
+    let work = tempfile::tempdir().expect("tempdir");
     let mut args = client_auth_args("none".to_string());
     args.extend([
         "--host".to_string(),
-        "0.0.0.0".to_string(),
+        "127.0.0.1".to_string(),
         "--backends".to_string(),
         backend.url.clone(),
     ]);
     let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
     proxy.wait_for_backend(&mut log).await;
-    let logged = proxy.logged();
-    let warnings: Vec<&str> = logged
-        .lines()
-        .filter(|line| line.contains("llm_proxy_client_auth_none"))
-        .collect();
-    log.line(format!("warnings: {warnings:?}"));
-    log.check(
-        warnings.len() == 1,
-        "the open listener is warned about once",
-    );
-    log.check(
-        warnings[0].contains("WARN")
-            && warnings[0].contains("0.0.0.0:")
-            && warnings[0].contains("anthropic")
-            && warnings[0].contains(&backend.url),
-        "the warning names the listener, the provider and the backends",
-    );
-    log.check(
-        !logged.contains(PROVIDER_KEY),
-        "the provider key is not logged",
-    );
     let served = proxy.send(&backend_chat(&[])).await;
     log.check(
         served.status == 200,
-        "an explicitly open proxy serves an unauthenticated client",
+        format!(
+            "--client-auth none on loopback serves a local caller ({})",
+            served.status
+        ),
     );
     log.check(
         backend.drain().len() == 1,
-        "the request reached the backend",
+        "the loopback request reached the backend",
+    );
+    log.check(
+        !proxy.logged().contains("llm_proxy_exposed"),
+        "a loopback proxy is not reported exposed",
     );
 }
 
@@ -863,8 +893,8 @@ async fn the_loopback_default_serves_local_callers_without_credentials() {
         "both reached the backend, the second with the agent's own key as before",
     );
     log.check(
-        !proxy.logged().contains("llm_proxy_client_auth_none"),
-        "a loopback listener is not warned about",
+        !proxy.logged().contains("llm_proxy_exposed"),
+        "a loopback listener is not reported exposed",
     );
 }
 

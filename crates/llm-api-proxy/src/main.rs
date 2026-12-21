@@ -835,10 +835,10 @@ enum Commands {
         /// Who may use this proxy's provider key and backends:
         /// `token-file:<PATH>` (one bearer token in an owner-only 0600 file),
         /// `token-hashes:<PATH>` (`<sha256-hex> <label>` lines) or `none` (no
-        /// authentication, on purpose). A client presents its token as
-        /// `Proxy-Authorization: Bearer`, `Authorization: Bearer` or
-        /// `x-api-key`. Without this flag the proxy serves loopback clients
-        /// only: a non-loopback `--host` refuses to start.
+        /// authentication, said by name; loopback `--host` only). A client
+        /// presents its token as `Proxy-Authorization: Bearer`,
+        /// `Authorization: Bearer` or `x-api-key`. A non-loopback `--host`
+        /// needs a token mode: without one the proxy refuses to start.
         #[arg(long = "client-auth", value_name = "MODE")]
         client_auth: Option<llm_api_proxy::client_auth::ClientAuthConfig>,
 
@@ -6280,7 +6280,6 @@ async fn run_proxy_server(
         mode = client_auth_config.as_ref().map_or("loopback-only", |config| config.mode_name()),
         "client authentication"
     );
-    let backend_urls_for_log = backends.clone().unwrap_or_default();
 
     // Configure local inference backends.
     if let Some(backend_urls) = backends {
@@ -6321,7 +6320,6 @@ async fn run_proxy_server(
     // notification socket bound below; the LLM spans parent under it.
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
 
-    let default_provider_for_log = config.routing.default_provider.clone();
     // Any provider the proxy can route to with its own key spends that key
     // for whoever reaches it (`llm_proxy_exposed`), not only the default one.
     let holds_provider_key =
@@ -6666,20 +6664,16 @@ async fn run_proxy_server(
     tracing::info!("Server listening on {}:{}", host, actual_port);
     let bound = SocketAddr::new(bind_host, actual_port);
     llm_api_proxy::log_events::log_started("proxy", &bound, admin_auth.is_enabled());
-    // Beyond loopback the proxy runs only with `--client-auth`; under `none`
-    // an unknown key is served with the configured provider key.
+    // Beyond loopback the proxy starts only with a client token mode
+    // (`validate_listener` above), so `llm_proxy_exposed` stays a guard; a
+    // token mode there sends tokens in clear over plain HTTP.
     llm_api_proxy::log_events::warn_if_exposed(
         "proxy",
         &bound,
         holds_provider_key,
         client_auth.is_required(),
     );
-    llm_api_proxy::client_auth::warn_if_exposed(
-        client_auth_config.as_ref(),
-        &bound,
-        &default_provider_for_log,
-        &backend_urls_for_log,
-    );
+    llm_api_proxy::client_auth::warn_if_tokens_in_clear(client_auth_config.as_ref(), &bound);
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the

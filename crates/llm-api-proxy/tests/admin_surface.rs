@@ -2015,12 +2015,12 @@ fn strip_ansi(text: &str) -> String {
 }
 
 /// specs/Fleet-Observability.md § 3.5: the forwarding proxy logs
-/// `llm_proxy_started` with its mode and address, and `llm_proxy_exposed` at
-/// WARN only when it listens beyond loopback without client authentication
-/// (`--client-auth none`), since it then serves its provider key to any
-/// client. Its log is everything the process wrote.
+/// `llm_proxy_started` with its mode and address. It is never exposed
+/// (`llm_proxy_exposed`): beyond loopback it starts only with a client token
+/// mode, so its provider key is served to authenticated clients only. Its log
+/// is everything the process wrote.
 #[tokio::test]
-async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
+async fn the_proxy_logs_its_start_and_is_never_exposed() {
     let mut log = TestLog::new("proxy_logs_its_start_and_exposure");
     let logged = |dir: &Path| {
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
@@ -2062,9 +2062,16 @@ async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
         "a loopback proxy is not exposed",
     );
 
+    // Beyond loopback the proxy starts only with a client token mode
+    // (`--client-auth none` is loopback-only), so it is not exposed there
+    // either.
     let open = tempfile::tempdir().expect("tempdir");
-    // Beyond loopback the proxy starts only with `--client-auth`; `none`
-    // (asked for by name) is the one mode that exposes the key.
+    let client_hashes = open.path().join("client-token-hashes");
+    std::fs::write(
+        &client_hashes,
+        format!("{} ci\n", sha256_hex("ahcl_test_client_token_start_log")),
+    )
+    .expect("write client hashes");
     let _open = ForwardingProxy::start(
         &mut log,
         open.path(),
@@ -2072,17 +2079,21 @@ async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
             "--host".into(),
             "0.0.0.0".into(),
             "--client-auth".into(),
-            "none".into(),
+            format!("token-hashes:{}", client_hashes.display()),
         ],
     )
     .await;
     let text = wait_for_start(open.path()).await;
-    let exposed: Vec<&str> =
-        text.lines().filter(|line| line.contains("llm_proxy_exposed")).collect();
-    log.line(format!("open start: {exposed:?}"));
+    let started: Vec<&str> =
+        text.lines().filter(|line| line.contains("llm_proxy_started")).collect();
+    log.line(format!("authenticated open start: {started:?}"));
     log.check(
-        exposed.len() == 1 && exposed[0].contains("WARN") && exposed[0].contains("0.0.0.0:"),
-        "a proxy listening beyond loopback with a provider key is warned about once",
+        started.len() == 1 && started[0].contains("0.0.0.0:"),
+        "the authenticated start names the non-loopback address",
+    );
+    log.check(
+        !text.contains("llm_proxy_exposed"),
+        "a proxy that authenticates its clients is not exposed",
     );
     log.check(
         !text.contains("invented-unused-default-provider-key"),

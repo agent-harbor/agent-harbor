@@ -332,7 +332,7 @@ The proxy spends its provider key and its local backends for whoever it serves, 
 
 - Without `--client-auth` it listens on a loopback `--host` only; `--host 0.0.0.0`, `::` or a LAN address refuses to start.
 - `--client-auth token-file:<PATH>` (one token in an owner-only `0600` file) or `--client-auth token-hashes:<PATH>` (`<sha256-hex> <label>` lines) requires a client token on every route but `/health`: `Proxy-Authorization: Bearer <token>`, `Authorization: Bearer <token>` or `x-api-key: <token>`. The token is removed before the request is forwarded, so it reaches no provider or backend. A session key prepared through `/prepare-session` (which itself needs the token) also admits that session's requests.
-- `--client-auth none` serves every client without authentication on any `--host`, with a warning when the host is not loopback.
+- `--client-auth none` serves every client without authentication, on a loopback `--host` only; with a non-loopback `--host` it refuses to start. A proxy reachable from other machines always needs a token mode.
 
 The listener is plain HTTP, so a token sent to a non-loopback `--host` crosses the network in clear: use a trusted network, or put TLS termination in front of the proxy.
 

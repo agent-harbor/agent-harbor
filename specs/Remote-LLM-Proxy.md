@@ -441,12 +441,16 @@ proxy, and what it refuses, is in
 provider key (`--api-key`, the provider's environment variable) and its
 backends for whoever it serves. Who that may be is `--client-auth <MODE>`:
 
-| Mode                  | Meaning                                                                                                                                                                                 |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| (not given)           | No authentication, on a loopback `--host` only. A non-loopback `--host` (`0.0.0.0`, `::`, a LAN address) is a start failure naming `--client-auth`.                                     |
-| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as `--admin-auth token-file` (a `0644` file is a start failure).                                   |
-| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line, the format of the admin and device token files, read into a table of its own.                                                                          |
-| `none`                | No authentication on any `--host`. Only when asked for by name; on a non-loopback `--host` the start logs WARN `llm_proxy_client_auth_none` naming the listener, provider and backends. |
+| Mode                  | Meaning                                                                                                                                               |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (not given)           | No authentication, on a loopback `--host` only. A non-loopback `--host` (`0.0.0.0`, `::`, a LAN address) is a start failure naming the token modes.   |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as `--admin-auth token-file` (a `0644` file is a start failure). |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line, the format of the admin and device token files, read into a table of its own.                                        |
+| `none`                | No authentication, said by name, on a loopback `--host` only: on a non-loopback `--host` it is the same start failure as not giving the flag.         |
+
+A non-loopback `--host` therefore always needs `token-file` or `token-hashes`:
+the proxy never serves its provider key or backends to a network without
+authentication, and there is no flag that makes it.
 
 `--host` is an IP address; whether it is loopback is decided on the address
 (`127.0.0.0/8`, `::1`), so a wildcard or an IPv4-mapped address counts as
@@ -1216,8 +1220,9 @@ separate network namespaces, decision Q16):
   backend sees neither the token nor `Proxy-Authorization`; a group-readable
   token file is a start failure; a prepared session key authenticates only a
   session an authenticated client prepared and has not ended; `--host 0.0.0.0`
-  and `--host ::` without `--client-auth` refuse to start; explicit `none` on
-  `0.0.0.0` starts with the `llm_proxy_client_auth_none` warning; a loopback
+  and `--host ::` without `--client-auth` refuse to start, and so do
+  `0.0.0.0`, `::`, a LAN address and an IPv4-mapped address with
+  `--client-auth none`, which serves local callers on `127.0.0.1`; a loopback
   proxy without the flag serves local callers as before. Unit tests cover the
   mode parsing, the credential decision and the listener check
   (`crates/llm-api-proxy/src/client_auth.rs`).
