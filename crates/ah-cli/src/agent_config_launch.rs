@@ -574,6 +574,79 @@ fn hand_text_to_launch(plan: &DeliveryPlan, config: &mut AgentLaunchConfig) {
     }
 }
 
+/// The pieces `config` and `extensions` hand this launch that only
+/// agent-config delivers, each as an error names it: the launch's skills and
+/// MCP servers for an agent whose launcher leaves them to agent-config (the
+/// Cursor launchers, `ah_agents::agent_config::launch_pieces`; every other
+/// launcher delivers its own), from any source (flags, Extensions, a task
+/// handed over by the server), and every enabled Extension's agent-config
+/// pieces (`[[commands]]`, `[[instructions]]`, `[[subagents]]`,
+/// `[[hooks]]`), which nothing else delivers.
+fn pieces_only_agent_config_delivers(
+    agent: AgentSoftware,
+    config: &AgentLaunchConfig,
+    extensions: &[ResolvedExtension],
+) -> Vec<String> {
+    use ah_agents::agent_config::launch_pieces;
+
+    let mut pieces = Vec::new();
+    if launch_pieces::skill_sites(agent).is_some() && !config.skill_files.is_empty() {
+        let names: Vec<&str> = config.skill_files.iter().map(|skill| skill.name.as_str()).collect();
+        pieces.push(format!("the skills {}", names.join(", ")));
+    }
+    if launch_pieces::delivers_mcp_servers(agent) && !config.mcp_servers.is_empty() {
+        let names: Vec<&str> =
+            config.mcp_servers.iter().map(|server| server.name.as_str()).collect();
+        pieces.push(format!("the MCP servers {}", names.join(", ")));
+    }
+    for extension in extensions {
+        if extension.extra.manifest.agent_config_pieces().any() {
+            pieces.push(format!(
+                "the agent-config pieces of the Extension {}",
+                extension.reference
+            ));
+        }
+    }
+    pieces
+}
+
+/// The configuration this launch's agent-config is planned from, given how
+/// loading it went (`loaded`). When it did not load:
+///
+/// - a launch that carries pieces only agent-config delivers
+///   ([`pieces_only_agent_config_delivers`]) is refused, with an error that
+///   names those pieces and the load failure, so it never runs without
+///   them unnoticed;
+/// - any other launch goes on without agent-config, with a warning. Its
+///   skills and MCP servers reach the agent through its own launcher, and
+///   the launch reports the load failure where it reads the configuration
+///   for its other settings.
+fn configuration_for_agent_config(
+    loaded: anyhow::Result<crate::config::ConfigResult>,
+    agent: AgentSoftware,
+    config: &AgentLaunchConfig,
+    extensions: &[ResolvedExtension],
+) -> anyhow::Result<Option<crate::config::ConfigResult>> {
+    let error = match loaded {
+        Ok(result) => return Ok(Some(result)),
+        Err(error) => error,
+    };
+    let pieces = pieces_only_agent_config_delivers(agent, config, extensions);
+    if !pieces.is_empty() {
+        anyhow::bail!(
+            "refusing to launch: the configuration did not load, so agent-config cannot deliver \
+             {} to the agent: {error:#}",
+            pieces.join("; ")
+        );
+    }
+    tracing::warn!(
+        target: "ah::agent::agent_config",
+        error = %error,
+        "configuration did not load; no agent-config is delivered"
+    );
+    Ok(None)
+}
+
 // ---------------------------------------------------------------------------
 // The launch's entry point
 // ---------------------------------------------------------------------------
@@ -635,19 +708,17 @@ impl start::AgentStartArgs {
         use ah_agents::agent_config::TargetAgent;
 
         let repo_path = self.session_repo_root();
-        let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
-            Ok(result) => result,
-            Err(error) => {
-                // The launch reads the same configuration elsewhere and
-                // reports its errors there; agent-config delivers nothing
-                // from a configuration that did not load.
-                tracing::warn!(
-                    target: "ah::agent::agent_config",
-                    error = %error,
-                    "configuration did not load; no agent-config is delivered"
-                );
-                return Ok(None);
-            }
+        // A configuration that did not load refuses a launch carrying
+        // pieces only agent-config delivers; any other launch
+        // goes on without agent-config, with a warning.
+        let Some(config_result) = configuration_for_agent_config(
+            crate::config::load_config(repo_path.as_deref(), None, None),
+            agent_software,
+            config,
+            extensions,
+        )?
+        else {
+            return Ok(None);
         };
         let has_pieces =
             extensions.iter().any(|item| item.extra.manifest.agent_config_pieces().any());
@@ -1181,5 +1252,114 @@ mod tests {
         };
         assert!(consent.is_consented(&query));
         assert_eq!(consent.asked.take(), vec![query]);
+    }
+
+    /// A configuration load that failed, as `crate::config::load_config`
+    /// reports one.
+    fn failed_load() -> anyhow::Result<crate::config::ConfigResult> {
+        Err(anyhow::anyhow!(
+            "the task configuration this launch was handed cannot be read: gone"
+        ))
+    }
+
+    fn cursor_launch() -> AgentLaunchConfig {
+        AgentLaunchConfig::new(std::path::Path::new("/nonexistent-home"))
+    }
+
+    /// A Cursor launch carrying a skill, with a configuration that
+    /// did not load, is refused, and the error names the skill and the load
+    /// failure.
+    #[test]
+    fn a_launch_skill_with_a_configuration_that_did_not_load_refuses_the_launch() {
+        for agent in [AgentSoftware::CursorCli, AgentSoftware::Cursor] {
+            let config = cursor_launch().skill(ah_agents::SkillConfig {
+                name: "notes".to_string(),
+                content: "---\nname: notes\n---\nbody\n".to_string(),
+            });
+            let refused = configuration_for_agent_config(failed_load(), agent, &config, &[])
+                .err()
+                .expect("the launch is refused");
+            let text = format!("{refused:#}");
+            assert!(
+                text.contains("notes") && text.contains("cannot be read: gone"),
+                "{text}"
+            );
+        }
+    }
+
+    /// A Cursor launch carrying an MCP server, with a configuration
+    /// that did not load, is refused, and the error names the server and the
+    /// load failure.
+    #[test]
+    fn a_launch_mcp_server_with_a_configuration_that_did_not_load_refuses_the_launch() {
+        let config = cursor_launch().mcp_server(ah_agents::mcp_config::McpServerConfig {
+            name: "tools".to_string(),
+            transport_type: ah_agents::mcp_config::McpTransportType::Stdio,
+            command: Some("tools-mcp".to_string()),
+            args: None,
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        });
+        let refused =
+            configuration_for_agent_config(failed_load(), AgentSoftware::CursorCli, &config, &[])
+                .err()
+                .expect("the launch is refused");
+        let text = format!("{refused:#}");
+        assert!(
+            text.contains("tools") && text.contains("cannot be read: gone"),
+            "{text}"
+        );
+    }
+
+    /// An enabled Extension's agent-config piece (a command), with
+    /// a configuration that did not load, refuses the launch of any agent.
+    #[test]
+    fn an_extension_command_with_a_configuration_that_did_not_load_refuses_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("extra.toml"),
+            "name = \"reviews\"\nversion = \"1.0.0\"\ndescription = \"reviews\"\n\
+             [[commands]]\nname = \"review\"\ndescription = \"review\"\nprompt = \"Review $ARGUMENTS\"\n",
+        )
+        .unwrap();
+        let extension = ResolvedExtension {
+            reference: "reviews".to_string(),
+            extra: ah_extensions::load_extension(dir.path()).unwrap(),
+            dir: dir.path().to_path_buf(),
+        };
+        let refused = configuration_for_agent_config(
+            failed_load(),
+            AgentSoftware::Claude,
+            &cursor_launch(),
+            std::slice::from_ref(&extension),
+        )
+        .err()
+        .expect("the launch is refused");
+        assert!(format!("{refused:#}").contains("reviews"), "{refused:#}");
+    }
+
+    /// With a configuration that did not load, a launch with
+    /// nothing only agent-config delivers still starts (with the warning):
+    /// a Cursor launch with no skill or MCP server, and a launch of an agent
+    /// whose launcher delivers its own skills and MCP servers.
+    #[test]
+    fn a_launch_with_nothing_to_deliver_and_a_configuration_that_did_not_load_starts() {
+        let started = configuration_for_agent_config(
+            failed_load(),
+            AgentSoftware::CursorCli,
+            &cursor_launch(),
+            &[],
+        );
+        assert!(matches!(started, Ok(None)), "{:?}", started.as_ref().err());
+        let config = cursor_launch().skill(ah_agents::SkillConfig {
+            name: "notes".to_string(),
+            content: "body\n".to_string(),
+        });
+        let started =
+            configuration_for_agent_config(failed_load(), AgentSoftware::Claude, &config, &[]);
+        assert!(matches!(started, Ok(None)), "{:?}", started.as_ref().err());
     }
 }
