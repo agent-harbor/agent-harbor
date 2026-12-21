@@ -288,7 +288,7 @@ _Superseded (operator decision, 2026-11-13): this requirement delivered the delt
 live, by an `ah agent notifications` command in the canonical Manager session. There is no
 long-lived Manager session to deliver them to._
 
-_Approved 2026-12-18 by ZK (journaled sessions)._ the "delta notifications" of
+_Approved 2026-12-18 by ZK (journaled sessions)._ The "delta notifications" of
 [Journaled-Sessions.md](Journaled-Sessions.md#delta-notifications) are these same
 entries and deltas, appended to the base context a mechanism keeps (the proxy-fed
 baseline's feed turns) or to the next fresh spawn's seed. The base context is the
@@ -2159,11 +2159,11 @@ server's Manager forks an adopted S at events, in its launch configuration;
    command.
 2. One step of Reads of the Behavior Files, in the order of `manager-behavior-paths`
    (a directory: its files by path).
-3. One step: a Read of `standing-state.org`, and a Bash call of
-   `ah manager journal --workspace <dir>`, which prints the journal window
+3. One step: a Bash call of `ah manager journal --workspace <dir>`, which prints the journal window
    (`manager-journal-window-tokens`) entry by entry, each under its path, after one
    line stating the cut ("the last N of M entries; older ones in `<dir>`").
-4. One step of Reads of the Workspace Index.
+4. One step of Reads of the Workspace Index, then of `standing-state.org`, a
+   resource (part 4 of [The seed](#the-seed-fixed-order-append-only)).
 5. The hand-off turn. `watches` comes from `[manager_agent.seed] watches`.
 
 The workspace configures it in its repository configuration
@@ -2624,8 +2624,8 @@ which we should have suitable UI."
 `crates/ah-manager-agent/src/seed_source.rs`; the seed itself in `seed.rs`). The
 history of `HEAD` is walked along its first parents, oldest first, and each
 commit that changes the Manager context against its first parent yields the
-entries it added, by path, then its edit to the Workspace Index, then its edits to
-the Behavior Files in part 3's order. A merge is one change, its first parent's
+entries it added, by path, then its edit to the Workspace Index, then its edit
+to `standing-state.org`, then its edits to the Behavior Files in part 3's order. A merge is one change, its first parent's
 tree to its own, so an index edited on both sides reaches the seed as the merged
 file, and an entry merged in lands at the merge. That order is the same on every
 host sharing the history; a host that rewrites its own commits (a rebase onto
@@ -3148,7 +3148,7 @@ and the WebUI and TUI list the active conversations at the top of the left tree
   - a fork to answer each input;
   - a sticky session for a live back-and-forth.
 
-  _Approved 2026-12-18 by ZK (journaled sessions)._ the strategy is the **journaled session**, specified
+  _Approved 2026-12-18 by ZK (journaled sessions)._ The strategy is the **journaled session**, specified
   in [Journaled-Sessions.md](Journaled-Sessions.md): persisted records (watched resources and
   journals) seed a base context, and a fork of it answers each input.
 
