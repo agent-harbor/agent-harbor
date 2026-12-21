@@ -126,6 +126,17 @@ it is reported `unsupported` ("Agent Harbor cannot stop it"). A report line
 for the default `true` appears only when the agent needs something for it:
 when it is delivered, or when it cannot be.
 
+Agent Harbor delivers an `AGENTS.md` only when it is a regular file inside
+the repository (SEC-1056): the file is not a symbolic link, no directory
+between the repository root and the file is one, its path takes no `..`
+step, and its canonical path is under the repository root's. When Agent
+Harbor reads one (a copy or the last resort), it opens the file without
+following a link, reads it only if it is still the file it checked, and
+reads at most 1 MiB. Any other `AGENTS.md` of the chain is reported by path
+on its own `agent-config.instructions.agents-md.not-read` line (`ignored`)
+and never read by Agent Harbor; an agent that reads `AGENTS.md` itself
+decides for itself whether it reads that file.
+
 ## Rules
 
 A rule's `apply` value is a feature of the facet's `rules` record. A value the

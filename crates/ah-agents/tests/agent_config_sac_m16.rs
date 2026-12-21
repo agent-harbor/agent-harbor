@@ -1193,3 +1193,57 @@ fn sac_m16_claude_commands_and_agents_md_share_one_add_dir() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// sac_m16_only_regular_agents_md_files_inside_the_repository_are_delivered
+// ---------------------------------------------------------------------------
+
+/// SEC-1056: an `AGENTS.md` in the chain that is not a regular file inside
+/// the repository (here, a link in the start directory) is never delivered,
+/// for any agent, with or without a proxy in the path. Its path is reported
+/// on its own `agents-md.not-read` line, the `agents-md` line keeps its one
+/// key, and none of the linked text reaches the plan. The root `AGENTS.md`,
+/// a regular file, is the control and is still delivered.
+#[test]
+fn sac_m16_only_regular_agents_md_files_inside_the_repository_are_delivered() {
+    let mut log =
+        TestLog::new("sac_m16_only_regular_agents_md_files_inside_the_repository_are_delivered");
+    let launch = Launch::new(
+        true,
+        &[("AGENTS.md", "SACM16ROOT\n"), ("pkg/keep.txt", "x\n")],
+    )
+    .start_in("pkg");
+    let outside = launch.workspace.parent().unwrap().join("outside-notes.txt");
+    fs::write(&outside, "SACM16NOTDELIVERED\n").unwrap();
+    let linked = launch.workspace.join("pkg").join("AGENTS.md");
+    std::os::unix::fs::symlink(&outside, &linked).unwrap();
+    let empty = resolve_user("");
+    let not_read_key = format!("{AGENTS_MD_KEY}.not-read");
+    for &(agent, version) in SEEDED_VERSIONS {
+        for proxy in [false, true] {
+            let case = format!("{agent:?} {version:?} proxy={proxy}");
+            let plan = launch.plan_with(&empty, agent, version.unwrap_or_default(), proxy);
+            log.record(&case, &plan.report);
+            let not_read: Vec<&ReportLine> =
+                plan.report.lines.iter().filter(|line| line.key == not_read_key).collect();
+            assert_eq!(not_read.len(), 1, "{case}: {:#?}", plan.report);
+            assert_eq!(not_read[0].result, ReportResult::Ignored, "{case}");
+            assert!(
+                not_read[0].detail.contains(&linked.display().to_string()),
+                "{case}: {}",
+                not_read[0].detail
+            );
+            let line = agents_md_line(&plan);
+            let everything = format!("{:?} {:?}", plan.report, plan.delivery);
+            assert!(
+                !everything.contains("SACM16NOTDELIVERED"),
+                "{case}: {everything}"
+            );
+            assert!(
+                !line.detail.contains(&linked.display().to_string()),
+                "{case}: the agents-md line names only delivered files: {}",
+                line.detail
+            );
+        }
+    }
+}
