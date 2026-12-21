@@ -82,7 +82,7 @@ pub struct ProxySessionsStatus {
 
 /// `url` without user information, query or fragment (a backend URL could
 /// carry a credential in either).
-fn redacted_url(url: &str) -> String {
+pub(crate) fn redacted_url(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut parsed) => {
             let _ = parsed.set_username("");

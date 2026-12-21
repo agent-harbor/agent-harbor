@@ -465,6 +465,38 @@ pub fn is_proxy_control_header(name: &str) -> bool {
     name.starts_with("x-ah-") || name.starts_with("x-scenario-")
 }
 
+/// The agent's request headers as the HTTP routes hand them to the proxy:
+/// every header except those of the connection itself and the proxy's own
+/// control headers (`x-ah-*`, `x-scenario-*`, which only the proxy may set),
+/// names lowercased. The proxy reads the session key and the conversation
+/// identity from them, and forwards the rest to the provider with only the
+/// credential replaced (`specs/3rd-Party-Agents/Credential-Switching.md`
+/// § Configuration flags (ACS-M2), decision Q6). A repeated header is joined
+/// with `, ` (RFC 9110 § 5.3,
+/// <https://www.rfc-editor.org/rfc/rfc9110#section-5.3>), `cookie` with `; `
+/// (RFC 6265 § 5.4). A value that is not visible ASCII is skipped.
+pub fn request_headers_for_proxy(headers: &axum::http::HeaderMap) -> HashMap<String, String> {
+    let mut result: HashMap<String, String> = HashMap::new();
+    for (name, value) in headers {
+        let name = name.as_str();
+        if is_connection_or_framing_header(name) || is_proxy_control_header(name) {
+            continue;
+        }
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        let separator = if name == "cookie" { "; " } else { ", " };
+        result
+            .entry(name.to_string())
+            .and_modify(|joined| {
+                joined.push_str(separator);
+                joined.push_str(value);
+            })
+            .or_insert_with(|| value.to_string());
+    }
+    result
+}
+
 /// Whether two wire formats are the same API, so that a request in the one
 /// is the agent's own request to a provider of the other. OpenAI's Chat
 /// Completions and Responses APIs are one provider API family.
@@ -5298,6 +5330,15 @@ impl LlmApiProxy {
                 ))
             }
         }
+    }
+
+    /// The session key the proxy routes a request with these headers
+    /// ([`request_headers_for_proxy`]) by: the key a `/prepare-session`
+    /// names, if it prepared one. The forwarding proxy's client
+    /// authentication admits a prepared session by it
+    /// ([`crate::client_auth`]).
+    pub fn session_api_key(headers: &HashMap<String, String>) -> Option<String> {
+        Self::extract_api_key_from_headers(headers)
     }
 
     /// Extract API key from request headers

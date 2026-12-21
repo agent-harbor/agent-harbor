@@ -832,6 +832,16 @@ enum Commands {
         #[arg(long)]
         no_session_affinity: bool,
 
+        /// Who may use this proxy's provider key and backends:
+        /// `token-file:<PATH>` (one bearer token in an owner-only 0600 file),
+        /// `token-hashes:<PATH>` (`<sha256-hex> <label>` lines) or `none` (no
+        /// authentication, on purpose). A client presents its token as
+        /// `Proxy-Authorization: Bearer`, `Authorization: Bearer` or
+        /// `x-api-key`. Without this flag the proxy serves loopback clients
+        /// only: a non-loopback `--host` refuses to start.
+        #[arg(long = "client-auth", value_name = "MODE")]
+        client_auth: Option<llm_api_proxy::client_auth::ClientAuthConfig>,
+
         /// Capture all LLM API requests/responses (not just tool-bearing ones).
         /// When enabled, sends LlmApiCall notifications for every request,
         /// including thinking, planning, and text-only responses.
@@ -1838,6 +1848,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             notification_socket,
             backends,
             no_session_affinity,
+            client_auth,
             capture_all_llm_requests,
             overload,
             llm_traffic,
@@ -1857,6 +1868,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 notification_socket,
                 backends,
                 no_session_affinity,
+                client_auth,
                 capture_all_llm_requests,
                 overload.policy(),
                 llm_traffic,
@@ -6150,6 +6162,7 @@ async fn run_proxy_server(
     notification_socket: Option<PathBuf>,
     backends: Option<Vec<String>>,
     no_session_affinity: bool,
+    client_auth_config: Option<llm_api_proxy::client_auth::ClientAuthConfig>,
     capture_all_llm_requests: bool,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
     llm_traffic: LlmTrafficArgs,
@@ -6241,6 +6254,34 @@ async fn run_proxy_server(
     let admin_listen = config.server.admin_listen;
     let admin_auth = load_admin_auth(&config.admin, admin_listen)?;
 
+    // The listener is judged before anything binds or starts: the admin
+    // surface's token modes first (their own refusal), then who may spend
+    // the provider key and backends (`llm_api_proxy::client_auth`). A client
+    // token file that does not load is a start failure, never an open proxy.
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
+    let addr = SocketAddr::new(bind_host, port);
+    llm_api_proxy::admin::validate_plain_main_listener(&admin_auth, &addr).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
+    llm_api_proxy::client_auth::validate_listener(client_auth_config.as_ref(), &addr).map_err(
+        |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()),
+    )?;
+    let client_auth = Arc::new(match &client_auth_config {
+        // Displayed, not debug-printed: the message names the file and the fix.
+        Some(config) => config.load().map_err(|error| error.to_string())?,
+        None => llm_api_proxy::client_auth::ClientAuth::open(),
+    });
+    tracing::info!(
+        mode = client_auth_config.as_ref().map_or("loopback-only", |config| config.mode_name()),
+        "client authentication"
+    );
+    let backend_urls_for_log = backends.clone().unwrap_or_default();
+
     // Configure local inference backends.
     if let Some(backend_urls) = backends {
         if !backend_urls.is_empty() {
@@ -6280,6 +6321,7 @@ async fn run_proxy_server(
     // notification socket bound below; the LLM spans parent under it.
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
 
+    let default_provider_for_log = config.routing.default_provider.clone();
     // Any provider the proxy can route to with its own key spends that key
     // for whoever reaches it (`llm_proxy_exposed`), not only the default one.
     let holds_provider_key =
@@ -6582,6 +6624,13 @@ async fn run_proxy_server(
     // capture and CORS, so they are judged by the admin authentication alone.
     let app = app
         .layer(axum::middleware::from_fn_with_state(
+            llm_api_proxy::client_auth::ClientGate {
+                auth: client_auth.clone(),
+                proxy: proxy.clone(),
+            },
+            llm_api_proxy::client_auth::require_client_credential,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             admin_auth.clone(),
             llm_api_proxy::proxy_admin::refuse_admin_tokens,
         ))
@@ -6590,17 +6639,8 @@ async fn run_proxy_server(
             Arc::new(admin_auth.on_device_listener()),
         ));
 
-    // Bind to address. Port 0 requests dynamic allocation from the OS.
-    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid host '{}': {}", host, e),
-        )
-    })?;
-    let addr = SocketAddr::new(bind_host, port);
-    llm_api_proxy::admin::validate_plain_main_listener(&admin_auth, &addr).map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    })?;
+    // Bind to address (judged above). Port 0 requests dynamic allocation
+    // from the OS.
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     if admin_auth.is_enabled() {
@@ -6626,9 +6666,20 @@ async fn run_proxy_server(
     tracing::info!("Server listening on {}:{}", host, actual_port);
     let bound = SocketAddr::new(bind_host, actual_port);
     llm_api_proxy::log_events::log_started("proxy", &bound, admin_auth.is_enabled());
-    // The forwarding proxy has no client authentication: an unknown key is
-    // served with the configured provider key.
-    llm_api_proxy::log_events::warn_if_exposed("proxy", &bound, holds_provider_key, false);
+    // Beyond loopback the proxy runs only with `--client-auth`; under `none`
+    // an unknown key is served with the configured provider key.
+    llm_api_proxy::log_events::warn_if_exposed(
+        "proxy",
+        &bound,
+        holds_provider_key,
+        client_auth.is_required(),
+    );
+    llm_api_proxy::client_auth::warn_if_exposed(
+        client_auth_config.as_ref(),
+        &bound,
+        &default_provider_for_log,
+        &backend_urls_for_log,
+    );
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the
@@ -6639,8 +6690,13 @@ async fn run_proxy_server(
         println!("[llm-api-proxy] Server listening on port {}", actual_port);
     }
 
-    // Run the server
-    axum::serve(listener, app).await?;
+    // Run the server, with each connection's peer address (a refused client
+    // is logged with it, `llm_proxy_request_refused`).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }
@@ -8830,39 +8886,11 @@ fn cursor_connect_stream_response(
 }
 
 /// The agent's request headers, for a route that relays the agent's own
-/// request over HTTP (Messages, Chat Completions, Responses): every header
-/// except those of the connection itself and the proxy's own control
-/// headers (`x-ah-*`, `x-scenario-*`, which only the proxy may set), names
-/// lowercased. The proxy reads the
-/// session key and the conversation identity from them, and forwards the
-/// rest to the provider with only the credential replaced
-/// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration flags
-/// (ACS-M2), decision Q6; `llm_api_proxy::proxy` selects what is sent). A
-/// repeated header is joined with `, ` (RFC 9110 § 5.3,
-/// <https://www.rfc-editor.org/rfc/rfc9110#section-5.3>), `cookie` with
-/// `; ` (RFC 6265 § 5.4). A value that is not visible ASCII is skipped.
+/// request over HTTP (Messages, Chat Completions, Responses): see
+/// [`llm_api_proxy::proxy::request_headers_for_proxy`], which the client
+/// authentication reads the session key from too.
 fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
-    let mut result: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for (name, value) in headers {
-        let name = name.as_str();
-        if llm_api_proxy::proxy::is_connection_or_framing_header(name)
-            || llm_api_proxy::proxy::is_proxy_control_header(name)
-        {
-            continue;
-        }
-        let Ok(value) = value.to_str() else {
-            continue;
-        };
-        let separator = if name == "cookie" { "; " } else { ", " };
-        result
-            .entry(name.to_string())
-            .and_modify(|joined| {
-                joined.push_str(separator);
-                joined.push_str(value);
-            })
-            .or_insert_with(|| value.to_string());
-    }
-    result
+    llm_api_proxy::proxy::request_headers_for_proxy(headers)
 }
 
 /// The few request headers a route that **translates** the agent's request

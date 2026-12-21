@@ -434,6 +434,59 @@ How devices authenticate and trust the CA is in
 proxy, and what it refuses, is in
 [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md).
 
+## Client authentication of the forwarding proxy
+
+`llm-api-proxy proxy`, the plain-HTTP forwarding proxy (base-URL clients,
+`/prepare-session` sessions, `--backends` local inference), spends its
+provider key (`--api-key`, the provider's environment variable) and its
+backends for whoever it serves. Who that may be is `--client-auth <MODE>`:
+
+| Mode                  | Meaning                                                                                                                                                                                 |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (not given)           | No authentication, on a loopback `--host` only. A non-loopback `--host` (`0.0.0.0`, `::`, a LAN address) is a start failure naming `--client-auth`.                                     |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as `--admin-auth token-file` (a `0644` file is a start failure).                                   |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line, the format of the admin and device token files, read into a table of its own.                                                                          |
+| `none`                | No authentication on any `--host`. Only when asked for by name; on a non-loopback `--host` the start logs WARN `llm_proxy_client_auth_none` naming the listener, provider and backends. |
+
+`--host` is an IP address; whether it is loopback is decided on the address
+(`127.0.0.0/8`, `::1`), so a wildcard or an IPv4-mapped address counts as
+non-loopback. A token file that does not load is a start failure, never an
+open proxy.
+
+Under a token mode every route of the proxy's port except liveness
+(`/health`) and the admin routes (which keep `--admin-auth`) needs a client
+credential, checked before any handler, so a refused request reaches neither
+a provider nor a backend:
+
+- **Client token.** `Proxy-Authorization: Bearer <token>`,
+  `Authorization: Bearer <token>` or `x-api-key: <token>` (what base-URL
+  OpenAI and Anthropic clients send as their API key). When
+  `Proxy-Authorization` is present it alone decides, so an agent's own key
+  in `Authorization` beside it is left alone. Two `Proxy-Authorization`
+  headers, another scheme, or an empty, over-long or non-printable token are
+  refused. Tokens are compared by SHA-256 digest in constant time and never
+  logged.
+- **Prepared session key.** A key that names a session an authenticated
+  client prepared through `/prepare-session` (and has not ended) authenticates
+  that session's requests, so an agent configured with only its session key
+  keeps working. It is not a client token: `/prepare-session` and
+  `/end-session` need a client token, and an unknown or ended key is refused
+  rather than served with the proxy's provider key.
+
+The header that carried the client token is removed before the request is
+routed, and `Proxy-Authorization` is never forwarded: the client token
+reaches no provider and no backend. A prepared session key is kept, as before.
+A refusal is `401` with `WWW-Authenticate: Bearer realm="agent-harbor-llm-proxy"`
+and the JSON code `client_auth_required` (no credential) or
+`client_token_invalid` (anything else). An admin token presented on a client
+route stays `403` `admin_token_not_a_session_credential`, decided before the
+client check; a client token never opens the admin surface.
+
+The listener is plain HTTP, so on a non-loopback `--host` a token mode logs a
+WARN that tokens cross the network in clear; use it on a trusted network or
+behind TLS termination. Without `--client-auth` a loopback proxy behaves as
+it always has, which is what `ah` and the in-repository launchers rely on.
+
 ## Observability: the admin surface
 
 An operator needs to see what a running proxy holds — its CA, its capture
@@ -473,8 +526,9 @@ authentication and the exposition writer), `crate::remote::observability`
 The credentials that launch and run agent sessions never open the admin
 surface, and an admin credential never launches or carries a session:
 
-- **Device tokens** (`Proxy-Authorization`, the `DeviceTokenVerifier`) and
-  **session API keys** (`/prepare-session`'s `api_key`) are for sessions only.
+- **Device tokens** (`Proxy-Authorization`, the `DeviceTokenVerifier`),
+  **session API keys** (`/prepare-session`'s `api_key`) and the forwarding
+  proxy's **client tokens** (`--client-auth`) are for sessions only.
   The admin check never consults the device verifier (so an admin token never
   reaches the server's introspection endpoint either); a device token or a
   session key presented on an admin route is an unknown token: `401` with a
@@ -1153,6 +1207,20 @@ and Q64.
 Implemented (the processes run on separate `127.0.0.1` ports rather than in
 separate network namespaces, decision Q16):
 
+- **Client authentication of the forwarding proxy**
+  (`crates/llm-api-proxy/tests/proxy_client_auth.rs`, the real `proxy`
+  binary in front of a recording local backend): under a token mode, every
+  client route refuses a missing, unknown or malformed credential `401` with
+  the client realm's challenge and nothing reaches the backend; a valid token
+  in `Authorization`, `Proxy-Authorization` or `x-api-key` is served and the
+  backend sees neither the token nor `Proxy-Authorization`; a group-readable
+  token file is a start failure; a prepared session key authenticates only a
+  session an authenticated client prepared and has not ended; `--host 0.0.0.0`
+  and `--host ::` without `--client-auth` refuse to start; explicit `none` on
+  `0.0.0.0` starts with the `llm_proxy_client_auth_none` warning; a loopback
+  proxy without the flag serves local callers as before. Unit tests cover the
+  mode parsing, the credential decision and the listener check
+  (`crates/llm-api-proxy/src/client_auth.rs`).
 - **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,
   the real binary on both commands): with no `--admin-auth` the status and
   metrics routes answer `404` while liveness is public; a device token (every

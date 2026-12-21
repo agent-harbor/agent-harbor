@@ -2016,8 +2016,9 @@ fn strip_ansi(text: &str) -> String {
 
 /// specs/Fleet-Observability.md § 3.5: the forwarding proxy logs
 /// `llm_proxy_started` with its mode and address, and `llm_proxy_exposed` at
-/// WARN only when it listens beyond loopback, since it serves its provider key
-/// to any client. Its log is everything the process wrote.
+/// WARN only when it listens beyond loopback without client authentication
+/// (`--client-auth none`), since it then serves its provider key to any
+/// client. Its log is everything the process wrote.
 #[tokio::test]
 async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
     let mut log = TestLog::new("proxy_logs_its_start_and_exposure");
@@ -2062,8 +2063,19 @@ async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
     );
 
     let open = tempfile::tempdir().expect("tempdir");
-    let _open =
-        ForwardingProxy::start(&mut log, open.path(), &["--host".into(), "0.0.0.0".into()]).await;
+    // Beyond loopback the proxy starts only with `--client-auth`; `none`
+    // (asked for by name) is the one mode that exposes the key.
+    let _open = ForwardingProxy::start(
+        &mut log,
+        open.path(),
+        &[
+            "--host".into(),
+            "0.0.0.0".into(),
+            "--client-auth".into(),
+            "none".into(),
+        ],
+    )
+    .await;
     let text = wait_for_start(open.path()).await;
     let exposed: Vec<&str> =
         text.lines().filter(|line| line.contains("llm_proxy_exposed")).collect();
