@@ -45,6 +45,7 @@ pub mod log;
 pub mod protocol;
 pub mod relay;
 pub mod server;
+pub mod session_holder;
 pub mod signals;
 pub mod stdio;
 /// Checks the tests of this transport share (a stale helper binary is a

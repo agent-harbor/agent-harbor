@@ -1,0 +1,10 @@
+{
+  "scenario": "ssh",
+  "claude": "2.1.322 (Claude Code)",
+  "ah_head": "4e792f5b6a5c782fae1a679bb09b74b9d11db4f1",
+  "session_id": "1549192c-c4b5-4753-9f3a-57cd818be1d7",
+  "takeover_after_s": 32.1,
+  "taken_over": null,
+  "launch_exit": 0,
+  "ask_user_calls": []
+}

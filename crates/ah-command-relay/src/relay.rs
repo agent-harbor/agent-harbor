@@ -81,6 +81,9 @@ pub struct Prepared {
     pub stdio: [StdioEntry; 3],
     /// The connection to the recorder's takeover socket, past its hello.
     pub recorder: OwnedFd,
+    /// Whether the keeper gives the command a controlling terminal of its own
+    /// ([`wants_controlling_terminal`]).
+    pub controlling_terminal: bool,
 }
 
 /// The relay's `main`: never returns.
@@ -182,6 +185,7 @@ pub fn prepare(
     check_claude_code_bash_tool(&invocation.env, &stdio)?;
     check_terminals(&stdio)?;
     check_no_inherited_duplicates(&stdio)?;
+    let controlling_terminal = wants_controlling_terminal(&invocation.env, &stdio);
     let recorder = hello(std::path::Path::new(socket)).map_err(|error| {
         InPlace(format!(
             "the recorder's takeover socket did not accept the command: {error}"
@@ -191,11 +195,15 @@ pub fn prepare(
         "relay",
         "interpose",
         &format!(
-            "stdin {:?}, stdout {:?}, stderr {:?}",
+            "stdin {:?}, stdout {:?}, stderr {:?}, controlling terminal {controlling_terminal}",
             stdio[0].kind, stdio[1].kind, stdio[2].kind
         ),
     );
-    Ok(Prepared { stdio, recorder })
+    Ok(Prepared {
+        stdio,
+        recorder,
+        controlling_terminal,
+    })
 }
 
 /// A Claude Code tool shell (`AI_AGENT=claude-code_<version>_agent`) is taken
@@ -204,13 +212,7 @@ pub fn prepare(
 /// through pipes as it is written (`onStdout`; 2.1.272 / 2.1.300 bundles):
 /// such a command is watched, not waited on, so it is never taken over.
 fn check_claude_code_bash_tool(env: &[CString], stdio: &[StdioEntry; 3]) -> Result<(), InPlace> {
-    let tool_shell = env.iter().any(|entry| {
-        let entry = entry.as_bytes();
-        entry
-            .strip_prefix(b"AI_AGENT=claude-code_")
-            .is_some_and(|tag| tag.ends_with(b"_agent"))
-    });
-    if tool_shell && stdio[1].kind != StdioKind::File {
+    if is_claude_code_tool_shell(env) && stdio[1].kind != StdioKind::File {
         return Err(InPlace(
             "a Claude Code command whose output is not its Bash tool's output file (the \
              Monitor tool reads such a command's output as it is written)"
@@ -218,6 +220,28 @@ fn check_claude_code_bash_tool(env: &[CString], stdio: &[StdioEntry; 3]) -> Resu
         ));
     }
     Ok(())
+}
+
+/// Whether `env` carries Claude Code's tool-shell tag
+/// (`AI_AGENT=claude-code_<version>_agent`).
+fn is_claude_code_tool_shell(env: &[CString]) -> bool {
+    env.iter().any(|entry| {
+        entry
+            .as_bytes()
+            .strip_prefix(b"AI_AGENT=claude-code_")
+            .is_some_and(|tag| tag.ends_with(b"_agent"))
+    })
+}
+
+/// Whether the keeper gives the command a controlling terminal of its own
+/// (`specs/Agent-Anti-Halting.md` AAH-AREQ9): a Claude Code command none of
+/// whose standard streams is a terminal. [`check_terminals`] has already
+/// refused to interpose on a command whose session has a controlling
+/// terminal, so such a command has no `/dev/tty` at all without it. Other
+/// harnesses' commands are left as they are: the requirement names Claude
+/// Code.
+fn wants_controlling_terminal(env: &[CString], stdio: &[StdioEntry; 3]) -> bool {
+    is_claude_code_tool_shell(env) && !stdio.iter().any(|entry| entry.kind == StdioKind::Terminal)
 }
 
 /// A terminal is relayed only when it is **this command's own**: the relay's
@@ -437,6 +461,7 @@ fn interpose(invocation: Invocation, prepared: Prepared, signals: SignalState, l
             relay: keeper_end,
             recorder: Some(prepared.recorder),
             stdio: prepared.stdio,
+            controlling_terminal: prepared.controlling_terminal,
             invocation,
             signals,
             log,

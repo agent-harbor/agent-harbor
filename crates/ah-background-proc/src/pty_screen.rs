@@ -23,7 +23,13 @@
 //!   no line discipline sits between a pipe and the process,
 //!   [`TerminalSession::send_keys`] does what a terminal's would: Enter writes
 //!   a newline, Ctrl-C and Ctrl-Z send `SIGINT` and `SIGTSTP` to the process's
-//!   group, Ctrl-D closes its input.
+//!   group, Ctrl-D closes its input;
+//! * a **controlling terminal and pipes** — a Claude Code command, which its
+//!   harness gave pipes and a file, with the pseudo-terminal its keeper gave
+//!   it as its controlling terminal only (`specs/Agent-Anti-Halting.md`
+//!   AAH-AREQ9; [`TerminalSession::with_controlling_terminal`]): input goes
+//!   to the terminal, where its `/dev/tty` prompt reads it, as on a terminal;
+//!   the terminal and the pipe outputs drive one screen.
 //!
 //! This module is Unix-only: the descriptors are Unix file descriptors, and
 //! the `vt100` screen they drive has no Windows ConPTY equivalent here yet.
@@ -135,6 +141,10 @@ pub struct TerminalSession {
     stop: Arc<AtomicBool>,
     /// The reader thread handles, joined on drop.
     readers: Vec<JoinHandle<()>>,
+    /// Descriptors the session keeps open and never uses: a command with a
+    /// controlling terminal keeps its standard input pipe, so it reads no
+    /// end-of-file there because the session took it over.
+    _held: Vec<OwnedFd>,
 }
 
 impl std::fmt::Debug for TerminalSession {
@@ -172,6 +182,43 @@ impl TerminalSession {
             rows,
             prior_output,
             false,
+            Vec::new(),
+        )
+    }
+
+    /// Take ownership of a command that runs on pipes with `master`'s
+    /// pseudo-terminal as its controlling terminal only: keys are written to
+    /// the terminal (whose line discipline handles Enter and the signal keys,
+    /// and where a `/dev/tty` prompt reads them), and both the terminal and
+    /// the pipe `outputs` drive one `cols`×`rows` screen, which starts with
+    /// `prior_output`. Unlike [`Self::from_pipes`], `prior_output` is already
+    /// terminal output: the keeper wrote the pipes' newlines into it as a
+    /// terminal does. `stdin`, the write end of the command's standard input,
+    /// is kept open and never written.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error if the master cannot be duplicated or a reader
+    /// thread cannot be started.
+    pub fn with_controlling_terminal(
+        master: OwnedFd,
+        stdin: Option<OwnedFd>,
+        outputs: Vec<OwnedFd>,
+        cols: u16,
+        rows: u16,
+        prior_output: &[u8],
+    ) -> io::Result<Self> {
+        let reader_fd = master.try_clone()?;
+        let mut sources = vec![(reader_fd, false)];
+        sources.extend(outputs.into_iter().map(|output| (output, true)));
+        Self::start(
+            Input::Terminal(master),
+            sources,
+            cols,
+            rows,
+            prior_output,
+            false,
+            stdin.into_iter().collect(),
         )
     }
 
@@ -203,6 +250,7 @@ impl TerminalSession {
             rows,
             prior_output,
             true,
+            Vec::new(),
         )
     }
 
@@ -216,6 +264,7 @@ impl TerminalSession {
         rows: u16,
         prior_output: &[u8],
         translate_prior: bool,
+        held: Vec<OwnedFd>,
     ) -> io::Result<Self> {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -235,6 +284,7 @@ impl TerminalSession {
             total_bytes,
             stop,
             readers: Vec::new(),
+            _held: held,
         };
         for (fd, translate) in sources {
             let screen = Arc::clone(&session.screen);

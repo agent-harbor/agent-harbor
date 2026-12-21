@@ -15,6 +15,10 @@
 //!                       └─ keeper (relay's group) ─ own fds ─► command (own session)
 //! ```
 //!
+//! With a [session holder](crate::session_holder) (a command with a
+//! controlling terminal) the command's session is the holder's, and its
+//! process group is still its own.
+//!
 //! It stays in the **relay's process group** — the harness's — as its
 //! sentinel: a signal the harness sends that group after the relay has exited
 //! (Codex `SIGKILL`s it after every call; opencode `SIGTERM`s it after a
@@ -42,6 +46,15 @@
 //! the relay to write the block and exit, and stays the command's parent
 //! only to report its exit to the recorder — or, if the recorder goes away
 //! first, to terminate it.
+//!
+//! **A Claude Code command** (none of whose standard streams is a terminal)
+//! also gets a pseudo-terminal of the keeper's as its **controlling terminal
+//! only** (`specs/Agent-Anti-Halting.md` AAH-AREQ9), so a prompt on
+//! `/dev/tty` waits there instead of failing. Its session is led by a
+//! [session holder](crate::session_holder) between the keeper and the
+//! command, so the command's exit hangs up none of its leftovers. The keeper
+//! reads the terminal into its tail (never into the agent's output) and
+//! hands it over first at a takeover.
 
 use std::ffi::CString;
 use std::io;
@@ -54,6 +67,7 @@ use crate::protocol::{
     send,
 };
 use crate::relay::{Invocation, exec_failed, pointers};
+use crate::session_holder::Holder;
 use crate::signals::{FORWARDED, SignalPipe, SignalState};
 use crate::stdio::{StdioEntry, StdioKind, dup_untraced, pipe, set_nonblocking};
 
@@ -94,6 +108,9 @@ pub struct KeeperSetup {
     pub recorder: Option<OwnedFd>,
     /// The relay's standard descriptors, classified.
     pub stdio: [StdioEntry; 3],
+    /// Whether the command gets a controlling terminal of the keeper's
+    /// ([`crate::relay::Prepared::controlling_terminal`]).
+    pub controlling_terminal: bool,
     /// The command.
     pub invocation: Invocation,
     /// The signal state the command starts with.
@@ -211,8 +228,32 @@ struct Keeper {
     /// The read ends of the command's relayed outputs (raw fds into
     /// `own_fds`), standard output first.
     command_outputs: Vec<RawFd>,
-    /// The last bytes written to the agent's standard output.
+    /// The last bytes written to the agent's standard output, and, for a
+    /// command with a controlling terminal, what it wrote to that terminal,
+    /// in the order the keeper read them, as terminal output (the pipes'
+    /// newlines written as a terminal writes them).
     tail: Vec<u8>,
+    /// The last byte added to `tail` (for the newline translation).
+    tail_last: u8,
+    /// The last byte written to the agent's standard output (whether the
+    /// block needs a newline before it).
+    agent_last: Option<u8>,
+    /// The command's controlling terminal, when the keeper gave it one.
+    controlling: Option<ControllingTerminal>,
+    /// The command's session holder, when it has a controlling terminal.
+    holder: Option<Holder>,
+    /// What the holder's status pipe delivered past the command's pid.
+    holder_status: Vec<u8>,
+}
+
+/// The pseudo-terminal that is a command's controlling terminal only.
+struct ControllingTerminal {
+    /// The master (in `own_fds`).
+    master: RawFd,
+    /// The keeper's slave, until the holder (which keeps its own) runs.
+    slave: Option<OwnedFd>,
+    /// Whether the master still delivers (not yet end-of-file or `EIO`).
+    open: bool,
 }
 
 /// The command's pseudo-terminal and the agent's terminal it stands for.
@@ -235,6 +276,7 @@ impl Keeper {
             relay,
             recorder,
             stdio,
+            controlling_terminal,
             invocation,
             signals: command_signals,
             log,
@@ -263,8 +305,13 @@ impl Keeper {
             command_stdin: None,
             command_outputs: Vec::new(),
             tail: Vec::new(),
+            tail_last: 0,
+            agent_last: None,
+            controlling: None,
+            holder: None,
+            holder_status: Vec::new(),
         };
-        let plan = match keeper.plan(&stdio) {
+        let plan = match keeper.plan(&stdio, controlling_terminal) {
             Ok(plan) => plan,
             Err(error) => return Err((relay, error)),
         };
@@ -280,7 +327,7 @@ impl Keeper {
 
     /// Make the command's descriptors and the pumps; the descriptor each of
     /// the command's 0/1/2 gets (`None`: closed).
-    fn plan(&mut self, stdio: &[StdioEntry; 3]) -> io::Result<CommandFds> {
+    fn plan(&mut self, stdio: &[StdioEntry; 3], controlling: bool) -> io::Result<CommandFds> {
         // The agent's descriptors, duplicated out of the shim's sight and away
         // from 0/1/2, which then hold /dev/null so no copy of the agent's
         // descriptors stays at a number the keeper does not track.
@@ -305,6 +352,15 @@ impl Keeper {
             self.plan_terminal(stdio, &agent, &mut command)?;
         } else {
             self.plan_streams(stdio, &agent, &mut command)?;
+            if controlling {
+                let (master, slave) = crate::session_holder::controlling_pty()?;
+                self.controlling = Some(ControllingTerminal {
+                    master: master.as_raw_fd(),
+                    slave: Some(slave),
+                    open: true,
+                });
+                self.own_fds.push(master);
+            }
         }
         // Devices are handed through as they are.
         for entry in stdio.iter().filter(|entry| entry.kind == StdioKind::Device) {
@@ -468,6 +524,18 @@ impl Keeper {
             .as_ref()
             .and_then(|terminal| terminal.slave.as_ref().map(AsRawFd::as_raw_fd));
         let targets = plan.fds;
+        if let Some(slave) =
+            self.controlling.as_mut().and_then(|controlling| controlling.slave.take())
+        {
+            // A session holder leads the command's session and owns its
+            // controlling terminal (`crate::session_holder`); the keeper
+            // keeps no copy of the slave.
+            let holder =
+                crate::session_holder::spawn(slave.as_raw_fd(), targets, invocation, signals)?;
+            let command = holder.command;
+            self.holder = Some(holder);
+            return Ok(command);
+        }
         // SAFETY: fork in a single-threaded process; the child below only
         // calls async-signal-safe functions before execve/_exit.
         let pid = unsafe { libc::fork() };
@@ -514,6 +582,7 @@ impl Keeper {
             keeper_pid: unsafe { libc::getpid() } as u32,
             command_pid: pid,
             terminal: self.terminal.is_some(),
+            session_holder: self.holder.as_ref().map(|holder| holder.pid as u32),
         };
         self.send_recorder(&message, &[]);
         self.log.event("keeper", "started", &format!("command {pid}"));
@@ -576,6 +645,25 @@ impl Keeper {
                 }
             }
         }
+        // The controlling terminal is watched after the pumps: when the
+        // command's output and its terminal are both readable in one turn,
+        // the output is read (and enters the tail) first, which is the order
+        // a script that prints and then prompts wrote them in.
+        if let Some(controlling) = &self.controlling {
+            if controlling.open
+                && matches!(
+                    self.phase,
+                    Phase::Relaying | Phase::Draining | Phase::Lingering
+                )
+            {
+                watch(
+                    &mut fds,
+                    controlling.master,
+                    libc::POLLIN,
+                    Role::Controlling,
+                );
+            }
+        }
         let timeout = match self.phase {
             Phase::Detaching { since } => {
                 DETACH_TIMEOUT.saturating_sub(since.elapsed()).as_millis().max(1) as libc::c_int
@@ -596,6 +684,7 @@ impl Keeper {
                 Role::Signals => self.on_signals(),
                 Role::Relay => self.on_relay(),
                 Role::Recorder => self.on_recorder(),
+                Role::Controlling => self.read_controlling(),
                 Role::Read(index) => self.read_pump(index),
                 Role::Write(index) => self.write_pump(index),
             }
@@ -642,6 +731,7 @@ impl Keeper {
         self.agent_fds.clear();
         self.own_fds.clear();
         self.terminal = None;
+        self.controlling = None;
         self.command_stdin = None;
         self.command_outputs.clear();
         self.phase = Phase::Lingering;
@@ -698,14 +788,12 @@ impl Keeper {
     /// Collect the command's exit, if it exited.
     fn reap(&mut self) {
         if self.status.is_some() {
+            self.reap_holder();
             return;
         }
-        let mut status = 0;
-        // SAFETY: waitpid on our child, without blocking.
-        let reaped = unsafe { libc::waitpid(self.command, &mut status, libc::WNOHANG) };
-        if reaped != self.command {
+        let Some(status) = self.poll_command_exit() else {
             return;
-        }
+        };
         self.status = Some(status);
         self.log.event("keeper", "exited", &format!("wait status {status:#x}"));
         match self.phase {
@@ -732,6 +820,7 @@ impl Keeper {
         self.drain_outputs();
         let deadline = Instant::now() + FLUSH_TIMEOUT;
         self.flush_outputs(deadline);
+        self.close_controlling();
         if let Some(terminal) = &mut self.terminal {
             // The agent's terminal is left as the command left its own.
             // SAFETY: termios query and setting on open terminals.
@@ -851,6 +940,13 @@ impl Keeper {
             if !pump.sink_gone {
                 pump.buffer.extend_from_slice(&chunk[..read as usize]);
             }
+            // With a controlling terminal, the tail interleaves the command's
+            // output with what it wrote to its terminal, so the output enters
+            // it as it is read, in the order the keeper read the two.
+            if pump.stdout && !pump.from_agent && self.controlling.is_some() {
+                let read_bytes = chunk[..read as usize].to_vec();
+                self.push_tail(&read_bytes, true);
+            }
             return;
         }
         if read < 0 {
@@ -898,13 +994,19 @@ impl Keeper {
         let result = write_to(pump.to, pump.sink, &pump.buffer);
         match result {
             Ok(written) => {
-                if pump.stdout {
+                if pump.stdout && written > 0 {
                     let start = written.saturating_sub(OUTPUT_TAIL_BYTES);
-                    self.tail.extend_from_slice(&pump.buffer[start..written]);
-                    let excess = self.tail.len().saturating_sub(OUTPUT_TAIL_BYTES);
-                    self.tail.drain(..excess);
+                    let relayed: Vec<u8> = pump.buffer[start..written].to_vec();
+                    pump.buffer.drain(..written);
+                    self.agent_last = relayed.last().copied();
+                    // With a controlling terminal the output entered the tail
+                    // as it was read (`read_pump_unbounded`).
+                    if self.controlling.is_none() {
+                        self.push_tail(&relayed, false);
+                    }
+                } else {
+                    pump.buffer.drain(..written);
                 }
-                pump.buffer.drain(..written);
             }
             Err(error) => {
                 // The agent closed its end (or the command its input): what
@@ -1050,10 +1152,20 @@ impl Keeper {
             self.refuse("the command has already ended");
             return;
         }
+        // With a controlling terminal, output still unread in the pipes is
+        // taken first (it enters the tail as it is read), then the terminal:
+        // the order a command that prints and then prompts wrote them in.
+        if self.controlling.is_some() {
+            self.drain_outputs();
+        }
         if !self.flush_outputs(Instant::now() + FLUSH_TIMEOUT) {
             self.refuse("the agent is not reading the command's output");
             return;
         }
+        // What the command wrote to its controlling terminal so far is in the
+        // tail before it is handed over (the prompt it waits at).
+        self.read_controlling();
+        let controlling_master = self.controlling.as_ref().map(|controlling| controlling.master);
         let (io, sources): (DetachedIo, Vec<RawFd>) = match &self.terminal {
             Some(terminal) => {
                 // SAFETY: winsize query on the master.
@@ -1073,13 +1185,29 @@ impl Keeper {
                     .filter(|fd| self.pumps.iter().any(|pump| pump.from == *fd && !pump.eof))
                     .collect();
                 sources.extend(&outputs);
-                (
-                    DetachedIo::Pipes {
-                        stdin: self.command_stdin.is_some(),
-                        outputs: outputs.len() as u8,
-                    },
-                    sources,
-                )
+                let stdin = self.command_stdin.is_some();
+                let outputs = outputs.len() as u8;
+                match controlling_master {
+                    Some(master) => {
+                        sources.insert(0, master);
+                        // SAFETY: winsize query on the master.
+                        let (cols, rows) = unsafe {
+                            let mut size: libc::winsize = std::mem::zeroed();
+                            libc::ioctl(master, libc::TIOCGWINSZ, &mut size);
+                            (size.ws_col, size.ws_row)
+                        };
+                        (
+                            DetachedIo::ControllingTerminal {
+                                cols,
+                                rows,
+                                stdin,
+                                outputs,
+                            },
+                            sources,
+                        )
+                    }
+                    None => (DetachedIo::Pipes { stdin, outputs }, sources),
+                }
             }
         };
         let tail = self.tail.clone();
@@ -1104,7 +1232,7 @@ impl Keeper {
             // SAFETY: restoring the saved settings on the agent's terminal.
             unsafe { libc::tcsetattr(terminal.outer, libc::TCSANOW, &terminal.saved) };
         }
-        let newline_first = self.tail.last().is_some_and(|byte| *byte != b'\n');
+        let newline_first = self.agent_last.is_some_and(|byte| byte != b'\n');
         // Out of the harness's session and process group: nothing the
         // harness does to its group reaches the keeper any more.
         // SAFETY: setsid in a process that leads no group.
@@ -1117,6 +1245,7 @@ impl Keeper {
         self.agent_fds.clear();
         self.own_fds.clear();
         self.terminal = None;
+        self.controlling = None;
         self.command_stdin = None;
         self.command_outputs.clear();
         self.relay_told = true;
@@ -1158,36 +1287,120 @@ impl Keeper {
 
     /// [`Self::reap`] without acting on the exit.
     fn reap_quietly(&mut self) {
-        if self.status.is_some() {
-            return;
+        if self.status.is_none() {
+            self.status = self.poll_command_exit();
+        }
+    }
+
+    /// The command's raw wait status, if it has exited (without blocking):
+    /// reaped by the keeper, or, for a command with a session holder,
+    /// reported by the holder over its status pipe.
+    fn poll_command_exit(&mut self) -> Option<libc::c_int> {
+        if let Some(holder) = &mut self.holder {
+            return holder.poll_exit(&mut self.holder_status);
         }
         let mut status = 0;
         // SAFETY: waitpid on our child, without blocking.
-        if unsafe { libc::waitpid(self.command, &mut status, libc::WNOHANG) } == self.command {
-            self.status = Some(status);
+        let reaped = unsafe { libc::waitpid(self.command, &mut status, libc::WNOHANG) };
+        (reaped == self.command).then_some(status)
+    }
+
+    /// Reap the session holder once it has exited (it does right after its
+    /// report), so it leaves no zombie behind while the keeper lingers.
+    fn reap_holder(&mut self) {
+        if let Some(holder) = &mut self.holder {
+            holder.try_reap();
         }
+    }
+
+    /// Read what the command wrote to its controlling terminal into the tail
+    /// (it never reaches the agent: without the terminal it had nowhere to
+    /// go). End-of-file or `EIO` (no slave open any more) stops the reading.
+    fn read_controlling(&mut self) {
+        let Some(controlling) = &self.controlling else {
+            return;
+        };
+        let master = controlling.master;
+        let mut chunk = [0u8; 4096];
+        loop {
+            // SAFETY: a non-blocking read into a stack buffer.
+            let read = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if read > 0 {
+                let bytes = chunk[..read as usize].to_vec();
+                self.push_tail(&bytes, false);
+                continue;
+            }
+            if read < 0
+                && matches!(
+                    io::Error::last_os_error().kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                )
+            {
+                return;
+            }
+            if let Some(controlling) = &mut self.controlling {
+                controlling.open = false;
+            }
+            return;
+        }
+    }
+
+    /// The command exited: its controlling terminal is read one last time
+    /// and closed. Nothing can take the command over any more, and a leftover
+    /// of it that reads the terminal (its session lost its leader with the
+    /// holder) would otherwise wait for good on Linux; with the master closed
+    /// its reads fail (`EIO`) and its opens of `/dev/tty` fail, as they did
+    /// before it had a terminal. The holder handed the foreground back to its
+    /// own group before it reported the exit, so the hang-up reaches none of
+    /// the command's leftovers.
+    fn close_controlling(&mut self) {
+        self.read_controlling();
+        if let Some(controlling) = self.controlling.take() {
+            self.own_fds.retain(|owned| owned.as_raw_fd() != controlling.master);
+        }
+    }
+
+    /// Add `bytes` to the tail (at most [`OUTPUT_TAIL_BYTES`]). `translate`:
+    /// they are a pipe's, and the tail is terminal output (a command with a
+    /// controlling terminal), so each bare newline is written as a terminal
+    /// writes it, a carriage return first.
+    fn push_tail(&mut self, bytes: &[u8], translate: bool) {
+        for &byte in bytes {
+            if translate && byte == b'\n' && self.tail_last != b'\r' {
+                self.tail.push(b'\r');
+            }
+            self.tail.push(byte);
+            self.tail_last = byte;
+        }
+        let excess = self.tail.len().saturating_sub(OUTPUT_TAIL_BYTES);
+        self.tail.drain(..excess);
     }
 
     /// A kept command whose recorder is gone: nobody owns it any more, so it
     /// is terminated (`SIGTERM` to its group, `SIGKILL` after a grace).
     fn terminate_kept(&mut self, why: &str) -> ! {
         self.log.event("keeper", "terminate_kept", why);
-        // SAFETY: signalling the command's group and reaping our child.
-        unsafe {
-            libc::kill(-self.command, libc::SIGTERM);
-            let deadline = Instant::now() + TERMINATE_GRACE;
-            let mut status = 0;
-            while Instant::now() < deadline {
-                if libc::waitpid(self.command, &mut status, libc::WNOHANG) == self.command {
+        // SAFETY: signalling the command's group.
+        unsafe { libc::kill(-self.command, libc::SIGTERM) };
+        let deadline = Instant::now() + TERMINATE_GRACE;
+        while Instant::now() < deadline {
+            if self.poll_command_exit().is_some() {
+                // SAFETY: ending what is left of the command's group.
+                unsafe {
                     libc::kill(-self.command, libc::SIGKILL);
-                    libc::_exit(0);
+                    libc::_exit(0)
                 }
-                libc::usleep(20_000);
             }
-            libc::kill(-self.command, libc::SIGKILL);
-            libc::waitpid(self.command, &mut status, 0);
-            libc::_exit(0)
+            std::thread::sleep(Duration::from_millis(20));
         }
+        // SAFETY: killing the command's group.
+        unsafe { libc::kill(-self.command, libc::SIGKILL) };
+        let deadline = Instant::now() + TERMINATE_GRACE;
+        while Instant::now() < deadline && self.poll_command_exit().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: _exit has no preconditions.
+        unsafe { libc::_exit(0) }
     }
 }
 
@@ -1195,6 +1408,7 @@ impl Keeper {
 #[derive(Debug, Clone, Copy)]
 enum Role {
     Signals,
+    Controlling,
     Relay,
     Recorder,
     Read(usize),
@@ -1264,7 +1478,7 @@ const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 const SEND_FLAGS: libc::c_int = 0;
 
 /// A new pseudo-terminal: `(master, slave)`, both close-on-exec.
-fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
+pub(crate) fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
     // SAFETY: the POSIX pseudo-terminal calls; ptsname's static buffer is
     // read at once (the keeper is single-threaded).
     unsafe {

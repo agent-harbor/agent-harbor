@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use ah_command_relay::server::parent_of;
 use ah_command_relay::{DetachedIo, Detachment, TakeoverServer};
 use ah_command_trace_proto::command_relay::TAKEOVER_SOCKET_ENV;
 use ah_test_process_tree::ProcessTree;
@@ -718,9 +719,11 @@ fn read_until(fd: &OwnedFd, prompt: &str) -> String {
 /// The core of the takeover, Claude Code's Bash-tool shape (standard output
 /// and error to one regular file, standard input a pipe): the parent waiting
 /// on the relay is released with exit 119 and the block after the command's
-/// own output (on a new line), the command keeps running in a session of its
-/// own, and the recorder's side holds its I/O — what it types reaches the
-/// command, what the command answers reaches it, never the agent's file.
+/// own output (on a new line), the command keeps running in a process group of
+/// its own, in a session its holder leads (it has a controlling terminal,
+/// AAH-AREQ9), and the recorder's side holds its I/O — the terminal, then its
+/// pipes: what it writes to the command's standard input reaches the command,
+/// what the command answers reaches it, never the agent's file.
 #[test]
 fn test_a_takeover_releases_the_waiting_parent_with_the_block() {
     let mut log = TestLog::new("relay_takeover");
@@ -774,18 +777,25 @@ fn test_a_takeover_releases_the_waiting_parent_with_the_block() {
     );
     assert!(!gone(command_pid), "the command keeps running: {log}");
     assert_eq!(
-        session(command_pid),
+        process_group(command_pid),
         command_pid as libc::pid_t,
-        "in a session of its own: {log}"
+        "in a process group of its own: {log}"
     );
-    assert_ne!(process_group(command_pid), relay as libc::pid_t, "{log}");
+    let holder = session(command_pid);
+    assert_ne!(holder, session(relay), "out of the agent's session: {log}");
+    assert_eq!(
+        parent_of(command_pid),
+        Some(holder as u32),
+        "whose leader is the command's session holder, its parent: {log}"
+    );
     assert_eq!(detachment.command_pid, command_pid);
     assert!(
         matches!(
             detachment.io,
-            DetachedIo::Pipes {
+            DetachedIo::ControllingTerminal {
                 stdin: true,
-                outputs: 1
+                outputs: 1,
+                ..
             }
         ),
         "{:?}",
@@ -795,6 +805,7 @@ fn test_a_takeover_releases_the_waiting_parent_with_the_block() {
 
     // The recorder's side drives the command.
     let mut fds = detachment.fds.into_iter();
+    let _terminal = fds.next().expect("the controlling terminal");
     let stdin = fds.next().expect("stdin");
     let stdout = fds.next().expect("stdout");
     // SAFETY: writing a line to the command's standard input.
@@ -1524,4 +1535,370 @@ fn test_an_inherited_in_place_marker_does_not_reach_the_next_command() {
         "0",
         "a command the relay took over does not inherit it either: {log}"
     );
+}
+
+/// The tool-shell tag Claude Code's Bash tool gives its shell (the dev
+/// shell's pin), which is what makes the relay give a command a controlling
+/// terminal (`specs/Agent-Anti-Halting.md` AAH-AREQ9).
+const CLAUDE_CODE_TAG: &str = "claude-code_2-1-322_agent";
+
+/// `sh -c script` run under the relay in Claude Code's Bash-tool shape:
+/// standard output and error to one regular file, standard input a pipe, in a
+/// session of its own; `tagged` decides whether it carries Claude Code's
+/// tool-shell tag. The child, and the pipe end that keeps its input open.
+fn claude_bash_tool(
+    recorder: &Recorder,
+    tree: &mut ProcessTree,
+    script: &str,
+    output: &tempfile::NamedTempFile,
+    tagged: bool,
+    log: &TestLog,
+) -> (std::process::Child, Option<std::process::ChildStdin>) {
+    let file = output.reopen().expect("reopen the output file");
+    let mut command = relayed(
+        Some(&recorder.socket),
+        "/bin/sh",
+        &["sh", "-c", script],
+        log,
+    );
+    if tagged {
+        command.env("AI_AGENT", CLAUDE_CODE_TAG);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(file.try_clone().expect("dup")))
+        .stderr(Stdio::from(file));
+    let mut child = spawn_detached(tree, &mut command);
+    let stdin = child.stdin.take();
+    (child, stdin)
+}
+
+/// A Claude Code Bash-tool command can open `/dev/tty`: it is the keeper's
+/// pseudo-terminal (it answers `stty size` with the 24 × 80 the keeper gives
+/// it), and the command's own process group is its foreground group, so it
+/// can read it without being stopped. The negative control is the same
+/// command without the tag, which still has no terminal at all.
+#[test]
+fn test_a_claude_code_command_can_open_dev_tty() {
+    let mut log = TestLog::new("relay_claude_dev_tty");
+    let mut tree = ProcessTree::new("relay_claude_dev_tty");
+    let recorder = Recorder::new();
+    // `true` is a regular builtin, so a failed redirection only fails it.
+    let script = "if true 3<>/dev/tty 2>/dev/null; then echo tty-ok; \
+                  stty size </dev/tty; \
+                  set -- $(ps -o pgid= -o tpgid= -p $$); \
+                  [ \"$1\" = \"$$\" ] && echo own-group; \
+                  [ \"$1\" = \"$2\" ] && echo foreground; \
+                  else echo tty-failed; fi";
+    for (tagged, expected) in [(true, true), (false, false)] {
+        let output = tempfile::NamedTempFile::new().expect("output file");
+        let (mut child, _stdin) =
+            claude_bash_tool(&recorder, &mut tree, script, &output, tagged, &log);
+        let status = wait_with_timeout(&mut child, Duration::from_secs(20));
+        let text = std::fs::read_to_string(output.path()).unwrap_or_default();
+        log.line(format!("tagged {tagged}: {status:?} {text:?}"));
+        assert_eq!(status.and_then(|status| status.code()), Some(0), "{log}");
+        if expected {
+            for line in ["tty-ok", "24 80", "own-group", "foreground"] {
+                assert!(
+                    text.lines().any(|seen| seen.trim() == line),
+                    "a tagged command's /dev/tty is the keeper's terminal ({line}): {text:?}: {log}"
+                );
+            }
+        } else {
+            assert!(
+                !text.contains("tty-ok") && text.lines().last() == Some("tty-failed"),
+                "an untagged command still has no terminal: {text:?}: {log}"
+            );
+        }
+    }
+}
+
+/// What a command that never opens `/dev/tty` sees and writes is the same
+/// with the controlling terminal as without it: the bytes in the agent's
+/// file, and `isatty` and the type of each standard descriptor. (A guard: it
+/// passes on code that gives no controlling terminal at all, and fails if the
+/// terminal reaches a standard stream.)
+#[test]
+fn test_a_controlling_terminal_leaves_the_standard_streams_byte_identical() {
+    let mut log = TestLog::new("relay_claude_streams_identical");
+    let mut tree = ProcessTree::new("relay_claude_streams_identical");
+    let recorder = Recorder::new();
+    let script = "for fd in 0 1 2; do \
+                  if [ -t $fd ]; then t=tty; else t=notty; fi; \
+                  if [ -p /dev/fd/$fd ]; then k=fifo; elif [ -S /dev/fd/$fd ]; then k=socket; \
+                  elif [ -f /dev/fd/$fd ]; then k=file; elif [ -c /dev/fd/$fd ]; then k=char; \
+                  else k=other; fi; echo \"fd$fd $t $k\"; done; \
+                  printf 'no newline at the end'; echo ' to stderr' >&2; printf '\\r\\n\\t\\033[1mbold\\033[0m\\n'";
+    let mut outputs = Vec::new();
+    for tagged in [false, true] {
+        let output = tempfile::NamedTempFile::new().expect("output file");
+        let (mut child, stdin) =
+            claude_bash_tool(&recorder, &mut tree, script, &output, tagged, &log);
+        drop(stdin);
+        let status = wait_with_timeout(&mut child, Duration::from_secs(20));
+        let bytes = std::fs::read(output.path()).unwrap_or_default();
+        log.line(format!(
+            "tagged {tagged}: {status:?} {:?}",
+            String::from_utf8_lossy(&bytes)
+        ));
+        assert_eq!(status.and_then(|status| status.code()), Some(0), "{log}");
+        outputs.push(bytes);
+    }
+    let untagged = String::from_utf8_lossy(&outputs[0]).into_owned();
+    // The vacuity guard: each line names a real observation of a descriptor.
+    for fd in 0..3 {
+        assert!(
+            untagged.contains(&format!("fd{fd} notty ")),
+            "the probe reports descriptor {fd}: {log}"
+        );
+    }
+    assert_eq!(
+        outputs[0], outputs[1],
+        "the tagged command's streams are byte-identical to the untagged one's: {log}"
+    );
+}
+
+/// A job a Claude Code command leaves running (`server &` from a shell with
+/// no job control) outlives the command, as it does without a controlling
+/// terminal: the command does not lead the terminal's session, so its exit
+/// hangs nothing up. (A guard against making the command its own session
+/// leader, which kills the job with `SIGHUP` when the shell exits.)
+#[test]
+fn test_a_claude_code_command_s_leftover_jobs_survive_its_exit() {
+    let mut log = TestLog::new("relay_claude_leftovers");
+    let mut tree = ProcessTree::new("relay_claude_leftovers");
+    let recorder = Recorder::new();
+    let output = tempfile::NamedTempFile::new().expect("output file");
+    let (mut child, stdin) = claude_bash_tool(
+        &recorder,
+        &mut tree,
+        "sleep 30 >/dev/null 2>&1 & echo $!",
+        &output,
+        true,
+        &log,
+    );
+    drop(stdin);
+    let status = wait_with_timeout(&mut child, Duration::from_secs(20));
+    let text = std::fs::read_to_string(output.path()).unwrap_or_default();
+    log.line(format!("{status:?} {text:?}"));
+    assert_eq!(status.and_then(|status| status.code()), Some(0), "{log}");
+    let job: u32 = text.trim().parse().unwrap_or_else(|_| panic!("the job's pid: {log}"));
+    tree.adopt(job);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !gone(job),
+        "the job the command left is still running after the command exited: {log}"
+    );
+    // SAFETY: ending the job this test started.
+    unsafe { libc::kill(job as libc::pid_t, libc::SIGKILL) };
+}
+
+/// A Claude Code command waiting at a prompt on `/dev/tty` is taken over on
+/// that terminal: the detachment hands over the terminal (then the pipes),
+/// its tail ends with the prompt, the agent's call is released with 119 and
+/// the block, and the answer typed into the handed-over terminal lets the
+/// command finish, its exit reported by the keeper it was left with.
+#[test]
+fn test_a_dev_tty_prompt_is_taken_over_on_the_controlling_terminal() {
+    let mut log = TestLog::new("relay_claude_tty_takeover");
+    let mut tree = ProcessTree::new("relay_claude_tty_takeover");
+    let recorder = Recorder::new();
+    let output = tempfile::NamedTempFile::new().expect("output file");
+    let script = "echo starting; printf 'remote password: ' >/dev/tty; \
+                  IFS= read -r secret </dev/tty; echo \"got $secret\"; exit 5";
+    let before = recorder.server.registered();
+    let (mut child, _stdin) = claude_bash_tool(&recorder, &mut tree, script, &output, true, &log);
+    let command_pid = recorder.wait_for_command(&before, &log);
+    assert!(
+        poll_until(Duration::from_secs(10), || {
+            std::fs::read_to_string(output.path()).unwrap_or_default().contains("starting")
+        }),
+        "{log}"
+    );
+    // The prompt follows the first line at once; give it time to be read.
+    std::thread::sleep(Duration::from_millis(300));
+    let block = "[AH-ANTI-HALT] Command detached - still running, not a failure\n";
+    let detachment = recorder
+        .server
+        .take_over(command_pid, keep_io(block))
+        .unwrap_or_else(|error| panic!("the takeover completes: {error}: {log}"));
+    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
+    let agent = std::fs::read_to_string(output.path()).unwrap_or_default();
+    let tail = String::from_utf8_lossy(&detachment.tail).into_owned();
+    log.line(format!(
+        "io {:?}, tail {tail:?}, relay {status:?}, agent's file {agent:?}",
+        detachment.io
+    ));
+    assert_eq!(status.and_then(|status| status.code()), Some(119), "{log}");
+    assert!(agent.contains("[AH-ANTI-HALT]"), "{log}");
+    assert!(
+        !agent.contains("remote password"),
+        "what the command writes to /dev/tty never reaches the agent's file: {log}"
+    );
+    assert!(
+        matches!(
+            detachment.io,
+            DetachedIo::ControllingTerminal {
+                stdin: true,
+                outputs: 1,
+                ..
+            }
+        ),
+        "the terminal is handed over with the pipes: {log}"
+    );
+    assert!(
+        tail.trim_end().ends_with("remote password:"),
+        "the tail ends with the prompt the command waits at: {log}"
+    );
+    assert!(
+        tail.contains("starting\r\n"),
+        "after the script's own output: {log}"
+    );
+    let mut fds = detachment.fds.into_iter();
+    let terminal = fds.next().expect("the terminal's master");
+    let _stdin = fds.next().expect("the command's stdin");
+    let stdout = fds.next().expect("the command's output");
+    // SAFETY: typing the answer into the command's terminal.
+    let typed = unsafe { libc::write(terminal.as_raw_fd(), b"hunter2\r".as_ptr().cast(), 8) };
+    assert_eq!(typed, 8, "{log}");
+    let answered = read_until(&stdout, "got hunter2");
+    log.line(format!("after the answer: {answered:?}"));
+    assert!(answered.contains("got hunter2"), "{log}");
+    let mut exits = Vec::new();
+    assert!(
+        poll_until(Duration::from_secs(10), || {
+            exits.extend(recorder.server.take_exits());
+            exits.iter().any(|exit| exit.command_pid == command_pid)
+        }),
+        "the keeper reports the kept command's exit: {log}"
+    );
+    let exit = exits.iter().find(|exit| exit.command_pid == command_pid).expect("exit");
+    assert!(
+        libc::WIFEXITED(exit.wait_status) && libc::WEXITSTATUS(exit.wait_status) == 5,
+        "the command's own exit status, {:#x}: {log}",
+        exit.wait_status
+    );
+}
+
+/// Claude Code's timeout or abort kill `SIGTERM`s every process it finds by
+/// parent links: relay, keeper, session holder and command. The command dies
+/// of that `SIGTERM` and the relay reports exactly that, because the holder
+/// blocks every catchable signal: a holder that died of it would hang up the
+/// command's group and leave the keeper to `SIGKILL` it, which the relay
+/// would then report instead.
+#[test]
+fn test_a_tree_kill_reaches_a_claude_code_command_through_its_holder() {
+    let mut log = TestLog::new("relay_claude_tree_kill");
+    let mut tree = ProcessTree::new("relay_claude_tree_kill");
+    let recorder = Recorder::new();
+    let output = tempfile::NamedTempFile::new().expect("output file");
+    let before = recorder.server.registered();
+    let (mut child, _stdin) =
+        claude_bash_tool(&recorder, &mut tree, "exec sleep 30", &output, true, &log);
+    let command_pid = recorder.wait_for_command(&before, &log);
+    let holder = parent_of(command_pid).expect("the command's parent");
+    let keeper = parent_of(holder).expect("the holder's parent");
+    log.line(format!(
+        "relay {}, keeper {keeper}, holder {holder}, command {command_pid}",
+        child.id()
+    ));
+    assert_eq!(session(command_pid), holder as libc::pid_t, "{log}");
+    for pid in [holder, keeper, child.id(), command_pid] {
+        // SAFETY: signalling processes this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
+    log.line(format!("relay {status:?}"));
+    assert_eq!(
+        status.and_then(|status| status.signal()),
+        Some(libc::SIGTERM),
+        "the relay reports the command's own SIGTERM death: {log}"
+    );
+}
+
+/// A descriptor the agent left inheritable (a `make` jobserver, systemd's
+/// `LISTEN_FDS`) reaches a Claude Code command through its session holder, as
+/// it reaches a command started without one.
+#[test]
+fn test_an_inheritable_descriptor_reaches_a_claude_code_command() {
+    let mut log = TestLog::new("relay_claude_inherited_fd");
+    let mut tree = ProcessTree::new("relay_claude_inherited_fd");
+    let recorder = Recorder::new();
+    let output = tempfile::NamedTempFile::new().expect("output file");
+    let (read, write) = pipe();
+    let write_fd = write.as_raw_fd();
+    let file = output.reopen().expect("reopen the output file");
+    let mut command = relayed(
+        Some(&recorder.socket),
+        "/bin/sh",
+        &["sh", "-c", "echo jobserver-token >&9"],
+        &log,
+    );
+    command
+        .env("AI_AGENT", CLAUDE_CODE_TAG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(file.try_clone().expect("dup")))
+        .stderr(Stdio::from(file));
+    // SAFETY: placing the pipe's write end at descriptor 9, inheritable, in
+    // the forked child before exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(write_fd, 9) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = spawn_detached(&mut tree, &mut command);
+    drop(write);
+    let status = wait_with_timeout(&mut child, Duration::from_secs(20));
+    let got = read_until(&read, "jobserver-token");
+    log.line(format!(
+        "{status:?}; descriptor 9 carried {got:?}; agent's file {:?}",
+        std::fs::read_to_string(output.path()).unwrap_or_default()
+    ));
+    assert_eq!(status.and_then(|status| status.code()), Some(0), "{log}");
+    assert!(got.contains("jobserver-token"), "{log}");
+}
+
+/// A job a Claude Code command leaves behind that is still reading its
+/// `/dev/tty` when the command exits does not wait for good: the keeper
+/// closes the terminal at the command's exit, so the read fails, as it did
+/// before the command had a terminal.
+#[test]
+fn test_a_leftover_reading_dev_tty_after_the_command_exits_fails() {
+    let mut log = TestLog::new("relay_claude_leftover_tty");
+    let mut tree = ProcessTree::new("relay_claude_leftover_tty");
+    let recorder = Recorder::new();
+    let output = tempfile::NamedTempFile::new().expect("output file");
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let marker = dir.path().join("marker");
+    let opened = dir.path().join("opened");
+    // The command exits only once its leftover holds the terminal open (an
+    // open after the session lost its leader fails at once, which is not the
+    // case under test); the leftover then reads it after the exit. The
+    // leftover keeps the command's output open, so the keeper is still
+    // relaying (draining) while it reads: only the close at the command's exit
+    // ends the read, not the end of relaying.
+    let script = format!(
+        "( if ! true 3</dev/tty 2>/dev/null; then echo open-failed > '{m}'; exit 0; fi; \
+           exec 3</dev/tty; : > '{o}'; sleep 0.5; \
+           if IFS= read -r line <&3; then echo read-ok; else echo read-failed; fi > '{m}' ) & \
+         while [ ! -e '{o}' ] && [ ! -e '{m}' ]; do sleep 0.05; done; exit 0",
+        m = marker.display(),
+        o = opened.display()
+    );
+    let (mut child, stdin) = claude_bash_tool(&recorder, &mut tree, &script, &output, true, &log);
+    drop(stdin);
+    let status = wait_with_timeout(&mut child, Duration::from_secs(20));
+    log.line(format!("{status:?}"));
+    assert_eq!(status.and_then(|status| status.code()), Some(0), "{log}");
+    let ended = poll_until(Duration::from_secs(10), || {
+        std::fs::read_to_string(&marker).is_ok_and(|text| !text.is_empty())
+    });
+    let text = std::fs::read_to_string(&marker).unwrap_or_default();
+    log.line(format!("the leftover reported {text:?}"));
+    assert!(ended, "the leftover's read of /dev/tty ended: {log}");
+    assert_eq!(text.trim(), "read-failed", "{log}");
 }

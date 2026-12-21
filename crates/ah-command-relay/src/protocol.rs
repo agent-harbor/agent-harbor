@@ -24,7 +24,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// The protocol version a keeper announces in [`KeeperMessage::Hello`].
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2: `Started` names the command's session holder, and a keeper can hand
+/// over a controlling terminal with pipes (`DetachedIo::ControllingTerminal`).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The largest frame either side accepts (a rendered `[AH-ANTI-HALT]` block
 /// is a few kilobytes; the output tail at most [`OUTPUT_TAIL_BYTES`]).
@@ -55,12 +58,18 @@ pub enum KeeperMessage {
     /// The real command runs: the recorder can take it over by its pid (the
     /// pid the live monitor names it by).
     Started {
-        /// The keeper's pid (the command's parent).
+        /// The keeper's pid (the command's parent, or its session holder's).
         keeper_pid: u32,
-        /// The command's pid: its process group and session id too.
+        /// The command's pid: its process group id too, and its session id
+        /// unless it has a session holder.
         command_pid: u32,
         /// Whether the command runs on a pseudo-terminal the keeper owns.
         terminal: bool,
+        /// The command's session holder (its parent, the keeper's child, the
+        /// leader of its session), when the keeper gave it a controlling
+        /// terminal ([`crate::session_holder`]).
+        #[serde(default)]
+        session_holder: Option<u32>,
     },
     /// The keeper stopped relaying and hands the command's I/O over (the
     /// frame carries [`DetachedIo::fd_count`] descriptors). Nothing has
@@ -140,6 +149,22 @@ pub enum DetachedIo {
         /// error when relayed apart from it).
         outputs: u8,
     },
+    /// The master of the pseudo-terminal that is the command's controlling
+    /// terminal only (a Claude Code command; `specs/Agent-Anti-Halting.md`
+    /// AAH-AREQ9), then the command's pipes as for [`Self::Pipes`]. The
+    /// detachment's tail is terminal output: the pipes' newlines are written
+    /// into it as a terminal writes them.
+    ControllingTerminal {
+        /// The terminal's columns.
+        cols: u16,
+        /// The terminal's rows.
+        rows: u16,
+        /// Whether a write end of the command's standard input follows the
+        /// master.
+        stdin: bool,
+        /// How many output read ends follow.
+        outputs: u8,
+    },
 }
 
 impl DetachedIo {
@@ -149,6 +174,9 @@ impl DetachedIo {
         match self {
             Self::Terminal { .. } => 1,
             Self::Pipes { stdin, outputs } => usize::from(*stdin) + usize::from(*outputs),
+            Self::ControllingTerminal { stdin, outputs, .. } => {
+                1 + usize::from(*stdin) + usize::from(*outputs)
+            }
         }
     }
 }

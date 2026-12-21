@@ -529,12 +529,38 @@ fn handle(
             keeper_pid,
             command_pid,
             terminal,
+            session_holder,
         } => {
             reader.discard_fds();
             let relay = *lock(&link.relay_pid);
+            // The command is the keeper's child, or the child of its session
+            // holder, which is the keeper's child (a command with a
+            // controlling terminal, `crate::session_holder`).
+            let command_parent = match session_holder {
+                Some(holder) if parent_of(holder) == Some(keeper_pid) => Some(holder),
+                Some(_) => None,
+                None => Some(keeper_pid),
+            };
+            // The start time is read before the parent check: a pid whose
+            // parent is still the keeper (or its unreaped holder, which forks
+            // no other child) after the read was not reused before it.
+            let start = ah_proc_contain::walk::start_time(command_pid as i32).unwrap_or(0);
             let verified = relay.is_some()
                 && parent_of(keeper_pid) == relay
-                && parent_of(command_pid) == Some(keeper_pid);
+                && command_parent.is_some()
+                && parent_of(command_pid) == command_parent;
+            if !verified && command_parent.is_some() && parent_of(command_pid).is_none() {
+                // A command that ended before its registration was read (its
+                // holder reaps it at once): there is nothing to take over.
+                debug!(
+                    component = "ah-command-relay",
+                    operation = "takeover_server",
+                    keeper_pid,
+                    command_pid,
+                    "a relayed command ended before it was registered"
+                );
+                return false;
+            }
             if !verified {
                 warn!(
                     component = "ah-command-relay",
@@ -545,9 +571,8 @@ fn handle(
                 );
                 return false;
             }
-            // Pinned here, while the command is still its keeper's child and
-            // its pid cannot have been reused.
-            let start = ah_proc_contain::walk::start_time(command_pid as i32).unwrap_or(0);
+            // Pinned above, while the command was its keeper's (or its
+            // unreaped holder's) child.
             *lock(&link.started) = Some((keeper_pid, command_pid, start));
             lock(&shared.commands).insert(command_pid, Arc::clone(link));
             debug!(
@@ -556,6 +581,7 @@ fn handle(
                 keeper_pid,
                 command_pid,
                 terminal,
+                ?session_holder,
                 "a relayed command started"
             );
             true
@@ -883,6 +909,7 @@ mod tests {
                 keeper_pid: me,
                 command_pid: 1,
                 terminal: false,
+                session_holder: None,
             },
             &[],
         )

@@ -1,0 +1,145 @@
+#+TITLE: Claude Code Controlling Terminal Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @anti-halting-mgr
+  :landing_branch: cc-devtty
+  :current_milestone: CCT1
+  :last_updated: 2026-12-21
+  :next_steps: CCT1's tests and the real ssh run are green on gpu-server-002 (2026-12-21); the real sudo run needs a Linux host whose sudo prompts (manager to decide), then CCT1 lands; then CCT2 (macOS) on m3 in a new workspace ~/ah/cc-devtty-mac (manager's answer to q-20261219T074006-b20198).
+  :executive_summary: A command Claude Code's Bash tool runs gets a pseudo-terminal the recorder owns as its controlling terminal only, so a sudo, ssh, git credential or gpg prompt on /dev/tty waits there and is taken over with ASK THE USER, instead of failing at once. Its standard streams are unchanged, and its leftover jobs are not hung up.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make AAH-AREQ5's hand-over reachable under Claude Code (issue #723), as the operator expected on 2026-12-10 (AAH-AREQ9).
+  :related_specs: [[file:../specs/Agent-Anti-Halting.md][Agent Anti-Halting]] (AAH-AREQ9, AAH-AREQ5, AAH-AREQ2; § "The transport: ah-command-relay" → "A controlling terminal for a Claude Code command"), [[file:../specs/Command-Execution-Tracing.md][Command Execution Tracing]]
+  :END:
+
+  The operator's words (2026-12-10), asked whether Agent Harbor should change
+  the fact that Claude Code's Bash tool gives commands no terminal: "Hrm, but
+  our spec and implementation already describes how this should be handled. We
+  intercept the command execution through our shim. We launch the command
+  under our passthrough recorder and we deliver a notification to Claude Code
+  telling it that the command was interactive and it can interact with it
+  through a tmux-like interface (send-keys, etc). My expectation is that this
+  is already specified, implemented and tested actually".
+
+  The spec contradicted itself: its overview said every process runs under the
+  passthrough PTY recorder, while the relay's descriptor rule hands =/dev/null=
+  and pipes through as given, so under Claude Code a command had no
+  controlling terminal and =/dev/tty= could not be opened. AAH-AREQ9 records the
+  requirement; the overview now states the descriptor rule and its one
+  exception, written jointly with =ah-bg@anti-halting-mgr= (BG5 of
+  =2026-12-18-Agent-Backgrounding.milestones.org=, which registers commands
+  the agent backgrounds itself without changing their descriptors).
+
+  Found while designing: a command that leads a session with a controlling
+  terminal hangs up its own leftover jobs when it exits (measured on Linux
+  6.18: =sh -c 'sleep 5 & echo $!'= as a session leader with a controlling
+  pty leaves its =sleep= dead; without one, alive). Hence the session holder.
+
+* Campaign Executor Table
+
+| Milestone | Host             | Window                       | Workspace                     | Status      |
+|-----------+------------------+------------------------------+-------------------------------+-------------|
+| CCT1      | =gpu-server-002= | =cc-devtty@anti-halting-mgr= | =~/ah/cc-devtty/agent-harbor= | in_progress |
+| CCT2      | =m3= (over ssh)  | =cc-devtty@anti-halting-mgr= | =~/ah/cc-devtty-mac/agent-harbor= | planned |
+
+* Milestones
+
+** CCT1: On Linux, a Claude Code command's /dev/tty prompt waits on a recorder-owned terminal and is taken over
+   :PROPERTIES:
+   :status: in_progress
+   :complexity: large
+   :END:
+
+   Serves AAH-AREQ9, and through it AAH-AREQ5 under Claude Code. Linux only: the manager split the macOS half into CCT2 (2026-12-19, q-20261219T074006-b20198).
+
+*** Deliverables
+    - [X] D1 Spec: AAH-AREQ9; the overview of "Interactive Process Background Management" states the descriptor rule and its one exception instead of "all processes are launched under our passthrough PTY recorder"; § "A controlling terminal for a Claude Code command"; the harness contract's point 3, the block's ASK THE USER condition and the =no_terminal= refusal follow.
+    - [X] D2 =crates/ah-command-relay=: the relay decides (Claude Code tool-shell tag, no standard stream a terminal, no controlling terminal); the keeper opens the pseudo-terminal, forks the session holder, which takes it as its controlling terminal and forks the command into a foreground group of its own; the holder reports the command's wait status over a pipe and hands the foreground back before it exits; the keeper reads the master into its tail. Linux (macOS: CCT2).
+    - [X] D3 Protocol: =Started { session_holder }=, =DetachedIo::ControllingTerminal { cols, rows, stdin, outputs }= (master first, then the pipes), =PROTOCOL_VERSION= bumped; the takeover server accepts a command whose parent is a holder that is the keeper's child.
+    - [X] D4 Recorder: =TerminalSession= over a controlling terminal and pipes (keys to the terminal, one screen for both, standard input held open); =relay_takeover= builds it and marks the block =on_pseudo_terminal=.
+    - [ ] D5 Real Claude Code, recorded by =ah= with a scratch =AH_HOME=, on Linux: =sudo -k; sudo true= and an =ssh= host-key prompt each reach the =[AH-ANTI-HALT]= block with ASK THE USER; =pty-snapshot= shows the prompt. Script =scripts/real-agent-claude-dev-tty.py=, evidence under =docs/evidence/cct1-real-claude-dev-tty/=. Seen 2026-12-21 on gpu-server-002: =ssh= and its negative control; =sudo= not yet (that host's =sudo= asks this user for no password, so it never prompts).
+    - [ ] D6 AAH-AREQ9's "Observed" line filled from D5; #723 closed with the landing sha.
+
+*** Verification
+    Test-first: each test is shown failing on =origin/agents= (4e792f5b6a) before its deliverable, then passing, except the two guards (marked), which hold on the old code by construction (it gives no controlling terminal) and are shown failing under their falsifying mutation instead.
+    - test_name: test_a_claude_code_command_can_open_dev_tty
+      file: crates/ah-command-relay/tests/relay.rs
+      description: A command run under the relay with Claude Code's tool-shell tag, stdout and stderr on one regular file and stdin a pipe, in a session of its own, opens /dev/tty, and its session's controlling terminal is the keeper's pseudo-terminal, whose foreground group is the command's group.
+      status: passing
+      negative_control: The same command without the tag cannot open /dev/tty (ENXIO), as before.
+      falsifying_mutation: Skipping TIOCSCTTY in the session holder makes the open fail with ENXIO.
+    - test_name: test_a_controlling_terminal_leaves_the_standard_streams_byte_identical
+      file: crates/ah-command-relay/tests/relay.rs
+      description: (Guard.) For a command that never opens /dev/tty, the bytes in the agent's output file, and isatty and the descriptor type of fds 0/1/2 seen by the command, are identical with the tag and without.
+      status: passing
+      vacuity_guard: The command's output names each descriptor's type and isatty result, so equal outputs compare real observations.
+      falsifying_mutation: Putting the pseudo-terminal on fd 0 changes the command's reported stdin type and isatty.
+    - test_name: test_a_claude_code_command_s_leftover_jobs_survive_its_exit
+      file: crates/ah-command-relay/tests/relay.rs
+      description: (Guard.) sh -c 'sleep 30 & echo $!' run with the tag exits at once with exit 0, and the sleep it left is still alive afterwards.
+      status: passing
+      falsifying_mutation: Making the command its own session leader (no holder) kills the sleep with SIGHUP when the shell exits.
+    - test_name: test_a_dev_tty_prompt_is_taken_over_on_the_controlling_terminal
+      file: crates/ah-command-relay/tests/relay.rs
+      description: A tagged command printing a prompt to /dev/tty and reading the answer there is taken over; the detachment is ControllingTerminal, its tail ends with the prompt, the relay exits 119 with the block in the output file, and the answer written to the handed-over master lets the command finish with its own exit status reported by the kept keeper.
+      status: passing
+      falsifying_mutation: Handing over only the pipes (DetachedIo::Pipes) leaves the prompt unanswerable and the command never exits.
+    - test_name: test_a_tree_kill_reaches_a_claude_code_command_through_its_holder
+      file: crates/ah-command-relay/tests/relay.rs
+      description: SIGTERM to relay, keeper, session holder and command (Claude Code's tree kill) ends the command by that SIGTERM, and the relay reports SIGTERM, not SIGKILL (found by the adversarial review).
+      status: passing
+      falsifying_mutation: Leaving the holder's signals unblocked lets it die first; the keeper then kills the group and the relay reports SIGKILL.
+    - test_name: test_an_inheritable_descriptor_reaches_a_claude_code_command
+      file: crates/ah-command-relay/tests/relay.rs
+      description: A descriptor the agent left inheritable (fd 9, a jobserver-like pipe) reaches the command through its holder (found by the adversarial review).
+      status: passing
+      falsifying_mutation: Closing every inherited descriptor in the holder, close-on-exec or not, leaves fd 9 closed for the command.
+    - test_name: test_a_leftover_reading_dev_tty_after_the_command_exits_fails
+      file: crates/ah-command-relay/tests/relay.rs
+      description: A leftover job that opened /dev/tty before the command exited gets an error from its read after the exit, instead of waiting for good on Linux (found by the adversarial review).
+      status: passing
+      falsifying_mutation: Keeping the terminal open after the command's exit leaves the leftover's read blocked.
+    - test_name: test_a_takeover_releases_the_waiting_parent_with_the_block
+      file: crates/ah-command-relay/tests/relay.rs
+      description: (Existing, changed.) The Claude-Code-shaped takeover now asserts the new shape: the command leads its own process group in a session its holder leads, and the detachment is ControllingTerminal (terminal, then stdin and stdout).
+      status: passing
+    - test_name: test_a_controlling_terminal_takeover_offers_ask_user_and_reaches_the_prompt
+      file: crates/ah-agents/src/command_trace_bridge/relay_takeover.rs
+      description: The recorder side builds a TerminalSession that is a terminal, whose snapshot's last line is the /dev/tty prompt, whose send_keys answer it, and whose block offers ASK THE USER.
+      status: passing
+      falsifying_mutation: Building the session from the pipes alone (from_pipes) makes is_terminal false and drops ASK THE USER from the block.
+    - test_name: python3 scripts/real-agent-claude-dev-tty.py
+      file: scripts/real-agent-claude-dev-tty.py
+      description: Real Claude Code (the dev shell's pin) under ah agent record with a scratch AH_HOME: sudo -k; sudo true and an ssh host-key prompt each return the [AH-ANTI-HALT] block with ASK THE USER, and pty-snapshot shows the prompt. Run on Linux.
+      status: pending
+      negative_control: With [anti_halting.interactive_background] enabled = false the same sudo fails at once with "a terminal is required".
+
+** CCT2: On macOS, a Claude Code command's /dev/tty prompt waits on a recorder-owned terminal and is taken over
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CCT1
+   :complexity: medium
+   :END:
+
+   Serves AAH-AREQ9 on macOS. Host m3, over ssh from the cc-devtty session, in a new workspace =~/ah/cc-devtty-mac= (=repro branch= from =~/ah/dev=, hooks ensured, =oq= included); every heavy step under =~/dotfiles/bin/heavy-slot=. If the sudo scenario needs the operator's password at the prompt, the run stops before that step and the manager arranges it.
+
+*** Deliverables
+    - [ ] D1 The CCT1 relay tests pass on macOS (=posix_openpt=, =TIOCSCTTY=, the BSD hang-up at the leader's exit), and any macOS-only difference is fixed in the code or stated in § "A controlling terminal for a Claude Code command".
+    - [ ] D2 Real Claude Code on m3 with a scratch =AH_HOME=: =sudo -k; sudo true= (macOS prompts =Password:=) and an =ssh= host-key prompt each reach the =[AH-ANTI-HALT]= block with ASK THE USER; =pty-snapshot= shows the prompt. Evidence under =docs/evidence/cct2-real-claude-dev-tty-macos/=.
+    - [ ] D3 AAH-AREQ9's "Observed" line names the macOS run.
+
+*** Verification
+    - test_name: just test-rust-package-focused ah-command-relay test_
+      description: CCT1's relay tests, every one of them, on macOS (m3): the eight tests CCT1 names in crates/ah-command-relay/tests/relay.rs, with the rest of that suite.
+      status: pending
+    - test_name: just test-rust-package-focused ah-agents controlling_terminal
+      description: On macOS (m3), CCT1's recorder-side test test_a_controlling_terminal_takeover_offers_ask_user_and_reaches_the_prompt (crates/ah-agents/src/command_trace_bridge/relay_takeover.rs).
+      status: pending
+    - test_name: python3 scripts/real-agent-claude-dev-tty.py
+      file: scripts/real-agent-claude-dev-tty.py
+      description: The CCT1 script on m3, both scenarios, and its --expect-no-takeover negative control.
+      status: pending

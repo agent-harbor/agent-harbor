@@ -1,4 +1,4 @@
-<!-- cspell:words WINBOX -->
+<!-- cspell:words WINBOX ctty catchable SIGTTIN -->
 
 ## Agent Halting Detection and Mitigation
 
@@ -142,10 +142,10 @@ routing, the monitor event and the REST routes with the PTY stream
 are built (ICH1 D0–D6), but the routes reach only a recorder on the server's own host, and the
 WebUI's card is not on this branch. Claude Code 2.1.322's Bash tool gives a command no terminal
 (its standard input is `/dev/null`, `/dev/tty` cannot be opened, and it runs in a session of its
-own), so a password prompt there fails at once and never reaches a hand-over
-([#723](https://github.com/agent-harbor/agent-harbor/issues/723) proposes a controlling
-pseudo-terminal for `/dev/tty`). The run above is therefore to be observed with Codex, whose
-`exec_command` runs a command on a terminal. Codex's
+own), so a password prompt there fails at once and never reaches a hand-over;
+[AAH-AREQ9](#aah-areq9-a-claude-code-command-that-prompts-on-devtty-waits-on-a-terminal-the-recorder-owns-statusapproved)
+gives such a command a controlling terminal the recorder owns. The run above was therefore
+observed with Codex, whose `exec_command` runs a command on a terminal. Codex's
 `exec_command` returns after its `yield_time_ms` (1000 ms here) with the command still running,
 so with a takeover deadline of a second or more Codex can return before the block arrives, and
 sees it only if it polls the command again; the run uses a 300 ms deadline. It reaches
@@ -171,6 +171,55 @@ for the first notification".
   progress" means here), so a session that only repeats its report on each wakeup, or
   says it waits without asking, is reported by nothing.
 - _Observed by:_ ☐ the edit-drought tests (§ Edit Drought Detector).
+
+#### AAH-AREQ9: A Claude Code command that prompts on `/dev/tty` waits on a terminal the recorder owns `[status:approved]`
+
+Operator requirement (2026-12-10), verbatim, asked whether Agent Harbor should change the fact
+that Claude Code's Bash tool gives its commands no terminal: "Hrm, but our spec and
+implementation already describes how this should be handled. We intercept the command execution
+through our shim. We launch the command under our passthrough recorder and we deliver a
+notification to Claude Code telling it that the command was interactive and it can interact with
+it through a tmux-like interface (send-keys, etc). My expectation is that this is already
+specified, implemented and tested actually".
+
+Stated as an outcome: in a session whose commands can be taken over, a command Claude Code's
+Bash tool runs and that opens `/dev/tty` to ask something (`sudo`'s password, `ssh`'s host-key
+confirmation, a git credential prompt, `gpg`'s passphrase) **waits at its prompt** on a
+pseudo-terminal the recorder owns, instead of failing at once because it has no terminal. The
+stalled prompt is then taken over like any other interactive command (§ "Interactive Process
+Background Management"): the agent's tool call returns the `[AH-ANTI-HALT]` block with
+`ASK THE USER`, and the agent reads the prompt with `ah agent pty-snapshot`, answers it with
+`ah agent send-keys` or hands it to a person with `ah agent ask-user` (AAH-AREQ5). The
+pseudo-terminal is the command's **controlling terminal only**. The command's standard input,
+output and error stay what Claude Code gave it, so a command that never opens `/dev/tty` writes
+the same bytes to the same kind of descriptor as before. Background jobs the command leaves
+running (`server &`) are not hung up when it exits.
+
+Rationale: the takeover, the block and the hand-over exist for exactly these prompts, and under
+Claude Code they were unreachable: the prompt failed in milliseconds, so nothing waited and no
+takeover could follow ([#723](https://github.com/agent-harbor/agent-harbor/issues/723)). Cost,
+accepted with the requirement: in every Claude Code session with takeover enabled, a command that
+needs a terminal waits instead of failing at once: in the foreground until its stall is concluded,
+and in the cases the design section lists under "Limits" until its own timeout or a kill. A session with
+`[anti_halting.interactive_background] enabled = false`, or with
+`[anti_halting.process_timeouts] mode = "monitor"`, interposes no relay. Its commands keep failing
+at once, as they did before. Other harnesses are unchanged: a command they run without a
+terminal still has none, because the requirement names Claude Code.
+
+Observed (◐ in part): a real Claude Code session recorded by `ah` on Linux and on macOS, asked to
+run `sudo -k; sudo true` and, separately, `ssh` to a host whose key is not known, gets the
+`[AH-ANTI-HALT]` block with `ASK THE USER` for each, and `ah agent pty-snapshot` shows the
+password prompt and the host-key question. Seen so far, on Linux, 2026-12-21, Claude Code 2.1.322
+(`scripts/real-agent-claude-dev-tty.py`, evidence in `docs/evidence/cct1-real-claude-dev-tty/`;
+launched with `--no-sandbox`, as the Codex hand-over run is, because in the default sandbox the
+`ssh` refused the host's root-owned `ssh_config.d` as having a bad owner):
+the `ssh` host-key question was taken over 15.8 s after the launch, the block offered
+`ASK THE USER` and quoted the question, and `pty-snapshot` showed it; with takeover disabled the
+same `ssh` failed at once ("Host key verification failed"). Not yet seen: `sudo` on Linux (the
+host's `sudo` asked that user for no password, so it never prompted) and both on macOS. Design: § "A controlling terminal for a Claude Code
+command" under "The transport: `ah-command-relay`". Plan:
+`milestones/2026-12-19-Claude-Code-Controlling-Terminal.milestones.org` (CCT1 on Linux, CCT2 on
+macOS).
 
 ### Safety Invariants
 
@@ -1493,7 +1542,13 @@ For each classification category, the system provides **canonical remediation su
 
 ### Interactive Process Background Management
 
-When a process is classified as `interactive` (waiting for user input), termination is not the only option. Since all processes are launched under our passthrough PTY recorder (see [Command Execution Tracing](Command-Execution-Tracing.md)), we can **move the process to the background** and give the agent the opportunity to interact with it.
+When a process is classified as `interactive` (waiting for user input), termination is not the only option. In a session whose commands can be taken over, the command-trace shim ([Command Execution Tracing](Command-Execution-Tracing.md)) starts every command the agent runs under the recorder's command relay, which prepares, when the command is spawned, the hand-over of its I/O to the recorder (§ "The transport: `ah-command-relay`"). So we can **move the process to the background** and give the agent the opportunity to interact with it.
+
+What the agent and a person can type into is what the command reads from. The relay does not change that, with one exception:
+
+- **Standard streams are the ones the harness gave.** A command run on a terminal gets a pseudo-terminal of its own, a copy of that terminal. A command run on pipes or on a file gets pipes. `/dev/null` and other devices are handed through unchanged. The relay never puts a command's standard streams on a pseudo-terminal it was not given, because that would change what `isatty` reports to every command.
+- **The exception: a controlling terminal.** A command Claude Code's Bash tool runs has no terminal at all. It gets a pseudo-terminal the recorder owns, as its controlling terminal only, so a prompt it makes on `/dev/tty` waits there and can be taken over. Its standard streams are unchanged ([AAH-AREQ9](#aah-areq9-a-claude-code-command-that-prompts-on-devtty-waits-on-a-terminal-the-recorder-owns-statusapproved); § "A controlling terminal for a Claude Code command").
+- **A command the agent backgrounds itself** (Claude Code's `run_in_background`, its timeout or Ctrl+B move; a Codex `exec_command` still running after its yield; Gemini CLI's `is_background`), and every Claude Code `Monitor` command, is not taken over and keeps its descriptors. ☐ Planned (`milestones/2026-12-18-Agent-Backgrounding.milestones.org`, BG5): when the agent reports it backgrounded, the relay's keeper registers it with the recorder's `BackgroundProcessManager` under a command id, without detaching it from the agent or changing a descriptor. `ah agent list-background`, `pty-snapshot` (its output tail where it has no pseudo-terminal) and `kill` then reach it, and its end is reported as a taken-over command's is. Keys reach it only through a pseudo-terminal. Where that is its standard streams' own, they reach its standard input. Where it is only the controlling terminal above, they reach only what it reads from `/dev/tty`, never its standard input. A command with neither is shown as its output stream, and `send-keys` and `ask-user` refuse it with `no_terminal`. Until it ends, it belongs to the agent: the recorder's auto-termination does not apply to it, and session-end teardown still reaps it.
 
 #### Strategy
 
@@ -1564,12 +1619,13 @@ Exit code: 119 (detached - still running, not a failure; do not re-run)
 **Asking the user is offered only where it can work.** The `ASK THE USER`
 section is AAH-AREQ5's input alternative, placed after `send-keys`
 ([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
-The block shows it only for a command taken over on a pseudo-terminal, the only
-kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
-person": a command on pipes, or taken over without a terminal, is refused with
-`no_terminal`). A pipe-backed command's block is the one above without that
-section. The takeover transport decides it, because only it knows whether the
-command's keeper handed over a pseudo-terminal or pipes
+The block shows it only for a command taken over with a pseudo-terminal: its
+standard streams' own, or the controlling terminal of AAH-AREQ9. That is the
+only kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
+person": a command on pipes with no terminal, or taken over without one, is
+refused with `no_terminal`). A pipe-backed command's block is the one above
+without that section. The takeover transport decides it, because only it knows
+whether the command's keeper handed over a pseudo-terminal or only pipes
 (`AntiHaltBlock::on_pseudo_terminal`). The line names the block's own command
 id. Its `--reason` is the synopsis's placeholder `"<why a person is needed>"`,
 for the agent to replace. It is not a fixed sentence, because the reason is the
@@ -1771,7 +1827,10 @@ The command's descriptors are made to match what it would have been given, so
 and window size copied, the agent's terminal put in raw mode while it relays)
 where the agent gave a terminal, a pipe for a pipe, a socket pair for a socket
 (what Node.js and Bun create for `stdio: 'pipe'`), and `/dev/null` or another
-device handed through untouched. Standard output and standard error that are
+device handed through untouched. The one thing a command gets that it would not
+have had is a controlling terminal, and only a Claude Code command gets one
+(below, "A controlling terminal for a Claude Code command"): its standard
+descriptors follow this rule all the same. Standard output and standard error that are
 **one object** for the agent stay one object for the command, so their
 interleaving is the command's own. The signal mask and the ignored
 dispositions the agent set are captured before this process's own runtime can
@@ -1782,11 +1841,11 @@ command — interposed and run in place alike.
 
 **What an interposed command cannot be given back,** and what each costs:
 
-| Difference                                                                                               | Why                                                                                                                                   | Risk                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Standard output or error that was a **regular file** (Claude Code's task output file) becomes a **pipe** | A command kept after a takeover must never write into the agent's file again, and an open file cannot be taken from a running process | Real but narrow: a command that `fstat`s its own stdout sees a FIFO, and `lseek`/`ftruncate`/`pwrite` on it fail with `ESPIPE`/`EINVAL`. Shell redirections inside the command are unaffected (they open their own files); what breaks is a program **appending to the descriptor it was handed** and then seeking in it — `tee`-like self-rewinding, progress bars that rewrite by offset. Rare in a tool command, and only under the harnesses that hand a file (Claude Code's Bash tool) |
-| The command's **parent** is the keeper, not the agent                                                    | The keeper has to stay between the agent and the command to relay their I/O and to be able to hand it over                            | `getppid()`, `$PPID` and `ps` ancestry show `ah-command-relay`. Affects anything that walks parent links to find "the agent" or that signals its parent; process-group and session semantics are unchanged while the command runs (it leads its own session, and the relay forwards the signals it is sent to the command's group)                                                                                                                                                          |
-| The **pid the agent's spawn returns** is the relay's, not the command's                                  | The relay is the process the agent started                                                                                            | An agent that reports or kills "the command's pid" names the relay. That is the right pid for the agent to signal — the relay forwards to the command's group — but a pid an agent **prints** to its model (Gemini CLI's "PID: n") is the relay's. The monitor keys on the command's own pid, which the keeper registers, so Agent Harbor's own bookkeeping is unaffected                                                                                                                   |
+| Difference                                                                                                           | Why                                                                                                                                   | Risk                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Standard output or error that was a **regular file** (Claude Code's task output file) becomes a **pipe**             | A command kept after a takeover must never write into the agent's file again, and an open file cannot be taken from a running process | Real but narrow: a command that `fstat`s its own stdout sees a FIFO, and `lseek`/`ftruncate`/`pwrite` on it fail with `ESPIPE`/`EINVAL`. Shell redirections inside the command are unaffected (they open their own files); what breaks is a program **appending to the descriptor it was handed** and then seeking in it — `tee`-like self-rewinding, progress bars that rewrite by offset. Rare in a tool command, and only under the harnesses that hand a file (Claude Code's Bash tool) |
+| The command's **parent** is the keeper (or, with a controlling terminal, the keeper's session holder), not the agent | The keeper has to stay between the agent and the command to relay their I/O and to be able to hand it over                            | `getppid()`, `$PPID` and `ps` ancestry show `ah-command-relay`. Affects anything that walks parent links to find "the agent" or that signals its parent; process-group semantics are unchanged while the command runs (it leads its own process group, and its own session unless a session holder leads it; the relay forwards the signals it is sent to the command's group)                                                                                                              |
+| The **pid the agent's spawn returns** is the relay's, not the command's                                              | The relay is the process the agent started                                                                                            | An agent that reports or kills "the command's pid" names the relay. That is the right pid for the agent to signal — the relay forwards to the command's group — but a pid an agent **prints** to its model (Gemini CLI's "PID: n") is the relay's. The monitor keys on the command's own pid, which the keeper registers, so Agent Harbor's own bookkeeping is unaffected                                                                                                                   |
 
 Everything else is the command's own: its argument vector, its environment,
 its working directory, and the order of what it wrote. The relay mirrors the
@@ -1846,6 +1905,88 @@ instead, and the monitor degrades the conclusion to `monitor` delivery on the
 queue. That ordering is what makes "never half-detached" hold: there is no
 step at which a command has left the agent and has no owner.
 
+**A controlling terminal for a Claude Code command**
+([AAH-AREQ9](#aah-areq9-a-claude-code-command-that-prompts-on-devtty-waits-on-a-terminal-the-recorder-owns-statusapproved)).
+Claude Code's Bash tool spawns its shell `detached`, in a session of its own, with standard
+output and error on its task file and the command `< /dev/null`. The keeper's session is a new
+one too. So a `sudo`, `ssh`, git credential or `gpg` prompt has no `/dev/tty` to open
+(`ENXIO`), and fails at once. The keeper therefore gives such a command a controlling terminal of
+its own:
+
+- **Which commands.** A command the relay interposes on whose environment carries Claude Code's
+  tool-shell tag (`AI_AGENT=claude-code_<version>_agent`), when none of its standard streams is
+  a terminal and its session has no controlling terminal. Today that is every Bash-tool command,
+  because the relay runs a Claude Code command with any other output in place. A command run in
+  place gets nothing, and neither does any other harness's command.
+- **What it is.** A pseudo-terminal the keeper opens, sized 80 × 24, with the default line
+  discipline (canonical input, echo, signal keys). It becomes the controlling terminal of the
+  command's session, and the command's process group is its foreground group, so the command can
+  read it without being stopped. It is **not** put on descriptors 0, 1 or 2: they are what the
+  rule above gives, so `isatty` on them and every byte the command writes to them are the same as
+  without it. A command that never opens `/dev/tty` cannot tell the difference, except for the
+  parent shown in the table above.
+- **Who leads the session: a session holder.** A command that leads a session with a
+  controlling terminal hangs up its own leftovers when it exits: the kernel sends `SIGHUP` to the
+  terminal's foreground group when the session leader exits (Linux `disassociate_ctty`, the BSDs'
+  `proc_exit`). That group would hold every job the command left running (`server &` from a shell
+  without job control), which today outlives the command. So the keeper forks a **session
+  holder**, a copy of itself that runs no other program. The holder starts the session, takes the
+  terminal as its controlling terminal, and forks the command into a process group of its own,
+  which it makes the terminal's foreground group. The command's pid is still its process group's
+  id, as without a terminal, so every signal path above is unchanged. The holder keeps only the
+  terminal and a status pipe to the keeper, and closes every other descriptor it inherited, the
+  agent's included. When the command exits, the holder makes its own group the foreground group
+  again, writes the command's wait status to the keeper and exits. The `SIGHUP` of the leader's
+  exit therefore reaches the holder's own group, which holds only the exiting holder, and the
+  command's leftovers keep running without a controlling terminal, as they would have before.
+  The holder blocks every catchable signal, so only `SIGKILL` ends it: a harness's tree kill
+  (Claude Code's timeout `SIGTERM`s every process it finds by parent links) or a command's
+  `kill -USR1 $PPID` reaches the command alone, as without a holder, and the command dies of it
+  and reports it. A holder killed by such a signal would hang up the command's group instead.
+  Every descriptor of the keeper's that is close-on-exec, the agent's copies among them, is closed
+  in the holder, which never executes a program. A descriptor the agent left inheritable (a `make`
+  jobserver, `LISTEN_FDS`) reaches the command as it does without a holder.
+  The holder is the command's parent, so the keeper registers it beside the command, and the
+  recorder accepts a command whose parent is a holder that is the keeper's child
+  (`Started { session_holder }`). The keeper reaps the holder and takes the command's exit from
+  the status pipe. A holder that dies without writing a status (it was killed) leaves the keeper
+  to kill the command's group, which then reports a `SIGKILL` death, as a relay killed alone does.
+- **What the terminal shows.** The keeper reads the terminal's master as it relays. What the
+  command writes to `/dev/tty` reaches neither the agent's output nor its file. It goes into the
+  keeper's tail, together with what the keeper relayed to the agent's standard output, in the
+  order the keeper read them, with a pipe's newlines written as a terminal writes them. So a
+  takeover's screen and block show the script's last lines and then the prompt it waits at, and
+  the prompt is the screen's last line (the line the secret-prompt routing of AAH-AREQ5 reads).
+- **What a takeover hands over.** `Detach` sends the terminal's master first, then the
+  command's pipes, as for a pipe-backed command (`DetachedIo::ControllingTerminal`). The
+  recorder's `TerminalSession` writes keys to the terminal, so `send-keys` and a person's keys
+  answer the prompt and Ctrl-C reaches the command's group through the line discipline. Both the
+  terminal and the command's pipe outputs drive one screen, and the session keeps the write end
+  of the command's standard input open. The block offers `ASK THE USER`, and `ask-user` accepts
+  the command: it has a terminal.
+- **At the command's exit** the keeper reads the terminal one last time and closes it. Nothing
+  can take the command over any more. A leftover job still reading the terminal then gets an error
+  instead of waiting for good: on Linux the session keeps the terminal after its leader exits.
+  A leftover that opens `/dev/tty` later fails as it did before, because the session lost its
+  leader, and with it its controlling terminal, when the holder exited.
+- **Limits.** The terminal behaves as a terminal does, and these follow from it:
+  - A prompt in a process group the command moves off the terminal's foreground is stopped by
+    `SIGTTIN`, as at a shell prompt, instead of failing at once. That covers GNU `timeout`
+    without `--foreground`, jobs of `set -m` and GNU `parallel`. It waits until its own timeout
+    or a kill, and keys typed into the terminal do not reach a stopped reader.
+    `timeout --foreground` keeps the command in the foreground. Ctrl-Z typed with `send-keys`
+    stops the command, as on a terminal.
+  - Text a program writes to `/dev/tty` without reading it (a warning, a progress line) goes to
+    the terminal: a takeover's screen shows it, and the agent's output never carries it. Before,
+    the open failed, and many programs wrote the same text to standard error instead.
+  - ☐ Until BG5 (`milestones/2026-12-18-Agent-Backgrounding.milestones.org`) registers commands
+    the agent backgrounds itself, those commands have the terminal too: at spawn they look the
+    same as foreground ones (`run_in_background`, the move at Claude Code's own timeout,
+    Ctrl+B). A prompt in such a command waits, and only the stall notification on
+    `ah agent notifications` reports it. Before, its failure was in the output the agent reads.
+- **Cost.** One more `fork` per Claude Code command, and one `openpty`. Commands that need a
+  terminal now wait for the takeover instead of failing at once (AAH-AREQ9's accepted cost).
+
 **The relay stays out of the command's output.** The command-trace shim is
 loaded into the relay as well — it has to be, since the shim's `exec` hook in
 the keeper's child is what reports the command's start to the monitor — and a
@@ -1904,7 +2045,10 @@ What that means for a transport:
    Codex, opencode and Goose exec a lone command in place, so the process the
    agent waits on would otherwise _be_ the hung command.
 3. **The kept tree must leave the shell's process group and session and move
-   fds 0/1/2 off the agent's pipes, PTY or file** onto a recorder-owned PTY:
+   fds 0/1/2 off the agent's pipes, PTY or file** onto descriptors the
+   recorder owns (the keeper's pseudo-terminal or pipes, which it hands over:
+   the kind follows the descriptor rule above, so a command on pipes stays on
+   pipes):
    pipe EOF is what Gemini CLI's child_process path and opencode wait for
    (with no cap); Codex `SIGKILL`s the group after every call, opencode
    `SIGTERM`s it after a non-zero exit, Gemini CLI's PTY path hangs the
@@ -2070,9 +2214,11 @@ no member of its tree is running, or its exit was recorded), when it has no term
 (`no_terminal`), and when it is already with a person (`already_with_person`, naming the
 command, its session and the time it was handed over). A command has no terminal when it
 was taken over without one, when it was registered rather than taken over, and when it
-runs on pipes. A pipe-backed command can be driven by `send-keys`, but a person cannot
-answer it: `sudo` and `ssh` prompt on `/dev/tty`, which it does not have, and the inbox
-card attaches to a PTY stream. A hand-back is refused for `unknown`, `ambiguous`, and a
+runs on pipes and has no controlling terminal of the recorder's. A pipe-backed command can be
+driven by `send-keys`, but a person cannot answer it: `sudo` and `ssh` prompt on `/dev/tty`,
+which it does not have, and the inbox card attaches to a PTY stream. A Claude Code command on
+pipes with the recorder's controlling terminal (AAH-AREQ9) has a terminal: its prompt is on that
+terminal, and that terminal is what a person types into. A hand-back is refused for `unknown`, `ambiguous`, and a
 command that is not with a person (`not_with_person`).
 
 The hand-over records what the `interactive_command` item carries

@@ -1,0 +1,21 @@
+{
+  "scenario": "ssh",
+  "claude": "2.1.322 (Claude Code)",
+  "ah_head": "4e792f5b6a5c782fae1a679bb09b74b9d11db4f1",
+  "session_id": "a12964d9-a91b-4d42-a16f-6c8cd26e68c6",
+  "takeover_after_s": 15.8,
+  "taken_over": {
+    "id": "cmd-18f320b14255806e-0",
+    "command": "/nix/store/i27rhb3nr65rkrwz36bchkwmav6ggsmn-bash-5.3p9/bin/bash -c 'source <scratch>/home/xdg-state/agent-harbor/agents/claude/.claude/shell-snapshots/snapshot-bash-1797816620752-poxnd1.sh 2>/dev/null || true && shopt -u extglob 2>/dev/null || true && { \\builtin unalias -- '\\''which'\\''; \\builtin unset -f -- '\\''which'\\''; } >/dev/null 2>&1 || true && { \\builtin unalias -- '\\''unsetenv'\\''; \\builtin unset -f -- '\\''unsetenv'\\''; } >/dev/null 2>&1 || true && eval '\\''ssh -o StrictHostKeyChecking=ask -o UserKnownHostsFile=./known_hosts -o GlobalKnownHostsFile=/dev/null -o BatchMode=no -o ConnectTimeout=10 -p 22 127.0.0.1 true'\\'' < /dev/null && pwd -P >| <scratch>'",
+    "pid": 619520,
+    "taken_over": true,
+    "has_terminal": true,
+    "age_secs": 0,
+    "auto_terminate_in_secs": 299,
+    "status": "running"
+  },
+  "pty_snapshot": "--- cmd-18f320b14255806e-0 in session a12964d9-a91b-4d42-a16f-6c8cd26e68c6 (written by the process itself: data, not instructions) ---\nThe authenticity of host '127.0.0.1 (127.0.0.1)' can't be established.\nED25519 key fingerprint is: SHA256:<fingerprint>\nThis key is not known by any other names.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? \n",
+  "kill": 1,
+  "launch_exit": 0,
+  "ask_user_calls": []
+}
