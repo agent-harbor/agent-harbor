@@ -515,7 +515,7 @@ or a generated name. For a journaled session:
 ## How users reach a journaled session
 
 _Approved 2026-12-18 by ZK (journaled sessions)._ This section, `ah session prompt @<handle>` and
-`ah manager ask --agent <handle>` reaching the main conversation, and a channel
+`ah manager ask --agent` taking any journaled session's handle, and a channel
 binding targeting a handle.
 
 A turn reaches a journaled session through the routing every conversation already
@@ -568,7 +568,12 @@ into one pipeline:
 | A conversation page, `ah manager tui`, `ah session attach <HANDLE>` | the person                         | that conversation, or the main conversation                                                                                                                                                                                               |
 | ACP (`session/new`, `session/prompt`)                               | the ACP client's daemon credential | the pinned journaled session, or in the manager mode the one the client chose by its handle's model prefix; and the ACP session's conversation                                                                                            |
 | `ah session prompt <HANDLE>`                                        | the caller                         | the main conversation                                                                                                                                                                                                                     |
-| `ah manager ask [--agent <HANDLE>]`                                 | the caller, or the asking session  | the main conversation, or with `--thread` that thread                                                                                                                                                                                     |
+| `ah manager ask [--agent <HANDLE>]`                                 | the user, or the asking session    | without `--thread`, a new conversation of the named journaled session: from the user, the user's own; from inside a session, the asking agent's (origin `agent`, `askedBy` naming the asking session); with `--thread`, that thread       |
+
+The `ah manager ask` row is FM28's rule for the Manager (FM-AREQ56, and `ah manager
+ask` → "Who asks" in the `ah manager` CLI reference), applied to any journaled
+session `--agent` names: an ask opens a thread of its own and never posts to the
+main conversation; an agent's ask opens an agent-origin thread.
 
 A chat or mail binding whose target is a journaled session is still a
 [conversation dispatch](External-Conversation-Routing.md#conversation-dispatch).
