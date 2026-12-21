@@ -1387,8 +1387,8 @@ _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and
   never the distillation session. The recipient is the session serving the
   conversation when the distillation finishes, the one the turn router would give
   the conversation's next turn. When there is none, the server holds it and appends
-  it to the queue of the next session it starts for that conversation, at spawn,
-  as that session's first event; it is delivered once
+  it to the queue of the next session that serves that conversation as soon as
+  that session exists, possibly during its first turn; it is delivered once
   ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
   It is never appended to the queue of a session that has ended.
 - **Pointers only.** The verdict's lines are the distillation agent's output, so

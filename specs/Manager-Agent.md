@@ -3238,14 +3238,17 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
      - **No live serving session.** _Manager decision 2026-12-21, open to the operator's veto._ Otherwise, the last serving
        session has been let go, and a notice appended to an ended session's queue is
        never read. So the server holds the notice with the conversation, and appends
-       it to the queue of the next session it starts for that conversation right at
-       spawn, before that session's first turn, as its first notification. It is
-       never put in the kick-off prompt. A queue row waits for a registered session
+       it to the queue of the next session that serves the conversation as soon as
+       that session exists. The session is started with its kick-off, so the notice
+       may arrive during its first turn, like any notice. After holding a notice the
+       server looks again for a live serving session, so a session started just
+       before the notice was held still gets it at once. It is never put in the
+       kick-off prompt. A queue row waits for a registered session
        whose reader has not started yet, and a reader without `--since` starts at
        the beginning of its queue, so the channel needs nothing new for this.
      - **Once.** _Manager decision 2026-12-21, open to the operator's veto._ Each notice is appended once, live or held, and a
-       held notice is delivered once, to the first session started for the
-       conversation after it. Its `correlation_id` is
+       held notice is delivered once, to the first session that serves the
+       conversation after it was held. Its `correlation_id` is
        `distillation:<conversation>:<turn seq>`. Its commits reach every later
        session as commit deltas ([Commit deltas](#commit-deltas)).
      - **Nothing else.** `NO_DISTILLATION_NEEDED` publishes nothing. _Manager decision 2026-12-21, open to the operator's veto._ A verdict
