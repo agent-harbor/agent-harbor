@@ -350,6 +350,9 @@ members = [
   # ReproOS agent integration protocol, provider side: canonical records,
   # identities, grants and the integration-host client.
   "crates/ah-reproos-protocol",
+  # Signal 1 host-room probe (specs/Fleet-Capacity.md, FM8): the executor-side
+  # resource counters its heartbeats carry.
+  "crates/ah-resource-probe",
   # REST API and TUI
   "crates/ah-rest-api-contract",
   "crates/ah-rest-client",
@@ -752,6 +755,7 @@ ah-repo-providers = { path = "./crates/ah-repo-providers" }
 ah-repository-fetcher = { path = "./crates/ah-repository-fetcher" }
 ah-reprobuild-cache = { path = "./crates/ah-reprobuild-cache" }
 ah-reprobuild-materializer = { path = "./crates/ah-reprobuild-materializer" }
+ah-resource-probe = { path = "./crates/ah-resource-probe" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }

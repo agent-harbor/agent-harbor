@@ -4515,6 +4515,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-resource-probe"
+version = "0.6.29"
+dependencies = [
+ "ah-domain-types",
+ "fs2",
+ "sysinfo",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-rest-api-contract"
 version = "0.6.29"
 dependencies = [

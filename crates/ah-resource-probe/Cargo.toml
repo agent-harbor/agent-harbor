@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-resource-probe"
+description = "The executor-side resource probe: cumulative CPU, pressure, load, memory and data-root disk counters for Signal 1's host-room verdict"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Fleet-Capacity.md → Signal 1 and specs/Executor-Enrollment.md §6.7
+# (milestone FM8 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org):
+# the executor reports counters and does not judge them. This crate only
+# measures; the server's verdict lives in ah-fleet-balance.
+
+[dependencies]
+# The wire blocks the counters are reported in (ResourceUsage, ResourceCapacity).
+ah-domain-types = { workspace = true }
+# Free and total space of a data root's filesystem, on every OS.
+fs2 = { workspace = true }
+# Per-core CPU usage, memory and load averages, on every OS.
+sysinfo = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
