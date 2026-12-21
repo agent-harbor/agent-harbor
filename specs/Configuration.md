@@ -4442,6 +4442,10 @@ notified; one that fails later skips that one investigation, reported the
 same way. The full rules are in
 [Halt-Discovery.md § The operator's prompt file](Halt-Discovery.md#the-operators-prompt-file).
 
+Both floors, `on_silence`'s and this table's, read the spelling of
+`[anti_halting]` the merged read uses; when the configuration holds both
+spellings, the kebab table is ignored and reported (SEC-923).
+
 **The whole table is read from trusted scopes only.** It is not a set of
 individually floored keys: the `repo`, `repo-user` and un-enrolled
 workspace-file layers are dropped from this subsection before it is read, so a

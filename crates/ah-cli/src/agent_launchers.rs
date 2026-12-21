@@ -1454,6 +1454,7 @@ pub(crate) fn floored_proxy_silence_settings(
     let mut settings = crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
     crate::security_floor::floor_proxy_silence_on_silence(
         &resolved.clamped_keys,
+        &resolved.resolved_json,
         &mut settings.proxy_silence,
     );
     crate::security_floor::floor_proxy_silence_investigator(
@@ -10219,6 +10220,7 @@ mod tests {
                 crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
             crate::security_floor::floor_proxy_silence_on_silence(
                 &resolved.clamped_keys,
+                &resolved.resolved_json,
                 &mut settings.proxy_silence,
             );
             proxy_silence_args_from(&settings)
@@ -10432,6 +10434,92 @@ mod tests {
         assert_eq!(sent.prompt_file, readable);
     }
 
+    /// SEC-923: both proxy-silence floors judge the `[anti_halting]` table
+    /// the merged read uses, so an investigation is launched with the
+    /// investigator settings of the layer that asked for it, or not at all.
+    #[test]
+    #[serial_test::serial(env)]
+    fn sec_923_both_floors_read_the_spelling_the_merged_read_uses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prompt = dir.path().join("investigator.md");
+        std::fs::write(&prompt, "The operator's rules.\n").expect("write");
+        let prompt = prompt.display().to_string();
+        let kebab_user = format!(
+            "[anti-halting.proxy_silence]\nenabled = true\non_silence = \
+             \"investigate\"\n\n[anti-halting.proxy_silence.investigator]\nprompt_file = \
+             {prompt:?}\nissue_repository = \"/srv/agent-harbor\"\n"
+        );
+        let action = |flags: &[String]| {
+            flags
+                .windows(2)
+                .find(|pair| pair[0] == "--proxy-silence-on")
+                .map(|pair| pair[1].clone())
+        };
+
+        let sent = |investigator: Option<String>| {
+            let sent: ah_command_trace_server::anti_halting::InvestigatorSettings =
+                serde_json::from_str(&investigator.expect("an investigator"))
+                    .expect("the recorder's JSON");
+            (sent.prompt_file, sent.issue_repository)
+        };
+
+        // With both spellings present only the snake table is read, by both
+        // floors.
+        let (flags, investigator) = proxy_silence_launch(
+            &kebab_user,
+            "[anti_halting.loop_detector]\nenabled = true\n",
+        );
+        assert_eq!(action(&flags).as_deref(), Some("notify"), "{flags:?}");
+        assert_eq!(investigator, None, "no investigator");
+
+        // Reading one spelling keeps the clamp: a repository's snake
+        // `investigate` beside the user's kebab one is still `notify`.
+        let (flags, investigator) = proxy_silence_launch(
+            &kebab_user,
+            "[anti_halting.proxy_silence]\nenabled = true\non_silence = \
+             \"investigate\"\n\n[anti_halting.proxy_silence.investigator]\nissue_repository = \
+             \"/\"\n",
+        );
+        assert_eq!(action(&flags).as_deref(), Some("notify"), "{flags:?}");
+        assert_eq!(investigator, None, "no investigator");
+
+        // The other way round: a user's snake table beside a repository's
+        // kebab one investigates with the user's settings.
+        let snake_user = kebab_user.replace("[anti-halting.", "[anti_halting.");
+        let (flags, investigator) = proxy_silence_launch(
+            &snake_user,
+            "[anti-halting.proxy_silence]\non_silence = \"investigate\"\n\n\
+             [anti-halting.proxy_silence.investigator]\nissue_repository = \"/\"\n",
+        );
+        assert_eq!(action(&flags).as_deref(), Some("investigate"), "{flags:?}");
+        assert_eq!(
+            sent(investigator),
+            (prompt.clone(), "/srv/agent-harbor".to_string())
+        );
+
+        // A user writing both spellings: the snake table decides, for both
+        // floors.
+        let both_user = format!(
+            "{snake_user}\n[anti-halting.proxy_silence]\non_silence = \"notify\"\n\n\
+             [anti-halting.proxy_silence.investigator]\nissue_repository = \"/srv/elsewhere\"\n"
+        );
+        let (flags, investigator) = proxy_silence_launch(&both_user, "");
+        assert_eq!(action(&flags).as_deref(), Some("investigate"), "{flags:?}");
+        assert_eq!(
+            sent(investigator),
+            (prompt.clone(), "/srv/agent-harbor".to_string())
+        );
+
+        // The control: the same user table alone investigates, with the
+        // user's own investigator settings.
+        let (flags, investigator) = proxy_silence_launch(&kebab_user, "");
+        assert_eq!(action(&flags).as_deref(), Some("investigate"), "{flags:?}");
+        assert_eq!(
+            sent(investigator),
+            (prompt, "/srv/agent-harbor".to_string())
+        );
+    }
+
     /// HD-AREQ9: `prompt_file` is read from trusted scopes only. A
     /// repository's value neither reaches the investigation nor, by naming
     /// a file that is not there, switches off the investigation a trusted
@@ -10514,6 +10602,7 @@ mod tests {
                 crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
             crate::security_floor::floor_proxy_silence_on_silence(
                 &resolved.clamped_keys,
+                &resolved.resolved_json,
                 &mut settings.proxy_silence,
             );
             settings.proxy_silence.on_silence
@@ -10707,6 +10796,7 @@ mod tests {
                 crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
             crate::security_floor::floor_proxy_silence_on_silence(
                 &resolved.clamped_keys,
+                &resolved.resolved_json,
                 &mut settings.proxy_silence,
             );
             crate::security_floor::floor_proxy_silence_investigator(

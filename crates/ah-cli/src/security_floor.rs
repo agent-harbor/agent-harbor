@@ -58,11 +58,21 @@ pub const PROXY_SILENCE_SAFE_ACTION: &str = "notify";
 /// repository's request to `notify`; this writes that answer back over the
 /// value the merged document carried, which is the only copy the launcher
 /// goes on to read.
+///
+/// The answer is read under the spelling of `[anti_halting]` the merged read
+/// used (`resolved`, through
+/// [`crate::live_anti_halting::anti_halting_table_key`]), the same one
+/// [`floor_proxy_silence_investigator`] rebuilds the investigator table
+/// under, so the two floors always judge the same table (SEC-923). A table
+/// the merged read discarded neither asks for an investigation nor shapes
+/// one; `live_anti_halting` reports it as ignored.
 pub fn floor_proxy_silence_on_silence(
     clamped: &ClampedConsumerKeys,
+    resolved: &Json,
     settings: &mut ah_command_trace_server::anti_halting::ProxySilenceSettings,
 ) {
-    let Some(floored) = clamped.proxy_silence_on_silence() else {
+    let spelling = crate::live_anti_halting::anti_halting_table_key(resolved);
+    let Some(floored) = clamped.proxy_silence_on_silence_in(spelling) else {
         return;
     };
     if floored.trim() != settings.on_silence.trim() {
@@ -694,39 +704,41 @@ impl ClampedConsumerKeys {
     }
 
     /// The action `[anti_halting.proxy_silence] on_silence` resolves to after
-    /// the floor (HD-AREQ2/HD-AREQ3), or `None` when no layer named one.
+    /// the floor (HD-AREQ2/HD-AREQ3) under the `[anti_halting]` spelling
+    /// `table` (`anti_halting` or `anti-halting`, as
+    /// [`crate::live_anti_halting::anti_halting_table_key`] names it), or
+    /// `None` when no layer named one there.
     ///
     /// Text rather than a [`FloorVerdict`], which carries a bool: this is a
     /// `Monotonicity::Ladder` key. Both spellings of the `[anti_halting]`
-    /// table are declared keys, and the stricter of the two answers, because
-    /// a layer may write either and the floor matches literal dotted paths.
+    /// table are declared keys, because a layer may write either and the
+    /// floor matches literal dotted paths; the caller names the one the
+    /// merged read uses (SEC-923). With no table at all no layer named the
+    /// key, and the answer is `None`.
     ///
     /// A non-text effective value for a ladder key is a floor bug, and the
     /// fail-safe reading of one is the safe rung rather than the request.
-    pub fn proxy_silence_on_silence(&self) -> Option<String> {
-        [
-            SecurityCriticalKey::AntiHaltingProxySilenceOnSilence,
-            SecurityCriticalKey::AntiHaltingProxySilenceOnSilenceKebab,
-        ]
-        .into_iter()
-        .filter_map(|key| match self.report.row(key) {
-            None => None,
-            Some(row) if row.refusal().is_some() => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
-            Some(row) => match &row.effective {
-                Some(SecurityValue::Text(action)) => Some(action.clone()),
-                Some(_) => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
-                None => None,
-            },
-        })
-        // Two tables naming different actions is not a shape the floor can
-        // order, so the safe rung wins.
-        .reduce(|a, b| {
-            if a == PROXY_SILENCE_SAFE_ACTION || b == PROXY_SILENCE_SAFE_ACTION {
-                PROXY_SILENCE_SAFE_ACTION.to_string()
-            } else {
-                a
+    pub fn proxy_silence_on_silence_in(&self, table: Option<&str>) -> Option<String> {
+        let key = match table? {
+            crate::live_anti_halting::ANTI_HALTING_KEY => {
+                SecurityCriticalKey::AntiHaltingProxySilenceOnSilence
             }
-        })
+            crate::live_anti_halting::ANTI_HALTING_KEBAB_KEY => {
+                SecurityCriticalKey::AntiHaltingProxySilenceOnSilenceKebab
+            }
+            // A spelling this floor does not know is not one it can vouch
+            // for: the safe rung.
+            _ => return Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+        };
+        let row = self.report.row(key)?;
+        if row.refusal().is_some() {
+            return Some(PROXY_SILENCE_SAFE_ACTION.to_string());
+        }
+        match &row.effective {
+            Some(SecurityValue::Text(action)) => Some(action.clone()),
+            Some(_) => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+            None => None,
+        }
     }
 
     /// The floor's verdict on `monitoring.record-llm-traffic-in-ahr` (HD-AREQ5): the

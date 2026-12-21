@@ -50,7 +50,7 @@ pub const ANTI_HALTING_KEY: &str = "anti_halting";
 
 /// The same table spelled the way the configuration's own keys usually are
 /// (and the way the `AH_*` environment overlay produces them).
-const ANTI_HALTING_KEBAB_KEY: &str = "anti-halting";
+pub(crate) const ANTI_HALTING_KEBAB_KEY: &str = "anti-halting";
 
 /// The environment variables that override `[anti_halting.process_timeouts]`
 /// (`specs/Configuration.md` § "Mapping Rules": the dotted key, upper-cased,
@@ -118,6 +118,19 @@ fn file_settings(resolved: &serde_json::Value) -> AntiHaltingSettings {
     let Some(table) = anti_halting_table_key(resolved).and_then(|key| resolved.get(key)) else {
         return AntiHaltingSettings::default();
     };
+    // Only one spelling of the table is read, and the policy floors judge
+    // that one too (SEC-923). A second table is said, not silently dropped.
+    if resolved.get(ANTI_HALTING_KEY).is_some() && resolved.get(ANTI_HALTING_KEBAB_KEY).is_some() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            warn!(
+                component = "ah-cli",
+                operation = "live_anti_halting",
+                "[anti-halting] is ignored: [anti_halting] is also set, and only one spelling of \
+                 the table is read"
+            );
+        });
+    }
     report_notices(table);
     match serde_json::from_value::<AntiHaltingSettings>(table.clone()) {
         Ok(settings) => settings,
