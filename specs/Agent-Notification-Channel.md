@@ -1305,19 +1305,22 @@ edits through the WebUI of a file the agent owns, whose summary names only the
 targets and enumerated values Agent Harbor checked, never the operator's
 words), a fifth approved on 2026-12-08 (`session.messaged`, under ANC-AREQ7,
 the operator's decision q15), a sixth built on 2026-12-08 (`command.returned`,
-AAH-AREQ5), and a seventh proposed on 2026-12-16 (`feedback.commented`,
-[Agent-Feedback.md](Agent-Feedback.md) AFB-AREQ4: a comment that does not answer):
+AAH-AREQ5), a seventh proposed on 2026-12-16 (`feedback.commented`,
+[Agent-Feedback.md](Agent-Feedback.md) AFB-AREQ4: a comment that does not answer),
+and an eighth on 2026-12-21 (`distillation.verdict`, a Manager's distillation
+result, below):
 
-| Kind                     | Published when                                                                                                                                                                                                                                                                                                                                                                    | `follow_up`                                 |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                                                                       | `ah feedback show <id> --task <task>`       |
-| ☐ `feedback.commented`   | a person comments on a pending feedback request the session asked without answering it (proposed 2026-12-16, [Agent-Feedback.md](Agent-Feedback.md) AFB-AREQ4); the request stays pending, and the summary quotes the comment only in a frame naming the commenter the hub vouches for                                                                                            | `ah feedback show <id> --comments`          |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                                                                           | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                                                                                 | `ah agent command reply <notification>`     |
-| ✓ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from a sender the hub vouches for. From another session it quotes the text in a frame naming that session (not built yet: the hub does not yet authenticate a session as a sender); see below. Otherwise its summary names the sender as an authenticated identity or a role | `ah session delivery <session> <operation>` |
-| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                                                                       | `ah agent edits show <id>`                  |
-| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                                                                        | none                                        |
-| ✓ `command.returned`     | a command the agent handed to a person (`ah agent ask-user`, or the fallback routing) is handed back, or ends while with the person ([Agent-Anti-Halting.md § "Handing a command to a person"](Agent-Anti-Halting.md#handing-a-command-to-a-person), ICH1 D5, 2026-12-08). Quotes the command's last output: see below                                                            | `ah agent pty-snapshot <id>` (handed back)  |
+| Kind                     | Published when                                                                                                                                                                                                                                                                                                                                                                                             | `follow_up`                                 |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                                                                                                | `ah feedback show <id> --task <task>`       |
+| ☐ `feedback.commented`   | a person comments on a pending feedback request the session asked without answering it (proposed 2026-12-16, [Agent-Feedback.md](Agent-Feedback.md) AFB-AREQ4); the request stays pending, and the summary quotes the comment only in a frame naming the commenter the hub vouches for                                                                                                                     | `ah feedback show <id> --comments`          |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                                                                                                    | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                                                                                                          | `ah agent command reply <notification>`     |
+| ✓ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from a sender the hub vouches for. From another session it quotes the text in a frame naming that session (not built yet: the hub does not yet authenticate a session as a sender); see below. Otherwise its summary names the sender as an authenticated identity or a role                          | `ah session delivery <session> <operation>` |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                                                                                                | `ah agent edits show <id>`                  |
+| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                                                                                                 | none                                        |
+| ✓ `command.returned`     | a command the agent handed to a person (`ah agent ask-user`, or the fallback routing) is handed back, or ends while with the person ([Agent-Anti-Halting.md § "Handing a command to a person"](Agent-Anti-Halting.md#handing-a-command-to-a-person), ICH1 D5, 2026-12-08). Quotes the command's last output: see below                                                                                     | `ah agent pty-snapshot <id>` (handed back)  |
+| ☐ `distillation.verdict` | a distillation session started by an operator turn of a Manager conversation ended with a `DISTILLED` verdict ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28), FM-AREQ28, 2026-12-21). Published to the Manager session serving that conversation; its summary names only identifiers Agent Harbor checked: see below | none                                        |
 
 Three more class 3 kinds, `fleet_ask.answered`, `fleet_ask.commented` and
 `fleet_ask.triage` (approved 2026-12-17, ANC-AREQ8), are admitted only on the
@@ -1367,6 +1370,56 @@ and an exit status of 0, and `warning` otherwise. The session's recorder publish
 it to the session's own queue, the one its `stall.concluded` lines go to, from the
 same transitions it records as the `command_returned` session event, so the line
 and the inbox item's closing come from one source.
+
+`distillation.verdict` (2026-12-21). _Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._
+A Manager's distillation session (FM-AREQ28) reports the spec, AREQ,
+behavior-file and host-memory edits it made or staged for one operator turn. The
+Manager is waiting on that result, and the operator wants it soon: "the sooner the
+verdict arrives the better because ideally it will change the course of the manager
+on time instead of forcing it to correct a mistake. The delivery channel is the
+standard one we use for agent notifications (`ah agent notifications` and friends)."
+So it is published as soon as the distillation finishes, and reaches a session in
+the middle of a turn like any event on an active channel (ANC-AREQ7).
+
+_Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and what it carries:
+
+- **Who publishes it, and to whom.** The server that runs the Manager publishes it,
+  never the distillation session. The recipient is the session serving the
+  conversation when the distillation finishes, the one the turn router would give
+  the conversation's next turn. When there is none, the server holds it and appends
+  it to the queue of the next session it starts for that conversation, at spawn,
+  as that session's first event; it is delivered once
+  ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
+  It is never appended to the queue of a session that has ended.
+- **Pointers only.** The verdict's lines are the distillation agent's output, so
+  none of its words ride the channel. Agent Harbor parses each line and composes the
+  summary from the fields that pass its checks:
+  - the conversation id and the operator turn's `seq`;
+  - per edit, `made` or `staged`;
+  - the repository, a name the workspace declares;
+  - the commit, a full hexadecimal id (a `made` line), or the proposal id, a plain
+    identifier (a `staged` line);
+  - the path, a relative path of plain characters;
+  - the AREQ id, when the line names one that matches `<NS>-AREQ<n>`;
+  - `approval needed` on a `staged` line, and on a line whose AREQ the AREQ ledger
+    holds as proposed. The agent's own flag is not trusted.
+
+  A section name is free text and is not carried; the commit and path locate the
+  edit. A line that fails a check is dropped and logged, and the summary says how
+  many were dropped. The summary is bounded to 2000 characters and ends with a
+  count of the lines it could not fit. Agent Harbor wrote every byte, so the event
+  is `trust: substrate`, and every id is validated as a plain identifier, as for
+  the delivery kinds below.
+
+- **No retrieval command.** No `ah` command shows a distillation's verdict, so
+  `follow_up` is absent. The pointers are read where they lead: a commit with git,
+  an AREQ with `ah agent areq show <ID>`, the turn with
+  `ah agent conversation history <CONVERSATION>`.
+- **Once.** `correlation_id` is `distillation:<conversation>:<turn seq>`, so a
+  republished verdict refreshes its one line. Severity is `warning` when any line
+  needs approval, and `info` otherwise. `source` is `agent_harbor:distillation`.
+- **Nothing else.** `NO_DISTILLATION_NEEDED`, and a verdict in neither form,
+  publish nothing.
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer

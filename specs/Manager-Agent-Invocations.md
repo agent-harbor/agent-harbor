@@ -408,12 +408,12 @@ executive-summary publish` after `ah agent executive-summary check`
      _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ The session writes no Manager Journal entry and
      messages no session: its commits reach the Manager as commit deltas
      ([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)), and a positive verdict
-     becomes a notification to the Manager session serving the conversation. ☐ Proposed
-     (pending the operator, q-20261220T232342-cf7e44): the server, not the session,
-     delivers that notification, in the next prompt that serves the conversation: the
-     kept session's next follow-up, or a fresh fork's kick-off
-     (`{{DISTILLATION_VERDICTS}}` of `manager/Conversation-Kickoff.md`), never during a turn
-     and never as a turn of its own.
+     becomes a notification to the Manager session serving the conversation. _Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._
+     The server, not the session, publishes it as soon as the distillation finishes, on
+     the agent notification channel (`ah agent notifications`, kind `distillation.verdict`),
+     where it may arrive mid-turn. With no live serving session, it becomes the first
+     notification of the next session that serves the conversation, not part of its kick-off
+     ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
      _Until 2026-12-20 it recorded a short Manager Journal entry citing the file path and
      notified the Manager session (`ah agent command message`)._
 - **Context sufficiency.** The session is spawned from the journal seed (Workspace Index,

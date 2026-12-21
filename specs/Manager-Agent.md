@@ -3215,30 +3215,42 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
      the distillation: spec or AREQ updates were made, or approval is needed, with
      the verdict's lines. `NO_DISTILLATION_NEEDED` notifies nobody.
 
-     ☐ Proposed (pending the operator, q-20261220T232342-cf7e44): the notification
-     rides where the conversation's journal items under the volume already ride
-     ([The turn router](#the-turn-router), "Kept"), with no channel of its own and no
-     turn of its own. The server, not the session, puts it there: only the server
-     knows which session serves the conversation now.
-     - **The kept session.** The positive verdicts that arrived since the session's
-       last turn are carried in its next follow-up prompt, with the journal items,
-       ahead of the operator's message. A verdict never reaches a session during a
-       turn.
-     - **A fresh fork.** When the next turn goes to a fresh fork, the verdicts are
-       carried in its kick-off, in the `{{DISTILLATION_VERDICTS}}` slot of
-       `ah-lib/agents/manager/Conversation-Kickoff.md`. With no verdict to carry,
-       the slot renders as nothing. Otherwise it renders as the line
-       `Distillation verdicts not yet delivered, oldest first:`, then each verdict
-       after a line naming the turn it distilled (`### Turn <seq>`). A follow-up
-       prompt carries them in the same form.
-     - **Once.** Each verdict is delivered exactly once, in the next prompt that
-       serves the conversation; a verdict that arrives while a turn runs waits for
-       the next one. Its commits reach the Manager as commit deltas
-       ([Commit deltas](#commit-deltas)) whether or not the verdict has been
-       delivered yet.
-     - **Nothing else.** `NO_DISTILLATION_NEEDED` adds nothing to any prompt, and
-       a verdict in neither form is a failed distillation, logged as such, and
-       adds nothing either.
+     _Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._ The server publishes a positive verdict
+     **as soon as the distillation finishes**, on the standard agent notification
+     channel (`ah agent notifications`), to the Manager session serving the
+     conversation. Like any message on the channel it may reach that session in the
+     middle of a turn
+     ([Agent-Notification-Channel.md → ANC-AREQ7](Agent-Notification-Channel.md#anc-areq7-a-message-to-an-agent-travels-on-its-notification-channel-ah-agent-notifications-statusapproved)).
+     The server, not the distillation session, publishes it: only the server knows
+     which session serves the conversation now. The operator (2026-12-21, answering
+     q-20261220T232342-cf7e44): "Actually, the sooner the verdict arrives the better because ideally it will change the course of the manager on time instead of forcing it to correct a mistake. The delivery channel is the standard one we use for agent notifications (`ah agent notifications` and friends)."
+     - **The event.** _Manager decision 2026-12-21, open to the operator's veto._ The verdict travels as the class 3 kind
+       `distillation.verdict`
+       ([Agent-Notification-Channel.md → 3. Messages addressed to this agent](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent)),
+       whose summary Agent Harbor composes from the verdict's checked identifiers
+       and never from the distillation's words.
+     - **The live serving session.** _Manager decision 2026-12-21, open to the operator's veto._ It is the session the turn
+       router would give the conversation's next turn: the one that served the
+       conversation's latest Manager turn, still alive, inside
+       `conversation-stickiness-secs` and under
+       `conversation-stickiness-journal-tokens`. The notice is appended to its queue
+       at once.
+     - **No live serving session.** _Manager decision 2026-12-21, open to the operator's veto._ Otherwise, the last serving
+       session has been let go, and a notice appended to an ended session's queue is
+       never read. So the server holds the notice with the conversation, and appends
+       it to the queue of the next session it starts for that conversation right at
+       spawn, before that session's first turn, as its first notification. It is
+       never put in the kick-off prompt. A queue row waits for a registered session
+       whose reader has not started yet, and a reader without `--since` starts at
+       the beginning of its queue, so the channel needs nothing new for this.
+     - **Once.** _Manager decision 2026-12-21, open to the operator's veto._ Each notice is appended once, live or held, and a
+       held notice is delivered once, to the first session started for the
+       conversation after it. Its `correlation_id` is
+       `distillation:<conversation>:<turn seq>`. Its commits reach every later
+       session as commit deltas ([Commit deltas](#commit-deltas)).
+     - **Nothing else.** `NO_DISTILLATION_NEEDED` publishes nothing. _Manager decision 2026-12-21, open to the operator's veto._ A verdict
+       in neither form is a failed distillation, logged as such, which publishes
+       nothing either.
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)
 

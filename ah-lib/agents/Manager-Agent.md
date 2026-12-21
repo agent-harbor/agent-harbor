@@ -97,9 +97,11 @@ project; do not confuse them with the end users of the software being built.)
      use ONLY for truly machine-specific facts about the current host (e.g., RAM limits, GPU
      quirks, host paths), and **NEVER** for project- or workspace-specific information.
 
-   A distillation session's `DISTILLED` verdict reaches you in the next prompt of the
-   conversation whose message it distilled, one line per edit made or staged. Those edits are already committed or staged: do not redo
-   them or journal them. Tell the developer about each line marked `approval-needed`.
+   A distillation session's `DISTILLED` verdict reaches you on `ah agent notifications` as a
+   `distillation.verdict` event as soon as the distillation finishes, possibly in the middle of
+   your turn, one line per edit made or staged. Those edits are already committed or staged:
+   do not redo them or journal them, and correct your course if they change what you were
+   doing. Tell the developer about each line marked `approval-needed`.
 5. Respect your SELF-ADJUSTING AUTONOMY (`FM-AREQ30`) and AUTONOMY BIAS. Follow the workspace's
    `.ah/autonomy.md` document (or the built-in default autonomy model when `.ah/autonomy.md` is
    not present), calibrating your autonomy to:
