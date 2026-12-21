@@ -6,7 +6,7 @@
 > journal machinery that this spec generalizes is specified and partly built in
 > [Manager-Agent.md](Manager-Agent.md); the delta between that machinery and this
 > spec is the work of
-> [FM32](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org).
+> [FM33](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org).
 
 ## Summary
 
@@ -16,7 +16,8 @@ input in a short-lived **fork** of a **base context** that holds those records,
 and the forks write what they learn back into the records. The base context
 learns about changes to the records through **delta notifications** until it
 reaches its **context reset threshold**; then it is rebuilt from the records,
-and no lossy compaction ever runs.
+and no lossy compaction ever runs. A session may also follow a **feed**, such as
+the workspace's commits, whose events reach it as delta notifications too.
 
 The journaled session is a context-management strategy, not a role. The
 workspace's [Manager](Manager-Agent.md) is one journaled session; a
@@ -72,14 +73,17 @@ context reset threshold is reached." The name is the operator's.
 - **Journal.** A directory of append-only **entries**. At a reset the base
   context loads a **tail** of it: the newest entries that fit its tail budget.
   The Manager Journal is a journal.
-- **Records configuration.** The file that lists a session's watched resources
-  and journals and its knobs ([The records configuration](#the-records-configuration)).
+- **Feed.** A record kind with no seed part: an event stream the session
+  follows, such as the [workspace feed](Workspace-Feed.md)'s commits, each event
+  a delta notification. The Manager follows the workspace feed.
+- **Records configuration.** The file that lists a session's watched resources,
+  journals and feeds and its knobs ([The records configuration](#the-records-configuration)).
 - **Base context.** The context every fork is made from: the seed, then every
   delta notification since the last reset. Its history is never the session's
   memory; the records are.
 - **Delta notification.** One change to the records, delivered to the base
-  context: a new journal entry, verbatim, or an edit to a watched resource, as a
-  diff.
+  context: a new journal entry, verbatim, an edit to a watched resource, as a
+  diff, or an event of a feed the session follows.
 - **Context reset.** Rebuilding the base context from the records when its
   journal part (the journals' tails and the delta notifications since) has
   reached the reset threshold.
@@ -94,7 +98,7 @@ context reset threshold is reached." The name is the operator's.
 
 Namespace `JS`. The decisions these requirements state are approved
 (2026-12-18 by ZK, journaled sessions), and the requirements are written from
-them. They stay `[status:proposed]` as a status of delivery until FM32 builds
+them. They stay `[status:proposed]` as a status of delivery until FM33 builds
 them. Handles rest on Session-Handles.md SH-AREQ1, itself `[status:proposed]`.
 Among the decisions: the `charter`, `delta-order`,
 `delta-tag` and `distill-prompt` keys; `ah session new --records`, `ah agent
@@ -148,8 +152,9 @@ journal's `tail-tokens` ([The base context](#the-base-context)).
 
 Between two resets, each change to the records reaches the base context as a
 delta notification, appended in the store's order (commit order in a git store,
-the order the host observed the changes in a directory store): a new journal entry
-verbatim, an edit to a watched resource as a diff. The base context is never
+the order the host observed the changes in a directory store, or a followed
+feed's log order): a new journal entry verbatim, an edit to a watched resource as
+a diff, a feed's event as that feed renders it. The base context is never
 rewritten in place between resets, so each fork shares the previous fork's
 prefix and pays only for the notifications since
 ([Delta notifications](#delta-notifications)).
@@ -227,6 +232,9 @@ dir = ".ah/journaled/release-watch/journal"
 tail-tokens = 20000      # the entries kept at a reset
 # scope = { campaign = "release-1.4", repos = ["agent-harbor"], fleet = true }
 
+# [[feeds]]
+# feed = "workspace"     # the workspace's commits, as [REPO-COMMIT] notifications
+
 [reset]
 threshold-tokens = 40000 # the journal part's size that triggers a reset
 # delta-order = [".ah/workspace-index.md"]   # per-commit order of resource edits
@@ -255,6 +263,15 @@ busy-fork-policy = "new-fork"
   Entries are files at `<dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`,
   in the Manager Journal's entry format and schema
   (`ah-lib/specs/manager-journal.schema.toml`), validated by `ah lint`.
+- **`[[feeds]]`** (optional; _Decided by fm-mgr 2026-12-21 under Design Principle 14._): each names a feed the
+  session follows. `feed = "workspace"` is the only feed: the
+  [workspace feed](Workspace-Feed.md)'s commit and merge events of the tracked
+  branches, each a `[REPO-COMMIT]` notification as
+  [Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas) defines it.
+  A feed has no seed part, so a reset loads nothing of it. It requires
+  `store = "git"` with a records' root that the feed follows, so that the
+  records' own commits have a place in the feed's log
+  ([Delta notifications](#delta-notifications)).
 - **`[reset]`**: `threshold-tokens` counts the journal part, the journals'
   tails and the deltas since the reset. It must exceed the sum of the journals'
   `tail-tokens`; a configuration where it does not is refused, as the Manager's
@@ -271,8 +288,9 @@ busy-fork-policy = "new-fork"
 `ah agent journaled enter` and `ah lint` refuse a configuration naming a path
 outside the records' root, a `store = "git"` root that is not a git
 repository, a resource or journal directory that does not exist, a
-journal directory inside a resource directory, or an unknown key, and name the
-key at fault.
+journal directory inside a resource directory, a feed with a directory store
+or with a root the feed does not follow, or an unknown key, and name the key at
+fault.
 
 ## The base context
 
@@ -310,6 +328,9 @@ A delta notification is one change to the records:
 - **A journal entry**: the entry verbatim, with its path as its heading.
 - **An edit to a watched resource**: the unified diff hunks of the change,
   under the resource's `delta-tag`.
+- **A feed's event**: for the workspace feed, one `[REPO-COMMIT]` item per
+  commit, rendered and filtered as
+  [Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas) says.
 
 In a git store a change is a commit. The history of the records' repository is walked along first parents, oldest
 first, as the Manager's journal is read
@@ -317,6 +338,15 @@ first, as the Manager's journal is read
 and each commit yields its entries by path, then its resource edits in
 `delta-order`. That order is the same on every host that shares the history.
 In a directory store the order is the host's (below).
+
+**A session that follows a feed** takes the feed's log order as its delta order
+(_Decided by fm-mgr 2026-12-21 under Design Principle 14._). Each commit of the records' own repository yields its entries
+and resource edits, in the order above, at that commit's position in the log, and
+the feed's other events fall between them as the log has them. The log's order,
+and what reaches the log, belong to the feed
+([Workspace-Feed.md → Delivery to a long-lived manager](Workspace-Feed.md#delivery-to-a-long-lived-manager);
+[Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)); this spec adds
+nothing to them.
 A journal's `scope` filters its entries, committed and uncommitted alike;
 resource deltas reach every scope, and an entry that fails the journal's schema
 is kept in every scope, so a filter never hides an entry it cannot read.
@@ -377,7 +407,10 @@ resets reuses the prefix.
   point.
 - **The new base context.** The watched resources are loaded in full as they
   stand after the last folded delta, and each journal's tail is the newest
-  entries that fit its `tail-tokens`. An entry that left the base context stays
+  entries that fit its `tail-tokens`. A feed's notifications fold and leave
+  nothing in the seed; for the workspace feed, the reset's prompt names the last
+  dropped commit of each repository, as
+  [Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas) says. An entry that left the base context stays
   on disk, reachable with `oq` queries and plain reads; the strategy prompt names
   where each journal's tail begins.
 - **No state.** In a git store the reset point is a function of the ordered
@@ -600,11 +633,17 @@ configuration is the [three-part context](Manager-Agent.md#the-managers-three-pa
 | `manager-journal-window-tokens`                                                                       | `[reset] threshold-tokens`                |
 | index deltas before Behavior File deltas in one commit                                                | `delta-order` = the Workspace Index       |
 | `[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`                                                 | each resource's `delta-tag`               |
+| the workspace repositories' commits (`[REPO-COMMIT]`), in the workspace feed's order                  | `[[feeds]]` `feed = "workspace"`          |
 | the FM-AREQ28 distillation prompt                                                                     | `distill-prompt`                          |
 | `conversation-stickiness-secs`, `manager.event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy` | `[answering]`                             |
 
 `standing-state.org` is a resource, after the Workspace Index, so its rewrites
 reach the base context as diffs (_Approved 2026-12-18 by ZK (journaled sessions)._).
+The Manager follows the workspace feed, so its commit deltas are delta
+notifications of a feed and its delta order is the feed's log order
+(_Decided by fm-mgr 2026-12-21 under Design Principle 14._). [Commit deltas](Manager-Agent.md#commit-deltas) stays the
+owner of what a `[REPO-COMMIT]` item holds, which commits reach it, and the
+order.
 
 The Manager's strategy prompt is the Manager role prompt; it has no charter, its
 Behavior Files being its charter. Everything Manager-only (the Manager claim,

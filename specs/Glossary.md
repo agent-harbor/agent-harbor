@@ -380,7 +380,7 @@ refer to the canonical term and include the legacy name in parentheses.
 **Journaled Session**
 
 - **Definition**: A session whose memory is its persisted records (watched resources, loaded in full at a context reset, and journals, of which a tail is loaded), answering each input in a fork of a base context that learns of changes through delta notifications until its reset threshold. Also called the journal context-management strategy; the Manager and `journal`-mode voice apps are configurations of it.
-- **Code**: Planned (FM32).
+- **Code**: Planned (FM33).
 - **Notes**: See [Journaled-Sessions.md](Journaled-Sessions.md) (_Approved 2026-12-18 by ZK (journaled sessions)._). A session's human-readable name, its alias, is its handle ([Session-Handles.md](Session-Handles.md)).
 
 **Manager Journal**
