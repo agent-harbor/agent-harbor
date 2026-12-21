@@ -23,6 +23,8 @@
 //! * [`operator`]: `O`, its latency cap and `max-sessions`;
 //! * [`state`]: the binding resource, the state, the deficit and the
 //!   `fleet.balance.window` hysteresis;
+//! * [`host_room`]: Signal 1's host-room verdict
+//!   (`specs/Fleet-Capacity.md`; milestone FM8);
 //! * [`pools`]: requirement classes and their pool identifiers;
 //! * [`BalanceModel`]: the snapshot from all of them;
 //! * [`remedies`]: the remedy lifecycle, verification, ranking and the
@@ -39,6 +41,7 @@
 mod balance;
 pub mod compute;
 pub mod config;
+pub mod host_room;
 pub mod inference;
 pub mod inputs;
 pub mod operator;

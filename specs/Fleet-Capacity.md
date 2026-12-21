@@ -103,6 +103,17 @@ core count, and otherwise no better than `ok`. The verdict records its source
 Linux it also counts tasks blocked on I/O and tasks throttled by cgroup CPU
 limits, so it reports a host full when its cores are not.
 
+**Reading the counters.** A measure is the sum of a counter's increments over
+consecutive heartbeats inside the window, divided by the wall time those pairs
+span, which is the counter's coverage. A pair in which a counter went down (the
+executor restarted) adds nothing, so a restart costs one heartbeat interval of
+coverage. The disk measure is the least free space among the reported data
+roots. A host that reports no memory or no disk figure is not `full` for that
+reason and is not `room` either. The load fallback has an answer when at least
+one heartbeat of the last hour carries a load average and the host's core count
+is known. (Amended 2026-12-21, FM8 slice 1: the spec did not say how counters
+combine across heartbeats or what a missing measure does.)
+
 A `full` verdict caused by disk is also raised as **disk pressure** naming the
 executor and the largest Agent Harbor data roots on it
 ([Task-Resource-Management.md](Task-Resource-Management.md) owns what may be

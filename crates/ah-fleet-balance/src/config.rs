@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The configuration the model reads: the `fleet.balance.*` keys of
-//! `specs/Fleet-Balance/Balance-Model.md`, the two `fleet.capacity.*`
-//! thresholds the compute supply shares with Signal 1
-//! (`specs/Fleet-Capacity.md`), and `[fleet.balance.operator]` of
+//! `specs/Fleet-Balance/Balance-Model.md`, Signal 1's `fleet.capacity.*`
+//! thresholds ([`HostRoomConfig`], `specs/Fleet-Capacity.md` → Configuration),
+//! of which the compute supply shares `min-headroom` and `full-memory`, and
+//! `[fleet.balance.operator]` of
 //! `specs/Fleet-Balance/Operator-Capacity.md`. Defaults are the specs'.
 //!
 //! The model does not read configuration files; the server resolves the keys
@@ -33,17 +34,109 @@ pub struct BalanceConfig {
     /// before it is reported, and the idle span after which a rented executor
     /// is perishable.
     pub window: Duration,
-    /// `fleet.capacity.min-headroom` (default `0.30`): the share of the cores
-    /// Signal 1's headroom rule leaves free.
-    pub min_headroom: f64,
-    /// `fleet.capacity.full-memory` (default `0.1`): the available-memory
-    /// fraction under which Signal 1 is `full`; the compute supply's memory
-    /// floor.
-    pub full_memory: f64,
+    /// Signal 1's `fleet.capacity.*` thresholds. The compute supply keeps
+    /// below two of them: `min_headroom` (the share of the cores left free)
+    /// and `full_memory` (its memory floor), so the model never plans an
+    /// executor into `full`.
+    pub capacity: HostRoomConfig,
     /// The footprint fallbacks of the compute supply.
     pub footprint: FootprintConfig,
     /// `[fleet.balance.operator]`.
     pub operator: OperatorConfig,
+}
+
+/// One gibibyte, as an integer byte count (the disk thresholds).
+pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Signal 1's thresholds: the `fleet.capacity.*` keys of
+/// `specs/Fleet-Capacity.md` → Configuration that judge host room. Defaults
+/// are the spec's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostRoomConfig {
+    /// `fleet.capacity.window` (default `6h`): the window of the CPU
+    /// measures.
+    pub window: Duration,
+    /// `fleet.capacity.min-headroom` (default `0.30`): CPU headroom under
+    /// which an executor is full.
+    pub min_headroom: f64,
+    /// `fleet.capacity.max-cpu-pressure` (default `0.25`): CPU pressure over
+    /// which it is full.
+    pub max_cpu_pressure: f64,
+    /// `fleet.capacity.max-io-pressure` (default `0.10`): I/O pressure over
+    /// which it is full.
+    pub max_io_pressure: f64,
+    /// `fleet.capacity.room-memory` (default `0.3`): the available-memory
+    /// fraction above which it may have room.
+    pub room_memory: f64,
+    /// `fleet.capacity.full-memory` (default `0.1`): the available-memory
+    /// fraction under which it is full.
+    pub full_memory: f64,
+    /// `fleet.capacity.room-disk` (default `100GiB`): free bytes above which
+    /// it may have room.
+    pub room_disk_bytes: u64,
+    /// `fleet.capacity.full-disk` (default `50GiB`): free bytes under which
+    /// it is full.
+    pub full_disk_bytes: u64,
+}
+
+impl Default for HostRoomConfig {
+    fn default() -> Self {
+        Self {
+            window: Duration::hours(6),
+            min_headroom: 0.30,
+            max_cpu_pressure: 0.25,
+            max_io_pressure: 0.10,
+            room_memory: 0.3,
+            full_memory: 0.1,
+            room_disk_bytes: 100 * GIB_BYTES,
+            full_disk_bytes: 50 * GIB_BYTES,
+        }
+    }
+}
+
+impl HostRoomConfig {
+    /// Refuses thresholds the verdict cannot use: a non-positive window, a
+    /// fraction outside `[0, 1]`, or a `room` bound below its `full` bound
+    /// (a host could then be both).
+    pub fn validate(&self) -> Result<(), ModelError> {
+        let bad = |key: &'static str, detail: String| Err(ModelError::Config { key, detail });
+        if self.window <= Duration::zero() {
+            return bad(
+                "fleet.capacity.window",
+                format!("{} must be positive", self.window),
+            );
+        }
+        for (key, value) in [
+            ("fleet.capacity.min-headroom", self.min_headroom),
+            ("fleet.capacity.max-cpu-pressure", self.max_cpu_pressure),
+            ("fleet.capacity.max-io-pressure", self.max_io_pressure),
+            ("fleet.capacity.room-memory", self.room_memory),
+            ("fleet.capacity.full-memory", self.full_memory),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                return bad(key, format!("{value} is not a fraction in [0, 1]"));
+            }
+        }
+        if self.room_memory < self.full_memory {
+            return bad(
+                "fleet.capacity.room-memory",
+                format!(
+                    "{} is below fleet.capacity.full-memory {}",
+                    self.room_memory, self.full_memory
+                ),
+            );
+        }
+        if self.room_disk_bytes < self.full_disk_bytes {
+            return bad(
+                "fleet.capacity.room-disk",
+                format!(
+                    "{} bytes is below fleet.capacity.full-disk {} bytes",
+                    self.room_disk_bytes, self.full_disk_bytes
+                ),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The footprint fallbacks (Balance-Model.md, Compute supply `C`).
@@ -83,8 +176,7 @@ impl Default for BalanceConfig {
             tolerance: 0.25,
             unknown_limit: 0.30,
             window: Duration::minutes(30),
-            min_headroom: 0.30,
-            full_memory: 0.1,
+            capacity: HostRoomConfig::default(),
             footprint: FootprintConfig::default(),
             operator: OperatorConfig::default(),
         }
@@ -144,15 +236,13 @@ impl BalanceConfig {
                 format!("{} is negative", self.window),
             );
         }
-        for (key, value) in [
-            ("fleet.balance.unknown-limit", self.unknown_limit),
-            ("fleet.capacity.min-headroom", self.min_headroom),
-            ("fleet.capacity.full-memory", self.full_memory),
-        ] {
-            if !(0.0..=1.0).contains(&value) {
-                return bad(key, format!("{value} is not a fraction in [0, 1]"));
-            }
+        if !(0.0..=1.0).contains(&self.unknown_limit) {
+            return bad(
+                "fleet.balance.unknown-limit",
+                format!("{} is not a fraction in [0, 1]", self.unknown_limit),
+            );
         }
+        self.capacity.validate()?;
         if !(self.tolerance.is_finite() && self.tolerance >= 0.0) {
             return bad(
                 "fleet.balance.tolerance",

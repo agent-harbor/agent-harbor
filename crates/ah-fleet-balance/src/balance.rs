@@ -203,8 +203,8 @@ fn compute(
     let effective = effective_inputs(inputs, now, horizon);
     let inputs = &effective;
     let thresholds = HostThresholds {
-        min_headroom: config.min_headroom,
-        full_memory: config.full_memory,
+        min_headroom: config.capacity.min_headroom,
+        full_memory: config.capacity.full_memory,
     };
 
     let ready_known = inputs.ready_work_known;
