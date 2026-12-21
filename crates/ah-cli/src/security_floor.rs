@@ -58,11 +58,21 @@ pub const PROXY_SILENCE_SAFE_ACTION: &str = "notify";
 /// repository's request to `notify`; this writes that answer back over the
 /// value the merged document carried, which is the only copy the launcher
 /// goes on to read.
+///
+/// The answer is read under the spelling of `[anti_halting]` the merged read
+/// used (`resolved`, through
+/// [`crate::live_anti_halting::anti_halting_table_key`]), the same one
+/// [`floor_proxy_silence_investigator`] rebuilds the investigator table
+/// under, so the two floors always judge the same table (SEC-923). A table
+/// the merged read discarded neither asks for an investigation nor shapes
+/// one; `live_anti_halting` reports it as ignored.
 pub fn floor_proxy_silence_on_silence(
     clamped: &ClampedConsumerKeys,
+    resolved: &Json,
     settings: &mut ah_command_trace_server::anti_halting::ProxySilenceSettings,
 ) {
-    let Some(floored) = clamped.proxy_silence_on_silence() else {
+    let spelling = crate::live_anti_halting::anti_halting_table_key(resolved);
+    let Some(floored) = clamped.proxy_silence_on_silence_in(spelling) else {
         return;
     };
     if floored.trim() != settings.on_silence.trim() {
@@ -93,7 +103,8 @@ pub fn floor_proxy_silence_on_silence(
 /// the merged settings never had, and write it in — putting a key *back*
 /// rather than taking one away. Trusted-only, so never a hole, but the floor
 /// is specified as purely restrictive and an additive one is harder to
-/// reason about than the thing it guards.
+/// reason about than the thing it guards. (`floor_overload_resume` reads
+/// both spellings, for keys with no safe value to fall back to; SEC-1043.)
 fn investigator_table_prefix(resolved: &Json) -> Option<String> {
     crate::live_anti_halting::anti_halting_table_key(resolved)
         .map(|table| format!("{table}.proxy_silence.investigator."))
@@ -192,6 +203,27 @@ pub fn floor_proxy_silence_investigator(
 /// the proxy could not absorb" → Configuration).
 pub const OVERLOAD_RESUME_TRUSTED_ONLY_KEYS: &[&str] = &["max_attempts", "prompt", "max_hold"];
 
+/// How [`floor_overload_resume`] writes each trusted-only key: from a value
+/// read alone into `settings`. One entry per
+/// [`OVERLOAD_RESUME_TRUSTED_ONLY_KEYS`] entry, in the same order
+/// (`overload_resume_writers_cover_the_trusted_only_keys`), so a key added
+/// there is written or the build's tests fail.
+type OverloadResumeWriter = fn(
+    &mut ah_command_trace_server::anti_halting::OverloadResumeSettings,
+    &ah_command_trace_server::anti_halting::OverloadResumeSettings,
+);
+const OVERLOAD_RESUME_WRITERS: [(&str, OverloadResumeWriter); 3] = [
+    ("max_attempts", |settings, read| {
+        settings.max_attempts = read.max_attempts
+    }),
+    ("prompt", |settings, read| {
+        settings.prompt.clone_from(&read.prompt)
+    }),
+    ("max_hold", |settings, read| {
+        settings.max_hold = read.max_hold
+    }),
+];
+
 /// Read `[anti_halting.overload_resume] max_attempts`, `prompt` and
 /// `max_hold` from the trusted layers only, and write them over `settings`.
 /// Returns the keys (dotted under `anti_halting`) an untrusted layer set,
@@ -217,19 +249,24 @@ pub const OVERLOAD_RESUME_TRUSTED_ONLY_KEYS: &[&str] = &["max_attempts", "prompt
 ///
 /// # The rule
 ///
-/// The same as [`floor_proxy_silence_investigator`]'s: for each key, the
-/// value of the highest-precedence layer that is not
+/// For each key, the value of the highest-precedence layer that is not
 /// [`ConfigScopeTier::Untrusted`] (the `repo`, `repo-user` and un-enrolled
-/// workspace-file layers), or the default when only untrusted layers set
-/// it, read from [`Provenance::changes`] under the `[anti_halting]` spelling
-/// the merged read used ([`crate::live_anti_halting::anti_halting_table_key`]).
-/// The subsection takes the underscore spelling only, so there is no second
-/// spelling of either key to cover.
+/// workspace-file layers), read from [`Provenance::changes`], or the key's
+/// default when no such layer set it. The subsection takes the underscore
+/// spelling only, so there is no second spelling of a key to cover.
 ///
-/// The table is then read again from the merged values of the other keys
-/// and the floored values of these, so the result is validated as a whole
-/// (an empty trusted `prompt` is refused here as it would be anywhere). A
-/// table that does not read back falls back to the defaults, said loudly.
+/// The `[anti_halting]` table itself has two spellings, and these keys are
+/// read in both (SEC-1043): under the spelling the merged read used
+/// ([`crate::live_anti_halting::anti_halting_table_key`]) first, then under
+/// the other. This floor differs from the proxy-silence ones, which read one
+/// spelling only, because these keys have no safe value to fall back to: a
+/// trusted value is the only correct one.
+///
+/// Each key is read on its own and written over `settings` field by field,
+/// so an unusable value costs only that key (it takes its default, said
+/// loudly), and the keys do not depend on the merged read having been able
+/// to read the table (SEC-1043). `first_interval` and `max_interval` stay as
+/// the merged read left them.
 ///
 /// [`ConfigScopeTier::Untrusted`]: ah_config_types::policy_floor::ConfigScopeTier::Untrusted
 pub fn floor_overload_resume(
@@ -237,65 +274,72 @@ pub fn floor_overload_resume(
     resolved: &Json,
     settings: &mut ah_command_trace_server::anti_halting::OverloadResumeSettings,
 ) -> Vec<String> {
+    use ah_command_trace_server::anti_halting::OverloadResumeSettings;
     use ah_config_types::policy_floor::ConfigScopeTier as Tier;
     let Some(table) = crate::live_anti_halting::anti_halting_table_key(resolved) else {
         return Vec::new();
     };
-    let mut ignored = Vec::new();
-    let mut trusted = serde_json::Map::new();
-    for key in OVERLOAD_RESUME_TRUSTED_ONLY_KEYS {
-        let Some(history) = provenance.changes.get(&format!("{table}.overload_resume.{key}"))
-        else {
-            continue;
-        };
-        if history
-            .iter()
-            .any(|(scope, _)| provenance.trust_tier(*scope) == Tier::Untrusted)
-        {
-            ignored.push(format!("overload_resume.{key}"));
-        }
-        let winner = history
-            .iter()
-            .rfind(|(scope, _)| provenance.trust_tier(*scope) != Tier::Untrusted);
-        if let Some((_, value)) = winner.filter(|(_, value)| !value.is_null()) {
-            trusted.insert((*key).to_string(), value.clone());
-        }
-    }
-    if ignored.is_empty() {
-        // No untrusted layer set either key: the merged values are the
-        // trusted ones.
-        return ignored;
-    }
-    let mut table_json = resolved
-        .get(table)
-        .and_then(|table| table.get("overload_resume"))
-        .and_then(Json::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for key in OVERLOAD_RESUME_TRUSTED_ONLY_KEYS {
-        table_json.remove(*key);
-    }
-    table_json.extend(trusted);
-    *settings = match serde_json::from_value(Json::Object(table_json)) {
-        Ok(floored) => floored,
-        Err(error) => {
-            tracing::warn!(
-                component = "ah-cli",
-                operation = "security_floor",
-                error = %error,
-                "[anti_halting.overload_resume] could not be read back from the trusted layers; \
-                 the spec's defaults are used"
-            );
-            Default::default()
-        }
+    let other = if table == crate::live_anti_halting::ANTI_HALTING_KEY {
+        crate::live_anti_halting::ANTI_HALTING_KEBAB_KEY
+    } else {
+        crate::live_anti_halting::ANTI_HALTING_KEY
     };
+    let defaults = OverloadResumeSettings::default();
+    let mut ignored = Vec::new();
+    for (key, write) in OVERLOAD_RESUME_WRITERS {
+        // A `null` is a layer unsetting the key, which the merge reads as
+        // "keep the lower value": it is skipped, as it is there.
+        let mut winner: Option<Json> = None;
+        for spelling in [table, other] {
+            let Some(history) =
+                provenance.changes.get(&format!("{spelling}.overload_resume.{key}"))
+            else {
+                continue;
+            };
+            let dotted = format!("overload_resume.{key}");
+            if history
+                .iter()
+                .any(|(scope, _)| provenance.trust_tier(*scope) == Tier::Untrusted)
+                && !ignored.contains(&dotted)
+            {
+                ignored.push(dotted);
+            }
+            if winner.is_none() {
+                winner = history
+                    .iter()
+                    .rfind(|(scope, value)| {
+                        provenance.trust_tier(*scope) != Tier::Untrusted && !value.is_null()
+                    })
+                    .map(|(_, value)| value.clone());
+            }
+        }
+        // Read alone, so the table's own validation applies to this value
+        // with the others at their defaults.
+        let read = winner.and_then(|value| {
+            let mut alone = serde_json::Map::new();
+            alone.insert(key.to_string(), value);
+            serde_json::from_value::<OverloadResumeSettings>(Json::Object(alone))
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        component = "ah-cli",
+                        operation = "security_floor",
+                        key = %key,
+                        error = %error,
+                        "[anti_halting.overload_resume] {key} cannot be used; its default applies"
+                    );
+                })
+                .ok()
+        });
+        write(settings, read.as_ref().unwrap_or(&defaults));
+    }
     for key in &ignored {
         tracing::warn!(
             component = "ah-cli",
             operation = "security_floor",
             key = %key,
-            "[anti_halting] {key} is set by a repository's configuration and ignored: only the \
-             user's or the system's configuration (or `ah --config`) may set it"
+            "[anti_halting] {key} is set by a configuration layer that may not set it (a \
+             repository's, or a workspace file not enrolled) and is ignored: only the user's or \
+             the system's configuration, or `ah --config`, may set it"
         );
     }
     ignored
@@ -694,39 +738,41 @@ impl ClampedConsumerKeys {
     }
 
     /// The action `[anti_halting.proxy_silence] on_silence` resolves to after
-    /// the floor (HD-AREQ2/HD-AREQ3), or `None` when no layer named one.
+    /// the floor (HD-AREQ2/HD-AREQ3) under the `[anti_halting]` spelling
+    /// `table` (`anti_halting` or `anti-halting`, as
+    /// [`crate::live_anti_halting::anti_halting_table_key`] names it), or
+    /// `None` when no layer named one there.
     ///
     /// Text rather than a [`FloorVerdict`], which carries a bool: this is a
     /// `Monotonicity::Ladder` key. Both spellings of the `[anti_halting]`
-    /// table are declared keys, and the stricter of the two answers, because
-    /// a layer may write either and the floor matches literal dotted paths.
+    /// table are declared keys, because a layer may write either and the
+    /// floor matches literal dotted paths; the caller names the one the
+    /// merged read uses (SEC-923). With no table at all no layer named the
+    /// key, and the answer is `None`.
     ///
     /// A non-text effective value for a ladder key is a floor bug, and the
     /// fail-safe reading of one is the safe rung rather than the request.
-    pub fn proxy_silence_on_silence(&self) -> Option<String> {
-        [
-            SecurityCriticalKey::AntiHaltingProxySilenceOnSilence,
-            SecurityCriticalKey::AntiHaltingProxySilenceOnSilenceKebab,
-        ]
-        .into_iter()
-        .filter_map(|key| match self.report.row(key) {
-            None => None,
-            Some(row) if row.refusal().is_some() => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
-            Some(row) => match &row.effective {
-                Some(SecurityValue::Text(action)) => Some(action.clone()),
-                Some(_) => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
-                None => None,
-            },
-        })
-        // Two tables naming different actions is not a shape the floor can
-        // order, so the safe rung wins.
-        .reduce(|a, b| {
-            if a == PROXY_SILENCE_SAFE_ACTION || b == PROXY_SILENCE_SAFE_ACTION {
-                PROXY_SILENCE_SAFE_ACTION.to_string()
-            } else {
-                a
+    pub fn proxy_silence_on_silence_in(&self, table: Option<&str>) -> Option<String> {
+        let key = match table? {
+            crate::live_anti_halting::ANTI_HALTING_KEY => {
+                SecurityCriticalKey::AntiHaltingProxySilenceOnSilence
             }
-        })
+            crate::live_anti_halting::ANTI_HALTING_KEBAB_KEY => {
+                SecurityCriticalKey::AntiHaltingProxySilenceOnSilenceKebab
+            }
+            // A spelling this floor does not know is not one it can vouch
+            // for: the safe rung.
+            _ => return Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+        };
+        let row = self.report.row(key)?;
+        if row.refusal().is_some() {
+            return Some(PROXY_SILENCE_SAFE_ACTION.to_string());
+        }
+        match &row.effective {
+            Some(SecurityValue::Text(action)) => Some(action.clone()),
+            Some(_) => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+            None => None,
+        }
     }
 
     /// The floor's verdict on `monitoring.record-llm-traffic-in-ahr` (HD-AREQ5): the
@@ -1012,6 +1058,14 @@ pub fn explain_rows(report: &PolicyFloorReport) -> Vec<ExplainRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-1043: every trusted-only `[anti_halting.overload_resume]` key has
+    /// a writer, in the same order, so none is left as the merged read had it.
+    #[test]
+    fn overload_resume_writers_cover_the_trusted_only_keys() {
+        let written: Vec<&str> = OVERLOAD_RESUME_WRITERS.iter().map(|(key, _)| *key).collect();
+        assert_eq!(written, OVERLOAD_RESUME_TRUSTED_ONLY_KEYS);
+    }
     use ah_config_types::policy_floor::{ConfigScopeTier, FloorRefusalKind};
     use config_core::Scope;
     use serde_json::json;

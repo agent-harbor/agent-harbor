@@ -4214,15 +4214,24 @@ async fn run_raw_tls_mitm_launch(
 
     // ---- SESSION SILENCE DETECTION, ALSO AT CONFIG-VALIDATION TIME ----
     //
-    // HD-AREQ2 (`specs/Halt-Discovery.md` § "Session silence detection"). A
-    // separate opt-in from the capture above: it stores no payload, so no
+    // HD-AREQ2 (`specs/Halt-Discovery.md` § "Session silence detection"),
+    // on by default since HD-AREQ8 and switched independently of the capture
+    // above (the launcher passes the flag when it is on): it stores no payload, so no
     // trust class refuses it, but an unusable threshold is an error here
     // rather than a session that is silently unwatched.
     let proxy_silence_policy = proxy_silence.policy()?;
-    if proxy_silence_policy.is_some() && notification_socket.is_none() {
+    // A sink is a recorder too: a launch inside the macOS sandbox binds no
+    // socket and delivers to the recorder's sink, and the detector is
+    // installed on that path (`NotificationSocketServer::sink_only`). Since
+    // HD-AREQ8 every such launch passes the flag, so a warning keyed on the
+    // socket alone would say "not watched" of every one of them, falsely.
+    if proxy_silence_policy.is_some()
+        && notification_socket.is_none()
+        && notification_sink.is_none()
+    {
         tracing::warn!(
-            "--proxy-silence-threshold without --notification-socket: there is no recorder to \
-             raise a silence incident with, so the session is not watched"
+            "--proxy-silence-threshold without --notification-socket or --notification-sink: \
+             there is no recorder to raise a silence incident with, so the session is not watched"
         );
     }
 
@@ -6162,7 +6171,8 @@ async fn run_proxy_server(
              to hand the traffic to, so none is captured"
         );
     }
-    // HD-AREQ2: a separate opt-in, resolved here for the same reason — an
+    // HD-AREQ2: switched separately (on by default since HD-AREQ8), and
+    // resolved here for the same reason — an
     // unusable threshold must not start a session that is silently unwatched.
     let proxy_silence_policy = proxy_silence.policy()?;
     if proxy_silence_policy.is_some() && notification_socket.is_none() {

@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: H1-H5 done. H5 (macOS) is COMPLETED on =m4=: all 14 Verification entries are =passing=, every count equal to its Linux count. The last gap — the two =ah-command-trace-e2e-tests= entries failing at the harness command they name — is closed, and the literal =just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt= now passes 16/16 in 64.9s. CAUSE: =codex exec= did not exit after =task_complete= while its =plugins-curated-repo-sync= thread ran =git ls-remote= against a hard-coded =https://github.com/openai/plugins.git=, spending the cells' 120s =RECORD_TIMEOUT= on Codex startup work unrelated to the proxy path under test. FIX: =tests/support/codex_proxy_record.rs= writes =[features] plugins = false= into each run's isolated =CODEX_HOME= — Codex's only gate on that thread — and asserts per cell that the sync left no trace. =RECORD_TIMEOUT= was NOT raised, no assertion was relaxed and no skip was added; the recorded upstream traffic was measured identical with the feature on and off. Everything else in H5 was already closed: GAP #1 (=ah-background-proc=) and GAP #2 (=ah-server=) fixed through =ah_ipc::peer::seatbelt_peer= and the =sandboxed_peer= alias, and the MITM interposition-shim question settled as a coverage note rather than a gap. TWO THINGS STAY OPEN AND ARE NOT H5's: the issue file's robustness items (bound the =Command::output()= pipe drain behind the child's exit, and make the timeout report the tree it waited on) keep =issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-...org= at =:status: open=; and H3/H4's =ah-tui= / =ah-cli= entries were measured with =--lib= added to the named command, so the full-package macOS number is still unmeasured and that caveat is recorded in place.
-  :last_updated: 2026-11-02
+  :last_updated: 2026-12-19
   :current_milestone: H5
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
   :manager: @anti-halting-mgr
@@ -27,6 +27,7 @@
   | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
   | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | completed |
   | H7 | =gpu-server-002= | =overload-resume@anti-halting-mgr= | =~/ah/overload-resume/agent-harbor= | completed |
+  | H8-H9 | | | | completed |
 
 * Milestones
 
@@ -860,6 +861,117 @@
       Codex waits for response headers without one; there the budget stands
       and an HTTP red/green has nothing to fail.
     - Every test proven by a falsifying mutation of the code it guards.
+
+** H8: The silence detector is on by default and notifies
+   :PROPERTIES:
+   :status: completed
+   :depends_on: H3
+   :complexity: small
+   :END:
+
+*** Goal
+    HD-AREQ8, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection → Configuration]].
+
+*** Deliverables
+    - [X] =ProxySilenceSettings::default()= has =enabled = true=, with
+      =on_silence = "notify"= and =unattended_only = true= unchanged
+      (crates/ah-command-trace-server/src/anti_halting/config.rs).
+    - [X] Configuration.md and configuration-keys-inventory.md print the
+      new default.
+
+*** Verification
+    Test-first: each test is shown failing on the code before the change.
+    - test_name: test_proxy_silence_is_on_by_default_and_notifies
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+      description: The defaults, and an =[anti_halting]= table that does not mention the subsection, read through =AntiHaltingSettings=, watch for silence with =notify= and =unattended_only=
+      vacuity_guard: Also asserts the =threshold= default, so a defaults struct that is never read cannot pass
+      negative_control: =enabled = false= in the table reads back off
+      falsifying_mutation: =enabled: false= in =ProxySilenceSettings::default()= turns it red
+      status: passing
+    - test_name: a_launch_with_no_proxy_silence_config_is_watched_and_notifies
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: A launch whose user and repository configurations say nothing about =[anti_halting.proxy_silence]= passes the proxy =--proxy-silence-threshold 600000ms --proxy-silence-on notify --proxy-silence-unattended-only true=, and the recorder no investigator
+      vacuity_guard: Asserts the full flag vector, not only that it is non-empty
+      negative_control: =[anti_halting.proxy_silence] enabled = false= and =[anti_halting] enabled = false= each pass no flags
+      falsifying_mutation: The old =enabled: false= default leaves the vector empty
+      status: passing
+
+** H9: The investigator takes the operator's prompt file
+   :PROPERTIES:
+   :status: completed
+   :depends_on: H4
+   :complexity: small
+   :END:
+
+*** Goal
+    HD-AREQ9, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § The operator's prompt file]].
+
+*** Deliverables
+    - [X] =[anti_halting.proxy_silence.investigator] prompt_file=, default
+      empty, a known key of the subsection (=InvestigatorSettings=,
+      =INVESTIGATOR_KEYS=); read from trusted scopes only by the existing
+      subsection floor.
+    - [X] One reader, =ah_tui::silence_investigation::read_operator_prompt=:
+      tilde expansion, absolute path, regular file, UTF-8, not empty, at most
+      32 KiB; every refusal names the key.
+    - [X] The launcher reads it when the session would be investigated; a
+      refusal is reported once and the launch passes =notify= to the proxy
+      and no investigator to the recorder. Both launch reads go through one
+      resolution that applies both floors first.
+    - [X] The recorder reads it again for each investigation, off the async
+      workers and before the budget admits it; a refusal is reported and
+      that incident is not investigated.
+    - [X] =ah agent record= given no =--silence-investigator= (the unattended
+      path, which records =ah agent start=) resolves it through the same
+      floors and check (=recorder_silence_investigator_json=), so the
+      recorder does not answer =investigate= with the defaults.
+    - [X] The proxy's "not watched" warning names a missing socket *and*
+      sink, so sandboxed macOS launches, which deliver to the sink, are not
+      falsely reported unwatched now that every launch passes the flag.
+    - [X] =investigation_prompt= appends the text after the verdict and
+      filing instructions, under a heading that says it does not lift them.
+
+*** Verification
+    Test-first: each test is shown failing on the code before the change.
+    - test_name: an_operator_prompt_file_is_read_or_refused_naming_the_key
+      file: crates/ah-tui/src/silence_investigation.rs
+      description: A readable file (including a =~/= path) returns its text; an empty key returns none; a missing, relative, directory, non-UTF-8, NUL-holding, whitespace-only or over-32-KiB file is refused with =prompt_file= in the reason
+      vacuity_guard: The readable case asserts the exact text returned
+      negative_control: An empty key is not an error
+      falsifying_mutation: Dropping the size check, or the UTF-8 check, turns the corresponding cell red
+      status: passing
+    - test_name: the_operator_prompt_follows_the_task_and_does_not_replace_it
+      file: crates/ah-tui/src/silence_investigation.rs
+      description: With operator text, the task still carries the evidence, the boundary and the verdict command, and the operator's text comes after them under its heading; without it there is no heading
+      vacuity_guard: Asserts the operator text appears exactly once
+      negative_control: No operator text, no operator heading
+      falsifying_mutation: Prepending instead of appending turns it red
+      status: passing
+    - test_name: the_recorder_s_task_reads_the_prompt_file_each_time
+      file: crates/ah-tui/src/silence_investigation.rs
+      description: =investigation_task= (what the recorder launches) carries the file's current text, carries the edited text after the file changes, and is refused naming the key once the file is gone
+      vacuity_guard: Asserts the first text is gone from the second task
+      negative_control: No file configured still yields a task
+      falsifying_mutation: Reading the file once and caching it leaves the second task with the first text
+      status: passing
+    - test_name: an_unusable_prompt_file_leaves_the_session_notified
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: A trusted =on_silence = "investigate"= with a missing =prompt_file= passes =--proxy-silence-on notify= and no investigator JSON (read through =recorder_silence_investigator_json=, which =ah agent record= calls); with a readable file it passes =investigate= and JSON carrying the path
+      vacuity_guard: The readable arm asserts =investigate= and the path in the JSON
+      negative_control: The readable arm is the control
+      falsifying_mutation: Skipping the launch-time read leaves =investigate= on the missing-file arm
+      status: passing
+    - test_name: a_repository_cannot_set_the_prompt_file
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: A repository =prompt_file= is not read: it neither reaches the investigator nor, pointing at a missing file, turns a trusted investigation off
+      vacuity_guard: Asserts =investigate= still reaches the proxy
+      negative_control: The same key in the user layer is read
+      falsifying_mutation: Reading the prompt file from the merged, unfloored settings turns it red
+      status: passing
+    - test_name: the_investigator_settings_survive_the_trip_or_fall_back
+      file: crates/ah-tui/src/record/request_capture_record_tests.rs
+      description: =prompt_file= travels to the recorder with the rest of the table
+      status: passing
 
 ** LEGACY-M4: Agent Anti Halting legacy follow-ups
    :PROPERTIES:

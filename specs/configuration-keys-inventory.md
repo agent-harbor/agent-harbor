@@ -681,9 +681,10 @@ Configuration keys (under `[anti_halting.proxy_silence]`; `on_silence` is
 security-critical, the other three are not). The underscore spelling is the only
 one accepted, because the policy floor matches the literal dotted path:
 
-- `anti_halting.proxy_silence.enabled` (boolean, default `false`) - Watch the session for
-  silence: when the proxy has seen no LLM request for `threshold`, classify the silence by
-  how the last exchange ended and raise one incident per silent period
+- `anti_halting.proxy_silence.enabled` (boolean, default `true`, Halt-Discovery HD-AREQ8) -
+  Watch the session for silence: when the proxy has seen no LLM request for `threshold`,
+  classify the silence by how the last exchange ended and raise one incident per silent
+  period
   - **CLI** (proxy): `--proxy-silence-threshold` (its presence is the switch)
   - **Sources**: Halt-Discovery.md §"Session silence detection", Configuration.md
     §"`[anti_halting.proxy_silence]` Section"
@@ -746,6 +747,15 @@ resolves and floors them and passes them to the recorder, which owns the launch:
   - **CLI** (recorder): `--silence-investigator`
   - **Sources**: Halt-Discovery.md §"Investigation of silent sessions",
     ah-lib/guides/Recording-Issues.md
+- `anti_halting.proxy_silence.investigator.prompt_file` (string, default `""`,
+  Halt-Discovery HD-AREQ9) - A file of the operator's instructions, added to the
+  investigation's task after Agent Harbor's own (which it does not lift); empty adds none.
+  Tilde-expanded and absolute; a regular UTF-8 file with no NUL byte, not only whitespace,
+  at most 32 KiB. Read by the
+  launcher at launch, where an unusable file is reported naming the key and the session's
+  silences are only notified, and by the recorder for each investigation
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"The operator's prompt file"
 
 **Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
 `AntiHaltingSettings`)

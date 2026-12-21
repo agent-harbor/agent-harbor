@@ -2646,7 +2646,8 @@ pub struct LlmApiProxy {
     /// LLM traffic capture for its AHR file (HD-AREQ5, installed when
     /// `--record-llm-traffic-in-ahr` resolved for a trusted session) and the
     /// session-silence watch (HD-AREQ2, installed when
-    /// `--proxy-silence-threshold` was given). Two independent opt-ins
+    /// `--proxy-silence-threshold` was given, which the launcher does by
+    /// default since HD-AREQ8). Two independent settings
     /// ([`Self::set_exchange_monitors`]).
     monitors: crate::traffic_capture::ExchangeMonitors,
     /// OpenTelemetry export of this proxy's LLM spans, when configured
