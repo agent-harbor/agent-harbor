@@ -38,13 +38,21 @@
 //!   `--add-dir`, whose `CLAUDE.md` it reads with
 //!   `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`; an agent with none
 //!   goes on to the next step.
-//! - **Proxy** (step 4, [`proxy_step`]): the hook point the LLM API proxy's
-//!   response edits fill (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`).
-//!   Antigravity CLI's is the proxy turning its `enable-customization-kind-rule`
-//!   flag on in the `listExperiments` answer it relays: the plan asks for it
+//! - **Proxy** (step 4, [`proxy_step`]): the LLM API proxy's response edits
+//!   (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`, step 3 of its
+//!   ranking). Antigravity CLI's is the proxy turning its
+//!   `enable-customization-kind-rule` flag on in the `listExperiments` answer
+//!   it relays: the plan asks for it
 //!   ([`DeliveryPlanner::request_experiment_flag`]), for `agents-md` here and
-//!   for agy's rules and instructions in [`name_experiment_flag_route`]. The
-//!   read injection for the other agents is not implemented.
+//!   for agy's rules and instructions in [`name_experiment_flag_route`]. Any
+//!   other agent's is the **read injection**, taken only when a proxy is in
+//!   the path and the agent's `proxy-read` record is `supported` with its
+//!   read-tool form: the plan asks the proxy to inject a read of each file
+//!   the agent does not read ([`DeliveryPlanner::request_read_injection`]),
+//!   and the line is `delivered`, naming the planned route
+//!   ([`read_injection_route`]). No record is `supported` until it is
+//!   measured against the stand-in, so every agent still takes the last
+//!   resort there.
 //! - **Last resort** (steps 5 and 6), only where no proxy step is available:
 //!   the text of the files the agent does not read, through Agent Harbor's
 //!   system-prompt delivery, else in front of the first user turn, each
@@ -53,8 +61,11 @@
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::AgentSoftware;
+use ah_domain_types::agent_config_delivery::{
+    ConversationRule, ReadToolForm, ReadTrigger, TouchTool,
+};
 use ah_scenario_format::agent_question::config_facet::{
-    AgentsMdStep, Basis, ConfigFacet, ConfigSupport, NativeForm,
+    AgentsMdStep, Basis, ConfigFacet, ConfigSupport, NativeForm, ProxyConversation, ProxyReadForm,
 };
 use ah_scenario_format::agent_question::config_facet_records::{
     AGENTS_MD_NATIVE, INSTRUCTIONS, INSTRUCTIONS_AGENTS_MD, PROXY_READ,
@@ -286,14 +297,69 @@ pub enum ProxyStep {
     /// The line is `delivered` with this route, and the plan asks the proxy
     /// for the edit ([`DeliveryPlanner::request_experiment_flag`]).
     ExperimentFlag(String),
-    /// The chain stops at the proxy step: the value is the proxy's to deliver
-    /// once its response edit runs. The line is `partial` with this detail
-    /// (what the agent gets in the meantime). The read injection
-    /// (`Proxy-Delivery.md` § The read injection, SAC-M16) replaces this with
-    /// the planned route it hands the proxy (`ProxyDeliverySpec`).
-    Pending(String),
+    /// The read injection (`Proxy-Delivery.md` § The read injection,
+    /// SAC-M16 phase 2c): the proxy injects a call of the agent's read tool,
+    /// in the form its `proxy-read` record gives, on each file the agent
+    /// does not read. The line is `delivered` with the planned route
+    /// ([`read_injection_route`]), and the plan asks the proxy for it
+    /// ([`DeliveryPlanner::request_read_injection`]).
+    ReadInjection(ProxyReadForm),
     /// Not available: why. The chain goes on to the last resort.
     Unavailable(String),
+}
+
+/// The planned route a value the read injection delivers names in the
+/// launch report: "read injected on <trigger> through `<tool>`"
+/// (Proxy-Delivery.md § "Ledger, report and events").
+pub fn read_injection_route(trigger: &ReadTrigger, tool: &str) -> String {
+    format!("read injected on {} through `{tool}`", trigger.describe())
+}
+
+/// The proxy's spelling of a `proxy-read` record's form: the read tool and
+/// how the agent's conversations are told apart, as the launcher hands them
+/// to the proxy (`ah_domain_types::agent_config_delivery::ReadInjection`).
+/// An other argument whose authored value is not JSON text is taken as a
+/// string.
+pub fn read_tool_form(form: &ProxyReadForm) -> (ReadToolForm, ConversationRule) {
+    let tool = ReadToolForm {
+        name: form.tool.to_string(),
+        path_argument: form.path_argument.to_string(),
+        path_template: form.path_template.map(str::to_string),
+        other_arguments: form
+            .other_arguments
+            .iter()
+            .map(|(name, value)| {
+                (
+                    (*name).to_string(),
+                    serde_json::from_str(value)
+                        .unwrap_or_else(|_| serde_json::Value::String((*value).to_string())),
+                )
+            })
+            .collect(),
+        load_marker: form.load_marker.map(str::to_string),
+        touch_tools: form
+            .touch_tools
+            .iter()
+            .map(|(name, argument)| TouchTool {
+                name: (*name).to_string(),
+                path_argument: (*argument).to_string(),
+            })
+            .collect(),
+    };
+    let conversation = match form.conversation {
+        ProxyConversation::Unnamed => ConversationRule::Unnamed,
+        ProxyConversation::Headers {
+            conversation,
+            subagent,
+        } => ConversationRule::Headers {
+            conversation: conversation.to_string(),
+            subagent: subagent.map(str::to_string),
+        },
+        ProxyConversation::BodyField(pointer) => ConversationRule::BodyField {
+            pointer: pointer.to_string(),
+        },
+    };
+    (tool, conversation)
 }
 
 /// The proxy step for `target` in `launch`
@@ -304,9 +370,12 @@ pub enum ProxyStep {
 ///   unavailable;
 /// - Antigravity CLI: the proxy turns `enable-customization-kind-rule` on in
 ///   the `listExperiments` answer it relays ([`ProxyStep::ExperimentFlag`]);
-/// - any other agent: the read injection, available only where the agent's
-///   `proxy-read` record is `supported`. No record exists yet, so every agent
-///   takes the last resort.
+/// - any other agent: the read injection ([`ProxyStep::ReadInjection`]),
+///   available only where the agent's `proxy-read` record is `supported`
+///   and names the read tool's form. No authored record does yet (each is
+///   `unverified` until measured against the stand-in, Proxy-Delivery.md
+///   § The tool map), so every agent takes the last resort; a test gives the
+///   translator a measured record through its facet table.
 pub fn proxy_step(target: &TargetAgent, launch: &LaunchFacts) -> ProxyStep {
     if launch.proxy_in_path == Some(false) {
         return ProxyStep::Unavailable(
@@ -316,12 +385,14 @@ pub fn proxy_step(target: &TargetAgent, launch: &LaunchFacts) -> ProxyStep {
     if target.agent == AgentSoftware::AntiGravity {
         return ProxyStep::ExperimentFlag(EXPERIMENT_FLAG_ROUTE.to_string());
     }
-    match target.facet(PROXY_READ).support {
-        ConfigSupport::Supported => ProxyStep::Pending(
-            "the proxy's read injection (Proxy-Delivery.md § The read injection) is not \
-             implemented yet"
-                .to_string(),
-        ),
+    let facet = target.facet(PROXY_READ);
+    match facet.support {
+        ConfigSupport::Supported => match facet.native_form {
+            Some(NativeForm::ProxyRead(form)) => ProxyStep::ReadInjection(form),
+            _ => ProxyStep::Unavailable(
+                "the agent's proxy-read record names no read-tool form".to_string(),
+            ),
+        },
         ConfigSupport::Partial(why) => {
             ProxyStep::Unavailable(format!("the agent's proxy read is partial: {why}"))
         }
@@ -655,9 +726,18 @@ fn beyond_configuring(
             report.push(line);
             return;
         }
-        ProxyStep::Pending(detail) => {
-            line.result = ReportResult::Partial;
-            line.detail = format!("proxy: {detail} ({why})");
+        ProxyStep::ReadInjection(form) => {
+            // Phase 2c's trigger: the workspace's root AGENTS.md and the
+            // ones down to the start directory, on the conversation's first
+            // tool-declaring request (Proxy-Delivery.md § Triggers).
+            let trigger = ReadTrigger::SessionStart;
+            delivery.request_read_injection(line.key.clone(), missing, &form, trigger.clone());
+            line.result = ReportResult::Delivered;
+            line.detail = format!(
+                "proxy: {} of {} ({why})",
+                read_injection_route(&trigger, form.tool),
+                list(missing)
+            );
             report.push(line);
             return;
         }
@@ -718,7 +798,7 @@ pub fn name_experiment_flag_route(
     }
     let route = match proxy_step(target, delivery.launch()) {
         ProxyStep::ExperimentFlag(route) => Some(route),
-        ProxyStep::Pending(_) | ProxyStep::Unavailable(_) => None,
+        ProxyStep::ReadInjection(_) | ProxyStep::Unavailable(_) => None,
     };
     for line in report.lines.iter_mut().filter(|line| {
         matches!(line.kind.as_str(), "rule" | "instructions")
@@ -951,6 +1031,142 @@ mod tests {
         // No agent has a proxy-read record yet: the read is unverified.
         assert!(
             matches!(proxy_step(&claude, &in_path), ProxyStep::Unavailable(why) if why.contains("unverified"))
+        );
+    }
+
+    /// Claude Code's read tool, as a measured `proxy-read` record would
+    /// give it (the form the stand-in's tool profiles exercise).
+    const CLAUDE_READ: ProxyReadForm = ProxyReadForm {
+        tool: "Read",
+        path_argument: "file_path",
+        path_template: None,
+        other_arguments: &[],
+        touch_tools: &[("Read", "file_path"), ("Edit", "file_path")],
+        load_marker: Some("Contents of {path}"),
+        conversation: ProxyConversation::Headers {
+            conversation: "x-claude-code-session-id",
+            subagent: Some("x-claude-code-agent-id"),
+        },
+    };
+
+    /// Claude Code at 2.1.322 read against a facet table holding only a
+    /// `proxy-read` record of `support` and `form`, as a test gives the
+    /// translator a measured record (no authored record is changed).
+    fn claude_with_proxy_read(support: ConfigSupport, form: Option<NativeForm>) -> TargetAgent {
+        use ah_scenario_format::agent_question::capabilities::VersionScope;
+        use ah_scenario_format::agent_question::config_facet::{ConfigFacetEntry, ConfigFacets};
+        let entries: &'static [ConfigFacetEntry] = Box::leak(
+            vec![ConfigFacetEntry {
+                agent: AgentSoftware::Claude,
+                versions: VersionScope::From("2.1.322"),
+                key: PROXY_READ,
+                support,
+                native_form: form,
+                features: &[],
+                known_paths: &[],
+                basis: Basis::Measured {
+                    version: "2.1.322",
+                    record: "a unit test's synthetic measured record",
+                },
+            }]
+            .into_boxed_slice(),
+        );
+        TargetAgent {
+            facets: ConfigFacets::new(Box::leak(Box::new([entries]))),
+            ..TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into()))
+        }
+    }
+
+    /// SAC-M16 phase 2c: a `supported` record with its form takes the read
+    /// injection; without a proxy, without the form, or `unverified`, it
+    /// does not. Falsifying mutation: `proxy_step` answering
+    /// `ReadInjection` for a record that is not `supported` (the unverified
+    /// case fails), or ignoring `proxy_in_path` (the no-proxy case fails).
+    /// Negative control: the authored records (no `proxy-read` record) give
+    /// `Unavailable`.
+    #[test]
+    fn a_measured_proxy_read_record_takes_the_read_injection() {
+        let in_path = LaunchFacts {
+            proxy_in_path: Some(true),
+            ..LaunchFacts::default()
+        };
+        let no_proxy = LaunchFacts {
+            proxy_in_path: Some(false),
+            ..LaunchFacts::default()
+        };
+        let measured = claude_with_proxy_read(
+            ConfigSupport::Supported,
+            Some(NativeForm::ProxyRead(CLAUDE_READ)),
+        );
+        assert_eq!(
+            proxy_step(&measured, &in_path),
+            ProxyStep::ReadInjection(CLAUDE_READ)
+        );
+        assert!(matches!(
+            proxy_step(&measured, &no_proxy),
+            ProxyStep::Unavailable(why) if why.contains("no LLM API proxy")
+        ));
+        let formless = claude_with_proxy_read(ConfigSupport::Supported, None);
+        assert!(matches!(
+            proxy_step(&formless, &in_path),
+            ProxyStep::Unavailable(why) if why.contains("no read-tool form")
+        ));
+        let unverified = claude_with_proxy_read(
+            ConfigSupport::Unverified("not measured"),
+            Some(NativeForm::ProxyRead(CLAUDE_READ)),
+        );
+        assert!(matches!(
+            proxy_step(&unverified, &in_path),
+            ProxyStep::Unavailable(why) if why.contains("unverified")
+        ));
+        let authored = TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into()));
+        assert!(matches!(
+            proxy_step(&authored, &in_path),
+            ProxyStep::Unavailable(_)
+        ));
+    }
+
+    /// The record's form reaches the proxy's spelling field by field.
+    /// Falsifying mutation: `read_tool_form` dropping the load marker or the
+    /// sub-agent header.
+    #[test]
+    fn the_read_tool_form_is_handed_over_as_the_record_spells_it() {
+        let (tool, conversation) = read_tool_form(&CLAUDE_READ);
+        assert_eq!(tool.name, "Read");
+        assert_eq!(tool.path_argument, "file_path");
+        assert_eq!(tool.path_template, None);
+        assert!(tool.other_arguments.is_empty());
+        assert_eq!(tool.load_marker.as_deref(), Some("Contents of {path}"));
+        assert_eq!(tool.touch_tools.len(), 2);
+        assert_eq!(
+            conversation,
+            ConversationRule::Headers {
+                conversation: "x-claude-code-session-id".to_string(),
+                subagent: Some("x-claude-code-agent-id".to_string()),
+            }
+        );
+        let codex = ProxyReadForm {
+            tool: "shell_command",
+            path_argument: "command",
+            path_template: Some("cat -- {path}"),
+            other_arguments: &[("timeout_ms", "10000"), ("justification", "not json")],
+            touch_tools: &[],
+            load_marker: None,
+            conversation: ProxyConversation::Headers {
+                conversation: "session_id",
+                subagent: None,
+            },
+        };
+        let (tool, _) = read_tool_form(&codex);
+        assert_eq!(tool.other_arguments["timeout_ms"], serde_json::json!(10000));
+        assert_eq!(
+            tool.other_arguments["justification"],
+            serde_json::json!("not json"),
+            "an authored value that is not JSON is a string"
+        );
+        assert_eq!(
+            read_injection_route(&ReadTrigger::SessionStart, "Read"),
+            "read injected on session start through `Read`"
         );
     }
 

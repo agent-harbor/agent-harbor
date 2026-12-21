@@ -1122,6 +1122,142 @@ fn sac_m16_agy_rule_flag_is_asked_of_the_proxy_only_when_something_needs_it() {
     }
 }
 
+/// SAC-M16 phase 2c (Proxy-Delivery.md § "Where proxy delivery ranks", § "The
+/// read injection"): an agent whose chain passes the native and configuring
+/// steps reaches the proxy step when a proxy is in the path and its
+/// `proxy-read` record is `supported`. MiniMax Code started in `pkg/` does
+/// not read the root `AGENTS.md` and has no session-private copy; given a
+/// measured `proxy-read` record (a test's facet table: no authored record is
+/// changed), its `agents-md` line is `delivered` with the planned route and
+/// the plan asks the proxy to inject a read of the root file, with nothing
+/// for the first user turn. Falsifying mutations: `beyond_configuring`
+/// ignoring `ProxyStep::ReadInjection` (the line is then the first user
+/// turn's `partial`), or `request_read_injection` dropping the files.
+/// Negative controls: the authored records, and the measured record without
+/// a proxy in the path, take the first user turn and ask the proxy nothing.
+#[test]
+fn sac_m16_a_measured_proxy_read_record_plans_the_read_injection() {
+    use ah_domain_types::agent_config_delivery::{ConversationRule, ReadTrigger};
+    use ah_scenario_format::agent_question::capabilities::VersionScope;
+    use ah_scenario_format::agent_question::config_facet::{
+        CONFIG_FACETS, ConfigFacetEntry, ConfigFacets, ProxyConversation, ProxyReadForm,
+    };
+    use ah_scenario_format::agent_question::config_facet_records::PROXY_READ;
+
+    let mut log = TestLog::new("sac_m16_a_measured_proxy_read_record_plans_the_read_injection");
+    const FORM: ProxyReadForm = ProxyReadForm {
+        tool: "read_file",
+        path_argument: "path",
+        path_template: None,
+        other_arguments: &[],
+        touch_tools: &[],
+        load_marker: None,
+        conversation: ProxyConversation::Unnamed,
+    };
+    let mut entries: Vec<ConfigFacetEntry> = CONFIG_FACETS.entries().cloned().collect();
+    entries.push(ConfigFacetEntry {
+        agent: AgentSoftware::MinimaxCode,
+        versions: VersionScope::From("0.7.6"),
+        key: PROXY_READ,
+        support: ConfigSupport::Supported,
+        native_form: Some(NativeForm::ProxyRead(FORM)),
+        features: &[],
+        known_paths: &[],
+        basis: Basis::Measured {
+            version: "0.7.6",
+            record: "SAC-M16 phase 2c test: a synthetic measured record",
+        },
+    });
+    let table: &'static [ConfigFacetEntry] = Box::leak(entries.into_boxed_slice());
+    let measured = TargetAgent {
+        facets: ConfigFacets::new(Box::leak(Box::new([table]))),
+        ..TargetAgent::new(AgentSoftware::MinimaxCode, Some("0.7.6".to_string()))
+    };
+    let launch = Launch::new(
+        true,
+        &[
+            ("AGENTS.md", "SACM16ROOT\n"),
+            ("pkg/notes.txt", "SACM16NOTES\n"),
+        ],
+    )
+    .start_in("pkg");
+    let resolution = resolve_user("");
+    let inputs = AgentConfigInputs {
+        resolution: &resolution,
+        extensions: Vec::new(),
+        consent: &NoConsent,
+        hook_runtime: Default::default(),
+    };
+    let plan_with = |target: &TargetAgent, proxy: bool| {
+        plan_for_launch(
+            &inputs,
+            target,
+            &launch.context,
+            &LaunchFacts {
+                proxy_in_path: Some(proxy),
+                ..LaunchFacts::default()
+            },
+        )
+    };
+    let agents_md = |plan: &AgentConfigPlan| -> ReportLine {
+        plan.report
+            .lines
+            .iter()
+            .find(|line| line.key == AGENTS_MD_KEY)
+            .cloned()
+            .expect("the agents-md line")
+    };
+    let root = launch.workspace.join("AGENTS.md");
+
+    let plan = plan_with(&measured, true);
+    log.record("measured, proxy", &plan);
+    let line = agents_md(&plan);
+    assert_eq!(line.result, ReportResult::Delivered, "{line:?}");
+    assert!(
+        line.detail
+            .starts_with("proxy: read injected on session start through `read_file` of "),
+        "{line:?}"
+    );
+    assert!(
+        line.detail.contains(&root.display().to_string()),
+        "{line:?}"
+    );
+    let injection = plan.delivery.read_injection.clone().expect("the read injection");
+    assert_eq!(injection.tool.name, "read_file");
+    assert_eq!(injection.tool.path_argument, "path");
+    assert_eq!(injection.conversation, ConversationRule::Unnamed);
+    assert_eq!(injection.values.len(), 1, "{injection:?}");
+    assert_eq!(injection.values[0].key, AGENTS_MD_KEY);
+    assert_eq!(injection.values[0].path, root);
+    assert_eq!(injection.values[0].trigger, ReadTrigger::SessionStart);
+    assert!(
+        plan.delivery.first_turn.is_none(),
+        "{:?}",
+        plan.delivery.first_turn
+    );
+    assert!(plan.delivery.system_prompt.is_none());
+
+    for (name, plan) in [
+        ("measured, no proxy", plan_with(&measured, false)),
+        (
+            "authored",
+            plan_with(
+                &TargetAgent::new(AgentSoftware::MinimaxCode, Some("0.7.6".to_string())),
+                true,
+            ),
+        ),
+    ] {
+        log.record(name, &plan);
+        let line = agents_md(&plan);
+        assert_eq!(line.result, ReportResult::Partial, "{name}: {line:?}");
+        assert!(
+            line.detail.starts_with("first user turn only"),
+            "{name}: {line:?}"
+        );
+        assert!(plan.delivery.read_injection.is_none(), "{name}");
+    }
+}
+
 /// Without an `[agent-config]` section the default `agents-md = true` is the
 /// only thing planned: each launcher agent's report has exactly its
 /// `agents-md` line, and every other concept plans nothing.

@@ -4497,10 +4497,11 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub agent_config_probed_version: std::sync::OnceLock<Option<String>>,
 
-    /// The report keys of the values for which the proxy turns agy's rule
-    /// flag on (SAC-M16), for [`Self::agent_config_delivery_spec`]. Not a flag.
+    /// What the proxy delivers for this launch (SAC-M16), for
+    /// [`Self::agent_config_delivery_spec`]. Not a flag.
     #[arg(skip)]
-    pub agent_config_experiment_flag: std::sync::OnceLock<Vec<String>>,
+    pub agent_config_proxy_delivery:
+        std::sync::OnceLock<crate::agent_config_launch::ProxyDeliveryPlan>,
 
     /// The recorder that holds this launch's prompt, to type after the
     /// agent's first turn ([`hand_launch_prompt_to_recorder`]): its IPC

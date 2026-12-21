@@ -261,6 +261,59 @@ pub enum NativeForm {
         /// Where, as the agent spells it.
         at: &'static str,
     },
+    /// The agent's read tool as the LLM API proxy injects a call of it
+    /// (`proxy-read`; `specs/Shared-Agent-Configuration/Proxy-Delivery.md`
+    /// § The tool map, SAC-M16).
+    ProxyRead(ProxyReadForm),
+}
+
+/// The `proxy-read` record's form: the agent's read tool, its path argument
+/// and other required arguments, the tools whose path arguments count as a
+/// touch, the agent's own load marker, and how its conversations are told
+/// apart (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § The tool
+/// map, § Start and lifecycle). The launcher copies it into the proxy's
+/// spec (`ah_domain_types::agent_config_delivery::ReadToolForm`); the
+/// proxy injects a call only when a request declares [`Self::tool`] with a
+/// schema that has [`Self::path_argument`] and requires nothing else but
+/// [`Self::other_arguments`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProxyReadForm {
+    /// The tool's name as the agent declares it (`Read`).
+    pub tool: &'static str,
+    /// The argument the absolute path goes in (`file_path`).
+    pub path_argument: &'static str,
+    /// How the path is written into [`Self::path_argument`], with `{path}`
+    /// for it; `None`: the argument is the path itself.
+    pub path_template: Option<&'static str>,
+    /// The tool's other required arguments, as `(name, JSON value text)`.
+    pub other_arguments: &'static [(&'static str, &'static str)],
+    /// The tools whose path arguments count as touching a path, as `(tool,
+    /// argument)` (phase 2d's directory and glob triggers).
+    pub touch_tools: &'static [(&'static str, &'static str)],
+    /// The text the agent's own load of a file leaves in its history, with
+    /// `{path}` for the absolute path (Claude Code's `Contents of {path}`).
+    pub load_marker: Option<&'static str>,
+    /// How the agent names a conversation.
+    pub conversation: ProxyConversation,
+}
+
+/// How an agent names its conversation in a request
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § Start and
+/// lifecycle, Which conversations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProxyConversation {
+    /// It names none.
+    Unnamed,
+    /// Request headers: the conversation's, and a sub-agent's within it.
+    Headers {
+        /// The header naming the conversation (`X-Claude-Code-Session-Id`).
+        conversation: &'static str,
+        /// The header naming a sub-agent's conversation
+        /// (`x-claude-code-agent-id`).
+        subagent: Option<&'static str>,
+    },
+    /// A request body field, at this JSON pointer.
+    BodyField(&'static str),
 }
 
 /// The configuring steps of `agents-md`
@@ -435,7 +488,8 @@ impl NativeForm {
             NativeForm::Command { .. }
             | NativeForm::Subagent { .. }
             | NativeForm::Rule { .. }
-            | NativeForm::PermissionRules { .. } => None,
+            | NativeForm::PermissionRules { .. }
+            | NativeForm::ProxyRead(_) => None,
         }
     }
 }

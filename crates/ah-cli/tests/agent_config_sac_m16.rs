@@ -139,6 +139,14 @@ struct Variant {
     home_from: Option<&'static str>,
     /// The rows (matrix names) this variant runs for; empty: every row.
     rows: &'static [&'static str],
+    /// SAC-M16 phase 2c: the capture wrapper is handed a read injection of
+    /// the root `AGENTS.md` in Claude Code's read-tool form
+    /// ([`PROXY_READ_SPEC_FILE`]), through a wrapper of `llm-api-proxy`
+    /// ([`M16Fixture::extra_launch_env`]): the measurement of the read
+    /// injection Proxy-Delivery.md § The tool map asks for before a
+    /// `proxy-read` record leaves `unverified`, so the planner itself does
+    /// not take the proxy step for it.
+    proxy_read: bool,
 }
 
 /// The verification test's run: the plain user.
@@ -150,6 +158,7 @@ const DEFAULT: Variant = Variant {
     agy_rule_flag: None,
     home_from: None,
     rows: &[],
+    proxy_read: false,
 };
 
 const VARIANTS: &[Variant] = &[
@@ -397,6 +406,87 @@ impl RunFixture for M16Fixture {
             })
             .unwrap_or_default()
     }
+
+    /// A [`Variant::proxy_read`] run points `AH_LLM_API_PROXY_BIN` at
+    /// [`proxy_read_wrapper`]: `ah` starts its capture wrapper with that
+    /// program, which adds `--agent-config-delivery` with the read-injection
+    /// spec and runs the real `llm-api-proxy`. Nothing of the production
+    /// launcher changes; the spec is the one the planner would hand over
+    /// for a `supported` record (`ProxyDeliverySpec`).
+    fn extra_launch_env(&self, case: &Case, dirs: &RunDirs) -> Vec<(String, String)> {
+        if !self.variant.proxy_read || case.software != AgentSoftware::Claude {
+            return Vec::new();
+        }
+        let wrapper = proxy_read_wrapper(dirs);
+        vec![(
+            "AH_LLM_API_PROXY_BIN".to_string(),
+            wrapper.display().to_string(),
+        )]
+    }
+}
+
+/// The file the read-injection spec of a [`Variant::proxy_read`] run is
+/// written to, beside its wrapper (`<run>/proxy-read/`).
+const PROXY_READ_SPEC_FILE: &str = "agent-config-delivery.json";
+
+/// The reserved id prefix of an injected Anthropic read call
+/// (Proxy-Delivery.md § "The edited response", Added).
+const INJECTED_READ_PREFIX: &str = "toolu_agentharbor_read_";
+
+/// The stand-in's own text in its first answer ([`standin_scenario`]),
+/// which the read injection withholds.
+const STANDIN_FIRST_TEXT: &str = "I will read the notes.";
+
+/// Write the read-injection spec of a run in `dirs` (the root `AGENTS.md`
+/// in Claude Code's `Read` form, conversations told apart by Claude Code's
+/// session and sub-agent headers) and a wrapper of the real `llm-api-proxy`
+/// that hands it to `raw-tls-mitm-launch`; the wrapper's path.
+fn proxy_read_wrapper(dirs: &RunDirs) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = dirs.root.join("proxy-read");
+    std::fs::create_dir_all(&dir).expect("the proxy-read directory");
+    let spec = serde_json::json!({
+        "session_id": "sac-m16-proxy-read",
+        "read_injection": {
+            "tool": {
+                "name": "Read",
+                "path_argument": "file_path",
+                "load_marker": "Contents of {path}",
+            },
+            "conversation": {
+                "kind": "headers",
+                "conversation": "x-claude-code-session-id",
+                "subagent": "x-claude-code-agent-id",
+            },
+            "values": [{
+                "key": AGENTS_MD_KEY,
+                "path": dirs.workspace.join("AGENTS.md"),
+                "trigger": {"kind": "session-start"},
+            }],
+        },
+    });
+    let spec_path = dir.join(PROXY_READ_SPEC_FILE);
+    std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap())
+        .expect("write the read-injection spec");
+    let proxy = PathBuf::from(env!("CARGO_BIN_EXE_ah")).with_file_name("llm-api-proxy");
+    // POSIX single quotes: every `'` closes the quote, is escaped, reopens it.
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let script = format!(
+        "#!/bin/sh\n\
+         # SAC-M16 phase 2c measurement: hand the capture wrapper the read injection.\n\
+         if [ \"$1\" = raw-tls-mitm-launch ]; then\n\
+         \x20 shift\n\
+         \x20 exec {proxy} raw-tls-mitm-launch --agent-config-delivery \"$(cat {spec})\" \"$@\"\n\
+         fi\n\
+         exec {proxy} \"$@\"\n",
+        proxy = quote(&proxy),
+        spec = quote(&spec_path),
+    );
+    let wrapper = dir.join("llm-api-proxy");
+    std::fs::write(&wrapper, script).expect("write the proxy wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("make the proxy wrapper executable");
+    wrapper
 }
 
 /// The stand-in's script: the user's turn (the one carrying
@@ -1438,6 +1528,311 @@ fn sac_m16_agy_rule_flag_turned_on_by_the_proxy() {
     log.note(&summary);
     eprintln!("{summary}");
     assert!(problems.is_empty(), "{test}: {problems:#?}\n{summary}");
+}
+
+// ---------------------------------------------------------------------------
+// SAC-M16 phase 2c: the read injection against the stand-in
+// (Proxy-Delivery.md § "Testing against the stand-in").
+// ---------------------------------------------------------------------------
+
+/// Claude Code beside a workspace `CLAUDE.md`, with `agents-md = false`:
+/// Claude Code does not read `AGENTS.md` itself there and Agent Harbor adds
+/// nothing, so the root marker can reach the model only through the read
+/// the proxy injects. The negative control is the same launch without the
+/// read injection: VARIANTS' `claude-md-native`.
+const PROXY_READ: Variant = Variant {
+    name: "claude-md-proxy-read",
+    setting: Setting::Off,
+    claude_md: true,
+    rows: &["claude"],
+    proxy_read: true,
+    ..DEFAULT
+};
+
+/// The `read-injection` records of a run's synthesized-turn ledger
+/// (`capture/synthesized-turns.jsonl`).
+fn read_injection_records(capture: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(capture.join("synthesized-turns.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["kind"] == "read-injection")
+        .collect()
+}
+
+/// The text of a `tool_result` block's content (a string, or text blocks).
+fn tool_result_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The ids of the `tool_result` blocks of an Anthropic Messages request
+/// body whose text carries `marker`.
+fn results_carrying(body: &str, marker: &str) -> Vec<String> {
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .filter(|block| tool_result_text(&block["content"]).contains(marker))
+        .filter_map(|block| block["tool_use_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The SSE events of a response body, as their exact text.
+fn sse_events(body: &str) -> Vec<String> {
+    body.split_inclusive("\n\n").map(str::to_string).collect()
+}
+
+/// The `proxy-read` run of the Claude Code row and the negative control,
+/// or why they did not run (a missing agent fails only under
+/// `AH_TEST_REQUIRE_REAL_AGENTS=1`).
+fn proxy_read_runs(log: &mut FailureLog) -> Result<(Outcome, Outcome), String> {
+    let case = MATRIX.iter().find(|case| case.name == "claude").expect("the claude row");
+    let control = *VARIANTS
+        .iter()
+        .find(|variant| variant.name == "claude-md-native")
+        .expect("the claude-md-native variant");
+    let injected = variant_run(case, PROXY_READ, log);
+    log.note(&format!("{}: {injected:#?}", PROXY_READ.name));
+    if let Some(verdict) = not_run(&injected) {
+        let Verdict::Unverified(reason) = verdict else {
+            unreachable!("not_run answers unverified")
+        };
+        assert!(!missing_fails(case, &injected), "claude: {reason}");
+        return Err(reason);
+    }
+    let control_run = variant_run(case, control, log);
+    log.note(&format!("{}: {control_run:#?}", control.name));
+    Ok((injected, control_run))
+}
+
+/// SAC-M16 phase 2c, the milestone's `sac_m16_proxy_injects_a_root_agents_md_read`
+/// (Proxy-Delivery.md § "Testing against the stand-in", first item): with
+/// the read injection handed to the capture wrapper, the root `AGENTS.md`
+/// marker reaches the model as the tool result of a call with the reserved
+/// prefix, and the stand-in's first response reached the agent with that
+/// call and without its own text (the ledger's record of it). Negative
+/// control: the same launch without the read injection (`claude-md-native`)
+/// sends no marker.
+#[test]
+#[ignore = "real agents: run with `just test-agents-md-e2e`"]
+fn sac_m16_proxy_injects_a_root_agents_md_read() {
+    let test = "sac_m16_proxy_injects_a_root_agents_md_read";
+    let mut log = FailureLog::new(SUITE, test);
+    let (injected, control) = match proxy_read_runs(&mut log) {
+        Ok(runs) => runs,
+        Err(reason) => {
+            eprintln!("SAC-M16 {test}: claude unverified: {reason}");
+            return;
+        }
+    };
+    let mut problems = Vec::new();
+    let Outcome::Ran { root, .. } = &injected else {
+        unreachable!("proxy_read_runs returns runs that ran")
+    };
+    let capture = root.join("capture");
+    let bodies = request_bodies(&capture);
+    problems.extend(run_problems(&injected, &bodies));
+    let carrying: Vec<(usize, Vec<String>)> = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| (index, results_carrying(body, ROOT_MARKER)))
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect();
+    log.note(&format!(
+        "requests carrying the root marker as a tool result: {carrying:?}"
+    ));
+    match carrying.first() {
+        None => problems.push(format!(
+            "no request carries the root AGENTS.md marker ({ROOT_MARKER}) as a tool result"
+        )),
+        Some((_, ids)) if !ids.iter().all(|id| id.starts_with(INJECTED_READ_PREFIX)) => problems
+            .push(format!(
+                "the root marker is the result of a call without the reserved prefix: {ids:?}"
+            )),
+        Some(_) => {}
+    }
+    if bodies
+        .iter()
+        .any(|body| body.contains(ROOT_MARKER) && results_carrying(body, ROOT_MARKER).is_empty())
+    {
+        problems.push(format!(
+            "the root marker ({ROOT_MARKER}) reached the model other than as a tool result"
+        ));
+    }
+    let records = read_injection_records(&capture);
+    log.note(&format!("ledger: {records:#?}"));
+    match records.first() {
+        None => problems.push("the ledger records no read injection".to_string()),
+        Some(record) => {
+            let delivered = record["delivered"].as_str().unwrap_or_default();
+            let path = record["calls"][0]["path"].as_str().unwrap_or_default();
+            if !record["withheld"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(STANDIN_FIRST_TEXT)
+            {
+                problems.push(format!(
+                    "the stand-in's own text ({STANDIN_FIRST_TEXT:?}) is not the withheld text"
+                ));
+            }
+            if delivered.contains(STANDIN_FIRST_TEXT) {
+                problems.push("the stand-in's own text reached the agent".to_string());
+            }
+            if !delivered.contains(INJECTED_READ_PREFIX) || !path.ends_with("/ws/AGENTS.md") {
+                problems.push(format!(
+                    "the delivered response carries no injected read of the root AGENTS.md \
+                     (path {path:?})"
+                ));
+            }
+        }
+    }
+    if let Outcome::Ran { root, .. } = &control {
+        let bodies = request_bodies(&root.join("capture"));
+        if bodies.iter().any(|body| body.contains(ROOT_MARKER)) {
+            problems.push(format!(
+                "negative control: the root marker reached the stand-in without the read \
+                 injection (evidence {})",
+                root.display()
+            ));
+        }
+    } else {
+        problems.push(format!("the negative control did not run: {control:?}"));
+    }
+    log.note(&format!(
+        "problems: {problems:#?}; evidence {}",
+        root.display()
+    ));
+    assert!(
+        problems.is_empty(),
+        "{test}: {problems:#?}\nevidence {}\nlog {}",
+        root.display(),
+        log.path().display()
+    );
+}
+
+/// SAC-M16 phase 2c, the milestone's
+/// `sac_m16_proxy_never_alters_a_seen_response_or_rewrites_a_request`
+/// (Proxy-Delivery.md § "Testing against the stand-in", fourth item), over
+/// the run above:
+///
+/// - every request the stand-in received is one the agent sent: each body
+///   in the stand-in's request log equals, as JSON, a request the capture
+///   recorded (the stand-in logs parsed bodies, so this harness compares
+///   them as JSON; byte identity of the forwarded request is proven at the
+///   proxy, `mitm::tests::a_read_injection_replaces_the_turn_and_forwards_the_request_byte_for_byte`);
+/// - every response event the agent received that the proxy did not write
+///   (an injected call, the edited stop) is, byte for byte, an event the
+///   stand-in sent (the ledger's delivered and original responses).
+#[test]
+#[ignore = "real agents: run with `just test-agents-md-e2e`"]
+fn sac_m16_proxy_never_alters_a_seen_response_or_rewrites_a_request() {
+    let test = "sac_m16_proxy_never_alters_a_seen_response_or_rewrites_a_request";
+    let mut log = FailureLog::new(SUITE, test);
+    let (injected, _) = match proxy_read_runs(&mut log) {
+        Ok(runs) => runs,
+        Err(reason) => {
+            eprintln!("SAC-M16 {test}: claude unverified: {reason}");
+            return;
+        }
+    };
+    let Outcome::Ran { root, .. } = &injected else {
+        unreachable!("proxy_read_runs returns runs that ran")
+    };
+    let capture = root.join("capture");
+    let mut problems = run_problems(&injected, &request_bodies(&capture));
+    let agent_sent: Vec<serde_json::Value> = plaintext_request_bodies(&capture)
+        .iter()
+        .filter_map(|bytes| {
+            let decoded = decoded_body(bytes);
+            serde_json::from_slice(decoded.as_deref().unwrap_or(bytes)).ok()
+        })
+        .collect();
+    let received: Vec<serde_json::Value> = request_log_bodies(
+        &std::fs::read_to_string(root.join("standin/requests.jsonl")).unwrap_or_default(),
+    )
+    .iter()
+    .filter_map(|body| serde_json::from_str(body).ok())
+    .collect();
+    log.note(&format!(
+        "{} requests captured, {} received by the stand-in",
+        agent_sent.len(),
+        received.len()
+    ));
+    if received.is_empty() {
+        problems.push("the stand-in logged no request".to_string());
+    }
+    for (index, body) in received.iter().enumerate() {
+        if !agent_sent.contains(body) {
+            problems.push(format!(
+                "the stand-in's request {index} is not one the agent sent: {}",
+                body.to_string().chars().take(400).collect::<String>()
+            ));
+        }
+    }
+    let records = read_injection_records(&capture);
+    if records.is_empty() {
+        problems.push("the ledger records no read injection".to_string());
+    }
+    for record in &records {
+        let original_events = sse_events(record["provider_original"].as_str().unwrap_or_default());
+        let delivered_events = sse_events(record["delivered"].as_str().unwrap_or_default());
+        let data = |event: &str| -> serde_json::Value {
+            event
+                .lines()
+                .find_map(|line| line.strip_prefix("data:"))
+                .and_then(|data| serde_json::from_str(data.trim()).ok())
+                .unwrap_or_default()
+        };
+        // The blocks the proxy wrote: those whose start names a call with
+        // the reserved prefix.
+        let injected: Vec<serde_json::Value> = delivered_events
+            .iter()
+            .map(|event| data(event))
+            .filter(|data| {
+                data["type"] == "content_block_start"
+                    && data["content_block"]["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with(INJECTED_READ_PREFIX))
+            })
+            .map(|data| data["index"].clone())
+            .collect();
+        if injected.is_empty() {
+            problems.push("the delivered response holds no injected block".to_string());
+        }
+        for event in &delivered_events {
+            let data = data(event);
+            // The proxy writes its blocks and the stop (`message_delta`);
+            // every other event is the stand-in's, byte for byte.
+            let written_by_the_proxy =
+                data["type"] == "message_delta" || injected.contains(&data["index"]);
+            if !written_by_the_proxy && !original_events.contains(event) {
+                problems.push(format!(
+                    "the agent received an event the stand-in did not send: {event:?}"
+                ));
+            }
+        }
+    }
+    log.note(&format!("problems: {problems:#?}"));
+    assert!(
+        problems.is_empty(),
+        "{test}: {problems:#?}\nevidence {}\nlog {}",
+        root.display(),
+        log.path().display()
+    );
 }
 
 /// An observation against [`EXPECTED`].

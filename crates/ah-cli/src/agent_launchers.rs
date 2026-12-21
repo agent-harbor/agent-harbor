@@ -6135,6 +6135,7 @@ mod tests {
             experiment_flag: Some(ah_domain_types::agent_config_delivery::ExperimentFlagEdit {
                 values: vec!["agent-config.instructions.agents-md".into()],
             }),
+            read_injection: None,
         };
         let args: Vec<String> = [
             "raw-tls-mitm-launch",

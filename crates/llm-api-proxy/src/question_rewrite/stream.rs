@@ -76,16 +76,21 @@ struct OpenCall {
     final_args: Option<String>,
 }
 
-/// One SSE event: its exact bytes and its parsed `data` JSON.
+/// One SSE event: its exact bytes and its parsed `data` JSON. Shared with
+/// the read injection's response writers (`crate::read_injection::writer`),
+/// which split and re-encode events the same way.
 #[derive(Debug, Clone)]
-struct Event {
-    raw: Vec<u8>,
-    json: Option<Value>,
-    done_marker: bool,
+pub(crate) struct Event {
+    /// The event's exact bytes, its terminating blank line included.
+    pub(crate) raw: Vec<u8>,
+    /// Its `data` lines joined and parsed as JSON, when they are JSON.
+    pub(crate) json: Option<Value>,
+    /// Its data is the `[DONE]` sentinel (Chat Completions, Responses).
+    pub(crate) done_marker: bool,
 }
 
 impl Event {
-    fn parse(raw: Vec<u8>) -> Self {
+    pub(crate) fn parse(raw: Vec<u8>) -> Self {
         let mut data = String::new();
         let mut any = false;
         for line in String::from_utf8_lossy(&raw).lines() {
@@ -108,7 +113,7 @@ impl Event {
     }
 
     /// The event's bytes with its data replaced by `json`.
-    fn render(&self, json: &Value) -> Vec<u8> {
+    pub(crate) fn render(&self, json: &Value) -> Vec<u8> {
         let mut out = String::new();
         let mut data_written = false;
         for line in String::from_utf8_lossy(&self.raw).lines() {
@@ -128,13 +133,13 @@ impl Event {
         out.into_bytes()
     }
 
-    fn event_type(&self) -> Option<&str> {
+    pub(crate) fn event_type(&self) -> Option<&str> {
         self.json.as_ref()?.get("type")?.as_str()
     }
 }
 
 /// The end of the first complete SSE event in `buf` (after its blank line).
-fn event_end(buf: &[u8]) -> Option<usize> {
+pub(crate) fn event_end(buf: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < buf.len() {
         match buf[i] {

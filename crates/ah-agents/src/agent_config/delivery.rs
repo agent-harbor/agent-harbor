@@ -196,6 +196,7 @@ pub struct DeliveryPlanner<'a> {
     permissions: Option<super::permissions::NativePermissions>,
     launch_hooks: Option<super::hooks::registration::LaunchHookRegistration>,
     experiment_flag: Vec<String>,
+    read_injection: Option<ah_domain_types::agent_config_delivery::ReadInjection>,
 }
 
 impl<'a> DeliveryPlanner<'a> {
@@ -218,6 +219,7 @@ impl<'a> DeliveryPlanner<'a> {
             permissions: None,
             launch_hooks: None,
             experiment_flag: Vec::new(),
+            read_injection: None,
         }
     }
 
@@ -470,6 +472,38 @@ impl<'a> DeliveryPlanner<'a> {
         }
     }
 
+    /// Ask the proxy the agent's traffic passes to inject a read of each of
+    /// `files`, in the agent's read-tool form `form` (its `proxy-read`
+    /// record), on `trigger`, for the value whose report key is `key`
+    /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "The read
+    /// injection"). The files keep the order they are asked in (root first).
+    /// A file asked for twice is injected once. Nothing is written.
+    pub fn request_read_injection(
+        &mut self,
+        key: impl Into<String>,
+        files: &[PathBuf],
+        form: &ah_scenario_format::agent_question::config_facet::ProxyReadForm,
+        trigger: ah_domain_types::agent_config_delivery::ReadTrigger,
+    ) {
+        use ah_domain_types::agent_config_delivery::{ReadInjection, ReadValue};
+        let key = key.into();
+        let (tool, conversation) = super::agents_md::read_tool_form(form);
+        let injection = self.read_injection.get_or_insert_with(|| ReadInjection {
+            tool,
+            conversation,
+            values: Vec::new(),
+        });
+        for path in files {
+            if !injection.values.iter().any(|value| &value.path == path) {
+                injection.values.push(ReadValue {
+                    key: key.clone(),
+                    path: path.clone(),
+                    trigger: trigger.clone(),
+                });
+            }
+        }
+    }
+
     /// Hand the launcher hook entries to merge into its own hook
     /// configuration (`super::hooks::registration`).
     pub fn set_launch_hooks(&mut self, hooks: super::hooks::registration::LaunchHookRegistration) {
@@ -498,6 +532,7 @@ impl<'a> DeliveryPlanner<'a> {
             permissions: self.permissions,
             launch_hooks: self.launch_hooks,
             experiment_flag: self.experiment_flag,
+            read_injection: self.read_injection,
         }
     }
 }
@@ -538,6 +573,13 @@ pub struct DeliveryPlan {
     /// answers it relays (the launcher hands the proxy a
     /// `ProxyDeliverySpec` for them); empty: no edit.
     pub experiment_flag: Vec<String>,
+    /// The read injection the proxy is asked for: the files the agent gets
+    /// through injected reads of its own read tool, and that tool's form
+    /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "The read
+    /// injection"; the launcher hands it to the proxy in its
+    /// `ProxyDeliverySpec`). `None`: none. Like the flag edit, it writes
+    /// nothing and changes no launch argument.
+    pub read_injection: Option<ah_domain_types::agent_config_delivery::ReadInjection>,
 }
 
 impl DeliveryPlan {

@@ -65,10 +65,14 @@ pub const AGENTS_MD_NESTED: &str = "nested";
 pub const AGENTS_MD_USER_LEVEL: &str = "user-level";
 /// The agent's read tool as the LLM API proxy injects it
 /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § The tool map).
+/// A record's form is [`super::config_facet::NativeForm::ProxyRead`].
 /// No record holds it yet: every agent's read reads `unverified` (no
 /// record), so the `agents-md` chain takes its last resort wherever it
-/// would reach the proxy read. The records, and the key's entry in
-/// `CONFIG_KEYS`, come with the proxy read injection (SAC-M16).
+/// would reach the proxy read, until a record is measured against the
+/// stand-in (Proxy-Delivery.md § The tool map; SAC-M16 phase 2c wrote the
+/// proxy's side and gives a measured record only to its tests). The
+/// records, and the key's entry in `CONFIG_KEYS`, come with those
+/// measurements.
 pub const PROXY_READ: &str = "proxy-read";
 /// `agent-config.rules.<name>`.
 pub const RULES: &str = "rules";

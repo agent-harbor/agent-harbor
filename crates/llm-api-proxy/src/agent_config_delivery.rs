@@ -6,8 +6,12 @@
 //! what the proxy does for a session whose launcher handed it a
 //! [`ProxyDeliverySpec`].
 //!
-//! The proxy only ever edits **responses**, never a request (SAC-AREQ10). The
-//! one edit implemented here is **Antigravity CLI's experiment flag**
+//! The proxy only ever edits **responses**, never a request (SAC-AREQ10). Two
+//! edits are carried by this stage: the **read injection** (§ "The read
+//! injection", SAC-AREQ9; its decision and response writers are
+//! [`crate::read_injection`], and this stage holds its latch, ledger and
+//! events: [`AgentConfigDelivery::plan_read_injection`]), and
+//! **Antigravity CLI's experiment flag**
 //! (§ "Antigravity CLI's experiment flag", SAC-AREQ8): agy loads its rules and
 //! instruction files (`AGENTS.md`, `~/.gemini/AGENTS.md`,
 //! `~/.gemini/config/rules/`, `.agents/rules/`) only when Google's answer to
@@ -40,13 +44,15 @@
 //! execution id [`PROXY_DELIVERY_EVENT_ID`]. They are best effort, in order,
 //! and every one is also logged.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ah_domain_types::agent_config_delivery::{
-    ANTIGRAVITY_RULE_FLAG, LEDGER_KIND_EXPERIMENT_FLAG, PROXY_DELIVERY_EVENT_ID, ProxyDeliverySpec,
+    ANTIGRAVITY_RULE_FLAG, LEDGER_KIND_EXPERIMENT_FLAG, LEDGER_KIND_READ_INJECTION,
+    PROXY_DELIVERY_EVENT_ID, ProxyDeliverySpec, ReadTrigger,
 };
 use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
 use ah_rest_api_contract::types::SessionLogLevel;
@@ -54,7 +60,10 @@ use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::monitor_bootstrap::{LEDGER_ORIGIN, LEDGER_SCHEMA, SynthesizedTurnLedger};
+use crate::monitor_bootstrap::{
+    LEDGER_ORIGIN, LEDGER_SCHEMA, RequestHeaders, SynthesizedTurnLedger,
+};
+use crate::read_injection::{EditRecord, ReadInjectionPlan, ReadLatch};
 
 /// The hosts that serve Antigravity CLI's Cloud Code calls, `listExperiments`
 /// among them (agy 1.5.18; `crate::mitm`'s backend support endpoints).
@@ -292,6 +301,38 @@ pub struct AgentConfigDelivery {
     /// The session's first `streamGenerateContent` request has passed.
     generated: AtomicBool,
     events: EventChannel,
+    /// The read injections in flight, per conversation and file
+    /// ([`crate::read_injection::ReadLatch`]).
+    read_latch: Arc<ReadLatch>,
+    /// The keys of the read-injection events sent once (a conversation that
+    /// does not declare the read tool, an injected read answered with an
+    /// error), so a condition the history keeps repeating is reported once.
+    reported: Mutex<HashSet<String>>,
+}
+
+/// How a read-injection session event bears on its value
+/// (Proxy-Delivery.md § "Ledger, report and events": "It is `info` for an
+/// injection and for a skip that leaves the value to a later trigger, and
+/// `warn` when the value may not reach the agent in that conversation: a
+/// missing read tool, a refused read, a ledger failure or a provider
+/// refusal").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadEventLevel {
+    /// An injection, or a skip that leaves the value to a later trigger:
+    /// `info`.
+    Info,
+    /// The value may not reach the agent in that conversation: `warn`.
+    MayNotReach,
+}
+
+impl ReadEventLevel {
+    /// The session log level the event is sent at.
+    fn session_level(self) -> SessionLogLevel {
+        match self {
+            Self::Info => SessionLogLevel::Info,
+            Self::MayNotReach => SessionLogLevel::Warn,
+        }
+    }
 }
 
 impl AgentConfigDelivery {
@@ -309,13 +350,31 @@ impl AgentConfigDelivery {
             .clone();
         let ledger = SynthesizedTurnLedger::open(&ledger_path)?;
         let events = EventChannel::new(spec.event_socket.clone(), spec.session_id.clone());
-        Ok(Self {
+        let stage = Self {
             spec,
             ledger,
             recognised: AtomicBool::new(false),
             generated: AtomicBool::new(false),
             events,
-        })
+            read_latch: Arc::new(ReadLatch::default()),
+            reported: Mutex::new(HashSet::new()),
+        };
+        // A value whose trigger this proxy does not know (one a later
+        // launcher added) is never injected: said once, at the start.
+        if let Some(injection) = &stage.spec.read_injection {
+            for value in injection.values.iter().filter(|v| v.trigger == ReadTrigger::Unknown) {
+                stage.read_event(
+                    ReadEventLevel::MayNotReach,
+                    format!(
+                        "{}: {} has {}: this proxy never injects its read",
+                        value.key,
+                        value.path.display(),
+                        value.trigger.describe()
+                    ),
+                );
+            }
+        }
+        Ok(stage)
     }
 
     /// The spec.
@@ -326,6 +385,85 @@ impl AgentConfigDelivery {
     /// Where the ledger is.
     pub fn ledger_path(&self) -> &Path {
         self.ledger.path()
+    }
+
+    /// Whether the spec asks for the read injection.
+    pub fn injects_reads(&self) -> bool {
+        self.spec.read_injection.is_some()
+    }
+
+    /// The read injection planned for the response to one inference request
+    /// (`method`, `target`, its `headers` and JSON body `payload`), or `None`
+    /// when its response is relayed as the provider sends it
+    /// ([`crate::read_injection::plan`]). The request is only read.
+    pub fn plan_read_injection<H: RequestHeaders + ?Sized>(
+        self: &Arc<Self>,
+        method: &str,
+        target: &str,
+        headers: &H,
+        payload: &Value,
+    ) -> Option<ReadInjectionPlan> {
+        crate::read_injection::plan(self, method, target, headers, payload)
+    }
+
+    /// The latch of the read injections in flight.
+    pub(crate) fn read_latch(&self) -> &Arc<ReadLatch> {
+        &self.read_latch
+    }
+
+    /// A read-injection session event: a `log` event with tool execution id
+    /// [`PROXY_DELIVERY_EVENT_ID`] at `level`'s session log level
+    /// (Proxy-Delivery.md § "Ledger, report and events": each injection,
+    /// refusal, skip and failure).
+    pub(crate) fn read_event(&self, level: ReadEventLevel, message: String) {
+        self.event(level.session_level(), message);
+    }
+
+    /// [`Self::read_event`], once per `key` for the session.
+    pub(crate) fn read_event_once(
+        &self,
+        key: String,
+        level: ReadEventLevel,
+        message: impl FnOnce() -> String,
+    ) {
+        let first = self.reported.lock().unwrap_or_else(|poison| poison.into_inner()).insert(key);
+        if first {
+            self.read_event(level, message());
+        }
+    }
+
+    /// Record one read injection in the ledger before its bytes are
+    /// released (`kind: read-injection`, the bootstrap's
+    /// `agent-harbor.synthesized-turn.v1` format): the delivered bytes and
+    /// their SHA-256, the provider's original response, the withheld text
+    /// and calls, and each injected call's id, tool and path. `Err` (why)
+    /// when it cannot be written, and then nothing is injected. The bytes
+    /// are the agent-facing ones before secret rehydration, so the ledger
+    /// never holds a secret the proxy restored for the agent.
+    pub(crate) fn record_read_injection(
+        &self,
+        conversation: &str,
+        record: &EditRecord<'_>,
+    ) -> Result<(), String> {
+        let entry = json!({
+            "schema": LEDGER_SCHEMA,
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "kind": LEDGER_KIND_READ_INJECTION,
+            "origin": LEDGER_ORIGIN,
+            "session_id": self.spec.session_id,
+            "conversation": conversation,
+            "wire": record.wire.as_str(),
+            "streaming": record.streaming,
+            "calls": record.calls.iter().map(|call| call.ledger_entry()).collect::<Vec<_>>(),
+            "withheld": {
+                "text": record.withheld_text,
+                "calls": record.withheld_calls,
+            },
+            "provider_original": String::from_utf8_lossy(record.provider_original),
+            "delivered_sha256": hex::encode(Sha256::digest(record.delivered)),
+            "delivered": String::from_utf8_lossy(record.delivered),
+        });
+        self.ledger.append(&entry).map_err(|error| format!("{error:#}"))
     }
 
     /// Whether this session's `listExperiments` answers are this stage's to

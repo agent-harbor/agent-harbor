@@ -253,6 +253,7 @@ fn spec(event_socket: Option<PathBuf>) -> ProxyDeliverySpec {
         experiment_flag: Some(ExperimentFlagEdit {
             values: vec!["agent-config.instructions.agents-md".to_string()],
         }),
+        read_injection: None,
     }
 }
 

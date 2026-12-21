@@ -89,6 +89,13 @@ pub trait RunFixture {
     fn standin_args(&self, _case: &Case) -> Vec<String> {
         Vec::new()
     }
+    /// Variables the launch's environment gets after the harness's own (a
+    /// later entry wins): SAC-M16 phase 2c points `AH_LLM_API_PROXY_BIN` at
+    /// a wrapper that hands the capture wrapper a proxy-delivery spec, to
+    /// measure an agent's read injection before its record is `supported`.
+    fn extra_launch_env(&self, _case: &Case, _dirs: &RunDirs) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// `1` makes a launcher agent that is not installed fail a matrix test
@@ -1421,16 +1428,18 @@ pub fn run_agent(
     ));
 
     let before = snapshot_operator_files();
+    let mut env = launch_env(
+        case,
+        &program,
+        &dirs,
+        &credential,
+        &bus,
+        &standin.url(),
+        |name| std::env::var(name).ok(),
+    );
+    env.extend(fixture.extra_launch_env(case, &dirs));
     let launch = Launch {
-        env: launch_env(
-            case,
-            &program,
-            &dirs,
-            &credential,
-            &bus,
-            &standin.url(),
-            |name| std::env::var(name).ok(),
-        ),
+        env,
         command: launch_command(case, &cwd, drive, &prompt, &bus),
     };
     let mut argv = LaunchArgv {

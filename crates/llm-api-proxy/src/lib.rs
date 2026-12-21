@@ -70,6 +70,10 @@ pub mod proxy;
 pub mod proxy_admin;
 pub mod question_rewrite;
 pub mod rate_limit_wait;
+/// Shared Agent Configuration's read injection: the decision and the
+/// response writers (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`
+/// § "The read injection", SAC-M16).
+pub mod read_injection;
 pub mod remote;
 pub mod request_log;
 pub mod request_recorder;

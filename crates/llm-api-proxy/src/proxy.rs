@@ -2612,6 +2612,15 @@ pub struct LlmApiProxy {
     /// share: the bootstrap's at-most-once latch belongs to one session.
     monitor_bootstraps:
         Arc<RwLock<HashMap<String, Arc<crate::monitor_bootstrap::MonitorBootstrap>>>>,
+    /// SAC-M16 phase 2c: each session's Shared Agent Configuration proxy
+    /// delivery (its read injection;
+    /// `specs/Shared-Agent-Configuration/Proxy-Delivery.md`), keyed by the
+    /// session's API key and filled by
+    /// [`Self::register_agent_config_delivery`]. Like the bootstrap it
+    /// belongs to one session. The managed proxy's hand-over of a delivery is
+    /// not wired yet: it waits on SEC-861(b) and SEC-897.
+    agent_config_deliveries:
+        Arc<RwLock<HashMap<String, Arc<crate::agent_config_delivery::AgentConfigDelivery>>>>,
     /// `RAR5`: each prepared session's durable account ledger (its row in the
     /// daemon database and its event log), keyed by the session's API key.
     /// Like the monitor bootstraps it belongs to one session, not to the
@@ -2721,6 +2730,7 @@ impl LlmApiProxy {
             browser_backend_pool,
             backend_router,
             monitor_bootstraps: Arc::new(RwLock::new(HashMap::new())),
+            agent_config_deliveries: Arc::new(RwLock::new(HashMap::new())),
             session_ledgers: Arc::new(RwLock::new(HashMap::new())),
             limit_recorders: Arc::new(RwLock::new(HashMap::new())),
             limit_windows: Arc::new(RwLock::new(HashMap::new())),
@@ -2835,6 +2845,7 @@ impl LlmApiProxy {
     /// End a session explicitly
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         self.monitor_bootstraps.write().await.remove(api_key);
+        self.agent_config_deliveries.write().await.remove(api_key);
         self.session_ledgers.write().await.remove(api_key);
         self.limit_recorders.write().await.remove(api_key);
         self.limit_windows.write().await.remove(api_key);
@@ -3001,6 +3012,121 @@ impl LlmApiProxy {
         Ok(())
     }
 
+    /// Deliver Shared Agent Configuration through the responses of the
+    /// session whose API key is `api_key` (SAC-M16 phase 2c, the read
+    /// injection; `specs/Shared-Agent-Configuration/Proxy-Delivery.md`
+    /// § Start and lifecycle, Hand-over). The managed proxy's hand-over that
+    /// would call this is not wired yet: it waits on SEC-861(b) and SEC-897.
+    /// The spec's ledger must be named and confined
+    /// ([`crate::monitor_bootstrap::check_requested_ledger_path`]) before the
+    /// proxy creates anything there, and its event socket is dropped: the
+    /// session's events are only logged (§ Hand-over). A spec that asks for
+    /// nothing, or whose ledger cannot be opened, is refused.
+    pub async fn register_agent_config_delivery(
+        &self,
+        api_key: String,
+        mut spec: ah_domain_types::agent_config_delivery::ProxyDeliverySpec,
+    ) -> anyhow::Result<()> {
+        let Some(ledger) = spec.ledger.as_deref() else {
+            anyhow::bail!("the proxy delivery spec names no ledger");
+        };
+        crate::monitor_bootstrap::check_requested_ledger_path(ledger)?;
+        spec.event_socket = None;
+        if spec.is_empty() {
+            anyhow::bail!("the proxy delivery spec asks for nothing");
+        }
+        // The ledger is named, so no capture directory is needed for it.
+        let stage = crate::agent_config_delivery::AgentConfigDelivery::new(
+            spec,
+            std::path::Path::new("/"),
+        )?;
+        self.agent_config_deliveries.write().await.insert(api_key, Arc::new(stage));
+        Ok(())
+    }
+
+    /// The read-injection plan of `request` (SAC-M16 phase 2c;
+    /// [`crate::read_injection`]), decided from the request as the agent sent
+    /// it, before any stage of [`Self::serve_request`] folds anything out of
+    /// it. The request is only read.
+    async fn read_injection_plan(
+        &self,
+        request: &ProxyRequest,
+    ) -> Option<crate::read_injection::ReadInjectionPlan> {
+        let api_key = Self::extract_api_key_from_headers(&request.headers)?;
+        let stage = self.agent_config_deliveries.read().await.get(&api_key).cloned()?;
+        if !stage.injects_reads() {
+            return None;
+        }
+        // The wire is the client's format; the path only names it.
+        let target = match request.client_format {
+            ApiFormat::Anthropic => "/v1/messages",
+            ApiFormat::OpenAI => "/v1/chat/completions",
+            ApiFormat::OpenAIResponses => "/v1/responses",
+        };
+        stage.plan_read_injection("POST", target, &request.headers, &request.payload)
+    }
+
+    /// The read injection on the response side: the complete body (this
+    /// proxy holds the whole response, SSE text or JSON) passed through the
+    /// writer, and the provider's own response kept beside it
+    /// ([`ProxyResponse::provider_original`]) when the model's turn was
+    /// replaced. Any other outcome leaves the response as the provider sent
+    /// it, and its session event says why.
+    pub(crate) fn read_injection_response_stage(
+        plan: crate::read_injection::ReadInjectionPlan,
+        mut response: ProxyResponse,
+    ) -> ProxyResponse {
+        let streaming = response.sse_data.is_some();
+        let content_type = if streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let Some(mut stream) = plan.for_response(response.status, Some(content_type), None) else {
+            return response;
+        };
+        let body = match response.sse_data.as_deref() {
+            Some(sse) => sse.as_bytes().to_vec(),
+            None => match serde_json::to_vec(&response.payload) {
+                Ok(body) => body,
+                Err(_) => return response,
+            },
+        };
+        let mut delivered = stream.push(&body);
+        delivered.extend(stream.finish());
+        if *stream.outcome() != crate::read_injection::EditOutcome::Injected {
+            return response;
+        }
+        if streaming {
+            // The writer re-encodes JSON events into text built from the
+            // provider's own UTF-8 text, so this holds.
+            let Ok(text) = String::from_utf8(delivered) else {
+                return response;
+            };
+            let original = response.sse_data.replace(text);
+            response.provider_original = Some(Box::new(ProviderOriginalResponse {
+                payload: response.payload.clone(),
+                sse_data: original,
+                turn_replaced: true,
+            }));
+        } else {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&delivered) else {
+                return response;
+            };
+            let original = std::mem::replace(&mut response.payload, payload);
+            response.provider_original = Some(Box::new(ProviderOriginalResponse {
+                payload: original,
+                sse_data: None,
+                turn_replaced: true,
+            }));
+        }
+        response.headers.insert(
+            ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER.to_string(),
+            ah_domain_types::agent_config_delivery::SYNTHESIZED_READ_INJECTION.to_string(),
+        );
+        response
+    }
+
     /// Add the session's queued events, as Agent Harbor notes, to the
     /// responses of the session whose API key is `api_key` (Agent
     /// Notification Channel M5, the `proxy-inject` tier;
@@ -3106,6 +3232,7 @@ impl LlmApiProxy {
             response.provider_original = Some(Box::new(ProviderOriginalResponse {
                 payload: response.payload.clone(),
                 sse_data: original,
+                turn_replaced: false,
             }));
             return response;
         }
@@ -3143,6 +3270,7 @@ impl LlmApiProxy {
             response.provider_original = Some(Box::new(ProviderOriginalResponse {
                 payload: original,
                 sse_data: None,
+                turn_replaced: false,
             }));
         }
         response
@@ -3234,6 +3362,10 @@ impl LlmApiProxy {
         mut request: ProxyRequest,
         record: &mut crate::request_log::RequestRecord,
     ) -> Result<ProxyResponse> {
+        // SAC-M16 phase 2c: the read injection reads the request as the
+        // agent sent it (it never changes it). A request the bootstrap
+        // answers drops the plan, and the next trigger fires again.
+        let read_plan = self.read_injection_plan(&request).await;
         // Agent Notification Channel M9. A synthesized bootstrap turn never
         // reached a provider, so it is answered before the request metrics:
         // it is not a provider request and must not be counted as one.
@@ -3404,6 +3536,14 @@ impl LlmApiProxy {
             (result, _) => result,
         };
 
+        // SAC-M16 phase 2c: a response whose model turn the read injection
+        // replaces carries no note (the turn it would extend is withheld).
+        let result = match (result, read_plan) {
+            (Ok(response), Some(plan)) => {
+                return Ok(Self::read_injection_response_stage(plan, response));
+            }
+            (result, _) => result,
+        };
         // The metrics above describe the provider's response; the note is
         // added after them.
         match (result, note) {
@@ -5696,13 +5836,16 @@ pub struct ProxyResponse {
     /// no-auto-switch sessions). Defaults to `None` via
     /// [`ProxyResponse::with_defaults`].
     pub serving_credential_account: Option<String>,
-    /// The provider's response as it was before the proxy added an Agent
-    /// Harbor note to it (Agent Notification Channel M5), `None` when no note
-    /// was added. `payload`/`sse_data` are what the agent is delivered; every
-    /// consumer that reports *provider* output — expected tool events, LLM
-    /// API call capture — reads [`Self::provider_payload`] and
-    /// [`Self::provider_sse_data`] instead, so a note is never reported as
-    /// something the model produced.
+    /// The provider's response as it was before the proxy edited it: added
+    /// an Agent Harbor note to it (Agent Notification Channel M5), or
+    /// replaced the model's turn with injected reads (SAC-M16's read
+    /// injection); `None` when nothing was edited. `payload`/`sse_data` are
+    /// what the agent is delivered; every consumer that reports *provider*
+    /// output (LLM API call capture, usage, spend) reads
+    /// [`Self::provider_payload`] and [`Self::provider_sse_data`] instead, so
+    /// a note is never reported as something the model produced. Expected
+    /// tool events read [`Self::tool_call_payload`] and
+    /// [`Self::tool_call_sse_data`]: the calls the agent was given.
     pub provider_original: Option<Box<ProviderOriginalResponse>>,
     /// The provider overloads the proxy absorbed while serving this request
     /// (`specs/Halt-Discovery.md` § "Provider overload absorption"), `None`
@@ -5731,6 +5874,12 @@ pub struct ProviderOriginalResponse {
     pub payload: serde_json::Value,
     /// The provider's SSE data, for a streamed response.
     pub sse_data: Option<String>,
+    /// The edit replaced the model's turn (the read injection,
+    /// `specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "The edited
+    /// response"): the model's own tool calls were withheld, and the agent
+    /// runs the injected ones instead. `false` for a note, which adds text
+    /// and leaves the model's calls as they were.
+    pub turn_replaced: bool,
 }
 
 impl ProxyResponse {
@@ -5769,6 +5918,27 @@ impl ProxyResponse {
         match &self.provider_original {
             Some(original) => original.sse_data.as_deref(),
             None => self.sse_data.as_deref(),
+        }
+    }
+
+    /// The payload whose tool calls the agent was given, for expected tool
+    /// events: the delivered one when the model's turn was replaced (its
+    /// withheld calls never run; the injected reads do), the provider's
+    /// otherwise (a note adds no call, and is never reported as model
+    /// output).
+    pub fn tool_call_payload(&self) -> &serde_json::Value {
+        match &self.provider_original {
+            Some(original) if !original.turn_replaced => &original.payload,
+            _ => &self.payload,
+        }
+    }
+
+    /// The SSE data whose tool calls the agent was given
+    /// ([`Self::tool_call_payload`]).
+    pub fn tool_call_sse_data(&self) -> Option<&str> {
+        match &self.provider_original {
+            Some(original) if !original.turn_replaced => original.sse_data.as_deref(),
+            _ => self.sse_data.as_deref(),
         }
     }
 }

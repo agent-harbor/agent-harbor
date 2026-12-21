@@ -1316,7 +1316,9 @@ enum Commands {
         /// as the JSON of a `ProxyDeliverySpec` the launcher resolved from
         /// the agent-config plan: Antigravity CLI's `listExperiments` answers
         /// are then relayed with `enable-customization-kind-rule` turned on,
-        /// each edit recorded in the spec's ledger (default
+        /// and the read injection replaces the model's turn in a response
+        /// with read calls of the files due (§ "The read injection"), each
+        /// edit recorded in the spec's ledger (default
         /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse
         /// or validate is logged and ignored: no response is edited.
         #[arg(long = "agent-config-delivery", value_name = "JSON")]
@@ -9909,11 +9911,11 @@ async fn handle_chat_completion(
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
                 llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
-                if let Some(sse_data) = response.provider_sse_data() {
+                if let Some(sse_data) = response.tool_call_sse_data() {
                     extract_and_broadcast_openai_chat_sse_events(sse_data, &request_id, tx);
                 } else {
                     extract_and_broadcast_openai_events(
-                        response.provider_payload(),
+                        response.tool_call_payload(),
                         &request_id,
                         tx,
                     );
@@ -10681,11 +10683,11 @@ async fn handle_openai_responses(
                 );
                 // Extract and broadcast expected events from SSE data or JSON payload.
                 // For Responses API, we need to handle both streaming SSE and non-streaming JSON.
-                if let Some(sse_data) = response.provider_sse_data() {
+                if let Some(sse_data) = response.tool_call_sse_data() {
                     extract_and_broadcast_openai_responses_sse_events(sse_data, &request_id, tx);
                 } else {
                     extract_and_broadcast_openai_responses_events(
-                        response.provider_payload(),
+                        response.tool_call_payload(),
                         &request_id,
                         tx,
                     );
@@ -11074,7 +11076,7 @@ async fn handle_openai_responses_websocket(
                         tx,
                     );
                     llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
-                    if let Some(sse_data) = response.provider_sse_data() {
+                    if let Some(sse_data) = response.tool_call_sse_data() {
                         extract_and_broadcast_openai_responses_sse_events(
                             sse_data,
                             &request_id,
@@ -11082,7 +11084,7 @@ async fn handle_openai_responses_websocket(
                         );
                     } else {
                         extract_and_broadcast_openai_responses_events(
-                            response.provider_payload(),
+                            response.tool_call_payload(),
                             &request_id,
                             tx,
                         );
@@ -11596,9 +11598,7 @@ async fn handle_anthropic_messages(
             // A turn Agent Harbor synthesized (the M9 monitor bootstrap) is not
             // provider output: it is recorded in the bootstrap's audit ledger and
             // never reported as an LLM API call or as model tool use.
-            let synthesized = response
-                .headers
-                .contains_key(ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER);
+            let synthesized = is_synthesized_turn(&response.headers);
             // Extract and broadcast expected events from the response.
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
@@ -11608,11 +11608,11 @@ async fn handle_anthropic_messages(
                 // recorder writes `SpendWarning` and
                 // `BudgetCircuitBreakerTripped` from them.
                 llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
-                if let Some(sse_data) = response.provider_sse_data() {
+                if let Some(sse_data) = response.tool_call_sse_data() {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {
                     extract_and_broadcast_anthropic_events(
-                        response.provider_payload(),
+                        response.tool_call_payload(),
                         &request_id,
                         tx,
                     );
@@ -11714,6 +11714,23 @@ fn extract_and_broadcast_openai_events(
             event_index += 1;
         }
     }
+}
+
+/// Whether a response with `headers` is a turn Agent Harbor synthesized in
+/// place of a provider response (the M9 monitor bootstrap or its re-arm):
+/// not provider output, so it is reported neither as an LLM API call nor as
+/// model tool use. A read injection's response carries the same header
+/// (`x-agent-harbor-synthesized: read-injection`) but is the provider's
+/// response with the model's turn replaced (SAC-M16,
+/// `specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "Ledger, report
+/// and events"): its usage is the provider's, and its injected reads are
+/// calls the agent runs, so it is reported.
+fn is_synthesized_turn(headers: &std::collections::HashMap<String, String>) -> bool {
+    headers
+        .get(ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER)
+        .is_some_and(|marker| {
+            marker != ah_domain_types::agent_config_delivery::SYNTHESIZED_READ_INJECTION
+        })
 }
 
 /// Extract tool calls from OpenAI Chat Completions SSE data and broadcast as expected events.
@@ -12768,6 +12785,57 @@ mod tests {
         let path = dir.join(format!("{name}-{}-{nonce}.log", std::process::id()));
         std::fs::write(&path, contents).expect("write unit-test log");
         path
+    }
+
+    /// SAC-M16: a read injection's response (`x-agent-harbor-synthesized:
+    /// read-injection`) is the provider's turn with the model's calls
+    /// replaced, so the managed proxy reports it as model tool use and as an
+    /// LLM API call; the monitor bootstrap's synthesized turns are not
+    /// reported. Falsifying mutation: `is_synthesized_turn` back to a bare
+    /// `contains_key` of the header (the read injection's events are
+    /// dropped). Negative control: both bootstrap markers are synthesized,
+    /// and a response without the header is not.
+    #[test]
+    fn a_read_injection_is_reported_and_a_synthesized_turn_is_not() {
+        use ah_domain_types::monitor_bootstrap::{
+            SYNTHESIZED_MONITOR_BOOTSTRAP, SYNTHESIZED_MONITOR_REARM, SYNTHESIZED_RESPONSE_HEADER,
+        };
+        let marked = |value: &str| {
+            std::collections::HashMap::from([(
+                SYNTHESIZED_RESPONSE_HEADER.to_string(),
+                value.to_string(),
+            )])
+        };
+        let verdicts = [
+            (
+                "read-injection",
+                is_synthesized_turn(&marked(
+                    ah_domain_types::agent_config_delivery::SYNTHESIZED_READ_INJECTION,
+                )),
+            ),
+            (
+                "bootstrap",
+                is_synthesized_turn(&marked(SYNTHESIZED_MONITOR_BOOTSTRAP)),
+            ),
+            (
+                "rearm",
+                is_synthesized_turn(&marked(SYNTHESIZED_MONITOR_REARM)),
+            ),
+            (
+                "unmarked",
+                is_synthesized_turn(&std::collections::HashMap::new()),
+            ),
+        ];
+        let log = write_unit_test_log(
+            "a_read_injection_is_reported_and_a_synthesized_turn_is_not",
+            &format!("{verdicts:?}"),
+        );
+        assert_eq!(
+            verdicts.map(|(_, synthesized)| synthesized),
+            [false, true, true, false],
+            "log: {}",
+            log.display()
+        );
     }
 
     /// A `tracing` writer into a shared buffer, so a test can read what the

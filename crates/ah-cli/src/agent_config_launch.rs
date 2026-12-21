@@ -247,6 +247,27 @@ impl AgentConfigSessionGuard {
     }
 }
 
+/// What the proxy the agent's traffic passes is to deliver for this launch
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`): the launch hands
+/// it to the capture wrapper as its `ProxyDeliverySpec`
+/// (`AgentStartArgs::agent_config_delivery_spec`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxyDeliveryPlan {
+    /// The report keys of the values for which the proxy turns Antigravity
+    /// CLI's `enable-customization-kind-rule` on (§ "Antigravity CLI's
+    /// experiment flag"); empty: no edit.
+    pub experiment_flag: Vec<String>,
+    /// The read injection (§ "The read injection"); `None`: none.
+    pub read_injection: Option<ah_domain_types::agent_config_delivery::ReadInjection>,
+}
+
+impl ProxyDeliveryPlan {
+    /// Whether the proxy is asked for nothing.
+    pub fn is_empty(&self) -> bool {
+        self.experiment_flag.is_empty() && self.read_injection.is_none()
+    }
+}
+
 /// What [`apply_to_launch`] leaves the launch: the guard of the delivered
 /// files, and what the proxy the agent's traffic passes is to deliver.
 #[derive(Default)]
@@ -254,12 +275,8 @@ pub struct AppliedAgentConfig {
     /// The delivered files, removed when the session ends; `None` when
     /// nothing was written.
     pub guard: Option<AgentConfigSessionGuard>,
-    /// The report keys of the values for which the proxy turns Antigravity
-    /// CLI's `enable-customization-kind-rule` on
-    /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "Antigravity
-    /// CLI's experiment flag"); empty: no edit. The launch hands them to the
-    /// capture wrapper as its `ProxyDeliverySpec`.
-    pub experiment_flag: Vec<String>,
+    /// What the proxy is to deliver; empty when nothing.
+    pub proxy: ProxyDeliveryPlan,
 }
 
 /// Write the report where the session's records live:
@@ -470,16 +487,16 @@ pub async fn apply_to_launch(
         return Err(error);
     }
     // The proxy's part: a remote executor's agent passes no local proxy.
-    let experiment_flag = if facts.remote {
-        Vec::new()
+    let proxy = if facts.remote {
+        ProxyDeliveryPlan::default()
     } else {
-        plan.delivery.experiment_flag.clone()
+        ProxyDeliveryPlan {
+            experiment_flag: plan.delivery.experiment_flag.clone(),
+            read_injection: plan.delivery.read_injection.clone(),
+        }
     };
     if facts.remote || !plan.delivery.affects_launch() {
-        return Ok(AppliedAgentConfig {
-            guard: None,
-            experiment_flag,
-        });
+        return Ok(AppliedAgentConfig { guard: None, proxy });
     }
     let delivered = plan.deliver().context("delivering agent-config to the agent")?;
     config.agent_config_args.extend(plan.launch_args().iter().cloned());
@@ -503,7 +520,7 @@ pub async fn apply_to_launch(
     config.agent_config_hooks = plan.delivery.launch_hooks.clone();
     Ok(AppliedAgentConfig {
         guard: Some(AgentConfigSessionGuard { delivered }),
-        experiment_flag,
+        proxy,
     })
 }
 
@@ -723,8 +740,8 @@ impl start::AgentStartArgs {
         .await?;
         // Handed to the capture wrapper with the launch's
         // `ProxyDeliverySpec` (Proxy-Delivery.md § Start and lifecycle).
-        if !applied.experiment_flag.is_empty() {
-            let _ = self.agent_config_experiment_flag.set(applied.experiment_flag);
+        if !applied.proxy.is_empty() {
+            let _ = self.agent_config_proxy_delivery.set(applied.proxy);
         }
         Ok(applied.guard)
     }

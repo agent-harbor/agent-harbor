@@ -1426,8 +1426,9 @@ impl TlsMitmProxy {
     /// Enable Shared Agent Configuration's proxy delivery for this session
     /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`): Antigravity
     /// CLI's `listExperiments` answers are relayed with its rule flag turned
-    /// on, when `stage`'s spec asks for it. Without it no response is edited
-    /// for agent configuration.
+    /// on, and the read injection replaces the model's turn with read calls
+    /// of the files due, when `stage`'s spec asks for them. Without it no
+    /// response is edited for agent configuration.
     #[must_use]
     pub fn with_agent_config_delivery(
         mut self,
@@ -2125,8 +2126,9 @@ struct MitmProxyContext {
     /// Shared Agent Configuration's proxy delivery for this listener's
     /// session ([`crate::agent_config_delivery`];
     /// `specs/Shared-Agent-Configuration/Proxy-Delivery.md`): Antigravity
-    /// CLI's `listExperiments` answer with its rule flag turned on. `None`
-    /// (the default) edits nothing.
+    /// CLI's `listExperiments` answer with its rule flag turned on, and the
+    /// read injection ([`crate::read_injection`]). `None` (the default)
+    /// edits nothing.
     agent_config_delivery: Option<Arc<crate::agent_config_delivery::AgentConfigDelivery>>,
 }
 
@@ -4102,6 +4104,19 @@ where
         .await;
     }
 
+    // SAC-M16 phase 2c, Shared Agent Configuration's read injection: decided
+    // from the request as the agent sent it, which is only read (SAC-AREQ10;
+    // `crate::read_injection`). A request answered below without a provider
+    // response (the bootstrap, a refusal) drops the plan, so the next trigger
+    // fires again.
+    let read_plan = read_injection_plan_for(
+        &context,
+        inference_endpoint,
+        &request.method,
+        &request.target,
+        &request.headers,
+        &request.body,
+    );
     // Agent Notification Channel M9: the session's first qualifying request is
     // answered with the synthesized `ah agent notifications` launch turn and never
     // forwarded; every later request has that turn folded out before it goes
@@ -4346,8 +4361,26 @@ where
         None => None,
     };
     traffic_response_head(&mut traffic, status, &headers);
-    let note_stage = note_stage_for(&context, note_wire, status, &headers);
-    let question_stage = question_stage_for(question_plan, status, &headers);
+    // SAC-M16 phase 2c: a response whose model turn the read injection
+    // replaces carries no note and no question rewrite (the turn they would
+    // edit is withheld), and is marked `x-agent-harbor-synthesized:
+    // read-injection`.
+    let mut read_stream = read_injection_stream_for(read_plan, status, &headers);
+    let (note_stage, question_stage) = if read_stream.is_some() {
+        (None, None)
+    } else {
+        (
+            note_stage_for(&context, note_wire, status, &headers),
+            question_stage_for(question_plan, status, &headers),
+        )
+    };
+    let marked_headers;
+    let agent_headers = if read_stream.is_some() {
+        marked_headers = read_injection_response_headers(&headers);
+        &marked_headers
+    } else {
+        &headers
+    };
     // SAC-AREQ8: Antigravity CLI's `listExperiments` answer is read whole and
     // relayed with its rule flag turned on (`crate::agent_config_delivery`).
     let flag_stage = context
@@ -4377,12 +4410,13 @@ where
             write_http11_upstream_response_stream(
                 stream,
                 status,
-                &headers,
+                agent_headers,
                 response,
                 plaintext_response_body.as_mut(),
                 traffic.as_mut(),
                 note_stage,
                 question_stage,
+                read_stream.as_mut(),
                 inference_endpoint && response_is_event_stream(&headers),
                 rehydrator_for(&context, inference_endpoint),
                 context.allowlist.as_ref().filter(|_| inference_endpoint),
@@ -4476,6 +4510,9 @@ where
             &capture,
             &readable.bytes,
             &response_summary,
+            read_stream
+                .as_ref()
+                .and_then(crate::read_injection::ReadInjectionStream::delivered_when_injected),
             Some(&context.cost_capture),
             traffic
                 .as_ref()
@@ -4649,6 +4686,15 @@ async fn handle_h2_request(
         }
     }
 
+    // SAC-M16 phase 2c: see the HTTP/1.1 path.
+    let read_plan = read_injection_plan_for(
+        &context,
+        inference_endpoint,
+        &method,
+        target,
+        &request_headers,
+        &request_body,
+    );
     // Agent Notification Channel M9: see the HTTP/1.1 path.
     let request_body =
         match apply_monitor_bootstrap(&context, &method, target, &request_headers, request_body)
@@ -4903,8 +4949,16 @@ async fn handle_h2_request(
         None => None,
     };
     traffic_response_head(&mut traffic, status, &headers);
-    let note_stage = note_stage_for(&context, note_wire, status, &headers);
-    let question_stage = question_stage_for(question_plan, status, &headers);
+    // SAC-M16 phase 2c: see the HTTP/1.1 path.
+    let mut read_stream = read_injection_stream_for(read_plan, status, &headers);
+    let (note_stage, question_stage) = if read_stream.is_some() {
+        (None, None)
+    } else {
+        (
+            note_stage_for(&context, note_wire, status, &headers),
+            question_stage_for(question_plan, status, &headers),
+        )
+    };
     let StreamedResponse {
         body_bytes: response_body_bytes,
         summary: response_summary,
@@ -4931,6 +4985,12 @@ async fn handle_h2_request(
                     response_builder = response_builder.header(name.as_str(), value);
                 }
             }
+            if read_stream.is_some() {
+                response_builder = response_builder.header(
+                    ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER,
+                    ah_domain_types::agent_config_delivery::SYNTHESIZED_READ_INJECTION,
+                );
+            }
             let response_head = response_builder.body(()).context("build h2 response head")?;
             let mut send_stream =
                 respond.send_response(response_head, false).context("send h2 response head")?;
@@ -4941,6 +5001,7 @@ async fn handle_h2_request(
                 traffic.as_mut(),
                 note_stage,
                 question_stage,
+                read_stream.as_mut(),
                 inference_endpoint && response_is_event_stream(&headers),
                 rehydrator_for(&context, inference_endpoint),
                 context.allowlist.as_ref().filter(|_| inference_endpoint),
@@ -5034,6 +5095,9 @@ async fn handle_h2_request(
             &capture,
             &readable.bytes,
             &response_summary,
+            read_stream
+                .as_ref()
+                .and_then(crate::read_injection::ReadInjectionStream::delivered_when_injected),
             Some(&context.cost_capture),
             traffic
                 .as_ref()
@@ -7252,6 +7316,7 @@ async fn write_http11_upstream_response_stream<W>(
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     mut question_stage: Option<QuestionRewriteStream>,
+    mut read_stage: Option<&mut crate::read_injection::ReadInjectionStream>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -7292,16 +7357,24 @@ where
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     let mut saw_sse_terminal = false;
     let mut cut = None;
+    // The upstream read failed (not the agent's side): the read injection's
+    // held events are then relayed as the provider sent them.
+    let mut upstream_failed = false;
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
                 cut = Some(anyhow::Error::new(error).context("read upstream response chunk"));
+                upstream_failed = true;
                 break;
             }
         };
         response_body_bytes += chunk.len();
         response_summary.append(&chunk);
+        // SAC-M16 phase 2c: the read injection edits the provider's bytes
+        // first (`crate::read_injection`); the stages below see what the
+        // agent is to get.
+        let edited = read_injection_push(&mut read_stage, &chunk);
         // Happens-before handshake: before releasing this chunk to the agent,
         // register any COMPLETE tool_use command it completes into the allowlist
         // and await the (in-process) ack, so the agent's shim finds the entry the
@@ -7309,7 +7382,7 @@ where
         // specs/Proxy-Driven-Command-Routing.md
         // The asynchronous question rewrite (AP-AREQ1) runs first, so the
         // allowlist is populated from the delivered (rewritten) command.
-        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &chunk);
+        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &edited);
         if let Some(body) = plaintext_body.as_deref_mut() {
             body.write(&chunk).await?;
         }
@@ -7339,6 +7412,19 @@ where
             break;
         }
     }
+    // SAC-M16 phase 2c: a provider stream that failed before its end is
+    // relayed as it is: what the read injection held goes to the agent as
+    // the provider sent it, and nothing is injected. Best effort: the
+    // exchange is cut either way.
+    if upstream_failed {
+        let held = read_injection_abandon(&mut read_stage);
+        if !held.is_empty() {
+            let outbound = transform.push(&held).await;
+            if !outbound.is_empty() {
+                let _ = write_http11_chunk(writer, &outbound).await;
+            }
+        }
+    }
     // A cut stream ends here: the agent is gone, or it must see its stream
     // end without the chunked terminator, which would tell it the body was
     // whole.
@@ -7363,8 +7449,13 @@ where
                 }
             }
         };
+        let read_tail = read_injection_finish(&mut read_stage);
+        let read_tail =
+            deliver_question_stage(&mut question_stage, &mut allowlist_scan, &read_tail)
+                .into_owned();
         let question_tail = finish_question_stage(question_stage.take(), &mut allowlist_scan);
-        let mut tail = transform.push(&question_tail).await;
+        let mut tail = transform.push(&read_tail).await;
+        tail.extend(transform.push(&question_tail).await);
         let (transform_tail, outcome) = transform.finish().await;
         tail.extend(transform_tail);
         if !tail.is_empty() {
@@ -7704,6 +7795,7 @@ async fn send_h2_upstream_response_stream(
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     mut question_stage: Option<QuestionRewriteStream>,
+    mut read_stage: Option<&mut crate::read_injection::ReadInjectionStream>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -7726,6 +7818,8 @@ async fn send_h2_upstream_response_stream(
     let mut saw_complete_responses_tool_call = false;
     let mut saw_responses_tool_call_identity = false;
     let mut cut = None;
+    // See the HTTP/1.1 path.
+    let mut upstream_failed = false;
     while let Some(chunk_result) = upstream_stream.next().await {
         let chunk = match chunk_result {
             Ok(UpstreamFrame::Data(chunk)) => chunk,
@@ -7742,6 +7836,7 @@ async fn send_h2_upstream_response_stream(
             }
             Err(error) => {
                 cut = Some(anyhow::Error::new(error).context("read upstream response chunk"));
+                upstream_failed = true;
                 break;
             }
         };
@@ -7758,11 +7853,13 @@ async fn send_h2_upstream_response_stream(
             && std::str::from_utf8(response_summary.head())
                 .ok()
                 .is_some_and(sse_text_has_responses_tool_call_identity);
+        // SAC-M16 phase 2c: the read injection first (see the HTTP/1.1 path).
+        let edited = read_injection_push(&mut read_stage, &chunk);
         // Happens-before handshake: register any complete tool_use command before
         // releasing this chunk to the agent (see the HTTP/1.1 path).
         // The asynchronous question rewrite (AP-AREQ1) runs first, so the
         // allowlist is populated from the delivered (rewritten) command.
-        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &chunk);
+        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &edited);
         if let Some(body) = plaintext_body.as_deref_mut() {
             body.write(&chunk).await?;
         }
@@ -7811,6 +7908,16 @@ async fn send_h2_upstream_response_stream(
     // stream reset wins that race.
     let has_terminal_capture_evidence =
         saw_sse_terminal || saw_complete_responses_tool_call || saw_responses_tool_call_identity;
+    // SAC-M16 phase 2c: see the HTTP/1.1 path.
+    if upstream_failed {
+        let held = read_injection_abandon(&mut read_stage);
+        if !held.is_empty() {
+            let outbound = transform.push(&held).await;
+            if !outbound.is_empty() {
+                let _ = send_h2_data(send_stream, Bytes::from(outbound), false).await;
+            }
+        }
+    }
     // A cut stream ends here: the agent is gone, or it must see its stream
     // reset rather than ended, which would tell it the body was whole.
     if cut.is_none() {
@@ -7823,8 +7930,13 @@ async fn send_h2_upstream_response_stream(
                 }
             }
         };
+        let read_tail = read_injection_finish(&mut read_stage);
+        let read_tail =
+            deliver_question_stage(&mut question_stage, &mut allowlist_scan, &read_tail)
+                .into_owned();
         let question_tail = finish_question_stage(question_stage.take(), &mut allowlist_scan);
-        let mut tail = transform.push(&question_tail).await;
+        let mut tail = transform.push(&read_tail).await;
+        tail.extend(transform.push(&question_tail).await);
         let (transform_tail, outcome) = transform.finish().await;
         tail.extend(transform_tail);
         if !tail.is_empty() {
@@ -9976,6 +10088,93 @@ fn question_stage_for(
     )
 }
 
+/// SAC-M16 phase 2c: the read-injection plan of an inference request
+/// (`crate::read_injection`), when the session's proxy delivery asks for the
+/// read injection and something is due in this request's conversation.
+/// `None` for any request this stage cannot read: another endpoint, a body
+/// that is not JSON or whose `Content-Encoding` does not decode. The request
+/// is only read; what is forwarded upstream stays the agent's bytes.
+fn read_injection_plan_for(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<crate::read_injection::ReadInjectionPlan> {
+    let stage = context.agent_config_delivery.as_ref()?;
+    if !inference_endpoint || !stage.injects_reads() {
+        return None;
+    }
+    let (_, decoded) = decode_request_body(headers, body)?;
+    let payload = serde_json::from_slice::<serde_json::Value>(&decoded).ok()?;
+    stage.plan_read_injection(method, target, headers, &payload)
+}
+
+/// The read-injection stream of a response, when the request planned one and
+/// the response's status and headers admit the edit
+/// ([`crate::read_injection::ReadInjectionPlan::for_response`]).
+fn read_injection_stream_for(
+    plan: Option<crate::read_injection::ReadInjectionPlan>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<crate::read_injection::ReadInjectionStream> {
+    let header =
+        |name: reqwest::header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    plan?.for_response(
+        status.as_u16(),
+        header(reqwest::header::CONTENT_TYPE),
+        header(reqwest::header::CONTENT_ENCODING),
+    )
+}
+
+/// The upstream's response headers, marked `x-agent-harbor-synthesized:
+/// read-injection` for a response the read injection edits
+/// (Proxy-Delivery.md § "Ledger, report and events"). The head goes out
+/// before the provider's turn ends, so the mark says the response is under
+/// the edit; the ledger says whether the injection was made.
+fn read_injection_response_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> reqwest::header::HeaderMap {
+    let mut marked = headers.clone();
+    marked.insert(
+        reqwest::header::HeaderName::from_static(
+            ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER,
+        ),
+        reqwest::header::HeaderValue::from_static(
+            ah_domain_types::agent_config_delivery::SYNTHESIZED_READ_INJECTION,
+        ),
+    );
+    marked
+}
+
+/// The agent-facing bytes of one provider chunk after the read injection,
+/// when the response has one; the chunk itself otherwise.
+fn read_injection_push<'c>(
+    stage: &mut Option<&mut crate::read_injection::ReadInjectionStream>,
+    chunk: &'c [u8],
+) -> std::borrow::Cow<'c, [u8]> {
+    match stage.as_deref_mut() {
+        Some(stage) => std::borrow::Cow::Owned(stage.push(chunk)),
+        None => std::borrow::Cow::Borrowed(chunk),
+    }
+}
+
+/// What the read injection still holds once the provider's response ended.
+fn read_injection_finish(
+    stage: &mut Option<&mut crate::read_injection::ReadInjectionStream>,
+) -> Vec<u8> {
+    stage.as_deref_mut().map(|stage| stage.finish()).unwrap_or_default()
+}
+
+/// What the read injection held when the provider's response failed, as
+/// the provider sent it.
+fn read_injection_abandon(
+    stage: &mut Option<&mut crate::read_injection::ReadInjectionStream>,
+) -> Vec<u8> {
+    stage.as_deref_mut().map(|stage| stage.abandon()).unwrap_or_default()
+}
+
 /// The question-rewrite plan of an inference request: its wire and the shell
 /// tool its live tool catalog declares. `None` when the session did not
 /// enable the rewrite, the request is not inference, or its body cannot be
@@ -11234,6 +11433,17 @@ fn emit_implicit_tool_result(
     is_new_result
 }
 
+/// The events of one MITM exchange: the expected tool events of the calls
+/// the agent was given, and the `LlmApiCall` of the provider's response.
+///
+/// `response_body` is the provider's response (its usage and output are what
+/// the call capture reports). `delivered_response` is the response as the
+/// agent received it when a proxy edit replaced the model's turn (SAC-M16's
+/// read injection, `crate::read_injection`), `None` otherwise: the expected
+/// tool events are then read from it, because the calls the agent runs are
+/// the injected reads, and the model's withheld calls never reach the agent
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "The edited
+/// response").
 #[allow(clippy::too_many_arguments)]
 fn emit_mitm_events_with_state(
     tx: &broadcast::Sender<ExpectedEventRequest>,
@@ -11243,16 +11453,19 @@ fn emit_mitm_events_with_state(
     capture: &MitmCapture,
     request_body: &[u8],
     response_body: &[u8],
+    delivered_response: Option<&[u8]>,
     cost_capture: Option<&CostCapture>,
     exchange_id: Option<&str>,
 ) {
     let session_id = capture.origin_host.as_str();
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
+    // The response whose tool calls the agent runs.
+    let tool_calls_body = delivered_response.unwrap_or(response_body);
 
     let cursor_request_id = crate::cursor_proto::parse_bidi_request_id_body(request_body)
         .unwrap_or_else(|| session_id.to_string());
     for (exec_id, event) in
-        cursor_expected_events_from_response(response_body, session_id, &capture.path)
+        cursor_expected_events_from_response(tool_calls_body, session_id, &capture.path)
     {
         let cursor_key = cursor_exec_tool_key(&cursor_request_id, exec_id);
         if let Ok(tool_use_id) = event.tool_use_id_str() {
@@ -11275,7 +11488,7 @@ fn emit_mitm_events_with_state(
         .as_ref()
         .is_some_and(|request| is_grok_responses_session_title_request(request, &capture.path));
     if !suppress_expected_events {
-        for event in expected_events_from_response(response_body, session_id, &capture.path) {
+        for event in expected_events_from_response(tool_calls_body, session_id, &capture.path) {
             let result_arrived_first =
                 register_expected_tool(expected_tools, completed_tools, &event);
             let _ = tx.send(ExpectedEventRequest::Event(event.clone()));
@@ -11328,6 +11541,7 @@ fn emit_mitm_events(
         capture,
         request_body,
         response_body,
+        None,
         None,
         None,
     );
@@ -13352,6 +13566,7 @@ mod tests {
             &serde_json::to_vec(&post_interrupt_request)
                 .expect("serialize request that declares interrupt response"),
             &serde_json::to_vec(&interrupt_response).expect("serialize interrupt response"),
+            None,
             None,
             None,
         );
@@ -16273,6 +16488,7 @@ data: [DONE]
             None,
             None,
             None,
+            None,
             true,
             None,
             None,
@@ -16328,6 +16544,7 @@ data: [DONE]
             reqwest::StatusCode::OK,
             &headers,
             response,
+            None,
             None,
             None,
             None,
@@ -16966,6 +17183,7 @@ data: [DONE]
                             values: vec!["agent-config.instructions.agents-md".to_string()],
                         },
                     ),
+                    read_injection: None,
                 },
                 dir,
             )
@@ -17381,6 +17599,515 @@ data: [DONE]
                     || std::fs::read(stage.ledger_path()).unwrap().is_empty(),
                 "nothing was edited, so nothing is recorded"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // SAC-M16 phase 2c: the read injection through the MITM
+    // (`crate::read_injection`; Proxy-Delivery.md § "The read injection").
+    // No mocks: a real TCP backend stands in for the provider and the agent
+    // talks HTTP/1.1 or HTTP/2 to the real connection handlers; the ledger
+    // is a real file.
+    // -----------------------------------------------------------------------
+
+    const ANTHROPIC_HOST: &str = "api.anthropic.com";
+
+    /// The conversation's first main-loop request, spaced and ordered as no
+    /// serializer of this proxy would write it: a forwarded body that went
+    /// through a parse and a re-serialization would not be byte-identical.
+    const READ_FIRST_REQUEST: &str = r#"{ "model" : "claude-test", "stream": true, "max_tokens": 64,
+  "tools": [ { "name": "Read", "input_schema": { "type": "object", "properties": { "file_path": { "type": "string" } }, "required": [ "file_path" ] } } ],
+  "messages": [ { "role": "user", "content": "summarise the repository" } ] }"#;
+
+    /// The provider's signed reasoning, which reaches the agent unchanged.
+    const READ_PROVIDER_REASONING: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mitm_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"c2ln\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    );
+
+    /// The model's own turn: its text and the end of the turn.
+    const READ_PROVIDER_TEXT: &str = concat!(
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"MODELTEXT done\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":7}}\n\n",
+    );
+
+    const READ_PROVIDER_STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    /// A backend that takes one HTTP/1.1 request and answers it with
+    /// `content_type` and `body` (announcing `announced` bytes, when that is
+    /// more than it sends, to cut the answer), returning the request's body
+    /// as it received it.
+    async fn one_typed_backend(
+        content_type: &'static str,
+        body: Vec<u8>,
+        announced: Option<usize>,
+    ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+        let url = format!("http://{}", listener.local_addr().expect("backend address"));
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let head_end = loop {
+                let read = stream.read(&mut chunk).await.expect("read request");
+                assert!(read > 0, "the backend's request ended inside its head");
+                seen.extend_from_slice(&chunk[..read]);
+                if let Some(end) = find_header_end(&seen) {
+                    break end;
+                }
+            };
+            let head = String::from_utf8_lossy(&seen[..head_end]).to_string();
+            let length: usize = head
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            let body_start = head_end + 4;
+            while seen.len() < body_start + length {
+                let read = stream.read(&mut chunk).await.expect("read request body");
+                assert!(read > 0, "the backend's request ended inside its body");
+                seen.extend_from_slice(&chunk[..read]);
+            }
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                announced.unwrap_or(body.len())
+            );
+            stream.write_all(answer.as_bytes()).await.expect("write answer head");
+            stream.write_all(&body).await.expect("write answer body");
+            stream.flush().await.ok();
+            stream.shutdown().await.ok();
+            seen[body_start..body_start + length].to_vec()
+        });
+        (url, task)
+    }
+
+    /// A context routing the Anthropic host to `backend`, with `stage`.
+    fn anthropic_context(
+        backend: &str,
+        stage: Option<Arc<crate::agent_config_delivery::AgentConfigDelivery>>,
+    ) -> MitmProxyContext {
+        MitmProxyContext {
+            routes: Arc::new(HashMap::from([(
+                ANTHROPIC_HOST.to_string(),
+                MitmRoute {
+                    upstream_base_url: backend.to_string(),
+                    custom_backend_base_url: Some(backend.to_string()),
+                },
+            )])),
+            agent_config_delivery: stage,
+            ..plain_context()
+        }
+    }
+
+    /// A stage that injects a read of `/ws/AGENTS.md` in Claude Code's form.
+    fn read_stage(dir: &Path) -> Arc<crate::agent_config_delivery::AgentConfigDelivery> {
+        use ah_domain_types::agent_config_delivery::{
+            ConversationRule, ProxyDeliverySpec, ReadInjection, ReadToolForm, ReadTrigger,
+            ReadValue,
+        };
+        Arc::new(
+            crate::agent_config_delivery::AgentConfigDelivery::new(
+                ProxyDeliverySpec {
+                    session_id: "ses-mitm-read".to_string(),
+                    ledger: None,
+                    event_socket: None,
+                    experiment_flag: None,
+                    read_injection: Some(ReadInjection {
+                        tool: ReadToolForm {
+                            name: "Read".to_string(),
+                            path_argument: "file_path".to_string(),
+                            path_template: None,
+                            other_arguments: Default::default(),
+                            load_marker: Some("Contents of {path}".to_string()),
+                            touch_tools: Vec::new(),
+                        },
+                        conversation: ConversationRule::Headers {
+                            conversation: "x-claude-code-session-id".to_string(),
+                            subagent: Some("x-claude-code-agent-id".to_string()),
+                        },
+                        values: vec![ReadValue {
+                            key: "agent-config.instructions.agents-md".to_string(),
+                            path: std::path::PathBuf::from("/ws/AGENTS.md"),
+                            trigger: ReadTrigger::SessionStart,
+                        }],
+                    }),
+                },
+                dir,
+            )
+            .expect("the stage"),
+        )
+    }
+
+    /// The body of an HTTP/1.1 chunked message as far as its chunks are
+    /// whole, and whether its last chunk (the end of the body) came.
+    fn dechunk_prefix(mut raw: &[u8]) -> (Vec<u8>, bool) {
+        let mut body = Vec::new();
+        loop {
+            let Some(line_end) = raw.windows(2).position(|w| w == b"\r\n") else {
+                return (body, false);
+            };
+            let Ok(size) = usize::from_str_radix(
+                std::str::from_utf8(&raw[..line_end]).unwrap_or("").trim(),
+                16,
+            ) else {
+                return (body, false);
+            };
+            raw = &raw[line_end + 2..];
+            if size == 0 {
+                return (body, true);
+            }
+            if raw.len() < size + 2 {
+                return (body, false);
+            }
+            body.extend_from_slice(&raw[..size]);
+            raw = &raw[size + 2..];
+        }
+    }
+
+    /// Send the agent's Anthropic Messages request `body` through a MITM
+    /// with `context`, over HTTP/1.1 or HTTP/2, and read the answer whole.
+    async fn messages_through(
+        context: MitmProxyContext,
+        http2: bool,
+        body: &'static str,
+    ) -> AgentAnswer {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let mut server_io = server_io;
+            if http2 {
+                handle_h2_connection(&mut server_io, context).await
+            } else {
+                handle_http11_connection(&mut server_io, context).await
+            }
+        });
+        let answer = if http2 {
+            let (mut send_request, connection) =
+                h2::client::handshake(client_io).await.expect("h2 client handshake");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let request = http::Request::builder()
+                .method("POST")
+                .uri(format!("https://{ANTHROPIC_HOST}/v1/messages"))
+                .header("content-type", "application/json")
+                .header("x-claude-code-session-id", "conv-mitm")
+                .body(())
+                .expect("h2 request");
+            let (response, mut send_stream) =
+                send_request.send_request(request, false).expect("h2 request head");
+            send_stream
+                .send_data(Bytes::from_static(body.as_bytes()), true)
+                .expect("h2 request body");
+            let response = response.await.expect("h2 answer head");
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        value.to_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            let mut stream = response.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = stream.data().await {
+                received.extend_from_slice(&chunk.expect("h2 answer body"));
+            }
+            AgentAnswer {
+                status,
+                headers,
+                body: received,
+            }
+        } else {
+            let mut client_io = client_io;
+            client_io
+                .write_all(
+                    format!(
+                        "POST /v1/messages HTTP/1.1\r\nhost: {ANTHROPIC_HOST}\r\ncontent-type: application/json\r\nx-claude-code-session-id: conv-mitm\r\ncontent-length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write request head");
+            client_io.write_all(body.as_bytes()).await.expect("write request body");
+            let mut raw = Vec::new();
+            client_io.read_to_end(&mut raw).await.expect("read answer");
+            let end = find_header_end(&raw).expect("an answer head");
+            let head = String::from_utf8_lossy(&raw[..end]).to_string();
+            let mut lines = head.split("\r\n");
+            let status = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok())
+                .expect("a status");
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                .collect();
+            let (body, ended) = dechunk_prefix(&raw[end + 4..]);
+            assert!(ended, "the answer's body ends");
+            AgentAnswer {
+                status,
+                headers,
+                body,
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the MITM finished")
+            .expect("the MITM task")
+            .expect("the MITM exchange");
+        answer
+    }
+
+    /// SAC-AREQ9 and SAC-AREQ10 through the MITM, over HTTP/1.1 and HTTP/2:
+    /// the agent's request reaches the provider byte for byte; the
+    /// provider's signed reasoning reaches the agent unchanged; the model's
+    /// text is withheld and an injected `Read` of the root `AGENTS.md`, with
+    /// the reserved id prefix, takes its place, under the
+    /// `x-agent-harbor-synthesized: read-injection` mark; the ledger records
+    /// it. Falsifying mutations: forward the request through a parse and a
+    /// re-serialization (the byte comparison fails); leave
+    /// `read_injection_stream_for` out of the HTTP/1.1 or HTTP/2 path (the
+    /// model's text reaches the agent). Negative control: without the stage
+    /// the provider's turn reaches the agent as it came, unmarked.
+    #[tokio::test]
+    async fn a_read_injection_replaces_the_turn_and_forwards_the_request_byte_for_byte() {
+        let mut log = TestLog::new("a_read_injection_replaces_the_turn_and_forwards_the_request");
+        let provider = format!("{READ_PROVIDER_REASONING}{READ_PROVIDER_TEXT}{READ_PROVIDER_STOP}");
+        for http2 in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let stage = read_stage(dir.path());
+            let (backend, seen) =
+                one_typed_backend("text/event-stream", provider.clone().into_bytes(), None).await;
+            let answer = messages_through(
+                anthropic_context(&backend, Some(stage.clone())),
+                http2,
+                READ_FIRST_REQUEST,
+            )
+            .await;
+            let forwarded = seen.await.expect("backend");
+            let delivered = String::from_utf8_lossy(&answer.body).to_string();
+            log.record(&format!("http2={http2} headers"), &answer.headers);
+            log.record("delivered", &delivered);
+            assert_eq!(
+                forwarded,
+                READ_FIRST_REQUEST.as_bytes(),
+                "the request is forwarded byte for byte"
+            );
+            assert_eq!(answer.status, 200);
+            assert_eq!(
+                answer.header("x-agent-harbor-synthesized"),
+                Some("read-injection"),
+                "{:?}",
+                answer.headers
+            );
+            assert!(
+                delivered.starts_with(READ_PROVIDER_REASONING),
+                "{delivered}"
+            );
+            assert!(!delivered.contains("MODELTEXT"), "{delivered}");
+            assert!(
+                delivered.contains("\"id\":\"toolu_agentharbor_read_"),
+                "{delivered}"
+            );
+            assert!(
+                delivered.contains(r#"{\"file_path\":\"/ws/AGENTS.md\"}"#),
+                "{delivered}"
+            );
+            assert!(
+                delivered.contains("\"stop_reason\":\"tool_use\""),
+                "{delivered}"
+            );
+            assert!(delivered.ends_with(READ_PROVIDER_STOP), "{delivered}");
+            let ledger = std::fs::read_to_string(stage.ledger_path()).expect("the ledger");
+            log.record("ledger", &ledger);
+            let record: serde_json::Value =
+                serde_json::from_str(ledger.lines().next().expect("a record")).unwrap();
+            assert_eq!(record["kind"], "read-injection");
+            assert_eq!(record["conversation"], "conv-mitm");
+            assert_eq!(record["delivered"], delivered.as_str());
+
+            // Negative control: no stage, nothing edited.
+            let (backend, seen) =
+                one_typed_backend("text/event-stream", provider.clone().into_bytes(), None).await;
+            let answer =
+                messages_through(anthropic_context(&backend, None), http2, READ_FIRST_REQUEST)
+                    .await;
+            assert_eq!(seen.await.expect("backend"), READ_FIRST_REQUEST.as_bytes());
+            assert_eq!(answer.body, provider.as_bytes());
+            assert_eq!(answer.header("x-agent-harbor-synthesized"), None);
+        }
+    }
+
+    /// Proxy-Delivery.md § Failure modes: a provider stream cut before its
+    /// end is relayed as it is and nothing is injected. The upstream
+    /// announces a longer body than it sends; the agent gets exactly the
+    /// provider's bytes (the reasoning as it came, then the held turn), and
+    /// no end of the body; the ledger records nothing. Falsifying mutation:
+    /// drop the `read_injection_abandon` step (the held turn never reaches
+    /// the agent). Negative control: the reasoning, passed before the cut,
+    /// is there.
+    #[tokio::test]
+    async fn a_cut_provider_stream_is_relayed_as_it_is_and_nothing_is_injected() {
+        let mut log = TestLog::new("a_cut_provider_stream_is_relayed_as_it_is");
+        let provider = format!("{READ_PROVIDER_REASONING}{READ_PROVIDER_TEXT}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stage = read_stage(dir.path());
+        let (backend, seen) = one_typed_backend(
+            "text/event-stream",
+            provider.clone().into_bytes(),
+            Some(provider.len() + 512),
+        )
+        .await;
+        let context = anthropic_context(&backend, Some(stage.clone()));
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let mut server_io = server_io;
+            handle_http11_connection(&mut server_io, context).await
+        });
+        let mut client_io = client_io;
+        client_io
+            .write_all(
+                format!(
+                    "POST /v1/messages HTTP/1.1\r\nhost: {ANTHROPIC_HOST}\r\ncontent-type: application/json\r\nx-claude-code-session-id: conv-cut\r\ncontent-length: {}\r\n\r\n",
+                    READ_FIRST_REQUEST.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write request head");
+        client_io
+            .write_all(READ_FIRST_REQUEST.as_bytes())
+            .await
+            .expect("write request body");
+        let mut raw = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client_io.read_to_end(&mut raw),
+        )
+        .await
+        .expect("the MITM closes the connection")
+        .expect("read answer");
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the MITM finished")
+            .expect("the MITM task");
+        log.record("MITM result", &format!("{outcome:?}"));
+        assert_eq!(seen.await.expect("backend"), READ_FIRST_REQUEST.as_bytes());
+        let end = find_header_end(&raw).expect("an answer head");
+        let (body, ended) = dechunk_prefix(&raw[end + 4..]);
+        log.record("delivered", &String::from_utf8_lossy(&body));
+        assert!(!ended, "a cut answer must not end as if it were whole");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            provider,
+            "the provider's bytes, the held turn included, and nothing injected"
+        );
+        assert!(
+            !stage.ledger_path().exists() || std::fs::read(stage.ledger_path()).unwrap().is_empty(),
+            "nothing was injected, so nothing is recorded"
+        );
+    }
+
+    /// The model's own tool call, which the read injection withholds.
+    const READ_PROVIDER_TOOL_CALL: &str = concat!(
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_model_own_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\n",
+    );
+
+    /// The tool ids of the expected tool events sent on `rx`. The MITM's
+    /// context, and with it the sender, is gone once the exchange ended, so
+    /// a closed channel ends the events (`drain_notifications` would panic).
+    fn expected_tool_ids(rx: &mut broadcast::Receiver<ExpectedEventRequest>) -> Vec<String> {
+        use broadcast::error::TryRecvError;
+        let mut events = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                Err(error) => panic!("unexpected broadcast receive error: {error}"),
+            }
+        }
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ExpectedEventRequest::Event(data) => {
+                    data.tool_use_id_str().ok().map(str::to_string)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The exchange's expected tool events name the calls the agent was
+    /// given, not the provider's (Proxy-Delivery.md § "The edited response":
+    /// the model's tool calls are withheld and never delivered; the injected
+    /// reads are run by the agent). Through the MITM over HTTP/1.1 and
+    /// HTTP/2, a provider turn holding the model's own `Bash` call is
+    /// replaced by an injected `Read`: the events carry the injected call's
+    /// id and not the withheld one, which would otherwise wait for a result
+    /// that never comes. Falsifying mutation: pass `None` as
+    /// `delivered_response` to `emit_mitm_events_with_state` (the events are
+    /// then read from the provider's bytes: the withheld `toolu_model_own_1`
+    /// appears, the injected read does not). Negative control: without the
+    /// stage the model's call reaches the agent and is an expected event.
+    #[tokio::test]
+    async fn expected_tool_events_name_the_injected_reads_not_the_withheld_calls() {
+        let mut log =
+            TestLog::new("expected_tool_events_name_the_injected_reads_not_the_withheld_calls");
+        let provider =
+            format!("{READ_PROVIDER_REASONING}{READ_PROVIDER_TOOL_CALL}{READ_PROVIDER_STOP}");
+        for http2 in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let stage = read_stage(dir.path());
+            let (tx, mut rx) = broadcast::channel(64);
+            let (backend, seen) =
+                one_typed_backend("text/event-stream", provider.clone().into_bytes(), None).await;
+            let context = MitmProxyContext {
+                event_tx: Some(tx),
+                ..anthropic_context(&backend, Some(stage))
+            };
+            let answer = messages_through(context, http2, READ_FIRST_REQUEST).await;
+            seen.await.expect("backend");
+            let delivered = String::from_utf8_lossy(&answer.body).to_string();
+            let ids = expected_tool_ids(&mut rx);
+            log.record(&format!("http2={http2} delivered"), &delivered);
+            log.record(&format!("http2={http2} expected tool ids"), &ids);
+            assert!(!delivered.contains("toolu_model_own_1"), "{delivered}");
+            assert_eq!(ids.len(), 1, "one expected tool event: {ids:?}");
+            assert!(ids[0].starts_with("toolu_agentharbor_read_"), "{ids:?}");
+            assert!(
+                delivered.contains(&format!("\"id\":\"{}\"", ids[0])),
+                "{delivered}"
+            );
+
+            // Negative control: no stage, the model's own call is expected.
+            let (tx, mut rx) = broadcast::channel(64);
+            let (backend, seen) =
+                one_typed_backend("text/event-stream", provider.clone().into_bytes(), None).await;
+            let context = MitmProxyContext {
+                event_tx: Some(tx),
+                ..anthropic_context(&backend, None)
+            };
+            let answer = messages_through(context, http2, READ_FIRST_REQUEST).await;
+            seen.await.expect("backend");
+            assert_eq!(answer.body, provider.as_bytes());
+            let ids = expected_tool_ids(&mut rx);
+            log.record(&format!("http2={http2} control ids"), &ids);
+            assert_eq!(ids, vec!["toolu_model_own_1".to_string()]);
         }
     }
 }
