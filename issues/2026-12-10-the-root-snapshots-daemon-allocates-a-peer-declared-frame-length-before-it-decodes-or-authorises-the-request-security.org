@@ -88,7 +88,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-ipc.md= (finding F5, and its
+  - internal review record (finding F5, and its
     deferred item 4 on =ControlRequest::read_from=).
   - =specs/Sandboxing/Privileged-Daemon.md= § Security considerations.
   - a security record held until its fix lands.

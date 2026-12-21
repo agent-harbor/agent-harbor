@@ -98,7 +98,7 @@
 
   - issues/2026-12-10-ampa-defines-no-message-that-carries-the-hosts-answer-to-an-inbound-human-attention-request-though-its-milestone-is-completed.org
   - issues/2026-11-30-no-ampa-host-process-manager-exists-or-is-planned-so-nothing-keeps-a-third-party-adapter-to-one-tenant-or-off-the-none-sandbox.org
-  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+  - internal review record
 
 * Confirmation
 

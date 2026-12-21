@@ -8,7 +8,7 @@
   :area: =specs/Long-Horizon-Task-Execution.md=; =packages/=, =crates/ah-cli/src/ask.rs= (=incognito=), =ah-lib/loops/rigid/research.ts=, =crates/ah-rest-server/src/server.rs= (feedback routes), =crates/ah-rest-server/src/handlers/sdk.rs= (=prompt_prefix=)
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

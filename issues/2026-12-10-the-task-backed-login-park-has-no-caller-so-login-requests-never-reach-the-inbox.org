@@ -7,7 +7,7 @@
   :area: =crates/ah-running-agent/src/session.rs= (=await_login=), =crates/ah-cli/src/login_acquisition/mod.rs= (=ensure_authenticated=), =crates/ah-rest-server/src/inbox.rs=
   :severity: medium
   :classification: MISSING
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

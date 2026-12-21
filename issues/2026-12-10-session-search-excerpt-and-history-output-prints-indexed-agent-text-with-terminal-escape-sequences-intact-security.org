@@ -114,7 +114,7 @@
   - =issues/2026-12-10-ah-tui-draws-agent-supplied-text-with-ratatui-paragraphs-that-keep-control-characters-so-the-text-reaches-the-terminal-as-escape-sequences.org=
     (the same class in ah-tui; that record covers ratatui only).
   - a security record held until its fix lands.
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-relay.md= (finding 4).
+  - internal review record (finding 4).
 
 * Confirmation
 

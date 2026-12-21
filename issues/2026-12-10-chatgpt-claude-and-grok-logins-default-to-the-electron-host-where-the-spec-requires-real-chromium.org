@@ -7,7 +7,7 @@
   :area: =crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs= (=LoginService::login_browser=, =LoginBrowserChoice=)
   :severity: medium
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

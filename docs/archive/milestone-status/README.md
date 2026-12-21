@@ -270,7 +270,7 @@ LEGACY-M40 carries forward the outstanding scope. Retain R1 and per-backend M1â€
 
 ## VM-Recipes-for-Multi-OS-Testing
 
-Original path `milestones/VM-Recipes-for-Multi-OS-Testing.status.md`. [Archived record](VM-Recipes-for-Multi-OS-Testing.md). [Org successor](../../../milestones/macOS-SIP-Off-VM-Automation.milestones.org).
+Original path `milestones/VM-Recipes-for-Multi-OS-Testing.status.md`. Archived as an internal review record. [Org successor](../../../milestones/macOS-SIP-Off-VM-Automation.milestones.org).
 
 LEGACY-M41 carries forward the outstanding scope. Source's May 31 update explicitly supersedes M17â€“M22 OCR provisioning for macOS-on-macOS with Tart. Preserve open cross-host, multi-version and CI acceptance for the lanes where the record says the older path still applies, plus unresolved checks outside the Tart replacement.
 

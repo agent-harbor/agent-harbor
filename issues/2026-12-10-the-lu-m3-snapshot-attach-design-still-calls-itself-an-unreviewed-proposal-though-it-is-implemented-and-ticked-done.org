@@ -7,7 +7,7 @@
   :area: =specs/Live-Upgrades-M3-Snapshot-Attach-Design.md= (front matter =status=)
   :severity: low
   :classification: CONTRADICTS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

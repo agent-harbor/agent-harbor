@@ -107,7 +107,7 @@
   - milestones/Platform-Login-and-Credential-Sync.milestones.org M20
   - issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org
     (items 2, 5)
-  - docs/audits/2026-12-10-threat-audit-tm-ah-cred.md
+  - internal review record
 
 * Confirmation
 

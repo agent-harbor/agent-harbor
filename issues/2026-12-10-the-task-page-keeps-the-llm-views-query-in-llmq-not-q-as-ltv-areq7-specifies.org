@@ -8,7 +8,7 @@
   :area: =webui/app/src/pages/task-details/task-details-page-vm.ts= (the LLM view's URL state)
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

@@ -88,7 +88,7 @@
 * Related
   - issues/2026-12-02-land-queue-register-and-close-read-the-branch-record-outside-the-stores-compare-and-swap-so-they-silently-revert-a-landing.org
   - tracked as #491
-  - docs/audits/2026-12-10-threat-audit-tm-land-queue.md
+  - internal review record
 
 * Confirmation
   Not yet confirmed by a run. What would demonstrate it: a test in

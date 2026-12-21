@@ -7,7 +7,7 @@
   :area: =crates/config-core/src/schema.rs= (=SchemaRoot=), =crates/ah-config-types/src=, =packages/loop-driver/src/cli.ts= (=runCommand= config literal)
   :severity: medium
   :classification: MISSING
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

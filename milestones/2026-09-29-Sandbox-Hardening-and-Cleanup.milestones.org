@@ -92,7 +92,7 @@
    :END:
 
    These checks consolidate original items 1–9 and the later daemon report
-   (1–8) in the [[file:../docs/archive/milestone-status/2026-03-11-Mac-AgentHarborFS-Sandbox-Tests.md::### Implementation milestones (each must be verifiable by automated tests)][macOS test record]].
+   (1–8) in an internal review record.
    Use =ah sandbox= and the test daemon. The original CLI spellings, setup
    commands and proposed test names are historical. The whole-filesystem
    chroot check requires MACSB-AREQ4 and the signed FSKit app from

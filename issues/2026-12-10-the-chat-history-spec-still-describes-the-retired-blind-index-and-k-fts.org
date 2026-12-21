@@ -39,7 +39,7 @@
 * Related
 
   - =issues/2026-12-10-sds-areq13-says-the-code-defines-no-fts-snapshot-but-save-fts-snapshot-and-its-json-key-remain.org= (the code side of the same retirement).
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-4.
+  - internal review record, finding ECHD-4.
 
 * Confirmation
 

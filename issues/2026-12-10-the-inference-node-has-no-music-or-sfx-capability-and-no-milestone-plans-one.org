@@ -8,7 +8,7 @@
   :area: =crates/ah-inference-node/src/catalog.rs= (=Capability=), =crates/ah-inference-node/src/server.rs= (=protocol_of=), =milestones/2026-11-27-Inference-Node.milestones.org=
   :severity: medium
   :classification: MISSING
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

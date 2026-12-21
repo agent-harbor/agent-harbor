@@ -7,7 +7,7 @@
   :area: =specs/Live-Upgrades.md= (§ Failure, § Trigger), =specs/Live-Upgrades-M4-Design.md=, =crates/ah-cli/src/session_attach_terminal.rs= (=watch_for_upgrades=, =upgrade_in_place=)
   :severity: low
   :classification: CONTRADICTS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

@@ -101,7 +101,7 @@
 
 * Related
 
-  - The tm-ah-browser audit (docs/audits/2026-12-10-threat-audit-tm-ah-browser.md)
+  - The tm-ah-browser audit (internal review record)
     holds a site-pack confinement item. That item is about what a running
     pack can do; this issue is about which packs are classed as signed.
 

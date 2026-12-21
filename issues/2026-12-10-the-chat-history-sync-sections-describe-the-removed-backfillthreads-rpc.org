@@ -34,7 +34,7 @@
 * Related
 
   - =specs/Chat-History-Sync-State.md= §5.7 (HBR8), which records the removal.
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-5.
+  - internal review record, finding ECHD-5.
 
 * Confirmation
 

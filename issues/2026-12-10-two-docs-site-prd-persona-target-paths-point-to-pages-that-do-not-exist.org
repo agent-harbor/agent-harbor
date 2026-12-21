@@ -27,7 +27,7 @@
   Found by reading code at 3f2dea326c; nothing was run.
 
   Read only: =git ls-tree= of =apps/docs.agent-harbor.com/app/=. Audit
-  item DOCS-2 in =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+  item DOCS-2 in internal review record.
 
 * Related
 

@@ -7,7 +7,7 @@
   :area: =specs/IP-M13-Live-Validation.md= (§ 1 Test goal, § 2 Command, § 3)
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

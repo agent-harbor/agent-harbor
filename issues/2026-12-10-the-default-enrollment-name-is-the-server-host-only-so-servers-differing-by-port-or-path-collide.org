@@ -45,7 +45,7 @@
 * Related
 
   - =issues/2026-11-14-two-sign-ins-to-one-hub-hold-one-executor-identity-and-the-stale-row-hammers-the-hub-with-an-expired-svid.org= and =issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org= name =derive_name_from_server= for the same-hub case, not this cross-server collision.
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EE-3.
+  - internal review record, finding EE-3.
 
 * Confirmation
 

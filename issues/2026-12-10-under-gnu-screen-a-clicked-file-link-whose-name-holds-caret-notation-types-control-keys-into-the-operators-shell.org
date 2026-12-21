@@ -75,7 +75,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-tui.md= (the audit ledger, finding 5).
+  - internal review record (the audit ledger, finding 5).
   - =issues/2026-12-10-gnu-screen-open-window-and-split-pane-drop-the-environment-the-caller-asks-to-inject.org=
     (another defect of the same =split_pane= =stuff= path).
 

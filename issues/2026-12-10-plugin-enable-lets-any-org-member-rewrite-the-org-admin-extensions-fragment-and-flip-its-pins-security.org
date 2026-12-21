@@ -81,7 +81,7 @@
 * Related
 
   - The reverse direction is deferred item 4 in
-    docs/audits/2026-12-10-threat-audit-tm-ah-supply.md: admin disables,
+    internal review record: admin disables,
     revocations and withdrawals never reach a running plugin host, because
     =regenerate_host_file_from_config= has no caller
     (=plugin_tenancy.rs:513-523=).

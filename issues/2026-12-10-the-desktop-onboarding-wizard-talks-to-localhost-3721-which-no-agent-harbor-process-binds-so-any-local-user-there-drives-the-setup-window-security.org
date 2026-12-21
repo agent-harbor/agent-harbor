@@ -116,7 +116,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-desktop.md= (finding D2).
+  - internal review record (finding D2).
   - issues/2026-12-10-the-desktop-app-never-re-offers-a-wizard-abandoned-after-its-agent-step.org
     and issues/2026-12-10-help-run-setup-wizard-does-nothing-once-onboarding-is-complete.org:
     with no listener on 3721 the wizard never appears for a second reason.

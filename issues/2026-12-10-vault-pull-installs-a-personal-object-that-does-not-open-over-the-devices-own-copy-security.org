@@ -172,7 +172,7 @@
   - issues/2026-12-10-vault-sync-pull-does-not-detect-a-relay-rollback-or-deletion.org
     (control 8, rollback and deletion)
   - issues/2026-10-20-a-pull-that-fails-to-materialize-marks-its-objects-synced-and-never-retries-them.org
-  - docs/audits/2026-12-10-threat-audit-tm-ah-relay.md
+  - internal review record
 
 * Confirmation
 

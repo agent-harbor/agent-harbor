@@ -38,7 +38,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding DHU-1.
+  - internal review record, finding DHU-1.
 
 * Confirmation
 

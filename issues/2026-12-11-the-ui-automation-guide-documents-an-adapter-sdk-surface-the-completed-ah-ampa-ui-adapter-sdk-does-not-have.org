@@ -120,7 +120,7 @@
   - =issues/2026-12-10-every-ampa-manifest-example-is-written-in-a-form-the-in-tree-manifest-parser-rejects.org= (the same guide's manifest examples)
   - =issues/2026-12-10-desktop-scripts-get-no-ah-global-so-request-human-attention-and-the-pacing-helper-are-missing-while-m8b-and-m9-are-marked-completed.org= (the script-side =ah.*= helpers the guide's observers use)
   - The AMPA reference SDKs and the AMPA stream layer the guide's diagram calls =ah-ampa-sdk= are a separate finding about =specs/Agent-Messaging-and-Presence-Adapters.md= § 16 (claimed by another audit session, 2026-12-11).
-  - =docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md= Deferred item 10 (the SDK has no stream layer; not filed there).
+  - internal review record Deferred item 10 (the SDK has no stream layer; not filed there).
 
 * Confirmation
 

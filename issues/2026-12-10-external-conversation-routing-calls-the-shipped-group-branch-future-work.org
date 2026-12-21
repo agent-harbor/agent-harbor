@@ -33,7 +33,7 @@
 * Related
 
   - =issues/2026-12-10-group-chat-connect-flow-b-always-answers-no-workspaces-available-in-production.org= (Flow B shipped but is not wired in production).
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECR-5.
+  - internal review record, finding ECR-5.
 
 * Confirmation
 

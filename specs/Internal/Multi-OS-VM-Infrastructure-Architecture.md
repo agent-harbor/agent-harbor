@@ -1641,7 +1641,6 @@ which claude-code
 - **Reference Implementation**: `vendor/vm-research/cua/libs/lume/src/Unattended/` (Swift sources)
 - **Alternative Approach**: `vendor/vm-research/NixThePlanet/makeDarwinImage/` (Expect scripts)
 - **Current VM Harness**: `crates/ah-harness-vm/src/lib.rs`
-- **VM Recipes Status**: `docs/archive/milestone-status/VM-Recipes-for-Multi-OS-Testing.md`
 
 ### External Resources (optional, for background)
 

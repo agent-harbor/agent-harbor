@@ -46,7 +46,7 @@
   - The health-probe =provenance: unverified= reporting is planned in M15 of
     =milestones/2026-11-23-Zai-ZCode-Integration.milestones.org=; this is the
     launch path.
-  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger internal review record (area 3p-c).
 
 * Confirmation
 

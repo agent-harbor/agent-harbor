@@ -7,7 +7,7 @@
   :area: =packages/loop-driver/src/strategies/curated-backlog.ts= (=CuratedBacklogStrategy.execute=), =packages/loop-driver/src/driver.ts= (outer restart loop in =executeStrategy=), =packages/loop-driver/src/types.ts= (=CustomLoopConfig=, =LoopConfig.curatedBacklogPath=, =LoopConfig.outerMaxRestarts=)
   :severity: medium
   :classification: MISSING
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

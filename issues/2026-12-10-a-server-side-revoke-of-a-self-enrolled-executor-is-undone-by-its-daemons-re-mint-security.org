@@ -112,7 +112,7 @@
   - =issues/2026-12-10-the-presence-reaper-never-revokes-a-reaped-executors-svid-because-no-production-registry-has-a-database.org=
     (the reaper's revocations, for which the re-mint was designed).
   - a security record held until its fix lands.
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-relay.md= (finding 3).
+  - internal review record (finding 3).
 
 * Confirmation
 

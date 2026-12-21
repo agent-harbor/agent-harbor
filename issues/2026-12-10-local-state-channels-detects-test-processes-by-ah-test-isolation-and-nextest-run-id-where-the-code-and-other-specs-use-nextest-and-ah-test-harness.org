@@ -7,7 +7,7 @@
   :area: =specs/Local-State-Channels.md= § Test processes, =crates/ah-domain-types/src/test_harness.rs= (=under_test_harness_with=, =under_test_run_with=)
   :severity: medium
   :classification: CONTRADICTS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed
