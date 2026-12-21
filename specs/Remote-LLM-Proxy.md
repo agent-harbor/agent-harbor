@@ -520,8 +520,11 @@ opens the device-facing listener.
 
 The admin socket is plain HTTP, so a token mode refuses a non-loopback
 `--admin-listen` at start: the admin token is never sent in clear over a
-network. A collector on another host reaches the routes on the main listener
-(TLS) with its token.
+network. A collector on another host reaches the routes on `serve-remote`'s
+main listener (TLS) with its token. The `proxy` subcommand's own listener is
+plain HTTP, so there a token mode refuses a non-loopback `--host` at start,
+and `none` is served on its loopback `--admin-listen` only; its own port
+answers the admin routes `404` `admin_surface_disabled` under `none`.
 
 `--admin-listen` with `--admin-auth none` is the unauthenticated scrape
 target that a Prometheus server scraping plain HTTP without credentials

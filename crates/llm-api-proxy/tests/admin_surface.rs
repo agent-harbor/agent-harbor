@@ -2495,6 +2495,57 @@ async fn proxy_admin_listen_with_explicit_none_serves_only_the_admin_surface() {
             ),
         );
     }
+    // The proxy's own port answers the admin routes as a disabled surface
+    // under none, and only liveness stays public.
+    let main = SocketAddr::from(([127, 0, 0, 1], proxy.port));
+    for path in ["/status", "/metrics", "/.well-known/agent-harbor/status"] {
+        let response = plain_fetch(main, &plain_get(path, &[])).await;
+        log.check(
+            response.status == 404,
+            format!(
+                "the proxy's own port does not serve {path} under none ({})",
+                response.status
+            ),
+        );
+    }
+    let health = plain_fetch(main, &plain_get("/health", &[])).await;
+    log.check(
+        health.status == 200,
+        "liveness stays public on the proxy's own port",
+    );
+}
+
+/// The proxy's own listener is plain HTTP: a token mode would carry the
+/// admin token in clear on a non-loopback `--host`, so it does not start.
+#[tokio::test]
+async fn proxy_token_mode_refuses_a_non_loopback_host() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let hashes = write_admin_hashes(work.path());
+    let output = Command::new(proxy_binary())
+        .args([
+            "proxy",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--provider",
+            "anthropic",
+            "--api-key",
+            "invented",
+            "--admin-auth",
+        ])
+        .arg(format!("token-hashes:{}", hashes.display()))
+        .reliable_output()
+        .expect("run proxy");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "proxy started on 0.0.0.0 with a token: {stderr}"
+    );
+    assert!(
+        stderr.contains("would carry the admin token in clear"),
+        "the refusal says why: {stderr}"
+    );
 }
 
 #[tokio::test]

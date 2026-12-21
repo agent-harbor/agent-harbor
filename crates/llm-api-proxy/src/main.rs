@@ -6588,6 +6588,9 @@ async fn run_proxy_server(
         )
     })?;
     let addr = SocketAddr::new(bind_host, port);
+    llm_api_proxy::admin::validate_plain_main_listener(&admin_auth, &addr).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     if admin_auth.is_enabled() {
