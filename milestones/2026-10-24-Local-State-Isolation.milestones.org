@@ -563,11 +563,11 @@
     - test_name: test_range_refuses_flatten_of_a_genesis_production_runs
       file: scripts/test_check_migrations_append_only.py
       description: =dev= lists the PostgreSQL genesis in =production_geneses.toml=; a registered flatten of it is refused, naming the file and the version. Committed as an expected failure (=unittest.expectedFailure=, which reports an unexpected pass): remove the marker with the fix. Control: =test_range_accepts_flatten_of_a_genesis_no_production_runs= (another genesis listed; the flatten registers)
-      status: expected failure (fails today: the range check accepts the flatten)
+      status: pending (expected failure: fails today: the range check accepts the flatten)
     - test_name: test_range_refuses_flatten_of_a_sqlite_genesis_a_production_release_shipped
       file: scripts/test_check_migrations_append_only.py
       description: =dev= lists the SQLite root's genesis in =production_geneses.toml=, as the first production release does; a registered flatten of it is refused, naming the file and the version. Committed as an expected failure; remove the marker with the fix. Control: =test_range_accepts_flatten_of_a_genesis_no_production_runs=
-      status: expected failure (fails today: the range check accepts the flatten)
+      status: pending (expected failure: fails today: the range check accepts the flatten)
     - test_name: ah_migrate_refuses_to_reset_a_production_database
       file: crates/ah-migrate/tests/ (with the ephemeral PostgreSQL of the existing migrator tests)
       description: A database of genesis =20260921000001=, one with rows and one empty, with =AH_DEPLOYMENT_ENVIRONMENT=production= is refused by =run --phase full-current= (non-zero exit, the database, genesis and environment named) and is byte-for-byte unchanged, with no =_retired_= database created; the same database recorded as =production= and run with =development= is refused; control: with =development= declared and recorded it is renamed and recreated as today
