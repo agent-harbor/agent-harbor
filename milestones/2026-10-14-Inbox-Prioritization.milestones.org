@@ -1696,7 +1696,11 @@
 
    Moved here by the operator on 2026-11-17 from Fleet-and-Campaign-Manager
    FM9: its unbuilt client parts. fm-mgr removes them from FM9 on its side;
-   FM9's familiarity, draft-answer and unified-navigation parts stay there.
+   FM9's familiarity part stays there (unified navigation was built in M5, and
+   the draft on the item moved to FM6, 2026-12-21). FM9 no longer lists
+   `ah inbox watch|next|prev` or the `M<done>/<total>` popup: they are this
+   milestone's alone, and `ah session attach <ID> --running` is dropped (plain
+   attach does it; `--running` already places every running session).
    The server half of the same move, GET /api/v1/inbox/events and the named
    cursors, stays with Front-End-Surfaces FES-M13, which planned it first
    (agent-upgrades, 2026-11-18). Behaviour: specs/Inbox-Prioritization.md

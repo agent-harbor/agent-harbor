@@ -1804,6 +1804,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] The TypeScript heartbeat renderer fills the operator bandwidth telemetry: `renderHeartbeatDecisionPrompt` (`packages/loop-driver/src/manager-heartbeat.ts`) substitutes `{{OPERATOR_RESPONSE_LATENCY}}` and `{{CONCURRENT_USER_SESSIONS}}`, which `ah-lib/agents/manager/Heartbeat-Decision.md` declares in its Injected Context, with the same defaults as the Rust assembler (`(not measured)`, `1`), and replaces every occurrence of each placeholder, as the Rust `PromptAssembler::assemble` does. Today it fills neither value and replaces only the first occurrence (`String.prototype.replace` with a string), so the template's own Variables section reaches the model with eleven literal placeholders. The expected-failure test `renderHeartbeatDecisionPrompt > fills every placeholder of the shipped ah-lib template` (=packages/loop-driver/tests/smart-loop-manager.test.ts=, `it.fails`) passes once this is done; the fix removes `.fails`.
     - [ ] Implement Automatic Post-Reboot Session Resumption (`FM-AREQ29`) in `crates/ah-rest-server/src/session_recovery.rs`:
       - On daemon/server startup, detect sessions that were `Running` when the host shut down or rebooted (`interrupted_by_restart = true`), restore their working tree / `AgentHarborFS` snapshot, resume each agent session from its persisted native transcript (`Session::deliver`), and notify `@<plan-slug>` / `@fleet-manager`.
+    - [ ] Show the prepared draft on the inbox item (=specs/Inbox-Prioritization.md= § Drafts on the Item; moved here from FM9, which had no producer for it. Decided by fm-mgr 2026-12-21 under Design Principle 14, "Single Contract Ownership, Pragmatic Spec–Implementation Co-Evolution, and Familiar Conventions" (=metacraft-dev-guidelines/policies/design-principles.md=)):
+      - `InboxItem.draft { text, rationale, confidence, citations }` in `crates/ah-rest-api-contract/src/types.rs`, filled by `crates/ah-rest-server/src/inbox.rs` from the stored draft; the explanation line gains "draft ready" and the item keeps its place in the order; a draft's arrival wakes the inbox stream (`crates/ah-rest-server/src/handlers/inbox_events.rs`).
+      - The WebUI question card shows it pre-filled with its rationale and confidence and a **Send draft** button (=webui/app/src/components/task-details/OpenQuestions.tsx=, `proposal` in =reframed-question-vm.ts=); the session TUI's question form opens with it (=crates/ah-tui/src/view/session_viewer.rs=). **Send draft** delivers through `Session::deliver`, as the operator's own answer.
+      - A draft that arrives after the operator answered the item is discarded.
 
 *** Verification
     - test_name: test_self_adjusting_autonomy_bands_and_consent_boundary_floor
@@ -1832,6 +1836,17 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Higher-layer crate integration test simulating an unclean daemon restart while two sessions (`Running` and `AwaitingInput`) are active, verifying `session_recovery` automatically resumes the `Running` session with its persisted transcript and leaves `AwaitingInput` parked (`FM-AREQ29`).
       status: pending
       vacuity_guard: Asserts `SessionResumed` event with `reason = "host_reboot_recovery"` is recorded in the resumed session's timeline
+    - test_name: e2e_rest_draft_on_the_inbox_item_send_and_late_discard
+      file: crates/ah-rest-server/tests/inbox_drafts_rest.rs
+      description: REST test against the real server (=specs/Inbox-Prioritization.md= § Testing Strategy, "Drafts"). A stored draft appears on its item with "draft ready" in the explanation and the item's position unchanged; **Send draft** delivers it through `Session::deliver`; a draft stored after the operator answered the item is discarded and never shown.
+      status: pending
+      falsifying_mutation: Filling `draft` without checking whether the operator already answered fails the late-draft assertion.
+      negative_control: An item with no stored draft has no `draft` field and no "draft ready".
+    - test_name: e2e_webui_send_draft_from_the_question_card
+      file: webui/e2e-tests/tests/inbox-drafts.spec.ts
+      description: Playwright against the WebUI mock server. An item with a draft opens through **Next in inbox** with its question card pre-filled, the rationale and confidence shown, and **Send draft** submits it in one click.
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
 
 *** Modules to Study & Entry Points
     - =crates/ah-manager-agent/src/decision/autonomy.rs= & =boundary.rs= — `AutonomyCurve` and `ConsentBoundary`
@@ -1974,63 +1989,75 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =crates/ah-cli/src/lib.rs=
     - =crates/ah-rest-server/tests/fleet_capacity_e2e.rs= (new)
 
-** FM9: Inbox CLI, First-Glance Familiarity, Draft Answers & Unified Navigation
+** FM9: First-Glance Familiarity on the Inbox Item
    :PROPERTIES:
    :status: planned
-   :depends_on: FM6
-   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M4, 2026-10-14-Inbox-Prioritization.milestones.org#M5, Task-Details-Review-Sidebar.milestones.org#RS2
-   :complexity: large
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M4, 2026-10-14-Inbox-Prioritization.milestones.org#M5
+   :complexity: medium
    :END:
 
-   Implement the inbox CLI (`ah inbox list|watch|next|prev`, `FM-AREQ16`), `ah session attach <ID> --running` (`FM-AREQ18`), the milestone progress indicator and popup in the per-session TUI status line (`M4/9`, `FM-AREQ17`), first-glance familiarity & Manager draft answer cards (`FM-AREQ11`, `FM-AREQ22`), and unified Task-Details navigation (`FM-AREQ23`).
+   Model the operator's memory of a session and show it on the inbox item: the server records each operator's last interaction with each session, marks every item `familiar` or not, and an unfamiliar item leads with its session's executive summary, in the WebUI and the session TUI, with no LLM call to render either (`FM-AREQ11`). Behaviour: =specs/Inbox-Prioritization.md= § The Operator's Memory of a Session.
 
-   Four unbuilt parts are no longer in FM9; each was moved to [[file:2026-10-14-Inbox-Prioritization.milestones.org][the Inbox-Prioritization plan]] (operator, 2026-11-17): named server-side inbox cursors, the inbox SSE stream (`GET /api/v1/inbox/events`), the multiplexer focus cascade (`ah inbox next|prev --focus`, `inbox.navigation`), and the status-line inbox indicator (`‹ N ›`). Their deliverables and Verification entries were removed with them.
+   Rescoped on 2026-12-21. Decided by fm-mgr 2026-12-21 under Design Principle 14, "Single Contract Ownership, Pragmatic Spec–Implementation Co-Evolution, and Familiar Conventions" (=metacraft-dev-guidelines/policies/design-principles.md=): the plan is corrected to the specs, and each part has one contract owner (Inbox M17 for the inbox CLI and the popup). Each part FM9 no longer holds:
+   - `ah inbox watch|next|prev` and the session status line's `M<done>/<total>` indicator with its popup (`FM-AREQ16`, `FM-AREQ17`): [[file:2026-10-14-Inbox-Prioritization.milestones.org][Inbox-Prioritization M17]], which already lists them (S1a). `ah inbox list` was built in Inbox M4.
+   - `ah session attach <ID> --running`: dropped (S3a). Plain `ah session attach <ID>` attaches to a running session, and `--running` already means "a placement for every running session" (=specs/CLI/session.md=, Self-Hosted-Fleet M6).
+   - The Manager draft on the item: FM6, which produces the draft (S2a). FM9 no longer depends on FM6.
+   - Unified navigation (`FM-AREQ12`): built in Inbox-Prioritization M5 (`InputRequiredModal` deleted, Prev/Next beside the bell, d48f2b4311e).
+   - Refreshing a stale summary when the item enters the inbox: Inbox-Prioritization M8, whose maintenance turn spends the tokens (S4a). Until then an unfamiliar item shows the last summary with its age, as the spec allows for a refresh that could not run.
 
 *** Spec Changes
-    - =specs/Inbox-Prioritization.md= (`§Navigation`, `§Familiarity and Draft Answers`, `§CLI and Streaming`)
-    - =specs/CLI/inbox.md= (`ah inbox list`, `ah inbox watch`, `ah inbox next`, `ah inbox prev`)
-    - =specs/Agent-Activity-TUI-PRD.md= (`§Inbox and Progress in the Status Line`)
-    - =specs/WebUI-PRD.md= (`§Bell ‹ Prev / Next › Navigation`, `§TaskDetailsSessionView`)
+    - =specs/Inbox-Prioritization.md= (§ The Operator's Memory of a Session, § Configuration)
+    - =specs/REST-Service/API.md= (§ Inbox: `familiar`, `executiveSummary`, the interactions the server records; § Viewing heartbeat: `?attach=true` and the dwell)
+    - =specs/Configuration.md= and =specs/configuration-keys-inventory.md= (`inbox.familiarity-window`, `inbox.familiarity-dwell`)
+    - =specs/WebUI-PRD.md= (task-details page, Inbox context strip: the summary above the timeline for an unfamiliar session)
 
 *** Deliverables
-    - [ ] Implement the inbox CLI in `crates/ah-cli/src/inbox.rs` (new, registered in `crates/ah-cli/src/lib.rs`) over the existing ranked inbox (`FM-AREQ16`):
-      - `ah inbox list [--launched-by <id>] [--json]`, `ah inbox watch [--since <seq>] [--until-event] [--launched-by <id>]`, `ah inbox next`, and `ah inbox prev`. Named server-side cursors (`--cursor`) and the SSE stream are moved to [[file:2026-10-14-Inbox-Prioritization.milestones.org][the Inbox-Prioritization plan]] (operator, 2026-11-17).
-    - [ ] Add `ah session attach <ID> --running` to attach to a running session's live TUI stream (`FM-AREQ18`), in `crates/ah-cli/src/session_cmd.rs`. The multiplexer focus cascade (`ah inbox next|prev --focus`, `inbox.navigation`) is moved to [[file:2026-10-14-Inbox-Prioritization.milestones.org][the Inbox-Prioritization plan]] (operator, 2026-11-17).
-    - [ ] Update the per-session TUI status line in `crates/ah-tui/src/ui.rs` (`FM-AREQ17`):
-      - Render the `M<done>/<total>` milestone progress indicator on the right (pressing `Enter` / clicking opens the popup overlay showing Milestones, Sessions, and the `FM5` Review Record). The `‹ N ›` inbox indicator is moved to [[file:2026-10-14-Inbox-Prioritization.milestones.org][the Inbox-Prioritization plan]] (operator, 2026-11-17).
-    - [ ] Implement First-Glance Familiarity and Manager Draft Answer rendering (`FM-AREQ11`, `FM-AREQ22`, `FM-AREQ23`) in `crates/ah-rest-server/src/handlers/inbox.rs`, `webui/shared/src/components/Bell.tsx`, `webui/shared/src/components/TaskDetailsSessionView.tsx`, and `crates/ah-tui/src/ui.rs`:
-      - Compute `familiarity_tier` (`Active` <= 10m since last operator view/message, `Recent` <= 2h, `Cold` > 2h or never seen) and include the 1–2 sentence context summary (written by the agent on its own turn when posting the question so rendering costs 0 extra LLM tokens per `FM-AREQ11`) plus the `FM6` Manager `draft_answer` (answer text, rationale, citations, confidence badge, and 1-click **Accept Draft** / **Edit & Send** actions).
-      - Delete `webui/shared/src/components/InputRequiredModal.tsx` (and remove its export from `webui/shared/src/components/index.ts`), ensuring all entry points (`Bell.tsx` `‹ Prev` / `Next ›`, session cards) land on the unified task-details session view (`FM-AREQ23`).
+    - [ ] Record each operator's last interaction with each session in `crates/ah-rest-server/src/operator_familiarity.rs` (new): a message or answer the user sends (the user's-send path of `crates/ah-rest-server/src/manager_consent.rs`), a viewing heartbeat with `?attach=true` (sent by `ah session attach`, `crates/ah-cli/src/viewing_heartbeat.rs`), and a run of viewing heartbeats lasting `inbox.familiarity-dwell`. The keys `inbox.familiarity-window` (2h) and `inbox.familiarity-dwell` (20s) in `crates/ah-config-types/src/inbox.rs`, resolved in `crates/ah-rest-server/src/inbox.rs`.
+    - [ ] `familiar` and `executiveSummary { text, updatedAt }` on `InboxItem` (`crates/ah-rest-api-contract/src/types.rs`), filled per caller by `GET /api/v1/inbox` (`crates/ah-rest-server/src/handlers/inbox.rs`): the summary only on an unfamiliar item, from its task's plan `:executive_summary:` as the loop driver last wrote it; =public-repo/api/openapi.json= regenerated.
+    - [ ] WebUI: the task-details page's Inbox context strip puts the executive summary above the timeline only for an unfamiliar item, with its age (=webui/app/src/components/task-details/InboxItemStrip.tsx=, the mock server's inbox fixtures).
+    - [ ] Session TUI: a waiting item that opens for an unfamiliar session shows the summary above the agent's messages (`crates/ah-tui/src/view/session_viewer.rs`).
 
 *** Verification
-    - test_name: snapshot_tui_session_status_line_milestone_popup
-      file: crates/ah-tui/tests/snapshot_session_status_line.rs
-      description: Ratatui `TestBackend` + `insta` golden snapshot test with `#[tokio::test(start_paused = true)]` verifying the `M4/9` milestone indicator, familiarity summary, and draft-answer banner in the session TUI (`FM-AREQ17`, `FM-AREQ22`).
+    - test_name: test_message_keeps_session_familiar_for_the_window, test_viewing_run_counts_once_it_lasts_the_dwell, test_gap_between_heartbeats_ends_the_run
+      file: crates/ah-rest-server/src/operator_familiarity_tests.rs
+      description: Unit tests of the interaction rules with explicit instants as the test clock (=specs/Inbox-Prioritization.md= § Testing Strategy, "Familiarity"). A message keeps a session familiar for exactly the window. A heartbeat run counts once it lasts the dwell, at the heartbeat that reaches it. A gap of more than 60 s starts a new run. Memory is kept per reader and per session.
       status: pending
-      vacuity_guard: Asserts zero LLM API proxy calls are made while rendering the status line and milestone popup (`FM-AREQ11`)
-    - test_name: e2e_webui_bell_prev_next_and_accept_draft_answer
-      file: webui/e2e-tests/tests/inbox-navigation-and-drafts.spec.ts
-      description: Playwright E2E test against the WebUI mock server verifying header `‹ Prev` / `Next ›` (`Alt+[` / `Alt+]`) navigates directly to `TaskDetailsSessionView.tsx`, renders the familiarity summary for `Cold` items, and submits a Manager draft answer in 1 click (`FM-AREQ22`, `FM-AREQ23`).
+      falsifying_mutation: Making `heartbeat` never record (the dwell rule removed) fails the dwell assertions.
+      negative_control: One heartbeat, or a 19 s run, records nothing.
+    - test_name: e2e_rest_inbox_items_carry_the_operators_memory
+      file: crates/ah-rest-server/tests/inbox_familiarity_rest.rs
+      description: The real server over loopback with the harness's manual clock. A never-interacted session's item is `familiar: false` and leads with its plan's summary. A terminal attach, 20 s of heartbeats and a delivered prompt each make a session familiar with no summary. One heartbeat does not. Two hours later every session is unfamiliar again.
+      status: pending
+      falsifying_mutation: Ignoring `?attach=true`, the dwell, or the user's send each fails that session's assertion.
+      negative_control: A session whose task has no summary carries none while unfamiliar.
+    - test_name: e2e_webui_summary_leads_only_unfamiliar_items
+      file: webui/e2e-tests/tests/inbox-familiarity.spec.ts
+      description: Playwright against the WebUI mock server. **Next in inbox** to an unfamiliar item shows the executive summary with its age above the timeline, and to a familiar item shows none.
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
+    - test_name: snapshot_tui_unfamiliar_item_leads_with_the_summary
+      file: crates/ah-tui/tests/snapshot_session_familiarity.rs
+      description: Ratatui `TestBackend` + `insta` golden snapshot of the session view opened on an unfamiliar and on a familiar waiting item.
+      status: pending
+      vacuity_guard: Asserts zero LLM API proxy calls while rendering (`FM-AREQ11`).
 
 *** Modules to Study & Entry Points
-    - =crates/ah-rest-server/src/handlers/inbox.rs= — Inbox REST handler
-    - =crates/ah-cli/src/lib.rs= & =crates/ah-cli/src/session_cmd.rs= — CLI subcommand dispatch and `ah session attach`
-    - =crates/ah-tui/src/ui.rs= — Per-session TUI status line and overlays
-    - =webui/shared/src/components/Bell.tsx=, =TaskDetailsSessionView.tsx=, & =index.ts= — WebUI header navigation and task-details view
+    - =crates/ah-rest-server/src/handlers/inbox.rs= — `GET /api/v1/inbox`, the viewing heartbeat
+    - =crates/ah-rest-server/src/manager_consent.rs= — the user's-send path (`guarded::sent`)
+    - =crates/ah-rest-server/src/handlers/tasks.rs= — the loop-state metadata the summary is read from
+    - =webui/app/src/components/task-details/InboxItemStrip.tsx= — the Inbox context strip
 
 *** Key Source Files
+    - =crates/ah-rest-server/src/operator_familiarity.rs= (new)
+    - =crates/ah-rest-server/src/operator_familiarity_tests.rs= (new)
+    - =crates/ah-rest-server/tests/inbox_familiarity_rest.rs= (new)
     - =crates/ah-rest-server/src/handlers/inbox.rs=
-    - =crates/ah-cli/src/inbox.rs= (new)
-    - =crates/ah-cli/src/session_cmd.rs=
-    - =crates/ah-cli/src/lib.rs=
-    - =crates/ah-tui/src/ui.rs=
-    - =crates/ah-tui/tests/snapshot_session_status_line.rs= (new)
-    - =webui/shared/src/components/Bell.tsx=
-    - =webui/shared/src/components/TaskDetailsSessionView.tsx=
-    - =webui/shared/src/components/index.ts=
-    - =webui/e2e-tests/tests/inbox-navigation-and-drafts.spec.ts= (new)
+    - =crates/ah-rest-server/src/manager_consent.rs=
+    - =crates/ah-rest-api-contract/src/types.rs=
+    - =crates/ah-config-types/src/inbox.rs=
+    - =crates/ah-cli/src/viewing_heartbeat.rs=
+    - =webui/app/src/components/task-details/InboxItemStrip.tsx=
+    - =crates/ah-tui/src/view/session_viewer.rs=
 
 ** FM10: Observed Session Tree, Multiplexer Capability Tiers, 3-Group Session Views & Fleet Overview
    :PROPERTIES:

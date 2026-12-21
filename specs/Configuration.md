@@ -2727,10 +2727,13 @@ local-boost-threshold = "10s"   # minimum prefill time for it on local inference
 recency-window = "10m"          # a duration, or "off"
 reach-margin = "auto"           # "auto" (60 s / 3 min), or a duration
 notify-before = "off"           # a duration, or "off"
+familiarity-window = "2h"       # how long a session stays familiar after an interaction
+familiarity-dwell = "20s"       # foreground time on a session's page that counts as one
 ```
 
 - `inbox.cache-boost`, `inbox.boost-threshold`, `inbox.local-boost-threshold`,
-  `inbox.recency-window`, `inbox.reach-margin`, `inbox.notify-before`: read by
+  `inbox.recency-window`, `inbox.reach-margin`, `inbox.notify-before`,
+  `inbox.familiarity-window`, `inbox.familiarity-dwell`: read by
   the server that orders the inbox (the local daemon, `ah server`), at its
   start. Durations use the duration syntax of `[notifications]` (`45s`, `30m`,
   `2h`). A value the server cannot use is logged, naming the key, and the

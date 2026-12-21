@@ -3603,6 +3603,43 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   reasoning rather than what it said.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
+- ☐ `familiar` and `executiveSummary` (FM9, 2026-12-21): whether the caller
+  still remembers the item's session
+  ([Inbox-Prioritization.md → The Operator's Memory of a Session](../Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+  `familiar` is `true` when the caller's last interaction with the session
+  is within `inbox.familiarity-window` of the server clock's now, and `false`
+  otherwise, including a session the caller never interacted with. It is
+  present on every item of a session this server holds, and absent on an
+  item with no session and on a server that predates it; a merged fleet
+  item carries its owning server's value. `executiveSummary` is
+  `{"text", "updatedAt"}`, present only on an item whose `familiar` is
+  `false` and whose session has a summary: its task's plan
+  `:executive_summary:` as the loop driver last wrote it to
+  `.ah/loop-state/loop-state.json`, with the time that file was written
+  (`updatedAt` is absent when the filesystem reports none). A hosted server,
+  which does not read task workspaces, sends no summary.
+  The session's stored summary
+  ([CLI/session.md → ah session status](../CLI/session.md#ah-session-status))
+  takes its place for a session without a plan once that record exists. A
+  familiar item carries no summary. The caller is the user the request
+  authenticates as, or the operator of a single-user server who names none,
+  as for the inbox cursors. The server records a last interaction for
+  (caller, session) at each of:
+  - a message or answer the user sends to the session (the routes the
+    Manager consent guard wraps as the user's send: a prompt, terminal
+    input, an inbox answer or approval, a feedback response); a Manager's or
+    an agent's credential records nothing;
+  - a viewing heartbeat with `?attach=true` (§ Viewing heartbeat): a
+    terminal attached to the session;
+  - a viewing heartbeat that continues a run of heartbeats for the session,
+    each within 60 s of the one before, that began at least
+    `inbox.familiarity-dwell` earlier: the session's page in the foreground
+    that long.
+
+  The facts are kept in the server's memory: a restart forgets them, and
+  every session is unfamiliar until its next interaction, which errs toward
+  showing the summary.
+
 - `managerComposing`: a Manager is composing an answer for the item now
   (_Approved 2026-11-26 by ZK (B35)._ The user sees
   that the Manager is composing, and it never stops the user from answering;
@@ -4293,6 +4330,12 @@ about 60 seconds after the last heartbeat.
   timeline.
 - The hold lasts 60 s after the last heartbeat, and a surface sends one every
   20 s while the item is visible (operator decision, 2026-11-11).
+- ☐ The heartbeat is also how the server learns the operator's last
+  interaction with the session (FM9, 2026-12-21; § Inbox, `familiar`): a run
+  of heartbeats lasting `inbox.familiarity-dwell` records one, and
+  `?attach=true`, which `ah session attach` sends while its terminal is
+  attached, records one at once. Other surfaces send no query. The query
+  changes nothing about the hold.
 
 #### Proposals (write-gated connector tool calls)
 
