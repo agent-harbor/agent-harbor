@@ -252,6 +252,7 @@ describe('test_rest_client_approval_types_match_openapi', () => {
       'site_pack',
       'site_pack_promotion',
       'site_pack_publication',
+      'setup_plan',
     ]);
     expect(schemas.ApprovalVerdict?.enum).toEqual(['approve', 'reject']);
     expect(schemas.ApprovalOutcome?.enum).toEqual(['approved', 'rejected']);

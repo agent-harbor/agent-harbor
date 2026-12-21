@@ -11547,7 +11547,8 @@ export type ApprovalStepKind =
   | 'captcha'
   | 'site_pack'
   | 'site_pack_promotion'
-  | 'site_pack_publication';
+  | 'site_pack_publication'
+  | 'setup_plan';
 
 /** One labelled fact the person needs to judge the step. */
 export interface ApprovalDetail {
