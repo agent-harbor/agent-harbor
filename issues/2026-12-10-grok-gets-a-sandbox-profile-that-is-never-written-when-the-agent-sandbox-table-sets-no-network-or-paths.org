@@ -64,7 +64,7 @@
 
 * Related
 
-  - =issues/2026-12-10-an-agent-sandbox-table-that-leaves-network-unset-does-not-deliver-the-spec-default-off.org=
+  - internal issue record
     (the same unset-field gap, other agents).
 
 * Confirmation

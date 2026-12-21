@@ -871,7 +871,7 @@ session with request fixtures keeps them for the fixtures' readers:
   scanned or changed, whatever it carries: a secret in an ordinary body, or
   in an exchange these rules do not recognise as a credential exchange, is
   written as it is
-  (`issues/2026-12-15-the-captures-plaintext-files-keep-secrets-the-credential-rules-do-not-recognise.org`).
+  (internal issue record).
 
 ### Preflight token-budget gate and exactly-once egress accounting
 

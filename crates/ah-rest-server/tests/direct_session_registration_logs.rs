@@ -806,7 +806,7 @@ async fn a_refused_append_does_not_echo_a_forging_session_id() {
     assert_eq!(refused.len(), 1, "{refused:#?}");
     assert!(refused[0].contains("session_id=invalid"), "{}", refused[0]);
     // Other hub logs still echo a path session id raw (issues/
-    // 2026-11-07-the-hub-logs-request-path-session-ids-raw-so-a-request-can-forge-a-log-line.org);
+    // internal issue record);
     // this event does not.
     assert!(!refused[0].contains("forged"), "{}", refused[0]);
 }

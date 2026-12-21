@@ -72,7 +72,7 @@
   A process confined to one branch (the sandbox makes the branch its root)
   cannot name another branch. The direct trigger is therefore an unconfined
   process on the mount, such as a tool or a test harness. See also
-  =issues/2026-12-10-ah-agent-fs-branch-enter-does-not-confine-the-command-to-the-branch-and-on-macos-runs-it-unsandboxed.org=,
+  internal issue record,
   which concerns that confinement.
 
 * Related

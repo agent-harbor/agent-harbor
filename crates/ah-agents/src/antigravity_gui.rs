@@ -604,7 +604,7 @@ pub fn language_server_handshake(pid: u32) -> Option<LanguageServerHandshake> {
 /// proxy in `HTTPS_PROXY`/`HTTP_PROXY`, and some of its clients use it, but
 /// its OAuth token refresh ignores them: on 2.41.1, with a dummy token in the
 /// isolated home, it reached Google's token endpoint
-/// (`issues/2026-12-16-the-isolated-antigravity-instances-language-server-reaches-google-although-it-is-meant-to-have-no-network.org`).
+/// (internal issue record).
 /// Without a stored token no request of it was seen to get through.
 ///
 /// The login: `--use-mock-keychain` covers Chromium's own storage only; the

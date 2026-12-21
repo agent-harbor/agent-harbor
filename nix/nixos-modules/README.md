@@ -705,7 +705,7 @@ services.agent-harbor.access-point = {
 
 #### Backend Transport Options
 
-🚧 ([gap](../../issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org))
+🚧 (internal issue record)
 The transports a backend may use are owned by
 [Durable-Execution-State-and-HA.md §4](../../specs/Durable-Execution-State-and-HA.md)
 ("Load-balancer-to-replica transport"): loopback, mutual TLS, or a named

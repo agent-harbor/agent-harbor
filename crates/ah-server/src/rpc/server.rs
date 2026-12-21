@@ -2275,7 +2275,7 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // of the pool lookup, so an id cannot leave its URL segment. The
         // residue — the unbounded retry, the cross-session frames, and
         // `open_event_stream`'s missing `confined_url` — is filed as
-        // `issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`.
+        // internal issue record.
         ControlRequest::SubscribeSessionEvents(_) => None,
         // Reads, deliberately answered: every agent is handed this socket
         // for its own events and its prompt subscription, and the
@@ -2332,7 +2332,7 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         //
         // What is worth fixing lives below these handlers, not in this gate,
         // and is filed as
-        // `issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`:
+        // internal issue record:
         // the per-miss fan-out is unbounded and repeatable, and
         // `GetSessionDiff`'s caller-chosen `path` reaches
         // `ah_rest_client::encode_file_path`, which leaves `/` and `.`

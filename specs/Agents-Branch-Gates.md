@@ -325,14 +325,13 @@ registration counts only when its registrant signed it, and what the queue
 itself has decided is held where only the queue writes.
 
 **Precondition: SEC-491.** The ledger below, the `allowed_signers` path and
-the signature stage are trusted only while no code but the queue's own runs
-as the queue's account (SEC-491; see What remains). The precondition holds
-once SEC-491's isolation lands: the gate runs under its own uid; the queue's
-own code and environment no longer start from the merge checkout; the ledger
-is writable only by the queue's own account, which then runs only the queue;
-and the `allowed_signers` source is writable only by root. Until then
-signatures are advisory: the queue records, verifies and reports them, and
-they decide nothing. The enforcing stages (Migration) start only after
+the signature stage are trusted only when no code but the queue's own runs
+as the queue's account (SEC-491; see What remains): the gate runs under its
+own uid; the queue's own code and environment start from outside the merge
+checkout; the ledger is writable only by the queue's own account, which runs
+only the queue; and the `allowed_signers` source is writable only by root.
+Before the enforcing stages, signatures are advisory: the queue records,
+verifies and reports them, and they decide nothing. The enforcing stages (Migration) start only after
 SEC-491's isolation, and `run --require-signed new` or `all` refuses to start
 unless the `allowed_signers` source is owned by root and not writable by the
 queue's uid, and the queue was not started from a unit its own account can

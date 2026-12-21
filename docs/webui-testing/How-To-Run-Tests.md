@@ -25,7 +25,7 @@ All test commands should be run from within the Nix development shell:
 
 ```bash
 # From the repository root
-cd /home/zahary/blocksense/agent-harbor/webui
+cd /home/user/blocksense/agent-harbor/webui
 nix develop
 ```
 

@@ -60,7 +60,7 @@
 
 * Related
 
-  - issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org (debug=no not enforced on Linux local)
+  - internal issue record (debug=no not enforced on Linux local)
   - specs/Sandboxing/Sandbox-Profile-Catalog.md (built-in =local= profile)
 
 * Confirmation

@@ -951,7 +951,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   side-effecting `GET`'s query is read decoded, as its route reads it. The
   checks are the shared `ah-http-guard` crate's, applied by those
   listeners.
-- **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
+- **Listener**: ☐ Target: every REST listener, `ah server start` and the standalone `ah-rest-server` binary (`--bind`) alike, refuses to serve unauthenticated on a non-loopback address (SEC-856).
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
 - **Secrets**: Per‑tenant secret stores mounted as env vars/files, never logged.
@@ -3115,10 +3115,9 @@ HTTP/1.1 with `proxy_http_version 1.1` and `proxy_buffering off`.
   format would write the request line with it, and the `Referer` of the next
   page, to disk. Its error log is held to the same rule as the breakage-ingest
   origin's ([Breakage-Ingestion-API.md § Deployment](../Breakage-Ingestion-API.md#deployment)).
-- The fleet hub's TLS front is the nginx of infra #2387 (awaiting review): HTTP/2
-  enabled, and a certificate for `macbook-2012.home.arpa` from the organisation's
-  dev root CA. Once it deploys the WebUI is served at
-  `https://macbook-2012.home.arpa`, and port 39030 stays open for executors.
+- The fleet hub's TLS front is an nginx with HTTP/2 enabled and a certificate
+  for the hub's host name from the organisation's dev root CA. The WebUI is
+  served at `https://<hub host>`, and port 39030 stays open for executors.
   M12a's tests do not wait for that deploy: they run on their own fixtures.
 - A plain `listen 80` deployment and direct access to the hub stay on HTTP/1.1,
   and the WebUI uses the fallback there.
@@ -4380,7 +4379,7 @@ and `?status=`; `GET /api/v1/proposals/{id}` returns one (`400` for an id that i
 not `prop_` and a ULID, `404` for none).
 
 **Who may read.** ☐ Proposed (2026-11-30; not built:
-[record](../../issues/2026-11-30-any-caller-of-the-tenant-reads-every-connector-proposal-and-its-receipt-not-only-the-bound-session-and-its-deciders.org)). A proposal, its receipt included, is readable by the
+internal issue record). A proposal, its receipt included, is readable by the
 session it is bound to (its session capability token, `AhSessionToken`) and by
 the people who may decide it (the category's escalation chain and its grant
 holders, identified as under "Who may decide" below). Any other session's `GET`

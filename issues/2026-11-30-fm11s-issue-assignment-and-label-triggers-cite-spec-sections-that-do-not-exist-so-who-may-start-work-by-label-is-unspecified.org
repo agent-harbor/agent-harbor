@@ -94,7 +94,7 @@
 
 * Related
 
-  - =issues/2026-11-28-a-webhook-secret-shared-by-two-tenants-delivers-one-tenants-forge-payload-to-the-other.org=
+  - internal issue record
   - =docs/contributors/Designing-Automated-Tests.md= § Mocking
     Third-Party External Services → Anti-patterns.
 

@@ -139,7 +139,7 @@ environment evolve.
 
 **Weaknesses**:
 
-- ❌ Manual Windows ISO download required (`windowsIsoPath = "/home/zahary/.quickemu/windows-11.iso"`)
+- ❌ Manual Windows ISO download required (`windowsIsoPath = "/home/user/.quickemu/windows-11.iso"`)
 - ❌ No automated installation (user must click through installer)
 - ❌ Not suitable for CI without VNC automation
 - ❌ Linux-host only (libvirt daemon requirement)

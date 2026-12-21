@@ -71,5 +71,5 @@ Provider caps (GROK_PAGE_CAP, CHATGPT_OFFSET_CAP) stop a full listing, and every
 §2.1 of the threat model claims that the AAD defends against tampering with `session_kind`. The §3.1 AAD and the code do not bind `session_kind`, and filters read the plaintext column before decryption. Should the AAD bind `session_kind`, or should §2.1 stop making that claim?
 
 - Options: (a) bind `session_kind` (a versioned routing header) in the AAD; (b) remove the claim from §2.1.
-- Finding: `chat-history-encrypted-store` / "...coding classification without moving or modifying the sealed payload...". Record: agent-harbor `issues/2026-11-30-the-chat-history-threat-model-says-the-aad-defends-session-kind-tampering-but-the-aad-does-not-bind-session-kind.org`, `open (awaiting decision)`, filed in 2258b98b7c.
+- Finding: `chat-history-encrypted-store` / "...coding classification without moving or modifying the sealed payload...". Record: agent-harbor internal issue record, `open (awaiting decision)`, filed in 2258b98b7c.
 - Report: "Q6: Should the chat-history AAD bind `session_kind`, or should §2.1 stop claiming it (finding 26)?"

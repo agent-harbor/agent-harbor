@@ -74,14 +74,14 @@ high; the HIGH findings became medium (#2, #4, #7) or low (#3, #5, #6, #9).
 
 ## Records and commits (all pushed, all verified as ancestors of the remote `agents`)
 
-| #   | Tracker      | File under `issues/`                                                                                                                        | Status at end                   | Commits                                                            |
-| --- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------ |
-| 1   | agent-harbor | `2026-11-28-adding-a-team-member-wraps-the-team-key-to-a-server-supplied-public-key-that-nothing-authenticates.org` (existing, batch ah-b1) | provisional (unchanged)         | `7cb1e42c5` (dated evidence entry)                                 |
-| 2   | platform     | `2026-11-28-the-website-claims-firewall-admits-pager-claims-whose-round-1-artifact-gates-no-publication-gate-carries.md`                    | **open**                        | `dc03d56` filed, `e5ca71b` open, `e29902e` check follows `224da9c` |
-| 4   | platform     | `2026-11-28-pager-b-sells-laptop-closed-operation-through-a-tee-cloud-that-the-o1-decision-says-v0-does-not-offer.md`                       | **open**                        | `3c1a02d` filed, `aecc787` open                                    |
-| 9   | platform     | `2026-11-28-pager-d-bills-every-os-per-second-...-p2-mac-number.md`                                                                         | closed (deleted by the fix)     | `fa3c248` filed, `535e033` open, `224da9c` spec fix + close        |
-| 3   | platform     | `2026-11-28-a-subscription-sold-on-behalf-of-a-customer-has-no-specified-owning-organization-or-partner-access-scope.md`                    | provisional (awaiting decision) | `8364ee7`                                                          |
-| 5   | platform     | `2026-11-28-partner-attribution-rules-name-the-billing-flow-but-not-which-partner-owns-a-sale-or-its-renewals.md`                           | provisional (awaiting decision) | `8969c49`                                                          |
+| #   | Tracker      | File under `issues/`                                                                                                     | Status at end                   | Commits                                                            |
+| --- | ------------ | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------- | ------------------------------------------------------------------ |
+| 1   | agent-harbor | internal issue record (existing, batch ah-b1)                                                                            | provisional (unchanged)         | `7cb1e42c5` (dated evidence entry)                                 |
+| 2   | platform     | `2026-11-28-the-website-claims-firewall-admits-pager-claims-whose-round-1-artifact-gates-no-publication-gate-carries.md` | **open**                        | `dc03d56` filed, `e5ca71b` open, `e29902e` check follows `224da9c` |
+| 4   | platform     | `2026-11-28-pager-b-sells-laptop-closed-operation-through-a-tee-cloud-that-the-o1-decision-says-v0-does-not-offer.md`    | **open**                        | `3c1a02d` filed, `aecc787` open                                    |
+| 9   | platform     | `2026-11-28-pager-d-bills-every-os-per-second-...-p2-mac-number.md`                                                      | closed (deleted by the fix)     | `fa3c248` filed, `535e033` open, `224da9c` spec fix + close        |
+| 3   | platform     | `2026-11-28-a-subscription-sold-on-behalf-of-a-customer-has-no-specified-owning-organization-or-partner-access-scope.md` | provisional (awaiting decision) | `8364ee7`                                                          |
+| 5   | platform     | `2026-11-28-partner-attribution-rules-name-the-billing-flow-but-not-which-partner-owns-a-sale-or-its-renewals.md`        | provisional (awaiting decision) | `8969c49`                                                          |
 
 Findings 2, 4 and 9 were moved to `open` by a check over the documents. The command and its literal
 

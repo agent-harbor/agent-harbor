@@ -61,7 +61,7 @@
   - =issues/2026-11-08-spend-ledger-tables-lack-a-cross-org-rls-test.md=
     (open) assumed "no hosted path reads or writes these tables", which held
     at M2 and no longer does.
-  - =issues/2026-12-10-the-tenant-isolation-registry-omits-51-tenant-relations-that-ah-migrate-converges.org=
+  - internal issue record
     (different defect: the registry, not the serving paths).
   - Searched =issues/= for spend issues naming hosted, class U, unserved or
     permission denied; the audit claim ledger.

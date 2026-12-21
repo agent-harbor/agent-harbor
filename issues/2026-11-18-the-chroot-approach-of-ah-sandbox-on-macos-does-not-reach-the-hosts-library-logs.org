@@ -55,7 +55,7 @@
 
   - specs/Sandboxing/Local-Sandboxing-on-macOS.md § MACSB-AREQ3 and its
     Implementation Status line, which mark the chroot approach ☐.
-  - issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org
+  - internal issue record
     (the "Logs" item MACSB-AREQ3 settled).
 
 * Operator direction (2026-11-20)

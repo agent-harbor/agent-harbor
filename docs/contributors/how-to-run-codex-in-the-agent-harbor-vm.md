@@ -314,7 +314,7 @@ $ curl -fsS http://127.0.0.1:4111/api/v1/vm-sessions/launch -d '{...,"cwd":"/var
 {"session_id":"vm-session-ah-macos-tahoe-agent-harbor-<jti>","status":"agent_exited","exit_code":1,
  "stdout":"[SC8 in-VM recording] uploaded 4 AHR records to http://192.168.64.1:4111 …"}
 
-$ ls "/Users/zahary/Library/Application Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor-<jti>/"
+$ ls "/Users/user/Library/Application Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor-<jti>/"
 events.ahr   # AHRC magic + 4 length-prefixed records (637 bytes)
 ```
 

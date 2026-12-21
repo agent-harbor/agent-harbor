@@ -324,7 +324,7 @@
       `ah_rest_client::encode_file_path`, which leaves `/` and `.` unescaped,
       so `../` retargets the daemon's credentialed GET at another endpoint on
       the upstream's origin), so it is filed as
-      `issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`.
+      internal issue record.
     - [x] The verdict, recorded and delivered: a `verdict.json` the
       investigation writes (`ah agent silence-verdict` composes and
       validates it), read back by the recorder, recorded as an
@@ -340,7 +340,7 @@
       credentials" holds for what the investigator is *given* and not for
       what it could read off disk. Recorded in the spec's coverage notes and
       filed as
-      `issues/2026-10-30-the-silence-investigator-gets-no-filesystem-credential-isolation.org`.
+      internal issue record.
 
 *** Verification
     - test_name: just test-rust-package-focused ah-hang-diag halt_mechanisms

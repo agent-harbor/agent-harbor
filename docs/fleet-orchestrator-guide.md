@@ -38,15 +38,15 @@ connect-timeout-secs = 30
 
 [[vms]]
 name = "linux-vm"
-hostname = "192.168.8.75"
-username = "zahary"
+hostname = "192.168.1.100"
+username = "user"
 os = "linux"
 workspace = "~/workspace"
 
 [[vms]]
 name = "macos-vm"
 hostname = "10.211.55.5"
-username = "zahary"
+username = "user"
 os = "macos"
 workspace = "~/workspace"
 ```
@@ -184,10 +184,10 @@ ssh-public-key = "ssh-ed25519 AAAA..."
 name = "linux-vm"
 
 # SSH hostname or IP address (required)
-hostname = "192.168.8.75"
+hostname = "192.168.1.100"
 
 # SSH username (required)
-username = "zahary"
+username = "user"
 
 # SSH port (default: 22)
 port = 22
@@ -220,7 +220,7 @@ Override build settings for specific VMs:
 [[vms]]
 name = "windows-vm"
 hostname = "10.211.55.4"
-username = "zahary"
+username = "user"
 os = "windows"
 workspace = "C:\\workspace"
 

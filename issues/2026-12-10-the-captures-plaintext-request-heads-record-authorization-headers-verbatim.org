@@ -63,7 +63,7 @@
   recognised credential exchanges. A secret anywhere else (an ordinary body,
   or an exchange the rules do not recognise) is still written as it is; that
   gap is open as
-  =issues/2026-12-15-the-captures-plaintext-files-keep-secrets-the-credential-rules-do-not-recognise.org=.
+  internal issue record.
 
   - =PlaintextRecorder= / =PlaintextExchange= (=crates/llm-api-proxy/src/mitm.rs=)
     write every credential header of a request or response head (the names

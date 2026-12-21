@@ -385,8 +385,8 @@
       provider (OpenAI) with its upstream key, the unit's placeholder
       =--api-key=, and passed OpenAI's 401 back to the client, with HTTP
       200, instead of "no backend". Recorded as
-      =issues/2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=,
-      =issues/2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=
+      internal issue record,
+      internal issue record
       and =issues/2026-11-02-llm-api-proxy-proxy-answers-a-failed-request-with-http-200.org=.
 
 *** Key Source Files

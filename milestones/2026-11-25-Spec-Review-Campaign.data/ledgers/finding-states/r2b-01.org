@@ -887,7 +887,7 @@
 :KEY: investigator credential isolation excludes readable credential files
 :SEVERITY: HIGH
 :STATE: resolved
-:REF: d002 F28: duplicate of agent-harbor issues/2026-10-30-the-silence-investigator-gets-no-filesystem-credential-isolation.org (evidence in c1ecf06db); spec commit 1ce052c45 (Halt-Discovery.md) on agents
+:REF: d002 F28: duplicate of agent-harbor internal issue record (evidence in c1ecf06db); spec commit 1ce052c45 (Halt-Discovery.md) on agents
 :UPDATED: 2026-12-01T14:22:44
 :END:
 * agent-supervision-anti-halting: manager effects are not durably coupled to event ownership or journal outcomes
@@ -2449,7 +2449,7 @@
 :KEY: high a known revocation can be undone by a crash
 :SEVERITY: HIGH
 :STATE: resolved
-:REF: spec commit d582ac6424 (specs/LLM-Request-Capture.md) on agent-harbor `agents`; gap record issues/2026-11-30-a-device-token-revocation-the-proxy-cannot-write-survives-in-the-answers-file-a-restart-trusts-during-a-hub-outage.org (fc907629e1)
+:REF: spec commit d582ac6424 (specs/LLM-Request-Capture.md) on agent-harbor `agents`; gap record internal issue record (fc907629e1)
 :UPDATED: 2026-12-01T14:22:44
 :END:
 * llm-request-capture-active-proxy: high a resumed recording can ingest another process s private transcript

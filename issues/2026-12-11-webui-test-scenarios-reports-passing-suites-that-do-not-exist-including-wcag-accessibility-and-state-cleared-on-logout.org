@@ -99,7 +99,7 @@
   - issues/2026-12-10-e2e-test-remaining-work-describes-test-infrastructure-that-does-not-exist.org
     (the same kind of drift in another test plan)
   - specs/WebUI-Task-Details-Page.md TDP-AREQ21 (the footer it describes)
-  - issues/2026-12-11-sign-out-from-the-hub-webui-over-plain-http-is-refused-and-the-session-stays-live.org
+  - internal issue record
 
 * Confirmation
 

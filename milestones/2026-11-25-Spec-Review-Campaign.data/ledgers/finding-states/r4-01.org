@@ -931,7 +931,7 @@
 :KEY: cross organization webhook payload disclosure
 :SEVERITY: CRITICAL
 :STATE: resolved
-:REF: duplicate (r4ah1 F1) of agent-harbor/agent-harbor:issues/2026-11-28-a-webhook-secret-shared-by-two-tenants-delivers-one-tenants-forge-payload-to-the-other.org (provisional); evidence entry f33efb822 on agents
+:REF: duplicate (r4ah1 F1) of internal issue record (provisional); evidence entry f33efb822 on agents
 :UPDATED: 2026-12-01T14:22:45
 :END:
 * communication-channels: cross server feedback mirroring lacks an atomic answer forwarding protocol
@@ -1371,7 +1371,7 @@
 :KEY: repository state fetcher md terms daemon owned mirrors which repositories
 :SEVERITY: CRITICAL
 :STATE: provisional
-:REF: agent-harbor/agent-harbor:issues/2026-11-29-the-repository-fetcher-identifies-a-remote-by-a-form-that-drops-the-port-and-path-case-so-distinct-repositories-share-one-mirror.org
+:REF: internal issue record
 :UPDATED: 2026-12-01T14:22:45
 :END:
 * cov-agent-harbor-specs-s1: session activity states md states a question outlives its agent where the state is computed and how it travels

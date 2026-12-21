@@ -58,7 +58,7 @@ pub const TEST_DAEMON_DB_KEYING_ENV: &str = "AH_TEST_DAEMON_DB_KEYING";
 /// in release builds", step 6): Linux, since 2026-11-30; Windows, since
 /// 2026-12-01, after steps 1 to 5 were built and run there (the operator's
 /// decision to switch it on despite the Credential Manager reach gap,
-/// `issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`);
+/// internal issue record);
 /// macOS, since 2026-12-06, after SDS3's suites passed there and every macOS
 /// sandbox profile was made to deny the user's Keychains, where the key is
 /// kept (`specs/Sensitive-Data-Sources.md`, SDS-AREQ16).

@@ -274,7 +274,7 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
     requests as before.
 
   The real-session checks this still needs are listed in
-  `issues/2026-12-10-ambient-voice-requests-need-a-confirm-surface-a-person-can-prove.org`.
+  internal issue record.
   _Proposed, 2026-12-10 (security fix); awaiting operator approval. The
   read-back was already required by the bullet above; the implementation
   skipped it and created a task from any ambient utterance that opened with

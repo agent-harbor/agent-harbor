@@ -123,7 +123,7 @@
 
 * Related
 
-  - [[file:2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team.org][2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team]]
+  - internal issue record
     (the same boundary for imported sessions on the server tier)
   - specs/Executor-Enrollment.md § 2.4 (owner-scoped executors)
 

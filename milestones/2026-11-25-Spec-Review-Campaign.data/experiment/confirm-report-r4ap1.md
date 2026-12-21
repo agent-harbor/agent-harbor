@@ -10,12 +10,12 @@ Nothing was pushed: operator decision of 2026-11-29 (no pushes to `agents` of ag
 
 agent-harbor (`agents`, base `8b3c12e1541e74d4b64ab79102e66bfca95b4567`), in order:
 
-| Commit      | What                                                                                                                                                                              |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `5912521ce` | spec: `specs/Tenant-Data-Moves.md` Protocol step 7, test 4, status note (F03)                                                                                                     |
-| `10343e6d0` | record F03 `issues/2026-11-29-a-tenant-moves-finish-delete-source-trusts-an-earlier-verification-and-never-rechecks-the-target.org` (open)                                        |
-| `2a6658390` | record F01 `issues/2026-11-29-the-repository-fetcher-identifies-a-remote-by-a-form-that-drops-the-port-and-path-case-so-distinct-repositories-share-one-mirror.org` (provisional) |
-| `3170c71f2` | F10 evidence appended to `issues/2026-11-29-the-sessions-sidebar-keeps-showing-sessions-after-a-403-or-step-up-refusal-and-its-401-rule-disagrees-with-the-sign-in-gate.org`      |
+| Commit      | What                                                                                                                                                                         |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `5912521ce` | spec: `specs/Tenant-Data-Moves.md` Protocol step 7, test 4, status note (F03)                                                                                                |
+| `10343e6d0` | record F03 `issues/2026-11-29-a-tenant-moves-finish-delete-source-trusts-an-earlier-verification-and-never-rechecks-the-target.org` (open)                                   |
+| `2a6658390` | record F01 internal issue record (provisional)                                                                                                                               |
+| `3170c71f2` | F10 evidence appended to `issues/2026-11-29-the-sessions-sidebar-keeps-showing-sessions-after-a-403-or-step-up-refusal-and-its-401-rule-disagrees-with-the-sign-in-gate.org` |
 
 platform (`agents`, base `48c7ebdb573d59ef9fd8c551b5cfb873ef3f1c61`), in order:
 

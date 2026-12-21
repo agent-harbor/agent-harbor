@@ -330,7 +330,7 @@ OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (rel
                               front end does. Without the flag the listener
                               stays plain HTTP, as today.
   --rest-tls-client-ca <FILE> (not implemented yet; gap:
-                              issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org)
+                              internal issue record)
                               Require every client of the HTTPS listener to
                               present a certificate that chains to the CA in
                               `<FILE>` (PEM); a handshake without one, or with

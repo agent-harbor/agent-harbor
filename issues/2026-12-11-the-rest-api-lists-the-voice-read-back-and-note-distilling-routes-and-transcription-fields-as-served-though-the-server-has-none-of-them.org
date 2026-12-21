@@ -88,8 +88,8 @@
 
 * Related
 
-  - issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org
-  - issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org
+  - internal issue record
+  - internal issue record
   - issues/2026-12-11-webui-prd-endpoint-lists-name-routes-the-server-does-not-serve.org
     (the same kind of gap in another spec's endpoint list)
 

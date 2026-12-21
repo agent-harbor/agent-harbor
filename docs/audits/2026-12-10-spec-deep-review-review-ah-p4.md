@@ -42,11 +42,11 @@ All six are `provisional`: nothing has been demonstrated by a test yet.
 | #   | Severity | Kind                              | Issue                                                                                                                                                                                                                                                                                                 |
 | --- | -------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1   | high     | mistake                           | [Negotiated-access tokens delivered by environment variable can be neither refreshed nor re-issued](../../issues/2026-12-10-negotiated-access-tokens-delivered-by-environment-variable-can-be-neither-refreshed-nor-re-issued-so-a-re-run-stock-tool-sends-a-dead-token.org) (NAS § Path B, NS5; DSC) |
-| 2   | medium   | design                            | [Hub Trust endorses an enrollment key the untrusted hub generates](../../issues/2026-12-10-hub-trust-endorses-an-enrollment-key-the-untrusted-hub-generates-and-nothing-binds-it-to-the-attested-boot.org) (HT § Executor endorsement; Compute-Remedies § Attestation)                                |
+| 2   | medium   | design                            | internal issue record (HT § Executor endorsement; Compute-Remedies § Attestation)                                                                                                                                                                                                                     |
 | 3   | medium   | gap                               | [The account-key migration learns only at apply that a newer ah opened the store](../../issues/2026-12-10-the-account-key-migration-learns-only-at-apply-that-a-newer-ah-opened-the-store-and-names-no-way-back.org) (CHAKM §3, §11)                                                                  |
-| 4   | medium   | contradiction (awaiting decision) | [PSP forbids RunElevated on the snapshot daemon, while the Sudo Broker is built on it](../../issues/2026-12-10-privileged-session-prerequisites-forbids-runelevated-on-the-snapshot-daemon-while-the-sudo-broker-is-built-on-it.org) (PSP BP-6, §7.1; Sudo-Broker.md; Privileged-Daemon.md)           |
+| 4   | medium   | contradiction (awaiting decision) | internal issue record (PSP BP-6, §7.1; Sudo-Broker.md; Privileged-Daemon.md)                                                                                                                                                                                                                          |
 | 5   | medium   | stale                             | [PSP gates Agent Harbor sessions on the per-worktree test snapshot daemon](../../issues/2026-12-10-privileged-session-prerequisites-gates-agent-harbor-sessions-on-the-per-worktree-test-snapshot-daemon.org) (PSP BP-6; Configuration.md; `.agents/config.toml`; FS-Snapshots-Overview.md)           |
-| 6   | medium   | mistake                           | [The restricted browser's kiosk lock names the DevTools policy value that leaves DevTools enabled](../../issues/2026-12-10-the-restricted-browser-kiosk-lock-names-the-devtools-policy-value-that-leaves-devtools-enabled.org) (RSCI § Restricted session)                                            |
+| 6   | medium   | mistake                           | internal issue record (RSCI § Restricted session)                                                                                                                                                                                                                                                     |
 
 ## Security
 
@@ -105,7 +105,7 @@ exploit-ready detail, so all three land.
 ### Already covered elsewhere (not re-filed)
 
 - RSCI:57-58 says `ah browser` withholds `httpOnly` cookies; covered by
-  `issues/2026-12-05-ah-browser-scripts-read-httponly-cookie-values-and-set-cookie-headers-of-the-profile.org`.
+  internal issue record.
 - LSL § API owner check; covered by
   `issues/2026-11-30-a-login-requests-owner-is-recorded-as-its-organization-so-any-member-can-drive-another-members-login-surface.org`.
 - NAS/CCM Path V selection for a non-N3 vendor; claimed by ah-top-2 (pending

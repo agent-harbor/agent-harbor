@@ -68,7 +68,7 @@
 
 * Related
 
-  - issues/2026-12-10-the-security-verification-gate-is-a-keyword-match-that-accepts-no-automated-test-and-rejects-a-poc.org
+  - internal issue record
 
 * Confirmation
 

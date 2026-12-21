@@ -84,7 +84,7 @@
 
 * Related
 
-  - Cross-repo consistency ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+  - Cross-repo consistency ledger: internal review record.
   - CodeTracer needs no change: its spec and code match Agent Harbor's code.
 
 * Trigger

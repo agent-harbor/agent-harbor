@@ -1346,7 +1346,7 @@ separate other projects ran throughout:
 `cargo` / `rustc` / `cargo-nextest`, confirmed by command line), and
 `D:\ah\repro-support\active-proxy-campaign-20260916`, which **owned a live
 `agentharborfs-winfsp-host.exe` on the shared per-user mount point**
-(`C:\Users\zahary\AppData\Local\AgentHarbor\agentharborfs`) pinned to its own
+(`C:\Users\user\AppData\Local\AgentHarbor\agentharborfs`) pinned to its own
 `--workspace-root`. `Win32_Processor` load sampled at 74–100 %.
 
 **No absolute wall-clock figure is reported in this entry, deliberately.**
@@ -1808,7 +1808,7 @@ and the cause was chased rather than assumed:
    ```
    pid 34184, started 20:32:39
    "C:/ah-build/active-proxy-20260916\debug\agentharborfs-winfsp-host.exe"
-     "C:\Users\zahary\AppData\Local\AgentHarbor\agentharborfs"
+     "C:\Users\user\AppData\Local\AgentHarbor\agentharborfs"
      "--workspace-root" "\\?\D:\ah\repro-support\active-proxy-campaign-20260916"
    ```
 
@@ -4059,7 +4059,7 @@ writes straight to the host with the § 5.8 net on and off alike.
 A dependency-free probe (`bench/route-probe.ps1`, artifact-free: it creates then
 releases COM objects and passes a deliberately-invalid WMI command so nothing
 spawns) measured route _availability_ directly, recording the token. Run on
-Windows 11 26200 as `eli-pc\zahary` (elevated / High integrity — noted because
+Windows 11 26200 as `PC\user` (elevated / High integrity — noted because
 elevation widens the SCM route but not the COM/WMI ones):
 
 | route                                           | result on this host                                                                                                                                    |

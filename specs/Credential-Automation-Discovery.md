@@ -10,7 +10,7 @@ This is the Phase-0 findings artifact for
 [Credential-Automation.md](Credential-Automation.md) spikes **D1** (per-agent credential
 handling), **D2** (per-provider login-method configurations), and **D3** (credential-type ×
 capability taxonomy). It is produced from three sources: the vendored agent source clones at
-`/home/zahary/ah/analytics/third-party/` (D1a), Agent Harbor's own credential model + web research
+`/home/user/ah/analytics/third-party/` (D1a), Agent Harbor's own credential model + web research
 for the closed-source agents (D1b), and provider-documentation web research (D2). Evidence is cited
 inline. Uncertainties are called out; they become the acceptance targets for the gated live suite
 (milestone M15).

@@ -9,7 +9,7 @@ perform privileged mount namespace operations.
 
 ## Blocked Preflight Evidence
 
-Collected on 2026-05-16 in `/home/zahary/blocksense/agent-harbor/3`:
+Collected on 2026-05-16 in `/home/user/blocksense/agent-harbor/3`:
 
 - Kernel: `Linux home-pc 6.12.63 #1-NixOS SMP PREEMPT_DYNAMIC Thu Dec 18 12:55:23 UTC 2025 x86_64 GNU/Linux`
 - Effective capabilities: `/proc/self/status` reports `CapEff: 0000000000000000`.

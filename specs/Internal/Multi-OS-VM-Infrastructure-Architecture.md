@@ -223,7 +223,7 @@ virtualisation.libvirt.connections."qemu:///system".domains = {
         devices.filesystems = [{
           type = "mount";
           driver = { type = "virtiofs"; };
-          source = { dir = "/home/zahary/projects"; };
+          source = { dir = "/home/user/projects"; };
           target = { dir = "shared-builds"; };
         }];
       }
@@ -882,7 +882,7 @@ vm.enroll_follower("my-fleet", None, "linux", Duration::from_secs(30)).await?;
       memory = 24576;  # 24GB
       cpus = 4;
       sharedFolders = {
-        "/home/zahary/projects" = "shared-builds";
+        "/home/user/projects" = "shared-builds";
       };
       graphics = true;  # SPICE
     };
@@ -893,7 +893,7 @@ vm.enroll_follower("my-fleet", None, "linux", Duration::from_secs(30)).await?;
 **Result**:
 
 - Declarative Windows 11 VM with 24GB RAM, 4 vCPUs
-- VirtIO-FS shares `/home/zahary/projects` as `Z:\shared-builds`
+- VirtIO-FS shares `/home/user/projects` as `Z:\shared-builds`
 - SPICE graphics for interactive desktop
 - Managed via `virsh` or Virt-Manager
 

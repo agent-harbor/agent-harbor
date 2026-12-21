@@ -39,7 +39,7 @@ This report documents the performance characteristics of the WebUI test suite af
 #### Run Configuration
 
 - **Command:** `just webui-test-unit`
-- **Working Directory:** `/home/zahary/blocksense/agent-harbor/main`
+- **Working Directory:** `/home/user/blocksense/agent-harbor/main`
 - **Framework:** Vitest 3.2.4
 - **Test Files:** 4 passed | 1 skipped (5 total)
 - **Tests:** 9 passed | 1 skipped (10 total)
@@ -316,10 +316,10 @@ expect(store.draftState.saveStatus).toBe('saving');
 ### Unit Test Run 1 (Full Output)
 
 ```
-$ cd /home/zahary/blocksense/agent-harbor/main && bash -c "time just webui-test-unit"
+$ cd /home/user/blocksense/agent-harbor/main && bash -c "time just webui-test-unit"
 yarn workspace ah-webui-ssr-sidecar run test:run
 
- RUN  v3.2.4 /home/zahary/blocksense/agent-harbor/main/webui/app
+ RUN  v3.2.4 /home/user/blocksense/agent-harbor/main/webui/app
 
  ↓ src/test/ssr-rendering.test.ts (1 test | 1 skipped)
  ✓ src/test/livestore/activityRows.test.ts (3 tests) 4ms

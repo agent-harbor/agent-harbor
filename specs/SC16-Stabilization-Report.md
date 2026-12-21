@@ -152,7 +152,7 @@ crate at a time and `cargo clean -p <crate>` between heavy crates.
 
 ## Verification commands
 
-All commands run from `/Users/zahary/blocksense/agent-harbor/main` on
+All commands run from `/Users/user/blocksense/agent-harbor/main` on
 branch `agent-dev` under the standard dev shell. Each requires
 `AH_TEST_RESOURCE_GUARD=1` (or the wrapper `scripts/run-test-suite.sh`)
 to satisfy the cgroup-memory + per-worktree-tmux-socket setup script.

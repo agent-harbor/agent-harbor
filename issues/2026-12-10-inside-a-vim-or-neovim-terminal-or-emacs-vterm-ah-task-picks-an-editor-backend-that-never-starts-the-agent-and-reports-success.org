@@ -72,9 +72,9 @@
 * Related
   - =milestones/Terminal-Multiplexers/MUX.status.md= M9 (Neovim, "Ensure RPC interface is
     robust": no RPC interface exists), M10 (Vim), M11 (Emacs): backend completion work, open.
-  - =issues/2026-12-10-editor-backends-splice-titles-commands-and-text-into-elisp-lua-and-vimscript-unescaped.org=
+  - internal issue record
   - The same "the new pane runs nothing" defect for kitty, iTerm2 and Windows Terminal is recorded
-    in this audit's per-backend issues (see =Measurements/2026-12-10-spec-impl-audit-ah-tmux.md=).
+    in this audit's per-backend issues (see internal review record).
 
 * Confirmation
   Not yet confirmed.

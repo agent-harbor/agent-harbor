@@ -106,7 +106,7 @@
     (the CodeTracer side of this mismatch, cross-linked).
   - =issues/2026-11-27-the-local-daemon-lists-no-other-hosts-sessions-so-the-operators-default-server-is-not-federated.org=
     (the same federation expectation, for sessions).
-  - Ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+  - Ledger: internal review record.
 
 * Trigger
 

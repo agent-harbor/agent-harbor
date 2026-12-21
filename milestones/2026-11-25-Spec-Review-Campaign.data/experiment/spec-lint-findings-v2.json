@@ -2257,7 +2257,7 @@
     "loose": [
      "ah-issues:issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.org",
      "ah-issues:issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.org",
-     "ah-issues:issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org",
+     "internal issue record",
      "ah-issues:issues/2026-11-18-yarn-install-immutable-fails-in-a-checkout-without-the-private-platform-submodule.org"
     ],
     "strict": []
@@ -2267,7 +2267,7 @@
     "loose": [
      "ah-issues:issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.org",
      "ah-issues:issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.org",
-     "ah-issues:issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org",
+     "internal issue record",
      "ah-issues:issues/2026-11-18-yarn-install-immutable-fails-in-a-checkout-without-the-private-platform-submodule.org"
     ],
     "strict": []
@@ -2277,7 +2277,7 @@
     "loose": [
      "ah-issues:issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.org",
      "ah-issues:issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.org",
-     "ah-issues:issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org",
+     "internal issue record",
      "ah-issues:issues/2026-11-18-yarn-install-immutable-fails-in-a-checkout-without-the-private-platform-submodule.org"
     ],
     "strict": []

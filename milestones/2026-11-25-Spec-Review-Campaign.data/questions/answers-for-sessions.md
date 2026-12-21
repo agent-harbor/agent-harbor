@@ -27,10 +27,10 @@ Entries a confirmation session can act on, written by the question broker. The m
 
 ## Handed over (for the manager to relay to the owning campaign; not asked)
 
-- Q-214 (agent-harbor, issues/2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team.org): Which visibility does an imported native session get (owner-private, the executor's shared team, or organization-level)?
+- Q-214 (agent-harbor, internal issue record): Which visibility does an imported native session get (owner-private, the executor's shared team, or organization-level)?
 - Q-215 (agent-harbor, issues/2026-11-29-the-visible-site-admission-margin-covers-one-candidate-per-other-site-while-a-burst-at-each-site-on-one-reading-admits-a-full-budget-at-each.org): What does the visible-site admission margin guarantee before a site's admissions reach the other sites?
 - Q-216 (agent-harbor, issues/2026-11-14-a-task-launched-with-a-parent-session-skips-its-contracts-workspace-preparation.org): Is a task admitted with its own contract and a `parent_session_id` (event fan-out) prepared from its contract?
-- Q-217 (agent-harbor, issues/2026-11-29-a-sessions-events-conversation-and-recording-routes-serve-its-transcript-on-the-unauthenticated-tenant-zero-path-while-sds5-says-http-callers-are-closed-out.org): In what order do the session routes' consumers (terminal view, `ah agent replay`, WebUI) get data credentials?
+- Q-217 (agent-harbor, internal issue record): In what order do the session routes' consumers (terminal view, `ah agent replay`, WebUI) get data credentials?
 - Q-218 (agent-harbor, specs/Voice-Apps.md D4 (voice-apps question 3)): Desktop Manager wake: may ambient input reach a session waiting in the focused window while D4 is pending?
 - Q-317 (agent-harbor + platform, agent-harbor milestones/Hosted-Tenant-Isolation.milestones.org M10 (ahp-b1 ADM-4; r2bap-b1 #3)): Who may release a blocked organization deletion, and on what evidence?
 - Q-490 (metacraft-specs (back office), mc-b1 F8): per-record key family vs dependency check

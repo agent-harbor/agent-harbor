@@ -54,4 +54,4 @@
 
 * Related
 
-  =issues/2026-12-11-the-mailgun-token-store-is-per-process-so-a-replay-to-another-replica-is-accepted.org=.
+  internal issue record.

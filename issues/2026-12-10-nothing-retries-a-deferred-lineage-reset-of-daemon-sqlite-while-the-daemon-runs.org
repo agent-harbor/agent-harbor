@@ -115,7 +115,7 @@
 
 * Related
 
-  - =issues/2026-12-10-the-local-state-reset-repair-and-import-procedures-ignore-the-sqlcipher-key-that-encrypts-daemon-sqlite.org=
+  - internal issue record
   - =issues/2026-12-10-a-store-path-emptied-by-a-failed-move-aside-classifies-absent-so-the-next-open-creates-an-empty-store.org=
   - =issues/2026-11-08-the-daemon-is-not-yet-the-only-writer-of-daemon-sqlite-and-some-launch-waits-are-unbounded.org=:
     CLI processes still open =daemon.sqlite= in-process, which is why a

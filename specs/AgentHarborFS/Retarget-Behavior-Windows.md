@@ -9,7 +9,7 @@ cannot exercise Windows process handles or NT object-manager device maps.
 
 ## Blocked Preflight Evidence
 
-Collected on 2026-05-16 in `/home/zahary/blocksense/agent-harbor/3`:
+Collected on 2026-05-16 in `/home/user/blocksense/agent-harbor/3`:
 
 - Host: Linux, not Windows.
 - Windows Native API availability: unavailable on this host.

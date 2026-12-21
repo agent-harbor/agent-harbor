@@ -63,14 +63,14 @@
   - Code read: =crates/ah-background/src/audio.rs:36-120=, =240-330=, =610-800=;
     =crates/ah-background/src/always_on.rs:1-60=;
     =webui/app/src/lib/voice/calls/activation.ts:1-30=.
-  - =issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org=
+  - internal issue record
     records the always-on handoff as built ("The always-on handoff is built in
     the desktop launcher's background process").
   - Inferred from reading, not measured.
 
 * Related
 
-  - issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org
+  - internal issue record
   - issues/2026-11-03-voice-channel-names-voice-desktop-always-on-keys-the-background-process-never-reads-and-the-leader-is-never-read-from-config.org
 
 * Confirmation

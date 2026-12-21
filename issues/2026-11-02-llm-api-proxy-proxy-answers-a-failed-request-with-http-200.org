@@ -72,5 +72,5 @@
 
 * Related
 
-  - =2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=:
+  - internal issue record:
     the "no backend" error proposed there must not be answered 200.

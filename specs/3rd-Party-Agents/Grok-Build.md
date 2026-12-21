@@ -452,10 +452,10 @@ The middle path component is the **URL-encoded absolute working directory**:
 
 <!-- cspell:disable -->
 
-| Original cwd                                      | Encoded directory name                                      |
-| ------------------------------------------------- | ----------------------------------------------------------- |
-| `/home/zahary/ah/grok-build-support/agent-harbor` | `%2Fhome%2Fzahary%2Fah%2Fgrok-build-support%2Fagent-harbor` |
-| `/tmp/grok-m2-test-2417548`                       | `%2Ftmp%2Fgrok-m2-test-2417548`                             |
+| Original cwd                                    | Encoded directory name                                    |
+| ----------------------------------------------- | --------------------------------------------------------- |
+| `/home/user/ah/grok-build-support/agent-harbor` | `%2Fhome%2Fuser%2Fah%2Fgrok-build-support%2Fagent-harbor` |
+| `/tmp/grok-m2-test-2417548`                     | `%2Ftmp%2Fgrok-m2-test-2417548`                           |
 
 <!-- cspell:enable -->
 
@@ -470,7 +470,7 @@ Rules (bundled `17-sessions.md`, confirmed on disk):
 <!-- cspell:disable -->
 
 ```
-~/.grok/sessions/%2Fhome%2Fzahary%2Fah%2Fgrok-build-support%2Fagent-harbor/019f1370-7842-7850-84e5-068818ecf3b7/
+~/.grok/sessions/%2Fhome%2Fuser%2Fah%2Fgrok-build-support%2Fagent-harbor/019f1370-7842-7850-84e5-068818ecf3b7/
 ```
 
 <!-- cspell:enable -->
@@ -1367,7 +1367,7 @@ Captured from live M0 session
 
 <!-- cspell:disable -->
 
-`~/.grok/sessions/%2Fhome%2Fzahary%2Fah%2Fgrok-build-support%2Fagent-harbor/019f1370-7842-7850-84e5-068818ecf3b7/`.
+`~/.grok/sessions/%2Fhome%2Fuser%2Fah%2Fgrok-build-support%2Fagent-harbor/019f1370-7842-7850-84e5-068818ecf3b7/`.
 
 <!-- cspell:enable -->
 

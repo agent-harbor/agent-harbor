@@ -887,7 +887,7 @@
 :KEY: sensitive data sources md current state daemon authentication as implemented sds5
 :SEVERITY: CRITICAL
 :STATE: resolved
-:REF: x2bah6 F06 (+F08): spec commit agent-harbor 21c5cad48d (specs/Fleet-Session-Archive.md, verified) and gap record agent-harbor issues/2026-11-29-a-sessions-events-conversation-and-recording-routes-serve-its-transcript-on-the-unauthenticated-tenant-zero-path-while-sds5-says-http-callers-are-closed-out.org (open, 029348ea69); SDS already states the target (Sensitive-Data-Sources.md 'Data endpoints never accept the unauthenticated tenant-zero fallback'); consumer-credential ordering handed over to fsa-mgr (Q-217)
+:REF: x2bah6 F06 (+F08): spec commit agent-harbor 21c5cad48d (specs/Fleet-Session-Archive.md, verified) and gap record agent-harbor internal issue record (open, 029348ea69); SDS already states the target (Sensitive-Data-Sources.md 'Data endpoints never accept the unauthenticated tenant-zero fallback'); consumer-credential ordering handed over to fsa-mgr (Q-217)
 :UPDATED: 2026-12-01T14:22:45
 :END:
 * sensitive-data-protection: sensitive data sources md daemon authentication as implemented sds5 the cookie and other loopback ports
