@@ -206,6 +206,21 @@ impl ObservedEventTimeline {
     pub fn sort_by_timestamp(&mut self) {
         self.events.sort_by_key(|e| e.started_at);
     }
+
+    /// The number of leading events that started at or before `cut`: the
+    /// `up_to_event_index` that forks or rewinds this timeline to the moment
+    /// `cut` (events `0..n` are kept).
+    ///
+    /// A filesystem snapshot and the transcript must describe one moment
+    /// (`specs/Agent-Time-Travel.md`, "Synchronization between terminal time
+    /// and agent state"), so the cut keeps the longest *prefix* of events
+    /// that started at or before `cut` and stops at the first one that
+    /// started after it. An out-of-order event later in the timeline that
+    /// predates `cut` is not pulled in across a later one: the transcript
+    /// never includes an event recorded after the snapshot.
+    pub fn events_started_through(&self, cut: DateTime<Utc>) -> usize {
+        self.events.iter().take_while(|event| event.started_at <= cut).count()
+    }
 }
 
 /// Individual observed event from agent execution.
@@ -941,6 +956,58 @@ impl SessionMetadata {
 
 #[cfg(test)]
 mod tests {
+    /// `events_started_through` keeps the prefix of events that started at
+    /// or before the cut, including one that started exactly at it, and
+    /// stops at the first event after it even when a later one predates it.
+    #[test]
+    fn events_started_through_keeps_the_prefix_up_to_the_cut() {
+        use super::*;
+        let base = Utc::now();
+        let at = |seconds: i64| base + chrono::Duration::seconds(seconds);
+        let mut timeline = ObservedEventTimeline::new(
+            AgentType::ClaudeCode,
+            SessionMetadata::new("s".to_string(), PathBuf::from("/w")),
+        );
+        let message = |id: &str, started: DateTime<Utc>| {
+            ObservedEvent::with_timestamps(
+                id.to_string(),
+                ObservedEventKind::UserMessage {
+                    content: id.to_string(),
+                },
+                started,
+                None,
+                0,
+            )
+        };
+        assert_eq!(timeline.events_started_through(at(0)), 0, "empty timeline");
+        timeline.push_event(message("a", at(10)));
+        timeline.push_event(message("b", at(20)));
+        timeline.push_event(message("c", at(30)));
+        // Out of order: predates the cut below but follows an event after it.
+        timeline.push_event(message("d", at(15)));
+
+        assert_eq!(
+            timeline.events_started_through(at(5)),
+            0,
+            "before every event"
+        );
+        assert_eq!(
+            timeline.events_started_through(at(20)),
+            2,
+            "inclusive at the cut"
+        );
+        assert_eq!(
+            timeline.events_started_through(at(25)),
+            2,
+            "stops at the first later event"
+        );
+        assert_eq!(
+            timeline.events_started_through(at(99)),
+            4,
+            "after every event"
+        );
+    }
+
     use super::*;
 
     /// A result kept without its call carries the call's ID where a reader

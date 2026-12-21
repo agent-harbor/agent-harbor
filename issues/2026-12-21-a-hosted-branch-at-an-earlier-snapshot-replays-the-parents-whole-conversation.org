@@ -1,0 +1,55 @@
+#+TITLE: A hosted branch at an earlier snapshot replays the parent's whole conversation
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-21
+  :observed_in: agent-harbor @ fm7 (from origin/agents d19d9216bf)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (create_hosted_session_branch, hosted_branch_replay, RecordedConversation); crates/ah-executor-control-proto/src/workspace.rs (WorkspaceOp::SessionConversation); specs/Hosted-Tenant-Isolation.md §"Branches"
+  :severity: medium (the child's conversation and workspace describe different moments)
+  :END:
+
+* Observed
+
+  A hosted branch materialises the snapshot it is asked for, but its child
+  replays every user turn the parent's executor recorded, including the turns
+  after that snapshot. =WorkspaceOp::SessionConversation {}= takes no cut, and
+  its answer (=RecordedConversation=: =turns: Vec<String>=, =truncated=)
+  carries no timestamps, so the server cannot cut it either.
+  =hosted_branch_replay= joins all of them before the child's own prompt.
+
+  The local branch had the same defect: =seed_native_session_for_branch=
+  forked the parent's transcript through =timeline.len()=. FM7 slice 1 fixed
+  it there (=ObservedEventTimeline::events_started_through(snapshot.created_at)=;
+  tests =branching_at_an_earlier_snapshot_seeds_the_transcript_up_to_that_snapshot=
+  and =an_acp_branch_at_an_earlier_snapshot_replays_only_the_turns_up_to_it=
+  in =crates/ah-rest-server/src/handlers/sessions_tests.rs=). The hosted path
+  is untouched, because fixing it changes the executor control protocol.
+
+* Expected
+
+  =specs/Agent-Time-Travel.md=, "Synchronization between terminal time and
+  agent state": "The filesystem and the transcript always describe one
+  moment: the transcript is cut at that snapshot's anchor". Flow 3 (prompt
+  replay) extracts "the prompt turns up to the target timestamp".
+
+  =specs/Hosted-Tenant-Isolation.md= §"Branches" says only that the executor
+  "answers the user turns it recorded", with no cut; it needs to say the
+  answer ends at the branch's snapshot. Proposed: =SessionConversation= gains
+  the cut (the snapshot's =created_at=, or its id for the executor to
+  resolve), and the executor answers only the turns recorded at or before it.
+
+* Evidence
+
+  Read from the code: =RecordedConversation= (sessions.rs, near
+  =hosted_branch_replay=) and =WorkspaceOp::SessionConversation {}= in
+  ah-executor-control-proto. No test branches a hosted session at an earlier
+  snapshot; =a_hosted_branch_carries_its_parents_conversation=
+  (=crates/ah-cli/tests/hosted_executor_workspace.rs=) branches at the latest
+  one.
+
+* Related
+
+  =issues/2026-10-20-a-hosted-branch-child-is-restored-by-prompt-replay-never-resumed-natively.org=;
+  FM7 in =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (the
+  rewind reuses the same cut).

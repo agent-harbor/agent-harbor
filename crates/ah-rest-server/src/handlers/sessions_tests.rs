@@ -1203,6 +1203,189 @@ async fn seed_native_session_for_branch_writes_grok_resume_layout() {
     }
 }
 
+/// A five-turn parent timeline whose snapshot was taken after turn 2, for the
+/// branch-from-an-earlier-snapshot tests below. Turn `n`'s user message is
+/// `turn-n question` and the agent's reply `turn-n answer`; each turn starts a
+/// minute after the previous one, and the snapshot is taken 30 s into turn 2's
+/// minute, after its reply.
+fn five_turn_parent_with_turn_two_snapshot(
+    workspace_path: &FsPath,
+    acp_stdio_launch_command: Option<ah_domain_types::AcpLaunchCommand>,
+) -> (InternalSession, SnapshotMetadata) {
+    use ah_core::observed_events::{
+        ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata,
+    };
+
+    let base = Utc::now() - chrono::Duration::hours(1);
+    let at = |minute: i64, second: i64| {
+        base + chrono::Duration::minutes(minute) + chrono::Duration::seconds(second)
+    };
+
+    let mut parent_session = test_session("parent-five-turns", SessionStatus::Running, base);
+    parent_session.agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Grok,
+            version: "latest".to_string(),
+        },
+        model: "grok-composer-2.5-fast".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command,
+        tier: None,
+    };
+    parent_session.workspace.mount_path = workspace_path.to_string_lossy().to_string();
+
+    let metadata = SessionMetadata::new(
+        "parent-five-turns-native".to_string(),
+        workspace_path.to_path_buf(),
+    )
+    .with_model("grok-composer-2.5-fast")
+    .with_provider("xai");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Grok, metadata);
+    for turn in 1..=5_i64 {
+        timeline.push_event(ObservedEvent::with_timestamps(
+            format!("user-{turn}"),
+            ObservedEventKind::UserMessage {
+                content: format!("turn-{turn} question"),
+            },
+            at(turn, 0),
+            Some(at(turn, 1)),
+            0,
+        ));
+        timeline.push_event(ObservedEvent::with_timestamps(
+            format!("agent-{turn}"),
+            ObservedEventKind::AgentMessage {
+                content: format!("turn-{turn} answer"),
+                is_thinking: false,
+            },
+            at(turn, 10),
+            Some(at(turn, 20)),
+            0,
+        ));
+    }
+
+    let parent = InternalSession {
+        created_from_request: false,
+        extensions_request: None,
+        manager_request: None,
+        provisioned_workspace_cleanup: None,
+        session: parent_session,
+        logs: Vec::new(),
+        events: Vec::new(),
+        observed_timeline: Some(timeline),
+        output: None,
+        fleet_assignment: None,
+        completion_criteria: None,
+    };
+    let snapshot = SnapshotMetadata {
+        id: "snapshot-turn-2".to_string(),
+        content_id: "ah1s:turn2".to_string(),
+        algorithm: "b3".to_string(),
+        root_hash: "turn2hash".to_string(),
+        size_bytes: 42,
+        workspace_path: workspace_path.to_string_lossy().to_string(),
+        session_id: Some("parent-five-turns".to_string()),
+        branch_id: None,
+        name: Some("after turn 2".to_string()),
+        created_at: at(2, 30),
+    };
+    (parent, snapshot)
+}
+
+/// Branching from an earlier snapshot forks the transcript as of that
+/// snapshot, not the parent's whole transcript: the filesystem and the
+/// transcript describe one moment (`specs/Agent-Time-Travel.md`,
+/// "Synchronization between terminal time and agent state", and flow 2's
+/// "truncate at the last event ≤ target time").
+///
+/// Revert proof: seeding with `timeline.len()` instead of the snapshot's
+/// event index writes all five turns, and the turn-3 assertions fail.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn branching_at_an_earlier_snapshot_seeds_the_transcript_up_to_that_snapshot() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let workspace_path = temp_dir.path().join("branch workspace");
+    std::fs::create_dir_all(&workspace_path).expect("workspace");
+    let (parent, snapshot) = five_turn_parent_with_turn_two_snapshot(&workspace_path, None);
+
+    let seeded = seed_native_session_for_branch(
+        &parent,
+        &parent.session.agent,
+        &snapshot,
+        &workspace_path,
+        "Try another approach from here.",
+    )
+    .await
+    .expect("seed native session")
+    .expect("grok has a fork writer");
+    assert_eq!(seeded.restore_method, ah_core::RestoreMethod::Resume);
+
+    let written = std::fs::read_to_string(&seeded.session_file_path).expect("seeded transcript");
+    for kept in [
+        "turn-1 question",
+        "turn-1 answer",
+        "turn-2 question",
+        "turn-2 answer",
+    ] {
+        assert!(written.contains(kept), "the fork keeps {kept:?}: {written}");
+    }
+    for dropped in [
+        "turn-3 question",
+        "turn-3 answer",
+        "turn-4 question",
+        "turn-5 answer",
+    ] {
+        assert!(
+            !written.contains(dropped),
+            "the fork must end at the snapshot, yet it holds {dropped:?}: {written}"
+        );
+    }
+}
+
+/// The same cut governs the prompt-replay fallback an ACP-launched child
+/// takes: it replays the turns up to the snapshot, then the injected message.
+///
+/// Revert proof: as above, `timeline.len()` replays turns 3-5 too.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn an_acp_branch_at_an_earlier_snapshot_replays_only_the_turns_up_to_it() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let workspace_path = temp_dir.path().join("branch workspace");
+    std::fs::create_dir_all(&workspace_path).expect("workspace");
+    let (parent, snapshot) = five_turn_parent_with_turn_two_snapshot(
+        &workspace_path,
+        Some(ah_domain_types::AcpLaunchCommand {
+            binary: PathBuf::from("grok-acp-adapter"),
+            args: vec!["acp".to_string()],
+        }),
+    );
+
+    let seeded = seed_native_session_for_branch(
+        &parent,
+        &parent.session.agent,
+        &snapshot,
+        &workspace_path,
+        "Try another approach from here.",
+    )
+    .await
+    .expect("seed native session")
+    .expect("grok has a fork writer");
+    assert_eq!(seeded.restore_method, ah_core::RestoreMethod::Replay);
+
+    let replay = seeded.replay_prompt.as_deref().expect("a replay prompt");
+    assert!(replay.contains("turn-1 question"), "replay: {replay}");
+    assert!(replay.contains("turn-2 question"), "replay: {replay}");
+    assert!(
+        !replay.contains("turn-3 question") && !replay.contains("turn-5 question"),
+        "the replay must end at the snapshot: {replay}"
+    );
+    assert!(
+        replay.ends_with("Try another approach from here."),
+        "replay: {replay}"
+    );
+}
+
 pub(super) fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
     Session {
         cost: None,

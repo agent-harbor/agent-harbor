@@ -1155,11 +1155,18 @@ pub(crate) async fn seed_native_session_for_branch(
         provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
+    // The transcript is cut where the workspace was: at the snapshot the
+    // branch materialised (a moment resolves to its snapshot), never at the
+    // parent's latest event. Forking the whole transcript over an earlier
+    // snapshot would hand the child turns whose file changes its workspace
+    // does not hold (`specs/Agent-Time-Travel.md`, "Synchronization between
+    // terminal time and agent state").
+    let up_to_event_index = timeline.events_started_through(snapshot.created_at);
     let forked = forker
         .fork_session(
             &snapshot_ref,
             timeline,
-            timeline.len(),
+            up_to_event_index,
             injected_message,
             agent_type,
         )

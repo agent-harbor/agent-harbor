@@ -1804,6 +1804,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] The TypeScript heartbeat renderer fills the operator bandwidth telemetry: `renderHeartbeatDecisionPrompt` (`packages/loop-driver/src/manager-heartbeat.ts`) substitutes `{{OPERATOR_RESPONSE_LATENCY}}` and `{{CONCURRENT_USER_SESSIONS}}`, which `ah-lib/agents/manager/Heartbeat-Decision.md` declares in its Injected Context, with the same defaults as the Rust assembler (`(not measured)`, `1`), and replaces every occurrence of each placeholder, as the Rust `PromptAssembler::assemble` does. Today it fills neither value and replaces only the first occurrence (`String.prototype.replace` with a string), so the template's own Variables section reaches the model with eleven literal placeholders. The expected-failure test `renderHeartbeatDecisionPrompt > fills every placeholder of the shipped ah-lib template` (=packages/loop-driver/tests/smart-loop-manager.test.ts=, `it.fails`) passes once this is done; the fix removes `.fails`.
     - [ ] Implement Automatic Post-Reboot Session Resumption (`FM-AREQ29`) in `crates/ah-rest-server/src/session_recovery.rs`:
       - On daemon/server startup, detect sessions that were `Running` when the host shut down or rebooted (`interrupted_by_restart = true`), restore their working tree / `AgentHarborFS` snapshot, resume each agent session from its persisted native transcript (`Session::deliver`), and notify `@<plan-slug>` / `@fleet-manager`.
+      - Absorb FM7's startup reconciler for open session rewinds into this restart pass: an open rewind is finished or undone before its session resumes (=specs/CLI/session.md= § ah session rewind).
 
 *** Verification
     - test_name: test_self_adjusting_autonomy_bands_and_consent_boundary_floor
@@ -1859,36 +1860,44 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
-   Implement the zero-token deterministic status, list, and diff commands (`ah session status`, `ah session list`, `ah session diff`, `FM-AREQ11`, `FM-AREQ24`), implement `ah session rewind` to rewind both the workspace filesystem and the agent conversation transcript (`FM-AREQ31`), and wire the scheduled Executive / CEO Trajectory Review workflow (`Executive-Trajectory-Review.md`).
+   `:depends_on: FM4` covers only the Manager Journal entry a rewind writes (slice 7 below); the other deliverables need nothing from FM4 (fm-mgr, Manager decision, 2026-12-21). The command shapes are the spec's (=specs/CLI/session.md= § Planned Changes: Manager Visibility and § ah session rewind); the fleet-wide one-line summary and problem table belong to FM10's views over `ah session status` (=specs/Manager-Agent.md= § Reading structured status), not to this milestone (fm-mgr, Manager decision, 2026-12-21).
+
+   Implement the zero-token deterministic status, list, and diff commands (`ah session status`, `ah session list`, `ah session diff`, `FM-AREQ11`), implement `ah session rewind` to rewind both the workspace filesystem and the agent conversation transcript (`FM-AREQ31`), and wire the scheduled Executive / CEO Trajectory Review workflow (`Executive-Trajectory-Review.md`).
 
 *** Spec Changes
     - =specs/CLI/session.md= (`ah session status`, `ah session list`, `ah session diff`, `ah session rewind`)
-    - =specs/Manager-Agent.md= (`FM-AREQ11`, `FM-AREQ24`, `FM-AREQ31`, `§Rewinding Invalidated Work`, `§Executive / CEO Scheduled Trajectory Reviews`)
+    - =specs/Manager-Agent.md= (`FM-AREQ11`, `FM-AREQ31`, `§Rewinding Invalidated Work`, `§Executive / CEO Scheduled Trajectory Reviews`)
 
 *** Deliverables
-    - [ ] Implement deterministic, zero-LLM-token `ah session status`, `ah session list`, and `ah session diff` in `crates/ah-cli/src/session_cmd.rs` and `crates/ah-rest-server/src/handlers/sessions.rs` (`FM-AREQ11`, `FM-AREQ24`):
-      - `ah session status [SESSION_ID|@ALIAS] [--campaign <SLUG>] [--workspace <ID>] [--fleet] [--problems-only] [--limit <N>] [--verbose] [--json]`: renders the `One-line summary: <active> active, <needs-you> needs-you, <stalled> stalled, <failed> failed` header and the 5-column problem table (`Session | Role / Milestone | Status | Problem | Next action`, default limit `10`).
-      - `ah session list [--waiting] [--campaign <alias>] [--branch <name>] [--priority <level>] [--json]`: renders the scannable table (`ID/ALIAS | STATE | PRIORITY | WARMTH | HOST | BRANCH | AGE | SUMMARY`).
-      - `ah session diff <session-id> [<base>|<milestone-id>] [--stat]`: renders the Git or `AgentHarborFS` diff for the session or specific milestone commit range.
-    - [ ] Implement `ah session rewind <session-id|@alias> --to <turn|moment-id|snapshot-id|commit-sha> [--prompt <text>] [--reason <text>] [--keep-branch-backup]` in `crates/ah-cli/src/session_cmd.rs`, `crates/ah-core/src/session_forker.rs`, and `crates/ah-rest-server/src/handlers/sessions.rs` (`POST /api/v1/sessions/{id}/rewind`, `FM-AREQ31`):
-      - Fix `seed_native_session_for_branch` (`crates/ah-rest-server/src/handlers/sessions.rs:642`) to accept the target `up_to_event_index: usize` resolved from `--to <target>` rather than `timeline.len()`.
+    - [x] A branch's transcript is cut at its snapshot: `seed_native_session_for_branch` (=crates/ah-rest-server/src/handlers/sessions.rs=) forks the parent's timeline through `ObservedEventTimeline::events_started_through(snapshot.created_at)` (=crates/ah-core/src/observed_events.rs=), not `timeline.len()`, so a branch from an earlier snapshot or moment no longer carries the turns after it (=specs/Agent-Time-Travel.md= "Synchronization between terminal time and agent state"). The rewind reuses the same cut. The hosted branch has the same defect behind an executor-protocol change: =issues/2026-12-21-a-hosted-branch-at-an-earlier-snapshot-replays-the-parents-whole-conversation.org=.
+    - [ ] Implement deterministic, zero-LLM-token `ah session status`, and the `ah session list` and `ah session diff` additions, as =specs/CLI/session.md= § Planned Changes: Manager Visibility specifies them, in `crates/ah-cli/src/session_cmd.rs` and `crates/ah-rest-server/src/handlers/sessions.rs` (`FM-AREQ11`):
+      - `ah session status <SESSION_ID>... [--review] [--children] [--json]`: the per-session field table (goal, plan/milestone, state, waiting_on, questions, blockers, last_landed, summary, manager). The Manager's prompts then name it, and =crates/ah-cli/tests/manager_prompt_commands.rs= stays green.
+      - `ah session list` gains `--waiting`, `--launched-by <ALIAS|ID>`, `--executor <NAME|ID>` and `--managers`.
+      - `ah session diff` gains `--base`, `--landed` and `--commits`.
+    - [ ] Implement `ah session rewind <SESSION_ID> --to <COMMIT|CHECKPOINT_ID> [--prompt <TEXT>] [--keep-branch-backup]` (=specs/CLI/session.md= § ah session rewind) in `crates/ah-cli/src/session_cmd.rs`, `crates/ah-core/src/session_forker.rs`, and `crates/ah-rest-server/src/handlers/sessions.rs` (`POST /api/v1/sessions/{id}/rewind`, `FM-AREQ31`):
       - When `--keep-branch-backup` is true (default), save the pre-rewind Git `HEAD` to `refs/ah-rewound/<session-id>/<timestamp>` and retain the pre-rewind `AgentHarborFS` snapshot.
-      - Make the rewind one recorded operation (`specs/CLI/session.md` § ah session rewind): stop the session's agent first, persist the operation and its phase before each mutation, and have FM6's restart pass finish or undo an open rewind before it resumes the session; a retried request rewinds once. Verified by a crash injected after each durable step, followed by a restart and a retry.
-      - Restore the workspace filesystem to the target `AgentHarborFS` snapshot (`state.agentharborfs_snapshots.materialize_snapshot`) or Git commit (`git reset --hard <sha>`), truncate the session's `observed_timeline` and native agent transcript in place via `SessionForker` / `AgentSessionWriter` (or emit `context_reconstruction_warning` when falling back to `RestoreMethod::Replay` for stateless agents), emit `SessionEvent::SessionRewound`, write a Manager Journal entry citing `:SESSION_ID:` in `:REFS:`, and optionally resume with `--prompt <text>`.
+      - Make the rewind one recorded operation (`specs/CLI/session.md` § ah session rewind): stop the session's agent first, persist the operation and its phase before each mutation, and have a startup reconciler finish or undo an open rewind before the session resumes; a retried request rewinds once. Verified by a crash injected after each durable step, followed by a restart and a retry. FM6 is unbuilt, so this milestone builds that minimal reconciler for open rewinds, and FM6's restart pass absorbs it (fm-mgr, Manager decision, 2026-12-21).
+      - Restore the workspace filesystem to the target `AgentHarborFS` snapshot (a new in-place restore: `materialize_snapshot` copies a snapshot to a new path only) or Git commit (`git reset --hard <sha>`), truncate the session's `observed_timeline` and native agent transcript in place via `SessionForker` / `AgentSessionWriter` (or emit `context_reconstruction_warning` when falling back to `RestoreMethod::Replay` for stateless agents), emit `SessionEvent::SessionRewound`, write a minimal Manager Journal entry citing `:SESSION_ID:` in `:REFS:` (it repeats nothing a commit message already records), and optionally resume with `--prompt <text>`.
     - [ ] Wire `ah-lib/agents/manager/Executive-Trajectory-Review.md` into `ManagerSituation::ExecutiveTrajectoryReview` (`crates/ah-manager-agent/src/decision/situation.rs` and `prompt.rs`) and add the built-in scheduled workflow `ah-lib/workflows/executive-trajectory-review.ts` (new) + practice extension manifest `ah-lib/extensions/executive-trajectory-review/extension.toml` (new, with `[[schedules]]`) so operators can enable daily/weekly executive trajectory reviews via `ah scheduled-task`.
     - [ ] The workflow's human approval gate is a feedback `wait` presenting the proposed pivot and its digest, followed by a condition that reaches the write only on an `approve` from a named approver for that digest ([Scheduled-Tasks.md](../specs/Scheduled-Tasks.md#planned-changes-visually-defined-graph-workflows-and-executive--ceo-trajectory-reviews)); verified by a run answered `reject`, one that times out and one whose proposal changed, none of which writes, against a control answered `approve` that does.
 
 *** Verification
     - test_name: test_session_status_list_and_diff_zero_llm_tokens
       file: crates/ah-cli/src/session_cmd.rs
-      description: Unit test verifying `ah session status --problems-only --limit 10`, `ah session list --waiting`, and `ah session diff <id> M1 --stat` format deterministic output and make zero requests to the LLM API proxy (`FM-AREQ11`, `FM-AREQ24`).
+      description: Test verifying `ah session status <id>` (a waiting session and a stalled one), `ah session list --waiting`, and `ah session diff <id> --commits` format deterministic output and make zero requests to the LLM API proxy (`FM-AREQ11`).
       status: pending
-      vacuity_guard: Asserts LLM proxy request counter is 0 and output contains the exact `One-line summary:` and 5-column problem table headers
+      vacuity_guard: Asserts LLM proxy request counter is 0 and the status output carries every field of the spec's table
+    - test_name: branching_at_an_earlier_snapshot_seeds_the_transcript_up_to_that_snapshot
+      file: crates/ah-rest-server/src/handlers/sessions_tests.rs
+      description: A five-turn parent with a snapshot after turn 2 is branched there; the seeded Grok transcript holds turns 1-2 and none of turns 3-5. Its twin `an_acp_branch_at_an_earlier_snapshot_replays_only_the_turns_up_to_it` covers the ACP replay fallback, and `events_started_through_keeps_the_prefix_up_to_the_cut` (=crates/ah-core/src/observed_events.rs=) the cut itself.
+      status: passing
+      falsifying_mutation: Passing `timeline.len()` instead of the snapshot's event index to `fork_session` in `seed_native_session_for_branch` writes all five turns and fails the turn-3 assertions.
+      negative_control: The existing `seed_native_session_for_branch_writes_grok_resume_layout`, whose snapshot follows every event, still seeds the whole timeline.
     - test_name: test_session_rewind_truncates_transcript_and_preserves_backup_ref
       file: crates/ah-core/src/session_forker.rs
       description: Unit test in `crates/ah-core/src/session_forker.rs` and `tests/fs-snapshots-test-harness/` verifying that rewinding a 5-turn session to Turn 2 truncates the native transcript to 2 turns, restores the filesystem snapshot to Turn 2, and saves the pre-rewind commit at `refs/ah-rewound/<session-id>/<timestamp>`.
       status: pending
-      falsifying_mutation: Passing `timeline.len()` instead of `up_to_event_index` to `seed_native_session_for_branch` fails the truncated turn-count assertion
+      falsifying_mutation: Cutting the transcript at `timeline.len()` instead of the target's event index fails the truncated turn-count assertion
       negative_control: Rewinding to an unknown turn or commit returns 400 and leaves both the worktree and transcript untouched
     - test_name: e2e_session_rewind_and_resume_with_updated_premise
       file: tests/e2e-tests/acp-client-runs-scenario/tests/session_rewind.rs
@@ -1899,7 +1908,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/session_cmd.rs= — `ah session` CLI subcommands
     - =crates/ah-core/src/session_forker.rs= — `SessionForker` and `AgentSessionWriter`
-    - =crates/ah-rest-server/src/handlers/sessions.rs= — `seed_native_session_for_branch` (line 642) and session REST handlers
+    - =crates/ah-rest-server/src/handlers/sessions.rs= — `seed_native_session_for_branch` and session REST handlers
     - =crates/ah-rest-server/src/agentharborfs_service.rs= — `AgentHarborFS` snapshot materialization
     - =crates/ah-manager-agent/src/decision/situation.rs= — `ManagerSituation` variants
 
