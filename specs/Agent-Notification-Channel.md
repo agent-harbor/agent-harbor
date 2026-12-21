@@ -1422,7 +1422,7 @@ _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and
   serving the conversation when the session it reached ended before one of its own
   readers (monitor, Active Proxy note, notification hook or TUI injection)
   delivered it (§ "The command"); the server checks when a session starts or is
-  handed a turn for the conversation, and when a session it let go has ended
+  handed a turn for the conversation, and when a session it let go, or a one-off it ended, has ended
   ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)); a verdict of
   `made` lines alone is appended once, because its commits reach later sessions as
   commit deltas. Severity is `warning` when any line

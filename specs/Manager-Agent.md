@@ -3270,7 +3270,15 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
        - when a session starts serving the conversation;
        - when a session the turn router let go has actually ended. Being let go
          is not ending: the session can still read its queue until its host
-         reports it ended, so a verdict is not returned before then;
+         reports it ended, so a verdict is not returned before then.
+         _Manager decision 2026-12-21, open to the operator's veto._ A one-off
+         session the Manager starts beside a busy serving session, and ends after
+         its turn, is the Manager's own end like a let-go, and settles the same
+         way once it has ended. The server re-reads the host's status for a few
+         seconds after an end call returns, because a host may report the end a
+         moment late; this tolerance is internal, not a configuration key. A
+         session the host ends on its own is settled at the next of the other two
+         moments, with no watcher: no session can read the verdict in between;
        - when a kept session is handed a turn, so a returned verdict is appended
          to that session at once rather than waiting for a fresh one.
      - **Nothing else.** `NO_DISTILLATION_NEEDED` publishes nothing. _Manager decision 2026-12-21, open to the operator's veto._ A verdict
