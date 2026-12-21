@@ -4444,7 +4444,10 @@ same way. The full rules are in
 
 Both floors, `on_silence`'s and this table's, read the spelling of
 `[anti_halting]` the merged read uses; when the configuration holds both
-spellings, the kebab table is ignored and reported (SEC-923).
+spellings, the kebab table is ignored and reported (SEC-923); the
+trusted-only keys of
+[`[anti_halting.overload_resume]`](#anti_haltingoverload_resume-section)
+are the exception (SEC-1043).
 
 **The whole table is read from trusted scopes only.** It is not a set of
 individually floored keys: the `repo`, `repo-user` and un-enrolled
@@ -4515,8 +4518,14 @@ input, `max_attempts = 0` turns the resume off, and `max_hold` trades the
 proxy's absorption against the resume in either direction, so a
 repository's `.agents/config.toml` may set none of them: its value is
 ignored and reported, naming the key. The user's and the system's
-configuration and the invoking user's `ah --config` may set them. `first_interval` and `max_interval` carry
-no floor. The **underscore spelling is the only one** the table accepts, for
+configuration and the invoking user's `ah --config` may set them. They are
+read from those layers in either spelling of `[anti_halting]`, the spelling
+the merged read uses deciding a key written in both, and each on its own: a
+value that cannot be used costs only that key, which takes its default,
+and an `[anti_halting]` table the recorder cannot read does not cost them
+(SEC-1043). There is no safe value to fall back to for any of the three,
+so a trusted value is the only correct one. `first_interval` and
+`max_interval` carry no floor. The **underscore spelling is the only one** the table accepts, for
 the same reason `[anti_halting.proxy_silence]` gives: the floor matches the
 literal dotted path. A kebab spelling is reported and ignored.
 

@@ -101,7 +101,9 @@ pub fn settings_from_resolved(resolved: &serde_json::Value) -> AntiHaltingSettin
 /// table is dropped, not merged — so a consumer that re-reads any part of
 /// this configuration from somewhere else (the policy floor reads the
 /// `investigator` keys back out of the provenance) must read the **same**
-/// spelling, or it can reintroduce a value the merged read discarded.
+/// spelling, or it can reintroduce a value the merged read discarded. The
+/// one exception is `security_floor::floor_overload_resume`, whose keys have
+/// no safe value to fall back to (SEC-1043).
 #[must_use]
 pub fn anti_halting_table_key(resolved: &serde_json::Value) -> Option<&'static str> {
     if resolved.get(ANTI_HALTING_KEY).is_some() {
@@ -127,7 +129,7 @@ fn file_settings(resolved: &serde_json::Value) -> AntiHaltingSettings {
                 component = "ah-cli",
                 operation = "live_anti_halting",
                 "[anti-halting] is ignored: [anti_halting] is also set, and only one spelling of \
-                 the table is read"
+                 the table is read (the keys only a trusted scope may set excepted)"
             );
         });
     }
@@ -314,8 +316,8 @@ pub fn overload_resume_config(
 }
 
 /// [`overload_resume_config`] for the recorder of a launch whose
-/// configuration is `resolved`, with `settings` read from it: `max_attempts`
-/// and `prompt` taken from trusted scopes only
+/// configuration is `resolved`, with `settings` read from it: `max_attempts`,
+/// `prompt` and `max_hold` taken from trusted scopes only
 /// ([`crate::security_floor::floor_overload_resume`]), so a repository's
 /// `.agents/config.toml` can neither turn the resume off nor choose what is
 /// typed into the session.

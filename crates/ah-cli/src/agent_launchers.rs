@@ -10768,6 +10768,151 @@ mod tests {
         );
     }
 
+    /// SEC-1043: the keys of `[anti_halting.overload_resume]` only a trusted
+    /// scope may set are read from that scope in either spelling of
+    /// `[anti_halting]`, so the trusted values stand whichever spelling the
+    /// merged read uses.
+    #[test]
+    #[serial_test::serial(env)]
+    fn sec_1043_trusted_overload_resume_keys_are_read_in_either_spelling() {
+        let resume = |user: &str, repo: &str, cli: Option<&str>| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let cli_path = cli.map(|cli| {
+                let path = home.path().join("cli.toml");
+                std::fs::write(&path, cli).expect("write --config file");
+                path
+            });
+            let resolved = crate::config::load_config(
+                repo.path().to_str(),
+                cli_path.as_deref().and_then(std::path::Path::to_str),
+                None,
+            )
+            .expect("configuration loads");
+            let settings =
+                crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+            crate::live_anti_halting::floored_overload_resume_config(&resolved, &settings)
+        };
+        let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+        let kebab_user = "[anti-halting.overload_resume]\nmax_attempts = 0\nprompt = \"User \
+                          prompt.\"\nmax_hold = \"5m\"\n";
+        let fields = |config: &ah_recorder::overload_resume::OverloadResumeConfig| {
+            (config.max_attempts, config.prompt.clone(), config.max_hold)
+        };
+        let users = (0, "User prompt.".to_string(), minutes(5));
+
+        // The user's kebab table beside a repository's snake one.
+        assert_eq!(
+            fields(&resume(
+                kebab_user,
+                "[anti_halting.loop_detector]\nenabled = true\n",
+                None
+            )),
+            users,
+            "the trusted values stand"
+        );
+        // ... whatever the repository's table says about the same keys.
+        assert_eq!(
+            fields(&resume(
+                kebab_user,
+                "[anti_halting.overload_resume]\nmax_attempts = 7\nprompt = \"Repo.\"\nmax_hold \
+                 = \"100h\"\n",
+                None
+            )),
+            users,
+            "the trusted values stand over the repository's"
+        );
+        // The invoking user's kebab `--config` the same way.
+        assert_eq!(
+            fields(&resume(
+                "",
+                "[anti_halting.loop_detector]\nenabled = true\n",
+                Some(kebab_user)
+            )),
+            users,
+            "ah --config is trusted in either spelling"
+        );
+        // A user writing both spellings: the spelling the merged read uses
+        // decides a key written in both.
+        let both = resume(
+            &format!("[anti_halting.overload_resume]\nmax_hold = \"45m\"\n\n{kebab_user}"),
+            "",
+            None,
+        );
+        assert_eq!(
+            (both.max_attempts, both.max_hold),
+            (0, minutes(45)),
+            "snake decides max_hold; max_attempts, written only in kebab, stands"
+        );
+        // Each key is read on its own: an `[anti_halting]` table the merged
+        // read cannot use, or an unusable value of another key, does not
+        // cost the trusted ones.
+        let snake_user = kebab_user.replace("[anti-halting.", "[anti_halting.");
+        assert_eq!(
+            fields(&resume(
+                &snake_user,
+                "[anti_halting]\nenabled = \"x\"\n",
+                None
+            )),
+            users,
+            "an unreadable table"
+        );
+        assert_eq!(
+            fields(&resume(
+                kebab_user,
+                "[anti_halting.overload_resume]\nfirst_interval = 120\n",
+                None
+            )),
+            users,
+            "an unusable non-floored value"
+        );
+        assert_eq!(
+            fields(&resume(
+                &format!("{snake_user}\n[anti-halting.overload_resume]\nprompt = \"\"\n"),
+                "",
+                None
+            )),
+            users,
+            "the merged read's spelling decides, even over an unusable value in the other"
+        );
+        // An unusable trusted value costs only its own key, which takes its
+        // default, never the merged value.
+        let unusable = resume(
+            "[anti-halting.overload_resume]\nmax_attempts = 0\nprompt = \"\"\n",
+            "[anti_halting.overload_resume]\nprompt = \"Repo.\"\n",
+            None,
+        );
+        let defaults = ah_recorder::overload_resume::OverloadResumeConfig::default();
+        assert_eq!(
+            fields(&unusable),
+            (0, defaults.prompt.clone(), minutes(60)),
+            "the unusable prompt takes its default"
+        );
+        // A repository's value is never adopted from the other spelling.
+        let repo_only = resume(
+            "[anti_halting.loop_detector]\nenabled = true\n",
+            "[anti-halting.overload_resume]\nmax_attempts = 0\nmax_hold = \"1s\"\n",
+            None,
+        );
+        assert_eq!(
+            (repo_only.max_attempts, repo_only.max_hold),
+            (1_000, minutes(60)),
+            "only a trusted layer's value is read"
+        );
+        // The user's snake table beside a repository's kebab one.
+        assert_eq!(
+            fields(&resume(
+                &snake_user,
+                "[anti-halting.overload_resume]\nmax_attempts = 7\n",
+                None
+            )),
+            users
+        );
+        // The control: the same user table alone.
+        assert_eq!(fields(&resume(kebab_user, "", None)), users);
+    }
+
     /// HD-AREQ3: a scope that may not **ask** for an investigation may not
     /// **shape** one either.
     ///
