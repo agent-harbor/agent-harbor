@@ -1141,19 +1141,12 @@ simply asks to connect again; no app gains anything by it (audit-mgr, Note
 identity and the credential it presented), and the app may ask again at
 once.
 
-> OPERATOR DIRECTION (2026-12-17, Note 1523), asked: "The reviewer found
-> one more gap in the app-approval design (SEC-864, D12, rated high).
-> Approving an app's connection request currently needs no system
-> confirmation. Any program holding Agent Harbor's UI credential can do it,
-> and on Linux and Windows that includes any of your unsandboxed processes,
-> manager agents using `ah` among them. So an agent could approve a program
-> it controls as an 'app', and that app could then approve login requests
-> without asking you, which your confirmed scope rules out. The fix:
-> approving a connection request also needs your per-decision system
-> confirmation (password or Touch ID), including when approved from the
-> notification. Approve that?" The operator chose "Yes, confirm app
-> approvals": "Approving an app's connection always asks for your system
-> confirmation, from the Agent Harbor app, WebUI or notification."
+> OPERATOR DIRECTION (2026-12-17, Note 1523; SEC-864, D12): approving a
+> connection request needs the person's per-decision system confirmation
+> (password or Touch ID), including when approved from the notification. The
+> operator chose "Yes, confirm app approvals": "Approving an app's connection
+> always asks for your system confirmation, from the Agent Harbor app, WebUI
+> or notification."
 
 **Provisional (SEC-864): what names the app.** The request names the app by
 the identity the server verified (APR-AREQ18). The name the app declares is

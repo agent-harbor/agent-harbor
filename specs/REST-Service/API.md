@@ -951,7 +951,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   side-effecting `GET`'s query is read decoded, as its route reads it. The
   checks are the shared `ah-http-guard` crate's, applied by those
   listeners.
-- **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
+- **Listener**: ☐ Target: every REST listener, `ah server start` and the standalone `ah-rest-server` binary (`--bind`) alike, refuses to serve unauthenticated on a non-loopback address (SEC-856).
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
 - **Secrets**: Per‑tenant secret stores mounted as env vars/files, never logged.

@@ -588,7 +588,7 @@ The Windows local sandbox tightens the generic AgentHarborFS capabilities into f
 
 ### 5.3.1 Agent Harbor's state on the host is hidden by the kernel
 
-A Windows sandbox launch hides Agent Harbor's sensitive state on the host from its workload with Windows access control, not only the interpose shim. The shim is a user-mode layer a process can leave (§ 2.1); access control is decided by the kernel on every file the workload opens, whatever API it calls and whether or not the shim is loaded into it. Status: implemented for `ah agent start`'s Job Object launch (audit SEC-699). `ah sandbox`'s AgentHarborFS launches (§ 5.8) do not apply it yet and rely on the AgentHarborFS shim's blacklist for host paths.
+A Windows sandbox launch hides Agent Harbor's sensitive state on the host from its workload with Windows access control, not only the interpose shim. The shim is a user-mode layer a process can leave (§ 2.1); access control is decided by the kernel on every file the workload opens, whatever API it calls and whether or not the shim is loaded into it. Status: implemented for `ah agent start`'s Job Object launch (audit SEC-699). ☐ Target: `ah sandbox`'s AgentHarborFS launches (§ 5.8) apply it too.
 
 **What is hidden** is the set every platform hides, from one definition ([`ah_domain_types::windows_state_hiding`](../../crates/ah-domain-types/src/windows_state_hiding.rs), consuming [`ah_domain_types::agent_harbor_state`](../../crates/ah-domain-types/src/agent_harbor_state.rs)):
 
