@@ -1,0 +1,89 @@
+#+TITLE: A session a hub places on a fleet executor cannot have a captcha solved, and nothing tracks closing that gap
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-21
+  :observed_in: agent-harbor @ 435e94412b
+  :area: crates/ah-rest-server/src/captcha_ledger.rs, crates/ah-server/src/fleet_tasks.rs, specs/Browser-Automation/Browser-Command.md
+  :kind: gap
+  :source: acquisition-gaps exit interview (acq-browser lane), 2026-12-21
+  :END:
+
+* Observed
+
+  AQ13 (=milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=,
+  landed in =99a74801d2=, commit =3d0083f8bb=) records the gap as a limit,
+  in =specs/Browser-Automation/Browser-Command.md=, the list of what each
+  server holds under "Where the organization's ledger is":
+
+  #+begin_quote
+  A session a hub places on a fleet executor has its row on the hub,
+  none on the executor's daemon, so that daemon's browser host does not
+  serve it; solving a captcha for such a session is not supported.
+  #+end_quote
+
+  The commit message says the same: "the spec also records where a
+  daemon's grants and organization layer live (its own database) and that
+  hub-placed fleet sessions are not served by the executor's browser host."
+
+  No issue and no milestone deliverable tracks lifting the limit:
+  =git grep -n -i -E 'captcha.*(executor|fleet)|(executor|fleet).*captcha' origin/agents -- issues/ milestones/=
+  finds AQ13's own ledger text (=FleetUpstream::captcha_ledger_post=) and
+  lines that name both words in passing (an AQ6 verification entry,
+  =AMPA-v1.1='s summary, =Credential-Automation='s D4 record), none of them
+  this case. The archive of resolved issues has no captcha or fleet
+  executor record either
+  (=git log --diff-filter=D --name-only origin/agents -- issues/=).
+
+* Expected
+
+  Not specified. Proposed: the captcha solver of BRW-AREQ2 (AQ6 part 3:
+  =ah.solveCaptcha=, solved only under the session's own =solve_captcha=
+  grant, within the organization's caps) either works for every session
+  that can drive a browser, wherever it runs, or the sessions it cannot
+  serve are refused with a reason the agent and the operator can read.
+  Which of the two is a product decision; today the spec states the limit
+  but no requirement, plan or test decides it.
+
+* Evidence
+
+  Read, not run. The quote is from =specs/Browser-Automation/Browser-Command.md=
+  at =435e94412b=; the commit message is =git show 3d0083f8bb=. Nothing here
+  was measured on a fleet executor: what a hub-placed session's
+  =ah.solveCaptcha= call does today (an error, a handoff to the person, or a
+  hang) is not observed.
+
+* Suggested direction
+
+  - Serve it: the executor's daemon gets enough of the placed session (its
+    grant and organization layer, or a delegated check against the hub) for
+    its browser host to run the solver, spending through the hub's ledger
+    as AQ13's forwarded reservations already do. Larger: it moves grants
+    across machines.
+  - Refuse it explicitly: the executor's browser host answers
+    =ah.solveCaptcha= for a session it does not hold with a named refusal
+    and hands the page to the person, and the spec names that as the
+    behaviour. Smaller, keeps grants on the hub.
+
+* Related
+
+  - AQ13 and AQ6 part 3 in
+    =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=.
+  - =specs/Browser-Automation/Browser-Command.md= § "The organization's
+    server ledger".
+
+* Confirmation
+
+  Not yet confirmed. A test that places a session on a fleet executor through a real hub,
+  grants it =solve_captcha= on an =agent=-mode fixture site with a fake
+  solver provider, and runs a script calling =ah.solveCaptcha=: today it is
+  expected to show the solver never called. Which outcome the test then
+  asserts waits on the decision below.
+
+* Decision needed
+
+  Should a session a hub places on a fleet executor be able to have a
+  captcha solved (serve it), or should the executor refuse it by name and
+  hand the page to the person (refuse it)? Owner: the acquisition-gaps
+  campaign's manager or the operator.

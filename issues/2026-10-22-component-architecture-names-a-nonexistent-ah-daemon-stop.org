@@ -75,3 +75,24 @@
 
   - specs/Packaging.md §"Nix-Built macOS App" (replacement steps that need a
     daemon stop)
+
+* Also observed (2026-12-21): a per-checkout dev daemon has no stop either
+
+  On m3 on 2026-12-19 the AQ6 lane had to stop the daemon of a dev checkout
+  (=AH_DEV_MODE=1=, the checkout's own state and sockets under
+  =~/Library/Application Support/agent-harbor/<checkout>-<hash>= and
+  =~/Library/Caches/io.agentharbor/<checkout>-<hash>=). Its =ah= (a dev build
+  of =agents=, November) answered =ah daemon stop= with clap's usage error,
+  whose last lines (the run kept only those) were:
+
+  #+begin_example
+  Usage: ah daemon [OPTIONS] <COMMAND>
+
+  For more information, try '--help'.
+  #+end_example
+
+  =ah daemon --help= and =ah server --help= list no stop. The daemon was
+  stopped with SIGTERM to the pid =ah daemon status= printed, after which
+  =ah daemon status= read "not running". A dev or test checkout's daemon
+  is the common case for this: nothing restarts it, and its state
+  directories are left for the user to find and remove by hand.
