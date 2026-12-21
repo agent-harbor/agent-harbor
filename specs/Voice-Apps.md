@@ -73,6 +73,8 @@ A voice app declares:
 - **a prompt:** a file reference for the session's system prompt (for a call, the brain's prompt),
   and optionally the talker's instructions;
 - **an operating mode** ([Operating modes](#operating-modes)): `session` or `journal`;
+- **its records** (`records`, `journal` mode only): the file of its records configuration
+  ([Journaled-Sessions.md → The records configuration](Journaled-Sessions.md#the-records-configuration));
 - **language and voices:** the STT language, pinned and never auto-detected, and the TTS voice or
   the [characters](#characters);
 - **the authority level it needs:** `ambient` or `explicit` ([Authority](#authority));

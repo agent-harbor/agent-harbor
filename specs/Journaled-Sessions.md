@@ -1,6 +1,8 @@
 # Journaled Sessions
 
-> **Status:** _Approved 2026-12-18 by ZK (journaled sessions)._ Not built. The Manager's
+> **Status:** The direction, the name and the thirteen decisions behind this
+> spec are approved (_Approved 2026-12-18 by ZK (journaled sessions)._); the text
+> is written from them. Not built. The Manager's
 > journal machinery that this spec generalizes is specified and partly built in
 > [Manager-Agent.md](Manager-Agent.md); the delta between that machinery and this
 > spec is the work of
@@ -90,10 +92,11 @@ context reset threshold is reached." The name is the operator's.
 
 ## Authoritative Requirements
 
-Namespace `JS`. The requirements are approved (2026-12-18 by ZK, journaled
-sessions), and stay `[status:proposed]` as a status of delivery until FM32
-builds them. Handles rest on Session-Handles.md SH-AREQ1, itself
-`[status:proposed]`. Approved with them: the `charter`, `delta-order`,
+Namespace `JS`. The decisions these requirements state are approved
+(2026-12-18 by ZK, journaled sessions), and the requirements are written from
+them. They stay `[status:proposed]` as a status of delivery until FM32 builds
+them. Handles rest on Session-Handles.md SH-AREQ1, itself `[status:proposed]`.
+Among the decisions: the `charter`, `delta-order`,
 `delta-tag` and `distill-prompt` keys; `ah session new --records`, `ah agent
 journaled show` and `ah agent journal add`; a voice app's `id` as its handle; a
 conversation other than the main one as a child session of the journaled
@@ -565,7 +568,7 @@ into one pipeline:
 | A conversation page, `ah manager tui`, `ah session attach <HANDLE>` | the person                         | that conversation, or the main conversation                                                                                                                                                                                               |
 | ACP (`session/new`, `session/prompt`)                               | the ACP client's daemon credential | the pinned journaled session, or in the manager mode the one the client chose by its handle's model prefix; and the ACP session's conversation                                                                                            |
 | `ah session prompt <HANDLE>`                                        | the caller                         | the main conversation                                                                                                                                                                                                                     |
-| `ah manager ask [--agent <HANDLE>]`                                 | the caller, or the asking session  | a new conversation (a thread), or `--thread`'s                                                                                                                                                                                            |
+| `ah manager ask [--agent <HANDLE>]`                                 | the caller, or the asking session  | the main conversation, or with `--thread` that thread                                                                                                                                                                                     |
 
 A chat or mail binding whose target is a journaled session is still a
 [conversation dispatch](External-Conversation-Routing.md#conversation-dispatch).
