@@ -17,6 +17,7 @@
 pub mod attach_client;
 pub mod control_messages;
 pub mod quic_close;
+pub mod resource_usage;
 pub mod session_tunnel;
 
 use ah_domain_types::TransportMethod;

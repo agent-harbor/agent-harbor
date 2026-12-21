@@ -39,6 +39,7 @@ pub mod desktop_requests;
 pub mod desktop_session;
 pub mod egress_host;
 pub mod executor_features;
+pub mod executor_resources;
 pub mod experimental_features;
 pub mod extra_capability;
 pub mod fs_snapshots;

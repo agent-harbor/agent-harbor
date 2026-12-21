@@ -14,6 +14,7 @@
 //! SPIFFE certificate or enrollment token. The access point validates this binding
 //! before accepting any control messages.
 
+use crate::resource_usage::{ResourceCapacity, ResourceUsage};
 use ah_domain_types::executor_features::{
     FeatureDescriptor, FeatureHealthDiff, FeatureSetHash, feature_set_hash,
 };
@@ -159,6 +160,15 @@ pub struct Hello {
     /// Backward compatible: defaults to `0` when missing from the wire form.
     #[serde(default)]
     pub feature_set_hash: FeatureSetHash,
+
+    /// Static capacity (cores, memory) for Signal 1's verdict
+    /// ([Executor Enrollment §6.7], `ResourceCapacity`).
+    ///
+    /// Backward compatible: absent from an older executor's Hello.
+    ///
+    /// [Executor Enrollment §6.7]: ../../../../specs/Executor-Enrollment.md
+    #[serde(default)]
+    pub resource_capacity: Option<ResourceCapacity>,
 }
 
 impl Hello {
@@ -183,7 +193,14 @@ impl Hello {
             connected_at: Utc::now(),
             features: Vec::new(),
             feature_set_hash: 0,
+            resource_capacity: None,
         }
+    }
+
+    /// Announce the executor's static capacity (§6.7 `ResourceCapacity`).
+    pub fn with_resource_capacity(mut self, capacity: ResourceCapacity) -> Self {
+        self.resource_capacity = Some(capacity);
+        self
     }
 
     /// Add a resource capability to the hello message.
@@ -349,6 +366,19 @@ pub struct Heartbeat {
     /// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Executor-Enrollment.md
     #[serde(default)]
     pub feature_health_diff: Option<FeatureHealthDiff>,
+
+    /// Cumulative resource counters for Signal 1's host-room verdict
+    /// ([Executor Enrollment §6.7], `ResourceUsage`;
+    /// `specs/Fleet-Capacity.md` → Signal 1). The executor reports
+    /// counters and does not judge them.
+    ///
+    /// Backward compatible: `None` when an older executor omits it, which
+    /// the server judges on `load` alone (the load fallback) or as
+    /// `unknown`.
+    ///
+    /// [Executor Enrollment §6.7]: ../../../../specs/Executor-Enrollment.md
+    #[serde(default)]
+    pub resource_usage: Option<ResourceUsage>,
 }
 
 impl Heartbeat {
@@ -368,7 +398,14 @@ impl Heartbeat {
             timestamp: Utc::now(),
             feature_set_hash: 0,
             feature_health_diff: None,
+            resource_usage: None,
         }
+    }
+
+    /// Attach the executor's resource counters (§6.7 `ResourceUsage`).
+    pub fn with_resource_usage(mut self, usage: ResourceUsage) -> Self {
+        self.resource_usage = Some(usage);
+        self
     }
 
     /// Add load information to the heartbeat.
@@ -2065,5 +2102,143 @@ mod tests {
         assert!(HelloRefusal::Impersonation.is_persistent());
         assert!(!HelloRefusal::GatewayClaimHeld.is_persistent());
         assert!(!HelloRefusal::SvidNotActive.is_persistent());
+    }
+
+    /// A heartbeat carrying every Signal 1 counter (§6.7 `ResourceUsage`)
+    /// survives the `ControlMessage` envelope unchanged, and re-encodes to
+    /// the same bytes.
+    #[test]
+    fn heartbeat_with_resource_usage_round_trips_json() {
+        use crate::resource_usage::{
+            CpuTimes, DataRootUsage, LoadAverages, MemoryUsage, PressureTotals,
+        };
+        let usage = ResourceUsage {
+            logical_cores: Some(16),
+            cpu: Some(CpuTimes {
+                busy_millis: 10_000_000,
+                idle_millis: 30_000_000,
+                saturated_millis: 120_000,
+            }),
+            cgroup_pressure: Some(PressureTotals {
+                cpu_some_micros: 7_000_000,
+                io_some_micros: 300_000,
+            }),
+            host_pressure: Some(PressureTotals {
+                cpu_some_micros: 9_000_000,
+                io_some_micros: 400_000,
+            }),
+            load_average: Some(LoadAverages {
+                one: 3.5,
+                five: 2.25,
+                fifteen: 1.0,
+            }),
+            memory: Some(MemoryUsage {
+                total_bytes: 64 << 30,
+                available_bytes: 20 << 30,
+            }),
+            data_roots: vec![DataRootUsage {
+                path: "/var/lib/agent-harbor/workspaces".to_string(),
+                free_bytes: 80 << 30,
+                total_bytes: Some(1 << 40),
+            }],
+        };
+        let hb = Heartbeat::new(AuthzContext::new("tenant-123"), 2, 6)
+            .with_load(3.5)
+            .with_resource_usage(usage.clone());
+        let message = ControlMessage::Heartbeat(hb);
+        let json = serde_json::to_string(&message).expect("encode");
+        let decoded: ControlMessage = serde_json::from_str(&json).expect("decode");
+        match &decoded {
+            ControlMessage::Heartbeat(hb) => {
+                assert_eq!(hb.resource_usage.as_ref(), Some(&usage));
+            }
+            other => panic!("expected Heartbeat, got {other:?}"),
+        }
+        assert_eq!(serde_json::to_string(&decoded).expect("re-encode"), json);
+
+        // The binary form (postcard, not self-describing) round-trips too,
+        // with and without the block, as the M8.d/M8.e fields do.
+        let ControlMessage::Heartbeat(hb) = decoded else {
+            unreachable!("matched above")
+        };
+        // An all-empty block too: every field is written even when empty.
+        let empty = Heartbeat {
+            resource_usage: Some(ResourceUsage::default()),
+            ..hb.clone()
+        };
+        for hb in [
+            hb.clone(),
+            empty,
+            Heartbeat {
+                resource_usage: None,
+                ..hb
+            },
+        ] {
+            let bytes = postcard::to_allocvec(&hb).expect("encode postcard");
+            let back: Heartbeat = postcard::from_bytes(&bytes).expect("decode postcard");
+            assert_eq!(back, hb);
+        }
+    }
+
+    /// An executor that cannot measure something omits it, and a JSON
+    /// heartbeat that leaves out blocks or fields still parses.
+    #[test]
+    fn resource_usage_fields_may_be_left_out() {
+        let hb = Heartbeat::new(AuthzContext::new("tenant-123"), 0, 4);
+        let json = serde_json::to_value(&hb).expect("encode");
+        assert_eq!(
+            json.get("resource_usage"),
+            Some(&serde_json::Value::Null),
+            "{json}"
+        );
+
+        // Off Linux: CPU times and memory, no PSI, no load average.
+        let partial = r#"{
+            "authz_context": {"org_id": "tenant-123", "project_id": null, "role": null},
+            "running_tasks": 1, "load": null, "free_slots": 4,
+            "timestamp": "2026-12-21T12:00:00Z",
+            "resource_usage": {
+                "cpu": {"busy_millis": 15, "idle_millis": 85, "saturated_millis": 0},
+                "memory": {"total_bytes": 100, "available_bytes": 40}
+            }
+        }"#;
+        let hb: Heartbeat = serde_json::from_str(partial).expect("partial usage parses");
+        let usage = hb.resource_usage.expect("usage");
+        assert_eq!(usage.cpu.expect("cpu").busy_millis, 15);
+        assert!(usage.cgroup_pressure.is_none() && usage.host_pressure.is_none());
+        assert!(usage.load_average.is_none());
+        assert!(usage.data_roots.is_empty());
+    }
+
+    /// A Hello from an executor that predates `resource_capacity` still
+    /// parses, and one that announces it round-trips.
+    #[test]
+    fn hello_resource_capacity_is_backward_compatible() {
+        let legacy = Hello::new("exec-1", AuthzContext::new("tenant-123"));
+        let mut legacy_json = serde_json::to_value(&legacy).expect("encode");
+        legacy_json.as_object_mut().expect("object").remove("resource_capacity");
+        let parsed: Hello = serde_json::from_value(legacy_json).expect("legacy Hello parses");
+        assert_eq!(parsed.resource_capacity, None);
+
+        let hello = Hello::new("exec-1", AuthzContext::new("tenant-123")).with_resource_capacity(
+            ResourceCapacity {
+                logical_cores: Some(32),
+                memory_bytes: Some(128 << 30),
+            },
+        );
+        let message = ControlMessage::Hello(hello.clone());
+        let decoded: ControlMessage =
+            serde_json::from_str(&serde_json::to_string(&message).expect("encode"))
+                .expect("decode");
+        match decoded {
+            ControlMessage::Hello(h) => assert_eq!(h, hello),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        let empty = hello.clone().with_resource_capacity(ResourceCapacity::default());
+        for hello in [hello, empty] {
+            let bytes = postcard::to_allocvec(&hello).expect("encode postcard");
+            let back: Hello = postcard::from_bytes(&bytes).expect("decode postcard");
+            assert_eq!(back, hello);
+        }
     }
 }
