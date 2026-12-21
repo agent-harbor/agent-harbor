@@ -83,7 +83,7 @@
 
 * Related
 
-  - issues/2026-12-10-an-ampa-attention-request-publishes-the-adapters-handoff-url-to-every-sink-without-the-person-answer-protection.org
+  - internal issue record
     (the same request's handoff URL).
   - internal review record
 

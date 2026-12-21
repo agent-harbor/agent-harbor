@@ -4380,7 +4380,7 @@ and `?status=`; `GET /api/v1/proposals/{id}` returns one (`400` for an id that i
 not `prop_` and a ULID, `404` for none).
 
 **Who may read.** ☐ Proposed (2026-11-30; not built:
-[record](../../issues/2026-11-30-any-caller-of-the-tenant-reads-every-connector-proposal-and-its-receipt-not-only-the-bound-session-and-its-deciders.org)). A proposal, its receipt included, is readable by the
+internal issue record). A proposal, its receipt included, is readable by the
 session it is bound to (its session capability token, `AhSessionToken`) and by
 the people who may decide it (the category's escalation chain and its grant
 holders, identified as under "Who may decide" below). Any other session's `GET`

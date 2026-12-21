@@ -17,7 +17,7 @@ Namespace `RMODE`.
 ✓ Implemented 2026-11-18 in `run_add` and `migrate_inline_api_keys`
 ([`crates/ah-cli/src/server_catalog.rs`](../crates/ah-cli/src/server_catalog.rs)).
 Operator decision of 2026-11-17, settling the "Inline keys" item of
-[the issue on the sandbox and the stored API keys](../issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org).
+internal issue record.
 Evidence: `servers_add_api_key_never_writes_the_key_inline`,
 `an_inline_server_key_is_migrated_and_still_authenticates` and
 `a_read_only_dotfiles_config_keeps_its_inline_key_with_a_warning`

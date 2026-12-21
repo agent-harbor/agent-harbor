@@ -125,7 +125,7 @@
   group together and a manager could learn the mapping once, which is more
   than the nothing shown today, but it is not the device name.
   Resolving one to a name is what a device registry would do, and
-  =issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org=
+  internal issue record
   records that gap: =vault_devices= carries =device_id= and =device_name=, but
   no production path enrolls a second device and the roster is not synced.
 
@@ -189,7 +189,7 @@
     — the label half of the same manager's problem, blocked on a product
     decision. Host and label are wanted together: either alone leaves several
     sessions on one machine reading alike.
-  - =issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org=
+  - internal issue record
     — why an origin device id cannot be resolved to a device name today.
   - =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=
     — the operator decision of 2026-10-27 that withholds the working

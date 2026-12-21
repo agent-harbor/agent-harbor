@@ -87,7 +87,7 @@
 
 * Related
 
-  - Ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+  - Ledger: internal review record.
 
 * Trigger
 

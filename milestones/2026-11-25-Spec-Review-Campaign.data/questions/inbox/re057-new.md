@@ -23,7 +23,7 @@ Either way, `AI-Tools-Upgrade-Test-Design.md` changes "Existing files ... are le
 ## new:2 History partitions: qualify by the forge server's host, which renames existing Enterprise/self-managed partitions and grants?
 
 - Project: agent-harbor. Finding: `cov-agent-harbor-docs-guides` / "partition identities omit the server that issued the account id" (r3ap-batch-001 F8).
-- Record: `issues/2026-11-29-a-history-partition-is-named-without-the-forge-server-so-accounts-on-two-github-enterprise-or-gitlab-servers-with-one-user-id-share-it.org` (open, `aafb6ec6e`).
+- Record: internal issue record (open, `aafb6ec6e`).
 
 **Question.** SDS9 names a history partition `<platform>:<provider account id>`, but each account may set its own `api-base`. Two GitHub Enterprise or self-managed GitLab servers that issue the same user id therefore share one partition. Should the partition carry the server's host when it is not the platform's public one? Doing so renames the partitions and grants of everyone on such servers.
 

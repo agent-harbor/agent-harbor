@@ -48,14 +48,14 @@ Each checker was a fresh sub-agent with only its finding's text and citations, t
 
 ## Records (C), all on `agents` of agent-harbor and pushed (fast-forward `061ffb0a0..70aaa87ea`)
 
-| #   | Commit      | File (`issues/`)                                                                                                              | Status                          |
-| --- | ----------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| 6   | `30efb02e8` | `2026-11-28-a-webhook-secret-shared-by-two-tenants-delivers-one-tenants-forge-payload-to-the-other.org`                       | provisional                     |
-| 2   | `18b383515` | `2026-11-28-an-unauthenticated-prepare-session-call-can-take-another-sessions-notifications-through-its-proxy-note.org`       | provisional                     |
-| 8   | `3747c6368` | `2026-11-28-a-database-restore-rewinds-shard-epochs-and-retirement-tombstones-that-executors-fence-against.org`               | provisional                     |
-| 7   | `a7a900cce` | `2026-11-28-adding-a-team-member-wraps-the-team-key-to-a-server-supplied-public-key-that-nothing-authenticates.org`           | provisional                     |
-| 3   | `1be523ecb` | `2026-11-28-the-login-mailbox-gives-the-server-a-fresh-sign-in-factor-that-the-zero-knowledge-threat-model-does-not-name.org` | provisional (awaiting decision) |
-| 9   | `70aaa87ea` | `2026-11-28-agent-authored-feedback-html-can-submit-a-response-recorded-as-the-viewing-users-answer.org`                      | provisional                     |
+| #   | Commit      | File (`issues/`)                                                                                                | Status                          |
+| --- | ----------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| 6   | `30efb02e8` | internal issue record                                                                                           | provisional                     |
+| 2   | `18b383515` | internal issue record                                                                                           | provisional                     |
+| 8   | `3747c6368` | `2026-11-28-a-database-restore-rewinds-shard-epochs-and-retirement-tombstones-that-executors-fence-against.org` | provisional                     |
+| 7   | `a7a900cce` | internal issue record                                                                                           | provisional                     |
+| 3   | `1be523ecb` | internal issue record                                                                                           | provisional (awaiting decision) |
+| 9   | `70aaa87ea` | internal issue record                                                                                           | provisional                     |
 
 - **`ah lint`** (0.6.17-dev) reports exactly one error per record, `Invalid :status: 'provisional'`. The linter does not have that status yet; this is the known planned change in `Issue-Files.md` § "☐ The `provisional` state", and the 4 existing provisional records fail the same way. With the status changed to `open` in a scratch copy, all 6 pass with no findings.
 - **Pre-push gate:** `repro check --mode pre-push` could not run in the standalone clone (exit 2: "push target is not the manifest-agreed remote", and the sibling checkout `reprobuild-llm-agent-packages` is missing). The commits change only `issues/`, no hook is installed in the clone, and no `--no-verify` was used. The push was a plain fast-forward, as in the precedent.

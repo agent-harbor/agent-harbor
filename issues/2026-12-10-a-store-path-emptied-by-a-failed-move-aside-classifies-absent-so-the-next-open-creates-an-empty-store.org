@@ -86,7 +86,7 @@
 
 * Related
 
-  - =issues/2026-12-10-the-local-state-reset-repair-and-import-procedures-ignore-the-sqlcipher-key-that-encrypts-daemon-sqlite.org=:
+  - internal issue record:
     makes step 4 fail on encrypted fleet hosts.
 
 * Confirmation

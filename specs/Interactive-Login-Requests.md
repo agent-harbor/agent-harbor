@@ -1597,7 +1597,7 @@ with `403`.
   decide approval requests with that app's power, with no
   operating-system prompt.
 - Hardening is future work, tracked in
-  [the SEC-864 hardening issue](../issues/2026-12-17-an-agent-process-can-use-an-approved-apps-credential-or-executable.org): an approved app's
+  internal issue record: an approved app's
   credential is to be held where only the verified, unmodified process can
   use it. It has its own milestone in the plan for these requirements.
 

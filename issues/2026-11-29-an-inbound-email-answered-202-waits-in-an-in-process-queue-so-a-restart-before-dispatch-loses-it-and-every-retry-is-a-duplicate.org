@@ -71,7 +71,7 @@
   Searched =issues/= at =8b3c12e15= for =in-process queue=, =inbound email=,
   =InboundMessageSink= and =duplicate=, and the names of deleted records:
   no record of this defect. Related, different:
-  =2026-11-28-the-login-mailbox-gives-the-server-a-fresh-sign-in-factor-that-the-zero-knowledge-threat-model-does-not-name.org=.
+  internal issue record.
 
 * Suggested direction
 

@@ -4636,7 +4636,7 @@ An older client gets `proposal_queued`, and the call is settled all the same.
 **Credential withholding** (operator, 2026-11-27 (relayed by fm-mgr), open
 question 5, option (b)). The gateway and the connector server run in the
 agent's sandbox under the agent's uid
-(`issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`).
+(internal issue record).
 A process that bypasses the MCP route can read the server's broker secret and
 send its own request through the session's broker, which attaches the session
 credential. Against such a process, `approval` and `denied` on a read-tier read
@@ -4658,7 +4658,7 @@ A connector whose session credential can write limits what `denied` means for
 its writes, too:
 
 - `salesforce-crm`'s `sf-oauth` holds `api`
-  (`issues/2026-11-21-salesforce-crm-is-write-gated-with-a-write-capable-session-credential-and-no-executor-credential.org`);
+  (internal issue record);
 - HubSpot's `content` scope is not checked yet.
 
 Withholding per credential rather than per connector would need a map of
@@ -5886,7 +5886,7 @@ needs the connector servers' own secret out of the agent's reach: a connector
 server starts non-dumpable, with no readable `environ`, and receives the secret
 on an inherited descriptor rather than in `HTTPS_PROXY`'s environment value. Today
 the secret is in that environment and a same-uid agent can read it (the issue
-recorded in `issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`),
+recorded in internal issue record),
 so the gate's boundary depends on fixing it, and M10 does. The two listeners have
 two secrets and two ports, and the launch names both to the sandbox.
 

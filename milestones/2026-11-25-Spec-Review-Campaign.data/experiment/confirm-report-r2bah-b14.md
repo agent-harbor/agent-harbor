@@ -54,7 +54,7 @@ Every verdict, with the checker's verbatim quotes, commands and output, is in `c
 
 - `issues/2026-11-29-switch-os-finalizes-the-recording-of-a-session-that-continues-under-the-same-id-so-the-server-refuses-every-event-after-the-handoff.org` (F7, `open (awaiting decision)`)
 - `issues/2026-11-29-the-first-hosted-release-makes-one-shards-epoch-both-the-cas-version-of-every-mutation-and-the-executors-fencing-epoch.org` (F3, `open (awaiting decision)`)
-- `issues/2026-11-29-scheduled-task-endpoints-check-only-the-tenant-so-any-member-of-an-organization-can-change-trigger-or-delete-another-teams-schedules.org` (F5, `open (awaiting decision)`)
+- internal issue record (F5, `open (awaiting decision)`)
 - `issues/2026-11-29-enumerate-repos-ignores-the-repos-list-of-ah-workspace-so-listing-session-git-and-repository-llm-policy-see-repositories-the-workspace-excludes.org` (F10, `open`)
 - evidence paragraph added to `issues/2026-11-29-concurrency-admission-of-a-scheduled-task-is-check-then-insert-so-a-trigger-racing-a-fire-admits-two-runs-under-forbid.org` (F9)
 

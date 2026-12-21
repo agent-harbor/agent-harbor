@@ -234,7 +234,7 @@
     - [X] auth.md § =states-auth= capture table lists the new invite stories (see Spec Changes).
     - [ ] A very long invited address in the "Sign in as <email>" button (40 px high, one line) is not truncated; the message above the button names it in full.
     - [ ] Platform: a browser sign-out route on =ah-platform-api=; the page calls =POST /api/v1/auth/logout= and, until the route exists, says it could not sign out (the manager's answer, 2026-12-10: keep that). Filed as [[file:../issues/2026-12-10-the-hosted-platform-has-no-browser-sign-out-route.org][the hosted platform has no browser sign-out route]].
-    - [ ] Platform, security (high): =accept_invitation= reads no session, so anyone holding the link enrolls the invited account; it must compare the session's verified email with the invitation's and refuse with a typed error. Filed as [[file:../issues/2026-12-10-accepting-an-invitation-reads-no-session-so-anyone-with-the-link-enrolls-the-invited-account.org][accepting an invitation reads no session]].
+    - [ ] Platform, security (high): =accept_invitation= reads no session, so anyone holding the link enrolls the invited account; it must compare the session's verified email with the invitation's and refuse with a typed error. Filed as internal issue record.
 
 ** WBG-M9: The leaderboard sorts, filters by task type, and tells a failed read from an empty one
    :PROPERTIES:

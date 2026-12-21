@@ -597,7 +597,7 @@ without the key fails authentication when its summary or payload is opened. The
 summary (`encrypted_summary_blob`) is sealed with the same AAD under its own
 role in place of `blob`. A row sealed under `v1` is opened with the `v1` AAD
 and re-sealed under `v2` on its next write.
-☐ Not implemented: [the AAD does not bind `session_kind`](../issues/2026-11-30-the-chat-history-threat-model-says-the-aad-defends-session-kind-tampering-but-the-aad-does-not-bind-session-kind.org).
+☐ Not implemented: internal issue record.
 
 **Decompression Bomb Defense:**
 On `decrypt_and_decompress_payload`:
@@ -3814,7 +3814,7 @@ writing or reading a real Credential Manager entry (this host's standing
 rule against touching the real Credential Manager). No code change follows
 from this measurement alone, since it is a platform capability gap, not a
 local bug: recorded as
-`issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`
+internal issue record
 for the operator's decision on switching keying on in release builds for
 Windows (the plan step 9 openers list, read-side).
 
@@ -5108,7 +5108,7 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   needs a device registry that devices share and trust, which does not exist
   yet: `vault/devices.json` is local, nothing syncs it, its records are never
   verified, and no command enrolls a second device
-  ([issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org](../issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org)).
+  (internal issue record).
   What vault-level keys lose is **source attribution**: a bundle proves that
   a device of this vault wrote it, not which one. The device labels in the
   header are informational only.

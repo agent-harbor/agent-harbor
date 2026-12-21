@@ -51,7 +51,7 @@
   session key, not the node's, and the node refuses them. The health probe
   and the model discovery get 401, so the backend is marked down. A
   request for =local-default= then falls through to a cloud provider
-  (=2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=).
+  (internal issue record).
 
 * Proposal (for llm-api-proxy's owner, fleet-proxy; not made here)
 

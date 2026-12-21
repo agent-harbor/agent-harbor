@@ -79,4 +79,4 @@
   So =--allow-kvm no= leaves the host's =/dev/kvm= openable on both Linux
   =local= launch paths. The other fields the same probe measured are in the
   2026-12-09 issues it links, starting with
-  [[file:2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org]].
+  internal issue record.

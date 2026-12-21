@@ -36,5 +36,5 @@
   unreachable until the next launch. Alternatively, move every session's
   scoped directories out of the task-manager socket's directory (per-session
   base), so carrying that directory never shows another session's.
-  Related: issues/2026-10-14-any-agent-can-write-events-into-another-session.org
+  Related: internal issue record
   (the shared task-manager socket itself accepts events for any session).

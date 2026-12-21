@@ -46,7 +46,7 @@
 
 * Related
 
-  =issues/2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org=
+  internal issue record
   (the flag is refused on Linux =local= anyway; a different defect).
 
 * Confirmation

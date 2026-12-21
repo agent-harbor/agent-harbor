@@ -42,7 +42,7 @@
 
 * Related
 
-  - =issues/2026-11-29-a-history-partition-is-named-without-the-forge-server-so-accounts-on-two-github-enterprise-or-gitlab-servers-with-one-user-id-share-it.org=
+  - internal issue record
     (the same per-host identity problem in session history).
 
 * Confirmation

@@ -49,7 +49,7 @@
   - =sed -n 324,345p crates/ah-tui-multiplexer/src/lib.rs=
 
 * Related
-  - =issues/2026-12-10-tilix-and-kitty-write-a-panes-environment-api-keys-included-into-the-log.org=
+  - internal issue record
 
 * Confirmation
   Not yet confirmed.

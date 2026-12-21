@@ -67,4 +67,4 @@
   ~RegisterPromptSubscriber(B)~ from a process in a nested PID namespace other
   than B's (~ah_ipc::peer::nested_namespace_peer::spawn~) that must not receive
   B's ~SendPromptOperation~. The same binding would close
-  ~issues/2026-10-14-any-agent-can-write-events-into-another-session.org~.
+  internal issue record~.

@@ -996,7 +996,7 @@ against the DB** rather than trusting a cached role or the forwarded claim —
 a forwarded request is an authenticated _hint_, never the authorization.
 
 **Load-balancer-to-replica transport.** 🚧
-([gap](../issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org))
+(internal issue record)
 The hop from the load balancer to a replica carries every client's bearer
 tokens, session cookies and request bodies, and the replica takes the
 client's address and scheme from the forwarding headers the load balancer

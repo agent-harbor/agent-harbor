@@ -373,7 +373,7 @@ as `--llm-api-key`. At the provider's `--llm-api` endpoint the launcher keeps an
 `CURSOR_API_KEY` (or `CURSOR_AUTH_TOKEN`) instead of a placeholder key. It passes
 `CURSOR_API_KEY` to `cursor-agent` in the environment, so that key is on no command line; an
 exported `CURSOR_AUTH_TOKEN`, and a key given as `--llm-api-key`, still reach `cursor-agent` as
-`--auth-token` (`issues/2026-11-17-launch-argv-still-carries-credentials-for-agents-without-a-supported-recovery-entry.org`).
+`--auth-token` (internal issue record).
 
 **How the CLI uses its credentials** (read from the `cursor-agent` 2026.10.14-941492e bundle;
 the full account, with the remote LLM proxy's design, is

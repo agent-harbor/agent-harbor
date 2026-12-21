@@ -79,7 +79,7 @@
 
 * Related
 
-  - issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org
+  - internal issue record
     (dynamic mode runs with no notify filter, so no supervisor is reached).
   - The dynamic-mode notify filter's syscall gap, filed the same day
     (=openat2=, =statx=, =faccessat2=).

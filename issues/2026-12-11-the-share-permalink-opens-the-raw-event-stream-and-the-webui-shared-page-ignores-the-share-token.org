@@ -71,7 +71,7 @@
     viewer shell" and deferred the shell to M7; M7 is =completed= without it.
     M8 (line 665) and M9 (line 788) say the drive and suggest composers live
     in =SharedSessionView.tsx=; they are not wired to the route.
-  - =issues/2026-11-29-a-token-only-view-join-cannot-check-the-signed-in-or-org-members-scope-that-the-share-grant-names.org=
+  - internal issue record
     (scope checks on a view join; a different defect).
   - Searched =issues/= for =SharedSessionView=, =SharedSessionPage=,
     =shared/[id]=, =/s/= and the cross-session ledger; no other record.

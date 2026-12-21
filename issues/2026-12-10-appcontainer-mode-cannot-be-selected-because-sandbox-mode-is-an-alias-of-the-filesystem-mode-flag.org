@@ -63,7 +63,7 @@
 
 * Related
 
-  - issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org
+  - internal issue record
     (records that no launch path uses the AppContainer or restricted token).
 
 * Confirmation

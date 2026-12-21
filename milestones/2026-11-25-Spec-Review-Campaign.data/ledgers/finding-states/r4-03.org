@@ -623,7 +623,7 @@
 :KEY: imported sessions lack an explicit team ownership contract
 :SEVERITY: CRITICAL
 :STATE: awaiting-decision
-:REF: Q-214 (visibility of an imported session; handed over to fsa-mgr, unanswered; record agent-harbor/agent-harbor issues/2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team.org, open (awaiting decision))
+:REF: Q-214 (visibility of an imported session; handed over to fsa-mgr, unanswered; record agent-harbor/agent-harbor internal issue record, open (awaiting decision))
 :UPDATED: 2026-12-01T14:22:45
 :END:
 * session-import-search-archive: incremental import can permanently skip a rewritten file
@@ -1008,7 +1008,7 @@
 :KEY: workspace ownership in one service used by rest manager tools and internal callers test list history override prompt trigger pause delete and cancel against a second team in the same organization gate hosted mutation on those tests
 :SEVERITY: HIGH
 :STATE: edit-pending
-:REF: Q-105 answered 2026-11-30 (new scheduled_task.read/.admin request categories), no Applied line; owed: rows in specs/Organizational-Context.md § Request categories and replacement of specs/Scheduled-Tasks.md "not enforced yet" text (still at line 541 on agents) per answers-for-sessions.md. Duplicate record agent-harbor issues/2026-11-29-scheduled-task-endpoints-check-only-the-tenant-so-any-member-of-an-organization-can-change-trigger-or-delete-another-teams-schedules.org (open (awaiting decision))
+:REF: Q-105 answered 2026-11-30 (new scheduled_task.read/.admin request categories), no Applied line; owed: rows in specs/Organizational-Context.md § Request categories and replacement of specs/Scheduled-Tasks.md "not enforced yet" text (still at line 541 on agents) per answers-for-sessions.md. Duplicate record agent-harbor internal issue record (open (awaiting decision))
 :UPDATED: 2026-12-01T14:22:45
 :END:
 * workspaces-and-execution-profiles: a deleted uid can be presented again while history still names it

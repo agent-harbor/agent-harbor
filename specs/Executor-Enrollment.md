@@ -434,7 +434,7 @@ agents can still act with the executor's identity; the owner accepted that to
 keep the local sandbox the zero-setup default (§3.1.1). Revocation applies to
 such a host's live connection at once, so revoking the executor ends what a
 stolen key can do
-(`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`).
+(internal issue record).
 
 ### 2.4 Automatic enrollment — the default path for a user's own machine
 
@@ -930,7 +930,7 @@ platform-provisioned host, and only the platform makes an executor one:
   arrive with the real `ProvisioningBackend` (K2d).
 
 **The phased plan** (tracked in
-`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`):
+internal issue record):
 
 1. **K1**: this section; the live-connection re-check and SVID renewal for
    every executor; session-scoped identities for self-enrolling per-session

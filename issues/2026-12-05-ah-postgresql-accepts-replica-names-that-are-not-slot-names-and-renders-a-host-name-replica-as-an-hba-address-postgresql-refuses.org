@@ -113,7 +113,7 @@
 
 * Related
 
-  - =issues/2026-11-30-ah-postgresql-admits-replication-without-tls-because-its-replica-hba-rule-is-host-not-hostssl.org=
+  - internal issue record
     (same HBA line, the connection type, not the address).
   - =issues/2026-11-30-ah-postgresql-never-retires-or-bounds-a-replication-slot-so-a-removed-replica-pins-wal-without-limit.org=
     (same slot call, its lifetime, not its name).

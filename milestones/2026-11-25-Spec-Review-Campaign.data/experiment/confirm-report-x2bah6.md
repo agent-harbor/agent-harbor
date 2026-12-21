@@ -71,7 +71,7 @@ Precision (held, in full or in part, divided by checked) is **5/10 = 0.5**. It i
 
 - **`029348ea69`** `docs(issues): record the vault-selection contradiction and the open session content routes`. It contains:
   - `issues/2026-11-29-hosted-vault-storage-selects-the-vault-by-an-organization-claim-that-the-normative-identity-contract-says-no-human-token-carries.org` (F01, open)
-  - `issues/2026-11-29-a-sessions-events-conversation-and-recording-routes-serve-its-transcript-on-the-unauthenticated-tenant-zero-path-while-sds5-says-http-callers-are-closed-out.org` (F06+F08, open)
+  - internal issue record (F06+F08, open)
   - the dated addendum to `issues/2026-11-29-organizational-escrow-wraps-the-whole-umk-…org` (F10)
 - **`21c5cad48d`** `docs(fleet-session-archive): leave the session route classifier to SDS`. This is the spec change (Stage E, duplication case). `Fleet-Session-Archive.md` § 4 no longer restates which session routes are not data endpoints. The SDS5 classifier owns that rule. Front matter stays `status: Draft`.
   - **Gap record:** the F06/F08 record above. Its `* Expected` plans the classifier change, and its `* Confirmation` holds the test.

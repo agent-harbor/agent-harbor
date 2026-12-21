@@ -85,7 +85,7 @@
   - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Language wrappers for the feedback endpoints".
   - [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] § Feedback.
   - [[file:../milestones/ah-workflow-commands.milestones.org][ah-workflow-commands.milestones.org]] (line 1325, the note above).
-  - =2026-12-10-feedback-content-is-never-sealed-and-the-staged-publish-flow-does-not-exist.org= (this audit; the server half of steps 1-2).
+  - internal issue record (this audit; the server half of steps 1-2).
 
 * Confirmation
   Not yet confirmed. Unit tests with a stub HTTP transport, beside the

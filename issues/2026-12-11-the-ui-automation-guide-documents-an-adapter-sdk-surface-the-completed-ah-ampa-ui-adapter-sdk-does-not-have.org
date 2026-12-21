@@ -116,7 +116,7 @@
 
 * Related
 
-  - =issues/2026-12-10-an-ampa-attention-request-publishes-the-adapters-handoff-url-to-every-sink-without-the-person-answer-protection.org= (what happens to the handoff URL once an adapter supplies one)
+  - internal issue record (what happens to the handoff URL once an adapter supplies one)
   - =issues/2026-12-10-every-ampa-manifest-example-is-written-in-a-form-the-in-tree-manifest-parser-rejects.org= (the same guide's manifest examples)
   - =issues/2026-12-10-desktop-scripts-get-no-ah-global-so-request-human-attention-and-the-pacing-helper-are-missing-while-m8b-and-m9-are-marked-completed.org= (the script-side =ah.*= helpers the guide's observers use)
   - The AMPA reference SDKs and the AMPA stream layer the guide's diagram calls =ah-ampa-sdk= are a separate finding about =specs/Agent-Messaging-and-Presence-Adapters.md= § 16 (claimed by another audit session, 2026-12-11).

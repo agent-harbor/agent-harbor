@@ -132,7 +132,7 @@
 
 * Related
 
-  - issues/2026-10-21-linux-chat-history-master-key-falls-back-to-a-user-readable-file-without-opt-in.org
+  - internal issue record
     (the no-Secret-Service fallback that made the new key a file here; that
     issue is about custody, this one about pairing a key with a store)
   - specs/Encrypted-Chat-History-Database.md §2.2 "Key storage"

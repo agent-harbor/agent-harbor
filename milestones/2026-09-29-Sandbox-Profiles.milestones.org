@@ -818,7 +818,7 @@
       - [ ] =ah-cli= compiles its seccomp setup (the missing =seccomp= cargo
         feature), so =process.debug = false= denies =ptrace= and
         =process.mmap_exec= and =escape= can take effect
-        (=issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org=).
+        (internal issue record).
       - [x] =containers = false= denies nested user namespace creation.
         Done 2026-12-12: =containers_false_denies_user_namespaces_on_both_paths=
         (=crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs=); see
@@ -828,7 +828,7 @@
         (=crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs=); see
         Implementation Details. Its issue file is deleted.
       - [ ] The Linux =local= launchers read =vms=, =mmap_exec= and =escape=
-        (=issues/2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org=).
+        (internal issue record).
       - [x] =ah agent start= applies =tmpfs_size=
         (=issues/2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=,
         which stays open for its REST half). Done 2026-12-10:

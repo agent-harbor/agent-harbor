@@ -97,6 +97,6 @@
   - =milestones/Agent-Session-Supervision.milestones.org= M1 Implementation
     Details (Credentials) and Outstanding Tasks; M5 owns the recovery that meets
     the missing credential.
-  - =issues/2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=
+  - internal issue record
     concerns a different path (a proxy relaying a client's own key) and is not
     this one.

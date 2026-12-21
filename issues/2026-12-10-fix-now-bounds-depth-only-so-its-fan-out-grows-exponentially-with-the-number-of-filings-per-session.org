@@ -75,7 +75,7 @@
 
 * Related
 
-  - issues/2026-12-10-a-cloned-repository-or-the-calling-agent-can-switch-on-fix-now-and-raise-its-loop-bound-through-the-ordinary-config-merge.org
+  - internal issue record
     (the ceiling itself is caller-settable).
   - milestones/2026-10-07-agentic-issue-tracking.milestones.org (M7).
 

@@ -93,7 +93,7 @@
     (open; the cross-worktree destruction itself, measured).
   - issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org
     (decided 2026-11-23; the autostart).
-  - issues/2026-12-10-privileged-session-prerequisites-forbids-runelevated-on-the-snapshot-daemon-while-the-sudo-broker-is-built-on-it.org.
+  - internal issue record.
   Neither earlier issue asks for PSP, Configuration.md or
   =.agents/config.toml= to change.
 
