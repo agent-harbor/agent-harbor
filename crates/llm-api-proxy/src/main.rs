@@ -584,6 +584,8 @@ fn load_admin_auth(
                 .into(),
         );
     }
+    llm_api_proxy::admin::validate_admin_listen(&auth, admin_listen)
+        .map_err(|error| error.to_string())?;
     tracing::info!(
         mode = config.mode_name(),
         admin_listen = ?admin_listen,
@@ -6575,7 +6577,7 @@ async fn run_proxy_server(
         ))
         .merge(llm_api_proxy::proxy_admin::admin_router(
             proxy.clone(),
-            admin_auth.clone(),
+            Arc::new(admin_auth.on_device_listener()),
         ));
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
@@ -6586,6 +6588,9 @@ async fn run_proxy_server(
         )
     })?;
     let addr = SocketAddr::new(bind_host, port);
+    llm_api_proxy::admin::validate_plain_main_listener(&admin_auth, &addr).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     if admin_auth.is_enabled() {

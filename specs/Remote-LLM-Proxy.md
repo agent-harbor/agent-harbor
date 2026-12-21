@@ -490,12 +490,12 @@ surface, and an admin credential never launches or carries a session:
 `--admin-auth <MODE>` (on `proxy` also the `admin` section of the proxy
 configuration, `admin: { mode: token-hashes, path: ... }`) selects the mode:
 
-| Mode                  | Meaning                                                                                                                                                                                                  |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                                     |
-| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`.                 |
-| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                                  |
-| `none`                | No authentication, on the `--admin-listen` socket only. Only when asked for by name, and only with `--admin-listen` (without it, a start failure). A warning is logged on a non-loopback admin listener. |
+| Mode                  | Meaning                                                                                                                                                                                                                   |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                                                      |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`.                                  |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                                                   |
+| `none`                | No authentication, on the `--admin-listen` socket only, which must be a loopback address. Only when asked for by name, and only with a loopback `--admin-listen` (without one, or with another address, a start failure). |
 
 The token is presented as `Authorization: Bearer <token>`, or as
 `Proxy-Authorization: Bearer <token>` on the proxy port. Two credential
@@ -517,6 +517,14 @@ token mode the routes are served on the main listener too; under `none` they
 are served on the `--admin-listen` socket only, and the main listener answers
 them `404` `admin_surface_disabled`, so an unauthenticated scrape target never
 opens the device-facing listener.
+
+The admin socket is plain HTTP, so a token mode refuses a non-loopback
+`--admin-listen` at start: the admin token is never sent in clear over a
+network. A collector on another host reaches the routes on `serve-remote`'s
+main listener (TLS) with its token. The `proxy` subcommand's own listener is
+plain HTTP, so there a token mode refuses a non-loopback `--host` at start,
+and `none` is served on its loopback `--admin-listen` only; its own port
+answers the admin routes `404` `admin_surface_disabled` under `none`.
 
 `--admin-listen` with `--admin-auth none` is the unauthenticated scrape
 target that a Prometheus server scraping plain HTTP without credentials

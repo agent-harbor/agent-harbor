@@ -473,6 +473,31 @@ impl AdminAuth {
         matches!(self.mode, Mode::Open)
     }
 
+    /// [`Self::check`] for a request that arrived on the admin socket
+    /// (`on_admin_socket`) or on the listener devices connect to. An
+    /// unauthenticated surface (`none`) exists for a local scrape of the
+    /// admin socket and is never served on the device-facing listener,
+    /// where it answers as a disabled surface.
+    pub fn check_on<'h>(
+        &self,
+        on_admin_socket: bool,
+        headers: impl IntoIterator<Item = (&'h str, &'h str)>,
+    ) -> AdminAccess {
+        if !on_admin_socket && self.is_unauthenticated() {
+            return AdminAccess::Disabled;
+        }
+        self.check(headers)
+    }
+
+    /// The surface as the listener devices connect to serves it: `none`
+    /// becomes disabled there ([`Self::check_on`]); a token mode is unchanged.
+    pub fn on_device_listener(&self) -> Self {
+        match self.mode {
+            Mode::Open => Self::disabled(),
+            _ => self.clone(),
+        }
+    }
+
     /// Whether `token` is an admin token. Session endpoints ask this before
     /// their own check and refuse an admin token
     /// ([`AdminRefusal::admin_token_on_session_endpoint`]).
@@ -588,6 +613,71 @@ pub fn warn_if_exposed(auth: &AdminAuth, listener: &str, addr: &std::net::Socket
              authentication on a non-loopback address; prefer a loopback --admin-listen or \
              token authentication"
         );
+    }
+}
+
+/// Why `--admin-listen` cannot be served with the admin authentication
+/// chosen ([`validate_admin_listen`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdminListenError {
+    /// `--admin-auth none` is served on the admin socket only, and only on
+    /// a loopback one.
+    #[error(
+        "--admin-auth none serves the admin surface on the --admin-listen socket only, and only \
+         on a loopback address: pass --admin-listen 127.0.0.1:<port> (or use a token mode)"
+    )]
+    OpenNeedsLoopbackSocket,
+    /// The admin socket is plain HTTP, which would carry the admin token in
+    /// clear to its network.
+    #[error(
+        "--admin-listen {0} is not a loopback address: the admin socket is plain HTTP and would \
+         carry the admin token in clear; use a loopback address and a local collector, or (for \
+         serve-remote, whose main listener is TLS) serve the routes on the main listener with \
+         a token mode"
+    )]
+    TokenOnPlainSocket(std::net::SocketAddr),
+    /// The `proxy` subcommand's own listener is plain HTTP too.
+    #[error(
+        "--host {0} is not a loopback address: the proxy's own listener is plain HTTP, so a \
+         token mode would carry the admin token in clear; bind a loopback --host, serve the \
+         admin surface on a loopback --admin-listen, or disable it"
+    )]
+    TokenOnPlainMainListener(std::net::SocketAddr),
+}
+
+/// Decide whether the `proxy` subcommand may serve the admin surface `auth`
+/// opens on its own listener at `addr`. That listener is plain HTTP (unlike
+/// `serve-remote`'s, which is TLS), so a token mode refuses a non-loopback
+/// address at start; `none` is never served there
+/// ([`AdminAuth::on_device_listener`]).
+pub fn validate_plain_main_listener(
+    auth: &AdminAuth,
+    addr: &std::net::SocketAddr,
+) -> Result<(), AdminListenError> {
+    if auth.is_enabled() && !auth.is_unauthenticated() && !is_loopback(addr) {
+        return Err(AdminListenError::TokenOnPlainMainListener(*addr));
+    }
+    Ok(())
+}
+
+/// Decide whether `listen` (`--admin-listen`) may serve the admin surface
+/// `auth` opens: the socket is plain HTTP, so an unauthenticated surface
+/// needs a loopback one, and a token mode refuses a non-loopback one.
+pub fn validate_admin_listen(
+    auth: &AdminAuth,
+    listen: Option<std::net::SocketAddr>,
+) -> Result<(), AdminListenError> {
+    if auth.is_unauthenticated() {
+        return match listen {
+            Some(addr) if is_loopback(&addr) => Ok(()),
+            _ => Err(AdminListenError::OpenNeedsLoopbackSocket),
+        };
+    }
+    match listen {
+        Some(addr) if auth.is_enabled() && !is_loopback(&addr) => {
+            Err(AdminListenError::TokenOnPlainSocket(addr))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -719,6 +809,95 @@ mod tests {
 
     fn headers<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Iterator<Item = (&'a str, &'a str)> {
         pairs.iter().copied()
+    }
+
+    fn socket(text: &str) -> Option<std::net::SocketAddr> {
+        Some(text.parse().expect("socket address"))
+    }
+
+    /// The admin socket is plain HTTP: an unauthenticated surface is served
+    /// on a loopback one only, and a token never crosses a non-loopback one.
+    #[test]
+    fn the_admin_socket_is_loopback_unless_the_surface_needs_no_token_and_no_socket() {
+        let open = AdminAuth::unauthenticated();
+        let tokens = AdminAuth::from_digests([("a".repeat(64), "scrape")]);
+        let disabled = AdminAuth::disabled();
+        assert_eq!(
+            validate_admin_listen(&open, socket("127.0.0.1:9100")),
+            Ok(())
+        );
+        assert_eq!(validate_admin_listen(&open, socket("[::1]:9100")), Ok(()));
+        assert_eq!(
+            validate_admin_listen(&open, None),
+            Err(AdminListenError::OpenNeedsLoopbackSocket)
+        );
+        assert_eq!(
+            validate_admin_listen(&open, socket("0.0.0.0:9100")),
+            Err(AdminListenError::OpenNeedsLoopbackSocket)
+        );
+        assert_eq!(validate_admin_listen(&tokens, None), Ok(()));
+        assert_eq!(
+            validate_admin_listen(&tokens, socket("127.0.0.1:9100")),
+            Ok(())
+        );
+        assert_eq!(
+            validate_admin_listen(&tokens, socket("10.0.0.5:9100")),
+            Err(AdminListenError::TokenOnPlainSocket(
+                "10.0.0.5:9100".parse().unwrap()
+            ))
+        );
+        assert_eq!(validate_admin_listen(&disabled, None), Ok(()));
+    }
+
+    /// Under `none` only the admin socket serves the routes; the listener
+    /// devices connect to answers them as a disabled surface.
+    /// The `proxy` subcommand's own listener is plain HTTP: a token mode
+    /// needs a loopback address there, and `none` or a disabled surface
+    /// open nothing on it.
+    #[test]
+    fn a_token_never_crosses_a_non_loopback_plain_main_listener() {
+        let tokens = AdminAuth::from_digests([("a".repeat(64), "scrape")]);
+        let loopback: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let open: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        assert_eq!(validate_plain_main_listener(&tokens, &loopback), Ok(()));
+        assert_eq!(
+            validate_plain_main_listener(&tokens, &open),
+            Err(AdminListenError::TokenOnPlainMainListener(open))
+        );
+        assert_eq!(
+            validate_plain_main_listener(&AdminAuth::unauthenticated(), &open),
+            Ok(())
+        );
+        assert_eq!(
+            validate_plain_main_listener(&AdminAuth::disabled(), &open),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_unauthenticated_surface_is_served_on_the_admin_socket_only() {
+        let open = AdminAuth::unauthenticated();
+        assert!(matches!(
+            open.check_on(true, headers(&[])),
+            AdminAccess::Granted { .. }
+        ));
+        assert!(matches!(
+            open.check_on(false, headers(&[])),
+            AdminAccess::Disabled
+        ));
+        assert!(matches!(
+            open.on_device_listener().check(headers(&[])),
+            AdminAccess::Disabled
+        ));
+        let tokens = AdminAuth::from_digests([("a".repeat(64), "scrape")]);
+        assert!(matches!(
+            tokens.check_on(false, headers(&[])),
+            AdminAccess::Missing
+        ));
+        assert!(matches!(
+            tokens.check_on(true, headers(&[])),
+            AdminAccess::Missing
+        ));
     }
 
     #[test]
