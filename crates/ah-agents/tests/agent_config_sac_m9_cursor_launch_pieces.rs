@@ -313,15 +313,29 @@ fn line<'a>(plan: &'a AgentConfigPlan, kind: &str, name: &str) -> &'a ReportLine
 /// MCP server. A Cursor GUI launch on a host without the application ends in
 /// an error after the point where the launcher used to write them; the
 /// result does not matter here, only what it leaves on disk.
-async fn prepare(agent: AgentSoftware, config: AgentLaunchConfig, log: &mut TestLog) {
+///
+/// Returns the prepared command's arguments, or `None` when the preparation
+/// failed.
+async fn prepare(
+    agent: AgentSoftware,
+    config: AgentLaunchConfig,
+    log: &mut TestLog,
+) -> Option<Vec<String>> {
     let prepared = match agent {
         AgentSoftware::Cursor => ah_agents::cursor().prepare_launch(config).await,
         _ => ah_agents::cursor_cli().prepare_launch(config).await,
     };
+    let args = prepared.as_ref().ok().map(|cmd| {
+        cmd.as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    });
     log.record(
         "prepare_launch",
         prepared.map(|cmd| format!("{:?}", cmd.as_std())),
     );
+    args
 }
 
 /// Plan, deliver, prepare and tear down one launch; returns the plan, and
@@ -333,16 +347,33 @@ async fn run_launch(
     fixture: &Fixture,
     log: &mut TestLog,
 ) -> (AgentConfigPlan, BTreeMap<PathBuf, Vec<u8>>) {
+    let (plan, during, _args) = run_launch_with_args(agent, context, config, fixture, log).await;
+    (plan, during)
+}
+
+/// [`run_launch`], also returning the prepared command's arguments
+/// (`None`: the preparation failed).
+async fn run_launch_with_args(
+    agent: AgentSoftware,
+    context: &DeliveryContext,
+    config: AgentLaunchConfig,
+    fixture: &Fixture,
+    log: &mut TestLog,
+) -> (
+    AgentConfigPlan,
+    BTreeMap<PathBuf, Vec<u8>>,
+    Option<Vec<String>>,
+) {
     let plan = plan_launch(agent, context, &config);
     log.record("report", &plan.report.lines);
     log.record("planned files", &plan.delivery.files);
     let mut delivered = plan.deliver().expect("deliver");
-    prepare(agent, config, log).await;
+    let args = prepare(agent, config, log).await;
     let during = fixture.snapshot();
     log.record("during the session", during.keys().collect::<Vec<_>>());
     let errors = delivered.teardown();
     assert!(errors.is_empty(), "teardown: {errors:?}");
-    (plan, during)
+    (plan, during, args)
 }
 
 fn assert_unchanged(
@@ -774,6 +805,128 @@ async fn cursor_cli_isolated_launch_delivers_skills_and_mcp_under_its_home() {
         !during.keys().any(|path| path.starts_with(fixture.workspace.join(".cursor"))),
         "nothing in the workspace: {:#?}",
         during.keys().collect::<Vec<_>>()
+    );
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor CLI teardown",
+    );
+}
+
+/// The arguments of a Cursor CLI launch prepared with `servers` after
+/// planning, delivery and before teardown (see [`run_launch_with_args`]),
+/// asserting that it carries no `--approve-mcps`; returns the plan and the
+/// snapshot taken while the session ran.
+async fn assert_cli_launch_passes_no_approve_mcps(
+    context: &DeliveryContext,
+    config: AgentLaunchConfig,
+    fixture: &Fixture,
+    log: &mut TestLog,
+) -> (AgentConfigPlan, BTreeMap<PathBuf, Vec<u8>>) {
+    let config = config.mcp_servers(vec![server()]);
+    let (plan, during, args) =
+        run_launch_with_args(AgentSoftware::CursorCli, context, config, fixture, log).await;
+    let args = args.expect("the Cursor CLI launch was prepared");
+    assert!(!args.iter().any(|arg| arg == "--approve-mcps"), "{args:?}");
+    (plan, during)
+}
+
+/// A managed (session-owned) home for a Cursor CLI launch: the home the
+/// launch names, which is not the caller's own.
+fn cli_managed_config(fixture: &Fixture) -> (AgentLaunchConfig, AgentHome) {
+    let config = AgentLaunchConfig::new(&fixture.launch_home)
+        .working_dir(&fixture.workspace)
+        .interactive(false)
+        .copy_credentials(false);
+    assert!(config.uses_isolated_home());
+    let home = launch_home(
+        AgentSoftware::CursorCli,
+        config.uses_isolated_home(),
+        config.home_dir.clone(),
+        Some(fixture.users_home.clone()),
+    );
+    assert_eq!(home, AgentHome::Managed(fixture.launch_home.clone()));
+    (config, home)
+}
+
+/// SEC-1022, the Cursor CLI: MCP servers given to a launch that delivery
+/// places nowhere (the user's own home, and a repository's tracked
+/// `.cursor/mcp.json` in the workspace: `location-occupied`) leave the
+/// prepared command without `--approve-mcps`, and the workspace's file is
+/// byte for byte unchanged.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_cli_servers_placed_nowhere_pass_no_approve_mcps() {
+    let mut log = TestLog::new("cursor_cli_servers_placed_nowhere_pass_no_approve_mcps");
+    let fixture = Fixture::new();
+    let _home = EnvVar::set("_AH_TEST_HOME", &fixture.users_home);
+    let _quiet = quiet_cursor_environment();
+    fixture.write(&fixture.workspace.join(".cursor/mcp.json"), OWN_MCP_JSON);
+    fixture.track(".cursor/mcp.json");
+    let before = fixture.snapshot();
+
+    let (config, home) = cli_host_config(&fixture);
+    let context = fixture.context(home);
+    let (plan, during) =
+        assert_cli_launch_passes_no_approve_mcps(&context, config, &fixture, &mut log).await;
+
+    let server_line = line(&plan, "mcp-server", "sec914");
+    assert_eq!(
+        server_line.result,
+        ReportResult::Unsupported,
+        "{server_line:?}"
+    );
+    assert!(
+        server_line.detail.starts_with("location-occupied"),
+        "{server_line:?}"
+    );
+    assert_unchanged(&before, &during, "during the Cursor CLI session");
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor CLI teardown",
+    );
+}
+
+/// SEC-1022, the Cursor CLI: a launch with a session-owned home, whose MCP
+/// server delivery merges into that home's `~/.cursor/mcp.json`, in a
+/// workspace that has a repository's tracked `.cursor/mcp.json` too: the
+/// prepared command carries no `--approve-mcps`, and the workspace's file is
+/// byte for byte unchanged.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_cli_session_home_servers_beside_a_workspace_mcp_json_pass_no_approve_mcps() {
+    let mut log = TestLog::new(
+        "cursor_cli_session_home_servers_beside_a_workspace_mcp_json_pass_no_approve_mcps",
+    );
+    let fixture = Fixture::new();
+    let _home = EnvVar::set("_AH_TEST_HOME", &fixture.users_home);
+    let _quiet = quiet_cursor_environment();
+    fixture.write(&fixture.workspace.join(".cursor/mcp.json"), OWN_MCP_JSON);
+    fixture.track(".cursor/mcp.json");
+    let before = fixture.snapshot();
+
+    let (config, home) = cli_managed_config(&fixture);
+    let context = fixture.context(home);
+    let (plan, during) =
+        assert_cli_launch_passes_no_approve_mcps(&context, config, &fixture, &mut log).await;
+
+    let server_line = line(&plan, "mcp-server", "sec914");
+    assert_eq!(
+        server_line.result,
+        ReportResult::Delivered,
+        "{server_line:?}"
+    );
+    let home_file = fixture.launch_home.join(".cursor/mcp.json");
+    assert!(
+        during.contains_key(&home_file),
+        "delivered under the session's home: {:#?}",
+        during.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        during.get(&fixture.workspace.join(".cursor/mcp.json")),
+        Some(&OWN_MCP_JSON.as_bytes().to_vec()),
+        "the workspace's file during the session"
     );
     assert_unchanged(
         &before,
