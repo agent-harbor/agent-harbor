@@ -4503,47 +4503,47 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Journaled-Sessions.md
       sections: all (new spec; JS-AREQ1..JS-AREQ10)
       summary: A journaled session is a session whose memory is its persisted records (watched resources and journals) declared by a records configuration. Its base context is the seed (strategy prompt, resources in full, each journal's tail) plus delta notifications in commit order; it resets at reset.threshold-tokens. Every input is answered by its own fork; conversations use the turn router. A session becomes one by configuration, by ah session new --records, or by calling ah agent journaled enter (launched for it with ah session new --journaled). Its handle names the journaled session; forks and non-main conversations are child sessions. Users reach it through the WebUI, ACP, ah session prompt/attach and ah manager ask --agent. The Manager's settings map onto a records configuration. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/Manager-Agent.md
       sections: FM-AREQ23 (delta notifications paragraph); The conversation model is a context-management strategy (What the strategy is); The Manager's Three-Part Context (lead paragraph); The seed (parts 4 and 7; how the journal is read); The seed script (steps 3 and 4)
       summary: The strategy is the journaled session, specified in Journaled-Sessions.md; the Manager is a journaled session whose records are its three file groups. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/Voice-Apps.md
       sections: Operating modes (journal); Packaging as Extensions (example)
       summary: A journal-mode app is a journaled session; its records key names its records configuration and its id is the session's handle. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/Persistent-Agents.md
       sections: Two Ways to Hold Context
       summary: The Three-Group Rolling kind becomes the Journaled kind, with the Manager, journal-mode voice apps and ad-hoc journaled sessions as instances. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/ACP.md
       sections: The Manager's conversations as ACP sessions (opening paragraph)
       summary: The ACP host offers every journaled session the caller can see, ad-hoc ones included, as an agent named by its handle. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/CLI/session.md
       sections: Planned Changes: Session Names, Descriptions, and Questions
       summary: ah session new gains --journaled and --records; ah session prompt to a journaled session goes through its turn router, and --inline and --btw are refused there. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/Session-Handles.md
       sections: SH-AREQ1
       summary: A journaled session's handle names the journaled session; its answering forks are child sessions, so concurrent forks never contend for the handle. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/Glossary.md
       sections: Journaled Session
       summary: The term, pointing to Journaled-Sessions.md and to handles as the alias. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
     - spec: specs/External-Conversation-Routing.md
       sections: Conversation dispatch
       summary: A channel binding's target may be a journaled session's handle; its dispatch then delivers a turn to the turn router through the session prompt route, keeping the dispatch's durable row, ordering, drafts and receipts. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
-      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48
       approval: pending
 
 *** Implementation Notes
