@@ -418,6 +418,7 @@ import {
   readVoiceRings,
   readVoiceSurfaces,
   voiceRingResponseRequest,
+  VoiceCallVerdictRewritten,
   type VoiceCallVerdict,
   type VoiceCallVerdictAction,
   type VoiceInboxModeStart,
@@ -5334,20 +5335,31 @@ export class ApiClient {
    * specs/WebUI-PRD.md WCALL-AREQ5). Resolves to the verdict as the hub now
    * keeps it; the same answer again is a no-op there. A verdict already
    * decided the other way (`409`) or unknown (`404`) rejects.
+   *
+   * @param revision - For a confirm: the revision of the text the user was
+   * shown. When the engine has rewritten it since, the hub refuses and this
+   * rejects with {@link VoiceCallVerdictRewritten}, carrying the verdict as
+   * it is now.
    */
   async answerVoiceCallVerdict(
     callId: string,
     n: number,
     action: VoiceCallVerdictAction,
     text?: string,
+    revision?: number,
   ): Promise<VoiceCallVerdict> {
-    const body = await this.request<unknown>(
-      `/voice/calls/${encodeURIComponent(callId)}/verdicts/${n}`,
-      {
-        method: 'POST',
-        body: JSON.stringify(text === undefined ? { action } : { action, text }),
-      },
-    );
+    const request: Record<string, unknown> = { action };
+    if (text !== undefined) request['text'] = text;
+    if (revision !== undefined) request['revision'] = revision;
+    let body: unknown;
+    try {
+      body = await this.request<unknown>(
+        `/voice/calls/${encodeURIComponent(callId)}/verdicts/${n}`,
+        { method: 'POST', body: JSON.stringify(request) },
+      );
+    } catch (error) {
+      throw rewrittenVerdict(error) ?? error;
+    }
     const verdict = readVoiceCallVerdict(
       typeof body === 'object' && body !== null
         ? (body as Record<string, unknown>)['verdict']
@@ -7703,4 +7715,23 @@ function countLengthPrefixedFrames(buffer: Uint8Array): number | undefined {
  */
 export function createApiClient(optionsOrUrl: ApiClientOptions | string): ApiClient {
   return new ApiClient(optionsOrUrl);
+}
+
+/**
+ * The verdict a `409` to a verdict's confirm carries when the engine rewrote
+ * it after it was shown, as {@link VoiceCallVerdictRewritten}; `undefined`
+ * for every other failure (a `409` for a verdict already decided carries no
+ * verdict).
+ */
+function rewrittenVerdict(error: unknown): VoiceCallVerdictRewritten | undefined {
+  if (!(error instanceof ApiClientError) || error.status !== 409) return undefined;
+  const body: unknown = error.apiError;
+  if (typeof body !== 'object' || body === null) return undefined;
+  const verdict = readVoiceCallVerdict((body as Record<string, unknown>)['verdict']);
+  if (!verdict) return undefined;
+  const reason = (body as Record<string, unknown>)['error'];
+  return new VoiceCallVerdictRewritten(
+    typeof reason === 'string' ? reason : 'the verdict was rewritten after it was shown',
+    verdict,
+  );
 }

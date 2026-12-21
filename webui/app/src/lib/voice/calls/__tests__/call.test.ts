@@ -237,6 +237,32 @@ describe('createCallVM', () => {
     dispose();
   });
 
+  it('vcp_1f_a_confirm_names_the_revision_the_user_was_shown', async () => {
+    expect(
+      parseCallEvent('verdict', '{"n":1,"state":"to_confirm","text":"Hold.","revision":2}'),
+    ).toEqual({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.', revision: 2 });
+    const { call, vm, dispose } = vmOver({ events: [] });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.', revision: 2 });
+    await vm.answerVerdict(1, 'confirm');
+    expect(call.log).toContain('verdict call-1 1 confirm@2');
+    dispose();
+  });
+
+  it('vcp_1f_a_rewritten_verdict_is_shown_again_to_confirm_as_it_is_now', async () => {
+    const { call, vm, dispose } = vmOver({
+      events: [],
+      verdictRewrittenTo: { n: 1, state: 'to_confirm', text: 'Revised.', revision: 2 },
+    });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.', revision: 1 });
+    await vm.answerVerdict(1, 'confirm');
+    expect(call.log).toContain('verdict call-1 1 confirm@1');
+    expect(vm.verdicts()).toEqual([{ n: 1, state: 'to_confirm', text: 'Revised.', revision: 2 }]);
+    expect(vm.verdictError()).toBe(
+      'The verdict changed after you read it. Read it again, then confirm.',
+    );
+    dispose();
+  });
+
   it('a refused answer leaves the verdict as it was, and says why', async () => {
     const { call, vm, dispose } = vmOver({ events: [], verdictAnswerFails: true });
     call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.' });

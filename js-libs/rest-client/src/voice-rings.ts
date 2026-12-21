@@ -338,6 +338,12 @@ export interface VoiceCallVerdict {
   confidence?: string | undefined;
   /** The turns the confidence cites, ascending. */
   confidenceTurns?: number[] | undefined;
+  /**
+   * Its text's revision: 1 when written, one more each time the engine
+   * rewrites it before it is decided. A confirm names the revision the user
+   * was shown, so the hub refuses one of a text since rewritten.
+   */
+  revision?: number | undefined;
 }
 
 const CONFIDENCE_LEVELS = ['high', 'medium', 'low'];
@@ -373,5 +379,24 @@ export function readVoiceCallVerdict(value: unknown): VoiceCallVerdict | null {
     verdict.confidence = confidence.level;
     if (confidence.turns.length > 0) verdict.confidenceTurns = confidence.turns;
   }
+  const revision = value['revision'];
+  if (typeof revision === 'number' && Number.isInteger(revision)) verdict.revision = revision;
   return verdict;
+}
+
+/**
+ * The hub's `409` to a confirm that named a revision the engine has since
+ * rewritten (`POST /api/v1/voice/calls/{callId}/verdicts/{n}`): nothing was
+ * confirmed, and `verdict` is the verdict as it is now, to show the user so
+ * they confirm what it says.
+ */
+export class VoiceCallVerdictRewritten extends Error {
+  override readonly name = 'VoiceCallVerdictRewritten';
+
+  constructor(
+    message: string,
+    public readonly verdict: VoiceCallVerdict,
+  ) {
+    super(message);
+  }
 }

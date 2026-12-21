@@ -20,20 +20,34 @@
 
 import { createSignal, onCleanup, type Accessor } from 'solid-js';
 
-import type { VoiceCallRecord } from '@agent-harbor/rest-client';
+import { VoiceCallVerdictRewritten, type VoiceCallRecord } from '@agent-harbor/rest-client';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { ShellCalls } from '../../components/calls/shell-calls';
-import type { CallVerdictAction, CallVM } from '../../lib/voice/calls/call';
+import {
+  verdictRewrittenText,
+  type CallVerdictAction,
+  type CallVM,
+} from '../../lib/voice/calls/call';
 import { stillRinging, type LaterChoice, type ShownRing } from '../../lib/voice/calls/rings';
 
 export interface CallPageServices {
   /** The shell's calls; `undefined` outside a shell with calls. */
   shell: ShellCalls | undefined;
   records: { list(): Promise<VoiceCallRecord[]> };
-  /** Answers verdict `n` of call `callId` (API.md `POST /voice/calls/{callId}/verdicts/{n}`). */
+  /**
+   * Answers verdict `n` of call `callId` (API.md `POST /voice/calls/{callId}/verdicts/{n}`);
+   * a confirm names the `revision` of the text shown, and rejects with
+   * `VoiceCallVerdictRewritten` when the engine rewrote it since.
+   */
   verdicts: {
-    answer(callId: string, n: number, action: CallVerdictAction, text?: string): Promise<void>;
+    answer(
+      callId: string,
+      n: number,
+      action: CallVerdictAction,
+      text?: string,
+      revision?: number,
+    ): Promise<void>;
   };
   /** How often a call that is not over is read again, in ms. */
   pollMs: number;
@@ -93,17 +107,32 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
 
   const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
   const [verdictError, setVerdictError] = createSignal<string | undefined>();
-  /** Answers the record's verdict `n`, then reads the record again for its new state. */
+  /**
+   * Answers the record's verdict `n`, then reads the record again for its new
+   * state. A confirm names the revision the record shows; when the engine
+   * rewrote the verdict since, the record is read again so the page shows it
+   * as it is now, to be confirmed again.
+   */
   const answerVerdict = async (n: number, action: CallVerdictAction, text?: string) => {
-    const callId = record()?.callId;
+    const current = record();
+    const callId = current?.callId;
     if (!callId || verdictBusy() !== undefined) return;
+    const shown =
+      action === 'confirm'
+        ? current.verdicts.find(verdict => verdict.n === n)?.revision
+        : undefined;
     setVerdictBusy(n);
     setVerdictError(undefined);
     try {
-      await services.verdicts.answer(callId, n, action, text);
+      await services.verdicts.answer(callId, n, action, text, shown);
       await read();
     } catch (error) {
-      setVerdictError(error instanceof Error ? error.message : String(error));
+      if (error instanceof VoiceCallVerdictRewritten) {
+        await read();
+        setVerdictError(verdictRewrittenText());
+      } else {
+        setVerdictError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       setVerdictBusy(undefined);
     }

@@ -33,13 +33,15 @@
 //!
 //! The briefs and the active calls live in memory, as the hub's answered
 //! calls do: a restarted hub has no call to continue, and a brief is written
-//! again when an item comes up in a later run.
+//! again when an item comes up in a later run. A decision that reaches no
+//! Manager (a relay that failed, or a decision the user delegated, which is
+//! never relayed) is kept as an [`UnrelayedDecision`] under the hub's state
+//! directory ([`records_dir`]); nothing retries it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ah_areq_ledger::journal;
 use ah_manager_agent::decision::{ManagerLlm, ManagerSituation};
 use ah_rest_api_contract::InboxItem;
 use chrono::{DateTime, Utc};
@@ -216,19 +218,35 @@ fn confirmed_decision(verdict: &crate::voice_engine::CallVerdict) -> Option<(u64
 
 impl InboxModes {
     /// The call has ended: each confirmed verdict not yet relayed is
-    /// returned, marked relayed.
+    /// returned, marked relayed. A second end of the same call (a replayed
+    /// `done`) returns only what was confirmed since.
+    ///
+    /// The verdicts are read under the `calls` lock, after the call is marked
+    /// over. A confirm that lands before the read is read here; one that lands
+    /// after it finds the call over and relays itself ([`Self::confirmed`]).
+    /// Read before the lock, a confirm landing between the read and the lock
+    /// would be held for an end that had already read past it, and never
+    /// relayed. (The lock order calls → verdicts is safe: nothing holds the
+    /// verdicts while it takes `calls`.)
     fn end(&self, call: &EngineCall) -> Vec<VerdictToRelay> {
+        #[cfg(test)]
+        end_gap::run(self);
+        let mut calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = calls.get_mut(&call.call_id) else {
+            return Vec::new();
+        };
+        entry.over = true;
         let verdicts = call.verdicts();
-        self.end_with(
+        Self::take_all(
+            entry,
             &call.call_id,
             verdicts.iter().filter_map(confirmed_decision),
         )
     }
 
-    /// The call `call_id` has ended with these confirmed `decisions` (the
-    /// verdict's number and text): each one not yet relayed is returned,
-    /// marked relayed. A second end of the same call (a replayed `done`)
-    /// returns only what was confirmed since.
+    /// [`Self::end`], with the confirmed `decisions` (the verdict's number and
+    /// text) given rather than read from a call.
+    #[cfg(test)]
     fn end_with<'a>(
         &self,
         call_id: &str,
@@ -239,9 +257,46 @@ impl InboxModes {
             return Vec::new();
         };
         entry.over = true;
+        Self::take_all(entry, call_id, decisions)
+    }
+
+    /// Each of `decisions` not yet relayed, marked relayed.
+    fn take_all<'a>(
+        entry: &mut ModeCall,
+        call_id: &str,
+        decisions: impl IntoIterator<Item = (u64, &'a str)>,
+    ) -> Vec<VerdictToRelay> {
         decisions
             .into_iter()
             .filter_map(|(n, decision)| Self::take(entry, call_id, n, decision))
+            .collect()
+    }
+
+    /// The decisions of the ended `call` the user delegated, which are never
+    /// relayed: each as the record [`record_delegated`] keeps.
+    fn delegated(&self, call: &EngineCall, at: DateTime<Utc>) -> Vec<UnrelayedDecision> {
+        use crate::voice_engine::VerdictState;
+        let calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = calls.get(&call.call_id) else {
+            return Vec::new();
+        };
+        call.verdicts()
+            .into_iter()
+            .filter(|verdict| verdict.state == VerdictState::Delegated)
+            .filter_map(|verdict| {
+                let index = usize::try_from(verdict.n.checked_sub(1)?).ok()?;
+                let item = entry.items.get(index)?;
+                Some(UnrelayedDecision {
+                    call_id: call.call_id.clone(),
+                    n: verdict.n,
+                    item_id: item.item_id.clone(),
+                    session_id: item.session_id.clone(),
+                    question: item.question.clone(),
+                    decision: verdict.text.clone()?,
+                    reason: DELEGATED.to_string(),
+                    at,
+                })
+            })
             .collect()
     }
 
@@ -262,6 +317,53 @@ impl InboxModes {
             question: item.question.clone(),
             decision: decision.to_string(),
         })
+    }
+}
+
+/// A unit test's hook into [`InboxModes::end`], run once at the moment just
+/// before it takes the `calls` lock: a confirm made there races the end.
+#[cfg(test)]
+mod end_gap {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn Fn(&super::InboxModes)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set(hook: impl Fn(&super::InboxModes) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run(modes: &super::InboxModes) {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(modes);
+        }
+    }
+}
+
+impl InboxModes {
+    /// Verdict `verdict` of the call `call_id` was just confirmed. `None`
+    /// when it is not an inbox voice mode call; otherwise the relay to raise
+    /// now and the tenant whose Manager takes it, if any: nothing while the
+    /// mode is on (it goes at the end), and at once once it has ended.
+    fn confirmed(
+        &self,
+        call_id: &str,
+        verdict: &crate::voice_engine::CallVerdict,
+    ) -> Option<Option<(String, VerdictToRelay)>> {
+        let mut calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = calls.get_mut(call_id)?;
+        if !entry.over {
+            // Nothing is relayed while the mode is on: it goes at the end.
+            return Some(None);
+        }
+        Some(
+            confirmed_decision(verdict)
+                .and_then(|(n, decision)| Self::take(entry, call_id, n, decision))
+                .map(|event| (entry.tenant.clone(), event)),
+        )
     }
 }
 
@@ -615,9 +717,20 @@ fn follow(state: &AppState, tenant: &str, call: &Arc<EngineCall>) {
                 }
             }
             if frame.event == "done" {
-                // The call has ended: its decided verdicts go to the Manager now.
-                for event in state.voice_rings.inbox_modes.end(&call) {
+                // The call has ended: its confirmed verdicts go to the Manager
+                // now, and its delegated ones are kept, off the runtime.
+                let modes = &state.voice_rings.inbox_modes;
+                for event in modes.end(&call) {
                     raise_relay(&state, &tenant, event);
+                }
+                let delegated = modes.delegated(&call, Utc::now());
+                if !delegated.is_empty() {
+                    let dir = records_dir(&state.config);
+                    tokio::task::spawn_blocking(move || {
+                        for record in &delegated {
+                            record_delegated(dir.as_deref(), record);
+                        }
+                    });
                 }
                 return true;
             }
@@ -653,21 +766,10 @@ pub fn verdict_confirmed(
     call: &EngineCall,
     verdict: &crate::voice_engine::CallVerdict,
 ) -> bool {
-    let modes = &state.voice_rings.inbox_modes;
-    let event = {
-        let mut calls = modes.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = calls.get_mut(&call.call_id) else {
-            return false;
-        };
-        if !entry.over {
-            // Nothing is relayed while the mode is on: it goes at the end.
-            return true;
-        }
-        confirmed_decision(verdict)
-            .and_then(|(n, decision)| InboxModes::take(entry, &call.call_id, n, decision))
-            .map(|e| (entry.tenant.clone(), e))
+    let Some(relay) = state.voice_rings.inbox_modes.confirmed(&call.call_id, verdict) else {
+        return false;
     };
-    if let Some((tenant, event)) = event {
+    if let Some((tenant, event)) = relay {
         raise_relay(state, &tenant, event);
     }
     true
@@ -731,16 +833,105 @@ pub async fn deliver_relay(
         .map_err(|error| RelayFailure::Manager(error.to_string()))
 }
 
-/// A confirmed decision did not reach the Manager: it is logged, and a
-/// Manager Journal entry under `journal_root` (when one is known) records it,
-/// so it is not dropped silently. It stays in the call's record. Delivery is
-/// in memory and at most once, so nothing retries it. Returns the entry's
+/// A decision the hub keeps because it reached no Manager: one the user
+/// confirmed whose relay failed, or one the user delegated on the call, which
+/// is never relayed. Written by [`record_unrelayed`] and
+/// [`record_delegated`] under [`records_dir`], so the decision is not lost
+/// silently. Delivery itself is in memory and at most once: nothing retries
+/// it, and a restarted hub has nothing to relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnrelayedDecision {
+    pub call_id: String,
+    /// The item's number in the call, 1-based (the verdict's `n`).
+    pub n: u64,
+    pub item_id: String,
+    /// The session still waiting for the answer, if the item has one.
+    pub session_id: Option<String>,
+    pub question: Option<String>,
+    /// The decision's text, as the user confirmed it or the engine recorded it.
+    pub decision: String,
+    /// Why it was not relayed: [`DELEGATED`], or why the relay failed.
+    pub reason: String,
+    pub at: DateTime<Utc>,
+}
+
+/// The reason a delegated decision is kept rather than relayed.
+pub const DELEGATED: &str = "delegated";
+
+impl UnrelayedDecision {
+    fn of(event: &VerdictToRelay, reason: String, at: DateTime<Utc>) -> Self {
+        Self {
+            call_id: event.call_id.clone(),
+            n: event.n,
+            item_id: event.item_id.clone(),
+            session_id: event.session_id.clone(),
+            question: event.question.clone(),
+            decision: event.decision.clone(),
+            reason,
+            at,
+        }
+    }
+}
+
+/// Where the hub keeps the decisions that reached no Manager: `voice-inbox/`
+/// under the server's state directory
+/// ([`crate::repository_fetcher::state_dir`], beside its database), never a
+/// repository checkout. `None` when the server has none: such a decision is
+/// then only logged.
+pub fn records_dir(config: &crate::config::ServerConfig) -> Option<PathBuf> {
+    crate::repository_fetcher::state_dir(config).map(|dir| dir.join("voice-inbox"))
+}
+
+/// Writes `record` as `<dir>/unrelayed/<callId>-<n>.json`, through a temporary
+/// file renamed into place, so a reader never sees half a record; writing the
+/// same decision again replaces it. Blocking: run it off the async runtime.
+fn write_record(dir: &Path, record: &UnrelayedDecision) -> std::io::Result<PathBuf> {
+    let dir = dir.join("unrelayed");
+    std::fs::create_dir_all(&dir)?;
+    // The call id is the hub's own UUID; anything else is kept to a file name.
+    let call: String = record
+        .call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = format!("{call}-{}.json", record.n);
+    let body = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    let partial = dir.join(format!(".{name}.partial"));
+    std::fs::write(&partial, body)?;
+    let path = dir.join(name);
+    std::fs::rename(&partial, &path)?;
+    Ok(path)
+}
+
+/// Writes `record` under `dir` (when there is one), and says so in the log
+/// either way. Returns the record's path, when one was written.
+fn keep_record(dir: Option<&Path>, record: &UnrelayedDecision) -> Option<PathBuf> {
+    let dir = dir?;
+    match write_record(dir, record) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            tracing::warn!(%error, call = %record.call_id, n = record.n, "an inbox decision that reached no Manager could not be recorded");
+            None
+        }
+    }
+}
+
+/// A confirmed decision did not reach the Manager: it is logged, and kept as
+/// an [`UnrelayedDecision`] under `dir` ([`records_dir`]) when the hub has
+/// one. It also stays in the call's record. Blocking. Returns the record's
 /// path, when one was written.
 pub fn record_unrelayed(
-    journal_root: Option<&Path>,
+    dir: Option<&Path>,
     event: &VerdictToRelay,
     failure: &RelayFailure,
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
 ) -> Option<PathBuf> {
     tracing::warn!(
         event = RELAY_EVENT,
@@ -750,45 +941,21 @@ pub fn record_unrelayed(
         %failure,
         "an inbox decision was not relayed; it stays in the call's record"
     );
-    let root = journal_root?;
-    let one_line = |text: &str| text.replace(['\n', '\r'], " ");
-    let entry = journal::Entry {
-        title: format!("Inbox decision not relayed: {}", one_line(&event.item_id)),
-        scope: "fleet".to_string(),
-        campaign: None,
-        repos: Vec::new(),
-        // Refs may hold no comma (the journal schema).
-        refs: [
-            format!("inbox-item:{}", event.item_id),
-            format!("voice-call:{}", event.call_id),
-        ]
-        .into_iter()
-        .map(|r| r.replace(',', "_"))
-        .collect(),
-        body: vec![
-            format!(
-                "The decision confirmed in inbox call {} for item {} (n {}) did not reach the Manager: {}.",
-                event.call_id,
-                event.item_id,
-                event.n,
-                one_line(&failure.to_string())
-            ),
-            format!("Decision: {}", one_line(&event.decision)),
-            format!(
-                "It stays in the call's record (GET /api/v1/voice/calls/{}/verdicts); session {} still waits for it.",
-                event.call_id,
-                event.session_id.as_deref().unwrap_or("none")
-            ),
-        ],
-    };
-    let slug = format!("inbox-decision-not-relayed-{}-{}", event.call_id, event.n);
-    match journal::append_entry(root, &entry, &slug, now) {
-        Ok(path) => Some(path),
-        Err(error) => {
-            tracing::warn!(%error, item = %event.item_id, "the unrelayed inbox decision could not be journaled");
-            None
-        }
-    }
+    keep_record(dir, &UnrelayedDecision::of(event, failure.to_string(), now))
+}
+
+/// A decision the user delegated on the call is never relayed (the read-back's
+/// Undo window does not exist yet): it is logged and kept under `dir`, so it
+/// does not go nowhere unseen. Blocking. Returns the record's path, when one
+/// was written.
+pub fn record_delegated(dir: Option<&Path>, record: &UnrelayedDecision) -> Option<PathBuf> {
+    tracing::info!(
+        call = %record.call_id,
+        item = %record.item_id,
+        n = record.n,
+        "a delegated inbox decision is not relayed; it is kept with the call's record"
+    );
+    keep_record(dir, record)
 }
 
 /// Raises `inbox_verdict_confirmed`: the Manager relays the decision to the
@@ -801,7 +968,7 @@ fn raise_relay(state: &AppState, tenant: &str, event: VerdictToRelay) {
     let tenant = tenant.to_string();
     tokio::spawn(async move {
         let spawn = state.config.manager_spawn.as_ref();
-        let journal_root = spawn.map(|spawn| spawn.seed.root.clone());
+        let dir = records_dir(&state.config);
         let outcome = async {
             crate::manager_fresh_spawn::ensure_installed(&state, &tenant).await;
             let setup = crate::manager_fresh_spawn::slot_for(&state, &tenant)
@@ -820,12 +987,15 @@ fn raise_relay(state: &AppState, tenant: &str, event: VerdictToRelay) {
                 tracing::info!(item = %event.item_id, "the Manager took an inbox decision to relay")
             }
             Err(failure) => {
-                record_unrelayed(
-                    journal_root.as_deref(),
-                    &event,
-                    &failure,
-                    chrono::Utc::now(),
-                );
+                // A blocking write, off the runtime.
+                let now = Utc::now();
+                let recorded = tokio::task::spawn_blocking(move || {
+                    record_unrelayed(dir.as_deref(), &event, &failure, now)
+                })
+                .await;
+                if let Err(error) = recorded {
+                    tracing::warn!(%error, "the unrelayed inbox decision's record did not finish");
+                }
             }
         }
     });
@@ -1006,6 +1176,50 @@ mod tests {
         assert!(modes.end_with("c2", [(1, "Yes")]).is_empty());
     }
 
+    /// A confirm that lands while the real `end` runs, at the moment just
+    /// before it takes the `calls` lock, is relayed exactly once: by the end,
+    /// which reads the verdicts under that lock, or by the confirm, which
+    /// finds the call over. Neither may leave it for the other.
+    #[test]
+    fn a_confirm_racing_the_real_end_is_relayed_once() {
+        use crate::voice_engine::{CallVerdict, EngineCall, VerdictState};
+        let modes = modes_with_call("c1");
+        let call = EngineCall::for_test(
+            "c1",
+            vec![CallVerdict::for_test(
+                1,
+                VerdictState::ToConfirm,
+                "Decision 1",
+            )],
+        );
+        let by_confirm = Arc::new(Mutex::new(Vec::new()));
+        {
+            let call = Arc::clone(&call);
+            let by_confirm = Arc::clone(&by_confirm);
+            end_gap::set(move |modes| {
+                // The user confirms verdict 1, and the hub hands the confirm
+                // to this module, as `verdict_confirmed` does.
+                call.set_verdict_state_for_test(1, VerdictState::Confirmed);
+                let verdict = call.verdicts().remove(0);
+                let relay = modes.confirmed("c1", &verdict).expect("an inbox call");
+                by_confirm.lock().unwrap().extend(relay.map(|(_, event)| event));
+            });
+        }
+        let by_end = modes.end(&call);
+        let by_confirm = by_confirm.lock().unwrap().clone();
+        let relayed: Vec<&VerdictToRelay> = by_end.iter().chain(by_confirm.iter()).collect();
+        assert_eq!(
+            relayed.len(),
+            1,
+            "relayed by the end {by_end:?} and by the confirm {by_confirm:?}"
+        );
+        assert_eq!(relayed[0].item_id, "a");
+        assert_eq!(relayed[0].decision, "Decision 1");
+        // A confirm after the end finds it relayed.
+        let verdict = call.verdicts().remove(0);
+        assert_eq!(modes.confirmed("c1", &verdict), Some(None));
+    }
+
     #[test]
     fn a_verdict_naming_no_item_is_not_relayed() {
         let modes = modes_with_call("c1");
@@ -1013,8 +1227,13 @@ mod tests {
         assert!(modes.end_with("unknown", [(1, "x")]).is_empty());
     }
 
+    /// The record a decision that reached no Manager is kept as, read back.
+    fn read_record(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).expect("a JSON record")
+    }
+
     #[tokio::test]
-    async fn a_relay_the_manager_fails_is_logged_and_journaled() {
+    async fn a_relay_the_manager_fails_is_recorded_under_the_state_dir() {
         let dir = tempfile::tempdir().unwrap();
         let event = relay_event(Some("Ship it?"));
         // The scripted Manager has no answer for the relay: it fails.
@@ -1023,22 +1242,31 @@ mod tests {
             .await
             .expect_err("the Manager fails");
         assert!(matches!(failure, RelayFailure::Manager(_)), "{failure:?}");
-        let path = record_unrelayed(Some(dir.path()), &event, &failure, Utc::now())
-            .expect("a journal entry");
-        let entry = std::fs::read_to_string(&path).unwrap();
-        for expected in [
-            "s1@5",
-            "c1",
-            "Ship it on Monday.",
-            "did not reach the Manager",
-            "session s1",
-        ] {
-            assert!(entry.contains(expected), "{expected:?} in {entry}");
-        }
+        let at = Utc::now();
+        let path = record_unrelayed(Some(dir.path()), &event, &failure, at).expect("a record");
+        assert_eq!(path, dir.path().join("unrelayed").join("c1-1.json"));
+        let record = read_record(&path);
+        assert_eq!(record["callId"], "c1");
+        assert_eq!(record["n"], 1);
+        assert_eq!(record["itemId"], "s1@5");
+        assert_eq!(record["sessionId"], "s1");
+        assert_eq!(record["question"], "Ship it?");
+        assert_eq!(record["decision"], "Ship it on Monday.");
+        assert!(
+            record["reason"].as_str().is_some_and(|r| r.contains("could not take it")),
+            "{record}"
+        );
+        assert_eq!(record["at"], serde_json::to_value(at).unwrap());
+        // Nothing is left half-written beside it.
+        let names: Vec<_> = std::fs::read_dir(dir.path().join("unrelayed"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["c1-1.json"]);
     }
 
     #[test]
-    fn a_relay_with_no_manager_is_journaled_and_no_root_journals_nothing() {
+    fn a_relay_with_no_manager_is_recorded_and_no_state_dir_records_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let event = relay_event(None);
         let path = record_unrelayed(
@@ -1047,9 +1275,13 @@ mod tests {
             &RelayFailure::NoManager,
             Utc::now(),
         )
-        .expect("a journal entry");
-        let entry = std::fs::read_to_string(path).unwrap();
-        assert!(entry.contains("no Manager runs for this tenant"), "{entry}");
+        .expect("a record");
+        let record = read_record(&path);
+        assert_eq!(
+            record["reason"], "no Manager runs for this tenant",
+            "{record}"
+        );
+        assert!(record["question"].is_null(), "{record}");
         assert!(record_unrelayed(None, &event, &RelayFailure::NoManager, Utc::now()).is_none());
     }
 

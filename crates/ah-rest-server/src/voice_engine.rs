@@ -137,6 +137,11 @@ pub struct CallVerdict {
     /// The assistant's confidence, when the verdict names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confidence: Option<VerdictConfidence>,
+    /// Which writing of the verdict this is: 1 for the engine's first, one
+    /// more for each rewrite before the user answers it. A confirm may name
+    /// the revision the user was shown, and is refused once the engine has
+    /// rewritten it since ([`EngineCall::answer_verdict`]).
+    pub revision: u64,
     /// The engine's own number for it (`null` for a call's one verdict), which
     /// its `verdict_answer` must carry.
     #[serde(skip)]
@@ -156,12 +161,15 @@ pub enum VerdictAction {
 }
 
 /// Why a verdict's answer was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum VerdictAnswerError {
     /// The call has no verdict with that number (yet).
     NotFound,
     /// The verdict is already decided the other way, or failed.
     Conflict(VerdictState),
+    /// The confirm named a revision the engine has since rewritten: the
+    /// verdict as it is now, for the user to confirm or not.
+    Stale(Box<CallVerdict>),
 }
 
 /// An answered call, bound to its engine connection.
@@ -350,7 +358,7 @@ impl EngineCall {
         let text = value.get("text").and_then(Value::as_str).map(str::to_owned);
         let written = written && text.is_some();
         let delegated = value.get("delegated").and_then(Value::as_bool) == Some(true);
-        let verdict = CallVerdict {
+        let mut verdict = CallVerdict {
             n,
             state: match (written, delegated) {
                 (true, true) => VerdictState::Delegated,
@@ -367,6 +375,7 @@ impl EngineCall {
                 None
             },
             engine_n,
+            revision: 1,
         };
         let mut verdicts = self.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match verdicts.iter_mut().find(|kept| kept.n == n) {
@@ -374,21 +383,32 @@ impl EngineCall {
             // engine frame for it (a rewrite, or one marking it delegated) would
             // otherwise turn a confirmed decision back into one to confirm, or
             // replace the text the user confirmed, and change what is relayed.
+            // The rewrite is dropped, but never silently: what the engine
+            // wrote is in the warning, until the read-back's "Back" revision
+            // flow (`specs/Voice-Channel.md`) lets the user review it as a
+            // change.
             Some(kept)
                 if matches!(
                     kept.state,
                     VerdictState::Confirmed | VerdictState::Discarded
                 ) =>
             {
-                tracing::info!(
+                tracing::warn!(
                     call = %self.call_id,
                     n,
                     state = ?kept.state,
-                    "an engine verdict for an answered verdict is ignored"
+                    kept = ?kept.text,
+                    rewritten = ?verdict.text,
+                    "the engine rewrote an answered verdict; the user's answer stands and the rewrite is dropped"
                 );
                 return verdict_frame(kept);
             }
-            Some(kept) => *kept = verdict.clone(),
+            // A rewrite of a verdict the user has not answered is its next
+            // revision: a confirm of the one before it is refused.
+            Some(kept) => {
+                verdict.revision = kept.revision + 1;
+                *kept = verdict.clone();
+            }
             None => verdicts.push(verdict.clone()),
         }
         drop(verdicts);
@@ -400,14 +420,18 @@ impl EngineCall {
     /// discards verdict `n` (WCALL-AREQ5). A change reaches the call's event
     /// stream and the engine (`verdict_answer`, which keeps it in the call's
     /// record); the same answer again is a no-op, so confirming twice tells
-    /// the engine once. Discard keeps the verdict's text. Returns the verdict
-    /// and whether this answer changed it (the caller relays a verdict only
-    /// on the change to confirmed).
+    /// the engine once. Discard keeps the verdict's text. A confirm that
+    /// names the `revision` the user was shown is refused while the verdict
+    /// waits under a later one: the engine rewrote it after it was shown, and
+    /// the user has not seen what they would confirm. Returns the verdict and
+    /// whether this answer changed it (the caller relays a verdict only on the
+    /// change to confirmed).
     pub async fn answer_verdict(
         &self,
         n: u64,
         action: VerdictAction,
         text: Option<String>,
+        revision: Option<u64>,
     ) -> Result<(CallVerdict, bool), VerdictAnswerError> {
         let (verdict, changed) = {
             let mut verdicts =
@@ -416,6 +440,12 @@ impl EngineCall {
                 .iter_mut()
                 .find(|kept| kept.n == n)
                 .ok_or(VerdictAnswerError::NotFound)?;
+            // Checked under the lock `keep_verdict` rewrites under, so no
+            // rewrite lands between the check and the confirm.
+            let stale = revision.is_some_and(|shown| shown != kept.revision);
+            if action == VerdictAction::Confirm && kept.state == VerdictState::ToConfirm && stale {
+                return Err(VerdictAnswerError::Stale(Box::new(kept.clone())));
+            }
             let changed = match (kept.state, action) {
                 (VerdictState::ToConfirm, VerdictAction::Confirm) => {
                     kept.state = VerdictState::Confirmed;
@@ -455,6 +485,61 @@ impl EngineCall {
             }
         }
         Ok((verdict, changed))
+    }
+}
+
+/// Test seams: a call with no engine connection, whose verdicts a unit test
+/// sets directly, and the engine's verdict frame fed to it as the connection
+/// would.
+#[cfg(test)]
+impl EngineCall {
+    pub(crate) fn for_test(call_id: &str, verdicts: Vec<CallVerdict>) -> Arc<Self> {
+        let call = Self::new(
+            crate::voice_rings::AnsweredCall {
+                tenant: "t1".into(),
+                ring_id: call_id.into(),
+                call_id: call_id.into(),
+                surface: crate::voice_rings::Surface {
+                    id: "laptop".into(),
+                    label: "Laptop".into(),
+                },
+                title: "Inbox by voice".into(),
+                origin: None,
+            },
+            None,
+            Arc::new(OnceLock::new()),
+        );
+        *call.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = verdicts;
+        call
+    }
+
+    /// Sets verdict `n`'s state, as the user's answer would.
+    pub(crate) fn set_verdict_state_for_test(&self, n: u64, state: VerdictState) {
+        let mut verdicts = self.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(kept) = verdicts.iter_mut().find(|kept| kept.n == n) {
+            kept.state = state;
+        }
+    }
+
+    /// Feeds an engine `verdict` frame, as the connection does.
+    pub(crate) fn keep_verdict_for_test(&self, value: &Value) -> CallFrame {
+        self.keep_verdict(value)
+    }
+}
+
+#[cfg(test)]
+impl CallVerdict {
+    pub(crate) fn for_test(n: u64, state: VerdictState, text: &str) -> Self {
+        Self {
+            n,
+            state,
+            text: Some(text.to_string()),
+            error: None,
+            confidence: None,
+            engine_n: json!(n),
+            written_at: chrono::Utc::now(),
+            revision: 1,
+        }
     }
 }
 
@@ -969,6 +1054,58 @@ async fn fail_pending(engine: Weak<VoiceEngine>, control: &mut mpsc::Receiver<Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine's written verdict `n`, with `text`.
+    fn written(n: u64, text: &str) -> Value {
+        json!({ "type": "verdict", "n": n, "state": "written", "text": text })
+    }
+
+    /// An engine frame for a verdict the user answered changes nothing, and is
+    /// not dropped silently: a warning names the call, the verdict and the
+    /// text the engine wrote.
+    #[tracing_test::traced_test]
+    #[test]
+    fn an_engine_rewrite_of_an_answered_verdict_is_warned_about() {
+        let call = EngineCall::for_test(
+            "c1",
+            vec![CallVerdict::for_test(
+                1,
+                VerdictState::Confirmed,
+                "Decision 1",
+            )],
+        );
+        let frame = call.keep_verdict_for_test(&written(1, "Rewritten 1"));
+        assert_eq!(frame.data["text"], "Decision 1");
+        assert_eq!(frame.data["state"], "confirmed");
+        assert_eq!(call.verdicts()[0].text.as_deref(), Some("Decision 1"));
+        logs_assert(|lines: &[&str]| {
+            lines
+                .iter()
+                .any(|line| {
+                    line.contains("WARN")
+                        && line.contains("c1")
+                        && line.contains("Rewritten 1")
+                        && line.contains("rewrote an answered verdict")
+                })
+                .then_some(())
+                .ok_or_else(|| format!("no warning about the rewrite in {lines:?}"))
+        });
+    }
+
+    /// Each engine rewrite of a verdict the user has not answered is a new
+    /// revision of it, which a confirm must name (`answer_verdict`).
+    #[test]
+    fn a_rewrite_of_a_verdict_to_confirm_is_a_new_revision() {
+        let call = EngineCall::for_test("c1", Vec::new());
+        let first = call.keep_verdict_for_test(&written(1, "Decision 1"));
+        assert_eq!(first.data["revision"], 1, "{}", first.data);
+        let second = call.keep_verdict_for_test(&written(1, "Revised 1"));
+        assert_eq!(second.data["revision"], 2, "{}", second.data);
+        assert_eq!(second.data["text"], "Revised 1");
+        // Another verdict has its own revisions.
+        let other = call.keep_verdict_for_test(&written(2, "Decision 2"));
+        assert_eq!(other.data["revision"], 1, "{}", other.data);
+    }
 
     #[test]
     fn engine_events_are_named_as_the_call_stream_names_them() {

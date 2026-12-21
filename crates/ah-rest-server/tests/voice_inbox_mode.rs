@@ -34,6 +34,14 @@
 //! - **An answered verdict keeps its answer:** a later engine frame for it
 //!   does not turn a confirmed verdict back into one to confirm, replace its
 //!   text, or undo a discard.
+//! - **A decision that reaches no Manager is kept, never lost silently:** a
+//!   confirmed decision whose relay fails (here, a hub with no Manager) and a
+//!   delegated one, which is never relayed, are each written as a record
+//!   under the hub's state directory.
+//! - **A confirm is bound to the text the user was shown:** it names the
+//!   verdict's `revision`, and a confirm of a revision the engine has since
+//!   rewritten is refused (409) with the current verdict, so the user
+//!   confirms the new text or nothing.
 //! - **Nothing waits:** turning the mode on is refused (409).
 //!
 //! # Mocks
@@ -173,6 +181,9 @@ struct EngineScript {
     /// verdict again, as "Rewritten n": a late engine frame for a verdict the
     /// user has already answered.
     rewrite_after_answer: bool,
+    /// Right after writing an item's verdict the engine writes it again, as
+    /// "Revised n": a rewrite of a verdict the user has not answered yet.
+    rewrite_before_answer: bool,
 }
 
 impl EngineScript {
@@ -281,6 +292,16 @@ async fn scripted_engine_with(script: EngineScript) -> (SocketAddr, EngineLog) {
                                     script.verdict(current - 1),
                                     json!({ "type": "item", "n": current, "of": items, "title": "next" }),
                                 ]
+                                .into_iter()
+                                .chain(script.rewrite_before_answer.then(|| {
+                                    json!({
+                                        "type": "verdict",
+                                        "n": current - 1,
+                                        "state": "written",
+                                        "text": format!("Revised {}", current - 1),
+                                    })
+                                }))
+                                .collect()
                             } else {
                                 vec![]
                             }
@@ -308,13 +329,16 @@ async fn scripted_engine_with(script: EngineScript) -> (SocketAddr, EngineLog) {
 struct Hub {
     harness: RestHarness,
     client: reqwest::Client,
+    /// The hub's state directory: where it keeps the decisions it could not
+    /// relay. A temporary one, so no test writes into the host's own.
+    state: tempfile::TempDir,
 }
 
 impl Hub {
     /// A hub on the scripted engine at `engine`, whose Manager is `manager`
     /// (none: no Manager is configured).
     async fn start(engine: SocketAddr, manager: Option<Arc<ScriptedManagerLlm>>) -> Self {
-        let config = ServerConfig {
+        let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
             deployment_mode: DeploymentMode::SingleUser,
             acp: AcpConfig {
@@ -326,6 +350,10 @@ impl Hub {
                 .with_engine_url(format!("ws://{engine}/engine")),
             ..ServerConfig::default()
         };
+        // The hub's database is in memory, so its state directory is the
+        // materializer's (`repository_fetcher::state_dir`).
+        let state = tempfile::tempdir().expect("state dir");
+        config.execution.project_materializer_dir = Some(state.path().to_path_buf());
         if let Some(manager) = manager {
             config.manager_evaluation.install(ManagerEvaluationSetup::new(manager));
         }
@@ -334,7 +362,27 @@ impl Hub {
         Self {
             harness,
             client: reqwest::Client::new(),
+            state,
         }
+    }
+
+    /// The decisions the hub kept because they reached no Manager: each
+    /// record under `voice-inbox/unrelayed/` in its state directory.
+    fn unrelayed(&self) -> Vec<Value> {
+        let dir = self.state.path().join("voice-inbox").join("unrelayed");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut records: Vec<Value> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .map(|entry| {
+                let text = std::fs::read_to_string(entry.path()).expect("a record");
+                serde_json::from_str(&text).expect("a JSON record")
+            })
+            .collect();
+        records.sort_by_key(|record| record["n"].as_u64());
+        records
     }
 
     fn url(&self, path: &str) -> String {
@@ -435,6 +483,16 @@ impl Hub {
             self.client
                 .post(self.url(&format!("/voice/calls/{call}/verdicts/{n}")))
                 .json(&json!({ "action": action })),
+        )
+        .await
+    }
+
+    /// Confirms verdict `n` of `call` once, naming the `revision` it was shown.
+    async fn confirm_revision(&self, call: &str, n: usize, revision: u64) -> (StatusCode, Value) {
+        self.send(
+            self.client
+                .post(self.url(&format!("/voice/calls/{call}/verdicts/{n}")))
+                .json(&json!({ "action": "confirm", "revision": revision })),
         )
         .await
     }
@@ -930,6 +988,23 @@ async fn vcp_1f_a_delegated_verdict_is_never_relayed() {
         prompts.iter().all(|p| !p.contains("Decision 1") && !p.contains("Decision 3")),
         "a delegated decision is never relayed: {prompts:?}"
     );
+
+    // Each delegated decision is kept as a record, so it is not lost
+    // silently; the relayed one is not.
+    eventually("both delegated decisions are recorded", || {
+        hub.unrelayed().len() == 2
+    })
+    .await;
+    let records = hub.unrelayed();
+    log.line(format!("records: {records:?}"));
+    for (record, (n, item)) in records.iter().zip([(1, &items[0]), (3, &items[2])]) {
+        assert_eq!(record["callId"], call.as_str(), "{record}");
+        assert_eq!(record["n"], n, "{record}");
+        assert_eq!(record["itemId"], item.0.as_str(), "{record}");
+        assert_eq!(record["sessionId"], item.1.as_str(), "{record}");
+        assert_eq!(record["decision"], format!("Decision {n}"), "{record}");
+        assert_eq!(record["reason"], "delegated", "{record}");
+    }
 }
 
 /// A verdict the user answered keeps that answer: a later engine frame for
@@ -982,4 +1057,104 @@ async fn vcp_1f_a_later_engine_frame_does_not_overwrite_an_answered_verdict() {
         prompts[0]
     );
     assert!(!prompts[0].contains("Rewritten"), "{}", prompts[0]);
+}
+
+/// A decision confirmed on a hub with no Manager reaches no one: it is kept
+/// as a record under the hub's state directory, with why, so it is not lost
+/// silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_a_decision_no_manager_takes_is_recorded_in_the_state_dir() {
+    let mut log = TestLog::new("unrelayed-recorded");
+    let (engine_addr, engine) = scripted_engine().await;
+    let hub = Hub::start(engine_addr, None).await;
+    hub.waiting_item("Fix the flaky upload test").await;
+    hub.waiting_item("Rename the config key").await;
+    let items = hub.inbox_items().await;
+    let (status, body) = hub.start_mode("laptop").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let call = body["callId"].as_str().expect("callId").to_string();
+    let mut media = hub.media(&call, "laptop").await;
+    engine.wait_for_type("answer").await;
+
+    // Item 1 is done; the user confirms it, and the mode ends.
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    hub.answer_verdict(&call, 1, "confirm").await;
+    let (status, body) = hub.send(hub.client.delete(hub.url("/voice/inbox-mode"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    eventually("the unrelayed decision is recorded", || {
+        hub.unrelayed().len() == 1
+    })
+    .await;
+    let record = hub.unrelayed().remove(0);
+    log.line(format!("record: {record}"));
+    assert_eq!(record["callId"], call.as_str(), "{record}");
+    assert_eq!(record["n"], 1, "{record}");
+    assert_eq!(record["itemId"], items[0].0.as_str(), "{record}");
+    assert_eq!(record["sessionId"], items[0].1.as_str(), "{record}");
+    assert_eq!(record["decision"], "Decision 1", "{record}");
+    assert!(
+        record["reason"].as_str().is_some_and(|r| r.contains("no Manager")),
+        "{record}"
+    );
+    assert!(record["at"].is_string(), "{record}");
+}
+
+/// A confirm names the revision of the verdict the user was shown. The engine
+/// rewrote item 1's verdict after it was shown: confirming the first revision
+/// is refused with the current verdict, nothing reaches the engine, and the
+/// verdict still waits; confirming the current revision confirms its text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_a_confirm_of_a_rewritten_verdict_is_refused() {
+    let mut log = TestLog::new("stale-confirm");
+    let (engine_addr, engine) = scripted_engine_with(EngineScript {
+        rewrite_before_answer: true,
+        ..EngineScript::default()
+    })
+    .await;
+    let (hub, _items, call, mut media, _manager) = relaying_call(engine_addr, &engine).await;
+
+    // Item 1 is done: the engine writes its verdict, then rewrites it.
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (status, body) = hub
+                .send(hub.client.get(hub.url(&format!("/voice/calls/{call}/verdicts"))))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let rewritten = body["verdicts"].as_array().is_some_and(|verdicts| {
+                verdicts.iter().any(|v| v["n"] == 1 && v["text"] == "Revised 1")
+            });
+            if rewritten {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the engine rewrote verdict 1 in time");
+    let kept = hub.kept_verdict(&call, 1).await;
+    log.line(format!("kept: {kept}"));
+    assert_eq!(kept["revision"], 2, "a rewrite is a new revision: {kept}");
+
+    // The user confirms what they were shown first: refused.
+    let (status, body) = hub.confirm_revision(&call, 1, 1).await;
+    log.line(format!("stale confirm: {status} {body}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["verdict"]["revision"], 2, "{body}");
+    assert_eq!(body["verdict"]["text"], "Revised 1", "{body}");
+    assert_eq!(body["verdict"]["state"], "to_confirm", "{body}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        engine.of_type("verdict_answer").is_empty(),
+        "the engine heard nothing: {:?}",
+        engine.of_type("verdict_answer")
+    );
+    assert_eq!(hub.kept_verdict(&call, 1).await["state"], "to_confirm");
+
+    // The current revision is confirmed, with its text.
+    let (status, body) = hub.confirm_revision(&call, 1, 2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"]["state"], "confirmed", "{body}");
+    assert_eq!(body["verdict"]["text"], "Revised 1", "{body}");
 }

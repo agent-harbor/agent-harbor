@@ -19,6 +19,7 @@
 
 import { createSignal, onCleanup, type Accessor } from 'solid-js';
 
+import { VoiceCallVerdictRewritten } from '@agent-harbor/rest-client';
 import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 /** The call states of Voice-Channel.md, as the engine names them. */
@@ -88,6 +89,16 @@ export interface CallVerdict {
   confidence?: string | undefined;
   /** The turns the confidence cites (WCALL-AREQ5). */
   confidenceTurns?: number[] | undefined;
+  /** Its text's revision, which a confirm names (API.md `POST …/verdicts/{n}`). */
+  revision?: number | undefined;
+}
+
+/**
+ * Why a confirm was not taken when the engine rewrote the verdict after the
+ * user read it: the verdict now shows its new text, to read and confirm again.
+ */
+export function verdictRewrittenText(): string {
+  return format(t`The verdict changed after you read it. Read it again, then confirm.`);
 }
 
 /** The verdict event's confidence: `{level, turns}` as the hub sends it, or
@@ -258,6 +269,7 @@ export function parseCallEvent(name: string, data: string): CallEvent | null {
         error: text(body['error']),
         confidence: confidence.level,
         confidenceTurns: confidence.turns,
+        revision: num(body['revision']),
       };
     }
     case 'item': {
@@ -306,12 +318,15 @@ export interface CallServices {
   /**
    * Confirms (with the verdict's text, or `text` edited) or discards verdict
    * `n` (`POST …/verdicts/{n}`); resolves to the verdict as the hub now keeps it.
+   * A confirm names the `revision` of the text the user was shown; when the
+   * engine rewrote it since, it rejects with `VoiceCallVerdictRewritten`.
    */
   answerVerdict(
     callId: string,
     n: number,
     action: CallVerdictAction,
     text?: string,
+    revision?: number,
   ): Promise<CallVerdict>;
   /** The current time, in ms; stories and tests fix it. */
   now(): number;
@@ -478,12 +493,22 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
       if (verdictBusy() !== undefined) return;
       setVerdictBusy(n);
       setVerdictError(undefined);
+      // A confirm is of the text shown: the hub refuses it if the engine has
+      // rewritten the verdict since.
+      const shown =
+        action === 'confirm' ? verdicts().find(verdict => verdict.n === n)?.revision : undefined;
       try {
         // The hub's answer, at once; its `verdict` event says the same to
         // every other surface following the call.
-        keepVerdict(await services.answerVerdict(options.callId, n, action, text));
+        keepVerdict(await services.answerVerdict(options.callId, n, action, text, shown));
       } catch (error) {
-        setVerdictError(error instanceof Error ? error.message : String(error));
+        if (error instanceof VoiceCallVerdictRewritten) {
+          // Show the verdict as it is now, to be read and confirmed again.
+          keepVerdict(error.verdict);
+          setVerdictError(verdictRewrittenText());
+        } else {
+          setVerdictError(error instanceof Error ? error.message : String(error));
+        }
       } finally {
         setVerdictBusy(undefined);
       }

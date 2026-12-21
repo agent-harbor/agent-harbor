@@ -110,7 +110,12 @@ export function createApiAnsweredCallServices(
       };
     },
     hangUp: callId => api.hangUpVoiceCall(callId),
-    answerVerdict: (callId, n, action, text) => api.answerVoiceCallVerdict(callId, n, action, text),
+    // The revision only when the VM names one, so an answer without one is
+    // sent exactly as before revisions existed.
+    answerVerdict: (callId, n, action, text, revision) =>
+      revision === undefined
+        ? api.answerVoiceCallVerdict(callId, n, action, text)
+        : api.answerVoiceCallVerdict(callId, n, action, text, revision),
     now: () => Date.now(),
     every(ms, tick) {
       const timer = setInterval(tick, ms);

@@ -2386,7 +2386,7 @@ msgstr ""
 msgid "Receive sign-in links by email"
 msgstr ""
 
-#: webui/app/src/pages/calls/call-page-vm.ts:121
+#: webui/app/src/pages/calls/call-page-vm.ts:150
 msgctxt "noun"
 msgid "Call"
 msgstr ""

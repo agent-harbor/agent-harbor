@@ -21,6 +21,8 @@ export interface VoiceCallRecordVerdict {
   text?: string;
   /** The thinking assistant's confidence and the turns it cites, when it named one. */
   confidence?: { level: string; turns: number[] };
+  /** Its text's revision, which a confirm names (`VoiceCallVerdict.revision`). */
+  revision?: number;
 }
 
 /** One spoken turn of the call. */
@@ -92,6 +94,8 @@ function readVerdict(
       : [];
     verdict.confidence = { level: confidence['level'], turns };
   }
+  const revision = value['revision'];
+  if (typeof revision === 'number' && Number.isInteger(revision)) verdict.revision = revision;
   return verdict;
 }
 

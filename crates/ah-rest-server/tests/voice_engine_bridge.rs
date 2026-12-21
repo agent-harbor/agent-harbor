@@ -904,7 +904,7 @@ async fn a_hung_up_ring_with_its_verdict(
     let verdict = events.until("verdict").await;
     assert_eq!(
         verdict.data,
-        json!({ "n": 1, "state": "to_confirm", "text": "# Verdict\n\nHold the branch.\n" }),
+        json!({ "n": 1, "state": "to_confirm", "text": "# Verdict\n\nHold the branch.\n", "revision": 1 }),
         "the written verdict is kept to confirm, numbered 1 for a plain call"
     );
     (call, events, media)
@@ -920,7 +920,7 @@ async fn vcp_1e_a_verdict_is_kept_and_confirmed_once() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        json!({ "verdicts": [{ "n": 1, "state": "to_confirm", "text": "# Verdict\n\nHold the branch.\n" }] })
+        json!({ "verdicts": [{ "n": 1, "state": "to_confirm", "text": "# Verdict\n\nHold the branch.\n", "revision": 1 }] })
     );
 
     // Confirm: the verdict is confirmed, the engine told once, the stream updated.
@@ -1225,6 +1225,7 @@ async fn vcp_1e_a_verdict_carries_the_assistants_confidence_and_its_turns() {
         "state": "to_confirm",
         "text": "# Verdict\n\nHold the branch.\n",
         "confidence": { "level": "low", "turns": [2, 4] },
+        "revision": 1,
     });
     assert_eq!(
         verdict.data, expected,

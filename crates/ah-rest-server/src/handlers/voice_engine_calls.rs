@@ -15,8 +15,10 @@
 //! - `GET /api/v1/voice/calls/{callId}/verdicts`: the call's verdicts, each
 //!   with its number, state and text (VCP-M1e, WCALL-AREQ5).
 //! - `POST /api/v1/voice/calls/{callId}/verdicts/{n}`: `{ "action": "confirm"
-//!   | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited
-//!   verdict, and a second confirm is a no-op. A verdict confirmed now goes
+//!   | "discard", "text"?: "...", "revision"?: n }`; `confirm` with `text`
+//!   confirms the edited verdict, and a second confirm is a no-op. A confirm
+//!   naming a `revision` the engine has since rewritten is `409` with the
+//!   verdict as it is now. A verdict confirmed now goes
 //!   back to the call's origin (`specs/Voice-Channel.md` § The Prepared
 //!   Call): posted into an origin conversation as a Manager turn.
 
@@ -272,6 +274,9 @@ pub struct VerdictAnswerBody {
     action: VerdictAction,
     #[serde(default)]
     text: Option<String>,
+    /// The verdict's revision the user was shown (`CallVerdict::revision`).
+    #[serde(default)]
+    revision: Option<u64>,
 }
 
 /// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
@@ -284,7 +289,7 @@ pub async fn answer_verdict(
     let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
         return no_such_call();
     };
-    match call.answer_verdict(n, body.action, body.text).await {
+    match call.answer_verdict(n, body.action, body.text, body.revision).await {
         Ok((verdict, changed)) => {
             if changed && verdict.state == VerdictState::Confirmed {
                 relay_confirmed(&state, &call, &verdict);
@@ -299,6 +304,14 @@ pub async fn answer_verdict(
         Err(VerdictAnswerError::Conflict(verdict_state)) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "the verdict is already decided", "state": verdict_state })),
+        )
+            .into_response(),
+        Err(VerdictAnswerError::Stale(verdict)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "the verdict was rewritten after it was shown; confirm it as it is now",
+                "verdict": verdict,
+            })),
         )
             .into_response(),
     }

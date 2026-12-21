@@ -142,7 +142,7 @@ msgid "Show in TUI at this moment"
 msgstr ""
 
 #: webui/app/src/components/call/CallPanel.tsx:86
-#: webui/app/src/lib/voice/calls/call.ts:516
+#: webui/app/src/lib/voice/calls/call.ts:541
 msgid "Speaking"
 msgstr ""
 
@@ -476,7 +476,7 @@ msgid "thinking"
 msgstr ""
 
 #: webui/app/src/components/call/CallPanel.tsx:93
-#: webui/app/src/lib/voice/calls/call.ts:532
+#: webui/app/src/lib/voice/calls/call.ts:557
 msgid "You hung up."
 msgstr ""
 
@@ -576,7 +576,7 @@ msgstr ""
 msgid "Loading the exchanges"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:538
+#: webui/app/src/lib/voice/calls/call.ts:563
 msgid "The call was declined."
 msgstr ""
 
@@ -1035,7 +1035,7 @@ msgid "Compared with {$number}"
 msgstr ""
 
 #: webui/app/src/components/call/CallPanel.tsx:85
-#: webui/app/src/lib/voice/calls/call.ts:515
+#: webui/app/src/lib/voice/calls/call.ts:540
 msgid "Thinking"
 msgstr ""
 
@@ -1217,7 +1217,7 @@ msgid "Metadata only: request and response bodies were not captured for this ses
 msgstr ""
 
 #: webui/app/src/components/call/CallPanel.tsx:88
-#: webui/app/src/lib/voice/calls/call.ts:519
+#: webui/app/src/lib/voice/calls/call.ts:544
 msgid "Call ended"
 msgstr ""
 
@@ -1244,7 +1244,7 @@ msgid "Stage a call"
 msgstr ""
 
 #: webui/app/src/components/call/CallPanel.tsx:87
-#: webui/app/src/lib/voice/calls/call.ts:517
+#: webui/app/src/lib/voice/calls/call.ts:542
 msgid "Interrupted"
 msgstr ""
 
@@ -1534,7 +1534,7 @@ msgid "Filter the exchanges"
 msgstr ""
 
 #: webui/app/src/components/call/CallPanel.tsx:83
-#: webui/app/src/lib/voice/calls/call.ts:513
+#: webui/app/src/lib/voice/calls/call.ts:538
 msgid "Listening"
 msgstr ""
 
@@ -1617,7 +1617,7 @@ msgstr ""
 msgid "Uncached {$uncachedTokens} ({$uncachedShare})"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:520
+#: webui/app/src/lib/voice/calls/call.ts:545
 msgctxt "call state"
 msgid "Error"
 msgstr ""
@@ -1768,7 +1768,7 @@ msgctxt "traffic detail tab"
 msgid "Request"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:514
+#: webui/app/src/lib/voice/calls/call.ts:539
 msgid "You're speaking"
 msgstr ""
 
@@ -1790,7 +1790,7 @@ msgid "non-inference"
 msgstr ""
 
 #. reason is the server end-reason identifier
-#: webui/app/src/lib/voice/calls/call.ts:541
+#: webui/app/src/lib/voice/calls/call.ts:566
 msgid "The call ended ({$reason})."
 msgstr ""
 
@@ -1890,6 +1890,10 @@ msgstr ""
 msgid "Follow the newest exchange (f)"
 msgstr ""
 
+#: webui/app/src/lib/voice/calls/call.ts:101
+msgid "The verdict changed after you read it. Read it again, then confirm."
+msgstr ""
+
 #: webui/app/src/components/platform/ShareMeteringReadout.tsx:58
 msgid "Drivers"
 msgstr ""
@@ -1954,7 +1958,7 @@ msgstr ""
 msgid "{$secs}s"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:518
+#: webui/app/src/lib/voice/calls/call.ts:543
 msgid "Reconnecting"
 msgstr ""
 
@@ -1978,7 +1982,7 @@ msgstr ""
 msgid "Decisions (read back and confirmed)"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:534
+#: webui/app/src/lib/voice/calls/call.ts:559
 msgid "The call ended when this page closed."
 msgstr ""
 
@@ -2024,7 +2028,7 @@ msgid "To confirm"
 msgstr ""
 
 #: webui/app/src/components/call/CallPanel.tsx:81
-#: webui/app/src/lib/voice/calls/call.ts:512
+#: webui/app/src/lib/voice/calls/call.ts:537
 msgid "Connecting"
 msgstr ""
 
@@ -2303,7 +2307,7 @@ msgstr ""
 msgid "<${$least}"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:536
+#: webui/app/src/lib/voice/calls/call.ts:561
 msgid "The call could not be connected."
 msgstr ""
 
@@ -2534,7 +2538,7 @@ msgid "The ceiling caps every share minted in this tenant. Enabling \"Anyone wit
 msgstr ""
 
 #. n of total: the item’s place in the inbox voice mode call; title: the item’s title
-#: webui/app/src/lib/voice/calls/call.ts:126
+#: webui/app/src/lib/voice/calls/call.ts:137
 msgid "Item {$n} of {$of}: {$title}"
 msgstr ""
 

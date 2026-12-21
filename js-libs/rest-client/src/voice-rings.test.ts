@@ -19,6 +19,7 @@ import {
   VOICE_RING_SSE_EVENTS,
   parseVoiceRingEvent,
   readVoiceCallVerdict,
+  VoiceCallVerdictRewritten,
   type VoiceRing,
 } from './voice-rings.js';
 
@@ -261,6 +262,38 @@ describe('the answered call routes', () => {
       ApiClientError,
     );
   });
+
+  it('vcp_1f_a_confirm_names_the_revision_it_was_shown', async () => {
+    const { api, sent } = client({
+      status: 200,
+      body: { verdict: { n: 1, state: 'confirmed', text: 'Hold.\n', revision: 2 } },
+    });
+    await expect(api.answerVoiceCallVerdict('call-1', 1, 'confirm', undefined, 2)).resolves.toEqual(
+      { n: 1, state: 'confirmed', text: 'Hold.\n', revision: 2 },
+    );
+    expect(sent(0).body).toEqual({ action: 'confirm', revision: 2 });
+  });
+
+  it('vcp_1f_a_confirm_of_a_rewritten_verdict_rejects_with_the_verdict_as_it_is_now', async () => {
+    const { api } = client({
+      status: 409,
+      body: {
+        error: 'the verdict was rewritten after it was shown; confirm it as it is now',
+        verdict: { n: 1, state: 'to_confirm', text: 'Revised.\n', revision: 2 },
+      },
+    });
+    const refusal = await api.answerVoiceCallVerdict('call-1', 1, 'confirm', undefined, 1).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refusal).toBeInstanceOf(VoiceCallVerdictRewritten);
+    expect((refusal as VoiceCallVerdictRewritten).verdict).toEqual({
+      n: 1,
+      state: 'to_confirm',
+      text: 'Revised.\n',
+      revision: 2,
+    });
+  });
 });
 
 describe('Show on…', () => {
@@ -317,6 +350,35 @@ describe('Show on…', () => {
 });
 
 describe('readVoiceCallVerdict', () => {
+  it('vcp_1f_keeps_the_revision_of_a_verdict_and_of_a_records_verdict', async () => {
+    expect(readVoiceCallVerdict({ n: 1, state: 'to_confirm', text: 'T', revision: 3 })).toEqual({
+      n: 1,
+      state: 'to_confirm',
+      text: 'T',
+      revision: 3,
+    });
+    expect(readVoiceCallVerdict({ n: 1, state: 'to_confirm', revision: 'x' })).toEqual({
+      n: 1,
+      state: 'to_confirm',
+    });
+    const { api } = client({
+      status: 200,
+      body: {
+        records: [
+          {
+            recordId: 'r1',
+            kind: 'call_request',
+            title: 'T',
+            rangAt: '2026-12-21T10:00:00Z',
+            verdicts: [{ n: 1, state: 'to_confirm', text: 'Hold.', revision: 2 }],
+          },
+        ],
+      },
+    });
+    const [record] = await api.listVoiceCallRecords();
+    expect(record?.verdicts).toEqual([{ n: 1, state: 'to_confirm', text: 'Hold.', revision: 2 }]);
+  });
+
   it("reads the engine's confidence, its level and the turns it cites (WCALL-AREQ5)", () => {
     expect(
       readVoiceCallVerdict({

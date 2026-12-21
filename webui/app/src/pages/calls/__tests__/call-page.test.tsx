@@ -108,6 +108,34 @@ describe('/calls/{id} (WCALL-AREQ7)', () => {
     expect(screen.queryByTestId('call-verdict-confirm')).toBeNull();
   });
 
+  it('vcp_1f_confirms_the_revision_the_record_shows_and_shows_a_rewrite_again', async () => {
+    const answers: string[] = [];
+    // The engine rewrote the verdict after the page read the record: the hub
+    // refuses the confirm and the page shows the verdict as it is now.
+    show('request-answered', {
+      answers,
+      answerRewrittenTo: 'Revised: hold both branches.',
+      records: () =>
+        STORY_CALL_RECORDS.map(record =>
+          record.recordId === 'request-answered'
+            ? { ...record, verdicts: record.verdicts.map(verdict => ({ ...verdict, revision: 1 })) }
+            : record,
+        ),
+    });
+    await waitFor(() => expect(page().dataset['state']).toBe('ended'));
+    fireEvent.click(screen.getByTestId('call-verdict-confirm'));
+    expect((await screen.findByTestId('call-verdict-error')).textContent).toBe(
+      'Could not answer the verdict: The verdict changed after you read it. Read it again, then confirm.',
+    );
+    expect(answers).toEqual(['call-3 1 confirm@1']);
+    await waitFor(() =>
+      expect(screen.getByTestId('call-record-verdicts').textContent).toContain(
+        'Revised: hold both branches.',
+      ),
+    );
+    expect(screen.getByTestId('call-verdict-confirm')).toBeTruthy();
+  });
+
   it('shows a refused answer and keeps the verdict to confirm', async () => {
     show('request-answered', { answerFails: true });
     await waitFor(() => expect(page().dataset['state']).toBe('ended'));

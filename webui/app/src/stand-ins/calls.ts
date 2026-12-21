@@ -22,7 +22,11 @@ import {
   type Surface,
 } from '~/lib/voice/calls/rings';
 import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
-import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
+import {
+  VoiceCallVerdictRewritten,
+  type VoiceCallRecord,
+  type VoiceUrgentMark,
+} from '@agent-harbor/rest-client';
 import type { CallsPageServices } from '~/pages/calls/calls-page-vm';
 import type { CallPageServices } from '~/pages/calls/call-page-vm';
 import { createCallVM } from '~/lib/voice/calls/call';
@@ -192,6 +196,11 @@ export interface StandInCallOptions {
   hangUpFails?: boolean;
   /** Whether a verdict's answer is refused. Default: the hub keeps it and says so on the stream. */
   verdictAnswerFails?: boolean;
+  /**
+   * The verdict as the engine rewrote it after it was shown: a confirm is
+   * refused as the hub refuses a stale revision, carrying this verdict.
+   */
+  verdictRewrittenTo?: CallVerdict;
 }
 
 export interface StandInCall {
@@ -242,9 +251,19 @@ export function createStandInCall(options: StandInCallOptions = {}): StandInCall
         if (options.hangUpFails) throw new Error('The hub did not answer.');
         emit({ event: 'ended', reason: 'user_requested' });
       },
-      async answerVerdict(callId, n, action, text) {
-        log.push(`verdict ${callId} ${n} ${action}${text === undefined ? '' : ' edited'}`);
+      async answerVerdict(callId, n, action, text, revision) {
+        log.push(
+          `verdict ${callId} ${n} ${action}${text === undefined ? '' : ' edited'}${
+            revision === undefined ? '' : `@${revision}`
+          }`,
+        );
         if (options.verdictAnswerFails) throw new Error('The hub did not answer.');
+        if (options.verdictRewrittenTo && action === 'confirm') {
+          throw new VoiceCallVerdictRewritten(
+            'the verdict was rewritten after it was shown',
+            options.verdictRewrittenTo,
+          );
+        }
         const kept = verdicts.get(n) ?? { n, state: 'to_confirm' };
         const decided: CallVerdict = {
           ...kept,
@@ -432,16 +451,26 @@ export function createStandInCallPageServices(
     answers?: string[];
     /** Each answer is refused, as for a call the hub forgot. */
     answerFails?: boolean;
+    /**
+     * The engine rewrites each verdict to this text after the page read it: a
+     * confirm is refused as stale, and the records then show the new text.
+     */
+    answerRewrittenTo?: string;
   } = {},
 ): CallPageServices {
   // The verdicts answered so far, by `<callId>/<n>`: their state now.
   const decided = new Map<string, string>();
+  // The verdicts the engine rewrote, by `<callId>/<n>`: their text now.
+  const rewritten = new Map<string, string>();
   const withDecided = (records: VoiceCallRecord[]): VoiceCallRecord[] =>
     records.map(record => ({
       ...record,
       verdicts: record.verdicts.map(verdict => {
-        const state = decided.get(`${record.callId}/${verdict.n}`);
-        return state ? { ...verdict, state } : verdict;
+        const key = `${record.callId}/${verdict.n}`;
+        const text = rewritten.get(key);
+        const now = text === undefined ? verdict : { ...verdict, text, revision: 2 };
+        const state = decided.get(key);
+        return state ? { ...now, state } : now;
       }),
     }));
   const rings = createRingsVM(createStandInCalls({ rings: options.rings ?? [] }).services);
@@ -464,9 +493,25 @@ export function createStandInCallPageServices(
           : Promise.resolve(withDecided(options.records ? options.records() : STORY_CALL_RECORDS)),
     },
     verdicts: {
-      answer: (callId, n, action, text) => {
-        options.answers?.push(`${callId} ${n} ${action}${text === undefined ? '' : ' edited'}`);
+      answer: (callId, n, action, text, revision) => {
+        options.answers?.push(
+          `${callId} ${n} ${action}${text === undefined ? '' : ' edited'}${
+            revision === undefined ? '' : `@${revision}`
+          }`,
+        );
         if (options.answerFails) return Promise.reject(new Error('no such call'));
+        const rewrite = options.answerRewrittenTo;
+        if (rewrite !== undefined && action === 'confirm') {
+          rewritten.set(`${callId}/${n}`, rewrite);
+          return Promise.reject(
+            new VoiceCallVerdictRewritten('the verdict was rewritten after it was shown', {
+              n,
+              state: 'to_confirm',
+              text: rewrite,
+              revision: 2,
+            }),
+          );
+        }
         decided.set(`${callId}/${n}`, action === 'confirm' ? 'confirmed' : 'discarded');
         return Promise.resolve();
       },

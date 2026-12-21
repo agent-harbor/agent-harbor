@@ -3849,6 +3849,12 @@ A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
 confirm", and is listed under its call in the call history (WCALL-AREQ7).
 Confirming it twice relays it once.
 
+☐ _Proposed (2026-12-21, pending approval):_ Confirm is of the text the user
+read. When the engine rewrote the verdict after it was shown, the hub refuses
+the confirm and relays nothing; the panel or the call's page then shows the
+verdict as it is now, says "The verdict changed after you read it. Read it
+again, then confirm.", and offers Confirm again.
+
 ### WCALL-AREQ6: "Inbox by voice" turns the inbox voice mode on and off `[status:proposed]`
 
 **Inbox by voice** is a toggle in the header of the bell's dropdown and in the
