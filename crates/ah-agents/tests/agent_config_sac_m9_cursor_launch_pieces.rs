@@ -258,9 +258,9 @@ fn skill() -> SkillConfig {
 
 fn server() -> McpServerConfig {
     McpServerConfig {
-        name: "sec914".to_string(),
+        name: "lighthouse".to_string(),
         transport_type: McpTransportType::Stdio,
-        command: Some("sec914-mcp".to_string()),
+        command: Some("lighthouse-mcp".to_string()),
         args: Some(vec!["--serve".to_string()]),
         url: None,
         env: None,
@@ -444,7 +444,7 @@ async fn cursor_gui_launch_leaves_an_existing_rule_and_mcp_json_untouched() {
         skill_line.detail.starts_with(NO_SESSION_PRIVATE_LOCATION),
         "{skill_line:?}"
     );
-    let server_line = line(&plan, "mcp-server", "sec914");
+    let server_line = line(&plan, "mcp-server", "lighthouse");
     assert_eq!(
         server_line.result,
         ReportResult::Unsupported,
@@ -491,7 +491,7 @@ fn check_created_mcp_json(
     fixture: &Fixture,
     during: &BTreeMap<PathBuf, Vec<u8>>,
 ) {
-    let server_line = line(plan, "mcp-server", "sec914");
+    let server_line = line(plan, "mcp-server", "lighthouse");
     assert_eq!(
         server_line.result,
         ReportResult::Delivered,
@@ -502,7 +502,7 @@ fn check_created_mcp_json(
         serde_json::from_slice(during.get(&mcp_json).expect("the session's .cursor/mcp.json"))
             .expect("valid JSON");
     assert_eq!(
-        created["mcpServers"]["sec914"]["command"], "sec914-mcp",
+        created["mcpServers"]["lighthouse"]["command"], "lighthouse-mcp",
         "{created:#}"
     );
     let exclude = String::from_utf8_lossy(
@@ -598,7 +598,7 @@ fn check_private_home_delivery(
         during.get(&home.join(".cursor/skills/notes/SKILL.md")).map(Vec::as_slice),
         Some(LAUNCH_SKILL.as_bytes())
     );
-    let server_line = line(plan, "mcp-server", "sec914");
+    let server_line = line(plan, "mcp-server", "lighthouse");
     assert_eq!(
         server_line.result,
         ReportResult::Delivered,
@@ -609,7 +609,7 @@ fn check_private_home_delivery(
     )
     .expect("valid JSON");
     assert_eq!(
-        merged["mcpServers"]["sec914"]["command"], "sec914-mcp",
+        merged["mcpServers"]["lighthouse"]["command"], "lighthouse-mcp",
         "{merged:#}"
     );
 }
@@ -668,7 +668,7 @@ async fn cursor_cli_launch_leaves_an_existing_rule_and_mcp_json_untouched() {
         line(&plan, "skill", "notes").result,
         ReportResult::Unsupported
     );
-    let server_line = line(&plan, "mcp-server", "sec914");
+    let server_line = line(&plan, "mcp-server", "lighthouse");
     assert_eq!(
         server_line.result,
         ReportResult::Unsupported,
@@ -870,7 +870,7 @@ async fn cursor_cli_servers_placed_nowhere_pass_no_approve_mcps() {
     let (plan, during) =
         assert_cli_launch_passes_no_approve_mcps(&context, config, &fixture, &mut log).await;
 
-    let server_line = line(&plan, "mcp-server", "sec914");
+    let server_line = line(&plan, "mcp-server", "lighthouse");
     assert_eq!(
         server_line.result,
         ReportResult::Unsupported,
@@ -911,7 +911,7 @@ async fn cursor_cli_session_home_servers_beside_a_workspace_mcp_json_pass_no_app
     let (plan, during) =
         assert_cli_launch_passes_no_approve_mcps(&context, config, &fixture, &mut log).await;
 
-    let server_line = line(&plan, "mcp-server", "sec914");
+    let server_line = line(&plan, "mcp-server", "lighthouse");
     assert_eq!(
         server_line.result,
         ReportResult::Delivered,
@@ -932,5 +932,266 @@ async fn cursor_cli_session_home_servers_beside_a_workspace_mcp_json_pass_no_app
         &before,
         &fixture.snapshot(),
         "after the Cursor CLI teardown",
+    );
+}
+
+/// A stdio MCP server `name` running `command`, with `env` for its
+/// environment.
+fn named_server(name: &str, command: &str, env: &[(&str, &str)]) -> McpServerConfig {
+    McpServerConfig {
+        name: name.to_string(),
+        command: Some(command.to_string()),
+        env: (!env.is_empty())
+            .then(|| env.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()),
+        ..server()
+    }
+}
+
+/// One Cursor CLI session on the fixture's session-owned home (rule 2),
+/// with its own session directory, planned for `servers`. Nothing is
+/// launched: these sessions only plan, deliver and tear down.
+fn home_session(
+    fixture: &Fixture,
+    session: &str,
+    servers: Vec<McpServerConfig>,
+) -> (DeliveryContext, AgentConfigPlan) {
+    let context = DeliveryContext {
+        session_dir: fixture.base.join(session),
+        ..fixture.context(AgentHome::Managed(fixture.launch_home.clone()))
+    };
+    let config = AgentLaunchConfig::new(&fixture.launch_home)
+        .working_dir(&fixture.workspace)
+        .interactive(false)
+        .copy_credentials(false)
+        .mcp_servers(servers);
+    let plan = plan_launch(AgentSoftware::CursorCli, &context, &config);
+    (context, plan)
+}
+
+/// The `mcpServers` table of the session-owned home's `~/.cursor/mcp.json`
+/// (`null` when the file or the table is absent).
+fn home_servers(fixture: &Fixture) -> serde_json::Value {
+    fs::read(fixture.launch_home.join(".cursor/mcp.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .map(|document| document["mcpServers"].clone())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// Two sessions on one session-owned home. Session 1 delivers
+/// server `s`. Session 2 asks for `s` with other settings: it is
+/// `location-occupied`, and session 1's entry stays exactly as session 1
+/// wrote it; session 2's other server is delivered beside it. Session 1's
+/// teardown removes `s` and leaves session 2's server, which session 2's
+/// own teardown then removes.
+#[test]
+fn a_second_session_asking_for_a_server_another_session_wrote_gets_location_occupied() {
+    let mut log = TestLog::new(
+        "a_second_session_asking_for_a_server_another_session_wrote_gets_location_occupied",
+    );
+    let fixture = Fixture::new();
+    let (_first_context, first) = home_session(
+        &fixture,
+        "session-1",
+        vec![named_server("s", "first-mcp", &[("MODE", "one")])],
+    );
+    log.record("session 1 report", &first.report.lines);
+    assert_eq!(
+        line(&first, "mcp-server", "s").result,
+        ReportResult::Delivered
+    );
+    let mut first_delivered = first.deliver().expect("session 1 delivers");
+    let first_entry = home_servers(&fixture)["s"].clone();
+    assert_eq!(first_entry["command"], "first-mcp", "{first_entry:#}");
+
+    let (_second_context, second) = home_session(
+        &fixture,
+        "session-2",
+        vec![
+            named_server("s", "second-mcp", &[("MODE", "two")]),
+            named_server("own", "own-mcp", &[]),
+        ],
+    );
+    log.record("session 2 report", &second.report.lines);
+    let occupied = line(&second, "mcp-server", "s");
+    assert_eq!(occupied.result, ReportResult::Unsupported, "{occupied:?}");
+    assert!(
+        occupied.detail.starts_with("location-occupied"),
+        "{occupied:?}"
+    );
+    assert_eq!(
+        line(&second, "mcp-server", "own").result,
+        ReportResult::Delivered
+    );
+    let mut second_delivered = second.deliver().expect("session 2 delivers");
+    let during = home_servers(&fixture);
+    log.record("during both sessions", &during);
+    assert_eq!(during["s"], first_entry, "session 1's entry is unchanged");
+    assert_eq!(during["own"]["command"], "own-mcp");
+
+    let errors = first_delivered.teardown();
+    assert!(errors.is_empty(), "session 1 teardown: {errors:?}");
+    let after_first = home_servers(&fixture);
+    log.record("after session 1's teardown", &after_first);
+    assert!(after_first.get("s").is_none(), "{after_first:#}");
+    assert_eq!(after_first["own"]["command"], "own-mcp", "{after_first:#}");
+
+    let errors = second_delivered.teardown();
+    assert!(errors.is_empty(), "session 2 teardown: {errors:?}");
+    let after = home_servers(&fixture);
+    assert!(
+        after.get("own").is_none() && after.get("s").is_none(),
+        "{after:#}"
+    );
+}
+
+/// An entry of the launch server's name that is already in the
+/// session-owned home's `~/.cursor/mcp.json`, with other settings, is
+/// reported `location-occupied`, and the whole home is byte for byte
+/// unchanged through delivery and teardown.
+#[test]
+fn an_existing_same_name_server_with_other_settings_is_left_byte_for_byte() {
+    let mut log =
+        TestLog::new("an_existing_same_name_server_with_other_settings_is_left_byte_for_byte");
+    let fixture = Fixture::new();
+    fixture.write(
+        &fixture.launch_home.join(".cursor/mcp.json"),
+        "{\"mcpServers\": {\"lighthouse\":\n  {\"command\": \"lighthouse-mcp\", \"env\": {\"TOKEN\": \"theirs\"}}}}\n",
+    );
+    let before = fixture.snapshot();
+    let (_context, plan) = home_session(&fixture, "session-1", vec![server()]);
+    log.record("report", &plan.report.lines);
+    let server_line = line(&plan, "mcp-server", "lighthouse");
+    assert_eq!(
+        server_line.result,
+        ReportResult::Unsupported,
+        "{server_line:?}"
+    );
+    assert!(
+        server_line.detail.starts_with("location-occupied"),
+        "{server_line:?}"
+    );
+
+    let mut delivered = plan.deliver().expect("deliver");
+    assert_unchanged(&before, &fixture.snapshot(), "during the session");
+    let errors = delivered.teardown();
+    assert!(errors.is_empty(), "teardown: {errors:?}");
+    assert_unchanged(&before, &fixture.snapshot(), "after teardown");
+}
+
+/// An entry the session wrote that something else changed during
+/// the session is left at teardown, as it was changed, and teardown reports
+/// it; the session's unchanged entry is removed.
+#[test]
+fn a_server_changed_after_delivery_is_left_at_teardown_and_reported() {
+    let mut log = TestLog::new("a_server_changed_after_delivery_is_left_at_teardown_and_reported");
+    let fixture = Fixture::new();
+    let (_context, plan) = home_session(
+        &fixture,
+        "session-1",
+        vec![server(), named_server("kept", "kept-mcp", &[])],
+    );
+    let mut delivered = plan.deliver().expect("deliver");
+    let home_file = fixture.launch_home.join(".cursor/mcp.json");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&home_file).unwrap()).unwrap();
+    document["mcpServers"]["lighthouse"]["args"] = serde_json::json!(["--changed"]);
+    fs::write(&home_file, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+
+    let errors = delivered.teardown();
+    log.record("teardown", &errors);
+    assert!(
+        errors.iter().any(|error| {
+            let text = error.to_string();
+            text.contains("lighthouse") && text.contains("changed after delivery wrote")
+        }),
+        "{errors:?}"
+    );
+    let after = home_servers(&fixture);
+    log.record("after teardown", &after);
+    assert_eq!(
+        after["lighthouse"]["args"],
+        serde_json::json!(["--changed"]),
+        "{after:#}"
+    );
+    assert!(after.get("kept").is_none(), "{after:#}");
+}
+
+/// How many times the two sessions below start and end together.
+#[cfg(unix)]
+const TOGETHER_ROUNDS: usize = 200;
+
+/// Two sessions with different servers on one session-owned home,
+/// in two threads that deliver together and tear down together, round
+/// after round. While both run, the file has both servers; after both
+/// teardowns, it has neither: each delivery and each teardown keeps the
+/// other session's entry, because each holds the directory's lock from its
+/// read to its replace. Unix only: elsewhere the directory lock is not
+/// taken (`beneath::Dir::lock`).
+#[cfg(unix)]
+#[test]
+fn sessions_starting_and_ending_together_keep_each_others_servers() {
+    let mut log = TestLog::new("sessions_starting_and_ending_together_keep_each_others_servers");
+    let fixture = Fixture::new();
+    // `~/.cursor` is the home's own, so no session removes it.
+    fs::create_dir_all(fixture.launch_home.join(".cursor")).unwrap();
+    let names = ["alpha", "beta"];
+    let plans: Vec<AgentConfigPlan> = names
+        .iter()
+        .map(|name| {
+            let (_context, plan) = home_session(
+                &fixture,
+                &format!("session-{name}"),
+                vec![named_server(name, &format!("{name}-mcp"), &[])],
+            );
+            assert_eq!(
+                line(&plan, "mcp-server", name).result,
+                ReportResult::Delivered
+            );
+            plan
+        })
+        .collect();
+    let together = std::sync::Barrier::new(names.len());
+    let failures = std::sync::Mutex::new(Vec::<String>::new());
+    std::thread::scope(|scope| {
+        for plan in &plans {
+            let (together, failures, fixture) = (&together, &failures, &fixture);
+            scope.spawn(move || {
+                for round in 0..TOGETHER_ROUNDS {
+                    together.wait();
+                    let delivered = plan.deliver();
+                    together.wait();
+                    let during = home_servers(fixture);
+                    if names.iter().any(|name| during.get(name).is_none()) {
+                        failures.lock().unwrap().push(format!("round {round}: {during}"));
+                    }
+                    together.wait();
+                    match delivered {
+                        Ok(mut delivered) => {
+                            let errors = delivered.teardown();
+                            if !errors.is_empty() {
+                                failures.lock().unwrap().push(format!("round {round}: {errors:?}"));
+                            }
+                        }
+                        Err(error) => {
+                            failures.lock().unwrap().push(format!("round {round}: {error}"))
+                        }
+                    }
+                    together.wait();
+                    let after = home_servers(fixture);
+                    if names.iter().any(|name| after.get(name).is_some()) {
+                        failures.lock().unwrap().push(format!("round {round} after: {after}"));
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    log.record("failures", &failures);
+    assert!(
+        failures.is_empty(),
+        "{} failures: {:?}",
+        failures.len(),
+        failures.first()
     );
 }

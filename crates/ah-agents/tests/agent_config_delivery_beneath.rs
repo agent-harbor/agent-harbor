@@ -24,7 +24,7 @@ use ah_agents::agent_config::delivery::{
     AgentHome, DeliveryContext, DeliveryError, DeliveryPlan, DeliveryPlanner, DeliveryRule,
     LaunchSite, NativeSites, deliver,
 };
-use ah_agents::agent_config::keyed_files::{KeyedFile, KeyedFormat};
+use ah_agents::agent_config::keyed_files::{KeyedFile, KeyedFormat, KeyedMerge};
 
 /// A per-test log under `.result/agent-config-delivery-beneath-tests/`, whose
 /// path a failing assertion names.
@@ -414,6 +414,7 @@ fn plan_merge(root: &Path, home: &Path, relative: &str, write: bool) -> Delivery
                 format: KeyedFormat::Json,
                 values: serde_json::json!({"notifications": false}),
                 write,
+                merge: KeyedMerge::Keys,
             },
         )
         .expect("the merge is planned");
@@ -660,6 +661,7 @@ fn settings_teardown_restores_the_original_bytes() {
                     "attribution": {"attributeCommitsToAgent": false},
                 }),
                 write: true,
+                merge: KeyedMerge::Keys,
             },
         )
         .expect("the merge is planned");
@@ -727,6 +729,7 @@ fn rewrites_replace_the_file_and_keep_its_mode() {
                 format: KeyedFormat::Json,
                 values: serde_json::json!({"notifications": false}),
                 write: true,
+                merge: KeyedMerge::Keys,
             },
         )
         .expect("the merge is planned");
@@ -1749,6 +1752,7 @@ fn rewrites_drop_the_set_id_and_sticky_bits() {
                 format: KeyedFormat::Json,
                 values: serde_json::json!({"notifications": false}),
                 write: true,
+                merge: KeyedMerge::Keys,
             },
         )
         .expect("the merge is planned");

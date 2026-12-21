@@ -26,9 +26,17 @@
 //!   location, and each skill is `unsupported`
 //!   ([`super::delivery::NO_SESSION_PRIVATE_LOCATION`]). A skill is never
 //!   written as a rule: Cursor reads `.cursor/rules/**/*.mdc` only.
-//! - **MCP servers** are merged key by key into `~/.cursor/mcp.json` of a
-//!   managed home (rule 2, [`super::keyed_files`]), and taken out again at
-//!   teardown. Otherwise they go to the workspace's `.cursor/mcp.json`
+//! - **MCP servers** are written into `~/.cursor/mcp.json` of a managed
+//!   home (rule 2, [`super::keyed_files`]), each as a whole entry under
+//!   `mcpServers`, and taken out again at teardown while each is still
+//!   exactly what delivery wrote. The managed home is shared by every
+//!   session of the agent, so a server whose name the file already has
+//!   (another session's, or the user's) is `location-occupied`: it is
+//!   reported, not delivered, and its entry is left exactly as it is, even
+//!   when it is identical to the launch's, because teardown of the session
+//!   that wrote it removes it. On Unix, delivery and teardown
+//!   hold an exclusive lock on `~/.cursor` from the read to the replace.
+//!   With the user's own home they go to the workspace's `.cursor/mcp.json`
 //!   (rule 3) only when no such file exists or is tracked: it is created
 //!   exclusively, excluded from git for the session and removed at
 //!   teardown. A file that is there already belongs to the repository or
@@ -36,13 +44,14 @@
 //!   with the planner's reason (`location-occupied`, or `location-unsafe`
 //!   for a path through a symbolic link).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ah_domain_types::AgentSoftware;
 use serde_json::{Map, Value};
 
-use super::delivery::{AgentHome, DeliveryPlanner, NativeSites, NotPlaced};
-use super::keyed_files::{KeyedFile, KeyedFormat};
+use super::delivery::{AgentHome, DeliveryPlanner, LOCATION_OCCUPIED, NativeSites, NotPlaced};
+use super::keyed_files::{KeyedFile, KeyedFormat, KeyedMerge, entry_names};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::{AgentConfigInputs, ConceptEmitter, TargetAgent};
 use crate::mcp_config::McpServerConfig;
@@ -61,6 +70,9 @@ pub const CURSOR_SKILLS_DIR: &str = ".cursor/skills";
 /// The MCP configuration file both Cursor launchers read: relative to the
 /// home at the user level, and to the workspace at the project level.
 pub const CURSOR_MCP_FILE: &str = ".cursor/mcp.json";
+
+/// The table of [`CURSOR_MCP_FILE`] that holds one entry per MCP server.
+const MCP_SERVERS_TABLE: &str = "mcpServers";
 
 /// Where `agent`'s launch skills can go, or `None` when this module does
 /// not deliver them for `agent` (its own launcher does).
@@ -188,7 +200,7 @@ fn mcp_document(servers: &[&McpServerConfig]) -> Result<Value, serde_json::Error
         );
     }
     let mut document = Map::new();
-    document.insert("mcpServers".to_string(), Value::Object(entries));
+    document.insert(MCP_SERVERS_TABLE.to_string(), Value::Object(entries));
     Ok(Value::Object(document))
 }
 
@@ -198,66 +210,123 @@ fn plan_mcp_servers(
     report: &mut LaunchReport,
 ) {
     let servers = unique_servers(servers, report);
-    let outcome: Result<String, String> = match mcp_document(&servers) {
-        Err(error) => Err(format!(
-            "the MCP servers could not be rendered as JSON: {error}"
-        )),
-        Ok(document) => match delivery.context().home.clone() {
-            // Rule 2: merged into the managed home's user-level file, key by
-            // key, and taken out again at teardown.
-            AgentHome::Managed(home) => {
-                let path = home.join(CURSOR_MCP_FILE);
-                let keyed = KeyedFile {
-                    home: home.clone(),
-                    path: path.clone(),
-                    format: KeyedFormat::Json,
-                    values: document,
-                    write: true,
-                };
-                delivery
-                    .merge_into_managed_file(&home, keyed)
-                    .map(|()| {
-                        format!(
-                            "{}: merged into {} under mcpServers, taken out again at teardown",
-                            super::delivery::DeliveryRule::ManagedHome.describe(),
-                            path.display()
-                        )
-                    })
-                    .map_err(|not_placed| not_placed.reason())
-            }
-            // Rule 3: a project file of the session's own, only where none
-            // exists; never a rewrite of the repository's or the user's.
-            AgentHome::Host(_) => {
-                let sites = NativeSites {
-                    launch: None,
-                    home: None,
-                    workspace: Some(".cursor"),
-                };
-                let mut contents = serde_json::to_vec_pretty(&document).unwrap_or_default();
-                contents.push(b'\n');
-                delivery
-                    .place(&sites, Path::new("mcp.json"), contents)
-                    .map(|placement| {
-                        format!(
-                            "{} ({}), removed at teardown",
-                            placement.rule.describe(),
-                            placement.path.display()
-                        )
-                    })
-                    .map_err(|not_placed: NotPlaced| not_placed.reason())
-            }
-        },
+    // Rule 2: a server whose name the managed home's file already has is
+    // another session's or the user's, and is left as it is.
+    // Delivery checks again, under the lock of the file's directory.
+    let occupied = match &delivery.context().home {
+        AgentHome::Managed(home) => occupied_servers(home, &servers),
+        AgentHome::Host(_) => BTreeMap::new(),
+    };
+    let placed: Vec<&McpServerConfig> = servers
+        .iter()
+        .copied()
+        .filter(|server| !occupied.contains_key(&server.name))
+        .collect();
+    let outcome = if placed.is_empty() {
+        // Never read: every server has its `location-occupied` reason.
+        Err(String::new())
+    } else {
+        place_mcp_servers(&placed, delivery)
     };
     for server in servers {
         let mut item = line("mcp-server", "mcp-servers", &server.name);
-        match &outcome {
-            Ok(detail) => {
+        match (occupied.get(&server.name), &outcome) {
+            (Some(reason), _) => item.detail = reason.clone(),
+            (None, Ok(detail)) => {
                 item.result = ReportResult::Delivered;
                 item.detail = detail.clone();
             }
-            Err(reason) => item.detail = reason.clone(),
+            (None, Err(reason)) => item.detail = reason.clone(),
         }
         report.push(item);
+    }
+}
+
+/// The servers among `servers` whose name `~/.cursor/mcp.json` of the
+/// managed home `home` already has under `mcpServers`, each with its
+/// `location-occupied` reason. A file that cannot be read or parsed names
+/// none here: delivery then refuses it and the launch fails.
+fn occupied_servers(home: &Path, servers: &[&McpServerConfig]) -> BTreeMap<String, String> {
+    let path = home.join(CURSOR_MCP_FILE);
+    let present = entry_names(
+        home,
+        &path,
+        KeyedFormat::Json,
+        &[MCP_SERVERS_TABLE.to_string()],
+    )
+    .unwrap_or_default();
+    servers
+        .iter()
+        .filter(|server| present.contains(&server.name))
+        .map(|server| {
+            (
+                server.name.clone(),
+                format!(
+                    "{LOCATION_OCCUPIED}: {} already has an MCP server named {:?}, from \
+                     another session on this home or from the user, and it is left as it is",
+                    path.display(),
+                    server.name
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Plan `servers` (none of them occupied) into the managed home's
+/// `~/.cursor/mcp.json` (rule 2) or a project file of the session's own
+/// (rule 3): the detail for each server's line, or why none is placed.
+fn place_mcp_servers(
+    servers: &[&McpServerConfig],
+    delivery: &mut DeliveryPlanner<'_>,
+) -> Result<String, String> {
+    let document = mcp_document(servers)
+        .map_err(|error| format!("the MCP servers could not be rendered as JSON: {error}"))?;
+    match delivery.context().home.clone() {
+        // Rule 2: each server written whole into the managed home's
+        // user-level file, and taken out again at teardown while unchanged.
+        AgentHome::Managed(home) => {
+            let path = home.join(CURSOR_MCP_FILE);
+            let keyed = KeyedFile {
+                home: home.clone(),
+                path: path.clone(),
+                format: KeyedFormat::Json,
+                values: document,
+                write: true,
+                merge: KeyedMerge::WholeEntries(vec![MCP_SERVERS_TABLE.to_string()]),
+            };
+            delivery
+                .merge_into_managed_file(&home, keyed)
+                .map(|()| {
+                    format!(
+                        "{}: written into {} under {MCP_SERVERS_TABLE} as a whole entry, taken \
+                         out again at teardown while unchanged",
+                        super::delivery::DeliveryRule::ManagedHome.describe(),
+                        path.display()
+                    )
+                })
+                .map_err(|not_placed| not_placed.reason())
+        }
+        // Rule 3: a project file of the session's own, only where none
+        // exists; never a rewrite of the repository's or the user's.
+        AgentHome::Host(_) => {
+            let sites = NativeSites {
+                launch: None,
+                home: None,
+                workspace: Some(".cursor"),
+            };
+            let mut contents = serde_json::to_vec_pretty(&document).unwrap_or_default();
+            contents.push(b'\n');
+            delivery
+                .place(&sites, Path::new("mcp.json"), contents)
+                .map(|placement| {
+                    format!(
+                        "{} ({}), removed at teardown",
+                        placement.rule.describe(),
+                        placement.path.display()
+                    )
+                })
+                .map_err(|not_placed: NotPlaced| not_placed.reason())
+        }
     }
 }
 

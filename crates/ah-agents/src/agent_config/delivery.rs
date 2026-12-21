@@ -784,9 +784,9 @@ pub enum DeliveryError {
         path: PathBuf,
     },
     /// Another session held the lock on a directory whose file delivery
-    /// rewrites (the repository's `info` directory, for `info/exclude`) for
-    /// longer than delivery waits ([`EXCLUDE_LOCK_WAIT`]); the file is left
-    /// as it is (SEC-899).
+    /// rewrites (the repository's `info` directory, for `info/exclude`, and
+    /// the directory of a managed home's settings file) for longer than
+    /// delivery waits ([`EXCLUDE_LOCK_WAIT`]); the file is left as it is.
     #[error(
         "agent-config delivery could not change {path}: another session held its lock for {waited:?}"
     )]
@@ -796,11 +796,35 @@ pub enum DeliveryError {
         /// How long delivery waited.
         waited: std::time::Duration,
     },
+    /// A managed home's settings file already has an entry of the name of
+    /// one delivery would write whole (an MCP server in Cursor's
+    /// `~/.cursor/mcp.json`): another session's or the user's. The file is
+    /// left as it is.
+    #[error(
+        "agent-config delivery refused {path}: location-occupied: it already has an entry named {entry:?}"
+    )]
+    EntryOccupied {
+        /// The file.
+        path: PathBuf,
+        /// The entry's name.
+        entry: String,
+    },
+    /// Entries delivery wrote whole into a managed home's settings file
+    /// were changed after delivery wrote them, so teardown left them; the
+    /// session's other entries were removed.
+    #[error("agent-config teardown left {entries:?} in {path}: changed after delivery wrote them")]
+    EntriesChanged {
+        /// The file.
+        path: PathBuf,
+        /// The names of the entries left.
+        entries: Vec<String>,
+    },
 }
 
 /// How long delivery and teardown wait for another session to finish
-/// changing the repository's `info/exclude` (SEC-899). A change holds the
-/// lock only while it reads and replaces the file.
+/// changing a file they rewrite: the repository's `info/exclude`
+/// and a managed home's settings file. A change holds the lock
+/// only while it reads and replaces the file.
 pub const EXCLUDE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A [`DeliveryError::Io`] at `path`, for `map_err`.
@@ -1466,7 +1490,7 @@ mod tests {
     /// refused, and nothing is planned for them.
     #[test]
     fn merge_into_managed_file_refuses_escapes_and_the_users_home() {
-        use super::super::keyed_files::{KeyedFile, KeyedFormat};
+        use super::super::keyed_files::{KeyedFile, KeyedFormat, KeyedMerge};
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1476,6 +1500,7 @@ mod tests {
             format: KeyedFormat::Json,
             values: serde_json::json!({"a": 1}),
             write: true,
+            merge: KeyedMerge::Keys,
         };
         let ctx = context(root.path(), AgentHome::Managed(home.clone()));
         let mut planner = DeliveryPlanner::new(&ctx);
@@ -1502,7 +1527,7 @@ mod tests {
     /// both again (the home through the directory above it).
     #[test]
     fn a_settings_merge_creates_a_missing_managed_home_and_teardown_removes_it() {
-        use super::super::keyed_files::{KeyedFile, KeyedFormat};
+        use super::super::keyed_files::{KeyedFile, KeyedFormat, KeyedMerge};
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("homes/h1");
         let ctx = context(root.path(), AgentHome::Managed(home.clone()));
@@ -1513,6 +1538,7 @@ mod tests {
             format: KeyedFormat::Json,
             values: serde_json::json!({"notifications": false}),
             write: true,
+            merge: KeyedMerge::Keys,
         };
         planner.merge_into_managed_file(&home, keyed).unwrap();
         let mut delivered = deliver(&planner.finish()).unwrap();
@@ -1533,7 +1559,7 @@ mod tests {
     /// place after the merge is refused, and nothing is written into it.
     #[test]
     fn a_created_managed_home_is_the_one_every_later_file_is_delivered_into() {
-        use super::super::keyed_files::{KeyedFile, KeyedFormat};
+        use super::super::keyed_files::{KeyedFile, KeyedFormat, KeyedMerge};
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("homes/h1");
         let ctx = context(root.path(), AgentHome::Managed(home.clone()));
@@ -1544,6 +1570,7 @@ mod tests {
             format: KeyedFormat::Json,
             values: serde_json::json!({"notifications": false}),
             write: true,
+            merge: KeyedMerge::Keys,
         };
         planner.merge_into_managed_file(&home, keyed).unwrap();
         let placed = planner.place(&SITES, Path::new("a.md"), b"x".to_vec()).unwrap();

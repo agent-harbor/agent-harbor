@@ -24,6 +24,27 @@
 //!
 //! Only a managed home is ever written this way; the user's own home is not.
 //!
+//! A file whose table holds **whole entries** ([`KeyedMerge::WholeEntries`]:
+//! Cursor's `~/.cursor/mcp.json`, one MCP server per name under
+//! `mcpServers`) is merged entry by entry instead. A managed home
+//! is shared by every session of its agent, so an entry of a name the file
+//! already has belongs to another session or to the user: it is left exactly
+//! as it is, never merged into, and delivery refuses it
+//! ([`DeliveryError::EntryOccupied`]; the planner reports it
+//! `location-occupied` first, [`entry_names`]). An entry delivery adds is
+//! written whole, and teardown removes only the entries this session wrote,
+//! each only while it is still exactly what delivery wrote; one changed
+//! since is left and reported ([`DeliveryError::EntriesChanged`]).
+//!
+//! Delivery's merge into a file it writes itself, and teardown's restore of
+//! a file, hold an exclusive lock on the directory the file is in from the
+//! read to the replace ([`Dir::lock`], at most [`EXCLUDE_LOCK_WAIT`], as for
+//! the repository's `info/exclude`), so sessions that start or end together
+//! keep each other's values. Only these two take the lock: a file
+//! a launcher rewrites is only read at delivery, and the launcher's own
+//! rewrite takes no lock. The lock is a `flock(2)` and is taken on Unix
+//! only; elsewhere [`Dir::lock`] takes none and returns at once.
+//!
 //! Every read, write, directory creation and removal of the merge, at
 //! delivery and at teardown, reaches the file from the managed home one
 //! directory at a time without entering a symbolic link
@@ -36,6 +57,7 @@
 //! the current user does not own are neither rewritten nor removed. A
 //! missing one is created exclusively.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -43,7 +65,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use super::beneath::{Dir, ExistingFile, FileIdentity, Root};
-use super::delivery::{DeliveryError, io_error};
+use super::delivery::{DeliveryError, EXCLUDE_LOCK_WAIT, io_error};
 
 /// The marker argument that hands a launcher the session's values for the
 /// settings file it rewrites. Launchers remove it (and its value) from the
@@ -58,6 +80,22 @@ pub enum KeyedFormat {
     Json,
     /// TOML (a table at the top).
     Toml,
+}
+
+/// How a [`KeyedFile`]'s values are merged into the file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum KeyedMerge {
+    /// Each leaf of the values is one key: it is set over the file's own
+    /// value, and that value (or its absence) is put back at teardown.
+    #[default]
+    Keys,
+    /// Each key of the table at this path of the values (`["mcpServers"]`)
+    /// is one whole entry. An entry is written whole, and only where the
+    /// file has no entry of that name ([`DeliveryError::EntryOccupied`]
+    /// otherwise); teardown removes it only while it is still exactly what
+    /// delivery wrote. Only a file delivery writes itself
+    /// ([`KeyedFile::write`]) takes whole entries.
+    WholeEntries(Vec<String>),
 }
 
 /// Session values for one file of a managed home.
@@ -77,7 +115,13 @@ pub struct KeyedFile {
     /// Whether delivery writes the values itself (`true`) or the launcher's
     /// rewrite does (`false`, via [`LAUNCHER_SETTINGS_FLAG`]).
     pub write: bool,
+    /// Key by key, or whole entries.
+    pub merge: KeyedMerge,
 }
+
+/// Each session key (its path in the document) and its value before the
+/// session (`None`: absent).
+type Originals = Vec<(Vec<String>, Option<Value>)>;
 
 /// What teardown puts back in one file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +131,7 @@ pub struct KeyedRestore {
     path: PathBuf,
     format: KeyedFormat,
     /// Each session key and its value before the session (`None`: absent).
-    originals: Vec<(Vec<String>, Option<Value>)>,
+    originals: Originals,
     /// Tables the session's keys created, deepest last.
     created_parents: Vec<Vec<String>>,
     /// Whether delivery created the file.
@@ -96,6 +140,19 @@ pub struct KeyedRestore {
     /// `None` when it did not create it, or its descriptor could not be
     /// examined).
     created_identity: Option<FileIdentity>,
+    /// The whole entries delivery wrote ([`KeyedMerge::WholeEntries`]);
+    /// `None` for a key-by-key merge.
+    entries: Option<WrittenEntries>,
+}
+
+/// The whole entries one delivery wrote into a file's table, each with its
+/// content as delivery wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WrittenEntries {
+    /// The table's path in the document.
+    table: Vec<String>,
+    /// Each entry's name and its content ([`entry_bytes`]).
+    written: Vec<(String, Vec<u8>)>,
 }
 
 /// Why `path` is not a safe place to merge into inside the managed home
@@ -155,6 +212,10 @@ fn get<'a>(document: &'a Value, path: &[String]) -> Option<&'a Value> {
     path.iter().try_fold(document, |cursor, key| cursor.get(key))
 }
 
+fn get_mut<'a>(document: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    path.iter().try_fold(document, |cursor, key| cursor.get_mut(key))
+}
+
 fn set(document: &mut Value, path: &[String], value: Value) {
     let Some((last, parents)) = path.split_last() else {
         return;
@@ -192,6 +253,42 @@ fn remove(document: &mut Value, path: &[String]) {
     }
     if let Some(map) = cursor.as_object_mut() {
         map.remove(last);
+    }
+}
+
+/// An entry's content as teardown compares it with what delivery wrote: its
+/// compact JSON rendering, which the same value always renders to.
+fn entry_bytes(entry: &Value) -> Vec<u8> {
+    serde_json::to_vec(entry).unwrap_or_default()
+}
+
+/// The names of the entries the table at `table` holds in `path` now, read
+/// from the managed home `home` without following a symbolic link
+/// ([`super::beneath`]); empty when the file or the table is absent. `None`
+/// when the file cannot be read or parsed, or the table is not a table:
+/// delivery then refuses the file and says why.
+///
+/// For the planner, which reports an entry the file already has
+/// `location-occupied`. Delivery checks again under the
+/// directory's lock and refuses an entry that is there by then.
+pub fn entry_names(
+    home: &Path,
+    path: &Path,
+    format: KeyedFormat,
+    table: &[String],
+) -> Option<BTreeSet<String>> {
+    let Some((dir, name)) = Dir::existing_parent_of(&Root::planned(home), path).ok()? else {
+        return Some(BTreeSet::new());
+    };
+    let Some(mut file) = dir.open_existing_read_only(&name).ok()? else {
+        return Some(BTreeSet::new());
+    };
+    let existing = read_all(path, &mut file).ok()?;
+    let document = parse_bytes(path, &existing.contents, format).ok()?;
+    match get(&document, table) {
+        None => Some(BTreeSet::new()),
+        Some(Value::Object(entries)) => Some(entries.keys().cloned().collect()),
+        Some(_) => None,
     }
 }
 
@@ -313,6 +410,13 @@ impl KeyedFile {
     /// reached from `home`, the managed home as the plan recorded it (it
     /// must be [`Self::home`]), without entering a symbolic link; an
     /// existing file is read through a descriptor and replaced as a whole.
+    /// A file delivery writes is read and replaced while delivery holds the
+    /// lock of its directory, on Unix ([`Dir::lock`]; [`DeliveryError::Busy`]
+    /// after [`EXCLUDE_LOCK_WAIT`]).
+    ///
+    /// With [`KeyedMerge::WholeEntries`], an entry of a name the file
+    /// already has is refused ([`DeliveryError::EntryOccupied`]) and the
+    /// file is left as it is: nothing is merged into an existing entry.
     pub fn deliver(
         &self,
         home: &Root,
@@ -323,62 +427,175 @@ impl KeyedFile {
                 path: self.home.clone(),
             });
         }
-        // The directory and the file as they are now. A file delivery
-        // rewrites is read for a rewrite (one name only); one the launcher
-        // rewrites is only read here.
-        let parent = Dir::existing_parent_of(home, &self.path)?;
-        let existing: Option<ExistingFile> = match &parent {
-            Some((dir, name)) if self.write => dir.read_for_rewrite(name)?,
-            Some((dir, name)) => match dir.open_existing_read_only(name)? {
-                Some(mut file) => Some(read_all(&self.path, &mut file)?),
-                None => None,
-            },
-            None => None,
-        };
-        let current = match &existing {
-            Some(existing) => Some(parse_bytes(&self.path, &existing.contents, self.format)?),
-            None => None,
-        };
-        let existed = current.is_some();
-        let mut document = current.unwrap_or_else(|| Value::Object(Map::new()));
-        let mut originals = Vec::new();
-        let mut created_parents: Vec<Vec<String>> = Vec::new();
-        for leaf in leaves(&self.values) {
-            for depth in 1..leaf.len() {
-                let parent = leaf[..depth].to_vec();
-                if get(&document, &parent).is_none() && !created_parents.contains(&parent) {
-                    created_parents.push(parent);
-                }
-            }
-            originals.push((leaf.clone(), get(&document, &leaf).cloned()));
+        if !self.write {
+            return self.record_for_launcher(home);
         }
-        let mut created_identity = None;
-        if self.write {
-            merge_over(&mut document, self.values.clone());
-            let bytes = render_bytes(&self.path, &document, self.format)?;
-            match (parent, existing) {
-                (Some((dir, name)), Some(existing)) => {
-                    dir.replace(&name, &bytes, &existing.permissions)?;
-                }
-                // Absent: its missing directories are created on the way,
-                // and the file itself exclusively, never through a link.
-                _ => {
-                    let mut file = super::beneath::create_file(home, &self.path, created_dirs)?;
-                    created_identity = FileIdentity::of(&file, &self.path).ok();
-                    file.write_all(&bytes).map_err(io_error(&self.path))?;
-                }
+        // The directory, created with its missing ancestors, is locked from
+        // the read to the replace: another session's change of the file is
+        // wholly before this one or wholly after it.
+        let (dir, name) = Dir::parent_of(home, &self.path, Some(created_dirs))?;
+        let _locked = dir.lock(EXCLUDE_LOCK_WAIT)?;
+        let existing = dir.read_for_rewrite(&name)?;
+        let mut document = match &existing {
+            Some(existing) => parse_bytes(&self.path, &existing.contents, self.format)?,
+            None => Value::Object(Map::new()),
+        };
+        let mut restore = KeyedRestore {
+            home: home.clone(),
+            path: self.path.clone(),
+            format: self.format,
+            originals: Vec::new(),
+            created_parents: Vec::new(),
+            created_file: existing.is_none(),
+            created_identity: None,
+            entries: None,
+        };
+        match &self.merge {
+            KeyedMerge::Keys => {
+                (restore.originals, restore.created_parents) = self.originals(&document);
+                merge_over(&mut document, self.values.clone());
+            }
+            KeyedMerge::WholeEntries(table) => {
+                restore.created_parents = missing_tables(&document, table);
+                restore.entries = Some(self.add_entries(&mut document, table)?);
             }
         }
-        created_parents.sort_by_key(Vec::len);
+        let bytes = render_bytes(&self.path, &document, self.format)?;
+        match existing {
+            Some(existing) => dir.replace(&name, &bytes, &existing.permissions)?,
+            // Absent: created exclusively, never through a link.
+            None => {
+                let mut file = dir.create_file(&name)?;
+                restore.created_identity = FileIdentity::of(&file, &self.path).ok();
+                file.write_all(&bytes).map_err(io_error(&self.path))?;
+            }
+        }
+        Ok(restore)
+    }
+
+    /// For a file the launcher rewrites: only record each session key's
+    /// value in the file as it is now (or that it is absent). Whole entries
+    /// are written only into a file delivery writes itself.
+    fn record_for_launcher(&self, home: &Root) -> Result<KeyedRestore, DeliveryError> {
+        if let KeyedMerge::WholeEntries(_) = self.merge {
+            return Err(parse_error(
+                &self.path,
+                "whole entries are written only into a file delivery writes itself".to_string(),
+            ));
+        }
+        let mut document = None;
+        if let Some((dir, name)) = Dir::existing_parent_of(home, &self.path)? {
+            if let Some(mut file) = dir.open_existing_read_only(&name)? {
+                let existing = read_all(&self.path, &mut file)?;
+                document = Some(parse_bytes(&self.path, &existing.contents, self.format)?);
+            }
+        }
+        let (originals, created_parents) =
+            self.originals(&document.unwrap_or_else(|| Value::Object(Map::new())));
         Ok(KeyedRestore {
             home: home.clone(),
             path: self.path.clone(),
             format: self.format,
             originals,
             created_parents,
-            created_file: self.write && !existed,
-            created_identity,
+            created_file: false,
+            created_identity: None,
+            entries: None,
         })
+    }
+
+    /// Each session key and its value in `document` (`None`: absent), and
+    /// the tables the session's keys create there, shallowest first.
+    fn originals(&self, document: &Value) -> (Originals, Vec<Vec<String>>) {
+        let mut originals = Vec::new();
+        let mut created_parents: Vec<Vec<String>> = Vec::new();
+        for leaf in leaves(&self.values) {
+            for depth in 1..leaf.len() {
+                let parent = leaf[..depth].to_vec();
+                if get(document, &parent).is_none() && !created_parents.contains(&parent) {
+                    created_parents.push(parent);
+                }
+            }
+            originals.push((leaf.clone(), get(document, &leaf).cloned()));
+        }
+        created_parents.sort_by_key(Vec::len);
+        (originals, created_parents)
+    }
+
+    /// Write each entry of the values' table at `table` into `document`'s
+    /// table, whole. Refused, with `document` unchanged, when `document`
+    /// already has an entry of one of those names, or something on the way
+    /// to the table is not a table.
+    fn add_entries(
+        &self,
+        document: &mut Value,
+        table: &[String],
+    ) -> Result<WrittenEntries, DeliveryError> {
+        for depth in 1..=table.len() {
+            if get(document, &table[..depth]).is_some_and(|value| !value.is_object()) {
+                return Err(parse_error(
+                    &self.path,
+                    format!("{} is not a table", table[..depth].join(".")),
+                ));
+            }
+        }
+        let ours: Vec<(&String, &Value)> = get(&self.values, table)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .collect();
+        let present = get(document, table).and_then(Value::as_object);
+        if let Some((name, _)) = ours
+            .iter()
+            .find(|(name, _)| present.is_some_and(|present| present.contains_key(*name)))
+        {
+            return Err(DeliveryError::EntryOccupied {
+                path: self.path.clone(),
+                entry: (*name).clone(),
+            });
+        }
+        let mut written = Vec::with_capacity(ours.len());
+        for (name, entry) in ours {
+            let mut at = table.to_vec();
+            at.push(name.clone());
+            set(document, &at, entry.clone());
+            written.push((name.clone(), entry_bytes(entry)));
+        }
+        Ok(WrittenEntries {
+            table: table.to_vec(),
+            written,
+        })
+    }
+}
+
+/// The tables on the way to `table`, `table` itself included, that
+/// `document` does not have, shallowest first.
+fn missing_tables(document: &Value, table: &[String]) -> Vec<Vec<String>> {
+    (1..=table.len())
+        .map(|depth| table[..depth].to_vec())
+        .filter(|parent| get(document, parent).is_none())
+        .collect()
+}
+
+impl WrittenEntries {
+    /// Remove from `document` each entry delivery wrote that is still
+    /// exactly what it wrote, and return the names of those that are there
+    /// but changed, which stay. An entry that is gone needs no removal.
+    fn take_out(&self, document: &mut Value) -> Vec<String> {
+        let mut changed = Vec::new();
+        let Some(table) = get_mut(document, &self.table).and_then(Value::as_object_mut) else {
+            return changed;
+        };
+        for (name, content) in &self.written {
+            match table.get(name) {
+                None => {}
+                Some(entry) if entry_bytes(entry) == *content => {
+                    table.remove(name);
+                }
+                Some(_) => changed.push(name.clone()),
+            }
+        }
+        changed
     }
 }
 
@@ -404,12 +621,22 @@ impl KeyedRestore {
     /// is refused and left, with whatever it points to, and so are a home
     /// that is no longer the one delivery used, something that is not a
     /// regular file, a file with more than one hard link and a file the
-    /// current user does not own ([`Dir::read_for_rewrite`]). The file is replaced as a whole, keeping its read, write
-    /// and execute bits ([`Dir::replace`]).
+    /// current user does not own ([`Dir::read_for_rewrite`]). The file is
+    /// replaced as a whole, keeping its read, write and execute bits
+    /// ([`Dir::replace`]), while teardown holds the lock of its directory,
+    /// on Unix ([`Dir::lock`]; [`DeliveryError::Busy`] after
+    /// [`EXCLUDE_LOCK_WAIT`]).
+    ///
+    /// Whole entries ([`KeyedMerge::WholeEntries`]): only the entries this
+    /// delivery wrote are removed, each only while it is still exactly what
+    /// delivery wrote. An entry changed since stays, with every other entry,
+    /// and is reported ([`DeliveryError::EntriesChanged`], after the file is
+    /// rewritten without the others).
     pub fn restore(&self) -> Result<(), DeliveryError> {
         let Some((dir, name)) = Dir::existing_parent_of(&self.home, &self.path)? else {
             return Ok(());
         };
+        let _locked = dir.lock(EXCLUDE_LOCK_WAIT)?;
         let Some(existing) = dir.read_for_rewrite(&name)? else {
             return Ok(());
         };
@@ -420,6 +647,10 @@ impl KeyedRestore {
                 None => remove(&mut document, path),
             }
         }
+        let changed = match &self.entries {
+            Some(entries) => entries.take_out(&mut document),
+            None => Vec::new(),
+        };
         for parent in self.created_parents.iter().rev() {
             if get(&document, parent)
                 .is_some_and(|value| value.as_object().is_some_and(Map::is_empty))
@@ -439,7 +670,15 @@ impl KeyedRestore {
             }
         }
         let bytes = render_bytes(&self.path, &document, self.format)?;
-        dir.replace(&name, &bytes, &existing.permissions)
+        dir.replace(&name, &bytes, &existing.permissions)?;
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(DeliveryError::EntriesChanged {
+                path: self.path.clone(),
+                entries: changed,
+            })
+        }
     }
 
     /// The file.
@@ -460,6 +699,7 @@ mod tests {
             format,
             values,
             write,
+            merge: KeyedMerge::Keys,
         }
     }
 
@@ -588,6 +828,7 @@ mod tests {
             format: KeyedFormat::Json,
             values: json!({"notifications": false}),
             write: true,
+            merge: KeyedMerge::Keys,
         };
         let restore = keyed.deliver(&Root::planned(&keyed.home), &mut Vec::new()).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -604,12 +845,100 @@ mod tests {
             format: KeyedFormat::Json,
             values: json!({"notifications": false}),
             write: true,
+            merge: KeyedMerge::Keys,
         };
         assert!(
             keyed.deliver(&Root::planned(&keyed.home), &mut Vec::new()).is_err(),
             "delivery wrote through a link"
         );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), outside_text);
+    }
+
+    /// `~/.cursor/mcp.json` of `home` with `servers` as whole entries.
+    fn mcp_entries(home: &Path, servers: Value) -> KeyedFile {
+        KeyedFile {
+            home: home.to_path_buf(),
+            path: home.join(".cursor/mcp.json"),
+            format: KeyedFormat::Json,
+            values: json!({ "mcpServers": servers }),
+            write: true,
+            merge: KeyedMerge::WholeEntries(vec!["mcpServers".to_string()]),
+        }
+    }
+
+    /// An entry of the same name that is in the file when delivery
+    /// writes (it appeared after the launch was planned) is refused as
+    /// `location-occupied`, and the file is left byte for byte as it was:
+    /// nothing is merged into the existing entry, and the launch's other
+    /// entry is not written either.
+    #[test]
+    fn an_entry_already_in_the_file_at_delivery_is_refused_and_left_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cursor/mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let own = "{\"mcpServers\":{\"s\":{\"command\":\"theirs\",\"env\":{\"TOKEN\":\"t\"}}}}\n";
+        std::fs::write(&path, own).unwrap();
+        let keyed = mcp_entries(
+            dir.path(),
+            json!({"s": {"command": "ours", "args": ["--x"]}, "other": {"command": "o"}}),
+        );
+        let refused = keyed.deliver(&Root::planned(dir.path()), &mut Vec::new());
+        assert!(
+            matches!(&refused, Err(DeliveryError::EntryOccupied { entry, .. }) if entry == "s"),
+            "{refused:?}"
+        );
+        assert!(refused.unwrap_err().to_string().contains("location-occupied"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+    }
+
+    /// Delivery writes each entry whole beside the entries already
+    /// there, and teardown removes only its own, each while it is still
+    /// what delivery wrote. One changed since is left as it was changed and
+    /// reported; the session's other entry and the file's own still go and
+    /// stay respectively.
+    #[test]
+    fn an_entry_changed_after_delivery_is_left_at_teardown_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cursor/mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"mcpServers": {"users": {"command": "u"}}}"#).unwrap();
+        let ours = json!({
+            "s": {"command": "ours", "env": {"A": "1"}, "cwd": "/w"},
+            "t": {"url": "http://t", "headers": {"H": "v"}},
+        });
+        let keyed = mcp_entries(dir.path(), ours.clone());
+        let restore = keyed.deliver(&Root::planned(dir.path()), &mut Vec::new()).unwrap();
+        let during: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(during["mcpServers"]["s"], ours["s"]);
+        assert_eq!(during["mcpServers"]["t"], ours["t"]);
+        assert_eq!(during["mcpServers"]["users"], json!({"command": "u"}));
+
+        let mut changed = during.clone();
+        changed["mcpServers"]["s"]["env"]["A"] = json!("2");
+        std::fs::write(&path, changed.to_string()).unwrap();
+        let reported = restore.restore();
+        assert!(
+            matches!(&reported, Err(DeliveryError::EntriesChanged { entries, .. }) if entries == &["s"]),
+            "{reported:?}"
+        );
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            json!({"mcpServers": {
+                "users": {"command": "u"},
+                "s": {"command": "ours", "env": {"A": "2"}, "cwd": "/w"},
+            }})
+        );
+    }
+
+    /// Whole entries go only into a file delivery writes itself.
+    #[test]
+    fn whole_entries_are_refused_for_a_launcher_rewritten_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keyed = mcp_entries(dir.path(), json!({"s": {"command": "c"}}));
+        keyed.write = false;
+        assert!(keyed.deliver(&Root::planned(dir.path()), &mut Vec::new()).is_err());
+        assert!(!keyed.path.exists());
     }
 
     #[test]
