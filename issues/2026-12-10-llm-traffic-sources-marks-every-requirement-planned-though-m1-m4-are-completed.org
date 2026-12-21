@@ -7,7 +7,7 @@
   :area: =specs/LLM-Traffic-Sources.md= (Status, LTS-AREQ1-5), =milestones/2026-11-06-LLM-Traffic-Sources.milestones.org=
   :severity: low
   :classification: CONTRADICTS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

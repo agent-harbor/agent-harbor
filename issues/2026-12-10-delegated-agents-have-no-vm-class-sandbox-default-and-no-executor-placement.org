@@ -34,7 +34,7 @@
   Read only. =git grep allow_lower_tier_sandbox= finds only store, types
   and execution-profile plumbing (=crates/ah-execution-profiles=), no
   reader in =crates/ah-delegated-agent-session=. Audit item DAL-13 of
-  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+  internal review record.
 
 * Related
 

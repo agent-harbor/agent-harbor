@@ -36,7 +36,7 @@
 * Related
 
   - =issues/2026-12-10-external-conversation-routing-calls-the-shipped-group-branch-future-work.org= (the spec still calls this branch future work).
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECR-1.
+  - internal review record, finding ECR-1.
 
 * Confirmation
 

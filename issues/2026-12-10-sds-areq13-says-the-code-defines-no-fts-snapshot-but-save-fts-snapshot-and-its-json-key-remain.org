@@ -34,7 +34,7 @@
 * Related
 
   - =issues/2026-12-10-the-chat-history-spec-still-describes-the-retired-blind-index-and-k-fts.org= (the spec side of the same retirement).
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-10.
+  - internal review record, finding ECHD-10.
 
 * Confirmation
 

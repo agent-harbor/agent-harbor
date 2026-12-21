@@ -42,7 +42,7 @@
   Read only:
   =git grep -c pg-migrations 3f2dea326c -- crates/ah-local-db/tests/fixtures/migration_checksums.sha384 crates/ah-local-db/tests/migration_policy.rs scripts/hooks/check-migrations-append-only.py=
   finds nothing. Audit
-  item DPG-2 in =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+  item DPG-2 in internal review record.
 
 * Related
 

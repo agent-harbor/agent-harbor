@@ -10,7 +10,7 @@ A test name identifies what to inspect, without implying a new run.
 ## macOS sandbox
 
 `Mac-AgentHarborFS-Sandbox-Tests.status.md` (1,005 lines) →
-[March 11 report and December observations](2026-03-11-Mac-AgentHarborFS-Sandbox-Tests.md).
+an internal review record.
 The [Sandbox Hardening plan](../../../milestones/2026-09-29-Sandbox-Hardening-and-Cleanup.milestones.org)
 owns the remaining daemon checks. The March numbering restarts at 1.
 The “production-ready” conclusion does not establish all twelve earlier items.
@@ -28,7 +28,7 @@ The “production-ready” conclusion does not establish all twelve earlier item
   path policy, routing, skips and isolation checks. The December write blocker
   predates [Unix copy-up](../../../crates/agentharborfs-core/src/vfs.rs)
   at 9893 and [test_fd_open_write_copyup_from_lower](../../../crates/agentharborfs-core/src/tests/unix.rs)
-  at 1322. These do not resolve the [transport and symlink observations](2026-03-11-Mac-AgentHarborFS-Sandbox-Tests.md#remaining-failing-tests)
+  at 1322. These do not resolve the observations of an internal review record
   on macOS. Check the CLI's socket override tests at 9528–9578 and staging
   code at 2704 against [MACSB-AREQ4](../../../specs/Sandboxing/Local-Sandboxing-on-macOS.md).
   The full overlay remains with [Native Session Migration](../../../milestones/Native-Session-Migration.milestones.org)
@@ -46,7 +46,7 @@ The “production-ready” conclusion does not establish all twelve earlier item
 - **11 (March 6–7).** MACINT-M2 retains limits, input validation, audit,
   timeout, cleanup and recovery. Server lines 2920 and 3802 handle inactivity.
   That leaves the combined failure and shutdown tests open. The
-  [optional ideas](2026-03-11-Mac-AgentHarborFS-Sandbox-Tests.md#known-issues--future-work)
+  optional ideas of an internal review record
   remain proposals, with follower coverage folded into MACINT-M1.
 
 ## Process fleet

@@ -7,7 +7,7 @@
   :area: =crates/ah-cli/src/session_cmd.rs= (=format_upgrade_column=), =crates/ah-cli/src/upgrade_cmd.rs= (=agent_upgrade_label=)
   :severity: medium
   :classification: MISSING
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

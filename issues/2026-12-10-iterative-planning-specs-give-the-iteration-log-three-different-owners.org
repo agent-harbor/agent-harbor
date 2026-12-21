@@ -7,7 +7,7 @@
   :area: =specs/Iterative-Planning-Decisions.md= (D3), =specs/Iterative-Planning.md= (§ Output path), =specs/IP-M13-Live-Validation.md=, =specs/Iterative-Planning-Risks.md= (R4)
   :severity: low
   :classification: CONTRADICTS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

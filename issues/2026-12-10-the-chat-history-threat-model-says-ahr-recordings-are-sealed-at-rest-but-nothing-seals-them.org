@@ -44,7 +44,7 @@
 * Related
 
   - =issues/2026-12-10-the-ahre-envelope-header-and-aad-differ-from-the-chat-history-spec.org= (the envelope's format, once something calls it).
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-2.
+  - internal review record, finding ECHD-2.
 
 * Confirmation
 

@@ -42,7 +42,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding DAL-9.
+  - internal review record, finding DAL-9.
 
 * Confirmation
 

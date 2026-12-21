@@ -43,7 +43,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-8.
+  - internal review record, finding ECHD-8.
 
 * Confirmation
 

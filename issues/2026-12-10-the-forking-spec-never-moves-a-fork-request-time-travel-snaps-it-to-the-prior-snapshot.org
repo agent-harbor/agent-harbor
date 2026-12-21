@@ -45,7 +45,7 @@
 * Related
 
   - =milestones/2026-11-30-Fault-Injection-and-Forking-Gaps.milestones.org= (=AFG-M5=, fork-point validation).
-  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger internal review record (area 3p-c).
 
 * Confirmation
 

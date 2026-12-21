@@ -71,7 +71,7 @@
 
 * Related
 
-  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+  - internal review record
 
 * Confirmation
 

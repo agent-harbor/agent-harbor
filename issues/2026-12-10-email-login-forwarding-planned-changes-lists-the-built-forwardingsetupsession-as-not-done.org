@@ -28,7 +28,7 @@
   Found by reading code at 3f2dea326c; nothing was run.
 
   Read only. Audit item ELF-2 of
-  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=. The status-table
+  internal review record. The status-table
   cite was corrected from :54 to :55 in the format pass.
 
 * Related

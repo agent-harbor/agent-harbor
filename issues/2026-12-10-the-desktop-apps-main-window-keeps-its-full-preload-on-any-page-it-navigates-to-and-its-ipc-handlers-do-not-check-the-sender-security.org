@@ -116,7 +116,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-desktop.md= (finding D4).
+  - internal review record (finding D4).
   - issues/2026-12-10-the-desktop-app-loads-whatever-loopback-port-a-stale-webui-pid-names-into-its-privileged-window-security.org.
   - issues/2026-11-05-the-automation-shell-preload-path-points-outside-the-bundle.org
     (the same shell window; a broken preload path, not this exposure).

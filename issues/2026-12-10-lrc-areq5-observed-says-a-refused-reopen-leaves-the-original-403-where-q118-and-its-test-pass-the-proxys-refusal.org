@@ -7,7 +7,7 @@
   :area: =specs/LLM-Request-Capture.md= (LRC-AREQ5), =crates/llm-api-proxy/src/remote/relay.rs= (=reopen_after=)
   :severity: low
   :classification: CONTRADICTS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

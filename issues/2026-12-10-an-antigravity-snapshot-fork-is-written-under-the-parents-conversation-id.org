@@ -46,7 +46,7 @@
 
 * Related
 
-  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger internal review record (area 3p-c).
 
 * Confirmation
 

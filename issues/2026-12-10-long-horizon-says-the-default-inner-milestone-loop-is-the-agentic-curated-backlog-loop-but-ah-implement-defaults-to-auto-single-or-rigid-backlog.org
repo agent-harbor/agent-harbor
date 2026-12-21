@@ -8,7 +8,7 @@
   :area: =specs/Long-Horizon-Task-Execution.md= §Axis B, =crates/ah-cli/src/implement.rs= (=MilestoneStrategy=, =build_loop_driver_args= auto resolution), =packages/loop-driver/src/milestone-strategy.ts=
   :severity: medium
   :classification: CONTRADICTS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

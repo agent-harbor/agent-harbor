@@ -56,7 +56,7 @@
 * Related
 
   - =2026-12-10-the-vs-code-extensions-note-counts-windsurf-crush-and-groq-among-twelve-integrated-cli-agents.org=
-  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md=.
+  - Audit ledger internal review record.
 
 * Confirmation
 

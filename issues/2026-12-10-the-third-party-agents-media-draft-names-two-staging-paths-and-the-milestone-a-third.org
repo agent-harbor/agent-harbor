@@ -54,7 +54,7 @@
     =session/prompt= is recorded in
     =2026-11-12-the-daemons-acp-socket-closes-every-connection-without-a-remote-server.org=;
     this issue is only about the path contradiction.
-  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md=.
+  - Audit ledger internal review record.
 
 * Confirmation
 

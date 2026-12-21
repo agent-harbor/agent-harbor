@@ -139,7 +139,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-ipc.md= (finding F4, and its
+  - internal review record (finding F4, and its
     deferred item 5 on the plain-connect clients, folded into this fix).
   - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.4.1, which tracks the
     sandboxed-workload side of the same fallback directory in an

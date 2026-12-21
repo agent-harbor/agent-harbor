@@ -8,7 +8,7 @@
   :area: =crates/ah-cli/src/upgrade_eager.rs= (=EagerUpgrades::tick=), =crates/ah-cli/src/upgrade_cmd.rs= (=AgentRecheck::eager_pending=), =crates/ah-tui/src/runner_handover.rs=, =crates/ah-agent-activity/src/probe.rs= (=evaluate=, =ProbeCache=), =crates/ah-agent-activity/src/declaration.rs= (=is_tested=)
   :severity: high
   :classification: MISSING
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

@@ -86,7 +86,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-tui.md= (the audit ledger, finding 6).
+  - internal review record (the audit ledger, finding 6).
 
 * Confirmation
 

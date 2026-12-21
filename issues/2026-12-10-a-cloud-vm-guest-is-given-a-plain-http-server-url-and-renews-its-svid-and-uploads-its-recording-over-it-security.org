@@ -121,4 +121,4 @@
 
   - issues/2026-12-10-the-in-guest-enrollment-sends-its-token-without-checking-the-server-tls-pin.org
   - issues/2026-12-10-aws-session-launches-leave-imdsv1-enabled-unless-require-imdsv2-is-configured.org
-  - Ledger: docs/audits/2026-12-10-threat-audit-tm-ah-vm.md.
+  - Ledger: internal review record.

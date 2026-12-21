@@ -114,7 +114,7 @@
     (the same class in the TUI's own widgets).
   - =issues/2026-12-10-session-search-excerpt-and-history-output-prints-indexed-agent-text-with-terminal-escape-sequences-intact-security.org=
     (the same class in search output).
-  - =docs/audits/2026-12-10-threat-audit-tm-ah-tui.md= (the audit ledger).
+  - internal review record (the audit ledger).
 
 * Confirmation
 

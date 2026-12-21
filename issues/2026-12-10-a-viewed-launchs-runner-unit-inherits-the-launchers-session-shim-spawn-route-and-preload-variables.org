@@ -7,7 +7,7 @@
   :area: =crates/ah-cli/src/detach.rs= (=launch_detached_run_in_user_unit=), =crates/ah-server/src/spawn.rs= (=write_systemd_environment_file=)
   :severity: medium
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

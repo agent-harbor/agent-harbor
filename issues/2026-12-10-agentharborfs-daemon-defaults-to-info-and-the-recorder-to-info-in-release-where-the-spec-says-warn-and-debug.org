@@ -7,7 +7,7 @@
   :area: =crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs= (=main=), =crates/ah-cli/src/main.rs= (=default_level=)
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

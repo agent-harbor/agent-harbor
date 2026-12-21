@@ -8,7 +8,7 @@
   :area: =specs/Local-Mode.md=, =crates/ah-server/src/paths.rs=, =crates/ah-cli/src/acp.rs= (=unified_daemon_spawn_args=), =crates/ah-cli/src/daemon/serve.rs= (=bind_rest_listener=)
   :severity: medium
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

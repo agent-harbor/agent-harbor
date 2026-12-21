@@ -65,7 +65,7 @@
 * Related
 
   - Found by the 2026-12-10 spec-vs-implementation audit (area 3p-c,
-    ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md=).
+    ledger internal review record).
   - The 3p-a audit separately claimed the "nix-ai-tools" sourcing claims in
     =Amp.md= and =Crush.md=; this issue is about the note's integration
     status, not where the packages come from.

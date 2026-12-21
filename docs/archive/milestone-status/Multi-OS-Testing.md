@@ -531,7 +531,7 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
 
 ## M5 — Simulation Harness (Cross-Platform VMs)
 
-**Implementation Plan**: See [`VM-Recipes-for-Multi-OS-Testing.md`](../../../specs/VM-Recipes-for-Multi-OS-Testing.md) for detailed design and [`VM-Recipes-for-Multi-OS-Testing.status.md`](VM-Recipes-for-Multi-OS-Testing.md) for milestone tracking (25 atomic milestones with automated verification).
+**Implementation Plan**: See [`VM-Recipes-for-Multi-OS-Testing.md`](../../../specs/VM-Recipes-for-Multi-OS-Testing.md) for detailed design. Its milestone tracking is an internal review record.
 
 **Prerequisites**: Complete milestones M0-M21 from `VM-Recipes-for-Multi-OS-Testing.status.md`:
 

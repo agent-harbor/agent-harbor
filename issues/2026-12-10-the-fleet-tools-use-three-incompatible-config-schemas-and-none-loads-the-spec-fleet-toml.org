@@ -34,7 +34,7 @@
   Found by reading code at 3f2dea326c; nothing was run.
 
   Read only (the section-8 reviewer's report). Audit item VF-5 in
-  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=. The record said
+  internal review record. The record said
   the tags were ={key, value}= structs; at 3f2dea326c the orchestrator's
   TOML tags are strings and only the conversion builds =Tag= values, as
   stated above.

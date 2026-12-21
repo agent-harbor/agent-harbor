@@ -40,7 +40,7 @@
 * Related
 
   - =issues/2026-12-10-the-chat-history-threat-model-says-ahr-recordings-are-sealed-at-rest-but-nothing-seals-them.org= (no caller uses this envelope yet).
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-3.
+  - internal review record, finding ECHD-3.
 
 * Confirmation
 

@@ -7,7 +7,7 @@
   :area: =crates/ah-rest-server/src/handlers/login.rs= (=run_login_request_expiry_sweep_at=), =crates/ah-rest-server/src/handlers/approvals.rs= (=run_granted_step_sweep_at=)
   :severity: medium
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

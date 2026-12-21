@@ -7,7 +7,7 @@
   :area: =specs/LLM-Traffic-Visualizer.md= (§ WebUI page), =specs/LLM-Traffic-Sources.md= (LTS-AREQ2, § Surfaces), =webui/app/src/pages/task-details/LlmTrafficTab.tsx=
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

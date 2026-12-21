@@ -35,7 +35,7 @@
 
 * Related
 
-  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EE-5.
+  - internal review record, finding EE-5.
 
 * Confirmation
 

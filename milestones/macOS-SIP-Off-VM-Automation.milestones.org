@@ -245,7 +245,7 @@ Key facts established by research (2026-07-20; see the strategy doc for citation
    :status: planned
    :END:
 
-   Source and original verification evidence: [[file:../docs/archive/milestone-status/VM-Recipes-for-Multi-OS-Testing.md][VM Recipes for Multi OS Testing historical record]].
+   Source and original verification evidence: an internal review record.
 
 *** Deliverables
     - [ ] Source's May 31 update explicitly supersedes M17–M22 OCR provisioning for macOS-on-macOS with Tart. Preserve open cross-host, multi-version and CI acceptance for the lanes where the record says the older path still applies, plus unresolved checks outside the Tart replacement.

@@ -7,7 +7,7 @@
   :area: =specs/Local-Mode.md= § 4, =crates/ah-cli/src/lib.rs= (=Commands=), =crates/ah-cli/src/session_cmd.rs= (=SessionCommands=)
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

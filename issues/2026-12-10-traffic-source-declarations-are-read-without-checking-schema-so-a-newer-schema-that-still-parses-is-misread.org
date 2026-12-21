@@ -7,7 +7,7 @@
   :area: =crates/ah-rest-api-contract/src/llm_traffic_sources.rs= (=TrafficSourceEvent::from_event=, =SOURCES_SCHEMA=)
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

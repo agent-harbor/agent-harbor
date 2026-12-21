@@ -7,7 +7,7 @@
   :area: =specs/Linux-Build-Host-Required-Work.md=, =crates/ah-cli/src/sandbox_selection.rs= (=--sandbox=, =--sandbox-type=)
   :severity: low
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed

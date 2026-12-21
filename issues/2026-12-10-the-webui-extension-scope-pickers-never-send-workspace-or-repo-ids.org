@@ -34,7 +34,7 @@
 
   Read only (re-checked by the section-8 reviewer: no =workspaceId= in
   =SettingsPageView.tsx=). Audit item MW-2 in
-  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+  internal review record.
 
 * Related
 

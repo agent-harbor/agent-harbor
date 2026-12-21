@@ -31,7 +31,7 @@
   Found by reading code at 3f2dea326c; nothing was run.
 
   Read only. Audit item EE-4 of
-  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+  internal review record.
 
 * Related
 

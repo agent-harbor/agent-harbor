@@ -7,7 +7,7 @@
   :area: =crates/ah-cli/src/plan.rs= (=PlanNewArgs::run_in_this_process=), =ah-lib/loops/rigid/plan.ts= (the non-dry-run body), =packages/workflow-sdk/src/plan.ts= (=parseIterationMode=)
   :severity: high
   :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :found_by: spec-vs-implementation audit ah-top-5 (internal review record)
   :END:
 
 * Observed
