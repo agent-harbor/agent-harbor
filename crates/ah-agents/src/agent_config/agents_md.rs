@@ -14,7 +14,10 @@
 //!
 //! The workspace's `AGENTS.md` files are the one at the repository root and
 //! each one in a directory between the root and the directory the agent
-//! starts in ([`chain_files`]), root first.
+//! starts in ([`chain`]), root first. Agent Harbor delivers only those that
+//! are regular files inside the repository; any other is reported by path on
+//! its own `agent-config.instructions.agents-md.not-read` line and never read
+//! (SEC-1056).
 //!
 //! # The chain
 //!
@@ -88,26 +91,161 @@ pub fn repository_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Why Agent Harbor leaves an `AGENTS.md` of the chain out (SEC-1056): the
+/// phrase the report and the read errors use.
+pub const NOT_A_REGULAR_FILE_INSIDE: &str = "not a regular file inside the repository";
+
+/// The largest `AGENTS.md` Agent Harbor reads (1 MiB); a larger one is left
+/// out of a copy or the last resort, with a reason.
+pub const MAX_AGENTS_MD_BYTES: u64 = 1024 * 1024;
+
+/// The workspace's `AGENTS.md` files for an agent starting in a directory
+/// ([`chain`]): the ones Agent Harbor delivers, and the ones it leaves out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chain {
+    /// Regular files inside the repository, root first.
+    pub files: Vec<PathBuf>,
+    /// Present in the chain but [`NOT_A_REGULAR_FILE_INSIDE`], root first:
+    /// reported by path, never read (SEC-1056).
+    pub refused: Vec<PathBuf>,
+}
+
 /// The workspace's `AGENTS.md` files for an agent starting in `start`: the
 /// repository root's and each one in a directory between the root and
 /// `start`, root first. Outside a repository, `start`'s own.
-pub fn chain_files(start: &Path) -> Vec<PathBuf> {
+///
+/// Agent Harbor delivers only a regular file inside the repository
+/// (SEC-1056): the file itself is not a symbolic link, no directory between
+/// the repository root and the file is one, the path takes no `..` step,
+/// and its canonical path is under the repository root's canonical path. Any
+/// other `AGENTS.md` in the chain is [`Chain::refused`]. A directory named
+/// `AGENTS.md` is not part of the chain.
+pub fn chain(start: &Path) -> Chain {
     let root = repository_root(start).unwrap_or_else(|| start.to_path_buf());
     let mut dirs: Vec<&Path> = start.ancestors().take_while(|dir| dir.starts_with(&root)).collect();
     dirs.reverse();
-    dirs.into_iter()
-        .map(|dir| dir.join(AGENTS_MD))
-        .filter(|path| path.is_file())
-        .collect()
+    let mut chain = Chain::default();
+    for dir in dirs {
+        let path = dir.join(AGENTS_MD);
+        // `symlink_metadata` does not follow a link: an absent path is not
+        // part of the chain, and neither is a real directory.
+        match path.symlink_metadata() {
+            Err(_) => continue,
+            Ok(metadata) if metadata.is_dir() => continue,
+            Ok(_) => {}
+        }
+        if is_regular_file_inside(&root, &path) {
+            chain.files.push(path);
+        } else {
+            chain.refused.push(path);
+        }
+    }
+    chain
+}
+
+/// The files Agent Harbor delivers for an agent starting in `start`
+/// ([`chain`]'s [`Chain::files`]).
+pub fn chain_files(start: &Path) -> Vec<PathBuf> {
+    chain(start).files
+}
+
+/// Whether `path` is a regular file inside `root` (see [`chain`]): every
+/// component below `root` is a plain name that is not a symbolic link, the
+/// file is a regular file, and its canonical path is under `root`'s.
+fn is_regular_file_inside(root: &Path, path: &Path) -> bool {
+    use std::path::Component;
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            // `..`, `.`, a root or a prefix: the path may leave the root.
+            return false;
+        };
+        cursor.push(name);
+        match cursor.symlink_metadata() {
+            Ok(metadata) if !metadata.file_type().is_symlink() => {}
+            _ => return false,
+        }
+    }
+    let is_file = path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_file());
+    let (Ok(canonical_root), Ok(canonical_path)) = (root.canonicalize(), path.canonicalize())
+    else {
+        return false;
+    };
+    is_file && canonical_path.starts_with(&canonical_root)
+}
+
+/// The text of `path`, read only if it is still the regular file
+/// [`chain`] checked: `checked` is that file's metadata, taken without
+/// following a link. The file is opened without following a final link, and
+/// the opened file must be the checked one (same device and inode on Unix),
+/// a regular file and at most [`MAX_AGENTS_MD_BYTES`] long, so a path changed
+/// between the check and the read is not read (SEC-1056). An error names the
+/// path and the reason, never any content.
+fn read_checked(path: &Path, checked: &std::fs::Metadata) -> Result<String, String> {
+    use std::io::Read;
+    let refuse = |why: &str| format!("could not read {}: {why}", path.display());
+    if !checked.file_type().is_file() {
+        return Err(refuse(NOT_A_REGULAR_FILE_INSIDE));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: a FIFO swapped in after the check must not block the
+        // launch before the metadata comparison refuses it.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|error| refuse(&error.to_string()))?;
+    let opened = file.metadata().map_err(|error| refuse(&error.to_string()))?;
+    if !opened.is_file() {
+        return Err(refuse(NOT_A_REGULAR_FILE_INSIDE));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+            return Err(refuse("the file changed after it was checked"));
+        }
+    }
+    if opened.len() > MAX_AGENTS_MD_BYTES {
+        return Err(refuse(&format!(
+            "larger than the {MAX_AGENTS_MD_BYTES}-byte limit for an AGENTS.md"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_AGENTS_MD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| refuse(&error.to_string()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_AGENTS_MD_BYTES {
+        return Err(refuse(&format!(
+            "larger than the {MAX_AGENTS_MD_BYTES}-byte limit for an AGENTS.md"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| refuse("not UTF-8 text"))
 }
 
 /// The text of `files`, root first, each headed by an HTML comment naming its
-/// absolute path, for a copy or the last resort.
+/// absolute path, for a copy or the last resort. Each file is re-checked as
+/// [`chain`] does and read with [`read_checked`].
 fn copied_text(files: &[PathBuf]) -> Result<String, String> {
     let mut parts = Vec::new();
     for path in files {
-        let text = std::fs::read_to_string(path)
+        let root = repository_root(path.parent().unwrap_or(path))
+            .unwrap_or_else(|| path.parent().unwrap_or(path).to_path_buf());
+        let checked = path
+            .symlink_metadata()
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        if !is_regular_file_inside(&root, path) {
+            return Err(format!(
+                "could not read {}: {NOT_A_REGULAR_FILE_INSIDE}",
+                path.display()
+            ));
+        }
+        let text = read_checked(path, &checked)?;
         parts.push(format!(
             "<!-- agent-config: {} (agents-md, copied at launch) -->\n{}",
             path.display(),
@@ -417,7 +555,7 @@ pub fn plan(
     };
     let facet = target.facet(INSTRUCTIONS_AGENTS_MD);
     let context = delivery.context().clone();
-    let files = chain_files(&context.workspace);
+    let Chain { files, refused } = chain(&context.workspace);
     let native = native_check(target, &facet, &context, &files);
     let push = |report: &mut LaunchReport, mut line: ReportLine, result, detail: String| {
         line.result = result;
@@ -441,6 +579,24 @@ pub fn plan(
             ),
         }
         return;
+    }
+    if !refused.is_empty() {
+        // SEC-1056: an AGENTS.md that is not a regular file inside the
+        // repository is never delivered; its own line names it by path, so
+        // the agents-md line keeps its single key.
+        report.push(ReportLine {
+            key: format!("agent-config.{INSTRUCTIONS_AGENTS_MD}.not-read"),
+            kind: "setting".to_string(),
+            name: INSTRUCTIONS_AGENTS_MD.to_string(),
+            result: ReportResult::Ignored,
+            detail: format!(
+                "not delivered by Agent Harbor ({NOT_A_REGULAR_FILE_INSIDE}): {}",
+                list(&refused)
+            ),
+            native_name: None,
+            layer: line.layer.clone(),
+            required: false,
+        });
     }
     if let ConfigSupport::Unverified(reason) = facet.support {
         push(
@@ -975,5 +1131,106 @@ mod tests {
             2
         );
         assert!(copied_text(&[ws.join("missing/AGENTS.md")]).is_err());
+    }
+
+    // SEC-1056: only a regular file inside the repository is delivered. Each
+    // test keeps a plain `AGENTS.md` as its control, which stays delivered.
+
+    /// An `AGENTS.md` that is a link is refused, whether it names a file
+    /// outside the repository or one inside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_agents_md_is_not_delivered() {
+        let (root, ws) = repo();
+        let pkg = ws.join("pkg");
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "OUTSIDE\n").unwrap();
+        std::fs::remove_file(pkg.join(AGENTS_MD)).unwrap();
+        std::os::unix::fs::symlink(&outside, pkg.join(AGENTS_MD)).unwrap();
+        let found = chain(&pkg);
+        assert_eq!(found.files, vec![ws.join(AGENTS_MD)], "{found:?}");
+        assert_eq!(found.refused, vec![pkg.join(AGENTS_MD)], "{found:?}");
+        assert_eq!(chain_files(&pkg), vec![ws.join(AGENTS_MD)]);
+
+        std::fs::remove_file(pkg.join(AGENTS_MD)).unwrap();
+        std::fs::write(pkg.join("inside.md"), "INSIDE\n").unwrap();
+        std::os::unix::fs::symlink(pkg.join("inside.md"), pkg.join(AGENTS_MD)).unwrap();
+        assert_eq!(chain(&pkg).refused, vec![pkg.join(AGENTS_MD)]);
+    }
+
+    /// An `AGENTS.md` below a linked directory is refused, even when the
+    /// agent starts in that directory.
+    #[cfg(unix)]
+    #[test]
+    fn an_agents_md_below_a_linked_directory_is_not_delivered() {
+        let (root, ws) = repo();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(AGENTS_MD), "ELSEWHERE\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, ws.join("linked")).unwrap();
+        let found = chain(&ws.join("linked"));
+        assert_eq!(found.files, vec![ws.join(AGENTS_MD)], "{found:?}");
+        assert_eq!(
+            found.refused,
+            vec![ws.join("linked").join(AGENTS_MD)],
+            "{found:?}"
+        );
+    }
+
+    /// A start directory reached through `..` cannot bring a file from
+    /// outside the repository into the chain.
+    #[test]
+    fn a_parent_directory_step_does_not_leave_the_repository() {
+        let (root, ws) = repo();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(AGENTS_MD), "OUTSIDE\n").unwrap();
+        let start = ws.join("..").join("outside");
+        let found = chain(&start);
+        assert_eq!(found.files, vec![ws.join(AGENTS_MD)], "{found:?}");
+        assert_eq!(found.refused, vec![start.join(AGENTS_MD)], "{found:?}");
+    }
+
+    /// A copy reads the file the chain checked and nothing else: a file
+    /// replaced after the check, or turned into a link, is not read, and the
+    /// error names the path without any of the file's text.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_reads_only_the_file_that_was_checked() {
+        let (root, ws) = repo();
+        let path = ws.join(AGENTS_MD);
+        let checked = path.symlink_metadata().unwrap();
+        assert_eq!(read_checked(&path, &checked).unwrap(), "root\n");
+
+        let other = ws.join("other.md");
+        std::fs::write(&other, "REPLACED\n").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let error = read_checked(&path, &checked).unwrap_err();
+        assert!(error.contains("changed after it was checked"), "{error}");
+        assert!(!error.contains("REPLACED"), "{error}");
+
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "OUTSIDE\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let error = read_checked(&path, &checked).unwrap_err();
+        assert!(!error.contains("OUTSIDE"), "{error}");
+        let error = copied_text(std::slice::from_ref(&path)).unwrap_err();
+        assert!(error.contains(NOT_A_REGULAR_FILE_INSIDE), "{error}");
+        assert!(!error.contains("OUTSIDE"), "{error}");
+    }
+
+    /// A copy takes an `AGENTS.md` of up to [`MAX_AGENTS_MD_BYTES`] and
+    /// refuses a longer one.
+    #[test]
+    fn a_copy_refuses_an_agents_md_over_the_size_limit() {
+        let (_root, ws) = repo();
+        let path = ws.join(AGENTS_MD);
+        let limit = usize::try_from(MAX_AGENTS_MD_BYTES).unwrap();
+        std::fs::write(&path, vec![b'a'; limit]).unwrap();
+        assert!(copied_text(std::slice::from_ref(&path)).is_ok());
+        std::fs::write(&path, vec![b'a'; limit + 1]).unwrap();
+        let error = copied_text(std::slice::from_ref(&path)).unwrap_err();
+        assert!(error.contains("limit"), "{error}");
     }
 }
