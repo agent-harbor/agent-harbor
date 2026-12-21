@@ -19,9 +19,15 @@
 //! Version scopes. A record holds from the version its basis was read or
 //! measured on ([`SEEDED_VERSIONS`]), so an older release, and a release whose
 //! version is unknown, have no record and read `unverified`. Qwen Code (no
-//! version in the survey), ZCode (never run: running it opens its desktop
-//! application, so its launch has no version) and the two GUI launchers
-//! (measured on macOS, SAC-M9) are `Any`. The `skills` and `mcp-servers`
+//! version in the survey) and ZCode (never run: running it opens its desktop
+//! application, so its launch has no version) are `Any`; the GUI
+//! launchers' `commands` and `rules` hold from the release SAC-M9 measured
+//! (the Antigravity GUI's `commands` from 2.39.0 and `rules` from 2.41.1,
+//! the first release all four rule triggers were observed on; the Cursor
+//! GUI's from 3.35.4), and
+//! their other records are `Any`: the Antigravity GUI's session settings
+//! `unsupported` (the launcher starts the one shared application with no
+//! setting of the session's), the rest `unverified`. The `skills` and `mcp-servers`
 //! records are the Extensions translator's facets of SAC-M0, scoped from the
 //! version that table was verified on: the Extensions translator reads them
 //! at that version (`ah_agents::extensions_translate::extension_piece_support`).
@@ -47,8 +53,11 @@ use ah_domain_types::AgentSoftware as A;
 use super::capabilities::VersionScope;
 use super::config_facet::ConfigSupport::{Partial, Supported, Unsupported, Unverified};
 use super::config_facet::{
-    AgentsMdStep, Basis, ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS,
-    NativeForm, RuleFile, ValueMapping, Via,
+    ANTIGRAVITY_GUI_LAUNCHER, ANTIGRAVITY_GUI_NO_SESSION_MCP, ANTIGRAVITY_GUI_NO_SESSION_SETTINGS,
+    ANTIGRAVITY_GUI_NOT_MEASURED, ANTIGRAVITY_GUI_RULES_VERSION, AgentsMdStep, Basis,
+    CURSOR_GUI_EARLIER_RELEASE, CURSOR_GUI_MEASURED_VERSION, CURSOR_GUI_NOT_MEASURED_KEY,
+    ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS, NativeForm, RuleFile,
+    ValueMapping, Via, measured_sac_m9, measured_sac_m9_cursor,
 };
 
 /// The facet keys, relative to `agent-config.` (the `<agent>` keys are
@@ -114,8 +123,10 @@ pub const UI_NOTIFICATIONS: &str = "ui.notifications";
 pub const UI_STATUS_LINE: &str = "ui.status-line";
 
 /// The version each launcher agent's records were seeded at: the version the
-/// survey measured or read, for the GUI launchers the version their skill and
-/// MCP facets were verified on (their other records are `Any`), and `None`
+/// survey measured or read, for the Cursor GUI the version its skill and MCP
+/// facets were verified on (its other records are `Any`), for the Antigravity
+/// GUI the release SAC-M9 measured both its commands and its rules on
+/// (`ANTIGRAVITY_GUI_RULES_VERSION`), and `None`
 /// where every record is `Any`.
 /// `sac_m10_facet_entry_for_every_agent_and_concept` reads every key at it.
 pub const SEEDED_VERSIONS: &[(A, Option<&str>)] = &[
@@ -134,7 +145,7 @@ pub const SEEDED_VERSIONS: &[(A, Option<&str>)] = &[
     (A::Zcode, None),
     (A::MinimaxCode, Some("0.7.6")),
     (A::AntiGravity, Some("1.5.5")),
-    (A::Antigravity, Some("2.2.1")),
+    (A::Antigravity, Some(ANTIGRAVITY_GUI_RULES_VERSION)),
 ];
 
 // The version scope of each agent's records.
@@ -209,7 +220,9 @@ const SWITCHES_SECTION: Basis =
 const UI_SECTION: Basis =
     documented("specs/Shared-Agent-Configuration/Session-Settings.md § Terminal presentation");
 const GUI_UNMEASURED_BASIS: Basis = documented(
-    "specs/Shared-Agent-Configuration/ (the GUI launchers are measured on macOS, SAC-M9)",
+    "specs/Shared-Agent-Configuration/ (SAC-M9 measured the GUI launchers' commands and rules \
+     only: the Antigravity GUI's commands from 2.39.0 and rules from 2.41.1, the Cursor GUI's \
+     from 3.35.4)",
 );
 
 /// A hook record measured on `version`: `record` names the observations
@@ -277,9 +290,8 @@ const fn pieces(date: &'static str) -> Basis {
     }
 }
 
-const CURSOR_GUI_UNMEASURED: &str = "the Cursor GUI launcher is measured on macOS (SAC-M9)";
-const ANTIGRAVITY_GUI_UNMEASURED: &str =
-    "the Antigravity GUI launcher is measured on macOS (SAC-M9)";
+const CURSOR_GUI_UNMEASURED: &str = CURSOR_GUI_NOT_MEASURED_KEY;
+const ANTIGRAVITY_GUI_UNMEASURED: &str = ANTIGRAVITY_GUI_NOT_MEASURED;
 const NOT_APPLIED_ALWAYS: &str = "the agent has no scoped rules: only an `always` rule is folded \
                                   into the instructions, and loading another always would \
                                   change its meaning";
@@ -881,11 +893,29 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         ("model-decision", Supported),
         ("manual", Supported),
     ]),
+    // SAC-M9 (`CURSOR_GUI_MEASURED_VERSION`): the application lists each
+    // workspace rule `.cursor/rules/<name>.mdc` in its Customize view, for
+    // all four types; the type mapping is the bundle's (Cursor reads no
+    // user-level rule file, so rules stay in the workspace).
+    r(
+        A::Cursor,
+        VersionScope::From(CURSOR_GUI_MEASURED_VERSION),
+        RULES,
+        Supported,
+        measured_sac_m9_cursor(CURSOR_GUI_MEASURED_VERSION),
+    )
+    .form(rule(RuleFile::CursorMdc))
+    .features(&[
+        ("always", Supported),
+        ("paths", Supported),
+        ("model-decision", Supported),
+        ("manual", Supported),
+    ]),
     r(
         A::Cursor,
         CURSOR_GUI,
         RULES,
-        Unverified(CURSOR_GUI_UNMEASURED),
+        Unverified(CURSOR_GUI_EARLIER_RELEASE),
         GUI_UNMEASURED_BASIS,
     ),
     r(A::Opencode, OPENCODE, RULES, Supported, INSTRUCTIONS_TABLE)
@@ -935,11 +965,44 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("model-decision", Supported),
             ("manual", Supported),
         ]),
+    // SAC-M9 measurement (Antigravity.app, macOS 26.5.1, 2026-12-16): a
+    // rule `.agents/rules/<name>.md` in an untracked, excluded path of a git
+    // workspace is loaded by the application's own language server
+    // (`GetAllRules` for the workspace) with the trigger its frontmatter
+    // names: `always_on` on 2.39.0, and `always_on`, `glob` (with its
+    // anchored `globs`), `model_decision` and `manual` on 2.41.1
+    // (sac_m9_gui_launchers_rule3_delivery); 2.39.0's bundled
+    // `migrate-agent-settings` skill documents the same four triggers, but
+    // only `always_on` was observed there, so the record holds from 2.41.1
+    // (`ANTIGRAVITY_GUI_RULES_VERSION`).
+    // 2.41.1 also loads `$HOME/.gemini/config/rules/<name>.md` with the same
+    // triggers (user global scope; SAC-M9, 2026-12-17): the launcher's rule 2
+    // when the application instance runs with the session's own home. `ah
+    // antigravity` reaches the user's own application, whose
+    // `~/.gemini/config/rules` every session shares, so its rules go to the
+    // workspace (`ah_agents::agent_config::delivery::launch_home`).
+    r(
+        A::Antigravity,
+        VersionScope::From(ANTIGRAVITY_GUI_RULES_VERSION),
+        RULES,
+        Supported,
+        measured_sac_m9(ANTIGRAVITY_GUI_RULES_VERSION),
+    )
+    .form(rule(RuleFile::AntigravityRule))
+    .features(&[
+        ("always", Supported),
+        ("paths", Supported),
+        ("model-decision", Supported),
+        ("manual", Supported),
+    ]),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
         RULES,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
+        Unverified(
+            "not measured: the Antigravity GUI loaded rules of all four triggers from 2.41.1 \
+             (2.39.0 was observed with always_on only; earlier releases were not measured)",
+        ),
         GUI_UNMEASURED_BASIS,
     ),
     // ---- skills
@@ -1185,14 +1248,25 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unverified("the agent has the surface, but Agent Harbor does not deliver to it yet"),
         pieces("2026-12-04"),
     ),
+    // SEC-915: the Antigravity GUI launcher writes nothing in the user's own
+    // ~/.gemini. The application's MCP servers are read from the user's
+    // `~/.gemini/config/mcp_config.json` and a plugin's `mcp_config.json`
+    // (its bundled MCP documentation, language server 2.42.0), and
+    // `ah antigravity` runs the user's own application, so no server has a
+    // session-private location. A workspace `.agents/mcp_config.json` is
+    // documented for the CLI but not measured in the GUI.
     r(
         A::Antigravity,
-        VersionScope::From("2.2.1"),
+        ANTIGRAVITY_GUI,
         MCP_SERVERS,
-        Supported,
-        pieces("2026-07-17"),
-    )
-    .form(file("~/.gemini/config/mcp_config.json")),
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_MCP),
+        Basis::Documented {
+            source: "the Antigravity GUI launcher (crates/ah-agents/src/antigravity_gui.rs: the \
+                     user's own application) and the MCP documentation bundled in Antigravity \
+                     2.42.0's language server",
+            date: "2026-12-19",
+        },
+    ),
     // ---- subagents: SAC-M4's measured records,
     // `super::config_facet::SUBAGENT_RECORDS`.
     // ---- model-tiers
@@ -1347,8 +1421,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         MODEL_TIERS,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- hooks
     //
@@ -1809,8 +1883,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         EFFORT,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- agents.<agent>.effort
     r(
@@ -1831,8 +1905,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         "agents.antigravity.effort",
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- agents.<agent>.model
     // The terminal launchers' records (the launcher's model option) are
@@ -1859,8 +1933,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         "agents.antigravity.model",
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- env
     r(
@@ -1874,8 +1948,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         ENV,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- context.ignore
     r(
@@ -1994,8 +2068,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         CONTEXT_RESPECT_GITIGNORE,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- telemetry
     r(
@@ -2023,8 +2097,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         TELEMETRY,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- auto-memory
     r(
@@ -2045,8 +2119,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         AUTO_MEMORY,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- commit-attribution
     r(
@@ -2081,8 +2155,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         COMMIT_ATTRIBUTION,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- ui.theme
     r(
@@ -2117,8 +2191,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         UI_THEME,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- ui.notifications
     r(
@@ -2153,8 +2227,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         UI_NOTIFICATIONS,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
     // ---- ui.status-line
     r(
@@ -2182,7 +2256,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         A::Antigravity,
         ANTIGRAVITY_GUI,
         UI_STATUS_LINE,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
+        Unsupported(ANTIGRAVITY_GUI_NO_SESSION_SETTINGS),
+        ANTIGRAVITY_GUI_LAUNCHER,
     ),
 ];

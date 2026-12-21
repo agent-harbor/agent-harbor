@@ -65,8 +65,10 @@ const UNSUPPORTED: ExtensionPieceSupport = ExtensionPieceSupport::Unsupported;
 /// A facet is `Supported` where the survey verified the native surface (vendor
 /// docs or the installed CLI) and Agent Harbor delivers to it; `Unverified`
 /// where the agent has the surface but Agent Harbor does not (yet) deliver to
-/// it, or delivers only into an isolated home; `Unsupported` only where the
-/// agent has no local surface at all. The comment on each row cites the survey.
+/// it, or delivers only into an isolated home; `Unsupported` where the
+/// agent has no local surface at all, or (the Antigravity GUI's MCP servers,
+/// SEC-915) where its only location is the user's own home, which a launch
+/// never writes. The comment on each row cites the survey.
 const SURVEY_ROWS: &[(
     AgentSoftware,
     ExtensionPieceSupport,
@@ -160,10 +162,13 @@ const SURVEY_ROWS: &[(
         UNVERIFIED,
         Some(false),
     ),
+    // The Antigravity GUI's MCP servers live in the user's own
+    // `~/.gemini/config/mcp_config.json`, which its launcher never writes
+    // (SEC-915): `unsupported`, `no-session-private-location`.
     (
         AgentSoftware::Antigravity,
         UNVERIFIED,
-        on("~/.gemini/config/mcp_config.json"),
+        UNSUPPORTED,
         Some(false),
     ),
     // No local surface at all.

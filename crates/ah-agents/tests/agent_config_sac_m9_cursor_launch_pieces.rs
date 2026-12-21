@@ -1,0 +1,783 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SEC-914: the skills and MCP servers a launch hands the Cursor launchers
+//! (`ah cursor-gui`, the Cursor GUI, and `ah cursor`, the Cursor CLI) go
+//! through Shared Agent Configuration delivery
+//! (`ah_agents::agent_config::launch_pieces`), with the session's exclude
+//! block and teardown, and never over a file that is already there.
+//!
+//! Each test runs a launch's preparation as a launch runs it: the plan with
+//! the launch's skills and MCP servers, delivery, the launcher's own
+//! `prepare_launch` (which no longer writes either), and teardown. It then
+//! compares the workspace, its `info/exclude`, the home the launch names and
+//! a stand-in for the user's own home byte for byte with their state before.
+//!
+//! No mocks: the real planner, delivery, keyed merge, teardown and launchers
+//! work in real temporary git repositories. Nothing is launched: the
+//! launchers only prepare their commands. The user's own home is a temporary
+//! stand-in (`_AH_TEST_HOME`, which `ah_core::is_callers_own_home` reads),
+//! never the operator's.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ah_agents::AgentExecutor as _;
+use ah_agents::agent_config::delivery::{
+    AgentHome, DeliveryContext, NO_SESSION_PRIVATE_LOCATION, launch_home,
+};
+use ah_agents::agent_config::report::{ReportLine, ReportResult};
+use ah_agents::agent_config::{
+    AgentConfigInputs, AgentConfigPlan, LaunchFacts, TargetAgent, plan_for_launch,
+};
+use ah_agents::mcp_config::{McpServerConfig, McpTransportType};
+use ah_agents::{AgentLaunchConfig, SkillConfig};
+use ah_config_types::agent_config::{NoConsent, resolve_agent_config};
+use ah_config_types::policy_floor::SessionPolicy;
+use ah_domain_types::AgentSoftware;
+use ah_process_output::ReliableOutput as _;
+use ah_scenario_format::agent_question::config_facet::CURSOR_GUI_MEASURED_VERSION;
+
+/// The Cursor CLI release the configuration facet was seeded at.
+const CURSOR_CLI_VERSION: &str = "2026.11.10-731fb78";
+
+/// The user's own rule file, at the path the launchers used to overwrite
+/// with a skill of the same name.
+const USERS_RULE: &str = "---\ndescription: the user's own\n---\nmine\n";
+/// The repository's (or the user's) own MCP configuration.
+const OWN_MCP_JSON: &str = "{\n  \"mcpServers\": {\n    \"repo-server\": {\"type\": \"stdio\", \"command\": \"repo\"}\n  }\n}\n";
+/// The user's own skill in their own home.
+const USERS_SKILL: &str = "---\nname: notes\ndescription: the user's own\n---\nmine\n";
+/// The skill the launch carries.
+const LAUNCH_SKILL: &str = "---\nname: notes\ndescription: from the launch\n---\nSEC-914-SKILL\n";
+
+/// A per-test log under `.result/sac-m9-tests/`, named on failure only.
+struct TestLog {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.result/sac-m9-tests");
+        fs::create_dir_all(&root).expect("create the log directory");
+        let (file, path) = tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .suffix(".log")
+            .tempfile_in(root)
+            .expect("create the log")
+            .keep()
+            .expect("keep the log");
+        Self { file, path }
+    }
+
+    fn record(&mut self, label: &str, value: impl std::fmt::Debug) {
+        let _ = writeln!(self.file, "== {label}\n{value:#?}");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr(),
+                "SEC-914 test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Sets or removes an environment variable for the test, restoring it on
+/// drop. The tests that use it are serialized on the environment.
+struct EnvVar {
+    name: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvVar {
+    fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(name);
+        // SAFETY: every test that changes the environment is
+        // `serial_test::serial(env)`, so no other test thread reads it.
+        unsafe { std::env::set_var(name, value) };
+        Self { name, previous }
+    }
+
+    fn remove(name: &'static str) -> Self {
+        let previous = std::env::var_os(name);
+        // SAFETY: as in `set`.
+        unsafe { std::env::remove_var(name) };
+        Self { name, previous }
+    }
+}
+
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+}
+
+/// Keep the Cursor CLI launcher from reaching any credential of the host
+/// (its keychain projection, an exported token or endpoint) while it
+/// prepares a launch.
+fn quiet_cursor_environment() -> Vec<EnvVar> {
+    [
+        "CURSOR_AUTH_TOKEN",
+        "CURSOR_API_KEY",
+        "CURSOR_API_ENDPOINT",
+        "AH_CURSOR_PROJECT_KEYCHAIN_CREDENTIALS",
+        "AH_CURSOR_FORCE_FILE_CREDENTIALS",
+        "AH_CURSOR_FORCE_HTTP1_AGENT",
+        "AH_CURSOR_TYPED_PROMPT",
+    ]
+    .into_iter()
+    .map(EnvVar::remove)
+    .collect()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .reliable_output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A temporary launch: a git workspace, the home the launch names and a
+/// stand-in for the user's own home.
+struct Fixture {
+    _root: tempfile::TempDir,
+    base: PathBuf,
+    workspace: PathBuf,
+    launch_home: PathBuf,
+    users_home: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let base = root.path().canonicalize().expect("canonical tempdir");
+        let workspace = base.join("workspace");
+        let launch_home = base.join("home");
+        let users_home = base.join("users-home");
+        for dir in [&workspace, &launch_home, &users_home] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(workspace.join("README.md"), "tracked\n").unwrap();
+        git(&workspace, &["init", "-q"]);
+        git(&workspace, &["add", "-A"]);
+        git(&workspace, &["commit", "-q", "-m", "init"]);
+        Self {
+            _root: root,
+            base,
+            workspace,
+            launch_home,
+            users_home,
+        }
+    }
+
+    fn write(&self, path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// Commit `relative` in the workspace.
+    fn track(&self, relative: &str) {
+        git(&self.workspace, &["add", "-f", relative]);
+        git(&self.workspace, &["commit", "-q", "-m", "track"]);
+    }
+
+    fn context(&self, home: AgentHome) -> DeliveryContext {
+        DeliveryContext {
+            session_dir: self.base.join("session"),
+            home,
+            workspace: self.workspace.clone(),
+            first_turn: false,
+        }
+    }
+
+    /// Every file and directory under the workspace (not git's own objects,
+    /// but its `info/exclude`), the launch home and the user's home.
+    fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for root in [&self.workspace, &self.launch_home, &self.users_home] {
+            walk(root, &mut files);
+        }
+        let exclude = self.workspace.join(".git/info/exclude");
+        if let Ok(bytes) = fs::read(&exclude) {
+            files.insert(exclude, bytes);
+        }
+        files
+    }
+}
+
+fn walk(dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|name| name == ".git") {
+            continue;
+        }
+        if path.is_dir() {
+            files.insert(path.clone(), b"<directory>".to_vec());
+            walk(&path, files);
+        } else {
+            files.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+}
+
+fn skill() -> SkillConfig {
+    SkillConfig {
+        name: "notes".to_string(),
+        content: LAUNCH_SKILL.to_string(),
+    }
+}
+
+fn server() -> McpServerConfig {
+    McpServerConfig {
+        name: "sec914".to_string(),
+        transport_type: McpTransportType::Stdio,
+        command: Some("sec914-mcp".to_string()),
+        args: Some(vec!["--serve".to_string()]),
+        url: None,
+        env: None,
+        headers: None,
+        timeout: None,
+        tools: None,
+    }
+}
+
+fn target(agent: AgentSoftware) -> TargetAgent {
+    let version = match agent {
+        AgentSoftware::Cursor => CURSOR_GUI_MEASURED_VERSION,
+        _ => CURSOR_CLI_VERSION,
+    };
+    TargetAgent::new(agent, Some(version.to_string()))
+}
+
+/// Plan the launch's skills and MCP servers as `ah agent start` does
+/// (`agent_config_launch::apply_to_launch` hands them over in
+/// `LaunchFacts`).
+fn plan_launch(
+    agent: AgentSoftware,
+    context: &DeliveryContext,
+    config: &AgentLaunchConfig,
+) -> AgentConfigPlan {
+    let resolution = resolve_agent_config(&[], SessionPolicy::UNRESTRICTED, &NoConsent);
+    let inputs = AgentConfigInputs {
+        resolution: &resolution,
+        extensions: Vec::new(),
+        consent: &NoConsent,
+        hook_runtime: Default::default(),
+    };
+    let launch = LaunchFacts {
+        skills: config.skill_files.clone(),
+        mcp_servers: config.mcp_servers.clone(),
+        ..LaunchFacts::default()
+    };
+    plan_for_launch(&inputs, &target(agent), context, &launch)
+}
+
+fn line<'a>(plan: &'a AgentConfigPlan, kind: &str, name: &str) -> &'a ReportLine {
+    plan.report
+        .lines
+        .iter()
+        .find(|line| line.kind == kind && line.name == name)
+        .unwrap_or_else(|| panic!("a {kind} line for {name}: {:#?}", plan.report.lines))
+}
+
+/// The launcher's own preparation, which must write neither a skill nor an
+/// MCP server. A Cursor GUI launch on a host without the application ends in
+/// an error after the point where the launcher used to write them; the
+/// result does not matter here, only what it leaves on disk.
+async fn prepare(agent: AgentSoftware, config: AgentLaunchConfig, log: &mut TestLog) {
+    let prepared = match agent {
+        AgentSoftware::Cursor => ah_agents::cursor().prepare_launch(config).await,
+        _ => ah_agents::cursor_cli().prepare_launch(config).await,
+    };
+    log.record(
+        "prepare_launch",
+        prepared.map(|cmd| format!("{:?}", cmd.as_std())),
+    );
+}
+
+/// Plan, deliver, prepare and tear down one launch; returns the plan, and
+/// the snapshot taken while the session ran.
+async fn run_launch(
+    agent: AgentSoftware,
+    context: &DeliveryContext,
+    config: AgentLaunchConfig,
+    fixture: &Fixture,
+    log: &mut TestLog,
+) -> (AgentConfigPlan, BTreeMap<PathBuf, Vec<u8>>) {
+    let plan = plan_launch(agent, context, &config);
+    log.record("report", &plan.report.lines);
+    log.record("planned files", &plan.delivery.files);
+    let mut delivered = plan.deliver().expect("deliver");
+    prepare(agent, config, log).await;
+    let during = fixture.snapshot();
+    log.record("during the session", during.keys().collect::<Vec<_>>());
+    let errors = delivered.teardown();
+    assert!(errors.is_empty(), "teardown: {errors:?}");
+    (plan, during)
+}
+
+fn assert_unchanged(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+    what: &str,
+) {
+    for (path, bytes) in before {
+        assert_eq!(
+            after.get(path),
+            Some(bytes),
+            "{what}: {} changed or vanished",
+            path.display()
+        );
+    }
+    let added: Vec<_> = after.keys().filter(|path| !before.contains_key(*path)).collect();
+    assert!(added.is_empty(), "{what}: left behind {added:?}");
+}
+
+/// The production Cursor GUI launch: the application runs with the user's
+/// own home (`delivery::launch_home`).
+fn gui_production_home(fixture: &Fixture) -> AgentHome {
+    launch_home(
+        AgentSoftware::Cursor,
+        true,
+        fixture.launch_home.clone(),
+        Some(fixture.users_home.clone()),
+    )
+}
+
+fn gui_config(fixture: &Fixture) -> AgentLaunchConfig {
+    AgentLaunchConfig::new(&fixture.launch_home)
+        .working_dir(&fixture.workspace)
+        .interactive(true)
+        .copy_credentials(false)
+}
+
+/// SEC-914: a Cursor GUI launch leaves a workspace's own
+/// `.cursor/rules/<name>.md` (a file named like the launch's skill) and the
+/// repository's tracked `.cursor/mcp.json` byte for byte as they were,
+/// through preparation and teardown, and reports the skill and the server
+/// unsupported with the reason.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_gui_launch_leaves_an_existing_rule_and_mcp_json_untouched() {
+    let mut log = TestLog::new("cursor_gui_launch_leaves_an_existing_rule_and_mcp_json_untouched");
+    let fixture = Fixture::new();
+    fixture.write(
+        &fixture.workspace.join(".cursor/rules/notes.md"),
+        USERS_RULE,
+    );
+    fixture.write(&fixture.workspace.join(".cursor/mcp.json"), OWN_MCP_JSON);
+    fixture.track(".cursor/mcp.json");
+    let before = fixture.snapshot();
+
+    let context = fixture.context(gui_production_home(&fixture));
+    let config = gui_config(&fixture).skill(skill()).mcp_servers(vec![server()]);
+    let (plan, during) =
+        run_launch(AgentSoftware::Cursor, &context, config, &fixture, &mut log).await;
+
+    let skill_line = line(&plan, "skill", "notes");
+    assert_eq!(
+        skill_line.result,
+        ReportResult::Unsupported,
+        "{skill_line:?}"
+    );
+    assert!(
+        skill_line.detail.starts_with(NO_SESSION_PRIVATE_LOCATION),
+        "{skill_line:?}"
+    );
+    let server_line = line(&plan, "mcp-server", "sec914");
+    assert_eq!(
+        server_line.result,
+        ReportResult::Unsupported,
+        "{server_line:?}"
+    );
+    assert!(
+        server_line.detail.starts_with("location-occupied"),
+        "{server_line:?}"
+    );
+    assert_unchanged(&before, &during, "during the Cursor GUI session");
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor GUI teardown",
+    );
+}
+
+/// SEC-914: with no `.cursor/mcp.json` in the workspace, a Cursor GUI launch
+/// creates it with the launch's servers, lists it in the session's exclude
+/// block, and removes it at teardown, leaving the workspace as before.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_gui_launch_creates_mcp_json_only_where_none_exists_and_removes_it() {
+    let mut log =
+        TestLog::new("cursor_gui_launch_creates_mcp_json_only_where_none_exists_and_removes_it");
+    let fixture = Fixture::new();
+    let before = fixture.snapshot();
+
+    let context = fixture.context(gui_production_home(&fixture));
+    let config = gui_config(&fixture).mcp_servers(vec![server()]);
+    let (plan, during) =
+        run_launch(AgentSoftware::Cursor, &context, config, &fixture, &mut log).await;
+
+    check_created_mcp_json(&plan, &fixture, &during);
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor GUI teardown",
+    );
+}
+
+fn check_created_mcp_json(
+    plan: &AgentConfigPlan,
+    fixture: &Fixture,
+    during: &BTreeMap<PathBuf, Vec<u8>>,
+) {
+    let server_line = line(plan, "mcp-server", "sec914");
+    assert_eq!(
+        server_line.result,
+        ReportResult::Delivered,
+        "{server_line:?}"
+    );
+    let mcp_json = fixture.workspace.join(".cursor/mcp.json");
+    let created: serde_json::Value =
+        serde_json::from_slice(during.get(&mcp_json).expect("the session's .cursor/mcp.json"))
+            .expect("valid JSON");
+    assert_eq!(
+        created["mcpServers"]["sec914"]["command"], "sec914-mcp",
+        "{created:#}"
+    );
+    let exclude = String::from_utf8_lossy(
+        during.get(&fixture.workspace.join(".git/info/exclude")).expect("info/exclude"),
+    )
+    .into_owned();
+    assert!(
+        exclude.lines().any(|entry| entry == "/.cursor/mcp.json"),
+        "the exclude block lists the file: {exclude}"
+    );
+}
+
+/// SEC-914: the production Cursor GUI launch reports each skill unsupported
+/// (`no-session-private-location`: the application reads skills only from
+/// the user's home) and writes nothing for it, in the workspace or a home.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_gui_production_launch_reports_skills_unsupported_and_writes_none() {
+    let mut log =
+        TestLog::new("cursor_gui_production_launch_reports_skills_unsupported_and_writes_none");
+    let fixture = Fixture::new();
+    let before = fixture.snapshot();
+
+    let context = fixture.context(gui_production_home(&fixture));
+    let config = gui_config(&fixture).skill(skill());
+    let (plan, during) =
+        run_launch(AgentSoftware::Cursor, &context, config, &fixture, &mut log).await;
+
+    let skill_line = line(&plan, "skill", "notes");
+    assert_eq!(
+        skill_line.result,
+        ReportResult::Unsupported,
+        "{skill_line:?}"
+    );
+    assert!(
+        skill_line.detail.starts_with(NO_SESSION_PRIVATE_LOCATION),
+        "{skill_line:?}"
+    );
+    assert!(
+        plan.delivery
+            .files
+            .iter()
+            .all(|file| !file.path.to_string_lossy().contains("skill")),
+        "{:#?}",
+        plan.delivery.files
+    );
+    assert_unchanged(&before, &during, "during the Cursor GUI session");
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor GUI teardown",
+    );
+}
+
+/// SEC-914: an application instance on a home of the session's own (rule 2)
+/// still gets the skill at `~/.cursor/skills/<name>/SKILL.md` and the MCP
+/// server merged into `~/.cursor/mcp.json` of that home, nothing in the
+/// workspace, and teardown removes both.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_gui_on_its_own_home_delivers_skills_and_mcp_under_that_home() {
+    let mut log =
+        TestLog::new("cursor_gui_on_its_own_home_delivers_skills_and_mcp_under_that_home");
+    let fixture = Fixture::new();
+    let before = fixture.snapshot();
+
+    let context = fixture.context(AgentHome::Managed(fixture.launch_home.clone()));
+    let config = gui_config(&fixture).skill(skill()).mcp_servers(vec![server()]);
+    let (plan, during) =
+        run_launch(AgentSoftware::Cursor, &context, config, &fixture, &mut log).await;
+
+    check_private_home_delivery(&plan, &fixture.launch_home, &during);
+    assert!(
+        !during.keys().any(|path| path.starts_with(fixture.workspace.join(".cursor"))),
+        "nothing in the workspace: {:#?}",
+        during.keys().collect::<Vec<_>>()
+    );
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor GUI teardown",
+    );
+}
+
+fn check_private_home_delivery(
+    plan: &AgentConfigPlan,
+    home: &Path,
+    during: &BTreeMap<PathBuf, Vec<u8>>,
+) {
+    let skill_line = line(plan, "skill", "notes");
+    assert_eq!(skill_line.result, ReportResult::Delivered, "{skill_line:?}");
+    assert_eq!(
+        during.get(&home.join(".cursor/skills/notes/SKILL.md")).map(Vec::as_slice),
+        Some(LAUNCH_SKILL.as_bytes())
+    );
+    let server_line = line(plan, "mcp-server", "sec914");
+    assert_eq!(
+        server_line.result,
+        ReportResult::Delivered,
+        "{server_line:?}"
+    );
+    let merged: serde_json::Value = serde_json::from_slice(
+        during.get(&home.join(".cursor/mcp.json")).expect("the home's .cursor/mcp.json"),
+    )
+    .expect("valid JSON");
+    assert_eq!(
+        merged["mcpServers"]["sec914"]["command"], "sec914-mcp",
+        "{merged:#}"
+    );
+}
+
+/// The Cursor CLI launch with the user's own home (a host-home launch): the
+/// stand-in home is the caller's own (`_AH_TEST_HOME`).
+fn cli_host_config(fixture: &Fixture) -> (AgentLaunchConfig, AgentHome) {
+    let config = AgentLaunchConfig::new(&fixture.users_home)
+        .working_dir(&fixture.workspace)
+        .interactive(false)
+        .copy_credentials(false);
+    assert!(
+        !config.uses_isolated_home(),
+        "the stand-in is the caller's own home"
+    );
+    let home = launch_home(
+        AgentSoftware::CursorCli,
+        config.uses_isolated_home(),
+        config.home_dir.clone(),
+        Some(fixture.users_home.clone()),
+    );
+    assert_eq!(home, AgentHome::Host(fixture.users_home.clone()));
+    (config, home)
+}
+
+/// SEC-914, the Cursor CLI: a workspace's own `.cursor/rules/<name>.md` and
+/// the user's own untracked `.cursor/mcp.json` stay byte for byte as they
+/// were through a host-home launch's preparation and teardown.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_cli_launch_leaves_an_existing_rule_and_mcp_json_untouched() {
+    let mut log = TestLog::new("cursor_cli_launch_leaves_an_existing_rule_and_mcp_json_untouched");
+    let fixture = Fixture::new();
+    let _home = EnvVar::set("_AH_TEST_HOME", &fixture.users_home);
+    let _quiet = quiet_cursor_environment();
+    fixture.write(
+        &fixture.workspace.join(".cursor/rules/notes.md"),
+        USERS_RULE,
+    );
+    fixture.write(&fixture.workspace.join(".cursor/mcp.json"), OWN_MCP_JSON);
+    let before = fixture.snapshot();
+
+    let (config, home) = cli_host_config(&fixture);
+    let context = fixture.context(home);
+    let config = config.skill(skill()).mcp_servers(vec![server()]);
+    let (plan, during) = run_launch(
+        AgentSoftware::CursorCli,
+        &context,
+        config,
+        &fixture,
+        &mut log,
+    )
+    .await;
+
+    assert_eq!(
+        line(&plan, "skill", "notes").result,
+        ReportResult::Unsupported
+    );
+    let server_line = line(&plan, "mcp-server", "sec914");
+    assert_eq!(
+        server_line.result,
+        ReportResult::Unsupported,
+        "{server_line:?}"
+    );
+    assert!(
+        server_line.detail.starts_with("location-occupied"),
+        "{server_line:?}"
+    );
+    assert_unchanged(&before, &during, "during the Cursor CLI session");
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor CLI teardown",
+    );
+}
+
+/// SEC-914, the Cursor CLI: with no `.cursor/mcp.json`, a host-home launch
+/// creates it, lists it in the exclude block, and removes it at teardown.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_cli_launch_creates_mcp_json_only_where_none_exists_and_removes_it() {
+    let mut log =
+        TestLog::new("cursor_cli_launch_creates_mcp_json_only_where_none_exists_and_removes_it");
+    let fixture = Fixture::new();
+    let _home = EnvVar::set("_AH_TEST_HOME", &fixture.users_home);
+    let _quiet = quiet_cursor_environment();
+    let before = fixture.snapshot();
+
+    let (config, home) = cli_host_config(&fixture);
+    let context = fixture.context(home);
+    let config = config.mcp_servers(vec![server()]);
+    let (plan, during) = run_launch(
+        AgentSoftware::CursorCli,
+        &context,
+        config,
+        &fixture,
+        &mut log,
+    )
+    .await;
+
+    check_created_mcp_json(&plan, &fixture, &during);
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor CLI teardown",
+    );
+}
+
+/// SEC-914, the Cursor CLI: the user's own `~/.cursor/skills/<name>/SKILL.md`
+/// in a home that is not the session's is byte for byte unchanged, and the
+/// launch's skill of that name is reported unsupported
+/// (`no-session-private-location`) instead.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_cli_leaves_the_users_own_skill_in_a_home_it_does_not_own() {
+    let mut log = TestLog::new("cursor_cli_leaves_the_users_own_skill_in_a_home_it_does_not_own");
+    let fixture = Fixture::new();
+    let _home = EnvVar::set("_AH_TEST_HOME", &fixture.users_home);
+    let _quiet = quiet_cursor_environment();
+    fixture.write(
+        &fixture.users_home.join(".cursor/skills/notes/SKILL.md"),
+        USERS_SKILL,
+    );
+    let before = fixture.snapshot();
+
+    let (config, home) = cli_host_config(&fixture);
+    let context = fixture.context(home);
+    let config = config.skill(skill());
+    let (plan, during) = run_launch(
+        AgentSoftware::CursorCli,
+        &context,
+        config,
+        &fixture,
+        &mut log,
+    )
+    .await;
+
+    let skill_line = line(&plan, "skill", "notes");
+    assert_eq!(
+        skill_line.result,
+        ReportResult::Unsupported,
+        "{skill_line:?}"
+    );
+    assert!(
+        skill_line.detail.starts_with(NO_SESSION_PRIVATE_LOCATION),
+        "{skill_line:?}"
+    );
+    assert_unchanged(&before, &during, "during the Cursor CLI session");
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor CLI teardown",
+    );
+}
+
+/// SEC-914, the Cursor CLI: an isolated launch (a home Agent Harbor manages,
+/// which the CLI runs with) still gets the skill and the MCP server under
+/// that home (rule 2), nothing in the workspace, and teardown removes both.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn cursor_cli_isolated_launch_delivers_skills_and_mcp_under_its_home() {
+    let mut log = TestLog::new("cursor_cli_isolated_launch_delivers_skills_and_mcp_under_its_home");
+    let fixture = Fixture::new();
+    let _home = EnvVar::set("_AH_TEST_HOME", &fixture.users_home);
+    let _quiet = quiet_cursor_environment();
+    let before = fixture.snapshot();
+
+    let config = AgentLaunchConfig::new(&fixture.launch_home)
+        .working_dir(&fixture.workspace)
+        .interactive(false)
+        .copy_credentials(false);
+    assert!(config.uses_isolated_home());
+    let home = launch_home(
+        AgentSoftware::CursorCli,
+        config.uses_isolated_home(),
+        config.home_dir.clone(),
+        Some(fixture.users_home.clone()),
+    );
+    assert_eq!(home, AgentHome::Managed(fixture.launch_home.clone()));
+    let context = fixture.context(home);
+    let config = config.skill(skill()).mcp_servers(vec![server()]);
+    let (plan, during) = run_launch(
+        AgentSoftware::CursorCli,
+        &context,
+        config,
+        &fixture,
+        &mut log,
+    )
+    .await;
+
+    check_private_home_delivery(&plan, &fixture.launch_home, &during);
+    assert!(
+        !during.keys().any(|path| path.starts_with(fixture.workspace.join(".cursor"))),
+        "nothing in the workspace: {:#?}",
+        during.keys().collect::<Vec<_>>()
+    );
+    assert_unchanged(
+        &before,
+        &fixture.snapshot(),
+        "after the Cursor CLI teardown",
+    );
+}

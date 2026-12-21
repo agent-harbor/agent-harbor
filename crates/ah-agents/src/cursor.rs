@@ -713,32 +713,11 @@ impl AgentExecutor for CursorAgent {
             self.setup_auth_config(&config.home_dir, config.api_key.as_deref()).await?;
         }
 
-        // Merge and write MCP config if present
-        if !config.mcp_servers.is_empty() {
-            let mcp_path = config.working_dir.join(".cursor/mcp.json");
-            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
-                .map_err(AgentError::ConfigCreationFailed)?;
-        }
-
-        // Rules translation: write skill contents to <working_dir>/.cursor/rules/
-        if !config.skill_files.is_empty() {
-            let rules_dir = config.working_dir.join(".cursor/rules");
-            std::fs::create_dir_all(&rules_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create rules directory {:?}: {}",
-                    rules_dir, e
-                ))
-            })?;
-            for skill in &config.skill_files {
-                let rule_path = rules_dir.join(format!("{}.md", skill.name));
-                std::fs::write(&rule_path, &skill.content).map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!(
-                        "Failed to write rule file {:?}: {}",
-                        rule_path, e
-                    ))
-                })?;
-            }
-        }
+        // The launch's skills and MCP servers (`config.skill_files`,
+        // `config.mcp_servers`) are not written here: Shared Agent
+        // Configuration delivery places them before the launch is prepared
+        // and removes them at teardown, never over a file that is already
+        // there (`agent_config::launch_pieces`, SEC-914).
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
@@ -970,28 +949,6 @@ impl AgentExecutor for CursorAgent {
                     cmd.arg(prompt);
                 }
             }
-        }
-
-        // Install skill files
-        for skill in &config.skill_files {
-            let skill_dir = config.home_dir.join(format!(".cursor/skills/{}", skill.name));
-            std::fs::create_dir_all(&skill_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create skill directory {:?}: {}",
-                    skill_dir, e
-                ))
-            })?;
-            let skill_path = skill_dir.join("SKILL.md");
-            std::fs::write(&skill_path, &skill.content).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to write skill file {:?}: {}",
-                    skill_path, e
-                ))
-            })?;
-            info!(
-                "Cursor CLI: Installed skill '{}' at {:?}",
-                skill.name, skill_path
-            );
         }
 
         debug!("Cursor CLI command prepared successfully");
@@ -1495,9 +1452,6 @@ impl CursorAgent {
     }
 }
 
-/// Info.plist of the Cursor app bundle at its standard macOS install location.
-const CURSOR_APP_INFO_PLIST: &str = "/Applications/Cursor.app/Contents/Info.plist";
-
 /// The Cursor GUI version the launcher was last verified against (see
 /// `specs/Cursor-Launcher.md`). [`CursorGuiAgent::detect_version`] reports it
 /// when the installed bundle's version cannot be read, so that callers always
@@ -1567,24 +1521,49 @@ impl CursorGuiAgent {
 
     /// The `cursor` CLI shim used to open windows.
     ///
-    /// Cursor installs a `cursor` launcher on PATH; on macOS it also lives
-    /// inside the app bundle, which is the reliable fallback when the shim was
-    /// never installed from the command palette.
-    fn launcher_binary(&self) -> Result<PathBuf, AgentError> {
-        if let Ok(path) = which::which("cursor") {
-            return Ok(path);
+    /// On macOS the shim inside the installed bundle comes first
+    /// ([`crate::cursor_gui_app::locate`] finds the bundle by its identifier,
+    /// whether it is `Cursor.app` or `Grok Build.app`, in `/Applications` or
+    /// the user's `~/Applications` only), so the window opens in the
+    /// application whose version the launch reports. The shim is taken only
+    /// when it is installed in that bundle
+    /// ([`crate::cursor_gui_app::cli_shim`]). A `cursor` on PATH is the
+    /// fallback (Homebrew's cask links one; elsewhere Cursor's command
+    /// palette installs it), under the same owner and mode rule, and never
+    /// from inside a directory the session can write
+    /// ([`crate::cursor_gui_app::path_command`], [`Self::session_dirs`]).
+    fn launcher_binary(&self, config: &AgentLaunchConfig) -> Result<PathBuf, AgentError> {
+        if let Some(shim) = crate::cursor_gui_app::locate()
+            .and_then(|bundle| crate::cursor_gui_app::cli_shim(&bundle))
+        {
+            return Ok(shim);
         }
 
-        let bundled = PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/bin/cursor");
-        if bundled.exists() {
-            return Ok(bundled);
-        }
+        crate::cursor_gui_app::path_command(&Self::session_dirs(config)).map_err(|why| {
+            AgentError::AgentNotFound(format!(
+                "the `cursor` CLI shim was not found in an installed Cursor application \
+                 (bundle id com.todesktop.230313mzl4w4u92: /Applications/Cursor.app or \
+                 /Applications/Grok Build.app), and no `cursor` on PATH may be run ({why}); \
+                 install it from Cursor's command palette (\"Shell Command: Install 'cursor' \
+                 command\")"
+            ))
+        })
+    }
 
-        Err(AgentError::AgentNotFound(
-            "the `cursor` CLI shim was not found on PATH or in /Applications/Cursor.app; \
-             install it from Cursor's command palette (\"Shell Command: Install 'cursor' command\")"
-                .to_string(),
-        ))
+    /// The directories the launch's session can write, which a `cursor`
+    /// taken from PATH must lie outside: the working directory (the
+    /// workspace), and the launch's home when it is absolute and not the
+    /// user's own home (a session-managed one).
+    fn session_dirs(config: &AgentLaunchConfig) -> Vec<PathBuf> {
+        let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+        let mut dirs = vec![config.working_dir.clone()];
+        let own_home = ah_core::resolve_real_user_home();
+        if config.home_dir.is_absolute()
+            && canonical(&config.home_dir) != own_home.as_deref().and_then(canonical)
+        {
+            dirs.push(config.home_dir.clone());
+        }
+        dirs
     }
 
     /// Deliver the starting prompt to a verified Cursor window.
@@ -1683,14 +1662,17 @@ impl CursorGuiAgent {
 
     fn locate_app(&self) -> Result<PathBuf, AgentError> {
         if cfg!(target_os = "macos") {
-            let path = PathBuf::from("/Applications/Cursor.app");
-            if path.exists() {
-                Ok(path)
-            } else {
-                Err(AgentError::AgentNotFound(
-                    "Cursor.app not found on macOS".to_string(),
+            // By bundle identifier, not by name: Cursor is also distributed
+            // as `/Applications/Grok Build.app` (SAC-M9).
+            crate::cursor_gui_app::locate().ok_or_else(|| {
+                AgentError::AgentNotFound(format!(
+                    "the Cursor application (bundle id {}) was not found on macOS: \
+                     not at {} nor installed under another name in /Applications or \
+                     ~/Applications",
+                    crate::cursor_gui_app::BUNDLE_ID,
+                    crate::cursor_gui_app::BUNDLE_PATHS.join(" or ")
                 ))
-            }
+            })
         } else if cfg!(target_os = "windows") {
             let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
             let path = PathBuf::from(local_app_data).join("Programs\\cursor\\Cursor.exe");
@@ -1721,12 +1703,13 @@ impl AgentExecutor for CursorGuiAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
-        // Only macOS ships the `defaults` tool and the `/Applications` bundle
-        // layout; elsewhere the launcher reports the verified version.
-        if cfg!(target_os = "macos") {
-            return Ok(cursor_gui_version_from_info_plist(Path::new(
-                CURSOR_APP_INFO_PLIST,
-            )));
+        // Only macOS ships the `defaults` tool and the app-bundle layout;
+        // elsewhere, or without an installed bundle, the launcher reports the
+        // verified version.
+        if let Some(bundle) = crate::cursor_gui_app::locate() {
+            return Ok(cursor_gui_version_from_info_plist(
+                &bundle.join("Contents/Info.plist"),
+            ));
         }
         Ok(cursor_gui_fallback_version())
     }
@@ -1744,42 +1727,30 @@ impl AgentExecutor for CursorGuiAgent {
             }
         }
 
-        // Merge and write MCP config if present
-        if !config.mcp_servers.is_empty() {
-            let mcp_path = config.working_dir.join(".cursor/mcp.json");
-            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
-                .map_err(AgentError::ConfigCreationFailed)?;
-        }
-
-        // Rules translation: write skill contents to <working_dir>/.cursor/rules/
-        if !config.skill_files.is_empty() {
-            let rules_dir = config.working_dir.join(".cursor/rules");
-            std::fs::create_dir_all(&rules_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create rules directory {:?}: {}",
-                    rules_dir, e
-                ))
-            })?;
-            for skill in &config.skill_files {
-                let rule_path = rules_dir.join(format!("{}.md", skill.name));
-                std::fs::write(&rule_path, &skill.content).map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!(
-                        "Failed to write rule file {:?}: {}",
-                        rule_path, e
-                    ))
-                })?;
-            }
-        }
+        // The launch's skills and MCP servers are not written here: Shared
+        // Agent Configuration delivery places them before the launch is
+        // prepared and removes them when the window closes, never over a
+        // file that is already there (`agent_config::launch_pieces`,
+        // SEC-914). The application reads skills only from the user's home,
+        // so a production launch reports them unsupported.
 
         // Force a NEW window on the branch workspace. `-n` is required: a
         // reused window would attach the session to whatever workspace that
         // window already had open, which is exactly what the window-isolation
         // requirement forbids. Verification that the right window appeared
         // happens in `deliver_prompt`, after the process has had time to open
-        // it — `cursor -n` returns immediately.
-        let binary = self.launcher_binary()?;
+        // it.
+        //
+        // `--wait` keeps the command running until that window is closed
+        // (the CLI waits for the application to delete its wait marker, which
+        // it does when the window it opened closes). The session lasts as
+        // long as the user works in the window, interactive or not, and
+        // delivery's teardown (the workspace's commands and rules, rule 3)
+        // follows it: without it `cursor -n` returns at once and the
+        // teardown would remove them as the window opens.
+        let binary = self.launcher_binary(&config)?;
         let mut cmd = tokio::process::Command::new(binary);
-        cmd.arg("-n").arg(&config.working_dir);
+        cmd.arg("-n").arg("--wait").arg(&config.working_dir);
         cmd.current_dir(&config.working_dir);
 
         Ok(cmd)
@@ -2971,20 +2942,18 @@ mod tests {
         // `CFBundleShortVersionString`, cross-checked with `plutil` (a reader
         // independent of the `defaults` tool the agent uses), or the verified
         // fallback when no readable bundle is installed. Never a pinned host
-        // version: Cursor auto-updates.
+        // version: Cursor auto-updates. The bundle is found by its identifier
+        // (`Grok Build.app` carries Cursor's), not by its name.
         let version = agent.detect_version().await.unwrap();
         assert_eq!(version.commit, None);
         assert_eq!(version.release_date, None);
-        let installed = if cfg!(target_os = "macos") {
-            plutil_bundle_short_version(Path::new(CURSOR_APP_INFO_PLIST))
-        } else {
-            None
-        };
+        let info_plist = crate::cursor_gui_app::locate().map(|b| b.join("Contents/Info.plist"));
+        let installed = info_plist.as_deref().and_then(plutil_bundle_short_version);
         match installed {
             Some(expected) => {
                 assert_eq!(
                     version.version, expected,
-                    "detected version must match {CURSOR_APP_INFO_PLIST}"
+                    "detected version must match {info_plist:?}"
                 );
                 assert_dotted_numeric(&version.version);
             }
@@ -3138,13 +3107,13 @@ mod tests {
             std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
 
         // `-n` forces a NEW window: reusing one would bind the session to
-        // whatever workspace that window already had open.
+        // whatever workspace that window already had open. `--wait` keeps the
+        // session (and its rule-3 delivery) until that window closes.
         assert_eq!(
-            args.first().map(String::as_str),
-            Some("-n"),
-            "cursor must be launched with -n, got {args:?}"
+            args,
+            ["-n", "--wait", "/home/user"],
+            "cursor must be launched with -n --wait <workspace>"
         );
-        assert_eq!(args.get(1).map(String::as_str), Some("/home/user"));
         assert!(
             !std_cmd.get_program().to_string_lossy().contains("python"),
             "the GUI launcher must not shell out to a Python script"

@@ -230,3 +230,107 @@ async fn rejects_new_conversation_without_an_id() {
 
     unsafe { std::env::remove_var("AH_AGENTAPI_PATH") };
 }
+
+#[path = "support/antigravity_gui.rs"]
+mod antigravity_gui_support;
+
+/// The tests of the SAC-M9 test helpers (`tests/support/antigravity_gui.rs`).
+mod test_support_helpers {
+    use super::antigravity_gui_support::*;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    /// The deep link names the project, and nothing else gets into it.
+    #[test]
+    fn the_project_link_carries_only_an_id() {
+        assert_eq!(
+            open_project_link("3f2b-11aa").as_deref(),
+            Some("antigravity://open?project=3f2b-11aa")
+        );
+        for bad in ["", "a&prompt=x", "a b", "a/b", "../x"] {
+            assert_eq!(open_project_link(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A project is registered in the language server's form, never over an
+    /// existing file, and removed once.
+    #[test]
+    fn a_workspace_project_is_registered_and_removed() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let project = WorkspaceProject::register(&home, &workspace, "ws-project").unwrap();
+        assert_eq!(
+            project.path,
+            home.join(format!(".gemini/config/projects/{}.json", project.id))
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&project.path).unwrap()).unwrap();
+        assert_eq!(value["id"], project.id.as_str());
+        assert_eq!(value["name"], "ws-project");
+        assert_eq!(
+            value["projectResources"]["resources"][0]["folderUri"],
+            format!("file://{}", workspace.display()).as_str()
+        );
+        assert!(WorkspaceProject::register(&home, Path::new("relative"), "x").is_err());
+        assert!(project.remove().unwrap());
+        assert!(!project.remove().unwrap());
+        assert!(!project.path.exists());
+    }
+
+    /// Only processes running from inside the bundle are an instance.
+    #[test]
+    fn bundle_processes_are_found_by_their_path() {
+        let listing = "\
+  101 /Applications/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/x
+  102 /Applications/Antigravity.app/Contents/Resources/bin/language_server --x
+  103 /Applications/Antigravity.apps/Contents/MacOS/Other
+  104 /usr/bin/grep /Applications/Antigravity.app/Contents/MacOS/Antigravity
+  105 /opt/homebrew/bin/agy
+";
+        let found = bundle_processes(listing, Path::new(APP_BUNDLE));
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].starts_with("101 ") && found[1].starts_with("102 "));
+        assert!(bundle_processes("", Path::new(APP_BUNDLE)).is_empty());
+    }
+
+    /// Each place the updater stages a release is found.
+    #[test]
+    fn a_staged_update_is_found() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        assert_eq!(staged_update(home), None);
+        let caches = home.join("Library/Caches");
+        let shipit = caches.join("com.google.antigravity.ShipIt");
+        std::fs::create_dir_all(&shipit).unwrap();
+        assert_eq!(
+            staged_update(home),
+            None,
+            "an empty ShipIt cache stages nothing"
+        );
+        std::fs::create_dir_all(shipit.join("update.AbCd")).unwrap();
+        assert_eq!(staged_update(home), Some(shipit.join("update.AbCd")));
+        std::fs::write(shipit.join("ShipItState.plist"), "x").unwrap();
+        assert_eq!(staged_update(home), Some(shipit.join("ShipItState.plist")));
+        std::fs::create_dir_all(caches.join("com.google.antigravity/pending")).unwrap();
+        assert_eq!(
+            staged_update(home),
+            Some(caches.join("com.google.antigravity/pending"))
+        );
+    }
+
+    /// Conversation ids come from the summaries' keys and from id fields.
+    #[test]
+    fn conversation_ids_are_read_from_the_answer() {
+        let a = "11111111-2222-3333-4444-555555555555";
+        let b = "21111111-2222-3333-4444-555555555555";
+        let answer = serde_json::json!({
+            "trajectorySummaries": { a: { "summary": "x" }, "not-a-uuid": {} },
+            "other": [ { "cascadeId": b }, { "cascadeId": "nope" } ],
+        });
+        let ids: Vec<String> = conversation_ids_in(&answer).into_iter().collect();
+        assert_eq!(ids, [a, b]);
+        assert!(conversation_ids_in(&serde_json::json!({})).is_empty());
+    }
+}

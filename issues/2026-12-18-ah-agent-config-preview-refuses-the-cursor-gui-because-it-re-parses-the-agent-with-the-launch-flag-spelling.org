@@ -1,0 +1,53 @@
+#+TITLE: =ah agent-config preview --agent cursor-gui= fails: the preview re-parses the agent through a flag that spells the Cursor GUI differently
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor sac b7ffb88ea1 plus the uncommitted SAC-M9 work; the code is unchanged from origin/agents 3405544d18
+  :area: crates/ah-cli/src/agent_config_launch.rs (=preview_effective_extensions=)
+  :spec: specs/CLI/agent-config.md (=--agent <AGENT>=: "The agent, as =ah <agent>= and =--agent= spell it")
+  :severity: low: the report of the Cursor GUI cannot be previewed; launches are not affected
+  :END:
+
+* Observed
+
+  #+begin_example
+  $ ah agent-config preview --agent cursor-gui --agent-version 3.35.4 --json
+  Error: preparing the preview's launch arguments: error: invalid value 'cursor-gui' for '--agent <AGENT>'
+    [possible values: codex, claude, copilot, gemini, opencode, qwen, cursor-cli, cursor, goose, grok, amp, muse, zcode, minimax-code, agy, antigravity, acp, cloud-codex, cloud-copilot, cloud-cursor, cloud-jules]
+  #+end_example
+
+  The same happens for =--agent cursor-app= and =--agent grok-build-app=.
+  =PreviewArgs::run= reads =--agent= with =AgentSoftware::from_str_flexible=,
+  which accepts all three as the Cursor GUI. =preview_effective_extensions=
+  then builds an =ah --agent <cli_arg>= argument list and parses it with
+  =AgentStartArgs=, whose =--agent= is clap's =ValueEnum= of
+  =AgentSoftware=. That enum spells the Cursor GUI =cursor=, while
+  =AgentSoftware::Cursor.cli_arg()= is =cursor-gui=, so the internal parse
+  fails.
+
+* Expected
+
+  Every spelling =--agent= accepts previews its agent (specs/CLI/agent-config.md).
+  The internal launch arguments should name the agent in the spelling the
+  launch flag's parser reads (the =ValueEnum= name), or the extensions should
+  be resolved without a second parse.
+
+* Evidence
+
+  - Found by SAC-M9's review: a test that previewed the Cursor GUI under each
+    of its aliases failed with the error above for every alias, =cursor-gui=
+    included.
+  - =preview_effective_extensions= on origin/agents 3405544d18 builds the
+    same argument list (=agent.cli_arg()=).
+
+* Suggested direction
+
+  Pass the =ValueEnum= name (=clap::ValueEnum::to_possible_value=) instead
+  of =cli_arg()=, and add a regression test that previews =cursor-gui=,
+  =cursor-app= and =grok-build-app=.
+
+* Related
+
+  - milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M9 (the alias =grok-build-app=)

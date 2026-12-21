@@ -23,12 +23,27 @@
 //!   and keeps every other key, whoever wrote it ([`KeyedRestore::restore`]).
 //!
 //! Only a managed home is ever written this way; the user's own home is not.
+//!
+//! Every read, write, directory creation and removal of the merge, at
+//! delivery and at teardown, reaches the file from the managed home one
+//! directory at a time without entering a symbolic link
+//! ([`super::beneath`], SEC-899): a directory on the way, or the file
+//! itself, that is a link is refused and left where it is, and so is a home
+//! that is no longer the directory planned for. An existing file is read
+//! through a descriptor opened without following a link and replaced as a
+//! whole, keeping its read, write and execute bits ([`Dir::replace`]); one
+//! with more than one hard link, one that is not a regular file and one
+//! the current user does not own are neither rewritten nor removed. A
+//! missing one is created exclusively.
 
+use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::delivery::DeliveryError;
+use super::beneath::{Dir, ExistingFile, FileIdentity, Root};
+use super::delivery::{DeliveryError, io_error};
 
 /// The marker argument that hands a launcher the session's values for the
 /// settings file it rewrites. Launchers remove it (and its value) from the
@@ -49,7 +64,9 @@ pub enum KeyedFormat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyedFile {
     /// The managed home the file belongs to; [`Self::path`] must stay inside
-    /// it without passing through a symbolic link ([`unsafe_location`]).
+    /// it without passing through a symbolic link ([`unsafe_location`] when
+    /// planned, [`super::beneath`] from the planned home whenever the file is
+    /// read or written).
     pub home: PathBuf,
     /// The file.
     pub path: PathBuf,
@@ -65,7 +82,8 @@ pub struct KeyedFile {
 /// What teardown puts back in one file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyedRestore {
-    home: PathBuf,
+    /// The managed home as delivery reached it.
+    home: Root,
     path: PathBuf,
     format: KeyedFormat,
     /// Each session key and its value before the session (`None`: absent).
@@ -74,16 +92,21 @@ pub struct KeyedRestore {
     created_parents: Vec<Vec<String>>,
     /// Whether delivery created the file.
     created_file: bool,
+    /// The file's identity when delivery created it ([`FileIdentity::of`];
+    /// `None` when it did not create it, or its descriptor could not be
+    /// examined).
+    created_identity: Option<FileIdentity>,
 }
 
 /// Why `path` is not a safe place to merge into inside the managed home
 /// `home`, or `None` when it is: it must lie lexically under `home` with only
 /// ordinary components (no `..`, no root or prefix), and no component that
-/// exists may be a symbolic link. Checked when the merge is planned, again
-/// before delivery writes, and again before teardown writes: the agent runs
-/// in the managed home and could have replaced the file (or a directory on
-/// its way) with a link to a file outside it, which teardown, running outside
-/// the agent's sandbox, would otherwise rewrite.
+/// exists may be a symbolic link.
+///
+/// This is the planner's report only (`location-unsafe`; planning reads and
+/// never writes). It is not what keeps delivery and teardown inside the
+/// home: they reach the file through [`super::beneath`], which makes the
+/// same checks again at every step it takes (SEC-899).
 pub fn unsafe_location(home: &Path, path: &Path) -> Option<PathBuf> {
     let Ok(relative) = path.strip_prefix(home) else {
         return Some(path.to_path_buf());
@@ -106,23 +129,6 @@ pub fn unsafe_location(home: &Path, path: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn refuse_unsafe(home: &Path, path: &Path) -> Result<(), DeliveryError> {
-    match unsafe_location(home, path) {
-        None => Ok(()),
-        Some(at) => Err(DeliveryError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "{} leaves the managed home {} or passes through a symbolic link",
-                    at.display(),
-                    home.display()
-                ),
-            ),
-        }),
-    }
 }
 
 /// The leaf paths of a JSON object (an array is a leaf).
@@ -286,32 +292,53 @@ fn parse_error(path: &Path, problem: String) -> DeliveryError {
     }
 }
 
-fn read(path: &Path, format: KeyedFormat) -> Result<Option<Value>, DeliveryError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text, format).map(Some).map_err(|problem| parse_error(path, problem)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(DeliveryError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+/// The document in `contents`, the bytes of `path`.
+fn parse_bytes(path: &Path, contents: &[u8], format: KeyedFormat) -> Result<Value, DeliveryError> {
+    let text =
+        std::str::from_utf8(contents).map_err(|error| parse_error(path, error.to_string()))?;
+    parse(text, format).map_err(|problem| parse_error(path, problem))
 }
 
-fn write(path: &Path, value: &Value, format: KeyedFormat) -> Result<(), DeliveryError> {
-    let text = render(value, format).map_err(|problem| parse_error(path, problem))?;
-    std::fs::write(path, text).map_err(|source| DeliveryError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+/// `value` in the file's syntax, as bytes for `path`.
+fn render_bytes(path: &Path, value: &Value, format: KeyedFormat) -> Result<Vec<u8>, DeliveryError> {
+    render(value, format)
+        .map(String::into_bytes)
+        .map_err(|problem| parse_error(path, problem))
 }
 
 impl KeyedFile {
     /// Record each session key's current value and, for a file no launcher
     /// writes, merge the values in (creating the file and its directory when
-    /// absent; `created_dirs` gets each directory created).
-    pub fn deliver(&self, created_dirs: &mut Vec<PathBuf>) -> Result<KeyedRestore, DeliveryError> {
-        refuse_unsafe(&self.home, &self.path)?;
-        let current = read(&self.path, self.format)?;
+    /// absent; `created_dirs` gets each directory created). The file is
+    /// reached from `home`, the managed home as the plan recorded it (it
+    /// must be [`Self::home`]), without entering a symbolic link; an
+    /// existing file is read through a descriptor and replaced as a whole.
+    pub fn deliver(
+        &self,
+        home: &Root,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> Result<KeyedRestore, DeliveryError> {
+        if home.path() != self.home {
+            return Err(DeliveryError::NotPlannedRoot {
+                path: self.home.clone(),
+            });
+        }
+        // The directory and the file as they are now. A file delivery
+        // rewrites is read for a rewrite (one name only); one the launcher
+        // rewrites is only read here.
+        let parent = Dir::existing_parent_of(home, &self.path)?;
+        let existing: Option<ExistingFile> = match &parent {
+            Some((dir, name)) if self.write => dir.read_for_rewrite(name)?,
+            Some((dir, name)) => match dir.open_existing_read_only(name)? {
+                Some(mut file) => Some(read_all(&self.path, &mut file)?),
+                None => None,
+            },
+            None => None,
+        };
+        let current = match &existing {
+            Some(existing) => Some(parse_bytes(&self.path, &existing.contents, self.format)?),
+            None => None,
+        };
         let existed = current.is_some();
         let mut document = current.unwrap_or_else(|| Value::Object(Map::new()));
         let mut originals = Vec::new();
@@ -325,47 +352,68 @@ impl KeyedFile {
             }
             originals.push((leaf.clone(), get(&document, &leaf).cloned()));
         }
+        let mut created_identity = None;
         if self.write {
-            if let Some(parent) = self.path.parent() {
-                let mut missing = Vec::new();
-                let mut cursor = Some(parent);
-                while let Some(dir) = cursor.filter(|dir| !dir.exists()) {
-                    missing.push(dir.to_path_buf());
-                    cursor = dir.parent();
+            merge_over(&mut document, self.values.clone());
+            let bytes = render_bytes(&self.path, &document, self.format)?;
+            match (parent, existing) {
+                (Some((dir, name)), Some(existing)) => {
+                    dir.replace(&name, &bytes, &existing.permissions)?;
                 }
-                for dir in missing.iter().rev() {
-                    std::fs::create_dir(dir).map_err(|source| DeliveryError::Io {
-                        path: dir.clone(),
-                        source,
-                    })?;
-                    created_dirs.push(dir.clone());
+                // Absent: its missing directories are created on the way,
+                // and the file itself exclusively, never through a link.
+                _ => {
+                    let mut file = super::beneath::create_file(home, &self.path, created_dirs)?;
+                    created_identity = FileIdentity::of(&file, &self.path).ok();
+                    file.write_all(&bytes).map_err(io_error(&self.path))?;
                 }
             }
-            merge_over(&mut document, self.values.clone());
-            write(&self.path, &document, self.format)?;
         }
         created_parents.sort_by_key(Vec::len);
         Ok(KeyedRestore {
-            home: self.home.clone(),
+            home: home.clone(),
             path: self.path.clone(),
             format: self.format,
             originals,
             created_parents,
             created_file: self.write && !existed,
+            created_identity,
         })
     }
+}
+
+/// All of `file`, an open handle on `path`, with its permissions.
+fn read_all(path: &Path, file: &mut File) -> Result<ExistingFile, DeliveryError> {
+    let permissions = file.metadata().map_err(io_error(path))?.permissions();
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents).map_err(io_error(path))?;
+    Ok(ExistingFile {
+        contents,
+        permissions,
+    })
 }
 
 impl KeyedRestore {
     /// Put back each session key's value from before the session (or remove
     /// it), drop the tables only the session created once they are empty,
     /// and keep every other key. A file delivery created and nothing else
-    /// has written to is removed.
+    /// has written to is removed, while it is still the file delivery
+    /// created; one the agent replaced with a new file is kept, without the
+    /// session's values. The file is reached from the managed home
+    /// as at delivery: a symbolic link on the way, or in the file's place,
+    /// is refused and left, with whatever it points to, and so are a home
+    /// that is no longer the one delivery used, something that is not a
+    /// regular file, a file with more than one hard link and a file the
+    /// current user does not own ([`Dir::read_for_rewrite`]). The file is replaced as a whole, keeping its read, write
+    /// and execute bits ([`Dir::replace`]).
     pub fn restore(&self) -> Result<(), DeliveryError> {
-        refuse_unsafe(&self.home, &self.path)?;
-        let Some(mut document) = read(&self.path, self.format)? else {
+        let Some((dir, name)) = Dir::existing_parent_of(&self.home, &self.path)? else {
             return Ok(());
         };
+        let Some(existing) = dir.read_for_rewrite(&name)? else {
+            return Ok(());
+        };
+        let mut document = parse_bytes(&self.path, &existing.contents, self.format)?;
         for (path, original) in &self.originals {
             match original {
                 Some(value) => set(&mut document, path, value.clone()),
@@ -380,12 +428,18 @@ impl KeyedRestore {
             }
         }
         if self.created_file && document.as_object().is_some_and(Map::is_empty) {
-            return std::fs::remove_file(&self.path).map_err(|source| DeliveryError::Io {
-                path: self.path.clone(),
-                source,
-            });
+            let removed = match self.created_identity {
+                Some(identity) => dir.remove_created_file(&name, identity),
+                None => dir.remove_file(&name),
+            };
+            match removed {
+                // Not the file delivery created: kept, and rewritten below.
+                Err(DeliveryError::NotDeliveredFile { .. }) => {}
+                other => return other,
+            }
         }
-        write(&self.path, &document, self.format)
+        let bytes = render_bytes(&self.path, &document, self.format)?;
+        dir.replace(&name, &bytes, &existing.permissions)
     }
 
     /// The file.
@@ -428,7 +482,7 @@ mod tests {
             true,
         );
         let mut created = Vec::new();
-        let restore = keyed.deliver(&mut created).unwrap();
+        let restore = keyed.deliver(&Root::planned(&keyed.home), &mut created).unwrap();
         let during: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(during["notifications"], false);
         assert_eq!(during["attribution"]["attributeCommitsToAgent"], false);
@@ -457,7 +511,7 @@ mod tests {
             true,
         );
         let mut created = Vec::new();
-        let restore = keyed.deliver(&mut created).unwrap();
+        let restore = keyed.deliver(&Root::planned(&keyed.home), &mut created).unwrap();
         assert_eq!(created, vec![dir.path().join("sub")]);
         restore.restore().unwrap();
         assert!(!dir.path().join("sub/x.json").exists());
@@ -477,7 +531,7 @@ mod tests {
             json!({"ui": {"status_line": {"type": "command", "command": "ah"}}}),
             false,
         );
-        let restore = keyed.deliver(&mut Vec::new()).unwrap();
+        let restore = keyed.deliver(&Root::planned(&keyed.home), &mut Vec::new()).unwrap();
         assert!(
             !path.exists(),
             "a launcher-rewritten file is not written by delivery"
@@ -535,7 +589,7 @@ mod tests {
             values: json!({"notifications": false}),
             write: true,
         };
-        let restore = keyed.deliver(&mut Vec::new()).unwrap();
+        let restore = keyed.deliver(&Root::planned(&keyed.home), &mut Vec::new()).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&outside, &path).unwrap();
         assert!(restore.restore().is_err(), "teardown wrote through a link");
@@ -552,7 +606,7 @@ mod tests {
             write: true,
         };
         assert!(
-            keyed.deliver(&mut Vec::new()).is_err(),
+            keyed.deliver(&Root::planned(&keyed.home), &mut Vec::new()).is_err(),
             "delivery wrote through a link"
         );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), outside_text);

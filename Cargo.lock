@@ -1024,6 +1024,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ci-skip-tracker",
+ "core-foundation 0.10.1",
  "dirs 5.0.1",
  "dunce",
  "exec-image-compat",

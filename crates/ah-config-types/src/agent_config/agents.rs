@@ -373,6 +373,7 @@ pub fn agent_views(table: &AgentsTable) -> Vec<AgentTableView> {
     view!(cursor, "cursor", "cursor");
     view!(cursor_gui, "cursor", "cursor-gui");
     view!(cursor_app, "cursor", "cursor-app");
+    view!(grok_build_app, "cursor", "grok-build-app");
     view!(antigravity, "antigravity", "antigravity");
     view!(antigravity_gui, "antigravity", "antigravity-gui");
     view!(antigravity_app, "antigravity", "antigravity-app");

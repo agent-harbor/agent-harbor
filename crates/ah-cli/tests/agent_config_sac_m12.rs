@@ -8,6 +8,9 @@
 //!   `sac_m12_deprecated_alias_after_promotion` run the real `ah` binary
 //!   (`ah config <key> --explain`, `ah agent-config preview`) over a real
 //!   user configuration and a repository's `.agents/config.toml`;
+//! - `sac_m9_cursor_gui_aliases_are_not_subcommands` runs the real `ah`
+//!   binary to show that the Cursor GUI's aliases (`cursor-app`, and
+//!   SAC-M9's `grok-build-app`) are not `ah <agent>` subcommands;
 //! - `sac_m12_agent_specific_value_in_effect` observes one agent-specific
 //!   key per agent that has one, and one native leaf for Amp and Muse, in
 //!   effect in the installed agents (SAC-AREQ4).
@@ -249,6 +252,10 @@ fn sac_m12_explain_shows_canonical_agent_names() {
             "agent-config.agents.cursor.model = \"gui-model\"",
         ),
         (
+            "agent-config.agents.grok-build-app",
+            "agent-config.agents.cursor.model = \"gui-model\"",
+        ),
+        (
             "agent-config.agents.cursor",
             "agent-config.agents.cursor.model = \"gui-model\"",
         ),
@@ -265,6 +272,37 @@ fn sac_m12_explain_shows_canonical_agent_names() {
     log.output("cursor-agent", &out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("gui-model"), "{stdout}");
+}
+
+/// SAC-M9: `ah <agent>` names agent binaries only, without aliases (the
+/// operator's ruling of 2026-12-09): `ah cursor-gui` is the GUI launcher's
+/// own subcommand, while the Cursor GUI's aliases `cursor-app` and
+/// `grok-build-app`, which `--agent` reads (`task::tests::
+/// parse_task_agent_cursor_gui_aliases`), are not subcommands.
+#[test]
+fn sac_m9_cursor_gui_aliases_are_not_subcommands() {
+    let mut log = FailureLog::new(SUITE, "sac_m9_cursor_gui_aliases_are_not_subcommands");
+    let fixture = Fixture::new("", "");
+    // `ah <agent>` names agent binaries only, without aliases (the
+    // operator's ruling of 2026-12-09): `ah cursor-gui` is the GUI
+    // launcher's own subcommand, and neither alias is a subcommand.
+    let out = fixture.ah(&["cursor-gui", "--help"]);
+    log.output("ah cursor-gui --help", &out);
+    assert!(
+        out.status.success(),
+        "`ah cursor-gui` is a subcommand: {}",
+        text(&out)
+    );
+    for alias in ["cursor-app", "grok-build-app"] {
+        let out = fixture.ah(&[alias, "--help"]);
+        log.output(&format!("ah {alias} --help"), &out);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand"),
+            "`ah {alias}` is not a subcommand: {}",
+            text(&out)
+        );
+    }
 }
 
 /// An agent-specific key promoted to a shared key (Qwen Code's

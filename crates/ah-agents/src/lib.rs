@@ -327,6 +327,9 @@ pub mod minimax_code_session;
 pub mod antigravity;
 pub mod antigravity_gui;
 pub mod cursor_deeplink;
+/// The installed Cursor GUI application (macOS; also distributed as "Grok
+/// Build"): where it is, its release, and an isolated instance of it.
+pub mod cursor_gui_app;
 pub mod gui_launcher;
 
 // Common types module
@@ -341,9 +344,9 @@ pub use traits::{
 // Re-export the Extras per-agent translation layer (EX2)
 pub use extensions_translate::{
     ArtifactKind, ExtensionPayload, ExtensionPieceKind, MaterializedArtifact, McpDelivery,
-    PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
-    UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,
-    translate,
+    PlannedCredential, PlannedPlugin, SkillDelivery, TranslationError, TranslationOutcome,
+    UnsupportedPiece, UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize,
+    teardown, translate,
 };
 
 // Re-export ACP session types
@@ -541,6 +544,10 @@ pub fn antigravity() -> antigravity::AntiGravityAgent {
     antigravity::AntiGravityAgent::new()
 }
 
+/// The Antigravity GUI launcher on the user's real home, where the user's
+/// running application keeps its logs and project registry. The launcher
+/// only reads there (SEC-915: it writes nothing in the user's own
+/// `~/.gemini`).
 pub fn antigravity_gui() -> antigravity_gui::AntigravityGuiAgent {
     let home = ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
     antigravity_gui::AntigravityGuiAgent::new(&home)
@@ -610,6 +617,7 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
         "antigravity" => {
+            // Read only (SEC-915), as in `antigravity_gui()`.
             let home =
                 ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
             Some(Box::new(antigravity_gui::AntigravityGuiAgent::new(&home)))

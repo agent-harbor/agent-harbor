@@ -45,11 +45,13 @@
 pub mod agent_sandbox;
 pub mod agent_specific;
 pub mod agents_md;
+pub mod beneath;
 pub mod commands;
 pub mod delivery;
 pub mod hooks;
 pub mod instructions;
 pub mod keyed_files;
+pub mod launch_pieces;
 pub mod lsp;
 pub mod model_tiers;
 pub mod native;
@@ -304,6 +306,7 @@ pub static EMITTERS: &[&dyn ConceptEmitter] = &[
     &subagents::Subagents,
     &hooks::Hooks,
     &pending::SKILLS_AND_MCP,
+    &launch_pieces::LaunchSkillsAndMcp,
     &permissions::Permissions,
     &session_settings::SessionSettings,
 ];
@@ -384,6 +387,16 @@ pub struct LaunchFacts {
     /// proxy (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § Where
     /// proxy delivery ranks; [`agents_md::proxy_step`]).
     pub proxy_in_path: Option<bool>,
+    /// The skills the launch hands the agent (`AgentLaunchConfig::skill_files`:
+    /// an Extension's `[[skills]]`, the desktop automation skill). The Cursor
+    /// launchers' are delivered by [`launch_pieces`] (SEC-914); every other
+    /// agent's launcher installs its own, and nothing here reads them for it.
+    pub skills: Vec<crate::traits::SkillConfig>,
+    /// The MCP servers the launch hands the agent
+    /// (`AgentLaunchConfig::mcp_servers`: `--mcp`, `--mcp-config`, an
+    /// Extension's `[[mcp_servers]]`), delivered for the Cursor launchers by
+    /// [`launch_pieces`] like [`Self::skills`].
+    pub mcp_servers: Vec<crate::mcp_config::McpServerConfig>,
 }
 
 impl LaunchFacts {
@@ -581,6 +594,7 @@ mod tests {
                 AgentSoftware::Cursor,
                 AgentSoftware::CursorCli,
             ),
+            ("grok-build-app", AgentSoftware::Cursor, AgentSoftware::Grok),
             (
                 "cursor-cli",
                 AgentSoftware::CursorCli,

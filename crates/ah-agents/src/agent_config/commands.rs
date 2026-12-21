@@ -610,9 +610,23 @@ pub fn command_sites(agent: AgentSoftware) -> NativeSites {
         AgentSoftware::Gemini => home_and_workspace(".gemini/commands"),
         AgentSoftware::Qwen => home_and_workspace(".qwen/commands"),
         AgentSoftware::CursorCli => home_and_workspace(".cursor/commands"),
+        // The Cursor GUI. Cursor 3.35.4 lists a command
+        // `$HOME/.cursor/commands/<name>.md` (the main process's
+        // `os.homedir()`; listed signed out) under "User" and a workspace
+        // folder's `.cursor/commands/<name>.md` under the open workspaces, both
+        // in its composer's slash menu as `/<name>` (SAC-M9, 2026-12-18,
+        // `sac_m9_gui_launchers_rule3_delivery_cursor`; the facet's
+        // `CURSOR_GUI_MEASURED_VERSION`). It also reads `.claude/commands` in
+        // both places, recursively, `*.md` and `*.txt`. Neither
+        // `--user-data-dir` nor `--extensions-dir` nor any variable moves these
+        // locations: `HOME` is the only lever. The user-level one is rule 2's
+        // only when the application instance runs with the launch's home
+        // (`delivery::runs_with_launch_home`): `cursor -n --wait` hands the
+        // window to the user's running application, so `ah cursor-gui`'s
+        // commands fall back to the workspace (rule 3).
         AgentSoftware::Cursor => NativeSites {
             launch: None,
-            home: None,
+            home: Some(".cursor/commands"),
             workspace: Some(".cursor/commands"),
         },
         AgentSoftware::Opencode => NativeSites {
@@ -643,9 +657,34 @@ pub fn command_sites(agent: AgentSoftware) -> NativeSites {
             home: Some(".grok/commands"),
             workspace: None,
         },
-        AgentSoftware::AntiGravity | AgentSoftware::Antigravity => NativeSites {
+        AgentSoftware::AntiGravity => NativeSites {
             launch: None,
             home: Some(".gemini/antigravity-cli/skills"),
+            workspace: Some(".agents/skills"),
+        },
+        // The Antigravity GUI. Antigravity 2.41.1 lists a user-level skill
+        // `$HOME/.gemini/config/skills/<name>/SKILL.md` or
+        // `$HOME/.agents/skills/<name>/SKILL.md` (global scope) and a
+        // workspace skill `.agents/skills/<name>/SKILL.md` (local scope; it
+        // shadows a user-level skill of the same name) as its `/<name>`
+        // command, a file added after the start on the next query (SAC-M9,
+        // macOS 26.5.1, 2026-12-16/17, through its language server's
+        // `GetAllSkills`; 2.39.0 listed the workspace skill). It does not read
+        // `$HOME/.gemini/skills`, `$HOME/.claude/skills` or
+        // `$HOME/.gemini/antigravity/skills`; deprecated workflows come from
+        // `$HOME/.gemini/config/global_workflows/`. Only `HOME` moves these
+        // locations: the packaged application starts its language server with
+        // a fixed argument list, and its Chromium profile holds no
+        // customization path. Nothing is delivered under
+        // `~/.gemini/antigravity`: present before the first start, it makes
+        // the application offer to install the Antigravity IDE. The user-level one is rule 2's only when
+        // the application instance runs with the launch's home
+        // (`delivery::runs_with_launch_home`): `ah antigravity` reaches the
+        // user's own application, so its launch home is the user's and the
+        // skill falls back to the workspace (rule 3).
+        AgentSoftware::Antigravity => NativeSites {
+            launch: None,
+            home: Some(".gemini/config/skills"),
             workspace: Some(".agents/skills"),
         },
         // ZCode's and Muse's commands live in a session plugin's `commands/`,
@@ -1211,7 +1250,8 @@ impl ConceptEmitter for Commands {
                         line.native_name = Some(native.native_name);
                         if losses.is_empty() {
                             line.result = ReportResult::Delivered;
-                            line.detail = placement.rule.describe().to_string();
+                            line.detail =
+                                delivery.placement_detail(target.agent, &sites, &placement);
                         } else {
                             line.result = ReportResult::Partial;
                             line.detail = losses.join("; ");

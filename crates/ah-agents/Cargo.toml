@@ -258,6 +258,11 @@ sandbox-devices = { workspace = true }
 fsevent-sys = "4.1"
 security-framework = "2.9"
 
+# SAC-M9's Cursor GUI test reads the application's window through the
+# macOS accessibility API (`tests/support/macos_accessibility.rs`).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+core-foundation = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 # The `auto_background` takeover transport (`command_trace_bridge::relay_takeover`).
 ah-command-relay = { workspace = true }

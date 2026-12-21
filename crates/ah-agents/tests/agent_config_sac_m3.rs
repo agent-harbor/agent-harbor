@@ -348,7 +348,20 @@ const MAPPING: &[(AgentSoftware, [Expect; 4])] = &[
     (AgentSoftware::Muse, [No, No, No, No]),
     (AgentSoftware::MinimaxCode, [No, No, No, No]),
     (AgentSoftware::Cursor, [No, No, No, No]),
-    (AgentSoftware::Antigravity, [No, No, No, No]),
+    // SAC-M9: `.gemini/config/rules/` of the home, because this launch's
+    // home is managed, which for a GUI application means its instance runs
+    // with it (rule 2, measured on Antigravity 2.41.1); a launch on the
+    // user's own application gets the workspace's `.agents/rules/` instead
+    // (rule 3, `agent_config_sac_m9`).
+    (
+        AgentSoftware::Antigravity,
+        [
+            File(".gemini/config/rules", "md"),
+            File(".gemini/config/rules", "md"),
+            File(".gemini/config/rules", "md"),
+            File(".gemini/config/rules", "md"),
+        ],
+    ),
 ];
 
 const RULES: [(&str, &str, &str); 4] = [
@@ -424,7 +437,7 @@ fn sac_m3_rules_apply_mapping_per_agent() {
                 }
                 File(dir, extension) => {
                     assert!(matches!(line.result, ReportResult::Delivered), "{context}");
-                    let base = if *dir == ".cursor/rules" {
+                    let base = if *dir == ".cursor/rules" || *dir == ".agents/rules" {
                         launch.workspace.join(dir)
                     } else {
                         launch.home.join(dir)

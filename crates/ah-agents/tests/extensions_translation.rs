@@ -179,7 +179,9 @@ fn verify_extra_translator_materializes_native_artifacts() {
         assert!(!mcp_path.exists());
     }
 
-    // ---- Antigravity (GUI): .gemini/config/mcp_config.json ----------------
+    // ---- Antigravity (GUI): nothing (SEC-915) -----------------------------
+    // Its MCP servers are read from the user's own ~/.gemini, which no
+    // launch writes: the server is reported, and nothing is materialized.
     {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
@@ -188,18 +190,20 @@ fn verify_extra_translator_materializes_native_artifacts() {
             outcome.unsupported.iter().any(|d| d.piece == ExtensionPieceKind::Skill),
             "Antigravity must honestly report the unhostable skill"
         );
-        assert_eq!(outcome.mcp_servers.len(), 1, "one MCP server");
+        assert!(
+            outcome.unsupported.iter().any(|d| d.piece == ExtensionPieceKind::Mcp),
+            "Antigravity must report the MCP server it cannot be given: {:?}",
+            outcome.unsupported
+        );
+        assert!(outcome.mcp_servers.is_empty(), "no MCP server is applied");
 
-        materialize(&outcome, root).unwrap();
-
-        let mcp_path = root.join(".gemini/config/mcp_config.json");
-        assert!(mcp_path.is_file(), "Antigravity MCP config must exist");
-        let mcp = read_mcp_servers(&mcp_path);
-        let figma = mcp.mcp_servers.get("figma").expect("figma server present");
-        assert_eq!(figma.url.as_deref(), Some("https://mcp.figma.com/mcp"));
-
+        assert!(materialize(&outcome, root).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_dir(root).unwrap().count(),
+            0,
+            "nothing written"
+        );
         teardown(&outcome, root).unwrap();
-        assert!(!mcp_path.exists());
     }
 
     // ---- Codex: config.toml ----------------------------------------------
@@ -345,11 +349,13 @@ fn verify_request_inspection_helper_detects_tool_and_skill() {
 // GUI-class agents (AG5 / CU5)
 // ---------------------------------------------------------------------------
 
-/// AG5: an Extra's MCP server must land in Antigravity's native config,
-/// `~/.gemini/config/mcp_config.json`, without clobbering entries the user
-/// already had.
+/// SEC-915: the Antigravity GUI launcher writes nothing in the user's own
+/// ~/.gemini. An Extension's MCP server is reported `unsupported`
+/// (`no-session-private-location`), and materializing the translation leaves
+/// a `~/.gemini/config/mcp_config.json` under the root byte for byte as it was
+/// (it used to be merged into).
 #[test]
-fn verify_extra_mcp_translates_into_antigravity_config() {
+fn an_extensions_mcp_server_never_reaches_the_antigravity_guis_user_config() {
     let dir = figma_fixture_dir();
     let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
     let sources = [ExtensionPayload::new(&extra, &dir)];
@@ -357,34 +363,28 @@ fn verify_extra_mcp_translates_into_antigravity_config() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
 
-    // Seed a pre-existing user entry; translation must preserve it.
+    // The user's own entry.
     let mcp_path = root.join(".gemini/config/mcp_config.json");
     std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &mcp_path,
-        r#"{"mcpServers":{"weather":{"type":"http","url":"http://localhost:8080"}}}"#,
-    )
-    .unwrap();
+    let before = r#"{"mcpServers":{"weather":{"type":"http","url":"http://localhost:8080"}}}"#;
+    std::fs::write(&mcp_path, before).unwrap();
 
     let outcome = translate(&sources, AgentSoftware::Antigravity, "Antigravity 2.3.0").unwrap();
-    assert_eq!(outcome.mcp_servers.len(), 1);
+    assert!(outcome.mcp_servers.is_empty());
+    let mcp = outcome
+        .unsupported
+        .iter()
+        .find(|diagnostic| diagnostic.piece == ExtensionPieceKind::Mcp)
+        .expect("the MCP server is reported");
+    assert_eq!(mcp.reason, UnsupportedReason::Unsupported, "{mcp:?}");
     materialize(&outcome, root).unwrap();
-
-    let config: McpServersConfig =
-        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
-    assert!(
-        config.mcp_servers.contains_key("weather"),
-        "a pre-existing user entry must survive translation"
-    );
-    assert!(
-        config.mcp_servers.keys().any(|name| name != "weather"),
-        "the Extra's MCP server must be added alongside it"
-    );
+    teardown(&outcome, root).unwrap();
+    assert_eq!(std::fs::read_to_string(&mcp_path).unwrap(), before);
 }
 
 /// AG5: Antigravity has no skill-file surface, so an Extra carrying a skill
 /// must report that piece as unsupported — naming the agent and the piece —
-/// while the MCP piece still applies.
+/// and (SEC-915) its MCP piece too.
 #[test]
 fn verify_unsupported_extra_pieces_reported_honestly() {
     let dir = figma_fixture_dir();
@@ -405,12 +405,17 @@ fn verify_unsupported_extra_pieces_reported_honestly() {
         "the skill piece must surface as an explicit diagnostic, not a silent drop: {:?}",
         outcome.unsupported
     );
-    // The supported piece still translates.
-    assert_eq!(
-        outcome.mcp_servers.len(),
-        1,
-        "MCP is hostable and must apply"
+    // SEC-915: so is the MCP server, whose only location is the user's own
+    // ~/.gemini.
+    assert!(
+        outcome
+            .unsupported
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.piece, ExtensionPieceKind::Mcp)),
+        "{:?}",
+        outcome.unsupported
     );
+    assert!(outcome.mcp_servers.is_empty());
 }
 
 /// CU5: the Cursor GUI shares the CLI's native surfaces, so an Extra
@@ -536,4 +541,68 @@ fn verify_a_claude_launch_takes_extension_mcp_servers_through_its_own_config() {
     let written = materialize(&native, other.path()).unwrap();
     assert!(written.iter().any(|a| a.kind == ArtifactKind::McpConfig));
     assert!(other.path().join(".mcp.json").is_file());
+}
+
+/// SEC-914: a local launch of either Cursor launcher takes an Extension's
+/// skills and MCP servers only through the launch configuration
+/// (`TranslationOutcome::for_local_launch`), which the launch's Shared Agent
+/// Configuration delivery places: materializing writes neither a
+/// `.cursor/mcp.json` nor a `.cursor/skills/<name>/SKILL.md` under the work
+/// root, and teardown leaves the workspace's own files byte for byte as they
+/// were, while both pieces still reach the launch configuration.
+#[test]
+fn a_local_cursor_launch_writes_no_extension_skill_or_mcp_file_into_the_workspace() {
+    use ah_agents::{McpDelivery, SkillDelivery};
+
+    let dir = figma_fixture_dir();
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
+    for agent in [AgentSoftware::CursorCli, AgentSoftware::Cursor] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let own_mcp =
+            "{\"mcpServers\":{\"repo-server\":{\"type\":\"stdio\",\"command\":\"repo\"}}}\n";
+        let own_skill = "---\nname: figma-wireframing\n---\nthe user's own\n";
+        std::fs::create_dir_all(root.join(".cursor/skills/figma-wireframing")).unwrap();
+        std::fs::write(root.join(".cursor/mcp.json"), own_mcp).unwrap();
+        std::fs::write(
+            root.join(".cursor/skills/figma-wireframing/SKILL.md"),
+            own_skill,
+        )
+        .unwrap();
+
+        let outcome = translate(&sources, agent, "Cursor 3.11.19").unwrap().for_local_launch();
+        assert_eq!(outcome.mcp_delivery, McpDelivery::SessionLaunchConfig);
+        assert_eq!(outcome.skill_delivery, SkillDelivery::LaunchConfig);
+        let artifacts = materialize(&outcome, root).unwrap();
+        assert!(artifacts.is_empty(), "{agent:?} wrote {artifacts:?}");
+
+        let mut config = AgentLaunchConfig::new(root);
+        apply_to_launch_config(&outcome, &mut config);
+        assert_eq!(
+            config.mcp_servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["figma"]
+        );
+        assert_eq!(
+            config.skill_files.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["figma-wireframing"]
+        );
+
+        teardown(&outcome, root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(".cursor/mcp.json")).unwrap(),
+            own_mcp
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".cursor/skills/figma-wireframing/SKILL.md"))
+                .unwrap(),
+            own_skill
+        );
+    }
+    // Every other agent's local launch is unchanged.
+    let claude = translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137")
+        .unwrap()
+        .for_local_launch();
+    assert_eq!(claude.skill_delivery, SkillDelivery::NativeFile);
+    assert_eq!(claude.mcp_delivery, McpDelivery::SessionLaunchConfig);
 }

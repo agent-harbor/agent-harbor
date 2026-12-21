@@ -5689,6 +5689,51 @@ kind = "fixture"
         }
     }
 
+    /// SAC-M9: `--agent` reads `grok-build-app`, the Cursor GUI's distinct
+    /// alias (the Homebrew cask that installs Cursor as "Grok Build"), as it
+    /// reads `cursor-gui` and `cursor-app`, while `grok-build` stays xAI's
+    /// Grok Build CLI and a near miss is refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn parse_task_agent_cursor_gui_aliases() {
+        for (spelling, expected) in [
+            ("cursor-gui", Some(AgentSoftware::Cursor)),
+            ("cursor-app", Some(AgentSoftware::Cursor)),
+            ("grok-build-app", Some(AgentSoftware::Cursor)),
+            ("grok-build", Some(AgentSoftware::Grok)),
+            ("grok-build-ap", None),
+        ] {
+            let cli = crate::on_ah_main_stack(move || {
+                crate::Cli::try_parse_from([
+                    "ah",
+                    "task",
+                    "create",
+                    "feature-gui",
+                    "--agent",
+                    spelling,
+                    "--yes",
+                ])
+            })
+            .expect("the task CLI parses");
+            let Some(crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            }) = cli.command
+            else {
+                panic!("Expected task create command");
+            };
+            let selections = args.parse_agents().expect("agent selection parses");
+            let choices = args.agent_choices_from_selection(&selections);
+            match expected {
+                Some(software) => {
+                    let choices = choices.unwrap_or_else(|e| panic!("`{spelling}`: {e}"));
+                    assert_eq!(choices.len(), 1, "`{spelling}`");
+                    assert_eq!(choices[0].agent.software, software, "`{spelling}`");
+                }
+                None => assert!(choices.is_err(), "`{spelling}` is refused: {choices:?}"),
+            }
+        }
+    }
+
     /// Tests agent selection converts to AgentChoice and rejects cloud agents.
     #[test]
     #[serial_test::parallel(env)]
