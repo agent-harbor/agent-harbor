@@ -3246,11 +3246,24 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
        kick-off prompt. A queue row waits for a registered session
        whose reader has not started yet, and a reader without `--since` starts at
        the beginning of its queue, so the channel needs nothing new for this.
-     - **Once.** _Manager decision 2026-12-21, open to the operator's veto._ Each notice is appended once, live or held, and a
-       held notice is delivered once, to the first session that serves the
-       conversation after it was held. Its `correlation_id` is
-       `distillation:<conversation>:<turn seq>`. Its commits reach every later
-       session as commit deltas ([Commit deltas](#commit-deltas)).
+     - **Once, or until read.** _Manager decision 2026-12-21, open to the operator's veto._ Its `correlation_id` is
+       `distillation:<conversation>:<turn seq>`. A verdict whose lines are all
+       `made` without `approval-needed` is appended once, live or held, and a held
+       one is delivered once, to the first session that serves the conversation
+       after it was held: if that session ends unread, its commits still reach
+       every later session as commit deltas ([Commit deltas](#commit-deltas)). A
+       verdict with any `staged` line, or any line that needs approval, has no
+       such backup: a staged patch is no commit, and a commit delta does not say
+       that its AREQ waits for the developer. So it is delivered at least once.
+       The server keeps it with the conversation until the reader of a session it
+       was appended to has passed it, that is until one of that session's own
+       readers (its monitor, its Active Proxy note or its notification hook) has
+       delivered the event
+       ([Agent-Notification-Channel.md → The command](Agent-Notification-Channel.md#the-command)).
+       A session that ends before that returns the notice to the hold, and it is
+       appended again, under the same `correlation_id`, to the next session that
+       serves the conversation. The channel coalesces by `correlation_id`, so a
+       repeat in one queue refreshes its one line instead of adding another.
      - **Nothing else.** `NO_DISTILLATION_NEEDED` publishes nothing. _Manager decision 2026-12-21, open to the operator's veto._ A verdict
        in neither form is a failed distillation, logged as such, which publishes
        nothing either.
@@ -5203,7 +5216,9 @@ conversation-stickiness-secs = 1800     # idle window before a chat message spaw
 conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # item kinds whose arrival ends stickiness (FM32); for a conversation, the kinds counted toward the volume below
 # Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d).
 # Manager decision 2026-12-21, open to the operator's veto: the default 8000 is a starting
-# value, to be measured; 0 ends stickiness on any counted item.
+# value, to be measured; 0 ends stickiness on any counted item. It is measured against the
+# input tokens a kept follow-up spends on the items it carries, per turn, compared with the
+# uncached seed and kick-off tokens of the fresh spawn that turn avoids.
 conversation-stickiness-journal-tokens = 8000  # volume of counted items since the session's seed at which a chat message spawns from the latest journal
 # agent and model: the Manager session's are manager.agent and manager.model
 # (Configuration.md → [manager] Section; operator decision, 2026-11-10)

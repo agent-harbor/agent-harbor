@@ -1388,7 +1388,8 @@ _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and
   conversation when the distillation finishes, the one the turn router would give
   the conversation's next turn. When there is none, the server holds it and appends
   it to the queue of the next session that serves that conversation as soon as
-  that session exists, possibly during its first turn; it is delivered once
+  that session exists, possibly during its first turn; it is delivered once, or,
+  when it has a line that is staged or needs approval, until a reader has passed it
   ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
   It is never appended to the queue of a session that has ended.
 - **Pointers only.** The verdict's lines are the distillation agent's output, so
@@ -1415,8 +1416,14 @@ _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and
   `follow_up` is absent. The pointers are read where they lead: a commit with git,
   an AREQ with `ah agent areq show <ID>`, the turn with
   `ah agent conversation history <CONVERSATION>`.
-- **Once.** `correlation_id` is `distillation:<conversation>:<turn seq>`, so a
-  republished verdict refreshes its one line. Severity is `warning` when any line
+- **Once, or until read.** `correlation_id` is `distillation:<conversation>:<turn seq>`, so a
+  republished verdict refreshes its one line. A verdict with a `staged` line or a
+  line that needs approval is appended again, under that id, to the next session
+  serving the conversation when the session it reached ended before one of its own
+  readers (monitor, Active Proxy note or notification hook) delivered it
+  (§ "The command"); a verdict of
+  `made` lines alone is appended once, because its commits reach later sessions as
+  commit deltas. Severity is `warning` when any line
   needs approval, and `info` otherwise. `source` is `agent_harbor:distillation`.
 - **Nothing else.** `NO_DISTILLATION_NEEDED`, and a verdict in neither form,
   publish nothing.
