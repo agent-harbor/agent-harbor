@@ -338,6 +338,10 @@ pub enum RemoteProxyError {
          the admin surface is disabled"
     )]
     AdminListenWithoutAuth,
+    /// The admin authentication cannot be served on the admin socket
+    /// address ([`crate::admin::validate_admin_listen`]).
+    #[error(transparent)]
+    AdminListen(#[from] crate::admin::AdminListenError),
     /// The address cannot be bound.
     #[error("bind {addr}: {source}")]
     Bind {
@@ -789,6 +793,7 @@ impl RemoteProxyServer {
         if config.admin_listen.is_some() && !config.admin.is_enabled() {
             return Err(RemoteProxyError::AdminListenWithoutAuth);
         }
+        crate::admin::validate_admin_listen(&config.admin, config.admin_listen)?;
         // The auth hosts' `--route` overrides point the proxy's discovery
         // fetches at simulated issuers too; nothing else goes to them.
         let auth_overrides: HashMap<String, String> = config
@@ -1226,7 +1231,8 @@ async fn handle_connection(
         // The admin surface: decided by the admin authentication alone, never
         // by the device verifier (module documentation, "The admin surface").
         if let Some(route) = AdminRoute::of_well_known_target(&head.target) {
-            return serve_admin_route(&shared, &generation, &mut tls, &head, route, peer).await;
+            return serve_admin_route(&shared, &generation, &mut tls, &head, route, peer, false)
+                .await;
         }
 
         // Public, token-free: the CA certificate and its metadata. Never the key.
@@ -1463,7 +1469,7 @@ async fn handle_admin_connection(
     let generation = shared.generation();
     match AdminRoute::of_target(&head.target) {
         Some(route) => {
-            serve_admin_route(&shared, &generation, &mut stream, &head, route, peer).await
+            serve_admin_route(&shared, &generation, &mut stream, &head, route, peer, true).await
         }
         None => {
             respond(
@@ -1488,6 +1494,7 @@ async fn serve_admin_route<S>(
     head: &Http11RequestHead,
     route: AdminRoute,
     peer: SocketAddr,
+    on_admin_socket: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -1513,9 +1520,10 @@ where
         )
         .await;
     }
-    let access = shared
-        .admin
-        .check(head.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+    let access = shared.admin.check_on(
+        on_admin_socket,
+        head.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+    );
     if let Some(refusal) = access.refusal() {
         tracing::info!(%peer, code = refusal.code, ?route, "refused an admin request");
         return respond_admin_refusal(stream, &refusal).await;

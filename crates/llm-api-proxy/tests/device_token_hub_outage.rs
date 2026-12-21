@@ -312,7 +312,11 @@ async fn hub_connection(
     let _ = stream.shutdown().await;
 }
 
-/// A proxy verifying tokens with `hub`, with the admin surface open.
+/// The admin token of the proxies below.
+const ADMIN_TOKEN: &str = "ahadm_hub_outage_admin_token_0001";
+
+/// A proxy verifying tokens with `hub`, with the admin surface open to
+/// [`ADMIN_TOKEN`].
 async fn start_proxy(
     work: &Path,
     hub: &HubSim,
@@ -342,7 +346,18 @@ async fn start_proxy(
         .map(str::to_string)
         .to_vec(),
     );
-    setup.extra_args.extend(["--admin-auth", "none"].map(str::to_string));
+    let admin_file = work.join("admin-token");
+    std::fs::write(&admin_file, format!("{ADMIN_TOKEN}\n")).expect("write admin token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&admin_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+    }
+    setup.extra_args.extend([
+        "--admin-token-file".to_string(),
+        admin_file.display().to_string(),
+    ]);
     let proxy = setup.start(log, "hub-outage").await;
     (setup, proxy)
 }
@@ -390,12 +405,15 @@ async fn provider_request(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> Htt
     .await
 }
 
-/// `GET /.well-known/agent-harbor/<route>` (the admin surface is open).
+/// `GET /.well-known/agent-harbor/<route>` with the admin token.
 async fn admin(proxy: &ProxyProcess, ca_pem: &str, route: &str) -> HttpResponse {
     fetch(
         proxy.addr(),
         ca_pem,
-        &format!("GET /.well-known/agent-harbor/{route} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\n\r\n"),
+        &format!(
+            "GET /.well-known/agent-harbor/{route} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\n\
+             authorization: Bearer {ADMIN_TOKEN}\r\n\r\n"
+        ),
     )
     .await
 }

@@ -434,6 +434,57 @@ async fn serve_remote_admin_listen_without_admin_auth_refuses_to_start() {
     );
 }
 
+/// `serve-remote` with `extra` admin flags does not start, and its error
+/// contains `expected`.
+async fn serve_remote_refuses_to_start(extra: &[&str], expected: &str) {
+    let work = tempfile::tempdir().expect("tempdir");
+    let setup = ProxySetup::new(work.path()).await;
+    let hashes = write_admin_hashes(work.path());
+    let output = Command::new(proxy_binary())
+        .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+        .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
+        .args(["serve-remote", "--listen", "127.0.0.1:0", "--state-dir"])
+        .arg(&setup.state_dir)
+        .args(["--public-name", PUBLIC_NAME, "--device-tokens"])
+        .arg(&setup.tokens_file)
+        .args(extra.iter().map(|arg| arg.replace("HASHES", &hashes.display().to_string())))
+        .reliable_output()
+        .expect("run serve-remote");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "serve-remote started with {extra:?}: {stderr}"
+    );
+    assert!(
+        stderr.contains(expected),
+        "the refusal for {extra:?} says {expected:?}: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn serve_remote_none_needs_a_loopback_admin_socket() {
+    serve_remote_refuses_to_start(&["--admin-auth", "none"], "loopback").await;
+    serve_remote_refuses_to_start(
+        &["--admin-auth", "none", "--admin-listen", "0.0.0.0:0"],
+        "loopback",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn serve_remote_a_token_never_crosses_a_non_loopback_admin_socket() {
+    serve_remote_refuses_to_start(
+        &[
+            "--admin-auth",
+            "token-hashes:HASHES",
+            "--admin-listen",
+            "0.0.0.0:0",
+        ],
+        "would carry the admin token in clear",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn serve_remote_device_tokens_never_open_the_admin_surface_and_admin_tokens_never_launch_sessions()
  {
@@ -1443,16 +1494,31 @@ async fn serve_remote_admin_listen_with_explicit_none_serves_only_the_admin_surf
     )
     .await;
     log.check(post.status == 405, "the admin surface answers GET only");
-    // `none` was asked for by name, so the main listener serves it too.
-    let main = fetch(
+    // `none` is for the loopback admin socket: the listener devices connect
+    // to answers the admin routes as a disabled surface, to anyone.
+    for path in [
+        "/.well-known/agent-harbor/status",
+        "/.well-known/agent-harbor/metrics",
+    ] {
+        let main = fetch(proxy.addr(), &setup.ca_pem(), &get_with(path, &[])).await;
+        log.check(
+            main.status == 404 && error_code(&main) == "admin_surface_disabled",
+            format!(
+                "the main listener does not serve {path} under none: {} {}",
+                main.status,
+                main.body_text()
+            ),
+        );
+    }
+    let health = fetch(
         proxy.addr(),
         &setup.ca_pem(),
-        &get_with("/.well-known/agent-harbor/status", &[]),
+        &get_with("/.well-known/agent-harbor/health", &[]),
     )
     .await;
     log.check(
-        main.status == 200,
-        "the main listener serves the explicit none mode too",
+        health.status == 200,
+        "liveness stays public on the main listener",
     );
 }
 
@@ -2427,6 +2493,37 @@ async fn proxy_admin_listen_with_explicit_none_serves_only_the_admin_surface() {
                 "the admin socket does not serve {path} ({})",
                 response.status
             ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn proxy_none_needs_a_loopback_admin_socket() {
+    for extra in [
+        &["--admin-auth", "none"][..],
+        &["--admin-auth", "none", "--admin-listen", "0.0.0.0:0"][..],
+    ] {
+        let output = Command::new(proxy_binary())
+            .args([
+                "proxy",
+                "--port",
+                "0",
+                "--provider",
+                "anthropic",
+                "--api-key",
+                "invented",
+            ])
+            .args(extra)
+            .reliable_output()
+            .expect("run proxy");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "proxy started with {extra:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("loopback"),
+            "the refusal for {extra:?} names it: {stderr}"
         );
     }
 }

@@ -584,6 +584,8 @@ fn load_admin_auth(
                 .into(),
         );
     }
+    llm_api_proxy::admin::validate_admin_listen(&auth, admin_listen)
+        .map_err(|error| error.to_string())?;
     tracing::info!(
         mode = config.mode_name(),
         admin_listen = ?admin_listen,
@@ -6575,7 +6577,7 @@ async fn run_proxy_server(
         ))
         .merge(llm_api_proxy::proxy_admin::admin_router(
             proxy.clone(),
-            admin_auth.clone(),
+            Arc::new(admin_auth.on_device_listener()),
         ));
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
