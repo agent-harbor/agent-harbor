@@ -3257,13 +3257,22 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
        that its AREQ waits for the developer. So it is delivered at least once.
        The server keeps it with the conversation until the reader of a session it
        was appended to has passed it, that is until one of that session's own
-       readers (its monitor, its Active Proxy note or its notification hook) has
-       delivered the event
+       readers (its monitor, its Active Proxy note, its notification hook or its
+       TUI injection) has delivered the event
        ([Agent-Notification-Channel.md → The command](Agent-Notification-Channel.md#the-command)).
        A session that ends before that returns the notice to the hold, and it is
        appended again, under the same `correlation_id`, to the next session that
        serves the conversation. The channel coalesces by `correlation_id`, so a
        repeat in one queue refreshes its one line instead of adding another.
+       _Manager decision 2026-12-21, open to the operator's veto._ The server
+       settles a conversation's unread verdicts, returning those whose session
+       ended unread and dropping those a reader passed, at three moments:
+       - when a session starts serving the conversation;
+       - when a session the turn router let go has actually ended. Being let go
+         is not ending: the session can still read its queue until its host
+         reports it ended, so a verdict is not returned before then;
+       - when a kept session is handed a turn, so a returned verdict is appended
+         to that session at once rather than waiting for a fresh one.
      - **Nothing else.** `NO_DISTILLATION_NEEDED` publishes nothing. _Manager decision 2026-12-21, open to the operator's veto._ A verdict
        in neither form is a failed distillation, logged as such, which publishes
        nothing either.
