@@ -1,0 +1,104 @@
+#+TITLE: Ungated Unix-only code stops the native Windows build of ah-cli and of ah-rest-server's tests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor @ dfea5a852a; items 2 to 5 unchanged at 5fa260943
+  :area: crates/ah-cli/src/{gc,use_cmd/desktop/mcp_exec}.rs; crates/ah-rest-server/src/{tls_serve,completion_criteria,manager_acp_launch}.rs (tests)
+  :kind: defect
+  :severity: high
+  :source: a native Windows test build of ah-rest-server, 2026-12-18
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server --lib session_git= on
+  x86_64-pc-windows-msvc stops on Unix-only items with no
+  =cfg(unix)= gate. Each was found only after the previous one was gated
+  locally:
+
+  1. ah-key-custody, =decision.rs:127= and =:285=: =DecisionService::new=
+     creates its key directory with mode =0700=, and =write_new= creates key
+     files with mode =0600=, through =std::os::unix::fs=
+     (=E0433 could not find `unix` in `os`=, =E0599 no method named `mode`=).
+     ah-cli depends on ah-key-custody, so ah-cli does not build. Fixed on
+     agents by a2e0e8fd054 (SEC-761), which keeps the key files owner-only
+     on every platform.
+  2. ah-cli, =gc.rs:2204=: =recorded_branches= calls
+     =nix::unistd::geteuid()=; =nix= is not a Windows dependency
+     (=E0433 unresolved module or unlinked crate `nix`=).
+  3. ah-rest-server's lib tests:
+     - =tls_serve.rs:358=, the =tests= module imports
+       =std::os::unix::fs::PermissionsExt= and sets modes
+       (=refuses_missing_wide_and_foreign_files=);
+     - =completion_criteria.rs:1033= and =:1046=,
+       =test_tcc_the_validator_program_is_never_one_the_agent_can_write=
+       uses Unix permissions and =std::os::unix::fs::symlink=;
+     - =manager_acp_launch.rs:1005=, =answering_ah= writes a =/bin/sh=
+       script and sets mode =0755= (used by
+       =a_stopped_process_leaves_no_feed_state=).
+
+  4. ah-cli's lib tests, =use_cmd/desktop/mcp_exec.rs:830=:
+     =an_agents_web_client_binds_loopback_only= calls
+     =register_desktop_session=, which is =cfg(unix)=
+     (=E0425 cannot find function=).
+  5. Once it builds, two ah-rest-server tests fail on Windows: they expect
+     paths joined with =/= where the product joins them with the host's
+     separator (=claude_code_acp_starts_with_the_agreed_command_line=,
+     =agy_logs_where_its_fork_reads_the_language_servers_port= in
+     =manager_acp_launch.rs=). Two ah-cli tests
+     (=zfs_gc_sweep_leaves_recent_orphaned_mountpoints_alone=,
+     =zfs_gc_apply_sweeps_orphaned_mountpoints_from_the_mount_root= in
+     =gc.rs=) fail with "Access is denied": they set a directory's mtime
+     through =File::open=, which Windows refuses for a directory.
+
+  With all of them gated locally (not committed), the build goes on and the
+  ah-rest-server session_git tests pass (46 of 46).
+
+  The commits that introduced each item:
+
+  | Item                                    | Commit      | Date       |
+  |-----------------------------------------+-------------+------------|
+  | ah-key-custody =decision.rs=            | 2cac31b5f5b | 2026-12-08 |
+  | ah-cli =gc.rs= =recorded_branches=      | 167dd1b0a11 | 2026-12-10 |
+  | ah-rest-server =tls_serve.rs= tests     | ff2a885ea52 | 2026-11-29 |
+  | ah-rest-server =completion_criteria.rs= | eeca772d5f7 | 2026-12-06 |
+  | ah-rest-server =manager_acp_launch.rs=  | f91d164e3aa | 2026-12-05 |
+  | ah-cli =mcp_exec.rs= test               | 945af1bbb45 | 2026-12-12 |
+
+* Expected
+
+  The native Windows build of every crate compiles, as AGENTS.md ("On
+  native Windows, invoke =just= directly") assumes. Tests that exercise
+  Unix-only behaviour are gated =cfg(unix)=.
+
+* Fix
+
+  Item 1 is fixed by SEC-761 (above). The other Unix-only items are gated
+  to Unix; Linux and macOS builds are unchanged.
+
+  - =gc.rs=: the root check in =recorded_branches= is Unix only.
+  - =mcp_exec.rs=: =an_agents_web_client_binds_loopback_only= is Unix
+    only, like the helper it needs.
+  - =gc.rs= tests: a helper sets a directory's mtime through a handle
+    each platform accepts (on Windows, opened for writing with backup
+    semantics).
+  - =tls_serve.rs=: the =tests= module is Unix only.
+  - =completion_criteria.rs=:
+    =test_tcc_the_validator_program_is_never_one_the_agent_can_write= is
+    Unix only.
+  - =manager_acp_launch.rs=: =answering_ah= and
+    =a_stopped_process_leaves_no_feed_state= are Unix only, and the two
+    command-line tests build their expected paths with the host's
+    separator.
+
+* Related
+
+  - issues/2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org
+  - issues/2026-11-20-the-windows-release-build-stops-on-five-ungated-unix-only-items-in-ah-session-view-ah-rest-server-ah-tui-and-ah-cli.org
+
+* Confirmation
+
+  On native Windows, =cargo test --no-run -p ah-rest-server --lib= fails
+  with the errors above.

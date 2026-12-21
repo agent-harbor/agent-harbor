@@ -348,7 +348,8 @@ where
     Ok(())
 }
 
-#[cfg(test)]
+// Unix only: the tests check the files' Unix modes and owner.
+#[cfg(all(test, unix))]
 mod tests {
     //! Real certificates from `ensure_internal_tls`, a real listener and a
     //! real HTTPS client; nothing is mocked. The "owned by another user" check
