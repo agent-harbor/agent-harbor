@@ -1028,6 +1028,9 @@ mod tests {
     /// refused, as written or through a link; a bare name is found only in an
     /// absolute `PATH` entry, so `.` or a relative entry cannot lead into the
     /// workspace; a program outside them is started by its canonical path.
+    // Unix only: it builds writable and linked paths with Unix modes and
+    // symlinks.
+    #[cfg(unix)]
     #[test]
     fn test_tcc_the_validator_program_is_never_one_the_agent_can_write() {
         use std::os::unix::fs::PermissionsExt;
