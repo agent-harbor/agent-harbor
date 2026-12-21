@@ -944,8 +944,15 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         # Pull-only Attic credential for setup-nix on ephemeral runners; the
         # push token never reaches the deploy workflows.
         "ATTIC_PULL_TOKEN": "${{ secrets.ATTIC_PULL_TOKEN }}",
-        "CLOUDFLARE_API_TOKEN": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
-        "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
+        # Passed only on the events that deploy; pull requests build only.
+        "CLOUDFLARE_API_TOKEN": (
+            "${{ github.event_name != 'pull_request' && "
+            "secrets.CLOUDFLARE_API_TOKEN || '' }}"
+        ),
+        "CLOUDFLARE_ACCOUNT_ID": (
+            "${{ github.event_name != 'pull_request' && "
+            "secrets.CLOUDFLARE_ACCOUNT_ID || '' }}"
+        ),
         "NEXT_PUBLIC_WORKER_URL": "${{ secrets.NEXT_PUBLIC_WORKER_URL }}",
         "NEXT_PUBLIC_API_KEY": "${{ secrets.NEXT_PUBLIC_API_KEY }}",
         # Only the CI Token Provider App pair that mints the read-only
@@ -1040,8 +1047,8 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         reusable["on"]["workflow_call"]["secrets"]
         == {
             "ATTIC_PULL_TOKEN": {"required": "false"},
-            "CLOUDFLARE_API_TOKEN": {"required": "true"},
-            "CLOUDFLARE_ACCOUNT_ID": {"required": "true"},
+            "CLOUDFLARE_API_TOKEN": {"required": "false"},
+            "CLOUDFLARE_ACCOUNT_ID": {"required": "false"},
             "NEXT_PUBLIC_WORKER_URL": {"required": "true"},
             "NEXT_PUBLIC_API_KEY": {"required": "true"},
             "NEXT_PUBLIC_GA_ID": {"required": "false"},
@@ -1129,6 +1136,10 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "host loader restore must immediately precede the Wrangler action",
     )
     require(deploy_step["uses"] == WRANGLER_ACTION, "Wrangler action must be immutable")
+    require(
+        deploy_step.get("if") == "github.event_name != 'pull_request'",
+        "pull requests must build the site without deploying it",
+    )
     require(
         deploy_step["with"]
         == {

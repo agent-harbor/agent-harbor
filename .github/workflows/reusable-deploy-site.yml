@@ -28,10 +28,12 @@ on:
       # attic-token); the push token stays with the Nix CI publishers.
       ATTIC_PULL_TOKEN:
         required: false
+      # Optional: deploy-sites.yml passes them only on the events that
+      # deploy (not on pull_request).
       CLOUDFLARE_API_TOKEN:
-        required: true
+        required: false
       CLOUDFLARE_ACCOUNT_ID:
-        required: true
+        required: false
       NEXT_PUBLIC_WORKER_URL:
         required: true
       NEXT_PUBLIC_API_KEY:
@@ -183,8 +185,10 @@ jobs:
         if: ${{ always() && runner.os == 'Linux' }}
         run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
 
+      # Pull requests build the site without deploying it.
       - name: Deploy ${{ inputs.label }} to Cloudflare Pages
         id: deploy-site
+        if: github.event_name != 'pull_request'
         uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}

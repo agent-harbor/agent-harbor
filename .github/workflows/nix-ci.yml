@@ -361,7 +361,6 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     outputs:
-      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       store-path-x86-64-linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
       store-path-aarch64-darwin: ${{ steps.metadata.outputs.aarch64_darwin_path }}
       x86-64-linux-narinfo-url: ${{ steps.metadata.outputs.x86_64_linux_narinfo_url }}
@@ -443,20 +442,21 @@ jobs:
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
 
-      - name: Deploy Install Script to Cloudflare Pages
-        id: deploy-site
-        uses: cloudflare/wrangler-action@v3
+      # deploy-install-script deploys this bundle on the events that deploy
+      # (not on pull_request).
+      - name: Upload the install script bundle
+        uses: actions/upload-artifact@v4
         with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+          name: install-script-preview
+          path: apps/docs.agent-harbor.com/public
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Generate PR comment
         id: pr-comment
         run: |
           ./scripts/nix-pkg-build.sh comment \
             --format pr-comment \
-            --deployment-url "${{ steps.deploy-site.outputs.deployment-url }}" \
             --github-output \
             ./build-metadata/x86_64-linux.json \
             ./build-metadata/aarch64-darwin.json
@@ -468,6 +468,46 @@ jobs:
           header: 'nix-install-script'
           number: ${{ github.event.pull_request.number }}
           message: ${{ steps.pr-comment.outputs.body }}
+
+  # Deploys the bundle that build-install-script built to the
+  # agent-harbor-install Cloudflare Pages project. Pull requests build the
+  # bundle without deploying it, so this job does not run on pull_request.
+  deploy-install-script:
+    name: Deploy install script
+    if: github.event_name != 'pull_request'
+    needs:
+      - build-install-script
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
+    outputs:
+      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      - name: Download the install script bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: install-script-preview
+          path: apps/docs.agent-harbor.com/public
+
+      - name: Deploy Install Script to Cloudflare Pages
+        id: deploy-site
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
 
   # ============================================================================
   # Job 4: Generate the distro test matrix
@@ -589,6 +629,7 @@ jobs:
       - build-devshell
       - build-package
       - build-install-script
+      - deploy-install-script
       - test-distro
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
@@ -614,7 +655,7 @@ jobs:
         run: |
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
-            --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
+            --deployment-url "${{ needs.deploy-install-script.outputs.deployment-url }}" \
             --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }}" \
             ./build-metadata/x86_64-linux.json \
             ./build-metadata/aarch64-darwin.json \
