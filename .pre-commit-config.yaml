@@ -202,6 +202,29 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|repro\.nim|scripts/hook_test_env\.py|scripts/hooks/check-repro-lockfiles\.py|scripts/test_check_repro_lockfiles\.py)$
         pass_filenames: false
 
+      - id: question-files-cite-no-private-repository
+        name: spec-review question files cite no private repository
+        # The spec-review campaign's question files are public. Refuses a new
+        # or changed one whose ADDED lines cite a private repository's path or
+        # commit id (the rule is the campaign's private_citations.py, reused);
+        # older lines are not examined, so a file that already carries an old
+        # citation can still be edited. Reads the staged change, or the pushed
+        # range when PRE_COMMIT_FROM_REF and PRE_COMMIT_TO_REF are set.
+        entry: python3 scripts/hooks/check-question-private-citations.py
+        language: system
+        files: ^milestones/2026-11-25-Spec-Review-Campaign\.data/questions/Q-\d+\.md$
+        pass_filenames: true
+
+      - id: verify-question-private-citations-guard
+        name: verify the question private-citation guard
+        # The repair side of question-files-cite-no-private-repository: added
+        # against older lines, new against changed files, the pushed range, and
+        # the pattern above matching the files the hook is for.
+        entry: python3 -m unittest scripts.test_check_question_private_citations
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-question-private-citations\.py|scripts/test_check_question_private_citations\.py|milestones/2026-11-25-Spec-Review-Campaign\.data/tools/private_citations\.py)$
+        pass_filenames: false
+
       - id: platform-pin-agreement
         name: the platform pin agrees with itself
         # The platform revision is written in five places, and
