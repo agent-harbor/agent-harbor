@@ -26,6 +26,7 @@ import { HOME_POLL_MS } from './config';
 import { createHomeChangesApi } from './changes-slot';
 import type { RestHomeApi } from './rest-api';
 import type { HomeFleetServices, HomeLaunchServices, HomeServices } from './services';
+import type { SessionEventLike } from '@agent-harbor/webui-shared/lib/fleet-summary/home-capacity';
 import type { AgentType, FleetServer, RepositoryItem } from '@agent-harbor/rest-client';
 import { ScheduledTasksClient } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 import { API_BASE_URL } from '../../lib/scheduled-tasks-base-url';
@@ -146,6 +147,7 @@ function createLiveHomeFleetServices(): HomeFleetServices {
   return {
     listServers: async () => (await apiClient.listFleetServers()).servers ?? [],
     listAccountLimits: () => apiClient.listAccountLimits(),
+    getHomeCapacity: () => apiClient.getHomeCapacity(),
     subscribeAccountLimits: onEvent => {
       if (typeof EventSource === 'undefined') return undefined;
       try {
@@ -194,6 +196,18 @@ export function createLiveHomeServices(
     workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
     // The top bar search box's session search and values (HSS4), as the shell bar's.
     search: createRestSessionSearchServices(apiClient),
+    subscribeSessionEvents: (sessionId, onEvent) => {
+      if (typeof EventSource === 'undefined') return undefined;
+      try {
+        const source = apiClient.subscribeToSessionEvents(sessionId, event => {
+          onEvent(event as unknown as SessionEventLike);
+        });
+        return { close: () => source.close() };
+      } catch {
+        return undefined;
+      }
+    },
+    getSessionResourceMetrics: sessionId => apiClient.getSessionResourceMetrics(sessionId),
     ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }

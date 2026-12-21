@@ -2,9 +2,11 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Tests for the new-conversation page's live Fleet State Dashboard sidebar,
- * right-side contextual "Send in background" status bar shortcut, immediate
- * live left-sidebar updates on `sendAndStay`, and zero feature-ad copy.
+ * Tests for the New Conversation Capacity Dashboard (`HomeFleetSidebar`),
+ * aggregated provider-type inference concurrency, one-click cloud-fit execution
+ * target picker, Task-Details-parity composer, live SSE launched task rows
+ * (status + slug + current activity), and hover CoW/CPU/RAM weight-shape tooltip
+ * (specs/Design-System/WebUI/home.md HOME-50..53).
  */
 
 import { MetaProvider } from '@solidjs/meta';
@@ -13,6 +15,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { TASK_EXECUTION_TARGET_LABEL } from '@agent-harbor/rest-client';
 import type { ActivityFrame } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import { AppFrame } from '../../../components/layout/AppFrame';
@@ -22,7 +25,12 @@ import type {
 } from '../../../components/fleet-pulse/fleet-pulse-services';
 import { createStandInFleetPulseServices } from '../../../stand-ins/fleet-pulse';
 import { createFixtureHomeApi } from '../../../stand-ins/home';
-import { createStandInHomeFleetServices } from '../../../stand-ins/home-fleet';
+import {
+  createStandInHomeFleetServices,
+  createStandInTaskTelemetry,
+  LARGE_MONOREPO_FOOTPRINT,
+  STANDARD_WORKSPACE_FOOTPRINT,
+} from '../../../stand-ins/home-fleet';
 import { createFixtureLaunch } from '../../../stand-ins/home-launch';
 import {
   createStandInLifecycle,
@@ -45,11 +53,11 @@ const FORBIDDEN_MARKETING_PATTERNS = [
   /unnamed fleet/i,
 ];
 
-describe('New Conversation live Fleet sidebar & contextual status bar', () => {
-  it('renders live Fleet metrics, machines, and accounts with zero feature-ad copy', async () => {
+describe('New Conversation Capacity Dashboard, Composer Parity & Live Task Telemetry', () => {
+  it('opens Capacity Dashboard by default, aggregates inference by provider type, and shows zero personal account rows or feature-ad copy', async () => {
     const api = createFixtureHomeApi({ replyDelayMs: 0 });
     const navigate = vi.fn();
-    const fleet = createStandInHomeFleetServices();
+    const fleet = createStandInHomeFleetServices({ workspaceFootprint: LARGE_MONOREPO_FOOTPRINT });
     const [conversationId] = createSignal<string | undefined>(undefined);
 
     const services: HomeServices = {
@@ -66,7 +74,7 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
       </MetaProvider>
     ));
 
-    await screen.findByTestId('home-fleet-sidebar');
+    const sidebar = await screen.findByTestId('home-fleet-sidebar');
     expect(
       within(screen.getByTestId('home-new-conversation')).getByRole('heading', { level: 1 })
         .textContent,
@@ -76,17 +84,141 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
     expect(screen.getByTestId('fleet-metric-queued')).toBeTruthy();
     expect(await screen.findByTestId('fleet-sidebar-throughput')).toBeTruthy();
 
+    // Aggregated provider types (Claude, Codex, Gemini, OpenCode) with advisable concurrency
+    await waitFor(() =>
+      expect(screen.getAllByTestId('fleet-inference-type-row').length).toBeGreaterThanOrEqual(4),
+    );
+    expect(screen.queryByTestId('fleet-account-row')).toBeNull();
+    expect(sidebar.textContent).toContain('Claude');
+    expect(sidebar.textContent).toContain('Codex');
+    expect(sidebar.textContent).toContain('Gemini');
+    expect(sidebar.textContent).toContain('OpenCode');
+    expect(sidebar.textContent).toMatch(/up to ~\d+ concurrent/i);
+
+    // Local fleet headroom + nodes
     await waitFor(() =>
       expect(screen.getAllByTestId('fleet-machine-row').length).toBeGreaterThanOrEqual(4),
     );
-    await waitFor(() =>
-      expect(screen.getAllByTestId('fleet-account-row').length).toBeGreaterThanOrEqual(3),
+    expect(screen.getByTestId('fleet-local-headroom').textContent).toMatch(
+      /~\d+ more sessions fit right now/i,
     );
 
     const fullText = document.body.textContent ?? '';
     for (const pattern of FORBIDDEN_MARKETING_PATTERNS) {
       expect(fullText).not.toMatch(pattern);
     }
+  });
+
+  it('evaluates cloud-fit verdicts for large monorepos and syncs one-click execution target selection with the composer', async () => {
+    const api = createFixtureHomeApi({ replyDelayMs: 0 });
+    const navigate = vi.fn();
+    const fleet = createStandInHomeFleetServices({ workspaceFootprint: LARGE_MONOREPO_FOOTPRINT });
+    const baseLaunch = createFixtureLaunch();
+    const createTaskSpy = vi.fn(baseLaunch.createTask);
+    const launch = { ...baseLaunch, createTask: createTaskSpy };
+    const [conversationId] = createSignal<string | undefined>(undefined);
+
+    const services: HomeServices = {
+      api,
+      navigate,
+      pollMs: 0,
+      sidebar: createStandInWorkspaceSidebarServices({ tree: api, navigate }),
+      fleet,
+      launch,
+    };
+
+    render(() => (
+      <MetaProvider>
+        <HomePageView vm={createHomePageVM(services, { conversationId })} />
+      </MetaProvider>
+    ));
+
+    // Upstream clouds overflow the 44.5 GiB disk / 20.4 GiB RAM monorepo
+    const claudeWeb = (await screen.findByTestId(
+      'execution-target-claude-code-web',
+    )) as HTMLButtonElement;
+    const codexCloud = screen.getByTestId('execution-target-codex-cloud') as HTMLButtonElement;
+    const cursorCloud = screen.getByTestId('execution-target-cursor-cloud') as HTMLButtonElement;
+    const ahCloud = screen.getByTestId('execution-target-agent-harbor-cloud') as HTMLButtonElement;
+
+    expect(claudeWeb.disabled).toBe(true);
+    expect(claudeWeb.getAttribute('data-verdict')).toBe('does_not_fit');
+    expect(claudeWeb.textContent).toMatch(/Doesn't fit/i);
+    expect(claudeWeb.textContent).toMatch(/30 GiB disk/i);
+
+    expect(codexCloud.disabled).toBe(true);
+    expect(cursorCloud.disabled).toBe(true);
+
+    // Agent Harbor Cloud (16 vCPU / 64 GiB / 250 GiB CoW NVMe) fits cleanly
+    expect(ahCloud.disabled).toBe(false);
+    expect(ahCloud.getAttribute('data-verdict')).toBe('fits');
+    expect(ahCloud.textContent).toMatch(/Fits/);
+
+    // Composer starts on Your Fleet
+    const composerBadge = screen.getByTestId('composer-execution-target');
+    expect(composerBadge.getAttribute('data-target-id')).toBe('local-fleet');
+    expect(composerBadge.textContent).toContain('Your Fleet');
+
+    // One click on Agent Harbor Cloud selects it and syncs the composer badge immediately
+    fireEvent.click(ahCloud);
+    await waitFor(() => {
+      expect(ahCloud.getAttribute('data-selected')).toBe('true');
+      expect(screen.getByTestId('composer-execution-target').getAttribute('data-target-id')).toBe(
+        'agent-harbor-cloud',
+      );
+      expect(screen.getByTestId('composer-execution-target').textContent).toContain(
+        'Agent Harbor Cloud',
+      );
+    });
+
+    // Launching a coding task attaches the selected execution target label
+    fireEvent.click(screen.getByTestId('options-button'));
+    fireEvent.click(await screen.findByTestId('launch-send-to-coding-task'));
+    fireEvent.click(screen.getByTestId('launch-options-apply'));
+
+    const input = screen.getByTestId('instructions-input') as HTMLTextAreaElement;
+    fireEvent.input(input, { target: { value: 'Run full monorepo cargo check' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    await waitFor(() => expect(createTaskSpy).toHaveBeenCalledTimes(1));
+    const req = createTaskSpy.mock.calls[0]![0];
+    expect(req.labels?.[TASK_EXECUTION_TARGET_LABEL]).toBe('agent-harbor-cloud');
+  });
+
+  it('allows selecting upstream clouds when the active workspace fits their envelope', async () => {
+    const api = createFixtureHomeApi({ replyDelayMs: 0 });
+    const navigate = vi.fn();
+    const fleet = createStandInHomeFleetServices({
+      workspaceFootprint: STANDARD_WORKSPACE_FOOTPRINT,
+    });
+    const [conversationId] = createSignal<string | undefined>(undefined);
+
+    const services: HomeServices = {
+      api,
+      navigate,
+      pollMs: 0,
+      sidebar: createStandInWorkspaceSidebarServices({ tree: api, navigate }),
+      fleet,
+    };
+
+    render(() => (
+      <MetaProvider>
+        <HomePageView vm={createHomePageVM(services, { conversationId })} />
+      </MetaProvider>
+    ));
+
+    const claudeWeb = (await screen.findByTestId(
+      'execution-target-claude-code-web',
+    )) as HTMLButtonElement;
+    expect(claudeWeb.disabled).toBe(false);
+    expect(claudeWeb.getAttribute('data-verdict')).toBe('fits');
+
+    fireEvent.click(claudeWeb);
+    await waitFor(() =>
+      expect(screen.getByTestId('composer-execution-target').getAttribute('data-target-id')).toBe(
+        'claude-code-web',
+      ),
+    );
   });
 
   it('reacts live when fleet pulse frames, servers, and account limits update', async () => {
@@ -131,7 +263,7 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
       expect(screen.getAllByTestId('fleet-machine-row').length).toBeGreaterThan(0),
     );
     await waitFor(() =>
-      expect(screen.getAllByTestId('fleet-account-row').length).toBeGreaterThan(0),
+      expect(screen.getAllByTestId('fleet-inference-type-row').length).toBeGreaterThan(0),
     );
 
     // Push a live SSE activity frame with updated active agents & throughput.
@@ -152,7 +284,7 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
       expect(screen.getByTestId('fleet-sidebar-throughput').textContent).toContain('5.2k');
     });
 
-    // Push a live SSE account limits update (100% exhausted -> Limited).
+    // Push a live SSE account limits update (all Claude accounts exhausted -> At limit).
     fleet.emitAccounts([
       {
         account_id: 'claude:live-pool',
@@ -193,10 +325,12 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
     ]);
 
     await waitFor(() => {
-      const row = screen.getByTestId('fleet-account-row');
-      expect(row.getAttribute('data-account')).toBe('claude:live-pool');
-      expect(row.getAttribute('data-status')).toBe('limited');
-      expect(within(row).getByTestId('fleet-account-headroom').textContent).toMatch(/Limited/i);
+      const row = screen.getByTestId('fleet-inference-type-row');
+      expect(row.getAttribute('data-provider-type')).toBe('claude');
+      expect(row.getAttribute('data-advisable')).toBe('0');
+      expect(within(row).getByTestId('fleet-inference-concurrency').textContent).toMatch(
+        /At limit/i,
+      );
     });
 
     // Update servers and refresh -> newly connected server appears live.
@@ -211,7 +345,7 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
     );
   });
 
-  it('toggles, hides, shows, and maximizes the Fleet sidebar via the right top-bar toggle', async () => {
+  it('toggles, hides, shows, and maximizes the Capacity sidebar via the right top-bar toggle', async () => {
     const api = createFixtureHomeApi({ replyDelayMs: 0 });
     const navigate = vi.fn();
     const [conversationId] = createSignal<string | undefined>(undefined);
@@ -233,12 +367,12 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
     const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
     expect(toggle.getAttribute('aria-label')).toContain('Toggle the fleet sidebar');
 
-    // Hide the Fleet sidebar.
+    // Hide the Capacity sidebar.
     fireEvent.click(toggle);
     expect(screen.queryByTestId('home-fleet-sidebar')).toBeNull();
 
-    // Show it again.
-    fireEvent.click(toggle);
+    // Clicking the composer execution target badge re-opens it in one click.
+    fireEvent.click(screen.getByTestId('composer-execution-target'));
     expect(await screen.findByTestId('home-fleet-sidebar')).toBeTruthy();
 
     // Maximize via double-click, restore via click.
@@ -248,9 +382,10 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
     expect(screen.getByTestId('home-page').getAttribute('data-expanded')).toBeNull();
   });
 
-  it('immediately shows backgrounded sessions in WorkspaceSidebar and updates their state live', async () => {
+  it('renders launched task rows with status indicator, kebab-case slug, live SSE activity, and hover CoW/weight-shape tooltip', async () => {
     const api = createFixtureHomeApi({ replyDelayMs: 0 });
     const lifecycle = createStandInLifecycle(api);
+    const telemetry = createStandInTaskTelemetry();
     const navigate = vi.fn();
     const launch = createFixtureLaunch();
     const [conversationId] = createSignal<string | undefined>(undefined);
@@ -266,6 +401,8 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
       }),
       launch,
       fleet: createStandInHomeFleetServices(),
+      subscribeSessionEvents: telemetry.subscribeSessionEvents,
+      getSessionResourceMetrics: telemetry.getSessionResourceMetrics,
     };
 
     render(() => (
@@ -278,44 +415,61 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
     // No "Sent from this page" box initially.
     expect(screen.queryByTestId('home-fired')).toBeNull();
 
-    // Fire a backgrounded Manager conversation with Ctrl+Enter.
-    const input = screen.getByTestId('instructions-input') as HTMLTextAreaElement;
-    fireEvent.input(input, { target: { value: 'Audit fleet failover timeouts' } });
-    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
-
-    // Appears below composer AND immediately in the left sidebar.
-    await waitFor(() => expect(screen.getByTestId('home-fired')).toBeTruthy());
-    await waitFor(() => expect(leftSidebar.textContent).toContain('Audit fleet failover timeouts'));
-
     // Switch Send to -> Coding task and fire a backgrounded coding task.
     fireEvent.click(screen.getByTestId('options-button'));
     fireEvent.click(await screen.findByTestId('launch-send-to-coding-task'));
     fireEvent.click(screen.getByTestId('launch-options-apply'));
 
+    const input = screen.getByTestId('instructions-input') as HTMLTextAreaElement;
     fireEvent.input(input, { target: { value: 'Fix flaky websocket reconnect' } });
     fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
 
-    // The launched session immediately appears in the left sidebar with status="starting".
-    const launchedRow = await waitFor(() => {
-      const row = leftSidebar.querySelector('[data-node="session"][data-id="sess-launched-1"]');
-      if (!row) throw new Error('session not in sidebar yet');
-      return row;
-    });
-    expect(launchedRow.getAttribute('data-status')).toBe('starting');
+    // Appears in "Sent from this page" with status indicator + kebab-case slug
+    const row = await screen.findByTestId('home-fired-row');
+    expect(row.getAttribute('data-slug')).toBe('fix-flaky-websocket-reconnect');
+    expect(within(row).getByTestId('home-fired-status-dot')).toBeTruthy();
 
-    // When a live lifecycle event transitions the session to running, BOTH the
-    // left sidebar row AND the fired status row update live.
-    lifecycle.setStatus('sess-launched-1', 'running');
-    await waitFor(() => expect(launchedRow.getAttribute('data-status')).toBe('running'));
+    // Live SSE workspace ready event updates the row's current activity
+    await waitFor(() => expect(within(row).getByTestId('home-fired-link')).toBeTruthy());
+    telemetry.emitEvent('sess-launched-1', {
+      type: 'workspace',
+      status: 'ready',
+      working_copy_mode: 'overlay',
+      duration_ms: 8,
+    });
     await waitFor(() =>
-      expect(screen.getAllByTestId('home-fired-state')[0]!.textContent).toBe('Running'),
+      expect(within(row).getByTestId('home-fired-state').textContent).toBe(
+        'CoW workspace ready · 8ms',
+      ),
     );
 
-    // Completing the session moves it out of Active Branches (into History)
-    // and updates the fired row status live to "Completed".
+    // Live SSE file edit event updates the row's current activity
+    telemetry.emitEvent('sess-launched-1', {
+      type: 'file_edit',
+      file_path: 'crates/ah-rest-server/src/server.rs',
+    });
+    await waitFor(() =>
+      expect(within(row).getByTestId('home-fired-state').textContent).toBe('Editing src/server.rs'),
+    );
+
+    // Hovering over the launched row opens the CoW storage + CPU/RAM weight-shape tooltip
+    fireEvent.mouseEnter(row);
+    const tooltip = await screen.findByTestId('task-resource-tooltip');
+    expect(within(tooltip).getByTestId('tooltip-cow-delta').textContent).toContain('14.2 MiB');
+    expect(within(tooltip).getByTestId('tooltip-cow-delta').textContent).toContain('18.4 GiB');
+    expect(within(tooltip).getByTestId('tooltip-cpu-time').textContent).toContain('18.4s CPU');
+    expect(within(tooltip).getByTestId('tooltip-peak-memory').textContent).toContain('1.14 GiB');
+    expect(within(tooltip).getByTestId('tooltip-cpu-weight-shape')).toBeTruthy();
+    expect(within(tooltip).getByTestId('tooltip-ram-weight-shape')).toBeTruthy();
+
+    // Leaving the row dismisses the tooltip
+    fireEvent.mouseLeave(row);
+    await waitFor(() => expect(screen.queryByTestId('task-resource-tooltip')).toBeNull());
+
+    // Completing the session updates status to Completed and removes from active branches
     lifecycle.setStatus('sess-launched-1', 'completed');
     await waitFor(() =>
-      expect(screen.getAllByTestId('home-fired-state')[0]!.textContent).toBe('Completed'),
+      expect(within(row).getByTestId('home-fired-state').textContent).toBe('Completed'),
     );
     await waitFor(() =>
       expect(
@@ -361,9 +515,7 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
       const btn = within(footerRight).getByTestId('shortcut-send-and-stay');
       expect(btn.textContent).toContain('Send in background');
     });
-    // Ensure there is only ONE Send in background button (no duplication).
     expect(screen.getAllByTestId('shortcut-send-and-stay')).toHaveLength(1);
-    // And no inline "Send & stay" button inside InstructionsCard.
     expect(
       within(screen.getByTestId('instructions-card')).queryByText(
         /send & stay|send in background/i,
@@ -372,7 +524,6 @@ describe('New Conversation live Fleet sidebar & contextual status bar', () => {
 
     // Switching into an existing conversation removes the contextual shortcut.
     setConversationId('conv-areq-ledger');
-    // Move focus to the conversation's composer so Footer re-evaluates focus context.
     const composer = await screen.findByTestId('instructions-input');
     composer.focus();
     fireEvent.focusIn(composer);

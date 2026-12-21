@@ -17,7 +17,11 @@ import { createStandInSessionSearch } from '../../stand-ins/session-search';
 import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
 import type { HomeApi, HomeFleetServices, HomeLaunchServices } from '../../pages/home/services';
-import { createStandInHomeFleetServices } from '../../stand-ins/home-fleet';
+import {
+  createStandInHomeFleetServices,
+  createStandInTaskTelemetry,
+  type StandInTaskTelemetry,
+} from '../../stand-ins/home-fleet';
 import { createFixtureLaunch } from '../../stand-ins/home-launch';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
@@ -49,6 +53,8 @@ export interface HomePageOptions {
   launch?: HomeLaunchServices | null;
   /** Fleet sidebar services; `null`: pulse-only fallback; absent: `createStandInHomeFleetServices()`. */
   fleet?: HomeFleetServices | null;
+  /** Optional task SSE + resource metrics telemetry stand-in for launched rows. */
+  telemetry?: StandInTaskTelemetry;
 }
 
 /** The page over the fixture; following a conversation link stays in the story. */
@@ -61,6 +67,7 @@ export function page(opts: HomePageOptions = {}) {
   };
   // One fixture behind the page and its sidebar: a conversation started shows in the tree.
   const api = { ...createFixtureHomeApi(), ...opts.api };
+  const telemetry = opts.telemetry ?? createStandInTaskTelemetry();
   const vm = createHomePageVM(
     standInServices({
       api,
@@ -91,6 +98,8 @@ export function page(opts: HomePageOptions = {}) {
       // The top bar search box: the stand-in session index (HSS4).
       search: createStandInSessionSearch(),
       ...(opts.launch === null ? {} : { launch: opts.launch ?? createFixtureLaunch() }),
+      subscribeSessionEvents: telemetry.subscribeSessionEvents,
+      getSessionResourceMetrics: telemetry.getSessionResourceMetrics,
     }),
     { conversationId, ...(opts.expanded ? { expanded: opts.expanded } : {}) },
   );

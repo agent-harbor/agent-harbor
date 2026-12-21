@@ -78,6 +78,7 @@ pub mod fleet_sessions;
 pub mod github_oauth;
 pub mod gitlab_oauth;
 pub mod health;
+pub mod home_capacity;
 pub mod hosted_platform;
 pub mod inbound_email;
 pub mod inbox;

@@ -1160,3 +1160,18 @@ export type {
   VoiceSurfaceCapabilities,
   VoiceSurfaceDeclaration,
 } from './voice-rings.js';
+
+export { TASK_EXECUTION_TARGET_LABEL } from './types.js';
+export type {
+  AccountTypeCapacity,
+  BurstinessKind,
+  CloudFitAssessment,
+  CloudFitVerdict,
+  ExecutionTarget,
+  ExecutionTargetKind,
+  HomeCapacitySnapshot,
+  InferenceBillingMode,
+  ResourceWeightShape,
+  TaskResourceMetrics,
+  WorkspaceFootprint,
+} from './types.js';

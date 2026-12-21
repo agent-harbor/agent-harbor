@@ -383,6 +383,8 @@ import type {
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
+  HomeCapacitySnapshot,
+  TaskResourceMetrics,
   AccountPickerItems,
   AccountSwitchRequest,
   AccountSwitchResponse,
@@ -3712,6 +3714,23 @@ export class ApiClient {
    */
   async listFleetServers(): Promise<FleetServersResponse> {
     return this.request('/fleet/servers');
+  }
+
+  /**
+   * Returns aggregated inference capacity by provider type and cloud-fit
+   * execution target assessments for the New Conversation Capacity Dashboard
+   * (`GET /api/v1/fleet/home-capacity`, HOME-50).
+   */
+  async getHomeCapacity(): Promise<HomeCapacitySnapshot> {
+    return this.request('/fleet/home-capacity');
+  }
+
+  /**
+   * Returns per-session CoW storage delta, CPU time, peak RAM, and CPU/RAM
+   * weight-shape distributions (`GET /api/v1/sessions/{id}/resource-metrics`, HOME-53).
+   */
+  async getSessionResourceMetrics(sessionId: string): Promise<TaskResourceMetrics> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/resource-metrics`);
   }
 
   /**

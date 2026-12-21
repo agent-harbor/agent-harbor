@@ -22,6 +22,11 @@ import { createFixtureLaunch } from '../../stand-ins/home-launch';
 import { AnswerNotAcceptedError } from '@agent-harbor/rest-client';
 import { createMockChangesApi } from '../../stand-ins/changes';
 import { createFixtureHomeApi } from '../../stand-ins/home';
+import {
+  createStandInHomeFleetServices,
+  LARGE_MONOREPO_FOOTPRINT,
+  STANDARD_WORKSPACE_FOOTPRINT,
+} from '../../stand-ins/home-fleet';
 import { page } from './home-page';
 import { phoneStory } from '../phone-frame';
 
@@ -450,3 +455,60 @@ export const NewConversationIPhone: Story = { render: () => page(), ...phoneStor
 
 /** The same on a Pixel 7. */
 export const NewConversationPixel: Story = { render: () => page(), ...phoneStory('pixel7') };
+
+/**
+ * Large monorepo cloud-fit state (HOME-50): upstream provider sandboxes
+ * (Claude Code Web 30 GiB disk, Codex Cloud 32 GiB disk, Cursor Cloud 15.6 GiB RAM)
+ * show "Doesn't fit", while Agent Harbor Cloud (16 vCPU / 64 GiB / 250 GiB CoW NVMe)
+ * and Your Fleet show "Fits" and are one-click selectable.
+ */
+export const CapacityDashboardLargeMonorepo: Story = {
+  render: () =>
+    page({
+      fleet: createStandInHomeFleetServices({ workspaceFootprint: LARGE_MONOREPO_FOOTPRINT }),
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('execution-target-agent-harbor-cloud'));
+    await expect(await canvas.findByTestId('composer-execution-target')).toHaveTextContent(
+      'Agent Harbor Cloud',
+    );
+  },
+};
+
+/**
+ * Standard repository cloud-fit state where upstream clouds fit comfortably.
+ */
+export const CapacityDashboardStandardRepo: Story = {
+  render: () =>
+    page({
+      fleet: createStandInHomeFleetServices({ workspaceFootprint: STANDARD_WORKSPACE_FOOTPRINT }),
+    }),
+};
+
+/**
+ * Launched background tasks with live SSE activity and hovered CoW storage +
+ * CPU/RAM weight-shape tooltip (HOME-52, HOME-53).
+ */
+export const LaunchedTasksWithWeightShapeTooltip: Story = {
+  render: () =>
+    page({
+      fleet: createStandInHomeFleetServices({ workspaceFootprint: LARGE_MONOREPO_FOOTPRINT }),
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    for (const text of [
+      'Benchmark CoW workspace snapshot clone latency',
+      'Fix TLS cert reload race on SIGHUP',
+      'Add incremental build cache telemetry',
+    ]) {
+      const input = await typeInComposer(canvasElement, text);
+      await userEvent.type(input, '{Control>}{Enter}{/Control}');
+    }
+    const rows = await canvas.findAllByTestId('home-fired-row');
+    await userEvent.hover(rows[0]!);
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('task-resource-tooltip'),
+    ).toBeVisible();
+  },
+};

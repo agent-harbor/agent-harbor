@@ -1,4 +1,4 @@
-<!-- cspell:words cardless taskdetails -->
+<!-- cspell:words cardless taskdetails nvme monorepos burstiness cgroup -->
 
 # Home: the conversation page (brief)
 
@@ -272,6 +272,66 @@ composer 120 px.
   `` ` `` shell commands; WAC-AREQ2); a reply in an open conversation
   completes as its running session. The menu is the instruction card's
   (CARD-56..CARD-59). Story: `pages-home--autocomplete-open`.
+- **HOME-50 New Conversation Capacity Dashboard (`HomeFleetSidebar`, open by default)**:
+  On the new-conversation page (`/` and `/home`), the right sidebar opens by
+  default when the viewport accommodates both sidebars
+  (`>= SIDEBARS_SIDE_BY_SIDE_MIN_PX`), while remaining toggleable via the top
+  bar's right sidebar button. Its core purpose is answering at a glance
+  _"Do you have the inference and compute capacity to launch additional
+  sessions on your fleet right now? How many?"_ and making it one-click easy
+  to choose where the next session runs:
+  - **Inference capacity (aggregated by provider/account type):** replaces
+    individual personal account rows with rows aggregated by provider type
+    (`Claude`, `Codex`, `Gemini`, `OpenCode`, etc.). Each row reports usable /
+    total accounts, a headroom bar, and an estimated **advisable max
+    concurrent sessions** (`up to ~N concurrent`) derived from 5-hour rolling
+    limits vs. unlimited/API billing and configured depletion targets
+    (`depletion_target` and burn-rate math from `ah-fleet-balance` and
+    `account-limits`).
+  - **Compute capacity & one-click cloud-fit execution picker:** grounded in
+    [Cloud-Coding-Agents-Summary.md](../../3rd-Party-Agents/Cloud-Coding-Agents-Summary.md)
+    (`Claude Code Web` 4 vCPU / 16 GiB / 30 GiB disk, `Codex Cloud` 4 vCPU /
+    16 GiB / 32 GiB disk, `Cursor Cloud` 4 vCPU / 15.6 GiB / 247 GiB disk, vs.
+    `Agent Harbor Cloud` 16 vCPU / 64 GiB RAM / 250 GiB CoW NVMe), the picker
+    presents three selectable execution destinations against the active
+    workspace footprint:
+    1. **Your Fleet (Local / On-Prem):** live online nodes, CPU/RAM
+       utilization and remaining headroom, cross-OS CoW workspaces, and a
+       concrete `"~N more sessions fit right now"` estimate.
+    2. **Upstream Provider Clouds:** real cloud-fit verdict (`Fits`,
+       `Fits (tight)`, or `Doesn't fit` with the binding constraint such as
+       `Exceeds 30 GiB disk` or `Exceeds 16 GiB RAM`).
+    3. **Agent Harbor Cloud:** beefier managed cloud instances showing `Fits`
+       even for large monorepos that overflow upstream provider sandboxes.
+       Clicking any fitting destination selects it immediately and synchronizes
+       with the composer's execution target badge (`agentHarbor.executionTarget`).
+- **HOME-51 New Conversation Composer Parity**: The new-conversation composer
+  matches the task page's `InstructionsCard` (`flush`, identical textarea
+  proportions, border/focus ring, options sliders button, and primary `Go`
+  button). The footer bar's leading slot displays the currently selected
+  execution target badge (clickable to open/focus the Capacity Dashboard). No
+  marketing/feature-ad copy and no inline `"Send & stay"` button appear inside
+  the composer; the contextual `Ctrl+Enter` / `⌘+Enter` `"Send in background"`
+  hint stays in the status bar.
+- **HOME-52 Launched Task Rows (`Sent from this page`) — Status + Slug + Live SSE Activity**:
+  Hidden until at least one background task is fired from the page. Each row
+  renders on one scannable line: (1) a leading live status indicator (spinner
+  while starting, active dot while running, amber dot while waiting, check on
+  completion, alert on failure), (2) a concise monospace kebab-case task slug
+  linking to the task or conversation, and (3) live current activity derived
+  from the session's SSE events (e.g. `CoW workspace ready · 8ms`,
+  `Running incremental build…`, `Editing src/…`, `Running tests…`).
+- **HOME-53 Mouse-Over Task Cost & CPU/RAM Weight-Shape Tooltip**:
+  Hovering or focusing a launched task row opens an elevated, non-clipped
+  tooltip (`TaskResourceMetrics`) showing:
+  - True CoW storage delta vs. base workspace size (e.g. `14.2 MiB CoW delta`
+    against `18.4 GiB base`),
+  - Total CPU time (e.g. `18.4s CPU`),
+  - Peak memory (e.g. `1.14 GiB peak`), and
+  - Paired horizontal CPU and memory **weight-shape** distribution capsules
+    (not a time-series line plot): showing average weight, p95 span, peak
+    burstiness, and a steady/moderate/spiky packing cue so operators can judge
+    multi-session packing headroom at a glance.
 - **HOME-44** Focus order: top bar → tree → centre (questions, turns,
   composer) → changes sidebar → status bar; focus rings visible on every
   control of the page.

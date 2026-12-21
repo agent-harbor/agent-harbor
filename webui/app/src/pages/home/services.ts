@@ -22,7 +22,11 @@ import type {
   CreateTaskRequest,
   FeedbackResponseItem,
   FleetServer,
+  HomeCapacitySnapshot,
+  TaskResourceMetrics,
+  WorkspaceFootprint,
 } from '@agent-harbor/rest-client';
+import type { SessionEventLike } from '@agent-harbor/webui-shared/lib/fleet-summary/home-capacity';
 import type {
   LaunchCodingTaskSource,
   LaunchFleetSource,
@@ -101,6 +105,10 @@ export interface HomeFleetServices {
   subscribeAccountLimits?: (
     onEvent: (event: AccountLimitsEvent) => void,
   ) => { close(): void } | undefined;
+  /** Optional aggregated home capacity & cloud-fit snapshot (`GET /api/v1/fleet/home-capacity`). */
+  getHomeCapacity?: () => Promise<HomeCapacitySnapshot>;
+  /** Optional active workspace footprint override (for cloud-fit assessment). */
+  workspaceFootprint?: () => WorkspaceFootprint | undefined;
   /** How often connected servers and account limits refresh while visible (ms); 0 never. */
   pollMs: number;
   /** The clock; default `Date.now`. */
@@ -158,4 +166,17 @@ export interface HomeServices {
   search?: SessionSearchServices;
   /** A coding task's launch from the input (WHOME-AREQ4, POP-29); absent: not offered. */
   launch?: HomeLaunchServices;
+  /**
+   * Optional live SSE event stream for a backgrounded session launched from the
+   * new-conversation page (HOME-52: live current activity per row).
+   */
+  subscribeSessionEvents?: (
+    sessionId: string,
+    onEvent: (event: SessionEventLike) => void,
+  ) => { close(): void } | undefined;
+  /**
+   * Optional per-session CoW storage & CPU/RAM weight-shape metrics
+   * (`GET /api/v1/sessions/{id}/resource-metrics`, HOME-53).
+   */
+  getSessionResourceMetrics?: (sessionId: string) => Promise<TaskResourceMetrics>;
 }

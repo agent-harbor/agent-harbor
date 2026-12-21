@@ -44,18 +44,70 @@ import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { aroundLink, LINK_MARK } from '../../components/common/message-link';
 import { HomeFleetSidebar } from './HomeFleetSidebar';
-import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
+import { TaskResourceTooltip } from './TaskResourceTooltip';
+import { SEND_TO_CHOICES, sendToLabel, type FiredMessage, type HomePageVM } from './home-page-vm';
 import type { Conversation } from './types';
 
 /**
  * What Ctrl+Enter (⌘+Enter) fired from the new-conversation page
- * (WHOME-AREQ10): one row per message, newest first, each saying it is
- * starting, linking to the conversation it started, or showing why it failed
- * with Retry. A polite live region, so a screen reader hears each outcome.
+ * (WHOME-AREQ10, HOME-52/53): hidden before first send; each row renders on
+ * one crisp scannable line with (1) leading live status indicator, (2) task
+ * slug, and (3) live SSE current activity. Hovering/focusing a started row
+ * opens the CoW storage + CPU/RAM weight-shape tooltip.
  */
+function FiredStatusIndicator(props: {
+  tone: 'sending' | 'active' | 'waiting' | 'completed' | 'failed';
+}): JSX.Element {
+  return (
+    <span
+      class="relative flex h-4 w-4 flex-none items-center justify-center"
+      aria-hidden="true"
+      data-testid="home-fired-status-dot"
+      data-live-status={props.tone}
+    >
+      <Show when={props.tone === 'sending'}>
+        <span class="h-3 w-3 animate-spin rounded-full border-2 border-brand border-t-transparent motion-reduce:animate-none" />
+      </Show>
+      <Show when={props.tone === 'active'}>
+        <span class="relative flex h-2 w-2">
+          <span class="absolute inline-flex h-full w-full rounded-full bg-status-active opacity-60 motion-safe:animate-ping" />
+          <span class="relative inline-flex h-2 w-2 rounded-full bg-status-active" />
+        </span>
+      </Show>
+      <Show when={props.tone === 'waiting'}>
+        <span class="h-2 w-2 rounded-full bg-status-waiting" />
+      </Show>
+      <Show when={props.tone === 'completed'}>
+        <span class="font-semibold text-status-success">✓</span>
+      </Show>
+      <Show when={props.tone === 'failed'}>
+        <span class="font-semibold text-status-error">!</span>
+      </Show>
+    </span>
+  );
+}
+
 function FiredList(props: { vm: HomePageVM }) {
   const vm = props.vm;
   const started = () => vm.fired().filter(f => f.state === 'started').length;
+  const [hovered, setHovered] = createSignal<{ key: string; rect: DOMRect } | null>(null);
+
+  const hoveredItem = (): FiredMessage | undefined => {
+    const h = hovered();
+    if (!h) return undefined;
+    return vm.fired().find(f => f.key === h.key && f.state === 'started');
+  };
+
+  const openTooltip = (item: FiredMessage, el: HTMLElement) => {
+    if (item.state !== 'started') return;
+    vm.ensureFiredMetrics(item.key);
+    setHovered({ key: item.key, rect: el.getBoundingClientRect() });
+  };
+
+  const closeTooltip = (key: string) => {
+    setHovered(cur => (cur?.key === key ? null : cur));
+  };
+
   return (
     <Show when={vm.fired().length > 0}>
       <section
@@ -71,7 +123,10 @@ function FiredList(props: { vm: HomePageVM }) {
               type="button"
               class="ms-auto rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-hover hover:text-primary"
               data-testid="home-fired-clear"
-              onClick={() => vm.clearFired()}
+              onClick={() => {
+                setHovered(null);
+                vm.clearFired();
+              }}
             >
               {format(t`Clear started`)}
             </button>
@@ -79,93 +134,120 @@ function FiredList(props: { vm: HomePageVM }) {
         </header>
         <ul class="max-h-48 divide-y divide-bdr-subtle overflow-y-auto" aria-live="polite">
           <For each={vm.fired()}>
-            {item => (
-              <li
-                class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-1.5 text-xs"
-                data-testid="home-fired-row"
-                data-state={item.state}
-              >
-                <span class="flex h-4 w-4 flex-none items-center justify-center" aria-hidden="true">
-                  <Show when={item.state === 'sending'}>
-                    <span class="h-3 w-3 animate-spin rounded-full border-2 border-brand border-t-transparent motion-reduce:animate-none" />
-                  </Show>
-                  <Show when={item.state === 'started'}>
-                    <span class="text-status-success">✓</span>
-                  </Show>
-                  <Show when={item.state === 'failed'}>
-                    <span class="text-status-error">!</span>
-                  </Show>
-                </span>
-                <Show
-                  when={item.state === 'started' && item.href}
-                  fallback={
-                    <span class="min-w-0 flex-1 truncate text-primary" title={item.text} dir="auto">
-                      {item.title}
-                    </span>
-                  }
+            {item => {
+              const tone = () => vm.firedLiveTone(item);
+              const activity = () => vm.firedStatusLabel(item);
+              return (
+                <li
+                  class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-1.5 text-xs transition-colors hover:bg-surface-hover/60"
+                  data-testid="home-fired-row"
+                  data-state={item.state}
+                  data-slug={item.slug}
+                  onMouseEnter={e => openTooltip(item, e.currentTarget)}
+                  onMouseLeave={() => closeTooltip(item.key)}
+                  onFocusIn={e => openTooltip(item, e.currentTarget)}
+                  onFocusOut={() => closeTooltip(item.key)}
                 >
-                  {href => (
-                    <a
-                      href={href()}
-                      class="min-w-0 flex-1 truncate text-brand hover:underline"
-                      title={item.text}
-                      dir="auto"
-                      data-testid="home-fired-link"
-                      onClick={event => {
-                        if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0)
-                          return;
-                        event.preventDefault();
-                        vm.openPath(href());
-                      }}
+                  <FiredStatusIndicator tone={tone()} />
+                  <Show
+                    when={item.state === 'started' && item.href}
+                    fallback={
+                      <span
+                        class="max-w-[44%] flex-none truncate font-mono font-medium text-primary"
+                        title={item.text}
+                        data-testid="home-fired-slug"
+                      >
+                        {item.slug}
+                      </span>
+                    }
+                  >
+                    {href => (
+                      <a
+                        href={href()}
+                        class="max-w-[44%] flex-none truncate font-mono font-medium text-brand hover:underline"
+                        title={item.text}
+                        data-testid="home-fired-link"
+                        onClick={event => {
+                          if (
+                            event.metaKey ||
+                            event.ctrlKey ||
+                            event.shiftKey ||
+                            event.button !== 0
+                          )
+                            return;
+                          event.preventDefault();
+                          vm.openPath(href());
+                        }}
+                      >
+                        {item.slug}
+                      </a>
+                    )}
+                  </Show>
+                  <span class="flex-none text-muted" aria-hidden="true">
+                    ·
+                  </span>
+                  <span
+                    class="min-w-0 flex-1 truncate text-secondary"
+                    title={activity()}
+                    data-testid="home-fired-state"
+                  >
+                    {activity()}
+                  </span>
+                  <Show when={item.state === 'failed'}>
+                    <button
+                      type="button"
+                      class="flex-none rounded px-1.5 py-0.5 text-xs text-brand hover:bg-surface-hover"
+                      data-testid="home-fired-retry"
+                      onClick={() => vm.retryFired(item.key)}
                     >
-                      {item.title}
-                    </a>
-                  )}
-                </Show>
-                <span class="flex-none text-secondary" data-testid="home-fired-state">
-                  {vm.firedStatusLabel(item)}
-                </span>
-                <Show when={item.state === 'failed'}>
+                      {format(t`Retry`)}
+                    </button>
+                  </Show>
                   <button
                     type="button"
-                    class="flex-none rounded px-1.5 py-0.5 text-xs text-brand hover:bg-surface-hover"
-                    data-testid="home-fired-retry"
-                    onClick={() => vm.retryFired(item.key)}
+                    class="flex h-5 w-5 flex-none items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-primary"
+                    aria-label={(() => {
+                      const title = item.title;
+                      return format(
+                        t({
+                          comment: 'title: the start of a message the operator sent',
+                        })`Dismiss ${title}`,
+                      );
+                    })()}
+                    data-testid="home-fired-dismiss"
+                    onClick={() => {
+                      closeTooltip(item.key);
+                      vm.dismissFired(item.key);
+                    }}
                   >
-                    {format(t`Retry`)}
+                    ✕
                   </button>
-                </Show>
-                <button
-                  type="button"
-                  class="flex h-5 w-5 flex-none items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-primary"
-                  aria-label={(() => {
-                    // The message's title: the operator's own text.
-                    const title = item.title;
-                    return format(
-                      t({
-                        comment: 'title: the start of a message the operator sent',
-                      })`Dismiss ${title}`,
-                    );
-                  })()}
-                  data-testid="home-fired-dismiss"
-                  onClick={() => vm.dismissFired(item.key)}
-                >
-                  ✕
-                </button>
-                {/* The reason, on its own line under the title (HOME-48). */}
-                <Show when={item.state === 'failed'}>
-                  <span
-                    class="order-last min-w-0 basis-full truncate ps-6 text-status-error-text"
-                    title={item.error}
-                    data-testid="home-fired-error"
-                  >
-                    {item.error}
-                  </span>
-                </Show>
-              </li>
-            )}
+                  {/* The reason, on its own line under the slug (HOME-48). */}
+                  <Show when={item.state === 'failed'}>
+                    <span
+                      class="order-last min-w-0 basis-full truncate ps-6 text-status-error-text"
+                      title={item.error}
+                      data-testid="home-fired-error"
+                    >
+                      {item.error}
+                    </span>
+                  </Show>
+                </li>
+              );
+            }}
           </For>
         </ul>
+        <Show when={hovered() && hoveredItem()}>
+          {item => (
+            <TaskResourceTooltip
+              anchorRect={hovered()!.rect}
+              slug={item().slug}
+              targetLabel={item().executionTargetLabel ?? format(t`Your Fleet`)}
+              metrics={item().metrics}
+              liveActivity={vm.firedStatusLabel(item())}
+            />
+          )}
+        </Show>
       </section>
     </Show>
   );
@@ -248,7 +330,7 @@ function NewConversationIntro() {
       data-testid="home-new-conversation"
     >
       <h1 class="text-xl font-bold text-heading">{format(t`What should your fleet work on?`)}</h1>
-      <p class="max-w-md text-sm text-secondary">
+      <p class="max-w-lg text-balance text-sm text-secondary">
         {format(t`Ask a question, state a requirement, or dispatch a task to your fleet.`)}
       </p>
     </div>
@@ -752,9 +834,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 <Show keyed when={vm.draft()}>
                   {draft => (
                     <InstructionsCard
-                      // One composer style on both pages (HOME-31, CARD-1): the task
-                      // page's flush card, its input the bordered field; centred
-                      // under the intro on a new conversation, docked otherwise.
+                      // One composer style on both pages (HOME-31, HOME-51, CARD-1):
+                      // the task page's flush card, its input the bordered field;
+                      // centred under the intro on a new conversation, docked otherwise.
                       flush
                       initialText={draft.text}
                       onSubmit={text => vm.send(text)}
@@ -762,7 +844,63 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       // Enter sends and opens the conversation.
                       {...(vm.conversationId()
                         ? {}
-                        : { onSubmitAndStay: (text: string) => vm.sendAndStay(text) })}
+                        : {
+                            onSubmitAndStay: (text: string) => vm.sendAndStay(text),
+                            leading: (() => {
+                              const target = () => vm.selectedExecutionTarget();
+                              return (
+                                <Show when={target()}>
+                                  {chosen => {
+                                    const dotClass = () =>
+                                      chosen().verdict === 'fits'
+                                        ? 'bg-status-success'
+                                        : chosen().verdict === 'fits_tight'
+                                          ? 'bg-status-warning'
+                                          : 'bg-status-neutral';
+                                    const meta = () => {
+                                      const a = chosen();
+                                      if (
+                                        a.target.kind === 'local_fleet' &&
+                                        a.estimatedMoreSessions !== undefined
+                                      ) {
+                                        const count = a.estimatedMoreSessions;
+                                        return format(
+                                          t({
+                                            comment:
+                                              '{$count} is how many more sessions fit on the local fleet',
+                                          })`~${count} fit`,
+                                        );
+                                      }
+                                      return `${a.target.vcpus} vCPU · ${Math.round(a.target.ramGib)} GiB`;
+                                    };
+                                    return (
+                                      <button
+                                        type="button"
+                                        class="inline-flex h-7 max-w-[260px] items-center gap-1.5 rounded-md border border-bdr-subtle bg-surface-inset px-2 text-xs text-primary transition-colors hover:border-bdr hover:bg-surface-hover focus-ring"
+                                        title={format(
+                                          t`Selected execution destination — pick another in the Capacity sidebar`,
+                                        )}
+                                        data-testid="composer-execution-target"
+                                        data-target-id={chosen().target.id}
+                                        onClick={() => vm.openCapacitySidebar()}
+                                      >
+                                        <span
+                                          class={`h-2 w-2 flex-none rounded-full ${dotClass()}`}
+                                          aria-hidden="true"
+                                        />
+                                        <span class="truncate font-medium text-heading">
+                                          {chosen().target.label}
+                                        </span>
+                                        <span class="flex-none font-mono text-[11px] tabular-nums text-secondary">
+                                          {meta()}
+                                        </span>
+                                      </button>
+                                    );
+                                  }}
+                                </Show>
+                              );
+                            })(),
+                          })}
                       {...(vm.autocomplete ? { autocomplete: vm.autocomplete } : {})}
                       showModelSelector={false}
                       onOptionsClick={() => vm.openSettings()}

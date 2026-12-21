@@ -433,7 +433,7 @@ t-6ya78dy82v2vp = Effective set (all scopes):
 # at: src/view/agent_session_view.rs:867
 t-6yv5phwstkhcc = DELETED
 
-# at: src/view/agent_session_view.rs:1987
+# at: src/view/agent_session_view.rs:1990
 t-6zrqm6ncx0p6q = Click here to fork
 
 # ctx: task state
@@ -955,7 +955,7 @@ t-e84d03f2b0mqg = Timeout
 t-egcj5vn3mk6jb = Allow Egress
 
 # ctx: output modal header
-# at: src/view/agent_session_view.rs:2164
+# at: src/view/agent_session_view.rs:2167
 t-ejsggt0vansy3 = BINARY
 
 # at: src/view/dialogs.rs:386
@@ -1026,7 +1026,7 @@ t-fdk2hnj28z7ar = Fleet
 t-fg09tfqhz4hc5 = Menu
 
 # ctx: output modal header
-# at: src/view/agent_session_view.rs:2161
+# at: src/view/agent_session_view.rs:2164
 t-fj5bta3s8c216 = OUTPUT
 
 # ctx: teams key hint

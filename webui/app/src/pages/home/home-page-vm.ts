@@ -36,7 +36,15 @@ import {
   buildScheduledTaskBody,
   scheduledTaskIdOf,
 } from '@agent-harbor/webui-shared/viewmodel/scheduled-launch';
-import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
+import {
+  TASK_EXECUTION_TARGET_LABEL,
+  type FeedbackResponseItem,
+  type TaskResourceMetrics,
+} from '@agent-harbor/rest-client';
+import {
+  deriveLiveActivityFromEvent,
+  slugifyTaskTitle,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/home-capacity';
 import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
@@ -117,7 +125,7 @@ function settleRefusal(error: unknown): string | undefined {
   );
 }
 
-/** One message fired from the new-conversation page with Ctrl+Enter (WHOME-AREQ10). */
+/** One message fired from the new-conversation page with Ctrl+Enter (WHOME-AREQ10, HOME-52/53). */
 export interface FiredMessage {
   /** The row's own key (the conversation's id is known only once it started). */
   key: string;
@@ -125,15 +133,23 @@ export interface FiredMessage {
   text: string;
   /** The conversation's title once it started; the message until then. */
   title: string;
+  /** Concise kebab-case task slug shown on the launched row (HOME-52). */
+  slug: string;
   /** What it started: a Manager conversation, or a coding task (scheduled or not). */
   kind: 'conversation' | 'coding-task' | 'scheduled-task';
   state: 'sending' | 'started' | 'failed';
   /** The started conversation id, when `kind === 'conversation'`. */
   conversationId?: string;
-  /** The started session id, when `kind === 'coding-task'`. */
+  /** The started session id, when `kind === 'coding-task'` (or conversation's live fork). */
   sessionId?: string;
   /** The page of what it started, once it started. */
   href?: string;
+  /** Execution target label active when the task was launched. */
+  executionTargetLabel?: string;
+  /** Live current activity derived from the session's SSE stream (HOME-52). */
+  liveActivity?: string;
+  /** True CoW storage delta, CPU time, peak RAM & weight shapes for hover tooltip (HOME-53). */
+  metrics?: TaskResourceMetrics;
   error?: string | undefined;
 }
 
@@ -220,15 +236,21 @@ export function createHomePageVM(
     fullWidth: () => fullWidth() === 'left',
   });
 
-  // The right sidebar on the new-conversation page: live Fleet State Dashboard,
+  // Selected execution target synced in one click between Capacity Dashboard and composer (HOME-50/51).
+  const [selectedExecutionTargetId, setSelectedExecutionTargetId] =
+    createSignal<string>('local-fleet');
+
+  // The right sidebar on the new-conversation page: live Capacity Dashboard,
   // reusing `sidebar.fleet` (single SSE stream and poll) alongside connected
-  // fleet servers and account-pool headroom.
+  // fleet servers, aggregated account concurrency, and cloud-fit targets.
   const fleetSidebar = createHomeFleetSidebarVM({
     pulse: sidebar.fleet,
     services: services.fleet,
     tree: sidebar.tree,
     active: () => !params.conversationId() && changesVisible(),
     navigate: path => services.navigate(path),
+    selectedTargetId: selectedExecutionTargetId,
+    onSelectTarget: assessment => setSelectedExecutionTargetId(assessment.target.id),
   });
 
   /** The Send to choice made in the dialog; `undefined` until one is made. */
@@ -489,26 +511,65 @@ export function createHomePageVM(
 
   /**
    * The messages fired with Ctrl+Enter (⌘+Enter) from the new-conversation
-   * page, newest first (WHOME-AREQ10, the operator 2026-11-24: "sends the
-   * tasks for execution while keeping the user on the same page"). Each
-   * shows whether it started, a link to what it started, or why it failed.
+   * page, newest first (WHOME-AREQ10, HOME-52/53). Each row tracks live SSE
+   * current activity and CoW / CPU / RAM weight-shape metrics for its hover
+   * tooltip.
    */
-  const [fired, setFired] = createSignal<FiredMessage[]>([]);
+  const [firedStore, setFiredStore] = createStore<{ items: FiredMessage[] }>({ items: [] });
+  const fired = () => firedStore.items;
   let firedSeq = 0;
+  const firedEventSubs = new Map<string, { close(): void }>();
+  onCleanup(() => {
+    for (const sub of firedEventSubs.values()) sub.close();
+    firedEventSubs.clear();
+  });
+
   const patchFired = (key: string, patch: Partial<FiredMessage>) =>
-    setFired(list => list.map(f => (f.key === key ? { ...f, ...patch } : f)));
+    setFiredStore('items', item => item.key === key, patch);
+
+  const fetchFiredMetrics = (key: string, targetSessionId: string) => {
+    if (!services.getSessionResourceMetrics) return;
+    void services.getSessionResourceMetrics(targetSessionId).then(
+      metrics => {
+        const current = firedStore.items.find(f => f.key === key);
+        if (!current) return;
+        setFiredStore('items', item => item.key === key, {
+          metrics,
+          ...(!current.liveActivity && metrics.liveActivity
+            ? { liveActivity: metrics.liveActivity }
+            : {}),
+        });
+      },
+      () => undefined,
+    );
+  };
+
+  const attachFiredTelemetry = (key: string, targetSessionId: string) => {
+    firedEventSubs.get(key)?.close();
+    const sub = services.subscribeSessionEvents?.(targetSessionId, event => {
+      const activity = deriveLiveActivityFromEvent(event);
+      if (activity) patchFired(key, { liveActivity: activity });
+    });
+    if (sub) firedEventSubs.set(key, sub);
+    fetchFiredMetrics(key, targetSessionId);
+  };
 
   const fire = async (key: string, text: string, kind: FiredMessage['kind']) => {
     try {
       if (kind === 'conversation') {
         const started = await api.startConversation({ message: text });
+        const title = started.title || text;
+        const telemetryId = started.currentSessionId || started.id;
         patchFired(key, {
           state: 'started',
           conversationId: started.id,
+          ...(started.currentSessionId ? { sessionId: started.currentSessionId } : {}),
           href: conversationPath(started.id),
-          title: started.title || text,
+          title,
+          slug: slugifyTaskTitle(title),
           error: undefined,
         });
+        attachFiredTelemetry(key, telemetryId);
         sidebar.upsertConversation(started);
         void sidebar.refresh();
         followUp();
@@ -522,6 +583,9 @@ export function createHomePageVM(
           kind: scheduled ? 'scheduled-task' : 'coding-task',
           error: undefined,
         });
+        if (sessionId && !scheduled) {
+          attachFiredTelemetry(key, sessionId);
+        }
         if (!scheduled) followUp();
       }
     } catch (e) {
@@ -555,7 +619,19 @@ export function createHomePageVM(
     }
     const key = `fired-${++firedSeq}`;
     const kind: FiredMessage['kind'] = coding ? 'coding-task' : 'conversation';
-    setFired(list => [{ key, text, title: text, kind, state: 'sending' as const }, ...list]);
+    const targetLabel = fleetSidebar.selectedTarget()?.target.label ?? 'Your Fleet';
+    setFiredStore('items', list => [
+      {
+        key,
+        text,
+        title: text,
+        slug: slugifyTaskTitle(text),
+        kind,
+        state: 'sending' as const,
+        executionTargetLabel: targetLabel,
+      },
+      ...list,
+    ]);
     void fire(key, text, kind);
   };
 
@@ -589,7 +665,7 @@ export function createHomePageVM(
     const repo = catalog?.source.repositories.find(r => r.id === repositoryId);
     const branch = chosen?.branch || repo?.defaultBranch || 'main';
     const options = launchOptions();
-    const request = buildDraftTaskRequest({
+    const baseRequest = buildDraftTaskRequest({
       prompt: text,
       repository:
         repositoryId === NO_REPOSITORY_ID || !repo
@@ -609,6 +685,13 @@ export function createHomePageVM(
           }
         : {}),
     });
+    const request = {
+      ...baseRequest,
+      labels: {
+        ...(baseRequest.labels ?? {}),
+        [TASK_EXECUTION_TARGET_LABEL]: selectedExecutionTargetId(),
+      },
+    };
     const scheduled = schedulingVM?.enabled ? schedulingVM.state : undefined;
     if (scheduled) {
       const created = await launch!.createScheduledTask(
@@ -726,9 +809,45 @@ export function createHomePageVM(
   const searchSources = treeSearchBoxSources(services.api, services.search);
 
   /**
-   * Live status label for a backgrounded fired row: reads the live session or
-   * conversation from the workspace sidebar tree so each row updates as work
-   * progresses rather than freezing on its initial started state.
+   * Live status tone for a backgrounded fired row's leading indicator (HOME-52).
+   */
+  const firedLiveTone = (
+    item: FiredMessage,
+  ): 'sending' | 'active' | 'waiting' | 'completed' | 'failed' => {
+    if (item.state === 'sending') return 'sending';
+    if (item.state === 'failed') return 'failed';
+    const currentTree = sidebar.tree();
+    if (item.kind === 'coding-task' && item.sessionId) {
+      const live = flattenSessions([
+        ...currentTree.initiatives.flatMap(initiativeSessions),
+        ...currentTree.history,
+      ]).find(entry => entry.node.id === item.sessionId)?.node;
+      if (live) {
+        const s = live.status.toLowerCase();
+        if (s === 'completed' || s === 'awaiting_cleanup') return 'completed';
+        if (s === 'failed' || s === 'cancelled') return 'failed';
+        if (live.inbox > 0 || s === 'waiting' || s === 'awaiting_input' || s === 'needs_input') {
+          return 'waiting';
+        }
+        return 'active';
+      }
+    }
+    if (item.kind === 'conversation' && item.conversationId) {
+      const conv = [...currentTree.conversations.active, ...currentTree.conversations.settled].find(
+        c => c.id === item.conversationId,
+      );
+      if (conv) {
+        if (conv.badge > 0) return 'waiting';
+        if (conv.state === 'settled') return 'completed';
+      }
+    }
+    return 'active';
+  };
+
+  /**
+   * Live status / current activity label for a backgrounded fired row: prefers
+   * real-time SSE current activity when active, falling back to live tree state
+   * so terminal states (`Completed`, `Failed`, `Waiting on you`) always win.
    */
   const firedStatusLabel = (item: FiredMessage): string => {
     if (item.state === 'sending') return format(t`Starting…`);
@@ -740,10 +859,22 @@ export function createHomePageVM(
         ...currentTree.initiatives.flatMap(initiativeSessions),
         ...currentTree.history,
       ]).find(entry => entry.node.id === item.sessionId)?.node;
-      if (live && live.status !== 'starting') {
-        return sessionStatusLabel(live.status);
+      if (live) {
+        const st = live.status.toLowerCase();
+        if (
+          st === 'completed' ||
+          st === 'failed' ||
+          st === 'cancelled' ||
+          st === 'awaiting_cleanup'
+        ) {
+          return sessionStatusLabel(live.status);
+        }
+        if (item.liveActivity) return item.liveActivity;
+        if (live.status !== 'starting') {
+          return sessionStatusLabel(live.status);
+        }
       }
-      return format(t`Task started`);
+      return item.liveActivity ?? format(t`Task started`);
     }
     if (item.kind === 'conversation' && item.conversationId) {
       const conv = [...currentTree.conversations.active, ...currentTree.conversations.settled].find(
@@ -753,9 +884,16 @@ export function createHomePageVM(
         if (conv.badge > 0) return format(t`Waiting on you`);
         if (conv.state === 'settled') return format(t({ ctx: 'conversation state' })`Settled`);
       }
-      return format(t`Conversation started`);
+      return item.liveActivity ?? format(t`Conversation started`);
     }
-    return format(t`Task started`);
+    return item.liveActivity ?? format(t`Task started`);
+  };
+
+  const ensureFiredMetrics = (key: string) => {
+    const item = fired().find(f => f.key === key);
+    if (!item || item.metrics) return;
+    const targetId = item.sessionId ?? item.conversationId;
+    if (targetId) fetchFiredMetrics(key, targetId);
   };
 
   return {
@@ -797,8 +935,18 @@ export function createHomePageVM(
     sendAndStay,
     /** What Ctrl+Enter fired from this page, newest first (WHOME-AREQ10). */
     fired,
-    /** Live status text for a fired row, reflecting live sidebar tree state. */
+    /** Live status tone for a fired row's leading indicator (HOME-52). */
+    firedLiveTone,
+    /** Live status / SSE activity text for a fired row (HOME-52). */
     firedStatusLabel,
+    /** Lazily ensures CoW / CPU / RAM weight-shape metrics are loaded for hover tooltip (HOME-53). */
+    ensureFiredMetrics,
+    /** Selected execution destination synced between Capacity Dashboard and composer (HOME-50/51). */
+    selectedExecutionTargetId,
+    selectedExecutionTarget: () => fleetSidebar.selectedTarget(),
+    selectExecutionTarget: (id: string) => fleetSidebar.selectExecutionTarget(id),
+    /** Opens the right Capacity Dashboard sidebar if currently hidden. */
+    openCapacitySidebar: () => setChangesVisible(true),
     /** Sends a failed fired message again, in its row. */
     retryFired: (key: string) => {
       const item = fired().find(f => f.key === key);
@@ -807,9 +955,21 @@ export function createHomePageVM(
       void fire(key, item.text, item.kind === 'conversation' ? 'conversation' : 'coding-task');
     },
     /** Removes a row from the fired list. */
-    dismissFired: (key: string) => setFired(list => list.filter(f => f.key !== key)),
+    dismissFired: (key: string) => {
+      firedEventSubs.get(key)?.close();
+      firedEventSubs.delete(key);
+      setFiredStore('items', list => list.filter(f => f.key !== key));
+    },
     /** Removes the rows of the messages that started. */
-    clearFired: () => setFired(list => list.filter(f => f.state !== 'started')),
+    clearFired: () => {
+      for (const item of fired()) {
+        if (item.state === 'started') {
+          firedEventSubs.get(item.key)?.close();
+          firedEventSubs.delete(item.key);
+        }
+      }
+      setFiredStore('items', list => list.filter(f => f.state !== 'started'));
+    },
     settle: () => void setConversationState(true),
     reopen: () => void setConversationState(false),
 

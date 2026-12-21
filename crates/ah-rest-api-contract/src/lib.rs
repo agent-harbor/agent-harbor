@@ -36,6 +36,7 @@ pub mod fleet_balance;
 pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fleet_servers;
+pub mod home_capacity;
 pub mod inbox_cursors;
 pub mod inbox_events;
 pub mod link_map;
@@ -109,6 +110,7 @@ pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
 pub use fleet_servers::*;
+pub use home_capacity::*;
 pub use inbox_cursors::*;
 pub use inbox_events::*;
 pub use link_map::{

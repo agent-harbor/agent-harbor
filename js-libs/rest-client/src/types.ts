@@ -12637,3 +12637,98 @@ export interface ContextBreakdownRefusal {
   /** Seconds until a `429` may be asked again, when the server said. */
   retryAfterSeconds?: number;
 }
+
+// =============================================================================
+// New Conversation Capacity Dashboard & Task Resource Metrics (HOME-50..53)
+// Mirrors `crates/ah-rest-api-contract/src/home_capacity.rs`.
+// =============================================================================
+
+export const TASK_EXECUTION_TARGET_LABEL = 'agentHarbor.executionTarget';
+
+export type InferenceBillingMode = 'rolling_window' | 'unlimited' | 'mixed';
+
+export interface AccountTypeCapacity {
+  providerType: string;
+  displayName: string;
+  usableAccounts: number;
+  totalAccounts: number;
+  rolling5hAccounts: number;
+  unlimitedAccounts: number;
+  limitedAccounts: number;
+  avgHeadroomPercent?: number;
+  advisableMaxConcurrent: number;
+  soonestResetAtMs?: number;
+  billingMode: InferenceBillingMode;
+}
+
+export type ExecutionTargetKind = 'local_fleet' | 'upstream_cloud' | 'agent_harbor_cloud';
+
+export interface ExecutionTarget {
+  id: string;
+  kind: ExecutionTargetKind;
+  label: string;
+  provider?: string;
+  vcpus: number;
+  ramGib: number;
+  diskGib: number;
+  storageKind: string;
+}
+
+export type CloudFitVerdict = 'fits' | 'fits_tight' | 'does_not_fit' | 'unknown';
+
+export interface CloudFitAssessment {
+  target: ExecutionTarget;
+  verdict: CloudFitVerdict;
+  selectable: boolean;
+  reason?: string;
+  bottleneckDimension?: string;
+  estimatedMoreSessions?: number;
+  onlineNodes?: number;
+  totalNodes?: number;
+  cpuUtilPercent?: number;
+  ramUsedGib?: number;
+  ramTotalGib?: number;
+}
+
+export interface WorkspaceFootprint {
+  workspaceName: string;
+  diskNeededGib: number;
+  peakRamGib: number;
+  baseWorkspaceBytes: number;
+  source: string;
+}
+
+export interface HomeCapacitySnapshot {
+  asOfMs: number;
+  workspaceFootprint: WorkspaceFootprint;
+  inferenceByType: AccountTypeCapacity[];
+  totalAdvisableConcurrent: number;
+  localFleetMoreSessions: number;
+  executionTargets: CloudFitAssessment[];
+  recommendedTargetId: string;
+}
+
+export type BurstinessKind = 'steady' | 'moderate' | 'spiky';
+
+export interface ResourceWeightShape {
+  unit: string;
+  mean: number;
+  p50: number;
+  p95: number;
+  peak: number;
+  capacityReference: number;
+  burstiness: BurstinessKind;
+  sampleCount: number;
+}
+
+export interface TaskResourceMetrics {
+  sessionId: string;
+  cowDeltaBytes: number;
+  baseWorkspaceBytes: number;
+  totalCpuMs: number;
+  peakMemoryBytes: number;
+  cpuWeightShape: ResourceWeightShape;
+  memoryWeightShape: ResourceWeightShape;
+  liveActivity?: string;
+  measuredAtMs: number;
+}

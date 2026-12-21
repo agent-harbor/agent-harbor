@@ -273,7 +273,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       await waitFor(() => expect(screen.getAllByTestId('home-fired-link')).toHaveLength(2));
       expect(navigate).not.toHaveBeenCalled();
       const links = screen.getAllByTestId('home-fired-link') as HTMLAnchorElement[];
-      expect(links[0]!.textContent).toContain('Draft the release notes');
+      expect(links[0]!.textContent).toBe('draft-the-release-notes');
+      expect(links[0]!.getAttribute('title')).toBe('Draft the release notes');
       expect(links[0]!.getAttribute('href')).toMatch(/^\/c\//);
       fireEvent.click(links[1]!);
       expect(navigate).toHaveBeenCalledWith(links[1]!.getAttribute('href'));

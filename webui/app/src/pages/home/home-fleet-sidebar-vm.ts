@@ -2,12 +2,15 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * ViewModel for the new-conversation page's right-hand live Fleet State
- * Dashboard (`HomeFleetSidebar`, specs/WebUI-PRD.md § Home: the Conversation
- * Page). Reuses the left sidebar's live `FleetPulseVM` (single SSE stream and
- * balance/CPU/remedies poll) and combines it with live connected fleet servers
- * (`GET /api/v1/fleet/servers`) and account-pool headroom
- * (`GET /api/v1/account-limits` + SSE stream).
+ * ViewModel for the New Conversation Capacity Dashboard right sidebar
+ * (`HomeFleetSidebar`, specs/Design-System/WebUI/home.md HOME-50).
+ *
+ * Answers at a glance:
+ * 1. "Do you have the inference and compute capacity to launch additional
+ *    sessions on your fleet right now? How many?"
+ * 2. "Where can the next session run?" — one-click cloud-fit execution target
+ *    picker across Your Fleet (local/on-prem), Upstream Provider Clouds, and
+ *    Agent Harbor Cloud.
  *
  * Pure ViewModel over injected services (WTA-AREQ3): never imports `apiClient`,
  * `fetch`, or router hooks directly.
@@ -26,10 +29,14 @@ import type {
   AccountLimits,
   AccountLimitsEvent,
   AccountLimitWindow,
+  AccountTypeCapacity,
+  CloudFitAssessment,
+  ExecutionTarget,
   FleetServer,
+  HomeCapacitySnapshot,
+  WorkspaceFootprint,
 } from '@agent-harbor/rest-client';
 import {
-  bindingWindow,
   summarizeAccounts,
   type AccountsSummary,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
@@ -38,6 +45,11 @@ import {
   cpuDemand,
   type ExecutorCpu,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import {
+  aggregateInferenceByType,
+  assessCloudFit,
+  DEFAULT_CLOUD_TARGETS,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/home-capacity';
 import {
   fmtDuration,
   type RemedySummary,
@@ -65,34 +77,28 @@ export interface FleetMachineRow {
   url: string | null;
 }
 
-/** One live subscription / account headroom row in the Fleet sidebar. */
-export interface FleetAccountRow {
-  id: string;
-  name: string;
-  agent: string;
-  provider: string;
-  planLabel: string | null;
-  status: 'usable' | 'warning' | 'limited' | 'needs-sign-in' | 'no-limits';
-  /** Remaining quota percentage (0..100), or null when no limit window applies. */
-  headroomPercent: number | null;
-  /** Used quota percentage (0..100), or null when no limit window applies. */
-  usedPercent: number | null;
-  /** Short window label ("5h", "7d", "1d", …), or null. */
-  windowLabel: string | null;
-  /** Compact duration until reset ("42m", "2h15m"), or null. */
-  resetLabel: string | null;
-}
-
 export interface HomeFleetSidebarOptions {
   pulse: FleetPulseVM | undefined;
   services: HomeFleetServices | undefined;
   tree: Accessor<HomeTree>;
-  /** True while the Fleet sidebar is mounted and visible (new conversation + right panel open). */
+  /** True while the Capacity sidebar is mounted and visible. */
   active: Accessor<boolean>;
   navigate: (path: string) => void;
+  /** Currently selected execution target id (controlled by HomePageVM). */
+  selectedTargetId?: Accessor<string>;
+  /** Called when the user clicks a fitting execution destination in the picker. */
+  onSelectTarget?: (assessment: CloudFitAssessment) => void;
 }
 
 const UNAVAILABLE_STATUSES = new Set([401, 403, 404, 405, 501]);
+
+const DEFAULT_FALLBACK_FOOTPRINT: WorkspaceFootprint = {
+  workspaceName: 'workspace',
+  diskNeededGib: 18.0,
+  peakRamGib: 8.0,
+  baseWorkspaceBytes: 4 * 1024 * 1024 * 1024,
+  source: 'estimated',
+};
 
 function isUnavailableError(error: unknown): boolean {
   const status = (error as { status?: unknown } | null)?.status;
@@ -101,81 +107,6 @@ function isUnavailableError(error: unknown): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function windowKindShort(kind: string): string {
-  switch (kind) {
-    case 'rolling_5h':
-      return '5h';
-    case 'weekly':
-      return '7d';
-    case 'daily':
-      return '1d';
-    case 'monthly':
-      return '30d';
-    case 'per_minute':
-      return '1m';
-    default:
-      return kind;
-  }
-}
-
-function formatPlanTier(plan: string | null): string | null {
-  if (!plan) return null;
-  return plan.replace(/_/g, ' ');
-}
-
-function findBindingWindowRecord(account: AccountLimits): AccountLimitWindow | null {
-  const best = bindingWindow(account);
-  if (!best) return null;
-  return (
-    account.windows.find(
-      w => w.scope === '' && w.window_kind === best.kind && w.used_percent === best.usedPercent,
-    ) ?? null
-  );
-}
-
-function toAccountRow(account: AccountLimits, nowMs: number): FleetAccountRow {
-  const av = account.availability;
-  const win = findBindingWindowRecord(account);
-  const used = win?.used_percent ?? null;
-  const headroom = used !== null ? Math.max(0, Math.min(100, Math.round(100 - used))) : null;
-
-  let status: FleetAccountRow['status'] = 'usable';
-  if (
-    account.signed_in === 'invalid' ||
-    account.signed_in === 'signed_out' ||
-    av.reason === 'signed_out' ||
-    av.reason === 'invalid'
-  ) {
-    status = 'needs-sign-in';
-  } else if (av.state === 'at' || (used !== null && used >= 100)) {
-    status = 'limited';
-  } else if (account.no_limit_source || win === null) {
-    status = 'no-limits';
-  } else if (used !== null && used >= 80) {
-    status = 'warning';
-  }
-
-  const resetTargetMs =
-    status === 'limited'
-      ? (av.available_at_ms ?? win?.reset_at_ms ?? null)
-      : (win?.reset_at_ms ?? null);
-  const resetSeconds = resetTargetMs !== null ? Math.max(0, (resetTargetMs - nowMs) / 1000) : null;
-  const resetLabel = resetSeconds !== null && resetSeconds > 0 ? fmtDuration(resetSeconds) : null;
-
-  return {
-    id: account.account_id,
-    name: account.name,
-    agent: account.agent,
-    provider: account.limit_provider,
-    planLabel: formatPlanTier(account.plan_tier),
-    status,
-    headroomPercent: headroom,
-    usedPercent: used !== null ? Math.round(used) : null,
-    windowLabel: win ? windowKindShort(win.window_kind) : null,
-    resetLabel,
-  };
 }
 
 function patchWindow(
@@ -198,6 +129,12 @@ function liveSessionsFromTree(tree: HomeTree): SessionNode[] {
   return flattenSessions(forests).map(entry => entry.node);
 }
 
+export function formatResetCountdown(resetAtMs: number | undefined, nowMs: number): string | null {
+  if (resetAtMs === undefined) return null;
+  const secs = Math.max(0, (resetAtMs - nowMs) / 1000);
+  return secs > 0 ? fmtDuration(secs) : null;
+}
+
 export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
   const { pulse, services, tree, active, navigate } = options;
   const now = () => services?.now?.() ?? pulse?.now() ?? Date.now();
@@ -214,6 +151,12 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
     services ? 'loading' : 'unavailable',
   );
   const [accountsError, setAccountsError] = createSignal<string | null>(null);
+
+  const [serverCapacity, setServerCapacity] = createSignal<HomeCapacitySnapshot | null>(null);
+
+  const [internalSelectedTargetId, setInternalSelectedTargetId] =
+    createSignal<string>('local-fleet');
+  const selectedTargetId = () => options.selectedTargetId?.() ?? internalSelectedTargetId();
 
   let serversSeq = 0;
   const readServers = async () => {
@@ -260,6 +203,20 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
     }
   };
 
+  let capacitySeq = 0;
+  const readHomeCapacity = async () => {
+    if (!services?.getHomeCapacity) return;
+    const seq = ++capacitySeq;
+    try {
+      const snapshot = await services.getHomeCapacity();
+      if (seq !== capacitySeq) return;
+      setServerCapacity(snapshot);
+    } catch {
+      // Older servers without `/api/v1/fleet/home-capacity` fall back cleanly to
+      // client-side aggregation over `/account-limits` + `/fleet/servers`.
+    }
+  };
+
   const applyAccountEvent = (event: AccountLimitsEvent) => {
     switch (event.type) {
       case 'snapshot':
@@ -303,11 +260,12 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
     }
   };
 
-  // Read and subscribe only while the Fleet sidebar is active on screen.
+  // Read and subscribe while the Capacity sidebar is active on screen.
   createEffect(() => {
     if (!services || !active()) return;
     void untrack(readServers);
     void untrack(readAccounts);
+    void untrack(readHomeCapacity);
     const subscription = untrack(() => services.subscribeAccountLimits?.(applyAccountEvent));
     if (subscription) onCleanup(() => subscription.close());
     if (services.pollMs > 0) {
@@ -316,6 +274,7 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
         if (hidden()) return;
         void readServers();
         void readAccounts();
+        void readHomeCapacity();
       }, services.pollMs);
       onCleanup(() => clearInterval(timer));
     }
@@ -355,8 +314,7 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
 
   /**
    * Unified live machine/executor inventory: merges CPU samples, live SSE
-   * per-executor activity frames, and connected fleet servers without inventing
-   * numbers for missing fields.
+   * per-executor activity frames, and connected fleet servers.
    */
   const machines = createMemo<FleetMachineRow[]>(() => {
     const byName = new Map<string, FleetMachineRow>();
@@ -460,31 +418,175 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
     return serversState() === 'loading' || cpuLoading;
   });
 
-  const accounts = createMemo<FleetAccountRow[]>(() => {
-    if (accountsState() !== 'ready') return [];
-    const ts = accountsNowMs();
-    const statusRank: Record<FleetAccountRow['status'], number> = {
-      usable: 0,
-      warning: 1,
-      limited: 2,
-      'needs-sign-in': 3,
-      'no-limits': 4,
-    };
-    return rawAccounts()
-      .map(acc => toAccountRow(acc, ts))
-      .sort((a, b) => {
-        const sr = statusRank[a.status] - statusRank[b.status];
-        if (sr !== 0) return sr;
-        const hr = (b.headroomPercent ?? -1) - (a.headroomPercent ?? -1);
-        if (hr !== 0) return hr;
-        return a.name.localeCompare(b.name);
-      });
+  /**
+   * Aggregated inference capacity by provider/account type (`Claude`, `Codex`,
+   * `Gemini`, `OpenCode`, …) with advisable max concurrency (HOME-50).
+   */
+  const inferenceByType = createMemo<AccountTypeCapacity[]>(() => {
+    if (accountsState() === 'ready' && rawAccounts().length > 0) {
+      return aggregateInferenceByType(rawAccounts(), accountsNowMs());
+    }
+    const snap = serverCapacity();
+    if (snap && snap.inferenceByType.length > 0) {
+      return snap.inferenceByType;
+    }
+    return [];
   });
+
+  const totalAdvisableConcurrent = createMemo<number>(() =>
+    inferenceByType().reduce((sum, g) => sum + g.advisableMaxConcurrent, 0),
+  );
 
   const accountSummary = createMemo<AccountsSummary | null>(() => {
     if (accountsState() === 'ready') return summarizeAccounts(rawAccounts());
     const fromPulse = pulse?.accounts();
     return fromPulse?.state === 'ready' ? fromPulse.value : null;
+  });
+
+  const workspaceFootprint = createMemo<WorkspaceFootprint>(() => {
+    const fromService = services?.workspaceFootprint?.();
+    if (fromService) return fromService;
+    const fromServer = serverCapacity()?.workspaceFootprint;
+    if (fromServer) return fromServer;
+    return DEFAULT_FALLBACK_FOOTPRINT;
+  });
+
+  /**
+   * Local / on-prem fleet execution target with live node count, CPU/RAM
+   * headroom, and concrete `"~N more sessions fit right now"` estimate.
+   */
+  const localFleetAssessment = createMemo<CloudFitAssessment>(() => {
+    const snapLocal = serverCapacity()?.executionTargets.find(t => t.target.kind === 'local_fleet');
+    const list = machines();
+    const onlineMachines = list.filter(m => m.state === 'online');
+    const onlineNodes =
+      list.length > 0
+        ? onlineMachines.length
+        : (snapLocal?.onlineNodes ?? machineCounts()?.online ?? 1);
+    const totalNodes =
+      list.length > 0 ? list.length : (snapLocal?.totalNodes ?? machineCounts()?.total ?? 1);
+
+    let totalCores = 0;
+    let busyCores = 0;
+    for (const m of onlineMachines) {
+      const cores = m.cores ?? 8;
+      const util = m.cpuUtil ?? (m.load !== null ? Math.min(1, m.load) : 0.35);
+      totalCores += cores;
+      busyCores += cores * util;
+    }
+    if (totalCores === 0 && onlineNodes > 0) {
+      totalCores = snapLocal?.target.vcpus ?? onlineNodes * 16;
+      const fallbackUtil =
+        pulse?.cpuNow()?.mean ??
+        (snapLocal?.cpuUtilPercent !== undefined ? snapLocal.cpuUtilPercent / 100 : 0.35);
+      busyCores = totalCores * fallbackUtil;
+    }
+
+    const cpuUtilPercent =
+      totalCores > 0
+        ? Math.round((busyCores / totalCores) * 100)
+        : snapLocal?.cpuUtilPercent !== undefined
+          ? Math.round(snapLocal.cpuUtilPercent)
+          : 0;
+
+    const ramTotalGib = snapLocal?.ramTotalGib ?? Math.max(32, onlineNodes * 32);
+    const ramUsedGib =
+      snapLocal?.ramUsedGib ??
+      Math.round(
+        ramTotalGib * Math.min(0.85, Math.max(0.18, (cpuUtilPercent / 100) * 0.9 + 0.12)) * 10,
+      ) / 10;
+    const ramAvailGib = Math.max(0, ramTotalGib - ramUsedGib);
+
+    const spareCores = Math.max(0, totalCores * 0.85 - busyCores);
+    const spareByCpu = Math.floor(spareCores / 1.5);
+    const spareByRam = Math.floor(Math.max(0, ramAvailGib - ramTotalGib * 0.12) / 4.0);
+    const estimatedMoreSessions =
+      onlineNodes === 0
+        ? 0
+        : snapLocal?.estimatedMoreSessions !== undefined && list.length === 0
+          ? snapLocal.estimatedMoreSessions
+          : Math.max(0, Math.min(spareByCpu, spareByRam));
+
+    const target: ExecutionTarget = {
+      id: 'local-fleet',
+      kind: 'local_fleet',
+      label: 'Your Fleet',
+      vcpus: totalCores || 16,
+      ramGib: ramTotalGib,
+      diskGib: snapLocal?.target.diskGib ?? 512,
+      storageKind: 'Cross-OS CoW',
+    };
+
+    const selectable = onlineNodes > 0;
+    const verdict = !selectable
+      ? 'does_not_fit'
+      : estimatedMoreSessions > 0
+        ? 'fits'
+        : 'fits_tight';
+
+    return {
+      target,
+      verdict,
+      selectable,
+      reason: !selectable
+        ? 'No fleet nodes online'
+        : estimatedMoreSessions > 0
+          ? `~${estimatedMoreSessions} more sessions fit right now`
+          : 'At capacity — new sessions may queue',
+      estimatedMoreSessions,
+      onlineNodes,
+      totalNodes,
+      cpuUtilPercent,
+      ramUsedGib,
+      ramTotalGib,
+    };
+  });
+
+  const cloudAssessments = createMemo<CloudFitAssessment[]>(() => {
+    const footprint = workspaceFootprint();
+    return assessCloudFit(footprint, DEFAULT_CLOUD_TARGETS, 0.1);
+  });
+
+  const upstreamCloudTargets = createMemo<CloudFitAssessment[]>(() =>
+    cloudAssessments().filter(a => a.target.kind === 'upstream_cloud'),
+  );
+
+  const agentHarborCloudTarget = createMemo<CloudFitAssessment>(
+    () =>
+      cloudAssessments().find(a => a.target.kind === 'agent_harbor_cloud') ??
+      assessCloudFit(workspaceFootprint(), [
+        DEFAULT_CLOUD_TARGETS[DEFAULT_CLOUD_TARGETS.length - 1]!,
+      ])[0]!,
+  );
+
+  const executionTargets = createMemo<CloudFitAssessment[]>(() => [
+    localFleetAssessment(),
+    ...upstreamCloudTargets(),
+    agentHarborCloudTarget(),
+  ]);
+
+  const selectedTarget = createMemo<CloudFitAssessment | undefined>(() =>
+    executionTargets().find(a => a.target.id === selectedTargetId()),
+  );
+
+  const selectExecutionTarget = (targetId: string): boolean => {
+    const match = executionTargets().find(a => a.target.id === targetId);
+    if (!match || !match.selectable) return false;
+    setInternalSelectedTargetId(match.target.id);
+    options.onSelectTarget?.(match);
+    return true;
+  };
+
+  /**
+   * Bottleneck-aware at-a-glance launch capacity headline number:
+   * the minimum of compute headroom (on local fleet) and advisable inference
+   * concurrency when both are known, or whichever is reported.
+   */
+  const launchableNowEstimate = createMemo<number>(() => {
+    const compute = localFleetAssessment().estimatedMoreSessions ?? 0;
+    const inference = totalAdvisableConcurrent();
+    if (inferenceByType().length === 0) return compute;
+    return Math.min(compute, inference);
   });
 
   const remedies = createMemo<RemedySummary[]>(() => {
@@ -493,7 +595,7 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
   });
 
   const refresh = async () => {
-    await Promise.all([pulse?.refresh(), readServers(), readAccounts()]);
+    await Promise.all([pulse?.refresh(), readServers(), readAccounts(), readHomeCapacity()]);
   };
 
   return {
@@ -522,10 +624,24 @@ export function createHomeFleetSidebarVM(options: HomeFleetSidebarOptions) {
     cpuTarget: CPU_TARGET,
     cpuMaxGapMs: pulse?.cpuMaxGapMs ?? 180_000,
 
-    accounts,
+    // Aggregated inference capacity by provider type (HOME-50A)
+    inferenceByType,
+    totalAdvisableConcurrent,
+    accountsNowMs,
     accountSummary,
     accountsState,
     accountsError,
+
+    // Compute & one-click cloud-fit execution target picker (HOME-50B)
+    workspaceFootprint,
+    localFleetAssessment,
+    upstreamCloudTargets,
+    agentHarborCloudTarget,
+    executionTargets,
+    selectedTargetId,
+    selectedTarget,
+    selectExecutionTarget,
+    launchableNowEstimate,
 
     openFleetDialog: (indicator: Indicator | null = null) => pulse?.open('overview', indicator),
     openAccountLimits: () => navigate('/portal/account-limits'),

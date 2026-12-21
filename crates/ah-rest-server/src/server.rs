@@ -2733,6 +2733,10 @@ impl Server {
                 get(handlers::sessions::get_session_timeline),
             )
             .route(
+                "/sessions/:id/resource-metrics",
+                get(handlers::home_capacity::get_session_resource_metrics),
+            )
+            .route(
                 "/sessions/:id/fs-snapshots",
                 get(handlers::sessions::list_session_fs_snapshots),
             )
@@ -3238,6 +3242,12 @@ impl Server {
             .route(
                 "/fleet/servers/:name/executors",
                 get(handlers::fleet_servers::list_fleet_server_executors),
+            )
+            // New Conversation Capacity Dashboard (HOME-50): aggregated inference
+            // concurrency by provider type + local/cloud-fit execution targets.
+            .route(
+                "/fleet/home-capacity",
+                get(handlers::home_capacity::get_home_capacity),
             )
             // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
             // second-stage bootstrap-payload pickup.  See
