@@ -11,12 +11,16 @@
  */
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateSlug } from '@agent-harbor/platform-contract/viewmodel/onboarding-vm';
 
-import { THIRD_PARTY_SESSION_IMPORT_AGENTS } from '../../components/onboarding/session-import-settings';
+import {
+  THIRD_PARTY_SESSION_IMPORT_AGENTS,
+  defaultSessionImportSelection,
+} from '../../components/onboarding/session-import-settings';
 import { FixedPlatformProvider, type PlatformCapabilities } from '../../contexts/PlatformContext';
 import { OnboardingPageView } from '../../pages/onboarding/OnboardingPageView';
+import { createLiveOnboardingPageServices } from '../../pages/onboarding/live-services';
 import {
   ONBOARDING_SUCCESS_PATH,
   createOnboardingPageVM,
@@ -56,27 +60,22 @@ describe('Onboarding page', () => {
   });
 
   it('shows the non-mandatory Advanced settings button on every step and completes without opening it', async () => {
-    const { vm, services, navigated } = renderPage(HOSTED_CAPABILITIES);
+    const { services, navigated } = renderPage(HOSTED_CAPABILITIES);
 
-    const orgInput = screen.queryByLabelText('Organization Name');
-    if (orgInput) {
-      // Step 1: Create Organization — Advanced settings button visible
-      expect(screen.getByTestId('onboarding-advanced-settings-button')).toBeInTheDocument();
-      fireEvent.input(orgInput, { target: { value: 'Acme Labs' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    // Step 1: Create Organization — Advanced settings button visible
+    const orgInput = screen.getByLabelText('Organization Name');
+    expect(screen.getByTestId('onboarding-advanced-settings-button')).toBeInTheDocument();
+    fireEvent.input(orgInput, { target: { value: 'Acme Labs' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
 
-      // Step 2: Choose Plan — Advanced settings button still visible
-      expect(screen.getByTestId('onboarding-advanced-settings-button')).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    // Step 2: Choose Plan — Advanced settings button still visible
+    expect(screen.getByTestId('onboarding-advanced-settings-button')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
 
-      // Step 3: Invite Team — Advanced settings button still visible
-      expect(screen.getByTestId('onboarding-advanced-settings-button')).toBeInTheDocument();
-      expect(screen.queryByTestId('onboarding-advanced-settings-dialog')).toBeNull();
-      fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
-    } else {
-      // Fallback when platform submodule is absent
-      vm.navigate(ONBOARDING_SUCCESS_PATH, { replace: true });
-    }
+    // Step 3: Invite Team — Advanced settings button still visible
+    expect(screen.getByTestId('onboarding-advanced-settings-button')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-advanced-settings-dialog')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
 
     await waitFor(() => {
       expect(services.completedImports).toHaveLength(1);
@@ -85,7 +84,9 @@ describe('Onboarding page', () => {
       enabled: true,
       agents: THIRD_PARTY_SESSION_IMPORT_AGENTS.map(a => a.id),
     });
-    expect(navigated).toEqual([ONBOARDING_SUCCESS_PATH]);
+    await waitFor(() => {
+      expect(navigated).toEqual([ONBOARDING_SUCCESS_PATH]);
+    });
   });
 
   it('completes onboarding without ever opening Advanced settings and passes the "Import all" default', async () => {
@@ -102,7 +103,9 @@ describe('Onboarding page', () => {
       enabled: true,
       agents: THIRD_PARTY_SESSION_IMPORT_AGENTS.map(a => a.id),
     });
-    expect(navigated).toEqual([ONBOARDING_SUCCESS_PATH]);
+    await waitFor(() => {
+      expect(navigated).toEqual([ONBOARDING_SUCCESS_PATH]);
+    });
   });
 
   it('passes customized third-party session import selections on completion', async () => {
@@ -121,6 +124,127 @@ describe('Onboarding page', () => {
       expect(services.completedImports).toHaveLength(1);
     });
     expect(services.completedImports[0]).toEqual({
+      enabled: true,
+      agents: ['claude-code', 'codex'],
+    });
+  });
+
+  it('preserves customized Advanced settings across wizard steps and dialog close/reopen', async () => {
+    const { services } = renderPage(HOSTED_CAPABILITIES);
+    const orgInput = screen.getByLabelText('Organization Name');
+
+    // Step 1: open Advanced settings, uncheck Cursor, close dialog
+    fireEvent.click(screen.getByTestId('onboarding-advanced-settings-button'));
+    fireEvent.click(screen.getByTestId('session-import-tree-toggle'));
+    fireEvent.click(screen.getByTestId('session-import-agent-cursor'));
+    fireEvent.click(screen.getByTestId('advanced-settings-done'));
+    expect(screen.queryByTestId('onboarding-advanced-settings-dialog')).toBeNull();
+    expect(screen.getByTestId('onboarding-advanced-settings-customized-dot')).toBeInTheDocument();
+
+    fireEvent.input(orgInput, { target: { value: 'Harbor Co' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+
+    // Step 2: reopen Advanced settings and verify partial/indeterminate state is preserved
+    fireEvent.click(screen.getByTestId('onboarding-advanced-settings-button'));
+    const parent = screen.getByTestId('session-import-select-all') as HTMLInputElement;
+    expect(parent.indeterminate).toBe(true);
+    expect(parent.getAttribute('aria-checked')).toBe('mixed');
+    expect((screen.getByTestId('session-import-agent-cursor') as HTMLInputElement).checked).toBe(
+      false,
+    );
+    fireEvent.click(screen.getByTestId('advanced-settings-done'));
+
+    // Step 2 -> Step 3 -> Finish
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByTestId('onboarding-advanced-settings-customized-dot')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
+
+    await waitFor(() => {
+      expect(services.completedImports).toHaveLength(1);
+    });
+    expect(services.completedImports[0]?.enabled).toBe(true);
+    expect(services.completedImports[0]?.agents).not.toContain('cursor');
+    expect(services.completedImports[0]?.agents).toContain('claude-code');
+  });
+
+  it('does not transition to success and surfaces an error when /api/onboard/complete returns 400', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'unsupported third-party session import agent' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    try {
+      const liveServices = createLiveOnboardingPageServices();
+      const completeOnboarding = liveServices.completeOnboarding;
+      expect(completeOnboarding).toBeDefined();
+      const navigated: string[] = [];
+      const standIn = createStandInOnboardingServices();
+      const vm = createOnboardingPageVM(
+        {
+          api: standIn.api,
+          completeOnboarding: completeOnboarding!,
+        },
+        { navigate: path => navigated.push(path) },
+      );
+
+      render(() => (
+        <FixedPlatformProvider capabilities={HOSTED_CAPABILITIES}>
+          <OnboardingPageView vm={vm} />
+        </FixedPlatformProvider>
+      ));
+
+      vm.navigate(ONBOARDING_SUCCESS_PATH, { replace: true });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('onboarding-completion-error')).toBeInTheDocument();
+      });
+      expect(screen.getByTestId('onboarding-completion-error')).toHaveTextContent(
+        'unsupported third-party session import agent',
+      );
+      expect(navigated).toEqual([]);
+      expect(vm.completionError()).toContain('400');
+
+      // Live service rejects directly on HTTP 400 as well
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'invalid agent' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await expect(
+        liveServices.completeOnboarding?.(defaultSessionImportSelection()),
+      ).rejects.toThrow(/400.*invalid agent/);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('hydrates supported_agents from loadSessionImportStatus without overwriting user edits', async () => {
+    const navigated: string[] = [];
+    const base = createStandInOnboardingServices();
+    const vm = createOnboardingPageVM(
+      {
+        ...base,
+        loadSessionImportStatus: async () => ({
+          enabled: true,
+          agents: ['claude-code', 'codex'],
+          supported_agents: [
+            { id: 'claude-code', display_name: 'Claude Code' },
+            { id: 'codex', display_name: 'Codex' },
+            { id: 'gemini', display_name: 'Gemini CLI' },
+          ],
+        }),
+      },
+      { navigate: path => navigated.push(path) },
+    );
+
+    await waitFor(() => {
+      expect(vm.advancedSettings.totalCount()).toBe(3);
+    });
+    expect(vm.advancedSettings.parentCheckState()).toBe('some');
+    expect(vm.advancedSettings.selection()).toEqual({
       enabled: true,
       agents: ['claude-code', 'codex'],
     });

@@ -26,7 +26,7 @@ msgstr ""
 msgid "Too many attempts. Try again in {$seconds} s."
 msgstr ""
 
-#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:284
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:283
 msgid "Supported third-party agents"
 msgstr ""
 
@@ -829,7 +829,7 @@ msgstr ""
 msgid "Paid by"
 msgstr ""
 
-#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:267
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:265
 msgid "Show or hide individual third-party agents"
 msgstr ""
 
@@ -1356,7 +1356,7 @@ msgstr ""
 msgid "Filter issues… Type ? for help"
 msgstr ""
 
-#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:228
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:224
 msgid "Collapse third-party agents"
 msgstr ""
 
@@ -2214,7 +2214,7 @@ msgstr ""
 msgid "Cores"
 msgstr ""
 
-#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:275
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:273
 msgid "Bring prior conversations from local coding agents into your workspace sidebar."
 msgstr ""
 
@@ -3247,6 +3247,10 @@ msgstr ""
 msgid "Audit trail"
 msgstr ""
 
+#: webui/app/src/pages/onboarding/onboarding-page-vm.ts:75
+msgid "Failed to complete onboarding"
+msgstr ""
+
 #. An Extension badge
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1598
 msgid "enabled"
@@ -3318,7 +3322,7 @@ msgstr ""
 msgid "Set entry"
 msgstr ""
 
-#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:229
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:225
 msgid "Expand third-party agents"
 msgstr ""
 
@@ -5107,7 +5111,7 @@ msgstr ""
 msgid "Configure your Agent Harbor preferences."
 msgstr ""
 
-#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:256
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:252
 msgid "Import existing third-party agent sessions"
 msgstr ""
 

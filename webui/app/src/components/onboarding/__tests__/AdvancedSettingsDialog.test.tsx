@@ -97,6 +97,37 @@ describe('createOnboardingAdvancedSettingsVM', () => {
       },
     });
   });
+
+  it('hydrates supported_agents dynamically from GET /api/onboard/status shape', () => {
+    const vm = createOnboardingAdvancedSettingsVM();
+    vm.applySelection({
+      enabled: true,
+      agents: ['claude-code'],
+      supported_agents: [
+        { id: 'claude-code', display_name: 'Claude Code' },
+        { id: 'codex', display_name: 'Codex' },
+        { id: 'custom-agent', display_name: 'Custom Agent' },
+      ],
+    });
+
+    expect(vm.agents()).toEqual([
+      { id: 'claude-code', label: 'Claude Code' },
+      { id: 'codex', label: 'Codex' },
+      { id: 'custom-agent', label: 'Custom Agent' },
+    ]);
+    expect(vm.totalCount()).toBe(3);
+    expect(vm.parentCheckState()).toBe('some');
+    expect(vm.selection()).toEqual({ enabled: true, agents: ['claude-code'] });
+
+    vm.toggleAll();
+    expect(vm.parentCheckState()).toBe('all');
+    expect(toOnboardCompletePayload(vm.selection())).toEqual({
+      session_import: {
+        enabled: true,
+        agents: ['claude-code', 'codex', 'custom-agent'],
+      },
+    });
+  });
 });
 
 describe('AdvancedSettingsButton & AdvancedSettingsDialog', () => {
@@ -117,9 +148,16 @@ describe('AdvancedSettingsButton & AdvancedSettingsDialog', () => {
 
     // Open dialog
     fireEvent.click(screen.getByTestId('onboarding-advanced-settings-button'));
-    expect(screen.getByTestId('onboarding-advanced-settings-dialog')).toBeInTheDocument();
+    const dialog = screen.getByTestId('onboarding-advanced-settings-dialog');
+    expect(dialog).toBeInTheDocument();
+
+    // No nested-interactive role="treeitem" wrapping checkboxes or buttons
+    expect(dialog.querySelector('[role="treeitem"]')).toBeNull();
 
     // Root node defaults to checked, NOT indeterminate, collapsed, with "Import all" badge
+    const toggleBtn = screen.getByTestId('session-import-tree-toggle');
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleBtn.getAttribute('aria-controls')).toBe('session-import-tree-children');
     const parentCheckbox = screen.getByTestId('session-import-select-all') as HTMLInputElement;
     expect(parentCheckbox.checked).toBe(true);
     expect(parentCheckbox.indeterminate).toBe(false);
@@ -127,7 +165,8 @@ describe('AdvancedSettingsButton & AdvancedSettingsDialog', () => {
     expect(screen.queryByTestId('session-import-tree-children')).toBeNull();
 
     // Expand tree via chevron
-    fireEvent.click(screen.getByTestId('session-import-tree-toggle'));
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByTestId('session-import-tree-children')).toBeInTheDocument();
 
     // Every supported third-party agent is rendered and checked by default

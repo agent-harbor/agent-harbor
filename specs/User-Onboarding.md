@@ -1436,31 +1436,58 @@ Desktop App onboarding wizard (`electron-app/src/renderer/onboarding/app.tsx`) �
 exposes a subtle, unobtrusive **"Advanced settings"** button in the top-right
 area of the wizard chrome.
 
-- **Non-mandatory:** Users can complete the entire onboarding wizard from start
-  to finish without ever opening or interacting with Advanced settings.
-- **Advanced Settings Dialog (`AdvancedSettingsDialog.tsx`):** Clicking
-  **"Advanced settings"** opens a modal dialog on the shared Design System
-  `Modal` frame (`animateSize`), containing a **tree-organized setting** for
-  importing existing third-party agent sessions:
-  - **Root node:** A parent checkbox with an expand/collapse chevron controlling
-    whether Agent Harbor imports existing local sessions from third-party
-    agents, displaying proper tri-state (`checked`, `indeterminate`, `unchecked`)
-    and a right-aligned summary badge (`"Import all"`, `"N of M"`, or `"Off"`).
-  - **Expandable children:** Expanding the root reveals one checkbox for every
-    canonical third-party agent supported by `crates/ah-cli/src/session_import.rs`
-    (`SessionFileAgent`: `claude-code`, `codex`, `cursor`, `opencode`,
-    `antigravity`, `gemini`, `copilot`, `copilot-chat`, `windsurf`, `zed`,
-    `goose`, `grok`, `qwen`, `muse`, `zcode`, `minimax-code`).
-  - **Default state (`"Import all"`):** The parent checkbox and every supported
-    third-party agent child checkbox are checked by default.
-- **Execution on Onboarding Completion:** When onboarding finishes, the wizard
-  posts `{ session_import: { enabled, agents } }` to `POST /api/onboard/complete`
-  (omitting the body defaults to `"Import all"` on the backend as well). The
-  backend persists `[onboarding.session_import]` to `config.toml` and, when
-  enabled with a non-empty agent set on a single-user local server, triggers the
-  real `session_import_upload` pipeline filtered to the selected agents (or
-  skips import when disabled), publishing session lifecycle creation events so
-  imported third-party sessions appear immediately in `WorkspaceSidebar`.
+- **ONB-ADV-1 (Per-page, non-mandatory trigger — Requested by ZK 2026-12-17):**
+  Every page/step of the onboarding wizard renders a subtle, non-mandatory
+  **"Advanced settings"** trigger button in the wizard chrome without cluttering
+  the primary step flow. Users can step through and complete the entire
+  onboarding wizard from start to finish without ever clicking
+  **"Advanced settings"**.
+- **ONB-ADV-2 (Advanced Settings Dialog & Third-Party Session Import Tree — Requested by ZK 2026-12-17):**
+  Clicking **"Advanced settings"** opens a modal dialog containing a
+  **tree-organized setting** for importing existing third-party agent sessions:
+  - **Root node:** A parent checkbox with an expand/collapse disclosure control
+    (`aria-expanded`, `aria-controls`) controlling whether Agent Harbor imports
+    existing local sessions from third-party agents, displaying proper tri-state
+    (`checked`, `indeterminate` + `aria-checked="mixed"`, `unchecked`) and a
+    right-aligned summary badge (`"Import all"`, `"N of M"`, or `"Off"`).
+  - **Expandable children:** Expanding the root reveals one child checkbox per
+    supported third-party agent discovered/supported by Agent Harbor's real
+    session importer (`crates/ah-cli/src/session_import.rs`, `SessionFileAgent`:
+    `claude-code`, `codex`, `cursor`, `opencode`, `antigravity`, `gemini`,
+    `copilot`, `copilot-chat`, `windsurf`, `zed`, `goose`, `grok`, `qwen`,
+    `muse`, `zcode`, `minimax-code`).
+  - ☐ Proposed 2026-12-21 (design detail): The dialog renders vertically
+    centered on the shared Design System `Modal` frame (`max-h-[85vh]` with
+    internal body scrolling on compact viewports), and when
+    `GET /api/onboard/status` returns `session_import.supported_agents`, the
+    tree hydrates directly from that server-reported catalog.
+- **ONB-ADV-3 (Default `"Import all"` state — Requested by ZK 2026-12-17):** The
+  default selection is **"Import all"** — root checkbox checked (not
+  indeterminate) and every supported third-party agent child checkbox checked.
+  ☐ Proposed 2026-12-21 (design detail): the tree starts collapsed.
+- **ONB-ADV-4 (Cross-step state persistence — ☐ Proposed 2026-12-21):** Changes
+  made inside the Advanced Settings dialog (toggling the root checkbox, toggling
+  individual child agents, or clicking **"Reset to Import all"**) persist across
+  dialog close/reopen and across all wizard step transitions. A subtle indicator
+  dot on the **"Advanced settings"** trigger reflects non-default customization.
+- **ONB-ADV-5 (End-to-end import on wizard completion — Requested by ZK 2026-12-17):**
+  When onboarding finishes (whether or not Advanced settings was ever opened),
+  the wizard posts `{ session_import: { enabled, agents } }` to
+  `POST /api/onboard/complete` (omitting the body or `session_import` defaults
+  to `"Import all"` on the backend for backwards compatibility). The backend
+  persists `[onboarding.session_import]` to `config.toml` and, when enabled with
+  a non-empty agent set on a single-user local server, runs the real
+  `session_import_upload` pipeline filtered strictly to the selected agents (or
+  skips import when disabled or empty), publishing session lifecycle creation
+  events so imported third-party sessions appear immediately in
+  `WorkspaceSidebar`. **Disclosure:** Imported sessions are copied as-is (only
+  git remote URLs are redacted), so tool outputs and environment dumps carrying
+  secrets ARE imported.
+- **ONB-ADV-6 (Design System & WCAG AA compliance — ☐ Proposed 2026-12-21):** The
+  trigger button, modal dialog, badges, and tree controls use Design System
+  tokens from `specs/Design-System/`, maintain >= 4.5:1 text contrast in both
+  Dark and Light themes, avoid `nested-interactive` ARIA violations, and render
+  with zero clipped or overflowing elements.
 
 ### Step-by-Step Details
 
