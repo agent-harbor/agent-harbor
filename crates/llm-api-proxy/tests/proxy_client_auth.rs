@@ -680,7 +680,7 @@ async fn prepared_session_keys_authenticate_only_sessions_an_authenticated_clien
     let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
     proxy.wait_for_backend(&mut log).await;
 
-    let session_key = "ahcl_prepared_session_key_0004";
+    let session_key = "sk-session-4d1c9e7a2b8f0635e1a9c4d7b2f80e63";
     let session_bearer = format!("Bearer {session_key}");
     let before = proxy.send(&backend_chat(&[("authorization", session_bearer.as_str())])).await;
     assert_client_refusal(
@@ -702,7 +702,7 @@ async fn prepared_session_keys_authenticate_only_sessions_an_authenticated_clien
         "POST",
         "/prepare-session",
         &[("authorization", session_bearer.as_str())],
-        &prepare_body("ahcl_second_session_key_0005"),
+        &prepare_body("sk-session-7e2b5a9c1d4f8063b9e2a5c7d1f40b86"),
     );
     let still_refused = proxy.send(&as_session).await;
     log.check(
@@ -1074,8 +1074,8 @@ async fn an_idle_prepared_session_expires_and_is_removed() {
     let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
     proxy.wait_for_backend(&mut log).await;
 
-    let busy = "ahcl_busy_session_key_00000007";
-    let idle = "ahcl_idle_session_key_00000008";
+    let busy = "sk-session-a3f81c6e9b2d4075f1c8e3a6b9d2047e";
+    let idle = "sk-session-6b9e2d5a8c1f4703e6b9d2a5c8f1047b";
     for key in [busy, idle] {
         let prepared = proxy.send(&authenticated_prepare(key)).await;
         log.check(prepared.status == 200, format!("{key} is prepared"));
@@ -1115,4 +1115,73 @@ async fn an_idle_prepared_session_expires_and_is_removed() {
     );
     let busy_again = proxy.send(&backend_chat(&[("authorization", busy_bearer.as_str())])).await;
     log.check(busy_again.status == 200, "the busy session is still served");
+}
+
+/// A prepared session lives at most `--session-max-lifetime` from when it
+/// was prepared, however busy: its `/prepare-session` answer gives that bound
+/// as `expires_at`, and past it its key opens nothing and the proxy no longer
+/// holds it.
+#[tokio::test]
+async fn a_busy_prepared_session_ends_at_its_maximum_lifetime() {
+    let mut log = TestLog::new("busy_session_max_lifetime");
+    let work = tempfile::tempdir().expect("tempdir");
+    let backend = RecordingBackend::start().await;
+    let hashes = write_client_hashes(work.path());
+    let admin = write_admin_hashes(work.path());
+    let mut args = client_auth_args(format!("token-hashes:{}", hashes.display()));
+    args.extend([
+        "--backends".to_string(),
+        backend.url.clone(),
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", admin.display()),
+        "--session-idle-timeout".to_string(),
+        "60".to_string(),
+        "--session-max-lifetime".to_string(),
+        "2".to_string(),
+    ]);
+    let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
+    proxy.wait_for_backend(&mut log).await;
+
+    let key = "sk-session-c4e7a1d9b3f6082e5c8a1d4b7e9f0362";
+    let prepared_at = chrono::Utc::now();
+    let prepared = proxy.send(&authenticated_prepare(key)).await;
+    log.line(format!(
+        "prepare: {} {}",
+        prepared.status,
+        prepared.body_text()
+    ));
+    log.check(prepared.status == 200, "the session is prepared");
+    let answer: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap_or_default();
+    let expires_at = answer["expires_at"]
+        .as_str()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| at.with_timezone(&chrono::Utc));
+    let bound = expires_at.map(|at| (at - prepared_at).num_milliseconds());
+    log.check(
+        bound.is_some_and(|ms| (1_000..=4_000).contains(&ms)),
+        format!("expires_at is the maximum lifetime from now ({bound:?} ms)"),
+    );
+
+    let bearer = format!("Bearer {key}");
+    let first = proxy.send(&backend_chat(&[("authorization", bearer.as_str())])).await;
+    log.check(first.status == 200, "the fresh session is served");
+    // Used every quarter second for four seconds: never idle, yet past its
+    // two-second lifetime.
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < until {
+        let _ = proxy.send(&backend_chat(&[("authorization", bearer.as_str())])).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let late = proxy.send(&backend_chat(&[("authorization", bearer.as_str())])).await;
+    assert_client_refusal(
+        &mut log,
+        "the session's key past its maximum lifetime",
+        &late,
+        "client_token_invalid",
+    );
+    let held = prepared_sessions(&proxy, &mut log).await;
+    log.check(
+        held == Some(0),
+        format!("the session is no longer held ({held:?})"),
+    );
 }

@@ -178,6 +178,18 @@ pub struct ServerConfig {
     /// removed (`--session-idle-timeout`), in seconds.
     #[serde(default = "default_session_idle_timeout_seconds")]
     pub session_idle_timeout_seconds: u64,
+
+    /// The longest a prepared session lives from when it was prepared,
+    /// however busy (`--session-max-lifetime`), in seconds.
+    #[serde(default = "default_session_max_lifetime_seconds")]
+    pub session_max_lifetime_seconds: u64,
+}
+
+/// Thirty days: no prepared session lives longer, however busy.
+pub const DEFAULT_SESSION_MAX_LIFETIME_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+fn default_session_max_lifetime_seconds() -> u64 {
+    DEFAULT_SESSION_MAX_LIFETIME_SECONDS
 }
 
 /// Three days: a prepared session unused for longer expires.
@@ -197,6 +209,7 @@ impl Default for ServerConfig {
             cors_enabled: true,
             admin_listen: None,
             session_idle_timeout_seconds: DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS,
+            session_max_lifetime_seconds: DEFAULT_SESSION_MAX_LIFETIME_SECONDS,
         }
     }
 }

@@ -393,14 +393,29 @@ const MIN_SESSION_KEY_DISTINCT_CHARACTERS: usize = 10;
 /// The refusal code of a `/prepare-session` whose key is too weak.
 pub const SESSION_KEY_TOO_WEAK: &str = "session_key_too_weak";
 
-/// An upper estimate of a session key's strength in bits: its length times
-/// the bits of the alphabet its characters are drawn from (lowercase 26,
-/// uppercase 26, digits 10, anything else 33), and zero for a repetitive key.
+/// An upper estimate of a session key's strength in bits, and zero for a
+/// repetitive key (fewer than [`MIN_SESSION_KEY_DISTINCT_CHARACTERS`]
+/// distinct characters):
+///
+/// - a hexadecimal key, or the hexadecimal body after a fixed prefix of
+///   lowercase words and `-`/`_` (the launcher's `sk-session-<32 hex
+///   digits>`), counts 4 bits a digit and nothing for the prefix;
+/// - any other key counts its length times the bits of the alphabet its
+///   characters are drawn from (lowercase 26, uppercase 26, digits 10,
+///   anything else 33).
+///
 /// One sample cannot show how a key was generated, so this is a floor that
 /// refuses short, small-alphabet and repetitive keys, not a measure of
-/// randomness. The launcher's `sk-session-<32 hex digits>` keys, from a v4
-/// UUID, clear it.
+/// randomness.
 pub fn session_key_strength_bits(key: &str) -> f64 {
+    let body = hexadecimal_body(key).unwrap_or(key);
+    if !body.is_empty() && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let distinct = body.bytes().collect::<std::collections::BTreeSet<_>>().len();
+        if distinct < MIN_SESSION_KEY_DISTINCT_CHARACTERS {
+            return 0.0;
+        }
+        return body.len() as f64 * 4.0;
+    }
     let (mut lower, mut upper, mut digit, mut other) = (false, false, false, false);
     let mut distinct = std::collections::BTreeSet::new();
     let mut length = 0_u32;
@@ -422,6 +437,18 @@ pub fn session_key_strength_bits(key: &str) -> f64 {
         .filter_map(|(present, size)| present.then_some(size))
         .sum::<u32>();
     f64::from(length) * f64::from(alphabet).log2()
+}
+
+/// The hexadecimal digits at the end of `key` when all before them is a
+/// fixed prefix of lowercase words ending in `-` or `_` (`sk-session-`).
+fn hexadecimal_body(key: &str) -> Option<&str> {
+    let digits = key.bytes().rev().take_while(u8::is_ascii_hexdigit).count();
+    let (prefix, body) = key.split_at(key.len() - digits);
+    let word_prefix = prefix.ends_with(['-', '_'])
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-' || byte == b'_');
+    word_prefix.then_some(body)
 }
 
 /// Whether `key` is strong enough to be a prepared session's key under a
@@ -820,6 +847,34 @@ mod tests {
     }
 
     #[test]
+    fn hexadecimal_keys_count_four_bits_a_digit() {
+        let hex32 = "3f9c2a7be14d4c0e9a51d2b6f08e7c3a";
+        let hex31 = &hex32[..31];
+        for weak in [
+            hex31.to_string(),
+            hex31.to_uppercase(),
+            format!("sk-session-{hex31}"),
+            "sk-session-0123456789abcdef".to_string(),
+            format!("ahcl_session_key_{}", &hex32[..8]),
+        ] {
+            assert!(!is_strong_session_key(&weak), "{weak:?} accepted");
+        }
+        for strong in [
+            hex32.to_string(),
+            hex32.to_uppercase(),
+            format!("sk-session-{hex32}"),
+            "sk-session-8e1f4b7a2c5d40968f3e6a9b1c4d7e02".to_string(),
+        ] {
+            assert!(is_strong_session_key(&strong), "{strong:?} refused");
+        }
+        assert_eq!(session_key_strength_bits(hex32), 128.0);
+        assert_eq!(
+            session_key_strength_bits(&format!("sk-session-{hex32}")),
+            128.0
+        );
+    }
+
+    #[test]
     fn a_session_key_must_be_strong_enough_to_be_a_credential() {
         for weak in [
             "",
@@ -829,6 +884,7 @@ mod tests {
             "abababababababababababababababababababab",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "AbCdEfGh1234",
+            "ahcl_prepared_session_key_0004",
         ] {
             assert!(!is_strong_session_key(weak), "{weak:?} accepted");
         }
@@ -836,7 +892,7 @@ mod tests {
             "sk-session-3f9c2a7be14d4c0e9a51d2b6f08e7c3a",
             "3f9c2a7be14d4c0e9a51d2b6f08e7c3a",
             "Zq3vR8mW1xN5pL0kT7yB4c",
-            "ahcl_prepared_session_key_0004",
+            "Zq3v-R8mW_1xN5pL0kT7yB4c",
         ] {
             assert!(is_strong_session_key(strong), "{strong:?} refused");
         }

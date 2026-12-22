@@ -479,9 +479,12 @@ a provider nor a backend:
 
 Because a session key is then a credential, `/prepare-session` under a token
 mode refuses a key estimated below 128 bits `400` `session_key_too_weak`:
-the estimate is its length times the bits of the alphabet its characters
-come from (lowercase, uppercase, digits, other), and zero for a key of fewer
-than 10 distinct characters. It refuses short, small-alphabet and repetitive
+a hexadecimal key, or the hexadecimal body after a fixed prefix of
+lowercase words ending in `-` or `_` (`sk-session-<32 hex digits>`), counts
+4 bits a digit and nothing for the prefix; any other key counts its length
+times the bits of the alphabet its characters come from (lowercase,
+uppercase, digits, other); a key (or body) of fewer than 10 distinct
+characters counts zero. It refuses short, small-alphabet and repetitive
 keys; it cannot prove randomness, so a key must come from a secure random
 source (the launcher's `sk-session-<32 hex digits>` does). A Responses
 WebSocket (`GET /v1/responses`) opened with a session's key belongs to that
@@ -490,9 +493,22 @@ the turn is refused with an `error` frame of code `session_ended` and the
 connection closes, never falling back to the proxy's provider key.
 
 A prepared session expires once unused for `--session-idle-timeout <SECONDS>`
-(default three days), each session by its own idle clock: its next lookup
-finds nothing, and a sweep every half timeout (at most hourly) removes it
-even when nobody asks for it again (INFO `llm_proxy_sessions_expired`).
+(default three days), each session by its own idle clock, and at the latest
+`--session-max-lifetime <SECONDS>` (default thirty days) after it was
+prepared, however busy; `/prepare-session` answers with that upper bound as
+`expires_at`. Its next lookup finds it expired, and a sweep every half of the
+shorter limit (at most hourly) removes it even when nobody asks for it again
+(INFO `llm_proxy_sessions_expired`).
+
+The proxy remembers the keys of ended and expired sessions (by SHA-256
+digest, for the maximum lifetime, or until the key is prepared again). A
+request routed by such a key is refused, wherever it is in its life: a body
+that finishes arriving after its session ended, each round of a multi-round
+Cursor `RunSSE` turn, and each WebSocket turn, including one on a connection
+upgraded just after the session ended. Such a request reaches no local
+backend and no provider: it is never served with the proxy's own provider
+key. The session manager takes its locks in one documented order, so
+concurrent prepares, lookups, ends and sweeps cannot deadlock.
 
 Every header value carrying a client token the request presented is removed
 before the request is routed, in whatever header and however many times it
@@ -1239,7 +1255,9 @@ separate network namespaces, decision Q16):
   backend sees neither the token, nor any copy of it in another header, nor
   `Proxy-Authorization`; `/prepare-session` refuses weak session keys
   `400`; a session idle past `--session-idle-timeout` is removed unasked and
-  its key refused, while one in use beside it stays; a group-readable
+  its key refused, while one in use beside it stays; a busy session ends at
+  `--session-max-lifetime`, which `/prepare-session` reports as `expires_at`;
+  a group-readable
   token file is a start failure; a prepared session key authenticates only a
   session an authenticated client prepared and has not ended; `--host 0.0.0.0`
   and `--host ::` without `--client-auth` refuse to start, and so do
@@ -1249,7 +1267,10 @@ separate network namespaces, decision Q16):
   WebSocket opened with a session's key has its next turn refused
   `session_ended` once the session ends, with nothing sent upstream
   (`responses_ws_turns_stop_when_their_session_ends` in
-  `crates/llm-api-proxy/src/main.rs`). Unit tests cover the
+  `crates/llm-api-proxy/src/main.rs`); the same file shows that a Cursor
+  round, a slowly arriving request body and a WebSocket upgraded after its
+  session ended are refused with nothing sent upstream, and the session
+  manager's unit tests drive concurrent prepares, lookups, ends and sweeps. Unit tests cover the
   mode parsing, the credential decision and the listener check
   (`crates/llm-api-proxy/src/client_auth.rs`).
 - **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,

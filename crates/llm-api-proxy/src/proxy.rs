@@ -1551,17 +1551,45 @@ pub struct SessionInfo {
     /// When this session was last looked up: its own idle clock, apart from
     /// any other session sharing its routing configuration.
     pub last_used: Instant,
+    /// When this session was prepared: its lifetime is counted from here.
+    pub prepared_at: Instant,
+}
+
+/// What the session manager knows of a key.
+#[derive(Debug, Clone)]
+pub enum SessionLookup {
+    /// A live session, with its routing configuration.
+    Live(Box<SessionConfig>),
+    /// The key named a session that has ended or expired: a request it
+    /// routes is refused, never served with the proxy's own configuration.
+    Ended,
+    /// The key never named a session (or its record has aged out).
+    Unknown,
 }
 
 /// Session manager for dynamic routing configurations
+///
+/// # Lock order
+///
+/// Every method that holds more than one of the locks below takes them in
+/// this order, and releases one before taking an earlier one again:
+/// `sessions`, then `config_cache`, then `ended`. A method may skip any of
+/// them; none takes them in another order, so concurrent prepares, lookups,
+/// ends and sweeps cannot deadlock.
 #[derive(Debug)]
 pub struct SessionManager {
     /// Map from API key to session info
     sessions: RwLock<HashMap<String, SessionInfo>>,
     /// Map from config hash to (config, reference count)
     config_cache: RwLock<HashMap<u64, (SessionConfig, AtomicU32)>>,
+    /// The SHA-256 digests of keys whose session ended or expired, with when:
+    /// a request such a key routes is refused. Kept for the maximum
+    /// lifetime, longer than any request a live session admitted.
+    ended: RwLock<HashMap<String, Instant>>,
     /// How long a session may stay unused before it expires.
     session_timeout: Duration,
+    /// The longest a session lives from when it was prepared.
+    max_lifetime: Duration,
 }
 
 impl SessionManager {
@@ -1573,18 +1601,48 @@ impl SessionManager {
         ))
     }
 
-    /// A manager whose sessions expire once unused for `idle_timeout`.
+    /// A manager whose sessions expire once unused for `idle_timeout`, and
+    /// live at most the default maximum lifetime
+    /// ([`crate::config::DEFAULT_SESSION_MAX_LIFETIME_SECONDS`]).
     pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self::with_limits(
+            idle_timeout,
+            Duration::from_secs(crate::config::DEFAULT_SESSION_MAX_LIFETIME_SECONDS),
+        )
+    }
+
+    /// A manager whose sessions expire once unused for `idle_timeout`, or
+    /// `max_lifetime` after they were prepared, whichever comes first.
+    pub fn with_limits(idle_timeout: Duration, max_lifetime: Duration) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             config_cache: RwLock::new(HashMap::new()),
+            ended: RwLock::new(HashMap::new()),
             session_timeout: idle_timeout,
+            max_lifetime,
         }
     }
 
     /// How long a session may stay unused before it expires.
     pub fn idle_timeout(&self) -> Duration {
         self.session_timeout
+    }
+
+    /// The longest a session lives from when it was prepared.
+    pub fn max_lifetime(&self) -> Duration {
+        self.max_lifetime
+    }
+
+    /// Whether `session` has expired: idle past the idle timeout, or older
+    /// than the maximum lifetime.
+    fn is_expired(&self, session: &SessionInfo) -> bool {
+        session.last_used.elapsed() > self.session_timeout
+            || session.prepared_at.elapsed() > self.max_lifetime
+    }
+
+    /// Record that the session `api_key` named has ended or expired.
+    fn record_ended(ended: &mut HashMap<String, Instant>, api_key: &str) {
+        ended.insert(crate::admin::sha256_hex(api_key), Instant::now());
     }
 
     /// Remove sessions unused for longer than the idle timeout every
@@ -1746,7 +1804,8 @@ impl SessionManager {
             self.calculate_config_hash(&session_config)
         };
 
-        // Store or update config in cache
+        // The manager's lock order: sessions, config_cache, ended.
+        let mut sessions = self.sessions.write().await;
         let mut config_cache = self.config_cache.write().await;
         config_cache
             .entry(config_hash)
@@ -1754,44 +1813,71 @@ impl SessionManager {
             .1
             .fetch_add(1, Ordering::SeqCst);
 
-        // Create session info
+        let now = Instant::now();
         let session_info = SessionInfo {
             session_id: session_id.clone(),
             api_key: api_key.clone(),
             config_hash,
-            last_used: Instant::now(),
+            last_used: now,
+            prepared_at: now,
         };
-
-        // Store session
-        let mut sessions = self.sessions.write().await;
-        sessions.insert(api_key, session_info);
+        // A key prepared again replaces its session, whose configuration it
+        // no longer holds.
+        if let Some(replaced) = sessions.insert(api_key.clone(), session_info) {
+            Self::release_config(&mut config_cache, replaced.config_hash);
+        }
+        self.ended.write().await.remove(&crate::admin::sha256_hex(&api_key));
 
         Ok(session_id)
     }
 
     /// The routing configuration of the session `api_key` names, which
-    /// counts as a use of it. A session unused for longer than the idle
-    /// timeout has expired: it is removed here and named by nothing.
+    /// counts as a use of it; `None` for an ended, expired or unknown key.
     pub async fn get_session_config(&self, api_key: &str) -> Option<SessionConfig> {
+        match self.lookup(api_key).await {
+            SessionLookup::Live(config) => Some(*config),
+            SessionLookup::Ended | SessionLookup::Unknown => None,
+        }
+    }
+
+    /// What `api_key` names, which counts as a use of a live session. A
+    /// session idle past the idle timeout or older than the maximum lifetime
+    /// has expired: it is removed here, and its key is [`SessionLookup::Ended`].
+    pub async fn lookup(&self, api_key: &str) -> SessionLookup {
+        // The manager's lock order: sessions, config_cache, ended.
         let mut sessions = self.sessions.write().await;
-        let session_info = sessions.get_mut(api_key)?;
+        let Some(session_info) = sessions.get_mut(api_key) else {
+            drop(sessions);
+            let ended = self.ended.read().await;
+            return if ended.contains_key(&crate::admin::sha256_hex(api_key)) {
+                SessionLookup::Ended
+            } else {
+                SessionLookup::Unknown
+            };
+        };
         let mut config_cache = self.config_cache.write().await;
-        if session_info.last_used.elapsed() > self.session_timeout {
+        if self.is_expired(session_info) {
             let config_hash = session_info.config_hash;
             sessions.remove(api_key);
             Self::release_config(&mut config_cache, config_hash);
+            Self::record_ended(&mut *self.ended.write().await, api_key);
             tracing::info!(
                 event = "llm_proxy_sessions_expired",
                 count = 1,
-                "a prepared session unused for longer than its idle timeout expired"
+                "a prepared session idle past its idle timeout or older than its maximum \
+                 lifetime expired"
             );
-            return None;
+            return SessionLookup::Ended;
         }
         let now = Instant::now();
         session_info.last_used = now;
-        let (config, _) = config_cache.get_mut(&session_info.config_hash)?;
-        config.last_used = now;
-        Some(config.clone())
+        match config_cache.get_mut(&session_info.config_hash) {
+            Some((config, _)) => {
+                config.last_used = now;
+                SessionLookup::Live(Box::new(config.clone()))
+            }
+            None => SessionLookup::Unknown,
+        }
     }
 
     pub async fn active_credential_account(
@@ -2209,10 +2295,12 @@ impl SessionManager {
 
     /// End a session explicitly
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
+        // The manager's lock order: sessions, config_cache, ended.
         let mut sessions = self.sessions.write().await;
         if let Some(session_info) = sessions.remove(api_key) {
             let mut config_cache = self.config_cache.write().await;
             Self::release_config(&mut config_cache, session_info.config_hash);
+            Self::record_ended(&mut *self.ended.write().await, api_key);
         }
         Ok(())
     }
@@ -2229,21 +2317,26 @@ impl SessionManager {
         let mut config_cache = self.config_cache.write().await;
         let mut expired_sessions = Vec::new();
 
-        // Find expired sessions, each by its own idle clock: a session
-        // sharing its configuration with one in use still expires.
+        // Find expired sessions, each by its own clocks: a session sharing
+        // its configuration with one in use still expires.
         for (api_key, session_info) in sessions.iter() {
-            if session_info.last_used.elapsed() > self.session_timeout {
+            if self.is_expired(session_info) {
                 expired_sessions.push(api_key.clone());
             }
         }
 
-        // Remove expired sessions
+        // Remove expired sessions, recording their keys as ended; forget
+        // ended keys older than any session could live.
         let expired_count = expired_sessions.len();
+        let mut ended = self.ended.write().await;
         for api_key in expired_sessions {
             if let Some(session_info) = sessions.remove(&api_key) {
                 Self::release_config(&mut config_cache, session_info.config_hash);
+                Self::record_ended(&mut ended, &api_key);
             }
         }
+        let max_lifetime = self.max_lifetime;
+        ended.retain(|_, at| at.elapsed() <= max_lifetime);
 
         expired_count
     }
@@ -2754,9 +2847,13 @@ impl LlmApiProxy {
         let config = Arc::new(RwLock::new(config));
         let router = Arc::new(DynamicRouter::new(config.clone()).await?);
         let metrics = Arc::new(MetricsCollector::new().await?);
-        let session_manager = Arc::new(SessionManager::with_idle_timeout(Duration::from_secs(
-            config.read().await.server.session_idle_timeout_seconds,
-        )));
+        let session_manager = {
+            let server = &config.read().await.server;
+            Arc::new(SessionManager::with_limits(
+                Duration::from_secs(server.session_idle_timeout_seconds),
+                Duration::from_secs(server.session_max_lifetime_seconds),
+            ))
+        };
 
         let scenario_player = if config.read().await.scenario.enabled {
             Some(Arc::new(RwLock::new(
@@ -3509,6 +3606,11 @@ impl LlmApiProxy {
         wait_timing: &mut RequestWaitTiming,
         record: &mut crate::request_log::RequestRecord,
     ) -> Result<ProxyResponse> {
+        // A request routed by an ended or expired session's key goes nowhere:
+        // not to a local backend, not to a provider with the proxy's key.
+        self.refuse_ended_session(Self::extract_api_key_from_headers(&request.headers).as_deref())
+            .await?;
+
         // Try local backends first (if configured). `fell_through_model` is set
         // when a local backend serves the model but none could take the
         // request, so it goes to a cloud provider.
@@ -3557,12 +3659,9 @@ impl LlmApiProxy {
         }
 
         // Check if this request has a session-based configuration
+        // Looked up again: the session may have ended since the check above.
         let api_key = self.extract_api_key_from_request(request)?;
-        let session_config = if let Some(api_key) = &api_key {
-            self.get_session_config(api_key).await
-        } else {
-            None
-        };
+        let session_config = self.refuse_ended_session(api_key.as_deref()).await?;
 
         let mut provider = if let Some(session_config) = &session_config {
             // Use session-specific routing
@@ -5603,11 +5702,7 @@ impl LlmApiProxy {
 
         let api_key = Self::extract_api_key_from_headers(headers);
 
-        let session_config = if let Some(ref key) = api_key {
-            self.get_session_config(key).await
-        } else {
-            None
-        };
+        let session_config = self.refuse_ended_session(api_key.as_deref()).await?;
 
         let config = self.config.read().await;
 
@@ -5735,12 +5830,35 @@ impl LlmApiProxy {
         self.session_manager.session_count().await
     }
 
+    /// The longest a prepared session lives (`--session-max-lifetime`).
+    pub fn session_max_lifetime(&self) -> Duration {
+        self.session_manager.max_lifetime()
+    }
+
+    /// Refuse a request routed by the key of a session that has ended or
+    /// expired, so it is never served with the proxy's own configuration.
+    async fn refuse_ended_session(&self, api_key: Option<&str>) -> Result<Option<SessionConfig>> {
+        let Some(api_key) = api_key else {
+            return Ok(None);
+        };
+        match self.session_manager.lookup(api_key).await {
+            SessionLookup::Live(config) => Ok(Some(*config)),
+            SessionLookup::Unknown => Ok(None),
+            SessionLookup::Ended => Err(Error::Authentication {
+                message: "the session this request names has ended or expired; prepare a new \
+                          session"
+                    .to_string(),
+            }),
+        }
+    }
+
     /// Start removing prepared sessions once they are idle past the idle
-    /// timeout, sweeping every half timeout (at least every 100 ms, at most
-    /// hourly), for as long as this proxy lives.
+    /// timeout or older than the maximum lifetime, sweeping every half of the
+    /// shorter of the two (at least every 100 ms, at most hourly), for as
+    /// long as this proxy lives.
     pub fn spawn_session_reaper(&self) -> tokio::task::JoinHandle<()> {
-        let every = (self.session_manager.idle_timeout() / 2)
-            .clamp(Duration::from_millis(100), Duration::from_secs(60 * 60));
+        let shorter = self.session_manager.idle_timeout().min(self.session_manager.max_lifetime());
+        let every = (shorter / 2).clamp(Duration::from_millis(100), Duration::from_secs(60 * 60));
         self.session_manager.spawn_reaper(every)
     }
 
@@ -7183,6 +7301,86 @@ mod tests {
             manager.config_cache.read().await.is_empty(),
             "the last session's end releases the shared configuration"
         );
+    }
+
+    /// Preparing, looking up, ending and reaping sessions concurrently
+    /// always completes: every path takes the session manager's locks in one
+    /// order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prepare_lookup_end_and_reap_never_deadlock() {
+        let manager = Arc::new(SessionManager::new());
+        let mut workers = Vec::new();
+        for worker in 0..8 {
+            let manager = manager.clone();
+            workers.push(tokio::spawn(async move {
+                for round in 0..300_u32 {
+                    let key = format!("stress-session-{worker}-{}", round % 4);
+                    manager
+                        .prepare_session(
+                            key.clone(),
+                            vec![idle_test_provider()],
+                            vec![],
+                            "anthropic".to_string(),
+                        )
+                        .await
+                        .expect("prepare");
+                    let _ = manager.get_session_config(&key).await;
+                    if round % 3 == 0 {
+                        manager.end_session(&key).await.expect("end");
+                    }
+                    if round % 5 == 0 {
+                        let _ = manager.cleanup_expired_sessions().await;
+                    }
+                }
+            }));
+        }
+        let finished =
+            tokio::time::timeout(Duration::from_secs(60), futures::future::join_all(workers)).await;
+        assert!(finished.is_ok(), "concurrent session operations deadlocked");
+        for result in finished.expect("finished") {
+            result.expect("a worker panicked");
+        }
+    }
+
+    /// A session in constant use still ends at its maximum lifetime, and an
+    /// ended or expired key is told apart from one that never named a
+    /// session, until it is prepared again.
+    #[tokio::test]
+    async fn a_busy_session_ends_at_its_maximum_lifetime_and_its_key_stays_ended() {
+        let manager =
+            SessionManager::with_limits(Duration::from_secs(60), Duration::from_millis(200));
+        let prepare = |key: &'static str| {
+            manager.prepare_session(
+                key.to_string(),
+                vec![idle_test_provider()],
+                vec![],
+                "anthropic".to_string(),
+            )
+        };
+        prepare("lifetime-session-key").await.expect("prepare");
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = manager.get_session_config("lifetime-session-key").await;
+        }
+        assert!(matches!(
+            manager.lookup("lifetime-session-key").await,
+            SessionLookup::Ended
+        ));
+        assert!(matches!(
+            manager.lookup("never-a-session-key").await,
+            SessionLookup::Unknown
+        ));
+        prepare("ended-session-key").await.expect("prepare");
+        manager.end_session("ended-session-key").await.expect("end");
+        assert!(matches!(
+            manager.lookup("ended-session-key").await,
+            SessionLookup::Ended
+        ));
+        prepare("ended-session-key").await.expect("prepare again");
+        assert!(matches!(
+            manager.lookup("ended-session-key").await,
+            SessionLookup::Live(_)
+        ));
     }
 
     /// The reaper removes an idle session nobody looks up again.
