@@ -98,6 +98,12 @@ note: AH branches already provide isolation, so AH passes
 subcommands `create-chat` (returns a chat id), `ls`, `resume`,
 `login`/`logout`/`status`, `mcp`, `about`.
 
+Agent Harbor never adds `--approve-mcps` itself. A person who wants it passes
+it after `--`; like every argument there, it reaches the Cursor CLI unchanged.
+A launch's MCP servers are not only those of its session: the Cursor CLI also
+reads the project's `.cursor/mcp.json` and the servers already in the
+`~/.cursor/mcp.json` of the home it runs with.
+
 Backend: requests go to Cursor's proprietary backend
 `https://api2.cursor.sh` (hardcoded in the bundled JS; a
 `api2direct.cursor.sh` rewrite exists for the cloud surface). **No
