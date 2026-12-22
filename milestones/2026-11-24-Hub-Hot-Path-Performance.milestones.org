@@ -449,7 +449,7 @@
     - [ ] The roster: the map of =ActiveSession= topics (sharded, no registry-wide lock), entered on a session's first event or registration and left a bounded time after it ends; =GET /sessions?status=running= and the sidebar's first page answered from it, O(N), with no database query.
     - [X] History pages: keyset pagination on =(started_at, id)= with a bounded page; the =sessions= cache bounded to the roster, entries =Arc=-shared, no clone of the map and no write lock on a read path (L4). Landed in f599f074448a (2026-11-27): keyset pages, the cache bounded to the sessions not ended plus 256 ended ones, and a list that copies only its rows' entries and never writes the cache.
     - [ ] Per-row data stored when it changes, not read per request: cost (L1), reported outcome (L5).
-    - [ ] Inbox: the waiting set held in memory and updated from wait-state changes; =GET /inbox= O(waiting items) with no O(H) query; drift repair and =progress()= off the request path; an inbox SSE stream; claims check the one item (L6, L7). FM25's constraints hold (claims keyed by item id with =expiresAt= leases, the origin's wait-start, the new optional item fields); the stream's shape is sent to mgr-substrate@fm-mgr so the evaluation scheduler drops its 15 s poll.
+    - [ ] Inbox (carried out by HHP-M12 since 2026-12-22): the waiting set held in memory and updated from wait-state changes; =GET /inbox= O(waiting items) with no O(H) query; drift repair and =progress()= off the request path; an inbox SSE stream; claims check the one item (L6, L7). FM25's constraints hold (claims keyed by item id with =expiresAt= leases, the origin's wait-start, the new optional item fields); the stream's shape is sent to mgr-substrate@fm-mgr so the evaluation scheduler drops its 15 s poll.
     - [ ] Lifecycle feed: executor and team resolved once at publish into =LifecycleRecord=; the journal epoch and cursor persisted, so a hub restart does not resync every daemon (L9).
     - [ ] WebUI and TUI: the sidebar, =SessionContext= and the inbox follow the lifecycle and inbox streams, and poll only as a fallback at ≥ 60 s.
     - [ ] Account limits, the hub side of ah-redundancy-audit R4 (=specs/Auto-Daemonization.md= § R4; its RA-M3 moves the wrappers onto the daemon's relay, one upstream per host). Production on 2026-11-25 (11:03–12:51 UTC): =GET /account-limits= at 597/min, the hub's busiest route, plus =sync/windows= at 279/min and =observations:batch= at 104/min. Two changes:
@@ -920,3 +920,88 @@
       status: pending
       vacuity_guard: At least one upgraded daemon resyncs in the window.
       negative_control: Pages from daemons not yet upgraded still log =window= or =prefix=.
+
+** HHP-M12: GET /inbox costs what it returns, on the hub and on a daemon, and every request names its client
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :prior_milestones: HHP-M3's inbox deliverable (L6, L7), handed over to this milestone on 2026-12-22: HHP-M3 never started, and its inbox part is carried out here; HHP-M1's request timing (=ah_hub_perf= slow-request and blocked-worker lines)
+   :complexity: large
+   :END:
+
+   Requirement: [[file:../specs/REST-Service/API.md::##### HPA-AREQ2: Measurable targets for the hot paths][HPA-AREQ2]] (approved 2026-11-24): =GET /inbox= p50 ≤ 10 ms and p99 ≤ 50 ms, and no Tokio worker busy ≥ 100 ms. Per HPA-AREQ1 the cost does not grow with history; a request costs what it returns. No new requirement.
+
+   Why now. On 2026-12-22 a fleet daemon (0.6.25) with a 746 MB local database answered =GET /api/v1/inbox= in 6.5 to 13.8 s (mean 9.1 s, 20 pool acquisitions each). One client re-read it about every 40 s. Each answer held a worker 200 to 260 ms. Together with the reconciler pass (1.1 to 2.3 s every 15 s) and inbox upkeep (1 to 2 s), the daemon read 300 to 560 MB/s from disk, and the host's other work starved. A daemon of the same build with a 207 MB database read 15 MB/s and logged no slow inbox. The write-ahead log checkpointed normally (shared-memory header: =nBackfill= tracks =mxFrame=). The client could not be named: its request rides a long-lived connection, and the audit line carries =client_ip=unknown= only. Nothing between 0.6.25 and the 0.6.28 pin changes the inbox read path or the reconciler's reads.
+
+   The path today (=agents= 73c4d10d1c):
+   - =handlers/inbox.rs= =get_inbox= → =read_caller_inbox= → =inbox::caller_inbox_for= (=inbox.rs:1799=) → =waiting_sessions_from_rows=.
+   - That runs =status_drift= over every wait-state row joined to the sessions, with writes on drift; =waiting(pool, None)=; =progress()= over a =UNION=; =listable_session_ids(None, None)=; per-item spend reads; and the connected servers' inboxes (L6 of the audit above).
+   - =item_is_waiting= rebuilds the whole inbox for one claim (L7).
+
+*** Deliverables
+    Each red-first step lands as its own signed, hooked commit, marked expected-red in its message and followed by the commit that turns it green, in one landed range.
+    - [ ] Spec check, done before any code. HPA-AREQ1/2 settle the cost model (the cost of what is returned, independent of history). Two points are not settled, and go to the operator as a note:
+      1. whether HPA-AREQ2's =GET /inbox= target binds a daemon's own REST server, or the hub's only;
+      2. whether the fan-out to connected servers' inboxes (Inbox-Prioritization.md § "A fleet's inbox through the local daemon") counts inside the 50 ms, or is answered from the servers' streams.
+      The tests below hold the local part to the target in either case.
+    - [ ] 1. The audit line names its client. =ah_audit= =auth_success= (=middleware/tenant.rs:283,383,823=) carries =conn_id= (a per-connection counter) on every transport. On a Unix-socket request it also carries =peer_pid= and =peer_uid= from =SO_PEERCRED= (=LOCAL_PEERCRED= on macOS), read once when the connection is accepted. The =ah_hub_perf= slow-request line carries the same =conn_id=. No command line, environment or path of the peer is read.
+    - [ ] 2. A harness test seeds N sessions (100, 1,000, 5,000) with production-shaped events and 5 waiting items. It measures =GET /api/v1/inbox= on a real server over real SQLite: p99 over 50 requests, and SQLite pages read per request (=SQLITE_DBSTATUS_CACHE_MISS= plus =CACHE_HIT= on the pool's raw handles, summed over the request). Expected red today.
+    - [ ] 3. The inbox answered from a waiting set held in memory. The set is updated from wait-state changes and session ends, and rebuilt once at startup. =GET /inbox= is O(waiting items) with no query over =sessions= or =recording_summaries=. Drift repair and =progress()= run off the request path. A claim checks the one item (L7). =nextChangeAt= and the item order are unchanged (Inbox-Prioritization.md § Order). FM25's constraints hold (HHP-M3: claims keyed by item id with =expiresAt= leases, the origin's wait-start, the optional item fields). Turns step 2 green.
+    - [ ] 4. The connected servers' part, per the operator's answer to point 2:
+      - either it is read from each server's inbox stream (=GET /api/v1/inbox/events=) into the same in-memory set;
+      - or it is fetched concurrently with a per-server deadline, with =degraded= naming a server that misses it.
+      Either way, no GET waits on a server longer than the deadline.
+    - [ ] 5. A test of the reconciler's reads per tick against N, then a bound on them. Expected red first. The fix reads only the agents and leases the pass acts on, by index.
+    - [ ] 6. Measured with the harness (=bench/hub-hot-paths/=) before and after, the two tables in the commit message. A read-only check follows the first deploy to a daemon with a large database: its slow-inbox lines and its disk-read rate over one hour.
+
+*** Verification
+    Each =falsifying_mutation= is a revert check pinned before its run, with 3 parts: "1 test run: 0 passed, 1 failed", the named test FAILs, and the quoted message appears.
+    - test_name: an_audit_line_names_the_connection_and_its_peer
+      file: crates/ah-rest-server/tests/audit_client_identity.rs
+      description: Two requests on one keep-alive Unix-socket connection and one on a second connection log =auth_success= lines whose =conn_id= is equal for the first two and different for the third. Each Unix-socket line carries =peer_pid= equal to the test process's pid and =peer_uid= equal to its uid. The =slow request= line of a deliberately slow route carries the same =conn_id= as its =auth_success= line.
+      status: pending
+      vacuity_guard: The test asserts that the three requests were sent on exactly two connections (the client's connection count), so equal ids are not a constant.
+      negative_control: A TCP request's line carries =conn_id= and no =peer_pid=.
+      falsifying_mutation: =conn_id= is not recorded on the connection ("auth_success without conn_id").
+    - test_name: inbox_cost_does_not_grow_with_sessions
+      file: crates/ah-rest-server/tests/inbox_scaling.rs
+      description: With 5 waiting items among N = 100, 1,000 and 5,000 sessions, =GET /api/v1/inbox= returns the same 5 items at every N. Its p99 over 50 requests is ≤ 50 ms at N = 5,000 (in a release build, on the host the run names). Pages read per request at N = 5,000 are ≤ 1.5× those at N = 100, and the p99 ratio is ≤ 2×.
+      status: pending
+      vacuity_guard: At each N the test first lists the sessions and asserts N are stored and 5 are waiting. The page counter is shown to count: a full =SELECT count(*)= over =sessions= at N = 5,000 reads more pages than at N = 100.
+      negative_control: With 0 waiting items the response is empty and its pages read are flat in N too.
+      falsifying_mutation: =GET /inbox= computes the inbox by =waiting_sessions_from_rows= again, as on agents ("inbox pages read grew <k>x from N=100 to N=5000", with the measured ratio).
+    - test_name: a_claim_checks_one_item
+      file: crates/ah-rest-server/src/inbox_claims_tests.rs
+      description: A claim of one waiting item among 5,000 sessions reads ≤ 20 pages and does not call =caller_inbox_for=.
+      status: pending
+      vacuity_guard: The claim succeeds and the item shows as claimed in the next =GET /inbox=.
+      negative_control: A claim of an item that is not waiting is refused as before.
+      falsifying_mutation: =item_is_waiting= rebuilds the inbox, as on agents ("claim read the whole inbox").
+    - test_name: the_waiting_set_follows_wait_state_changes
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: An item parks, is refined, is answered and its session ends. After each change =GET /inbox= equals the inbox computed from the database by the old path (kept as a test oracle), including order, =position= and =nextChangeAt=.
+      status: pending
+      vacuity_guard: The oracle and the served inbox are shown to differ when the set misses an update (a test-only hook drops one).
+      negative_control: A restart rebuilds the set, and the first =GET /inbox= after it equals the oracle.
+      falsifying_mutation: The set ignores session ends ("an ended session's item still listed").
+    - test_name: a_slow_connected_server_does_not_hold_the_inbox
+      file: crates/ah-rest-server/tests/inbox_fleet_fanout.rs
+      description: A stand-in connected server answers its inbox after 5 s. The daemon's =GET /api/v1/inbox= answers within the per-server deadline plus 50 ms, with that server in =degraded=, and its local items present.
+      status: pending
+      vacuity_guard: The stand-in's request log shows the daemon asked it.
+      negative_control: A stand-in that answers at once has its items merged, and =degraded= is empty.
+      falsifying_mutation: The fan-out awaits each server with no deadline ("inbox waited 5.0 s on a connected server").
+    - test_name: reconciler_reads_do_not_grow_with_sessions
+      file: crates/ah-cli/tests/reconciler_scaling.rs
+      description: With 10 live agents among N = 100 and 5,000 recorded sessions, one reconcile pass reads ≤ 1.5× the pages at N = 5,000 than at N = 100 and reaps, renews and stops the same agents.
+      status: pending
+      vacuity_guard: The pass's =reconcile pass complete= line reports the 10 agents at both N.
+      negative_control: With 0 live agents the pass reads a constant number of pages.
+      falsifying_mutation: The pass reads every session row, as on agents ("reconcile pass pages grew <k>x").
+    - harness: inbox p50/p99 and the daemon's bytes read per second at the reference workload, before and after, ABBA.
+    - test_name: production_daemon_inbox_after_deploy
+      file: (read-only check on the first upgraded daemon with a large database, scripted; no code)
+      description: Over one hour after the deploy, the daemon logs no =slow request= line for =/api/v1/inbox=, no =blocked worker= line for it, and its =read_bytes= rate is ≤ 10% of the rate before.
+      status: pending
+      vacuity_guard: At least 50 =GET /api/v1/inbox= requests in the hour (=auth_success= lines).
+      negative_control: A daemon not yet upgraded still logs slow inbox lines in the same hour.
