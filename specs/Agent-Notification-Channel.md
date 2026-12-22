@@ -1371,14 +1371,14 @@ it to the session's own queue, the one its `stall.concluded` lines go to, from t
 same transitions it records as the `command_returned` session event, so the line
 and the inbox item's closing come from one source.
 
-`distillation.verdict` (2026-12-21). _Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._
+`distillation.verdict` (2026-12-21). _Manager decision 2026-12-21, open to the operator's veto._
 A Manager's distillation session (FM-AREQ28) reports the spec, AREQ,
 behavior-file and host-memory edits it made or staged for one operator turn. The
 Manager is waiting on that result, and the operator wants it soon: "the sooner the
 verdict arrives the better because ideally it will change the course of the manager
 on time instead of forcing it to correct a mistake. The delivery channel is the
 standard one we use for agent notifications (`ah agent notifications` and friends)."
-So it is published as soon as the distillation finishes, and reaches a session in
+_Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._ So it is published as soon as the distillation finishes, and reaches a session in
 the middle of a turn like any event on an active channel (ANC-AREQ7).
 
 _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and what it carries:

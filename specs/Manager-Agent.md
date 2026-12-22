@@ -3221,7 +3221,7 @@ asked to perform many other tasks as well." _Until 2026-12-20 the default was
      conversation. Like any message on the channel it may reach that session in the
      middle of a turn
      ([Agent-Notification-Channel.md → ANC-AREQ7](Agent-Notification-Channel.md#anc-areq7-a-message-to-an-agent-travels-on-its-notification-channel-ah-agent-notifications-statusapproved)).
-     The server, not the distillation session, publishes it: only the server knows
+     _Manager decision 2026-12-21, open to the operator's veto._ The server, not the distillation session, publishes it: only the server knows
      which session serves the conversation now. The operator (2026-12-21, answering
      q-20261220T232342-cf7e44): "Actually, the sooner the verdict arrives the better because ideally it will change the course of the manager on time instead of forcing it to correct a mistake. The delivery channel is the standard one we use for agent notifications (`ah agent notifications` and friends)."
      - **The event.** _Manager decision 2026-12-21, open to the operator's veto._ The verdict travels as the class 3 kind

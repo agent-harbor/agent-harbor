@@ -411,7 +411,7 @@ executive-summary publish` after `ah agent executive-summary check`
      becomes a notification to the Manager session serving the conversation. _Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._
      The server, not the session, publishes it as soon as the distillation finishes, on
      the agent notification channel (`ah agent notifications`, kind `distillation.verdict`),
-     where it may arrive mid-turn. With no live serving session, it becomes the first
+     where it may arrive mid-turn. _Manager decision 2026-12-21, open to the operator's veto._ With no live serving session, it becomes the first
      notification of the next session that serves the conversation, not part of its kick-off
      ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
      _Until 2026-12-20 it recorded a short Manager Journal entry citing the file path and
