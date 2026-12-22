@@ -26,8 +26,21 @@ import shutil
 import sys
 import tempfile
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agents_branch_ci_contract as contract  # noqa: E402
+
+
+class RemoveOnKey(str):
+    """A mutation's `old` that removes a whole `on:` trigger: the key at two
+    spaces of indentation, the comment lines directly above it, and every line
+    nested under it, however its inputs grow."""
+
+
+class HarnessError(SystemExit):
+    """The harness, not the contract, failed: a mutation no longer applies to
+    the file, or left it unparsable, so it proves nothing."""
 
 
 ROOT = contract.DEFAULT_ROOT
@@ -44,6 +57,7 @@ CI_BADGE = ".github/workflows/ci-badge.yml"
 EDITOR_MIRRORS = ".github/workflows/editor-plugin-mirrors.yml"
 BACKSTORE = ".github/workflows/backstore-macos.yml"
 RELEASE = ".github/workflows/release.yml"
+HUB_HOT_PATHS = ".github/workflows/hub-hot-paths.yml"
 
 # Everything the contract reads, relative to the repository root: the policy
 # check reads every workflow.
@@ -141,10 +155,11 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         CI_PR_TRIGGER,
         "  pull_request:\n    branches:\n      - dev\n    paths-ignore:\n      - 'docs/**'\n\n  # Run the pipeline",
     ),
-    "ci-not-dispatchable-by-hand": (
-        CI,
-        "  # Enable option to manually run the action:\n  workflow_dispatch:\n",
-        "",
+    "ci-not-dispatchable-by-hand": (CI, RemoveOnKey("workflow_dispatch"), ""),
+    "hub-perf-gate-on-push-to-agents": (
+        HUB_HOT_PATHS,
+        "on:\n  pull_request:\n",
+        "on:\n  push:\n    branches: [agents]\n  pull_request:\n",
     ),
     "durable-ha-leaves-the-merge-queue": (
         DURABLE_HA,
@@ -325,13 +340,44 @@ def copy_fixture(root: Path, into: Path) -> None:
         shutil.copy2(source, target)
 
 
+def remove_on_key(text: str, key: str) -> str | None:
+    lines = text.splitlines(keepends=True)
+    starts = [index for index, line in enumerate(lines) if line.rstrip("\n") == f"  {key}:"]
+    if len(starts) != 1:
+        return None
+    start = end = starts[0]
+    while start > 0 and lines[start - 1].startswith("  #"):
+        start -= 1
+    end += 1
+    while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip(" ")) > 2):
+        end += 1
+    return "".join(lines[:start] + lines[end:])
+
+
 def mutate(tree: Path, name: str) -> None:
     relative, old, new = MUTATIONS[name]
     path = tree / relative
     text = path.read_text(encoding="utf-8")
-    if text.count(old) != 1:
-        raise RuntimeError(f"{name}: mutation fixture expected one occurrence of {old!r} in {relative}, found {text.count(old)}")
-    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    if isinstance(old, RemoveOnKey):
+        mutated = remove_on_key(text, old)
+        if mutated is None:
+            raise HarnessError(f"harness error: mutation {name!r}: no single `on:` key {old!r} in {relative}")
+    elif text.count(old) != 1:
+        raise HarnessError(
+            f"harness error: mutation {name!r}: expected one occurrence of {old!r} in {relative}, found {text.count(old)}"
+        )
+    else:
+        mutated = text.replace(old, new, 1)
+    if relative.endswith((".yml", ".yaml")):
+        try:
+            yaml.load(mutated, Loader=yaml.BaseLoader)
+        except yaml.YAMLError as error:
+            first = str(error).splitlines()[0]
+            raise HarnessError(
+                f"harness error: mutation {name!r} leaves {relative} unparsable YAML ({first}); "
+                "it must change what the workflow means, not break its syntax"
+            ) from error
+    path.write_text(mutated, encoding="utf-8")
 
 
 def main(argv: list[str]) -> None:

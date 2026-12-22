@@ -10,12 +10,19 @@
 # Report-only until HPA-AREQ3 is approved: a regression shows as a REGRESSION
 # line, the step summary and the artifact, but never fails the build. Setting
 # the repository variable HUB_PERF_GATE to `enforce` makes it blocking.
+#
+# No push trigger: no CI runs on `agents` (metacraft-dev-guidelines
+# policies/branching-policy.md, "`agents` Has No CI: Local Gates Only";
+# pinned by tests/agents_branch_ci_contract.py). Pull requests into `dev` and
+# merge groups run the gate on a fresh ephemeral guest, which no later job
+# shares; the timed comparison against a host's stored baseline runs on the
+# bare-metal hosts by hand (workflow_dispatch).
 
 name: Hub hot paths
 
 on:
-  push:
-    branches: [agents]
+  pull_request:
+    branches: [dev]
     paths:
       - 'crates/ah-rest-server/**'
       - 'crates/ah-local-db/**'
@@ -26,6 +33,7 @@ on:
       - 'bench/hub-hot-paths/**'
       - 'Cargo.lock'
       - '.github/workflows/hub-hot-paths.yml'
+  merge_group:
   workflow_dispatch:
     inputs:
       update_baseline:
@@ -35,16 +43,22 @@ on:
         default: false
 
 concurrency:
-  # One run per runner at a time: the timings must not share the host.
-  group: hub-hot-paths
+  # One timed run per host at a time: the timings must not share the host.
+  # Pull request and merge-group runs each get their own group.
+  group: hub-hot-paths-${{ github.event_name == 'workflow_dispatch' && 'bare-metal' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   hub-hot-paths:
     name: Hub hot-path regression gate
-    # `bare-metal` and `x86-64-v3`: timing-sensitive, and the same hosts every
-    # time, since each keeps its own baseline.
-    runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]
+    # Pull requests from forks run nothing here.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # By hand: `bare-metal` and `x86-64-v3`, timing-sensitive and the same
+    # hosts every time, since each keeps its own baseline. Pull requests and
+    # merge groups: `ephemeral`, a fresh guest destroyed after the job, so the
+    # job's credentials and the code it runs reach no persistent host (secret
+    # isolation, ci-workflow-standards.md "Runner labels").
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["self-hosted","linux","x64","x86-64-v3","bare-metal"]') || fromJSON('["self-hosted","linux","x64","ephemeral"]') }}
     # The release build alone took over 72 min on a busy gpu-server-002
     # (run 45824245300 was cancelled by the old 75 min limit while building).
     # The measurement itself has its own limit below.

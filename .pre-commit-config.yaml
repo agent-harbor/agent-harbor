@@ -646,6 +646,20 @@ repos:
         files: ^(?:\.github/workflows/release\.yml|tests/release_linux_arm64_skip_contract\.py)$
         pass_filenames: false
 
+      - id: verify-agents-branch-ci-contract
+        name: verify no CI runs on agents (agents-branch CI contract)
+        # No workflow may run on pushes to `agents` or `agents-to-dev-*`, nor
+        # on pull requests into `agents` (branching-policy.md, "`agents` Has
+        # No CI: Local Gates Only"). CI never runs on `agents`, so this local
+        # gate is what holds the rule there: any change under .github/, or to
+        # a file the contract or its mutation harness reads, runs the contract
+        # and the harness before the commit and again before the push.
+        entry: just test-agents-branch-ci-contract
+        language: system
+        files: ^(?:\.github/|tests/agents[-_]branch[-_]ci[-_]contract|Justfile$|scripts/in-delegated-cgroup\.sh$|scripts/check-sandbox-isolation-prereqs\.sh$|docs/Sandbox-Isolation-Testing\.md$|crates/ah-cli/tests/[^/]+\.rs$|\.pre-commit-config\.yaml$)
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
