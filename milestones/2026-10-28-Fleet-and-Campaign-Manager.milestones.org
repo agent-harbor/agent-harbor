@@ -4496,13 +4496,14 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - test_name: a_turn_after_the_stickiness_window_lands_in_a_new_fork
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: Slice 2a. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. The first decision is on the fused stream before the session's reply. The client's fused stream stays one continuous conversation, and only its lineage frames differ.
-      status: pending
+      status: passing
+      falsifying_mutation: decide in manager_turn_router.rs ignoring the journal (Keep for any live, free session inside its window), 2026-12-20. Red, the negative control's turn 7 kept in the old session instead of a fresh fork.
       allowed_mocks: the scripted session host (ScriptedForks) behind the server's ManagerSessionHost seam, and its manual clock
       negative_control: a turn inside the window after the journal moved on also gets a fresh fork, seeded from the latest journal
     - test_name: manager_turn_router::tests
       file: crates/ah-rest-server/src/manager_turn_router.rs
       description: Slice 2a. decide keeps the session inside the window and not at its edge, and gives a fresh fork with its reason for a moved or unread journal, a busy session and no session. needs_journal asks for the journal only when it decides.
-      status: pending
+      status: passing
       allowed_mocks: none (pure functions)
     - test_name: every_operator_turn_starts_one_distillation_session
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
