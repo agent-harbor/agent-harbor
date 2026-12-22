@@ -471,15 +471,34 @@ a provider nor a backend:
   refused. Tokens are compared by SHA-256 digest in constant time and never
   logged.
 - **Prepared session key.** A key that names a session an authenticated
-  client prepared through `/prepare-session` (and has not ended) authenticates
-  that session's requests, so an agent configured with only its session key
-  keeps working. It is not a client token: `/prepare-session` and
-  `/end-session` need a client token, and an unknown or ended key is refused
-  rather than served with the proxy's provider key.
+  client prepared through `/prepare-session` (and has not ended or expired)
+  authenticates that session's requests, so an agent configured with only its
+  session key keeps working. It is not a client token: `/prepare-session` and
+  `/end-session` need a client token, and an unknown, ended or expired key is
+  refused rather than served with the proxy's provider key.
 
-The header that carried the client token is removed before the request is
-routed, and `Proxy-Authorization` is never forwarded: the client token
-reaches no provider and no backend. A prepared session key is kept, as before.
+Because a session key is then a credential, `/prepare-session` under a token
+mode refuses a key estimated below 128 bits `400` `session_key_too_weak`:
+the estimate is its length times the bits of the alphabet its characters
+come from (lowercase, uppercase, digits, other), and zero for a key of fewer
+than 10 distinct characters. It refuses short, small-alphabet and repetitive
+keys; it cannot prove randomness, so a key must come from a secure random
+source (the launcher's `sk-session-<32 hex digits>` does). A Responses
+WebSocket (`GET /v1/responses`) opened with a session's key belongs to that
+session: each turn re-checks it, and once the session has ended or expired
+the turn is refused with an `error` frame of code `session_ended` and the
+connection closes, never falling back to the proxy's provider key.
+
+A prepared session expires once unused for `--session-idle-timeout <SECONDS>`
+(default three days), each session by its own idle clock: its next lookup
+finds nothing, and a sweep every half timeout (at most hourly) removes it
+even when nobody asks for it again (INFO `llm_proxy_sessions_expired`).
+
+Every header value carrying a client token the request presented is removed
+before the request is routed, in whatever header and however many times it
+appears, and `Proxy-Authorization` is never forwarded: the client token
+reaches no provider and no backend. Other values, a prepared session key
+included, are kept.
 A refusal is `401` with `WWW-Authenticate: Bearer realm="agent-harbor-llm-proxy"`
 and the JSON code `client_auth_required` (no credential) or
 `client_token_invalid` (anything else). An admin token presented on a client
@@ -1217,13 +1236,20 @@ separate network namespaces, decision Q16):
   client route refuses a missing, unknown or malformed credential `401` with
   the client realm's challenge and nothing reaches the backend; a valid token
   in `Authorization`, `Proxy-Authorization` or `x-api-key` is served and the
-  backend sees neither the token nor `Proxy-Authorization`; a group-readable
+  backend sees neither the token, nor any copy of it in another header, nor
+  `Proxy-Authorization`; `/prepare-session` refuses weak session keys
+  `400`; a session idle past `--session-idle-timeout` is removed unasked and
+  its key refused, while one in use beside it stays; a group-readable
   token file is a start failure; a prepared session key authenticates only a
   session an authenticated client prepared and has not ended; `--host 0.0.0.0`
   and `--host ::` without `--client-auth` refuse to start, and so do
   `0.0.0.0`, `::`, a LAN address and an IPv4-mapped address with
   `--client-auth none`, which serves local callers on `127.0.0.1`; a loopback
-  proxy without the flag serves local callers as before. Unit tests cover the
+  proxy without the flag serves local callers as before. A Responses
+  WebSocket opened with a session's key has its next turn refused
+  `session_ended` once the session ends, with nothing sent upstream
+  (`responses_ws_turns_stop_when_their_session_ends` in
+  `crates/llm-api-proxy/src/main.rs`). Unit tests cover the
   mode parsing, the credential decision and the listener check
   (`crates/llm-api-proxy/src/client_auth.rs`).
 - **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,

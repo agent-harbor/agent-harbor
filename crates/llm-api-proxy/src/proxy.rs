@@ -1548,6 +1548,9 @@ pub struct SessionInfo {
     pub session_id: String,
     pub api_key: String,
     pub config_hash: u64, // Hash of the routing config for deduplication
+    /// When this session was last looked up: its own idle clock, apart from
+    /// any other session sharing its routing configuration.
+    pub last_used: Instant,
 }
 
 /// Session manager for dynamic routing configurations
@@ -1557,16 +1560,68 @@ pub struct SessionManager {
     sessions: RwLock<HashMap<String, SessionInfo>>,
     /// Map from config hash to (config, reference count)
     config_cache: RwLock<HashMap<u64, (SessionConfig, AtomicU32)>>,
-    /// Session expiration timeout (3 days)
+    /// How long a session may stay unused before it expires.
     session_timeout: Duration,
 }
 
 impl SessionManager {
+    /// A manager whose sessions expire after the default idle timeout
+    /// ([`crate::config::DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS`]).
     pub fn new() -> Self {
+        Self::with_idle_timeout(Duration::from_secs(
+            crate::config::DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS,
+        ))
+    }
+
+    /// A manager whose sessions expire once unused for `idle_timeout`.
+    pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             config_cache: RwLock::new(HashMap::new()),
-            session_timeout: Duration::from_secs(3 * 24 * 60 * 60), // 3 days
+            session_timeout: idle_timeout,
+        }
+    }
+
+    /// How long a session may stay unused before it expires.
+    pub fn idle_timeout(&self) -> Duration {
+        self.session_timeout
+    }
+
+    /// Remove sessions unused for longer than the idle timeout every
+    /// `every`, until the manager is dropped, so a session nobody looks up
+    /// again does not stay held. Logs `llm_proxy_sessions_expired` for each
+    /// sweep that removed any.
+    pub fn spawn_reaper(self: &Arc<Self>, every: Duration) -> tokio::task::JoinHandle<()> {
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(manager) = manager.upgrade() else {
+                    return;
+                };
+                let expired = manager.cleanup_expired_sessions().await;
+                if expired > 0 {
+                    tracing::info!(
+                        event = "llm_proxy_sessions_expired",
+                        count = expired,
+                        "removed prepared sessions unused for longer than their idle timeout"
+                    );
+                }
+            }
+        })
+    }
+
+    /// Drop one session's reference to its routing configuration, and the
+    /// configuration with its last reference.
+    fn release_config(
+        config_cache: &mut HashMap<u64, (SessionConfig, AtomicU32)>,
+        config_hash: u64,
+    ) {
+        if let Some((_, ref_count)) = config_cache.get_mut(&config_hash) {
+            // `fetch_sub` returns the count before this release.
+            if ref_count.fetch_sub(1, Ordering::SeqCst) <= 1 {
+                config_cache.remove(&config_hash);
+            }
         }
     }
 
@@ -1704,6 +1759,7 @@ impl SessionManager {
             session_id: session_id.clone(),
             api_key: api_key.clone(),
             config_hash,
+            last_used: Instant::now(),
         };
 
         // Store session
@@ -1713,18 +1769,29 @@ impl SessionManager {
         Ok(session_id)
     }
 
-    /// Get session configuration for an API key
+    /// The routing configuration of the session `api_key` names, which
+    /// counts as a use of it. A session unused for longer than the idle
+    /// timeout has expired: it is removed here and named by nothing.
     pub async fn get_session_config(&self, api_key: &str) -> Option<SessionConfig> {
-        let sessions = self.sessions.read().await;
-        if let Some(session_info) = sessions.get(api_key) {
-            // Update last used time
-            let mut config_cache = self.config_cache.write().await;
-            if let Some((config, _)) = config_cache.get_mut(&session_info.config_hash) {
-                config.last_used = Instant::now();
-                return Some(config.clone());
-            }
+        let mut sessions = self.sessions.write().await;
+        let session_info = sessions.get_mut(api_key)?;
+        let mut config_cache = self.config_cache.write().await;
+        if session_info.last_used.elapsed() > self.session_timeout {
+            let config_hash = session_info.config_hash;
+            sessions.remove(api_key);
+            Self::release_config(&mut config_cache, config_hash);
+            tracing::info!(
+                event = "llm_proxy_sessions_expired",
+                count = 1,
+                "a prepared session unused for longer than its idle timeout expired"
+            );
+            return None;
         }
-        None
+        let now = Instant::now();
+        session_info.last_used = now;
+        let (config, _) = config_cache.get_mut(&session_info.config_hash)?;
+        config.last_used = now;
+        Some(config.clone())
     }
 
     pub async fn active_credential_account(
@@ -2144,15 +2211,8 @@ impl SessionManager {
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         let mut sessions = self.sessions.write().await;
         if let Some(session_info) = sessions.remove(api_key) {
-            // Decrease reference count
             let mut config_cache = self.config_cache.write().await;
-            if let Some((_, ref_count)) = config_cache.get_mut(&session_info.config_hash) {
-                let new_count = ref_count.fetch_sub(1, Ordering::SeqCst);
-                if new_count == 0 {
-                    // Remove config if no more references
-                    config_cache.remove(&session_info.config_hash);
-                }
-            }
+            Self::release_config(&mut config_cache, session_info.config_hash);
         }
         Ok(())
     }
@@ -2169,12 +2229,11 @@ impl SessionManager {
         let mut config_cache = self.config_cache.write().await;
         let mut expired_sessions = Vec::new();
 
-        // Find expired sessions
+        // Find expired sessions, each by its own idle clock: a session
+        // sharing its configuration with one in use still expires.
         for (api_key, session_info) in sessions.iter() {
-            if let Some((config, _)) = config_cache.get(&session_info.config_hash) {
-                if config.last_used.elapsed() > self.session_timeout {
-                    expired_sessions.push(api_key.clone());
-                }
+            if session_info.last_used.elapsed() > self.session_timeout {
+                expired_sessions.push(api_key.clone());
             }
         }
 
@@ -2182,13 +2241,7 @@ impl SessionManager {
         let expired_count = expired_sessions.len();
         for api_key in expired_sessions {
             if let Some(session_info) = sessions.remove(&api_key) {
-                // Decrease reference count
-                if let Some((_, ref_count)) = config_cache.get_mut(&session_info.config_hash) {
-                    let new_count = ref_count.fetch_sub(1, Ordering::SeqCst);
-                    if new_count == 0 {
-                        config_cache.remove(&session_info.config_hash);
-                    }
-                }
+                Self::release_config(&mut config_cache, session_info.config_hash);
             }
         }
 
@@ -2701,7 +2754,9 @@ impl LlmApiProxy {
         let config = Arc::new(RwLock::new(config));
         let router = Arc::new(DynamicRouter::new(config.clone()).await?);
         let metrics = Arc::new(MetricsCollector::new().await?);
-        let session_manager = Arc::new(SessionManager::new());
+        let session_manager = Arc::new(SessionManager::with_idle_timeout(Duration::from_secs(
+            config.read().await.server.session_idle_timeout_seconds,
+        )));
 
         let scenario_player = if config.read().await.scenario.enabled {
             Some(Arc::new(RwLock::new(
@@ -5680,6 +5735,15 @@ impl LlmApiProxy {
         self.session_manager.session_count().await
     }
 
+    /// Start removing prepared sessions once they are idle past the idle
+    /// timeout, sweeping every half timeout (at least every 100 ms, at most
+    /// hourly), for as long as this proxy lives.
+    pub fn spawn_session_reaper(&self) -> tokio::task::JoinHandle<()> {
+        let every = (self.session_manager.idle_timeout() / 2)
+            .clamp(Duration::from_millis(100), Duration::from_secs(60 * 60));
+        self.session_manager.spawn_reaper(every)
+    }
+
     /// The local inference backends, when `--backends` configured any.
     pub fn local_backends(&self) -> &[Arc<crate::backends::backend::Backend>] {
         self.backend_router
@@ -7072,6 +7136,80 @@ mod tests {
     // =========================================================================
     // M9 Verification: Credential Set Tests
     // =========================================================================
+
+    fn idle_test_provider() -> ProviderDefinition {
+        ProviderDefinition {
+            name: "anthropic".to_string(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                "Bearer invented-provider-credential".to_string(),
+            )]),
+            auth_mode: AuthMode::default(),
+            cloaking: false,
+            browser_backend: None,
+        }
+    }
+
+    /// A session unused past the idle timeout expires on its next lookup,
+    /// by its own idle clock: one in use beside it, sharing its routing
+    /// configuration, stays.
+    #[tokio::test]
+    async fn an_idle_session_expires_on_lookup_and_one_in_use_does_not() {
+        let manager = SessionManager::with_idle_timeout(Duration::from_millis(200));
+        for key in ["busy-session-key", "idle-session-key"] {
+            manager
+                .prepare_session(
+                    key.to_string(),
+                    vec![idle_test_provider()],
+                    vec![],
+                    "anthropic".to_string(),
+                )
+                .await
+                .expect("prepare");
+        }
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(manager.get_session_config("busy-session-key").await.is_some());
+        }
+        assert!(
+            manager.get_session_config("idle-session-key").await.is_none(),
+            "the idle session expired"
+        );
+        assert_eq!(manager.session_count().await, 1, "and was removed");
+        assert!(manager.get_session_config("busy-session-key").await.is_some());
+        manager.end_session("busy-session-key").await.expect("end");
+        assert!(
+            manager.config_cache.read().await.is_empty(),
+            "the last session's end releases the shared configuration"
+        );
+    }
+
+    /// The reaper removes an idle session nobody looks up again.
+    #[tokio::test]
+    async fn the_reaper_removes_idle_sessions_unasked() {
+        let manager = Arc::new(SessionManager::with_idle_timeout(Duration::from_millis(
+            100,
+        )));
+        manager
+            .prepare_session(
+                "reaped-session-key".to_string(),
+                vec![idle_test_provider()],
+                vec![],
+                "anthropic".to_string(),
+            )
+            .await
+            .expect("prepare");
+        let reaper = manager.spawn_reaper(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            manager.session_count().await,
+            0,
+            "the idle session was reaped"
+        );
+        assert!(manager.config_cache.read().await.is_empty());
+        reaper.abort();
+    }
 
     /// Test: prepare-session accepts multiple credential sets.
     ///

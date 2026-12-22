@@ -173,6 +173,18 @@ pub struct ServerConfig {
     /// enabled [`ProxyConfig::admin`].
     #[serde(default)]
     pub admin_listen: Option<std::net::SocketAddr>,
+
+    /// How long a prepared session may stay unused before it expires and is
+    /// removed (`--session-idle-timeout`), in seconds.
+    #[serde(default = "default_session_idle_timeout_seconds")]
+    pub session_idle_timeout_seconds: u64,
+}
+
+/// Three days: a prepared session unused for longer expires.
+pub const DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS: u64 = 3 * 24 * 60 * 60;
+
+fn default_session_idle_timeout_seconds() -> u64 {
+    DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS
 }
 
 impl Default for ServerConfig {
@@ -184,6 +196,7 @@ impl Default for ServerConfig {
             max_body_size: 10 * 1024 * 1024, // 10MB
             cors_enabled: true,
             admin_listen: None,
+            session_idle_timeout_seconds: DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS,
         }
     }
 }

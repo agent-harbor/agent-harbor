@@ -563,6 +563,35 @@ async fn a_valid_client_token_is_served_and_never_forwarded_upstream() {
                 ("authorization", "Bearer agent-own-session-key"),
             ],
         ),
+        (
+            "Proxy-Authorization with copies in Authorization and x-api-key",
+            vec![
+                ("proxy-authorization", bearer.as_str()),
+                ("authorization", bearer.as_str()),
+                ("x-api-key", CLIENT_TOKEN),
+            ],
+        ),
+        (
+            "Authorization with a copy in api-key",
+            vec![
+                ("authorization", bearer.as_str()),
+                ("api-key", CLIENT_TOKEN),
+            ],
+        ),
+        (
+            "x-api-key with a copy in another header",
+            vec![
+                ("x-api-key", CLIENT_TOKEN),
+                ("x-client-token", CLIENT_TOKEN),
+            ],
+        ),
+        (
+            "Authorization twice, once with an agent's own key",
+            vec![
+                ("authorization", bearer.as_str()),
+                ("authorization", "Bearer agent-own-session-key"),
+            ],
+        ),
     ] {
         let response = proxy.send(&backend_chat(&headers)).await;
         log.line(format!(
@@ -924,4 +953,166 @@ async fn an_unusable_client_auth_mode_is_refused() {
 fn base64_encode(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// An admin token for the `/status` reads below, listed by digest.
+const ADMIN_TOKEN: &str = "ahad_test_admin_token_for_status_0006";
+
+/// Write the admin token hashes file listing [`ADMIN_TOKEN`].
+fn write_admin_hashes(work: &Path) -> PathBuf {
+    let path = work.join("admin-token-hashes");
+    std::fs::write(&path, format!("{} ops\n", sha256_hex(ADMIN_TOKEN)))
+        .expect("write admin hashes");
+    path
+}
+
+/// `POST /prepare-session` for `session_key`, authenticated by
+/// [`CLIENT_TOKEN`].
+fn authenticated_prepare(session_key: &str) -> String {
+    let token_bearer = format!("Bearer {CLIENT_TOKEN}");
+    request(
+        "POST",
+        "/prepare-session",
+        &[("proxy-authorization", token_bearer.as_str())],
+        &prepare_body(session_key),
+    )
+}
+
+/// How many prepared sessions the proxy's admin `/status` reports.
+async fn prepared_sessions(proxy: &ForwardingProxy, log: &mut TestLog) -> Option<u64> {
+    let admin_bearer = format!("Bearer {ADMIN_TOKEN}");
+    let status = proxy
+        .send(&request(
+            "GET",
+            "/.well-known/agent-harbor/status",
+            &[("authorization", admin_bearer.as_str())],
+            "",
+        ))
+        .await;
+    log.line(format!("status: {} {}", status.status, status.body_text()));
+    let json: serde_json::Value = serde_json::from_slice(&status.body).ok()?;
+    json["sessions"]["prepared"].as_u64()
+}
+
+/// Under client authentication a session key is a credential, so
+/// `/prepare-session` refuses one too weak to be one (short, of a small
+/// alphabet, or repetitive) with `400` `session_key_too_weak`, and the refused
+/// key opens nothing. A key of the launcher's form is still prepared.
+#[tokio::test]
+async fn prepare_session_refuses_a_weak_session_key_under_client_auth() {
+    let mut log = TestLog::new("prepare_session_refuses_weak_keys");
+    let work = tempfile::tempdir().expect("tempdir");
+    let backend = RecordingBackend::start().await;
+    let hashes = write_client_hashes(work.path());
+    let mut args = client_auth_args(format!("token-hashes:{}", hashes.display()));
+    args.extend(["--backends".to_string(), backend.url.clone()]);
+    let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
+    proxy.wait_for_backend(&mut log).await;
+
+    let repeated = "a".repeat(48);
+    for weak in [
+        "abc",
+        "test-session-key",
+        repeated.as_str(),
+        "abababababababababababababababababab",
+        "0123456789",
+    ] {
+        let prepared = proxy.send(&authenticated_prepare(weak)).await;
+        log.line(format!(
+            "prepare {weak:?}: {} {}",
+            prepared.status,
+            prepared.body_text()
+        ));
+        log.check(
+            prepared.status == 400 && prepared.body_text().contains("session_key_too_weak"),
+            format!("a weak session key {weak:?} is refused 400 session_key_too_weak"),
+        );
+        let bearer = format!("Bearer {weak}");
+        let used = proxy.send(&backend_chat(&[("authorization", bearer.as_str())])).await;
+        log.check(
+            used.status == 401,
+            format!("the refused key {weak:?} opens nothing ({})", used.status),
+        );
+    }
+    log.check(backend.drain().is_empty(), "nothing reached the backend");
+
+    let launcher_form = "sk-session-3f9c2a7be14d4c0e9a51d2b6f08e7c3a";
+    let prepared = proxy.send(&authenticated_prepare(launcher_form)).await;
+    log.check(
+        prepared.status == 200,
+        format!(
+            "a key of the launcher's form is prepared ({} {})",
+            prepared.status,
+            prepared.body_text()
+        ),
+    );
+    let bearer = format!("Bearer {launcher_form}");
+    let served = proxy.send(&backend_chat(&[("authorization", bearer.as_str())])).await;
+    log.check(served.status == 200, "the prepared strong key is served");
+}
+
+/// A prepared session that stays idle past `--session-idle-timeout` expires:
+/// the proxy removes it without being asked (its `/status` stops counting
+/// it) and its key opens nothing any more, while a session in use stays,
+/// even one sharing the idle session's routing configuration.
+#[tokio::test]
+async fn an_idle_prepared_session_expires_and_is_removed() {
+    let mut log = TestLog::new("idle_session_expires");
+    let work = tempfile::tempdir().expect("tempdir");
+    let backend = RecordingBackend::start().await;
+    let hashes = write_client_hashes(work.path());
+    let admin = write_admin_hashes(work.path());
+    let mut args = client_auth_args(format!("token-hashes:{}", hashes.display()));
+    args.extend([
+        "--backends".to_string(),
+        backend.url.clone(),
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", admin.display()),
+        "--session-idle-timeout".to_string(),
+        "2".to_string(),
+    ]);
+    let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
+    proxy.wait_for_backend(&mut log).await;
+
+    let busy = "ahcl_busy_session_key_00000007";
+    let idle = "ahcl_idle_session_key_00000008";
+    for key in [busy, idle] {
+        let prepared = proxy.send(&authenticated_prepare(key)).await;
+        log.check(prepared.status == 200, format!("{key} is prepared"));
+    }
+    let busy_bearer = format!("Bearer {busy}");
+    let idle_bearer = format!("Bearer {idle}");
+    let first = proxy.send(&backend_chat(&[("authorization", idle_bearer.as_str())])).await;
+    log.check(
+        first.status == 200,
+        "the idle session is served while fresh",
+    );
+    let prepared = prepared_sessions(&proxy, &mut log).await;
+    log.check(
+        prepared == Some(2),
+        format!("both sessions are counted while fresh ({prepared:?})"),
+    );
+
+    // Five seconds, the busy session used every quarter second: the idle one
+    // is past its two-second idle timeout, the busy one never is.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < until {
+        let used = proxy.send(&backend_chat(&[("authorization", busy_bearer.as_str())])).await;
+        log.check(used.status == 200, "the busy session stays served");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let prepared = prepared_sessions(&proxy, &mut log).await;
+    log.check(
+        prepared == Some(1),
+        format!("the idle session is removed without being looked up ({prepared:?})"),
+    );
+    let expired = proxy.send(&backend_chat(&[("authorization", idle_bearer.as_str())])).await;
+    assert_client_refusal(
+        &mut log,
+        "the expired session's key",
+        &expired,
+        "client_token_invalid",
+    );
+    let busy_again = proxy.send(&backend_chat(&[("authorization", busy_bearer.as_str())])).await;
+    log.check(busy_again.status == 200, "the busy session is still served");
 }

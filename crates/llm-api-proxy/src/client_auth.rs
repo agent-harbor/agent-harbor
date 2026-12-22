@@ -28,15 +28,20 @@
 //! its API key, `Authorization: Bearer <token>` or `x-api-key: <token>`.
 //! When `Proxy-Authorization` is present it alone decides, so an agent's own
 //! key in `Authorization` beside it is not mistaken for a failed attempt.
-//! The header that carried the token is removed before the request reaches a
-//! handler, and `Proxy-Authorization` always is, so the client token reaches
-//! neither a provider nor a backend.
+//! Before the request reaches a handler every header value that carries a
+//! client token the request presented is removed ([`PresentedTokens`]),
+//! wherever it appears and however often, and `Proxy-Authorization` always
+//! is, so a client token reaches neither a provider nor a backend.
 //!
 //! A request without a client token is still admitted when the session key
 //! the proxy would route it by (`LlmApiProxy::session_api_key`) names a
 //! session `/prepare-session` prepared. That route itself needs a client
 //! token, so only an authenticated client can create such a key; it is not a
 //! client token and never opens `/prepare-session` or `/end-session`.
+//! Because it is a credential, `/prepare-session` refuses a key too weak to be
+//! one ([`session_key_strength_bits`]) under a token mode, and a WebSocket
+//! admitted by one is bound to its session: each turn is refused once the
+//! session ends or expires ([`AdmittedSessionKey`]).
 //!
 //! Tokens are compared by SHA-256 digest in constant time and never logged;
 //! a refusal is logged as `llm_proxy_request_refused` with the first 8 hex
@@ -151,13 +156,13 @@ pub struct ClientAuth {
 pub enum ClientDecision {
     /// No authentication is configured.
     Open,
-    /// A client token was presented; `strip` names the headers that carried
-    /// it, to remove before the request goes further.
+    /// A client token was presented; `strip` holds every client token the
+    /// request carries, to remove before the request goes further.
     Granted {
         /// The token's label (never a secret).
         label: String,
-        /// The headers to remove.
-        strip: Vec<HeaderName>,
+        /// The client tokens to remove wherever they appear.
+        strip: PresentedTokens,
     },
     /// No client token. `rescuable` is whether a prepared session's key may
     /// still admit the request (not when `Proxy-Authorization` decided).
@@ -239,10 +244,14 @@ impl ClientAuth {
                 );
             }
             return match tokens.label_of(token) {
-                Some(label) => ClientDecision::Granted {
-                    label: label.to_string(),
-                    strip: vec![header::PROXY_AUTHORIZATION],
-                },
+                Some(label) => {
+                    let mut presented = vec![token.to_string()];
+                    presented.extend(client_tokens_in(tokens, headers));
+                    ClientDecision::Granted {
+                        label: label.to_string(),
+                        strip: PresentedTokens(presented),
+                    }
+                }
                 None => refused(
                     CLIENT_TOKEN_INVALID,
                     "not a client token of this proxy",
@@ -256,8 +265,7 @@ impl ClientAuth {
         let x_api_key = HeaderName::from_static("x-api-key");
         let mut presented: Option<&str> = None;
         let mut granted: Option<String> = None;
-        let mut strip = Vec::new();
-        for (name, candidates) in [
+        for (_, candidates) in [
             (
                 header::AUTHORIZATION,
                 headers
@@ -282,14 +290,14 @@ impl ClientAuth {
                 }
                 if let Some(label) = tokens.label_of(candidate) {
                     granted.get_or_insert_with(|| label.to_string());
-                    if !strip.contains(&name) {
-                        strip.push(name.clone());
-                    }
                 }
             }
         }
         if let Some(label) = granted {
-            return ClientDecision::Granted { label, strip };
+            return ClientDecision::Granted {
+                label,
+                strip: PresentedTokens(client_tokens_in(tokens, headers)),
+            };
         }
         let any_credential = headers.contains_key(header::AUTHORIZATION)
             || headers.contains_key(&x_api_key)
@@ -312,6 +320,135 @@ impl ClientAuth {
     }
 }
 
+/// Every client token of `tokens` among the request's API-key headers
+/// (`Authorization: Bearer`, `x-api-key`, `api-key`), copies included.
+fn client_tokens_in(tokens: &TokenTable, headers: &HeaderMap) -> Vec<String> {
+    let bearers = headers
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .filter_map(|value| value.to_str().ok().and_then(bearer_token));
+    let keys = ["x-api-key", "api-key"].into_iter().flat_map(|name| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::trim))
+    });
+    bearers
+        .chain(keys)
+        .filter(|candidate| is_token_shaped(candidate) && tokens.label_of(candidate).is_some())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The client tokens a granted request presented, which never go further
+/// than the proxy. Never printed: `Debug` shows only how many there are.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct PresentedTokens(Vec<String>);
+
+impl std::fmt::Debug for PresentedTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PresentedTokens({} redacted)", self.0.len())
+    }
+}
+
+impl PresentedTokens {
+    /// Remove `Proxy-Authorization` and every header value that contains one
+    /// of the tokens, whatever its header and however often it appears; every
+    /// other value, including other values of the same header, stays.
+    pub fn strip_from(&self, headers: &mut HeaderMap) {
+        let original = std::mem::take(headers);
+        let mut current: Option<HeaderName> = None;
+        // `HeaderMap::into_iter` names a header once, before its first value
+        // (`None` for each further value of the same header).
+        for (name, value) in original {
+            if let Some(name) = name {
+                current = Some(name);
+            }
+            let Some(name) = current.as_ref() else {
+                continue;
+            };
+            if *name == header::PROXY_AUTHORIZATION {
+                continue;
+            }
+            let carries_token = self.0.iter().any(|token| {
+                let token = token.as_bytes();
+                !token.is_empty()
+                    && value.as_bytes().windows(token.len()).any(|window| window == token)
+            });
+            if !carries_token {
+                headers.append(name.clone(), value);
+            }
+        }
+    }
+}
+
+/// The least estimated strength of a prepared session's key under a client
+/// token mode, in bits.
+pub const MIN_SESSION_KEY_BITS: f64 = 128.0;
+
+/// A key with fewer distinct characters than this is repetitive, whatever
+/// its length (`aaaa…`, `abab…`), and is estimated at zero bits.
+const MIN_SESSION_KEY_DISTINCT_CHARACTERS: usize = 10;
+
+/// The refusal code of a `/prepare-session` whose key is too weak.
+pub const SESSION_KEY_TOO_WEAK: &str = "session_key_too_weak";
+
+/// An upper estimate of a session key's strength in bits: its length times
+/// the bits of the alphabet its characters are drawn from (lowercase 26,
+/// uppercase 26, digits 10, anything else 33), and zero for a repetitive key.
+/// One sample cannot show how a key was generated, so this is a floor that
+/// refuses short, small-alphabet and repetitive keys, not a measure of
+/// randomness. The launcher's `sk-session-<32 hex digits>` keys, from a v4
+/// UUID, clear it.
+pub fn session_key_strength_bits(key: &str) -> f64 {
+    let (mut lower, mut upper, mut digit, mut other) = (false, false, false, false);
+    let mut distinct = std::collections::BTreeSet::new();
+    let mut length = 0_u32;
+    for character in key.chars() {
+        length += 1;
+        distinct.insert(character);
+        match character {
+            'a'..='z' => lower = true,
+            'A'..='Z' => upper = true,
+            '0'..='9' => digit = true,
+            _ => other = true,
+        }
+    }
+    if distinct.len() < MIN_SESSION_KEY_DISTINCT_CHARACTERS {
+        return 0.0;
+    }
+    let alphabet = [(lower, 26), (upper, 26), (digit, 10), (other, 33)]
+        .into_iter()
+        .filter_map(|(present, size)| present.then_some(size))
+        .sum::<u32>();
+    f64::from(length) * f64::from(alphabet).log2()
+}
+
+/// Whether `key` is strong enough to be a prepared session's key under a
+/// client token mode ([`MIN_SESSION_KEY_BITS`]).
+pub fn is_strong_session_key(key: &str) -> bool {
+    session_key_strength_bits(key) >= MIN_SESSION_KEY_BITS
+}
+
+/// Request extension: the request was admitted by the key of a prepared
+/// session, not by a client token. A WebSocket opened this way serves only
+/// while that session lasts. Never printed: `Debug` hides the key.
+#[derive(Clone)]
+pub struct AdmittedSessionKey(String);
+
+impl AdmittedSessionKey {
+    /// The prepared session's key.
+    pub fn key(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AdmittedSessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmittedSessionKey(<redacted>)")
+    }
+}
+
 /// The token of a `Bearer` credential (scheme matched case-insensitively,
 /// RFC 9110 §11.1), trimmed.
 fn bearer_token(value: &str) -> Option<&str> {
@@ -329,9 +466,10 @@ pub struct ClientGate {
 }
 
 /// Layer over the forwarding proxy's client routes: under a token mode a
-/// request is admitted only with a client token (whose header is then
+/// request is admitted only with a client token (every copy of which is then
 /// removed) or a prepared session's key, and refused `401` otherwise, before
-/// any handler runs. `Proxy-Authorization` never goes further.
+/// any handler runs. `Proxy-Authorization` never goes further, and
+/// `/prepare-session` refuses a weak session key `400`.
 pub async fn require_client_credential(
     State(gate): State<ClientGate>,
     mut request: Request,
@@ -342,11 +480,13 @@ pub async fn require_client_credential(
         ClientDecision::Open => next.run(request).await,
         ClientDecision::Granted { label, strip } => {
             tracing::debug!(client = %label, "admitted a client by its client token");
-            let headers = request.headers_mut();
-            for name in strip {
-                headers.remove(name);
+            strip.strip_from(request.headers_mut());
+            if request.uri().path() == PREPARE_SESSION_PATH {
+                return match refuse_weak_session_key(request).await {
+                    Ok(request) => next.run(request).await,
+                    Err(refusal) => refusal,
+                };
             }
-            headers.remove(header::PROXY_AUTHORIZATION);
             next.run(request).await
         }
         ClientDecision::Refused {
@@ -362,13 +502,18 @@ pub async fn require_client_credential(
             } else {
                 None
             };
-            let prepared = match session_key {
-                Some(key) => is_prepared_session(&gate.proxy, &key).await,
-                None => false,
+            // Only a key strong enough to be prepared under a token mode is
+            // looked up at all.
+            let admitted = match session_key {
+                Some(key) if is_strong_session_key(&key) => {
+                    is_prepared_session(&gate.proxy, &key).await.then_some(key)
+                }
+                _ => None,
             };
-            if prepared {
+            if let Some(key) = admitted {
                 tracing::debug!("admitted a client by its prepared session's key");
                 request.headers_mut().remove(header::PROXY_AUTHORIZATION);
+                request.extensions_mut().insert(AdmittedSessionKey(key));
                 return next.run(request).await;
             }
             // Without `ConnectInfo` (a router served without it, as in unit
@@ -386,6 +531,57 @@ pub async fn require_client_credential(
             refusal_response(code, message)
         }
     }
+}
+
+/// The route that prepares sessions.
+const PREPARE_SESSION_PATH: &str = "/prepare-session";
+
+/// The most of a `/prepare-session` body read to judge its key; a larger one
+/// is refused (a session's providers and mappings are far smaller).
+const PREPARE_SESSION_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+/// `request` back, its body read and restored, unless it prepares a session
+/// with a key too weak to be a credential: then the `400` refusing it. A
+/// body that is not JSON, or has no string `api_key`, is left to the
+/// handler, which reports it.
+async fn refuse_weak_session_key(request: Request) -> Result<Request, Response> {
+    let (parts, body) = request.into_parts();
+    let bytes = match axum::body::to_bytes(body, PREPARE_SESSION_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(prepare_refusal(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "prepare_session_body_unreadable",
+                "the /prepare-session body could not be read, or is larger than 4 MiB",
+            ));
+        }
+    };
+    let weak = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|body| {
+            body.get("api_key")
+                .and_then(|key| key.as_str())
+                .map(|key| !is_strong_session_key(key))
+        })
+        .unwrap_or(false);
+    if weak {
+        return Err(prepare_refusal(
+            StatusCode::BAD_REQUEST,
+            SESSION_KEY_TOO_WEAK,
+            "the session key is a credential of this proxy and too weak to be one: use at \
+             least 128 bits from a secure random source, such as 32 random hexadecimal \
+             digits or 22 random base64 characters",
+        ));
+    }
+    Ok(Request::from_parts(parts, axum::body::Body::from(bytes)))
+}
+
+/// A refused `/prepare-session`, in the handler's own error shape.
+fn prepare_refusal(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+    let body = serde_json::json!({
+        "error": {"type": "validation_error", "code": code, "message": message},
+    });
+    (status, axum::Json(body)).into_response()
 }
 
 /// The session key a client request (not session management) would be
@@ -541,40 +737,114 @@ mod tests {
     }
 
     #[test]
-    fn a_client_token_is_granted_in_each_header_and_names_the_header_to_strip() {
+    fn a_client_token_is_granted_in_each_header_and_every_copy_is_stripped() {
         let bearer = format!("Bearer {TOKEN}");
         let lower = format!("bearer   {TOKEN} ");
-        for (pairs, strip) in [
-            (
-                vec![("proxy-authorization", bearer.as_str())],
-                vec![header::PROXY_AUTHORIZATION],
-            ),
-            (
-                vec![("authorization", bearer.as_str())],
-                vec![header::AUTHORIZATION],
-            ),
-            (
-                vec![("authorization", lower.as_str())],
-                vec![header::AUTHORIZATION],
-            ),
-            (
-                vec![("x-api-key", TOKEN)],
-                vec![HeaderName::from_static("x-api-key")],
-            ),
-            (
-                vec![("authorization", "Bearer agent-key"), ("x-api-key", TOKEN)],
-                vec![HeaderName::from_static("x-api-key")],
-            ),
+        let wrapped = format!("prefix-{TOKEN}-suffix");
+        for pairs in [
+            vec![("proxy-authorization", bearer.as_str())],
+            vec![("authorization", bearer.as_str())],
+            vec![("authorization", lower.as_str())],
+            vec![("x-api-key", TOKEN)],
+            vec![("authorization", "Bearer agent-key"), ("x-api-key", TOKEN)],
+            vec![
+                ("proxy-authorization", bearer.as_str()),
+                ("authorization", bearer.as_str()),
+                ("x-api-key", TOKEN),
+                ("api-key", TOKEN),
+            ],
+            vec![
+                ("authorization", bearer.as_str()),
+                ("authorization", "Bearer agent-key"),
+                ("x-copy", wrapped.as_str()),
+            ],
+            vec![("x-api-key", TOKEN), ("x-api-key", TOKEN)],
         ] {
+            let mut map = headers(&pairs);
+            let ClientDecision::Granted { label, strip } = auth().authenticate(&map) else {
+                panic!("{pairs:?} is not granted");
+            };
+            assert_eq!(label, "unit", "{pairs:?}");
+            assert!(
+                !format!("{strip:?}").contains(TOKEN),
+                "Debug hides the tokens"
+            );
+            strip.strip_from(&mut map);
+            assert!(
+                map.iter().all(|(_, value)| !value
+                    .as_bytes()
+                    .windows(TOKEN.len())
+                    .any(|w| w == TOKEN.as_bytes())),
+                "{pairs:?}: a copy of the client token is left: {map:?}"
+            );
+            assert!(!map.contains_key(header::PROXY_AUTHORIZATION), "{pairs:?}");
+            let agent_keys = pairs.iter().filter(|(_, value)| *value == "Bearer agent-key").count();
             assert_eq!(
-                auth().authenticate(&headers(&pairs)),
-                ClientDecision::Granted {
-                    label: "unit".to_string(),
-                    strip,
-                },
-                "{pairs:?}"
+                map.get_all(header::AUTHORIZATION)
+                    .iter()
+                    .filter(|value| *value == "Bearer agent-key")
+                    .count(),
+                agent_keys,
+                "{pairs:?}: an agent's own key beside the token stays"
             );
         }
+    }
+
+    #[test]
+    fn a_second_client_token_beside_the_deciding_one_is_stripped_too() {
+        const SECOND: &str = "ahcl_unit_second_client_token";
+        let two =
+            ClientAuth::from_digests([(sha256_hex(TOKEN), "unit"), (sha256_hex(SECOND), "second")]);
+        let bearer = format!("Bearer {TOKEN}");
+        for pairs in [
+            vec![
+                ("proxy-authorization", bearer.as_str()),
+                ("x-api-key", SECOND),
+            ],
+            vec![("authorization", bearer.as_str()), ("api-key", SECOND)],
+        ] {
+            let mut map = headers(&pairs);
+            let ClientDecision::Granted { strip, .. } = two.authenticate(&map) else {
+                panic!("{pairs:?} is not granted");
+            };
+            strip.strip_from(&mut map);
+            assert!(
+                map.iter().all(|(_, value)| {
+                    let value = value.as_bytes();
+                    !value.windows(SECOND.len()).any(|w| w == SECOND.as_bytes())
+                        && !value.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes())
+                }),
+                "{pairs:?}: a client token is left: {map:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_key_must_be_strong_enough_to_be_a_credential() {
+        for weak in [
+            "",
+            "abc",
+            "test-session-key",
+            "0123456789",
+            "abababababababababababababababababababab",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "AbCdEfGh1234",
+        ] {
+            assert!(!is_strong_session_key(weak), "{weak:?} accepted");
+        }
+        for strong in [
+            "sk-session-3f9c2a7be14d4c0e9a51d2b6f08e7c3a",
+            "3f9c2a7be14d4c0e9a51d2b6f08e7c3a",
+            "Zq3vR8mW1xN5pL0kT7yB4c",
+            "ahcl_prepared_session_key_0004",
+        ] {
+            assert!(is_strong_session_key(strong), "{strong:?} refused");
+        }
+        assert!(session_key_strength_bits("Zq3vR8mW1xN5pL0kT7yB4c") >= MIN_SESSION_KEY_BITS);
+        assert_eq!(
+            format!("{:?}", AdmittedSessionKey("sk-session-secret".to_string())),
+            "AdmittedSessionKey(<redacted>)"
+        );
     }
 
     #[test]
