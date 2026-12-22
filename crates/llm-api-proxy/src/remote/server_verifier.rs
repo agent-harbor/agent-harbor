@@ -817,6 +817,58 @@ struct InFlight {
     applied: Option<(u64, Option<TokenRejection>)>,
 }
 
+/// The most introspections of unrecognized tokens in flight at once. A
+/// token is unrecognized when the verifier holds no answer that accepted it
+/// (fresh or last good) and no open connection holds it: a mistyped token, a
+/// token minted moments ago, or a client trying tokens. The server is asked
+/// about each one, but only this many at a time and at most
+/// [`UNRECOGNIZED_INTROSPECTION_BURST`] in a burst, so clients presenting
+/// tokens the proxy has never seen cannot make it flood the server for every
+/// device. Past either bound the ask is not sent and the token is refused
+/// `503` (`remote_proxy_token_verifier_unavailable`), to be asked about again
+/// on its next use; a recognized token is never held back by them.
+pub const MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT: usize = 16;
+
+/// The burst of introspections of unrecognized tokens the verifier sends
+/// before [`UNRECOGNIZED_INTROSPECTIONS_PER_SECOND`] paces them.
+pub const UNRECOGNIZED_INTROSPECTION_BURST: u32 = 32;
+
+/// The sustained rate of introspections of unrecognized tokens.
+pub const UNRECOGNIZED_INTROSPECTIONS_PER_SECOND: u32 = 16;
+
+/// The pacing of introspections of unrecognized tokens: a token bucket of
+/// [`UNRECOGNIZED_INTROSPECTION_BURST`] asks refilled at
+/// [`UNRECOGNIZED_INTROSPECTIONS_PER_SECOND`], on the verifier's clock.
+#[derive(Debug)]
+struct UnrecognizedAskBudget {
+    available: f64,
+    refilled_at: Instant,
+}
+
+impl UnrecognizedAskBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            available: f64::from(UNRECOGNIZED_INTROSPECTION_BURST),
+            refilled_at: now,
+        }
+    }
+
+    /// Take one ask, if the budget has one at `now`.
+    fn try_take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.refilled_at).as_secs_f64();
+        self.available = (self.available
+            + elapsed * f64::from(UNRECOGNIZED_INTROSPECTIONS_PER_SECOND))
+        .min(f64::from(UNRECOGNIZED_INTROSPECTION_BURST));
+        self.refilled_at = now;
+        if self.available >= 1.0 {
+            self.available -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// How long additions to the answers file are batched (decision Q117,
 /// "When it is written").
 pub const ANSWERS_WRITE_DELAY: Duration = Duration::from_secs(5);
@@ -845,6 +897,11 @@ pub struct ServerIntrospectionVerifier {
     /// The answers file, when the last good answers are kept across
     /// restarts.
     file: Option<Arc<AnswersFileWriter>>,
+    /// The slots of introspections of unrecognized tokens in flight
+    /// ([`MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT`]).
+    unrecognized_in_flight: Arc<tokio::sync::Semaphore>,
+    /// Their pacing ([`UNRECOGNIZED_INTROSPECTION_BURST`]).
+    unrecognized_budget: Mutex<UnrecognizedAskBudget>,
 }
 
 /// Writes the answers file: additions batched over [`ANSWERS_WRITE_DELAY`],
@@ -917,10 +974,15 @@ impl ServerIntrospectionVerifier {
         ttl: Duration,
         clock: Arc<dyn VerifierClock>,
     ) -> Self {
+        let now = clock.now();
         Self {
             server,
             ttl,
             clock,
+            unrecognized_in_flight: Arc::new(tokio::sync::Semaphore::new(
+                MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT,
+            )),
+            unrecognized_budget: Mutex::new(UnrecognizedAskBudget::new(now)),
             answers: Arc::default(),
             held: Mutex::default(),
             introspections: AtomicU64::new(0),
@@ -1187,11 +1249,58 @@ impl ServerIntrospectionVerifier {
         ))
     }
 
-    async fn ask(&self, token: &DeviceToken) -> Result<TokenVerdict, VerifierError> {
+    /// Whether the verifier knows `digest`: it holds an answer that accepted
+    /// it (fresh or last good), or an open connection holds it.
+    fn recognized(&self, digest: &str) -> bool {
+        // One lock at a time: `remember` takes them in the other order.
+        let answered = self.lock().contains_key(digest);
+        answered || self.held().contains_key(digest)
+    }
+
+    /// A slot to ask the server about the unrecognized token `digest`, or
+    /// the refusal when the bounds of unrecognized asks are reached
+    /// ([`MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT`]). A recognized token
+    /// needs no slot (`Ok(None)`).
+    fn unrecognized_ask_slot(
+        &self,
+        digest: &str,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, VerifierError> {
+        if self.recognized(digest) {
+            return Ok(None);
+        }
+        let refused = || {
+            VerifierError::Unavailable(
+                "too many introspections of unrecognized device tokens; asked again on the \
+                 token's next use"
+                    .to_string(),
+            )
+        };
+        let slot = Arc::clone(&self.unrecognized_in_flight)
+            .try_acquire_owned()
+            .map_err(|_| refused())?;
+        let paced = self
+            .unrecognized_budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_take(self.clock.now());
+        if !paced {
+            return Err(refused());
+        }
+        Ok(Some(slot))
+    }
+
+    /// Verify `token`: from the positive cache when `use_cache` and the
+    /// token's answer there is fresh, otherwise by asking the server.
+    async fn ask(
+        &self,
+        token: &DeviceToken,
+        use_cache: bool,
+    ) -> Result<TokenVerdict, VerifierError> {
         let digest = token.sha256_hex();
-        if let Some(identity) = self.cached(&digest) {
+        if let Some(identity) = use_cache.then(|| self.cached(&digest)).flatten() {
             return Ok(TokenVerdict::Accepted(identity));
         }
+        let _unrecognized_slot = self.unrecognized_ask_slot(&digest)?;
         let (ask, _in_flight) = self.begin_ask(&digest);
         let sent_at = Utc::now();
         match self.introspect(token).await {
@@ -1256,7 +1365,16 @@ impl DeviceTokenVerifier for ServerIntrospectionVerifier {
         &'a self,
         token: &'a DeviceToken,
     ) -> BoxFuture<'a, Result<TokenVerdict, VerifierError>> {
-        Box::pin(self.ask(token))
+        Box::pin(self.ask(token, true))
+    }
+
+    /// Asks the server past the positive cache; its answer replaces the
+    /// cached one, and a rejection removes it ([`Self::apply`]).
+    fn verify_fresh<'a>(
+        &'a self,
+        token: &'a DeviceToken,
+    ) -> BoxFuture<'a, Result<TokenVerdict, VerifierError>> {
+        Box::pin(self.ask(token, false))
     }
 
     fn hold(&self, digest: &str) {
@@ -1625,6 +1743,242 @@ mod tests {
             file.load(Utc::now(), MAX_CACHE_ENTRIES).is_empty(),
             "the revoked digest is not in the answers file"
         );
+        task.abort();
+    }
+
+    /// A scripted introspection route: tokens starting `ahpx_valid` are
+    /// active unless `revoked` is set, tokens starting `ahpx_stall` wait for
+    /// `release`, and every other token is unknown. It counts the asks that
+    /// reach it and the most it held at once. Mock justification: only a
+    /// scripted route can revoke a token between two asks and stall asks
+    /// deterministically; the real server's introspection is covered in
+    /// `tests/server_introspection_verifier.rs`.
+    #[derive(Clone, Default)]
+    struct ScriptedHub {
+        asks: Arc<AtomicU64>,
+        stalled: Arc<AtomicU64>,
+        most_stalled: Arc<AtomicU64>,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl ScriptedHub {
+        async fn start(&self) -> (ServerClient, tokio::task::JoinHandle<()>) {
+            use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+            async fn introspect(
+                State(hub): State<ScriptedHub>,
+                Json(request): Json<serde_json::Value>,
+            ) -> (StatusCode, Json<serde_json::Value>) {
+                hub.asks.fetch_add(1, Ordering::SeqCst);
+                let token = request["token"].as_str().unwrap_or_default().to_string();
+                if token.starts_with("ahpx_stall") {
+                    let now = hub.stalled.fetch_add(1, Ordering::SeqCst) + 1;
+                    hub.most_stalled.fetch_max(now, Ordering::SeqCst);
+                    let released = hub.release.notified();
+                    released.await;
+                    hub.stalled.fetch_sub(1, Ordering::SeqCst);
+                }
+                let answer =
+                    if token.starts_with("ahpx_valid") && !hub.revoked.load(Ordering::SeqCst) {
+                        serde_json::json!({
+                            "active": true,
+                            "device_id": "0123456789abcdef0123456789abcdef",
+                        })
+                    } else if token.starts_with("ahpx_valid") {
+                        serde_json::json!({"active": false, "reason": "revoked"})
+                    } else {
+                        serde_json::json!({"active": false, "reason": "unknown"})
+                    };
+                (StatusCode::OK, Json(answer))
+            }
+            let app =
+                Router::new().route(INTROSPECT_PATH, post(introspect)).with_state(self.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let client = ServerClient::without_connection_reuse(
+                &format!("http://{address}"),
+                ServiceToken::new("ahps_test_scripted_hub_token").expect("token"),
+                None,
+                DEFAULT_SERVER_TIMEOUT,
+            )
+            .expect("client");
+            (client, task)
+        }
+
+        fn asks(&self) -> u64 {
+            self.asks.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Revalidating an open connection asks the server past the positive
+    /// cache: a token revoked while its acceptance is cached is rejected at
+    /// once, and the rejection drops the cached acceptance, so the ordinary
+    /// (cached) path refuses it too. Ordinary verification keeps answering
+    /// from the cache while it is fresh (the negative control).
+    #[tokio::test]
+    async fn revalidation_asks_past_the_positive_cache_and_drops_a_revoked_token() {
+        let hub = ScriptedHub::default();
+        let (client, task) = hub.start().await;
+        // A cache far longer than the test: only a fresh ask can see the
+        // revocation.
+        let verifier =
+            ServerIntrospectionVerifier::new(Arc::new(client), Duration::from_secs(3600));
+        let token = DeviceToken::new("ahpx_valid_revalidated_device_token");
+
+        let first = verifier.verify(&token).await;
+        assert!(matches!(first, Ok(TokenVerdict::Accepted(_))), "{first:?}");
+        assert_eq!(hub.asks(), 1, "the first use asks the server");
+        let fresh = verifier.verify_fresh(&token).await;
+        assert!(matches!(fresh, Ok(TokenVerdict::Accepted(_))), "{fresh:?}");
+        assert_eq!(
+            hub.asks(),
+            2,
+            "a fresh verification asks the server despite the cache"
+        );
+
+        hub.revoked.store(true, Ordering::SeqCst);
+        // Negative control: ordinary verification answers from the cache.
+        let cached = verifier.verify(&token).await;
+        assert!(
+            matches!(cached, Ok(TokenVerdict::Accepted(_))),
+            "{cached:?}"
+        );
+        assert_eq!(hub.asks(), 2, "a cached acceptance does not ask the server");
+
+        let revalidated = verifier.verify_fresh(&token).await;
+        assert!(
+            matches!(
+                revalidated,
+                Ok(TokenVerdict::Rejected(TokenRejection::Revoked))
+            ),
+            "revalidation sees the revocation: {revalidated:?}"
+        );
+        assert_eq!(hub.asks(), 3);
+        let after = verifier.verify(&token).await;
+        assert!(
+            matches!(after, Ok(TokenVerdict::Rejected(TokenRejection::Revoked))),
+            "the revoked token's cached acceptance is gone: {after:?}"
+        );
+        assert_eq!(
+            hub.asks(),
+            4,
+            "with no cached acceptance the server is asked"
+        );
+        task.abort();
+    }
+
+    /// Unrecognized tokens reach the server only in a bounded burst on a
+    /// stopped clock, and the budget refills with time, so a token minted
+    /// meanwhile is not shut out. A token the verifier accepted before is
+    /// asked about whatever the flood (the negative control).
+    #[tokio::test]
+    async fn introspections_of_unrecognized_tokens_are_paced() {
+        let hub = ScriptedHub::default();
+        let (client, task) = hub.start().await;
+        let clock = Arc::new(ManualClock::default());
+        let verifier = ServerIntrospectionVerifier::with_clock(
+            Arc::new(client),
+            Duration::ZERO,
+            clock.clone(),
+        );
+        let known = DeviceToken::new("ahpx_valid_known_device_token");
+        assert!(matches!(
+            verifier.verify(&known).await,
+            Ok(TokenVerdict::Accepted(_))
+        ));
+        let asks_before = hub.asks();
+
+        let flood = 4 * u64::from(UNRECOGNIZED_INTROSPECTION_BURST);
+        let mut unknown = 0;
+        let mut refused = 0;
+        for index in 0..flood {
+            let token = DeviceToken::new(format!("ahpx_unknown_flood_token_{index}"));
+            match verifier.verify(&token).await {
+                Ok(TokenVerdict::Rejected(TokenRejection::Unknown)) => unknown += 1,
+                Err(VerifierError::Unavailable(_)) => refused += 1,
+                other => panic!("unexpected verdict {other:?}"),
+            }
+        }
+        let flood_asks = hub.asks() - asks_before;
+        // Anti-vacuity: the server did answer some of them unknown.
+        assert!(unknown > 0, "no unrecognized token reached the server");
+        assert!(
+            flood_asks < u64::from(UNRECOGNIZED_INTROSPECTION_BURST),
+            "{flood} unrecognized tokens made {flood_asks} introspections"
+        );
+        assert_eq!(unknown + refused, flood);
+
+        // The recognized token is still asked about (the cache is off).
+        let asks = hub.asks();
+        assert!(matches!(
+            verifier.verify(&known).await,
+            Ok(TokenVerdict::Accepted(_))
+        ));
+        assert_eq!(
+            hub.asks(),
+            asks + 1,
+            "a recognized token is never held back"
+        );
+
+        // A second later the budget has refilled: a new token gets through.
+        clock.advance(Duration::from_secs(1));
+        let minted = DeviceToken::new("ahpx_valid_minted_after_the_flood");
+        let verdict = verifier.verify(&minted).await;
+        assert!(
+            matches!(verdict, Ok(TokenVerdict::Accepted(_))),
+            "{verdict:?}"
+        );
+        task.abort();
+    }
+
+    /// While the server is slow, only a bounded number of introspections of
+    /// unrecognized tokens wait on it; the rest are refused at once instead
+    /// of piling onto the server.
+    #[tokio::test]
+    async fn introspections_of_unrecognized_tokens_in_flight_are_bounded() {
+        let hub = ScriptedHub::default();
+        let (client, task) = hub.start().await;
+        let verifier = Arc::new(ServerIntrospectionVerifier::new(
+            Arc::new(client),
+            Duration::ZERO,
+        ));
+        let attempts = 2 * MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT;
+        assert!(attempts <= UNRECOGNIZED_INTROSPECTION_BURST as usize);
+        let asks: Vec<_> = (0..attempts)
+            .map(|index| {
+                let verifier = verifier.clone();
+                tokio::spawn(async move {
+                    let token = DeviceToken::new(format!("ahpx_stall_token_{index}"));
+                    verifier.verify(&token).await
+                })
+            })
+            .collect();
+        // Wait until the asks that were let through have reached the hub.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while hub.stalled.load(Ordering::SeqCst) < MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT as u64
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let most = hub.most_stalled.load(Ordering::SeqCst);
+        // Anti-vacuity: the hub did stall asks.
+        assert!(most > 0, "no ask reached the hub");
+        assert!(
+            most <= MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT as u64,
+            "{most} introspections of unrecognized tokens were in flight at once"
+        );
+        hub.release.notify_waiters();
+        let mut refused = 0;
+        for ask in asks {
+            if let Err(VerifierError::Unavailable(_)) = ask.await.expect("join") {
+                refused += 1;
+            }
+        }
+        assert!(refused >= attempts - MAX_UNRECOGNIZED_INTROSPECTIONS_IN_FLIGHT);
         task.abort();
     }
 

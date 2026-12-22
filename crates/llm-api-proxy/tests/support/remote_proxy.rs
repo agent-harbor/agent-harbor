@@ -1336,3 +1336,36 @@ pub async fn h2_post(
     }
     (status, String::from_utf8_lossy(&text).into_owned())
 }
+
+/// Whether the proxy closed the HTTP/2 connection `client` (as it does when
+/// the connection's device token is rejected): a new stream on it fails
+/// instead of being answered. Polls until `STEP_TIMEOUT`.
+pub async fn h2_connection_closed(
+    client: &mut h2::client::SendRequest<bytes::Bytes>,
+    host: &str,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        let request = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://{host}/v1/models"))
+            .body(())
+            .expect("h2 request");
+        let Ok(ready) = timeout(STEP_TIMEOUT, client.clone().ready()).await else {
+            return false;
+        };
+        let Ok(mut ready) = ready else {
+            return true;
+        };
+        let Ok((response, _)) = ready.send_request(request, true) else {
+            return true;
+        };
+        match timeout(STEP_TIMEOUT, response).await {
+            Ok(Err(_)) => return true,
+            Err(_) => return false,
+            // Answered: not closed yet; the close follows the rejection.
+            Ok(Ok(_)) => sleep(Duration::from_millis(100)).await,
+        }
+    }
+    false
+}
