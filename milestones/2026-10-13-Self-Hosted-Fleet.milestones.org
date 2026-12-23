@@ -919,6 +919,37 @@
     (4) =ah credentials remove <acct>= on one machine, push, and see the other remove it on its
     next background pass; (5) launch an =.enc= account with the vault unlocked.
 
+    Live run, 2026-12-22/23 (=ah= 0.6.25-dev on two NixOS executors, A and B,
+    each joined by the declared vault join of §3.2.2; the approver is a trusted
+    device of the operator):
+    - (1) Done. Each executor's join posted a request. The operator approved
+      it by fingerprint on the trusted device, and the join completed. Both
+      executors and the trusted device report the same vault fingerprint.
+      Each executor's dangling linked key was moved aside, never followed.
+    - (2) Done on B. B's daemon runs under its unit with
+      =AH_VAULT_PASSPHRASE_FILE=. =vault.device= appeared in the hub's
+      =GET /api/v1/executors/<id>/features= with B's new device id only
+      after the unit was restarted. A still advertises its pre-join device
+      id. Filed as
+      =issues/2026-12-23-an-executor-advertises-its-vault-device-only-at-hello-so-a-join-completed-while-connected-stays-invisible-to-the-hub.org=.
+    - (3) Not done yet. A launch from A onto B failed with "device not found
+      in roster": A was approved before B and never learns of B (filed as
+      =issues/2026-12-23-a-vault-device-never-learns-of-devices-approved-after-it-so-it-cannot-project-a-credential-to-them.org=).
+      A launch from B onto A needs A's daemon restarted first, so that its
+      Hello carries the new device id. That restart is waiting for the
+      operator.
+    - (4) Done, with a throwaway API-key account (a fake key; no real account
+      was tombstoned). Added and pushed on A, it appeared on B about a minute
+      later. Removed and pushed on A, B's background pass removed it about
+      two minutes later. B keeps only an empty lock file in the account's
+      key directory.
+    - (5) Done on A, with a throwaway =--encrypted= account (a fake key, a
+      throwaway registry passphrase on stdin). Without the vault passphrase,
+      the launch is refused: "the vault could not provide it either (the
+      vault is locked)". With =AH_VAULT_PASSPHRASE_FILE= set, the credential
+      is read through the vault and the agent starts. The agent then rejects
+      the fake key, as expected.
+
 ** M8: Consistent user-config location (loader)
    :PROPERTIES:
    :status: completed
