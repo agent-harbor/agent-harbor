@@ -1,0 +1,51 @@
+#+TITLE: An executor advertises its vault device only at Hello, so a vault join completed while it is connected stays invisible to the hub, and a re-join leaves the old device id advertised
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-23
+  :observed_in: =ah= 0.6.25-dev on two NixOS executors enrolled with a hub, after the declared vault join (Self-Hosted-Fleet.md §3.2.2) completed on each
+  :area: =crates/ah-cli/src/server/enrollment_pool.rs= (=FeatureAdvertiser=, =advertised_features=), =crates/ah-cli/src/credentials/projection.rs= (=vault_device_feature=)
+  :END:
+
+* Observed
+
+  - Two executors joined the vault while their daemons stayed connected
+    to the hub. =ah credentials device list= on each, and on the approving
+    device, listed them with their new device ids.
+  - =GET /api/v1/executors/<id>/features= on the hub then showed:
+    - on the first executor, *no* =vault.device= feature at all. Its daemon
+      had connected before the join, when the host held no vault of its own;
+    - on the second executor, =vault.device= with =deviceId= set to the
+      device id of the vault the host held *before* the re-join. That vault
+      had been moved aside to =vault/displaced/<ts>/=, and its key no longer
+      opens anything.
+  - A launch onto either executor (§3.6.5) therefore fails, or seals the
+    credential for a device that no longer exists on that host.
+  - Restarting the first executor's daemon unit fixed it. Within a minute
+    the hub listed =vault.device= with the new device id. Nothing short of
+    a restart does it:
+    - =vault_device_feature= is evaluated only when the Hello is built;
+    - =FeatureAdvertiser::for_hello= sends the *cached* inventory on a
+      reconnect and starts a background re-probe, so a changed inventory
+      reaches the hub only on the reconnect *after* that one;
+    - no command or signal makes the daemon reconnect or re-advertise.
+
+* Expected
+
+  - A change to the host's vault membership (a join, or a re-join that
+    moves a held vault aside) re-advertises the executor's features
+    on the live connection, or makes the daemon reconnect with a fresh
+    inventory. The hub should never keep a =deviceId= the host no longer
+    holds.
+  - A test covers it: a daemon connected to an in-process hub completes a
+    join, and the hub's features for that executor carry the new device
+    id without a daemon restart.
+
+* Notes
+
+  - On a shared host, restarting the daemon to work around this
+    interrupts every agent session the daemon serves, so the workaround is
+    not cheap.
+  - Related: =2026-12-09-a-session-scope-daemon-replaces-the-unit-daemon-at-boot-and-the-declared-vault-join-loses-its-passphrase.org=
+    (why the join may complete long after the daemon connected).
