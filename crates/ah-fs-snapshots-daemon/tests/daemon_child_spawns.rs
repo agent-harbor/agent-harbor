@@ -12,15 +12,20 @@
 //!
 //! - a process command constructed with `Command::new` or `Command::from`,
 //!   whether called or named as a function (`.map(Command::new)`), and a
-//!   qualified path to `Command` (`<Command>::new`);
+//!   qualified path to `Command` (`<Command>::new`, after any expression or
+//!   keyword: `return <Command>::new(…)`);
 //! - a second name for `Command`, which would hide a later `X::new` from the
 //!   scan: an import alias (`Command as X`) or a type alias
 //!   (`type X = Command`);
 //! - a function that forks or starts a process without a `Command`: those
 //!   of [`SPAWN_FUNCTIONS`] wherever they are called, named or imported,
 //!   those of [`SYSTEM_SPAWN_FUNCTIONS`] as members of `libc` or `nix`, and
-//!   a glob or renamed import from `libc` or `nix`, which would let a bare
-//!   `system(…)` or a `sys::system(…)` reach `libc`'s.
+//!   a glob or renamed import whose path names `libc` or `nix` anywhere
+//!   (`use libc::*`, `use {libc as sys}`, `use crate::libc as sys`), which
+//!   would let a bare `system(…)` or a `sys::system(…)` reach `libc`'s;
+//! - a foreign declaration of one of those functions
+//!   (`extern "C" { fn system(…); }`), and a foreign function renamed with
+//!   `#[link_name]`, which could bind any of them under another name.
 //!
 //! The scan reads each file as Rust tokens (`proc-macro2`), not as text:
 //! comments and literals are not code, a construction split over lines is
@@ -72,18 +77,31 @@ const SPAWN_FUNCTIONS: &[&str] = &[
 /// Functions that start a process or fork under names too common to reject
 /// on their own (`InstallLayout::system()`, `Arc::clone`, a `daemon`
 /// binding): rejected as a member of one of [`SYSTEM_MODULES`]
-/// (`libc::system`, `nix::sched::clone`, `nix::unistd::daemon`) and in an
-/// import from one of [`SYSTEM_CRATES`]. A bare call or another path can
-/// reach `libc`'s only through such an import, or through a glob or renamed
-/// import from those crates, which the scan rejects too.
+/// (`libc::system`, `nix::sched::clone`, `nix::unistd::daemon`), in an
+/// import that names one of [`SYSTEM_CRATES`], and in a foreign declaration.
+/// A bare call or another path can reach `libc`'s only through such an
+/// import or declaration, or through a glob or renamed import that names
+/// those crates, which the scan rejects too.
 const SYSTEM_SPAWN_FUNCTIONS: &[&str] = &["system", "clone", "clone3", "daemon"];
 
 /// The modules a [`SYSTEM_SPAWN_FUNCTIONS`] name is rejected in.
 const SYSTEM_MODULES: &[&str] = &["libc", "unistd", "sched"];
 
-/// The crates an import of a [`SYSTEM_SPAWN_FUNCTIONS`] name, a glob import
-/// and a renamed import are rejected from.
+/// The crates whose name, anywhere in an import's path, makes the import
+/// of a [`SYSTEM_SPAWN_FUNCTIONS`] name, a glob import and a renamed import
+/// rejected.
 const SYSTEM_CRATES: &[&str] = &["libc", "nix"];
+
+/// Rust's keywords, but for those that begin a path (`crate`, `self`,
+/// `Self`, `super`): a `<` after one opens a qualified path
+/// (`return <Command>::new(…)`), not a list of generic arguments.
+const KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "false",
+    "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "abstract", "become", "box", "do", "final", "macro", "override", "priv", "try",
+    "typeof", "unsized", "virtual", "yield",
+];
 
 /// Spellings that start a process without the hooked helper, one fixture
 /// each: the scan must reject every one, even in the file that holds the
@@ -116,6 +134,14 @@ const REJECTED: &[(&str, &str)] = &[
     (
         "qualified path",
         "fn f() { let _ = <std::process::Command>::new(\"git\"); }",
+    ),
+    (
+        "qualified path after return",
+        "fn f() -> std::process::Command { return <std::process::Command>::new(\"git\"); }",
+    ),
+    (
+        "qualified path after if",
+        "fn f() { if <std::process::Command>::new(\"git\").spawn().is_ok() {} }",
     ),
     (
         "import alias",
@@ -179,6 +205,31 @@ const REJECTED: &[(&str, &str)] = &[
     (
         "renamed libc",
         "use libc as sys;\nfn f() { unsafe { sys::system(c\"id\".as_ptr()) }; }",
+    ),
+    (
+        "renamed import through a crate-local path to libc",
+        "use crate::libc as sys;\nfn f() { unsafe { sys::system(c\"id\".as_ptr()) }; }",
+    ),
+    (
+        "brace-rooted glob import from libc",
+        "use {libc::*};\nfn f() { unsafe { system(c\"id\".as_ptr()) }; }",
+    ),
+    ("brace-rooted renamed import of libc", "use {libc as sys};"),
+    (
+        "brace-rooted glob import from nix, from the global path",
+        "use ::{nix::unistd::*};",
+    ),
+    (
+        "foreign declaration of system",
+        "unsafe extern \"C\" {\n    fn system(command: *const libc::c_char) -> libc::c_int;\n}\nfn f() { unsafe { system(c\"id\".as_ptr()) }; }",
+    ),
+    (
+        "foreign declaration of fork",
+        "extern \"C\" {\n    pub fn fork() -> i32;\n}",
+    ),
+    (
+        "foreign function renamed with link_name",
+        "extern \"C\" {\n    #[link_name = \"system\"]\n    fn run(command: *const libc::c_char) -> libc::c_int;\n}",
     ),
     (
         "renamed nix module",
@@ -253,14 +304,25 @@ const ACCEPTED: &[(&str, &str)] = &[
         "fn f() { forked(); is_system_wide(); popen_mode(); let _: libc::posix_spawn_file_actions_t; }",
     ),
     (
+        "a foreign declaration of another function",
+        "#[cfg(target_os = \"macos\")]\nunsafe extern \"C\" {\n    /// A doc comment.\n    fn csops(pid: libc::pid_t, ops: u32) -> libc::c_int;\n}",
+    ),
+    (
+        "a C function defined here, with one of those names",
+        "extern \"C\" fn system() {}\nunsafe extern \"C\" fn fork_handler() {}",
+    ),
+    (
         "a nix module other than the spawning ones",
         "use nix::unistd::{Pid, setsid};\nfn f() { let _ = nix::sys::signal::kill(pid, None); }",
     ),
 ];
 
 fn log_path(test: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-logs/ah-fs-snapshots-daemon");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("the crate's manifest directory has a repository root")
+        .join("target/test-logs/ah-fs-snapshots-daemon");
     std::fs::create_dir_all(&dir).expect("create test log directory");
     dir.join(format!("{test}-{}.log", std::process::id()))
 }
@@ -400,9 +462,10 @@ fn punct_at(tokens: &[Located], index: Option<usize>, mark: &str) -> bool {
 }
 
 /// Whether the `Command` at `index`, followed by `>` and `::`, ends a
-/// qualified path (`<Command>::new`, `<std::process::Command>::new`) rather
-/// than a list of generic arguments (`Vec::<Command>::new`, whose `<`
-/// follows a name or `::`).
+/// qualified path (`<Command>::new`, `<std::process::Command>::new`,
+/// `return <Command>::new`) rather than a list of generic arguments
+/// (`Vec::<Command>::new`, whose `<` follows a name other than a keyword, or
+/// `::`).
 fn closes_qualified_path(tokens: &[Located], index: usize) -> bool {
     let mut start = index;
     while start >= 2
@@ -418,7 +481,35 @@ fn closes_qualified_path(tokens: &[Located], index: usize) -> bool {
         return false;
     }
     let before = start.checked_sub(2);
-    ident_at(tokens, before).is_none() && !punct_at(tokens, before, "::")
+    match ident_at(tokens, before) {
+        Some(name) => KEYWORDS.contains(&name),
+        None => !punct_at(tokens, before, "::"),
+    }
+}
+
+/// Whether the `{` at `index` opens an `extern` block (`extern "C" {`,
+/// `unsafe extern {`), whose `fn` items declare foreign functions.
+fn opens_extern_block(tokens: &[Located], index: usize) -> bool {
+    let abi = index
+        .checked_sub(1)
+        .filter(|before| matches!(tokens[*before].token, Token::Literal));
+    let keyword = match abi {
+        Some(abi) => abi.checked_sub(1),
+        None => index.checked_sub(1),
+    };
+    ident_at(tokens, keyword) == Some("extern")
+}
+
+/// Whether the `use` or `extern crate` item whose path starts after `index`
+/// names one of [`SYSTEM_CRATES`] anywhere (`use libc::…`, `use {libc::*}`,
+/// `use crate::libc as sys`), read up to its `;`.
+fn names_system_crate(tokens: &[Located], index: usize) -> bool {
+    tokens[index + 1..]
+        .iter()
+        .take_while(|later| !matches!(later.token, Token::Punct(";")))
+        .any(|later| {
+            matches!(&later.token, Token::Ident(name) if SYSTEM_CRATES.contains(&name.as_str()))
+        })
 }
 
 /// Every place in `source` that starts a process without the hooked
@@ -426,16 +517,21 @@ fn closes_qualified_path(tokens: &[Located], index: usize) -> bool {
 fn spawn_sites(source: &str) -> Result<Vec<(usize, String)>, String> {
     let tokens = tokens_of(source)?;
     let mut sites = Vec::new();
-    // The crate of the `use` item being read (`use libc::…;`), until its `;`.
-    let mut import_root: Option<Option<String>> = None;
+    // While a `use` or `extern crate` item is read, until its `;`: whether
+    // its path names a system crate.
+    let mut import: Option<bool> = None;
+    // One entry per open `{`: whether it opens an `extern` block.
+    let mut braces: Vec<bool> = Vec::new();
     for (index, located) in tokens.iter().enumerate() {
         let Token::Ident(name) = &located.token else {
             if punct_at(&tokens, Some(index), ";") {
-                import_root = None;
-            } else if punct_at(&tokens, Some(index), "*")
-                && matches!(&import_root, Some(Some(root)) if SYSTEM_CRATES.contains(&root.as_str()))
-            {
-                sites.push((located.line, "glob import from a system crate".to_owned()));
+                import = None;
+            } else if punct_at(&tokens, Some(index), "{") {
+                braces.push(opens_extern_block(&tokens, index));
+            } else if punct_at(&tokens, Some(index), "}") {
+                braces.pop();
+            } else if punct_at(&tokens, Some(index), "*") && import == Some(true) {
+                sites.push((located.line, "glob import naming a system crate".to_owned()));
             }
             continue;
         };
@@ -444,25 +540,31 @@ fn spawn_sites(source: &str) -> Result<Vec<(usize, String)>, String> {
         let next_ident = ident_at(&tokens, after);
         let line = located.line;
 
-        if name == "use" && !punct_at(&tokens, after, "<") {
-            // `use<'a>` is precise capturing in a signature, not an import.
-            let root = if punct_at(&tokens, after, "::") {
-                Some(index + 2)
-            } else {
-                after
-            };
-            import_root = Some(ident_at(&tokens, root).map(str::to_owned));
+        // `use<'a>` is precise capturing in a signature, not an import.
+        if (name == "use" && !punct_at(&tokens, after, "<"))
+            || (name == "crate" && ident_at(&tokens, before) == Some("extern"))
+        {
+            import = Some(names_system_crate(&tokens, index));
             continue;
         }
-        if name == "crate" && ident_at(&tokens, before) == Some("extern") {
-            import_root = Some(next_ident.map(str::to_owned));
-            continue;
-        }
-        let from_system_crate =
-            matches!(&import_root, Some(Some(root)) if SYSTEM_CRATES.contains(&root.as_str()));
+        let from_system_crate = import == Some(true);
         if name == "as" && from_system_crate {
-            sites.push((line, "renamed import from a system crate".to_owned()));
+            sites.push((line, "renamed import naming a system crate".to_owned()));
             continue;
+        }
+        if braces.last() == Some(&true) {
+            // An item of an `extern` block: a foreign declaration.
+            if name == "link_name" {
+                sites.push((line, "#[link_name] on a foreign function".to_owned()));
+                continue;
+            }
+            let spawning = |declared: &&str| {
+                SPAWN_FUNCTIONS.contains(declared) || SYSTEM_SPAWN_FUNCTIONS.contains(declared)
+            };
+            if let Some(declared) = next_ident.filter(spawning).filter(|_| name == "fn") {
+                sites.push((line, format!("foreign declaration of {declared}")));
+                continue;
+            }
         }
         let member = punct_at(&tokens, before, "::");
         let method = punct_at(&tokens, before, ".")
@@ -504,7 +606,7 @@ fn spawn_sites(source: &str) -> Result<Vec<(usize, String)>, String> {
             }
         } else if SPAWN_FUNCTIONS.contains(&name.as_str()) && !method {
             let called = punct_at(&tokens, after, "(");
-            if member || called || next_ident == Some("as") || import_root.is_some() {
+            if member || called || next_ident == Some("as") || import.is_some() {
                 sites.push((line, name.clone()));
             }
         } else if SYSTEM_SPAWN_FUNCTIONS.contains(&name.as_str()) && !punct_at(&tokens, before, ".")
