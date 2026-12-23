@@ -21,7 +21,7 @@ Procedure:
    posture** (the `CONSENT_BOUNDARY`, `AUTONOMY_BIAS`, `OPERATOR_RESPONSE_LATENCY`, and
    `CONCURRENT_USER_SESSIONS` values in the Injected Context below, interpreted per
    `.ah/autonomy.md` or `ah-lib/roles/default-autonomy.md`, `FM-AREQ30`):
-   - If the specs already settle the question, answer it and cite the spec section.
+   - If within the consent boundary (never security or sandbox loosening, credentials—including any pending credential-minting principle—spending or billing, public publication, or requirement/principle approval) and the governing specs or approved product `Design-Principles.md` (informed by online state-of-the-art research, which never acts as authority on its own; search queries state the generic technical question only, never workspace code, names, paths, or private content) settle the question within existing requirements, answer it and cite the governing spec or principle section and supporting research.
    - If within the boundary and your self-adjusting autonomy posture permits, decide the answer.
    - Otherwise, if the specs leave a gap the question does not put plainly, **reframe** it: a
      feedback request asking only the gap, in the specs' words, as the shared prefix says.

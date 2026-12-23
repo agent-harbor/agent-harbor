@@ -43,6 +43,28 @@ Structure specifications as a **modular, chunk-friendly wiki** (the Karpathy wik
 - **Dense Cross-Linking**: Connect related documents using explicit relative markdown links (e.g. `[Session Protocol](../protocols/session.md)`). Dense links create an explorable knowledge graph that agents can traverse systematically.
 - **Root Indexes as Routing Tables**: Root index files should be lightweight directories of pointers, not consolidated copy-pastes of detail pages.
 
+## Specifications as Token-Efficient Semantic Compression
+
+Specifications are **not code**. Their purpose is to compress what the software must do into as few tokens as possible so the prose remains fast, clear, and easy to read for both humans and AI agents (see [Authoring-Prose-For-Agents.md](Authoring-Prose-For-Agents.md)):
+
+- **Compress via Established Concepts**: Refer to standard protocols, well-known computer-science primitives, and established industry patterns (for example, _POSIX child exit-status propagation_, _RFC 9700 / BCP 212 backend-for-frontend session cookies_, _transactional outbox_, _cgroup v2 `populated` emptiness_) instead of re-deriving standard mechanics in prose.
+- **Keep Implementation Mechanics in Code**: Do not turn specifications into prose pseudo-code (line-by-line control flow, internal helper signatures, or language-specific struct boilerplate). Specifications own requirements, external contracts, security boundaries, and architectural invariants; code and automated tests own implementation mechanics.
+
+## Design Principles and Mandatory Online State-of-the-Art Research
+
+Recurring engineering trade-offs are settled once through **Design Principles** rather than re-litigated across narrow tickets:
+
+- **Three-Layer Principles Architecture**: Shared cross-product principles live in [`metacraft-dev-guidelines/policies/design-principles.md`](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/design-principles.md); each product family selects the shared principles it follows and adds domain-specific principles in its own `Design-Principles.md` (for Agent Harbor, [`specs/Design-Principles.md`](../../specs/Design-Principles.md); clauses marked `PENDING` carry no autonomous force until confirmed first-hand by the developer).
+- **Mandatory Online State-of-the-Art Research**: Before making, reviewing, or auto-answering any non-trivial design choice, survey the current state of the art online across leading open-source and commercial systems, formal standards and RFCs, upstream vendor documentation, and recent engineering literature. Web research informs engineering trade-offs within requirements and approved principles and never acts as an authority of its own. A search query states the generic technical question only, never the workspace's code, internal names, paths, or private content.
+
+## Verifiable Truthfulness of Specifications and Product Claims
+
+Specifications, user documentation, capability tables, and CLI surfaces follow a three-part truthfulness contract during development:
+
+1. **Mechanism and Measurement Backing**: Every normative guarantee, capability matrix cell, CLI verb or option, contract clause, and quantitative performance or scale claim must be backed on every claimed tier by an active enforcement mechanism and an automated verification check or reproducible benchmark under stated conditions.
+2. **Same-Change Alignment of Descriptive Overstatements**: Whenever non-requirement design prose, command help, or user documentation asserts broader behavior than the system enforces or measures, close the gap in the same change—either by implementing and verifying the mechanism, or by scoping the statement concisely to its verified boundary and withholding unmeasured numbers (without bloating the specification into pseudo-code).
+3. **Inviolability of Owner Requirements**: Agents and implementers must never narrow, weaken, or delete an owner requirement to match incomplete code. When fulfilling an owner requirement proves infeasible or unmeasured at a milestone boundary, escalate the concrete gap and trade-offs to the developer.
+
 ## Authoritative Requirements vs. Design
 
 Every statement in a specification is one of two kinds, and they differ sharply in who may change them:

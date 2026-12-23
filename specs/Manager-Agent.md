@@ -4058,6 +4058,47 @@ time by writing a short Markdown document in their workspace at **`.ah/autonomy.
   (`ah-lib/roles/default-autonomy.md`) kicks in automatically, instructing the Manager
   to apply the self-adjusting response-time + concurrent-sessions model above.
 
+<a id="adopting-design-principles-to-increase-aligned-autonomy"></a>
+
+### Adopting Design Principles to Increase Aligned Autonomy
+
+Raw autonomy knobs and time-based autonomy curves trade fewer developer
+interruptions against a higher risk of unguided Manager guessing. Adopting
+explicit, general **Design Principles**—approved shared organization principles
+together with the product's [`Design-Principles.md`](Design-Principles.md)
+(excluding any clause marked `PENDING`)—is the primary way to **increase agent
+autonomy and alignment simultaneously** within the consent boundary:
+
+1. **Upstream Question Elimination:** Within the consent boundary (never for
+   security or sandbox loosening, credentials, spending or billing, public
+   publication, or requirement/principle approval), implementers consult the
+   product's approved `Design-Principles.md` and conduct privacy-safe online
+   state-of-the-art research before raising a blocking or asynchronous question
+   ([Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md)).
+   In-boundary technical choices already settled by requirements, committed
+   specifications, or approved principles never become questions.
+2. **Principle-Grounded Manager Resolution:** When evaluating a sub-agent's
+   question, the Manager checks authority in strict precedence order—owner
+   requirements, governing domain specifications, and approved product/shared
+   `Design-Principles.md` (excluding `PENDING` clauses), using online
+   state-of-the-art research to inform technical trade-offs (never as standalone
+   authority, and without workspace code, names, paths, or private content in
+   queries). Whenever approved principles settle the design within existing
+   requirements and the consent boundary permits, the Manager answers
+   immediately (at any point on the autonomy curve) citing the governing
+   principle and research sources.
+3. **Reaction-Paced Batch Settlement:** When newly adopted principles settle a
+   backlog of open questions across active sessions, answer notifications are
+   paced per recipient session (waiting for an active target session to process
+   its notification and return to an idle/waiting state before delivering its
+   next answer) so recipient agents do not drop or conflate rapid mid-turn
+   notifications.
+4. **Synthesizing Candidate Principles from Question Clusters:** When open
+   questions or review findings cluster around recurring trade-offs, the Manager
+   (or spec-refinement supervisor) proposes candidate general, objective-driven
+   Design Principles to the developer so adopting a single principle settles the
+   entire class of present and future questions.
+
 ### The consent boundary and the `--auto-answer` knob
 
 Which of the four actions above the Manager is **permitted** to take at all is governed by the

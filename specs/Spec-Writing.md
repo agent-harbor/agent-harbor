@@ -38,6 +38,18 @@ and refinement are different problems and get different loop modes.
   finding that would change an authoritative requirement goes to the developer
   as a `requirements.change` decision (see
   [Findings against authoritative requirements](#findings-against-authoritative-requirements)).
+- **Keep specifications compressed, never turning specs into prose code.**
+  Express contracts in minimal tokens by referencing established protocols,
+  domain terminology, and standard patterns
+  ([Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#specifications-as-token-efficient-semantic-compression)),
+  relying on periodic consolidation passes to strip code-like bloat.
+- **Ground design in adopted Design Principles, online state-of-the-art research, and verifiable truthfulness.**
+  Generation and refinement evaluate designs against approved
+  [`Design-Principles.md`](Design-Principles.md) (excluding any clause marked
+  `PENDING`), privacy-safe online state-of-the-art research (informing choices
+  without acting as standalone authority), and the three-part truthfulness
+  contract in
+  [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#verifiable-truthfulness-of-specifications-and-product-claims).
 - **Agentic where judgment dominates, rigid where it doesn't**: an agentic
   supervisor for refinement that calls deterministic, verifiable tools
   (bundle / review / triage / apply / lint / commit) for every mechanical step.
@@ -918,7 +930,7 @@ concretely: a seat charge specified in two mutually-exclusive Stripe modes; the
 same authority defined in two places; one control-log table defined twice with
 incompatible schemas — each _introduced_ by a well-meaning additive round.)
 
-The counterweight is a mandatory **consolidation pass** every few rounds that:
+The counterweight is a mandatory **consolidation pass** every few rounds (enforcing [token-efficient semantic compression](../ah-lib/guides/Spec-Driven-Development.md#specifications-as-token-efficient-semantic-compression) so specs never degenerate into prose code) that:
 
 - removes redundant and superseded text,
 - resolves internal contradictions (single source of truth per concept),

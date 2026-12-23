@@ -580,6 +580,24 @@ production configuration gives one yet, so in a shipped daemon or hub the settin
 still does not change when a running session is answered
 ([issue](../issues/2026-11-05-manager-has-no-evaluation-scheduler.org)).
 
+### Interaction with adopted Design Principles and batch pacing
+
+While `--auto-answer` and the consent boundary gate _permission_ (never
+permitting autonomous resolution of security or sandbox loosening, credentials
+including any `PENDING` credential-minting clause, spending or billing, public
+publication, or requirement/principle approval) and `AutonomyCurve` shapes
+_timing_ for open-ended judgment calls, adopting approved product and shared
+[`Design-Principles.md`](Design-Principles.md) widens the class of in-boundary
+technical questions the Manager can answer immediately with high-confidence
+alignment, informed by online state-of-the-art research (which informs
+trade-offs without acting as standalone authority, using generic technical
+search queries that carry no workspace code, internal names, paths, or private
+content;
+[Manager-Agent.md → Adopting Design Principles to Increase Aligned Autonomy](Manager-Agent.md#adopting-design-principles-to-increase-aligned-autonomy)).
+When settling multiple queued questions after a principle is adopted, delivery
+is paced per target session so each active session has time to react to an
+arriving answer notification before receiving another.
+
 ## Human Fallback: Inline Card + Inbox-on-Stop
 
 When a blocking question's category is **not** in `--auto-answer` (so Agent Harbor will not

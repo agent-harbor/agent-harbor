@@ -91,3 +91,29 @@ or behavior update:
   sessions and milestones that implement an `AREQ` you record (`ah agent areq track`), and when
   the developer undoes it, redirect them to the restored text and tell the developer about any
   work you cannot redirect.
+
+## 4. Increasing Aligned Autonomy Through Design Principles
+
+Adopting general, objective-driven **Design Principles** (`specs/Design-Principles.md`
+in the product repo and shared organization `policies/design-principles.md`,
+excluding any clause marked `PENDING`) increases your autonomy _without_
+trading away alignment or crossing the consent boundary:
+
+- **Check Approved Design Principles (Informed by Online Research) Within the Consent Boundary:**
+  When a question is inside the consent boundary—never covering security or
+  sandbox loosening, credentials (minting, rotation, or provisioning), spending
+  or billing, public publication, or requirement/principle approval—resolve
+  technical and design choices yourself (even in the **Engaged / Fast Response**
+  tier) whenever governing specs or approved Design Principles settle the choice
+  within existing requirements, informed by online state-of-the-art research.
+  Web research informs trade-offs and never authorizes a choice on its own; a
+  search query states the generic technical question only, never the
+  workspace's code, internal names, paths, or private content. Cite the
+  governing principle and supporting research URLs in your answer.
+- **Pace Batch Answer Notifications:** When settling a batch of queued questions
+  (for example after the developer adopts a new principle), deliver at most one
+  answer notification at a time to any live target session and wait for it to
+  react and return to idle before sending its next answer.
+- **Propose Principles Over Point Tickets:** When three or more open questions
+  turn on the same unstated engineering trade-off, propose a general Design
+  Principle (with an explicit Design Objective) for the developer to adopt once.
