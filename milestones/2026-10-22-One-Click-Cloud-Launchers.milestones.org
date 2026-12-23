@@ -488,43 +488,43 @@
       sections: Health Check & Operational Verification; Runtime Selection §3 (health statement)
       summary: Replaces every GET /api/v1/health statement with the real public GET /api/v1/healthz returning {status, timestamp} only (it must stay free of deployment facts), and specifies an authenticated detail endpoint for edition, deployment_mode, bootstrap_redeemed and storage_mounted. PROPOSED path GET /api/v1/server/status, 401 without credentials; reasoning: resources are nouns under /api/v1 (/platform/capabilities, /version, /readyz), only the probes and the OpenAPI document are exempt from authentication in auth_middleware, so a new route is authenticated by default and the detail does not go on the public probe. States that ah server status finds the hub's server.pid under AH_HUB_STATE_DIR. Not implemented: the implementation is test-first after the wording is reviewed. specs/CLI/server.md needed no change (it names /api/v1/healthz and already states the pid fallback).
       commits: 049b7b8a41
-      approval: pending; decision approved 2026-11-23 by operator (relayed by fm-mgr), the drafted wording awaits the operator's review
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr; B7; the decision was approved 2026-11-23)
 
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: Mode 1 (new amendment paragraph); Runtime Selection §3 table and placeholder certificate paragraph, §4 ordering, §8 acme and custom tests
       summary: Wording fixes: on the appliance image the ACME client is =lego= run from the hub module's own unit, not NixOS's security.acme (whose domain, virtual host and paths are evaluated at build time); the ACME directory URL is an option of the hub's NixOS module so a VM test points it at pebble, and is not a launcher key (setting it in hub-launcher.env is an unknown key); in every mode other than acme the ACME units and timers exist but are inactive and never started; the placeholder certificate while issuance is pending is the image's own responsibility and never the internal CA's.
       commits: 049b7b8a41
-      approval: pending; decision approved 2026-11-23 by operator (relayed by fm-mgr), the drafted wording awaits the operator's review
+      approval: approved 2026-11-27 by operator (relayed by fm-mgr; the wording confirmed as written; the decision was approved 2026-11-23)
 
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: First-boot UserData; Runtime Selection §1
       summary: The launcher parameter that becomes AH_DATABASE_BACKEND is =database_backend= in Terraform (AWS, GCP, Azure, Hetzner, DigitalOcean and OCI modules, and the OCI schema and the Hetzner and DigitalOcean documents), =DatabaseBackend= in CloudFormation and =databaseBackend= in ARM and Bicep; values sqlite and postgresql, default sqlite, anything else refused before an instance exists; written to hub-launcher.env in every document. Not implemented in the launcher.
       commits: 049b7b8a41
-      approval: pending; technical decision fm-mgr 2026-11-23, awaits the operator's review
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr; B7; technical decision fm-mgr 2026-11-23)
 
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: Runtime Selection §7 (the -postgresql image)
       summary: The retirement of the -postgresql image stands: no hard reason to keep it was found. The ah-oss-hub-postgresql-<system> configurations and ah-oss-hub-image-postgresql packages are to be deleted by the implementation.
       commits: 049b7b8a41
-      approval: pending; technical decision fm-mgr 2026-11-23, awaits the operator's review
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr; B7; technical decision fm-mgr 2026-11-23)
 
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: Release Pipeline & Documentation (new amendment after the publishing paragraph)
       summary: The release workflow builds the OSS Hub images (x86_64, arm64 and the provider formats) in a job that runs on release-tag pushes only; the sentence 'image building and publishing is an external step' becomes 'the release workflow builds the images; publishing them to the providers is the external step'. Secrets allow-list: a read-only checkout token and the attic pull and push tokens, nothing else, no provider credential; a Rust test pins exactly that list. Images go to the attic cache and only SHA256SUMS is attached to the release. The ah in the image is the release-channel ah of the tag. The arm64 leg runs on the infra repo's arm64 builder, class eph-linux-arm64 (an ephemeral Tart Linux VM on the Apple-silicon host m3); whether that guest has Nix, KVM, disk and attic access is UNVERIFIED (the Ephemeral Runner Fleet runbook is silent). Marked specified, not yet implemented: the workflow has no such job yet. Operator decision for the allow-list, the cache and checksum-only attachment and the arm64 builder (Q2, Q4); the release-channel ah is an fm-mgr technical decision (Q3) and is awaiting review with the rest.
       commits: 049b7b8a41
-      approval: pending; decision approved 2026-11-23 by operator (relayed by fm-mgr), the drafted wording awaits the operator's review
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr; B7; the decision was approved 2026-11-23)
 
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: Provider-Specific Launchers 1. AWS (new Image import bullet)
       summary: The primary route from the raw disk to an AMI is the EBS direct APIs (StartSnapshot, PutSnapshotBlock, CompleteSnapshot, as a coldsnap-style tool does) then RegisterImage with UEFI boot mode; ec2 import-image is only an x86_64 fallback, documented as such, because Amazon documents no ARM64 and no NixOS support for it. Specified, not yet implemented.
       commits: 049b7b8a41
-      approval: pending; technical decision fm-mgr 2026-11-23, awaits the operator's review
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr; B7; technical decision fm-mgr 2026-11-23)
 
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: Summary; Provider-Specific Launchers 2. GCP; Release Pipeline (artifact list)
       summary: Replaces Google Cloud Deployment Manager (support ended 2026-04-01 per Google's documentation as read by an agent, not re-verified) before M3 completes: the Terraform module is the one definition of the resources, offered through Infrastructure Manager or a Cloud Shell Open in button (which of the two is the implementer's choice, recorded here); the packaging/cloud-launchers/gcp/deployment.yaml template and its tests are dropped, and the Deployment Manager retention note (--delete-policy=ABANDON) goes with it. IMPLEMENTED 2026-11-23 (Cloud Shell button; see Implementation Notes, GCP REPLACEMENT): the repository no longer holds the Deployment Manager files.
       commits: 049b7b8a41
-      approval: pending; decision approved 2026-11-23 by operator (relayed by fm-mgr), the drafted wording awaits the operator's review
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr; B7; the decision was approved 2026-11-23)
 
     - spec: specs/One-Click-Cloud-Launchers.md
       sections: Provider-Specific Launchers 6. OCI; Release Pipeline (launch links)
