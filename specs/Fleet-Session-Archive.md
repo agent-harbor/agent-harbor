@@ -1121,6 +1121,50 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     2026-12-01): it runs on the server's host, by whoever may read that
     host's key storage. A database without the table (no import yet)
     prints no rows and a zero total.
+- **The backfill's reconciliation** (FSA8). The census above and each
+  host's `ah session import --count` report are joined offline into one
+  table that says, per host and agent, whether the server holds what the
+  host would import.
+  - **Command.** `scripts/session_import_reconcile.py --census <file>
+--count <file>... [--org <org_id>] [--json] [--require-reconciled]`.
+    It reads files only: the census (`ah.server-import-census.v1`, taken
+    on the server's host) and one `--count` report per host
+    (`ah.session-import-count.v1`). It calls no server and writes nothing.
+  - **Strict input.** A file whose schema, member types or counts are not
+    as specified is refused: every count is a non-negative integer, and a
+    report's `local` equals the sum of its five categories, per agent and
+    in its totals. Two reports for one host or one `origin_node`, reports
+    against different servers, and a census naming more than one
+    `org_id` without `--org` are refused too. Refused input exits `2`,
+    with the reason on stderr and nothing on stdout.
+  - **The join.** Census rows are summed per `(origin_node, agent)` over
+    `origin_host`. For each host and each agent in its report or in the
+    census rows of its `origin_node`, the row gives the server's
+    `sessions` and `native_bytes`, the host's five categories, `registered`
+    (`held_current + held_older + growing + upload_unfinished`, the host's
+    sessions the server has a row for) and `server_only` (`sessions -
+registered`, rows whose native session the host no longer reports).
+  - **Verdict.** A row is `reconciled` when `missing`, `held_older` and
+    `upload_unfinished` are zero and `server_only` is not negative;
+    `growing` counts as held. A negative `server_only` is `inconsistent`,
+    since the host counts more registered sessions than the server has rows.
+    Anything else is `pending`. A host is reconciled when all its rows
+    are. Each host also shows its report's markers (`retry`,
+    `unconvertible`, `excluded`), because excluded sessions are accounted
+    for there rather than in the counts.
+  - **Census origins with no report.** Census rows whose `origin_node` no
+    report names are listed apart, as `unreported` (a host not counted,
+    or offline). They do not make the table pending.
+  - **Output.** A table by default. With `--json`, one object of schema
+    `ah.session-import-reconcile.v1`, with the members:
+    - `schema`, `org_id`, `server`;
+    - `hosts`, each with `host`, `origin_node`, `rows`, `totals`, `markers`
+      and `reconciled`;
+    - `unreported`;
+    - `totals`;
+    - `reconciled`.
+  - **Exit status.** `0` whatever the counts. With `--require-reconciled`,
+    it is `1` when any host is not reconciled, so a check can gate on it.
 - **Which of a host's sessions the server holds** (HSS1). The census above
   is aggregate and runs on the server's host only. A host also needs to know,
   for each of its own sessions, whether the server holds it as it is now. That
