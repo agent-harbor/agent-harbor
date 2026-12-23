@@ -118,10 +118,51 @@ pub fn dev_mode_for(channel: crate::BuildChannel, dev_mode: bool) -> bool {
 /// (`issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`).
 /// A process that never resolved a directory before its own was removed
 /// still asks git, as before.
+///
+/// # A settled root
+///
+/// Once [`settle_workspace_root`] has run, the answer is the settled one,
+/// whatever the working directory has become, and no process is started.
 pub fn detect_workspace_root() -> Option<PathBuf> {
+    if let Some(settled) = SETTLED_WORKTREE_ROOT.get() {
+        return settled.clone();
+    }
+    memoized_workspace_root()
+}
+
+/// Settle this process's worktree root for the rest of its life, and return
+/// it.
+///
+/// Where dev mode governs this build's paths ([`dev_mode_applies`]), the root
+/// is resolved now, as [`detect_workspace_root`] would resolve it (at most one
+/// `git rev-parse`). Elsewhere no path names a worktree namespace
+/// ([`worktree_suffix_for`] never asks), so nothing is resolved and the
+/// settled answer is `None`. Every later [`detect_workspace_root`] in the
+/// process answers with the settled root and starts no process; the first
+/// call decides, and later calls return its answer.
+///
+/// A server calls this before it accepts its first client, so that its paths
+/// derive from one root for its whole life and serving a request never starts
+/// a process to find that root (SEC-720).
+pub fn settle_workspace_root() -> Option<PathBuf> {
+    SETTLED_WORKTREE_ROOT
+        .get_or_init(|| {
+            if dev_mode_applies() {
+                memoized_workspace_root()
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+/// [`detect_workspace_root`] before a root is settled: the per-directory
+/// memo, then git.
+fn memoized_workspace_root() -> Option<PathBuf> {
     let last = LAST_WORKTREE_ROOT.get_or_init(|| Mutex::new(None));
     // Without a working directory there is no cache key: the directory was
-    // removed (or is unreadable), so the last answer stands (see above).
+    // removed (or is unreadable), so the last answer stands (see
+    // `detect_workspace_root`).
     let Some(cwd) = std::env::current_dir().ok() else {
         if let Some(previous) = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
         {
@@ -156,6 +197,10 @@ static WORKTREE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = Once
 /// could name: the answer once that directory is gone. `None` until the
 /// first answer.
 static LAST_WORKTREE_ROOT: OnceLock<Mutex<Option<Option<PathBuf>>>> = OnceLock::new();
+
+/// The root [`settle_workspace_root`] fixed for the rest of the process.
+/// Unset until it runs; once set, [`detect_workspace_root`] answers with it.
+static SETTLED_WORKTREE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Ask git for the current worktree root. The uncached half of
 /// [`detect_workspace_root`].
@@ -789,6 +834,93 @@ mod tests {
              namespace (to the user's primary state)"
         );
         assert_eq!(after_removal_identifier, in_repo_identifier);
+    }
+
+    /// A settled root answers every later lookup in the process, whatever the
+    /// working directory has become, and no later lookup asks git (SEC-720).
+    ///
+    /// The root is settled in one repository and looked up again from
+    /// another, for which git answers differently. The memo keeps an entry for
+    /// every directory it asks git for, and none appears for the second, so
+    /// no process was started for it. Changes the process's environment and
+    /// working directory, so it relies on nextest's process per test, as the
+    /// test above does.
+    #[test]
+    fn test_a_settled_root_answers_every_later_lookup_without_git() {
+        if crate::BUILD_CHANNEL != crate::BuildChannel::Dev {
+            // A `release` build settles no root (the next test).
+            return;
+        }
+        let original = std::env::current_dir().expect("a working directory");
+        let original_dev_mode = std::env::var_os("AH_DEV_MODE");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let [settled_in, looked_up_in] = ["settled", "other"].map(|name| {
+            let repository = temp.path().join(name);
+            std::fs::create_dir_all(&repository).expect("create a repository");
+            let init = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repository)
+                .status()
+                .expect("run git init");
+            assert!(init.success(), "git init failed: {init}");
+            repository.canonicalize().expect("a canonical repository path")
+        });
+        std::env::set_var("AH_DEV_MODE", "1");
+
+        std::env::set_current_dir(&settled_in).expect("enter the first repository");
+        let settled = settle_workspace_root();
+        std::env::set_current_dir(&looked_up_in).expect("enter the second repository");
+        let later = detect_workspace_root();
+        let later_identifier = current_workspace_identifier();
+        let settled_again = settle_workspace_root();
+        let asked_git_later = WORKTREE_ROOTS
+            .get()
+            .is_some_and(|memo| memo.lock().expect("memo").contains_key(&looked_up_in));
+
+        std::env::set_current_dir(&original).expect("restore the working directory");
+        match original_dev_mode {
+            Some(value) => std::env::set_var("AH_DEV_MODE", value),
+            None => std::env::remove_var("AH_DEV_MODE"),
+        }
+        assert_eq!(
+            settled.as_ref(),
+            Some(&settled_in),
+            "settling resolves the worktree root of the directory the process is in"
+        );
+        assert_eq!(
+            later, settled,
+            "a later lookup answers with the settled root"
+        );
+        assert_eq!(
+            later_identifier,
+            settled.as_deref().map(workspace_identifier)
+        );
+        assert_eq!(settled_again, settled, "the first settlement decides");
+        assert!(
+            !asked_git_later,
+            "a lookup after settling started no process"
+        );
+    }
+
+    /// Outside dev mode settling resolves nothing: the settled root is `None`
+    /// and no lookup, then or later, starts a process, though this test runs
+    /// inside the repository's worktree. Relies on nextest's process per test
+    /// (a memo nothing has used yet).
+    #[test]
+    fn test_settling_outside_dev_mode_starts_no_process() {
+        std::env::remove_var("AH_DEV_MODE");
+        let settled = settle_workspace_root();
+        let later = detect_workspace_root();
+
+        assert_eq!(settled, None, "outside dev mode no root is settled");
+        assert_eq!(
+            later, None,
+            "a later lookup answers with the settled `None`"
+        );
+        assert!(
+            WORKTREE_ROOTS.get().is_none() && LAST_WORKTREE_ROOT.get().is_none(),
+            "neither settling nor the later lookup asked git"
+        );
     }
 
     #[test]

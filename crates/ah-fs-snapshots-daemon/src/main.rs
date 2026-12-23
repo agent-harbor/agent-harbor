@@ -932,6 +932,8 @@ async fn run_stdin_mode(state: Arc<DaemonState>, signals: ShutdownSignals) -> Re
         operation = "stdin_mode_init",
         "Initializing stdin mode for SSZ command processing"
     );
+    // Before the first request is read (SEC-720).
+    server::settle_worktree_root();
     debug!(
         operation = "stdin_reader_ready",
         "Stdin reader initialized and ready for input"

@@ -1040,6 +1040,20 @@ impl ListenerOrigin {
 /// How often a pending replacement re-checks the idle predicate.
 const REPLACEMENT_CHECK_EVERY: Duration = Duration::from_secs(1);
 
+/// Settle the worktree root the daemon's paths derive from. Each way of
+/// serving calls this before it reads its first request (SEC-720): every path
+/// the daemon resolves afterwards derives from that one root, and serving a
+/// request never starts a process to find it
+/// ([`ah_domain_types::workspace::settle_workspace_root`]).
+pub(crate) fn settle_worktree_root() {
+    let root = ah_domain_types::workspace::settle_workspace_root();
+    debug!(
+        operation = "settle_worktree_root",
+        root = ?root,
+        "Settled the worktree root the daemon's paths derive from"
+    );
+}
+
 pub struct DaemonServer {
     socket_path: PathBuf,
     listener: Option<UnixListener>,
@@ -1356,6 +1370,8 @@ impl DaemonServer {
 
     pub async fn run(&mut self) -> Result<()> {
         debug!(operation = "server_run_start", "Starting server run loop");
+        // Before the first client is accepted (SEC-720).
+        settle_worktree_root();
         let listener = self.listener.take().ok_or_else(|| anyhow!("Server not initialized"))?;
         let mut stream = UnixListenerStream::new(listener);
         debug!(
