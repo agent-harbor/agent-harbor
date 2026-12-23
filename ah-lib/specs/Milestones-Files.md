@@ -935,13 +935,13 @@ Each of the four is one milestone subsection:
       approval: approved 2026-10-21 by operator (feedback fb-81c2)
 ```
 
-| Field      | Required | Meaning                                                                                                                                                                                                                                                                                                                 |
-| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                                                                                                                                 |
-| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                                                                                                                               |
-| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                                                                                                                                       |
-| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                                                                                                                                           |
-| `approval` | Yes      | `pending`; `approved <date> by <who>`, optionally followed by one space and a parenthesised note `(<note>)` of free text that is not checked (for example the decision's id, `relayed by <relay>` or `feedback <id>`); or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
+| Field      | Required | Meaning                                                                                                                                                                                                                                                                                           |
+| ---------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                                                                                                           |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                                                                                                         |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                                                                                                                 |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                                                                                                                     |
+| `approval` | Yes      | `pending`; `approved <date> by <who>`, optionally followed by one space and a parenthesised note `(<note>)` of free text that is not checked (for example the decision's id or `feedback <id>`); or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
 
 The value grammar is the Verification entries' (raw to end-of-line). Keep brackets,
 Org markup, embedded colons and quotes in the stored values. For approval
@@ -958,18 +958,33 @@ implementation and is not a structural lint failure. An approved value reads
 `<who>` alone or `<who>` followed by a space and `(` and ending in `)`. `<who>`
 is the text before the first space followed by `(`; it is non-empty after
 trimming and contains no `(` or `)`. The parenthesised note is free text that
-is never interpreted: it can name the decision, the feedback request
-(`feedback <id>`), the relay (`relayed by <relay>`) or anything else that helps
-a reader find the approval. The date is exactly ten ASCII characters in
+is never interpreted by the parser: it can name the decision, the direct
+feedback request (`feedback <id>`), or anything else that helps a reader verify
+the first-hand approval. The date is exactly ten ASCII characters in
 `YYYY-MM-DD` form — a four-digit unsigned year, two-digit month and day —
 naming a real calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are
-malformed). For example, a relayed operator decision can read
-`approved 2026-11-04 by operator (relayed by fm-mgr)`.
+malformed). For example, a direct first-hand operator decision reads
+`approved 2026-11-04 by operator (feedback <id>)`.
 
-An approval covers the change the operator was shown: the commits the entry lists
-when the approval is given. A later commit that changes the entry's spec is added to
-`commits`, and the entry returns to `approval: pending` until the operator approves
-it again; an approval is never carried over to content the operator has not seen.
+**First-hand human developer requirement in `required` mode.** Although `<who>`
+is parsed syntactically as non-empty text, under `[milestones] spec-approval =
+"required"` only **first-hand approval by `operator` or a named human
+developer** in an untainted developer channel satisfies the gate: an agent, an
+owning manager, or a manager or agent relay is not first-hand
+approval and must never be recorded as `approved`. An approval covers the exact
+commits the entry lists when the developer gave it; a later commit touching the
+entry's spec is added to `commits`, and the entry returns to `approval: pending`
+until the developer approves it again. (_`[PROPOSED]` — Diff-aware
+`design-approved` tier_: because `ah milestone check` cannot yet distinguish an
+`<NS>-REQ<n>` or `Design-Principles.md` change from a revisable `Design` change,
+every non-`editorial` entry requires first-hand developer `approved <date> by
+<developer>` today. A proposed extension introduces a separate
+`design-approved <date> by <independent-reviewer> (<note>)` marker accepted by
+`ah milestone check` **only** when an automated diff check against `--diff-base`
+proves zero `<NS>-REQ<n>`, `Design-Principles.md`, or provenance modifications
+and the reviewer is independent of both the author and the author's owning
+manager; until implemented, `design-approved` is rejected by the parser and
+`[milestones] spec-approval` accepts `"required"` and `"advisory"` only.)
 
 `[milestones] spec-approval = "required"` is the default, including when the
 section is absent. `"advisory"` is the only other value. Unknown keys, modes and

@@ -65,6 +65,52 @@ Specifications, user documentation, capability tables, and CLI surfaces follow a
 2. **Same-Change Alignment of Descriptive Overstatements**: Whenever non-requirement design prose, command help, or user documentation asserts broader behavior than the system enforces or measures, close the gap in the same change—either by implementing and verifying the mechanism, or by scoping the statement concisely to its verified boundary and withholding unmeasured numbers (without bloating the specification into pseudo-code).
 3. **Inviolability of Owner Requirements**: Agents and implementers must never narrow, weaken, or delete an owner requirement to match incomplete code. When fulfilling an owner requirement proves infeasible or unmeasured at a milestone boundary, escalate the concrete gap and trade-offs to the developer.
 
+## Pragmatic Spec–Implementation Co-Evolution and Requirement-Scoped Approval
+
+Specifications and implementation co-evolve under explicit authority rules
+([`specs/Design-Principles.md`](../../specs/Design-Principles.md) Principle 14):
+
+- **Specifications Outrank Plans by Default, Without Freezing Flawed Designs**:
+  When a milestone plan disagrees with an accurate specification, correct the
+  plan in a spec-first commit. When implementation or testing uncovers a flaw,
+  omission, or superior mechanism in a specification's revisable `Design`
+  sections, correct the specification first (with the supporting evidence) and
+  report the reversible diff—never bend code to fit known-wrong prose.
+- **Advance Unbuilt Slices Through Spec-Defined States**: While upstream
+  dependencies remain unbuilt, land narrow vertical slices that emit states the
+  specification already defines (such as `unknown` verdicts, aged observations,
+  or stateless fallbacks) rather than weakening guarantees or inventing
+  undocumented shims.
+- **Provenance-Calibrated Requirement and Principle Approval**: Every
+  requirement's status records its provenance—**developer-confirmed**
+  (`[status:approved]`, approved or confirmed by the developer),
+  **policy-distilled** (`[status:approved by policy:…]` when distilled
+  sufficiently close to what the developer already stated without re-asking
+  under `[areq-ledger] approval`,
+  [`specs/Manager-Agent.md` → `FM-REQ50`](../../specs/Manager-Agent.md#fm-req50-the-approval-policy-decides-which-requirements-land-approved),
+  remaining flagged as policy-approved and reviewable), or **agent-proposed**
+  (`[status:proposed]` / `proposed by an agent`). `Design-Principles.md`,
+  dated developer rulings, any change that modifies, narrows, or deletes a
+  previously **developer-approved** (`[status:approved]`) or
+  **policy-distilled** (`[status:approved by policy:…]`) requirement
+  (`<NS>-REQ<n>`), and requirement proposals under
+  `[areq-ledger] approval = "manual"` require **first-hand developer**
+  **confirmation** in an untainted developer channel (never an agent, owning
+  manager, or manager relay). By contrast, **agent-proposed**
+  (`[status:proposed]`) requirements (and routine
+  **Design (`Serves: <NS>-REQ<n>`)** prose satisfying existing requirements
+  under approved Design Principles and privacy-safe online state-of-the-art
+  research) may be introduced and changed more freely by agents in light of
+  evidence obtained during implementation or field use of the software, while
+  keeping their provenance visible for review; where
+  `[milestones] spec-approval = "required"` gates milestone completion
+  ([`ah-lib/specs/Milestones-Files.md`](../specs/Milestones-Files.md)),
+  `Spec Changes` entries continue to require first-hand `by operator` / named
+  developer approval until the `[PROPOSED]` diff-aware `design-approved` gate
+  is implemented.
+
+<a id="authoritative-requirements-vs-design"></a>
+
 ## Requirements vs. Design
 
 Every statement in a specification is one of two kinds, and they differ sharply in who may change them:

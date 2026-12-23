@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-12-21
-  :current_milestone: DP-M2
+  :last_updated: 2026-12-23
+  :current_milestone: DP-M3
   :manager: @zahary
-  :next_steps: DP-M1 landed specs/Design-Principles.md, ah-lib semantic-compression/truthfulness/SOTA contracts, and consent-bounded principle-driven autonomy ratcheting. Next: DP-M2 retiring AREQ in favor of plain Requirements (<NS>-REQ<n>) across specs, ah-lib, and identifier/ledger parsers.
+  :next_steps: DP-M1..DP-M3 confirmed first-hand by operator on 2026-12-23; run isolated range and focused Rust/vitest/security suites at bound SHA, then complete via ah milestone complete after landing.
   :executive_summary: Codifies Agent Harbor's Design Principles, token-efficient spec compression, verifiable truthfulness contract, privacy-safe online SOTA research, and consent-bounded principle-driven autonomy ratcheting across specs/ and ah-lib/, and migrates requirement terminology and identifiers from legacy AREQ / authoritative requirements to plain Requirements (<NS>-REQ<n>).
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Codify Agent Harbor's approved Design Principles (with any unconfirmed credential-minting clause kept explicitly PENDING and excluded), spec-writing and truthfulness rules, consent-bounded autonomy ratcheting through principles, and hard switch from AREQ to REQ (<NS>-REQ<n>).
+  :initiative_goals: Codify Agent Harbor's approved Design Principles (Shared Principles 1-18 and AH-P1..AH-P3), spec-writing and truthfulness rules, provenance-calibrated requirement governance, consent-bounded autonomy ratcheting through principles, and hard switch from AREQ to REQ (<NS>-REQ<n>).
   :related_specs: [[file:../specs/Design-Principles.md][Design-Principles.md]], [[file:../ah-lib/guides/Spec-Driven-Development.md][Spec-Driven-Development.md]], [[file:../specs/Spec-Writing.md][Spec-Writing.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:../specs/Glossary.md][Glossary.md]]
   :END:
 
@@ -22,6 +22,7 @@
    |-----------+--------------------------------+-----------+------------|
    | DP-M1 Codify Agent Harbor Design-Principles.md, ah-lib spec contracts, and principle-driven autonomy | <ci-host>:dp-migration | ~/workspace/agent-harbor | none |
    | DP-M2 Hard switch retiring AREQ to plain Requirements (<NS>-REQ<n>) across specs, ah-lib, and parsers | <ci-host>:dp-migration | ~/workspace/agent-harbor | DP-M1 |
+   | DP-M3 Expand Design-Principles.md to Shared Principles 1-18, Current Release Status, and provenance-calibrated REQ approval | <ci-host>:dp-migration | ~/workspace/agent-harbor | DP-M2 |
 
 * Milestones
 
@@ -109,4 +110,54 @@
       vacuity_guard: assert `is_requirement_id("FM-REQ30")` and `parse_cards` on `### FM-REQ30` return parsed requirement entries across migrated `specs/*.md`.
       negative_control: feeding malformed requirement tokens (`xFM-REQ1`, `FM-REQ`, `FM-REQabc`) returns false / None.
       falsifying_mutation: reverting `(namespace, number)` cross-form matching in `ah-identifiers`, `ah-areq-ledger`, `ah-rest-server` (`workspace_index` and `review_record`), or `webui` `workspace-index-vm` fails the cross-form reconciliation and `REQ2`-before-`REQ10` sort tests.
+    #+end_src
+
+** DP-M3: Expand Design Principles to Shared Principles 1-18, Release Status, and Provenance-Calibrated REQ Approval
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: DP-M2
+   :END:
+
+   Expand `specs/Design-Principles.md` with Agent Harbor's `Current Release Status` (`v0.6.x` pre-1.0 preview and internal dogfooding) and Shared Cross-Product Design Principles 11 through 18 (including governed sealed-custody credential minting and rotation runbooks under Shared Principle 17, plus Principle 5 digest binding and durable content IDs), and codify pragmatic spec-implementation co-evolution and provenance-calibrated requirement approval across `ah-lib/guides/Spec-Driven-Development.md`, `specs/Spec-Writing.md`, `specs/Glossary.md`, and `ah-lib/specs/Milestones-Files.md`.
+
+*** Deliverables
+    - [X] `specs/Design-Principles.md` declares `Current Release Status` and adopts Shared Principles `1`..`18` alongside `AH-P1`..`AH-P3` (confirmed first-hand by `@zahary` on 2026-12-23).
+    - [X] `ah-lib/guides/Spec-Driven-Development.md`, `specs/Spec-Writing.md`, `specs/Glossary.md`, and `ah-lib/specs/Milestones-Files.md` document pragmatic spec-implementation co-evolution, provenance-calibrated requirement statuses (developer-confirmed, policy-distilled, agent-proposed), and first-hand developer confirmation for changing developer-approved or policy-distilled requirements or Design Principles.
+
+*** Spec Changes
+    - spec: specs/Design-Principles.md
+      sections: Current Release Status; Adopted Shared Cross-Product Design Principles (11-18)
+      summary: Adopt Shared Principles 11-18 (including governed Principle 17 credential minting sealed into custody with rotation runbooks) and Current Release Status confirmed first-hand by operator on 2026-12-23.
+      commits: (this change)
+      approval: approved 2026-12-23 by operator
+    - spec: specs/Spec-Writing.md
+      sections: Provenance-Calibrated Requirement and Principle Approval
+      summary: Require first-hand developer confirmation before changing developer-approved or policy-distilled requirements or Design Principles while allowing agent-proposed requirements to evolve with evidence.
+      commits: (this change)
+      approval: approved 2026-12-23 by operator
+    - spec: ah-lib/guides/Spec-Driven-Development.md
+      sections: Pragmatic Spec-Implementation Co-Evolution and Requirement-Scoped Approval
+      summary: Document developer-confirmed, policy-distilled, and agent-proposed requirement statuses and provenance-calibrated approval rules.
+      commits: (this change)
+      approval: approved 2026-12-23 by operator
+    - spec: specs/Glossary.md
+      sections: Requirements (<NS>-REQ<n>)
+      summary: Record developer-confirmed, policy-distilled, and agent-proposed requirement provenance statuses and first-hand confirmation before modifying developer-approved or policy-distilled requirements.
+      commits: (this change)
+      approval: approved 2026-12-23 by operator
+    - spec: ah-lib/specs/Milestones-Files.md
+      sections: Spec Changes
+      summary: Require first-hand developer approval under spec-approval = required and mark diff-aware design-approved gating [PROPOSED].
+      commits: (this change)
+      approval: approved 2026-12-23 by operator
+
+*** Verification
+    #+begin_src yaml
+    - test_name: dp_m3_principles_18_and_first_hand_spec_approval_rules
+      file: crates/ah-cli/tests/spec_areq_coverage.rs
+      description: `prek run --from-ref <base> --to-ref <head>` (including `lint-specs` MD051, `cspell`, `ah lint`, `prettier`, `clippy`), `webui` `vitest`, focused `ah-identifiers`, `ah-areq-ledger`, `ah-rest-server`, `ah-cli` (`spec_areq_coverage`, `agent_areq`, `enabled_practices_ep2`), and `ah-proc-contain` / `ah-agents` security selftests pass in isolated evaluation with Shared Principles 1-18 and provenance-calibrated approval rules in place.
+      status: pending
+      vacuity_guard: assert `specs/Design-Principles.md` contains `## Current Release Status` and non-empty bodies for numbered shared principles `1.` through `18.` with zero `PENDING` carve-outs.
+      negative_control: introducing a broken Markdown fragment, mangled requirement identifier, or malformed `approval:` example fails `lint-specs` or `ah lint`.
+      falsifying_mutation: claiming `design-approved` or `spec-approval = "req-only"` is already accepted without updating `ah-config-types` contradicts `Milestones-Files.md` and config schema tests.
     #+end_src

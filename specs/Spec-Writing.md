@@ -44,12 +44,30 @@ and refinement are different problems and get different loop modes.
   ([Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#specifications-as-token-efficient-semantic-compression)),
   relying on periodic consolidation passes to strip code-like bloat.
 - **Ground design in adopted Design Principles, online state-of-the-art research, and verifiable truthfulness.**
-  Generation and refinement evaluate designs against approved
-  [`Design-Principles.md`](Design-Principles.md) (excluding any clause marked
-  `PENDING`), privacy-safe online state-of-the-art research (informing choices
-  without acting as standalone authority), and the three-part truthfulness
-  contract in
+  Generation and refinement evaluate designs against
+  [`Design-Principles.md`](Design-Principles.md) (adopted Shared Principles
+  1–18, plus `AH-P1`..`AH-P3`), privacy-safe online state-of-the-art research
+  (informing choices without acting as standalone authority), pragmatic
+  spec–implementation co-evolution, and the three-part truthfulness contract in
   [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#verifiable-truthfulness-of-specifications-and-product-claims).
+- **Track requirement provenance and require first-hand developer confirmation before changing developer-approved Requirements or Design Principles.**
+  Requirement statuses record whether a card is developer-confirmed
+  (`[status:approved]`), policy-distilled sufficiently close to what the
+  developer already stated (`[status:approved by policy:…]` under `FM-REQ50`,
+  flagged as policy-approved and reviewable), or agent-proposed
+  (`[status:proposed]`). First-hand developer confirmation (`by operator` /
+  named human developer in a direct channel, never an agent or manager relay)
+  gates all changes to `Design-Principles.md`, dated developer rulings,
+  modifications or deletions of previously developer-approved
+  (`[status:approved]`) or policy-distilled (`[status:approved by policy:…]`)
+  `<NS>-REQ<n>` requirements, and requirement proposals under
+  `[areq-ledger] approval = "manual"`; agent-proposed (`[status:proposed]`)
+  requirements and revisable `Design` prose may be changed more freely in
+  light of implementation or field-use evidence under independent review,
+  while `[milestones] spec-approval = "required"` continues to require
+  first-hand developer approval until the `[PROPOSED]` diff-aware
+  `design-approved` gate ships
+  ([Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#pragmatic-specimplementation-co-evolution-and-requirement-scoped-approval)).
 - **Agentic where judgment dominates, rigid where it doesn't**: an agentic
   supervisor for refinement that calls deterministic, verifiable tools
   (bundle / review / triage / apply / lint / commit) for every mechanical step.
