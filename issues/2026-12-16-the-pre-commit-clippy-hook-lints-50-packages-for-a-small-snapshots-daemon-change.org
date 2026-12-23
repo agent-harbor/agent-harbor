@@ -1,7 +1,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-#+TITLE: The pre-commit clippy hook lints 50 packages for a 4-file change to the snapshots daemon, so the change cannot be committed on a loaded host
+#+TITLE: The pre-commit clippy hook lints 50 packages for an 11-file change to the snapshots daemon, so the change cannot be committed on a loaded host
 
 * Issue
   :PROPERTIES:
@@ -12,10 +12,16 @@
   :END:
 
 * Observed
-  A security fix (SEC-720) changes four files in one crate and one spec:
-  =crates/ah-fs-snapshots-daemon/src/server.rs=, =src/supervisor_process.rs=,
-  =tests/elevation_authority.rs=, =tests/run_elevated.rs= and
-  =specs/Sandboxing/Privileged-Daemon.md=. Its own checks take minutes:
+  A security fix (SEC-720, landed as 28ea77e732) changes eleven files in
+  one crate and one spec: eight under =crates/ah-fs-snapshots-daemon/src/=
+  (=fuse_manager.rs=, =install.rs=, =interpose_manager.rs=, =lib.rs=,
+  =operations.rs=, =replacement.rs=, =server.rs=, =supervisor_process.rs=),
+  three under its =tests/= (=daemon_child_spawns.rs=,
+  =elevation_authority.rs=, =run_elevated.rs=), and
+  =specs/Sandboxing/Privileged-Daemon.md=. The hook selects by package, and
+  no other package compiles these files, so its selection below is the same
+  however many of the crate's files a change touches. Its own checks take
+  minutes:
   =cargo clippy -p ah-fs-snapshots-daemon -p ah-fs-snapshots --all-targets -- -D warnings=
   is clean, and the crate's tests pass.
 
