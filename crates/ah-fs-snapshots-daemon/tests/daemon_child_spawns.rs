@@ -6,15 +6,35 @@
 //!
 //! The hook is installed in one place, `daemon_std_command` in
 //! `src/supervisor_process.rs` (`daemon_command` is its tokio form). This
-//! source scan fails when any file under `src/` constructs a process command
-//! another way, so a new helper spawn cannot bypass the hook. A justified
-//! exception must be named in [`ALLOWED`].
+//! source scan fails when any file under `src/` starts a process another
+//! way, so a new helper spawn cannot bypass the hook. A justified exception
+//! must be named in [`ALLOWED`]. The scan rejects:
+//!
+//! - a process command constructed with `Command::new` or `Command::from`,
+//!   whether called or named as a function (`.map(Command::new)`), and a
+//!   qualified path to `Command` (`<Command>::new`);
+//! - a second name for `Command`, which would hide a later `X::new` from the
+//!   scan: an import alias (`Command as X`) or a type alias
+//!   (`type X = Command`);
+//! - a function that forks or starts a process without a `Command`: those
+//!   of [`SPAWN_FUNCTIONS`] wherever they are called, named or imported,
+//!   those of [`SYSTEM_SPAWN_FUNCTIONS`] as members of `libc` or `nix`, and
+//!   a glob or renamed import from `libc` or `nix`, which would let a bare
+//!   `system(…)` or a `sys::system(…)` reach `libc`'s.
+//!
+//! The scan reads each file as Rust tokens (`proc-macro2`), not as text:
+//! comments and literals are not code, a construction split over lines is
+//! still one construction, and `FuseCommand::new` is not `Command::new`.
+//! [`contain_fd_the_scan_rejects_every_spelling_of_a_spawn`] runs it over a
+//! fixture of each rejected spelling, and
+//! [`contain_fd_the_scan_passes_code_that_starts_no_process`] over code that
+//! resembles one and starts no process.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Spellings that construct a process command. An alias (`Command as X`)
-/// would hide a later `X::new(` from the scan, so it is rejected too.
-const NEEDLES: &[&str] = &["Command::new(", "Command::from(", "Command as "];
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 /// The only allowed constructions (file under `src/`, trimmed line): the
 /// helper itself. Each must occur exactly once.
@@ -26,6 +46,215 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "supervisor_process.rs",
         "Command::from(daemon_std_command(program))",
+    ),
+];
+
+/// Functions that fork or start a process without a `Command`, under
+/// names nothing else uses. Each is rejected wherever it is called
+/// (`fork()`), named in a path (`libc::fork`, `.map(libc::popen)`), renamed
+/// (`fork as f`) or imported (`use nix::unistd::{fork, ForkResult}`). A
+/// method or field of the same name (`x.fork()`) and a binding
+/// (`let fork = …`) are not rejected.
+const SPAWN_FUNCTIONS: &[&str] = &[
+    "fork",
+    "vfork",
+    "forkpty",
+    "posix_spawn",
+    "posix_spawnp",
+    "popen",
+    // The raw system calls behind a fork: `libc::syscall(libc::SYS_clone3, …)`.
+    "SYS_fork",
+    "SYS_vfork",
+    "SYS_clone",
+    "SYS_clone3",
+];
+
+/// Functions that start a process or fork under names too common to reject
+/// on their own (`InstallLayout::system()`, `Arc::clone`, a `daemon`
+/// binding): rejected as a member of one of [`SYSTEM_MODULES`]
+/// (`libc::system`, `nix::sched::clone`, `nix::unistd::daemon`) and in an
+/// import from one of [`SYSTEM_CRATES`]. A bare call or another path can
+/// reach `libc`'s only through such an import, or through a glob or renamed
+/// import from those crates, which the scan rejects too.
+const SYSTEM_SPAWN_FUNCTIONS: &[&str] = &["system", "clone", "clone3", "daemon"];
+
+/// The modules a [`SYSTEM_SPAWN_FUNCTIONS`] name is rejected in.
+const SYSTEM_MODULES: &[&str] = &["libc", "unistd", "sched"];
+
+/// The crates an import of a [`SYSTEM_SPAWN_FUNCTIONS`] name, a glob import
+/// and a renamed import are rejected from.
+const SYSTEM_CRATES: &[&str] = &["libc", "nix"];
+
+/// Spellings that start a process without the hooked helper, one fixture
+/// each: the scan must reject every one, even in the file that holds the
+/// allowed constructions.
+const REJECTED: &[(&str, &str)] = &[
+    (
+        "std constructor called",
+        "fn f() { let _ = std::process::Command::new(\"git\"); }",
+    ),
+    (
+        "tokio constructor called",
+        "fn f() { let _ = tokio::process::Command::new(\"git\"); }",
+    ),
+    (
+        "constructor named as a function",
+        "fn f(names: &[&str]) {\n    let _: Vec<_> = names.iter().map(std::process::Command::new).collect();\n}",
+    ),
+    (
+        "imported constructor named as a function",
+        "use std::process::Command;\nfn f(names: &[&str]) {\n    let _: Vec<_> = names.iter().map(Command::new).collect();\n}",
+    ),
+    (
+        "constructor split over lines",
+        "fn f() {\n    let _ = std::process::Command\n        ::new(\"git\");\n}",
+    ),
+    (
+        "conversion named as a function",
+        "fn f(c: Vec<std::process::Command>) {\n    let _: Vec<tokio::process::Command> = c.into_iter().map(tokio::process::Command::from).collect();\n}",
+    ),
+    (
+        "qualified path",
+        "fn f() { let _ = <std::process::Command>::new(\"git\"); }",
+    ),
+    (
+        "import alias",
+        "use std::process::Command as Spawner;\nfn f() { let _ = Spawner::new(\"git\"); }",
+    ),
+    (
+        "import alias in a group",
+        "use std::process::{\n    Command as Spawner,\n    Stdio,\n};",
+    ),
+    (
+        "type alias",
+        "type Spawner = std::process::Command;\nfn f() { let _ = Spawner::new(\"git\"); }",
+    ),
+    (
+        "type alias split over lines",
+        "pub(crate) type Spawner =\n    tokio::process::Command;",
+    ),
+    (
+        "libc fork",
+        "fn f() { let _pid = unsafe { libc::fork() }; }",
+    ),
+    (
+        "nix fork",
+        "fn f() { let _ = unsafe { nix::unistd::fork() }; }",
+    ),
+    (
+        "imported fork",
+        "use nix::unistd::{ForkResult, fork};\nfn f() { let _ = unsafe { fork() }; }",
+    ),
+    ("renamed fork", "use nix::unistd::{fork as split};"),
+    ("vfork", "fn f() { let _ = unsafe { libc::vfork() }; }"),
+    (
+        "forkpty",
+        "fn f() { let _ = unsafe { nix::pty::forkpty(None, None) }; }",
+    ),
+    (
+        "posix_spawn",
+        "fn f() { unsafe { libc::posix_spawn(pid, path, actions, attrs, argv, envp) }; }",
+    ),
+    (
+        "posix_spawnp",
+        "fn f() { unsafe { libc::posix_spawnp(pid, file, actions, attrs, argv, envp) }; }",
+    ),
+    (
+        "system",
+        "fn f() { unsafe { libc::system(c\"id\".as_ptr()) }; }",
+    ),
+    (
+        "system named as a function",
+        "fn f() -> unsafe extern \"C\" fn(*const libc::c_char) -> libc::c_int { libc::system }",
+    ),
+    (
+        "imported system",
+        "use libc::{c_int, system};\nfn f() { unsafe { system(c\"id\".as_ptr()) }; }",
+    ),
+    (
+        "glob import from libc",
+        "use libc::*;\nfn f() { unsafe { system(c\"id\".as_ptr()) }; }",
+    ),
+    ("glob import from a nix module", "use nix::unistd::*;"),
+    (
+        "renamed libc",
+        "use libc as sys;\nfn f() { unsafe { sys::system(c\"id\".as_ptr()) }; }",
+    ),
+    (
+        "renamed nix module",
+        "use nix::unistd::{self as process};\nfn f() { let _ = process::daemon(false, false); }",
+    ),
+    ("renamed extern crate", "extern crate libc as sys;"),
+    (
+        "popen",
+        "fn f() { let _ = unsafe { libc::popen(command.as_ptr(), c\"r\".as_ptr()) }; }",
+    ),
+    (
+        "raw clone system call",
+        "fn f() { unsafe { libc::syscall(libc::SYS_clone3, args, size) }; }",
+    ),
+    (
+        "libc clone",
+        "fn f() { unsafe { libc::clone(child, stack, flags, arg) }; }",
+    ),
+    ("imported nix clone", "use nix::sched::{CloneFlags, clone};"),
+    (
+        "daemon",
+        "fn f() { let _ = nix::unistd::daemon(false, false); }",
+    ),
+];
+
+/// Code that resembles a spawn and starts no process: the scan must pass
+/// every one.
+const ACCEPTED: &[(&str, &str)] = &[
+    (
+        "the hooked helper",
+        "fn f() { let _ = daemon_std_command(\"git\"); let _ = daemon_command(\"git\"); }",
+    ),
+    (
+        "comments",
+        "// std::process::Command::new(\"git\")\n/* libc::fork() /* nested */ Command::new */\n/// `type X = Command;` and `libc::system`\nfn f() {}",
+    ),
+    (
+        "literals",
+        "fn f() {\n    let _ = (\"Command::new(\", r#\"libc::system(\"x\")\"#, b\"fork()\", c\"popen\");\n    let _ = ('\"', b'\\'', \"Command as X\");\n}",
+    ),
+    (
+        "other types and variants",
+        "fn f() {\n    let _ = FuseCommand::new();\n    let _ = Command::Start;\n    let _ = Vec::<std::process::Command>::new();\n}",
+    ),
+    (
+        "signatures and generics",
+        "fn f(_: &mut std::process::Command) -> Option<tokio::process::Command> { None }",
+    ),
+    (
+        "imports without a rename",
+        "use std::process::{Command, Stdio};\nuse tokio::process::Child;",
+    ),
+    (
+        "methods, fields and bindings with those names",
+        "fn f(x: X) {\n    let system = x.system();\n    let _ = x.fork;\n    let _ = Arc::clone(&state);\n    let _ = state.clone();\n    let daemon = root.daemon_dir();\n}",
+    ),
+    ("a definition with one of those names", "fn system() {}"),
+    (
+        "associated functions with those names",
+        "fn f() { let _ = InstallLayout::system(); let _ = Self::daemon(); let _ = std::sync::Arc::clone(&state); }",
+    ),
+    (
+        "glob imports from other crates",
+        "use super::*;\nuse crate::types::*;",
+    ),
+    (
+        "lifetimes and labels",
+        "fn f<'fork>(x: &'fork str) { 'system: loop { break 'system; } }",
+    ),
+    (
+        "identifiers containing those names",
+        "fn f() { forked(); is_system_wide(); popen_mode(); let _: libc::posix_spawn_file_actions_t; }",
+    ),
+    (
+        "a nix module other than the spawning ones",
+        "use nix::unistd::{Pid, setsid};\nfn f() { let _ = nix::sys::signal::kill(pid, None); }",
     ),
 ];
 
@@ -51,6 +280,280 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// One token of a file, flattened out of the token tree: an identifier
+/// (keywords included, without a raw identifier's `r#`), a punctuation mark
+/// (`::` is one mark; a group's delimiters are marks too) or a literal.
+#[derive(Debug)]
+enum Token {
+    Ident(String),
+    Punct(&'static str),
+    Literal,
+}
+
+/// A token and the 1-based line it starts on.
+#[derive(Debug)]
+struct Located {
+    token: Token,
+    line: usize,
+}
+
+/// The tokens of `source` in order. Comments are dropped (a doc comment is
+/// an attribute whose text is a literal), so is the inside of literals.
+fn tokens_of(source: &str) -> Result<Vec<Located>, String> {
+    let stream: TokenStream = source.parse().map_err(|error| format!("{error:?}"))?;
+    let mut out = Vec::new();
+    flatten(stream, &mut out);
+    Ok(out)
+}
+
+fn flatten(stream: TokenStream, out: &mut Vec<Located>) {
+    let mut trees = stream.into_iter().peekable();
+    while let Some(tree) = trees.next() {
+        let line = tree.span().start().line;
+        match tree {
+            TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                let name = name.strip_prefix("r#").map(str::to_owned).unwrap_or(name);
+                out.push(Located {
+                    token: Token::Ident(name),
+                    line,
+                });
+            }
+            TokenTree::Punct(punct) => {
+                let joined_colon = punct.as_char() == ':'
+                    && punct.spacing() == Spacing::Joint
+                    && matches!(trees.peek(), Some(TokenTree::Punct(next)) if next.as_char() == ':');
+                if joined_colon {
+                    trees.next();
+                    out.push(Located {
+                        token: Token::Punct("::"),
+                        line,
+                    });
+                } else {
+                    out.push(Located {
+                        token: Token::Punct(punct_text(punct.as_char())),
+                        line,
+                    });
+                }
+            }
+            TokenTree::Literal(_) => out.push(Located {
+                token: Token::Literal,
+                line,
+            }),
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                if !open.is_empty() {
+                    out.push(Located {
+                        token: Token::Punct(open),
+                        line,
+                    });
+                }
+                flatten(group.stream(), out);
+                if !close.is_empty() {
+                    let line = group.span_close().start().line;
+                    out.push(Located {
+                        token: Token::Punct(close),
+                        line,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// The text of a one-character punctuation mark. The rules only compare
+/// marks; any mark they do not name is `?`.
+fn punct_text(mark: char) -> &'static str {
+    match mark {
+        ':' => ":",
+        '<' => "<",
+        '>' => ">",
+        '=' => "=",
+        ';' => ";",
+        '.' => ".",
+        '\'' => "'",
+        '!' => "!",
+        ',' => ",",
+        '&' => "&",
+        '*' => "*",
+        _ => "?",
+    }
+}
+
+fn ident_at(tokens: &[Located], index: Option<usize>) -> Option<&str> {
+    match tokens.get(index?) {
+        Some(Located {
+            token: Token::Ident(name),
+            ..
+        }) => Some(name),
+        _ => None,
+    }
+}
+
+fn punct_at(tokens: &[Located], index: Option<usize>, mark: &str) -> bool {
+    matches!(index.and_then(|index| tokens.get(index)), Some(Located { token: Token::Punct(text), .. }) if *text == mark)
+}
+
+/// Whether the `Command` at `index`, followed by `>` and `::`, ends a
+/// qualified path (`<Command>::new`, `<std::process::Command>::new`) rather
+/// than a list of generic arguments (`Vec::<Command>::new`, whose `<`
+/// follows a name or `::`).
+fn closes_qualified_path(tokens: &[Located], index: usize) -> bool {
+    let mut start = index;
+    while start >= 2
+        && punct_at(tokens, Some(start - 1), "::")
+        && ident_at(tokens, Some(start - 2)).is_some()
+    {
+        start -= 2;
+    }
+    if start >= 1 && punct_at(tokens, Some(start - 1), "::") {
+        start -= 1;
+    }
+    if start == 0 || !punct_at(tokens, Some(start - 1), "<") {
+        return false;
+    }
+    let before = start.checked_sub(2);
+    ident_at(tokens, before).is_none() && !punct_at(tokens, before, "::")
+}
+
+/// Every place in `source` that starts a process without the hooked
+/// helper: its line and the spelling. Empty when there is none.
+fn spawn_sites(source: &str) -> Result<Vec<(usize, String)>, String> {
+    let tokens = tokens_of(source)?;
+    let mut sites = Vec::new();
+    // The crate of the `use` item being read (`use libc::…;`), until its `;`.
+    let mut import_root: Option<Option<String>> = None;
+    for (index, located) in tokens.iter().enumerate() {
+        let Token::Ident(name) = &located.token else {
+            if punct_at(&tokens, Some(index), ";") {
+                import_root = None;
+            } else if punct_at(&tokens, Some(index), "*")
+                && matches!(&import_root, Some(Some(root)) if SYSTEM_CRATES.contains(&root.as_str()))
+            {
+                sites.push((located.line, "glob import from a system crate".to_owned()));
+            }
+            continue;
+        };
+        let before = index.checked_sub(1);
+        let after = Some(index + 1);
+        let next_ident = ident_at(&tokens, after);
+        let line = located.line;
+
+        if name == "use" && !punct_at(&tokens, after, "<") {
+            // `use<'a>` is precise capturing in a signature, not an import.
+            let root = if punct_at(&tokens, after, "::") {
+                Some(index + 2)
+            } else {
+                after
+            };
+            import_root = Some(ident_at(&tokens, root).map(str::to_owned));
+            continue;
+        }
+        if name == "crate" && ident_at(&tokens, before) == Some("extern") {
+            import_root = Some(next_ident.map(str::to_owned));
+            continue;
+        }
+        let from_system_crate =
+            matches!(&import_root, Some(Some(root)) if SYSTEM_CRATES.contains(&root.as_str()));
+        if name == "as" && from_system_crate {
+            sites.push((line, "renamed import from a system crate".to_owned()));
+            continue;
+        }
+        let member = punct_at(&tokens, before, "::");
+        let method = punct_at(&tokens, before, ".")
+            || punct_at(&tokens, before, "'")
+            || ident_at(&tokens, before) == Some("fn");
+
+        if name == "Command" {
+            match next_ident {
+                Some("as") => {
+                    sites.push((line, "Command as (a second name for Command)".to_owned()))
+                }
+                _ if punct_at(&tokens, after, "::") => {
+                    if let Some(constructor @ ("new" | "from")) = ident_at(&tokens, Some(index + 2))
+                    {
+                        sites.push((line, format!("Command::{constructor}")));
+                    }
+                }
+                _ if punct_at(&tokens, after, ">")
+                    && punct_at(&tokens, Some(index + 2), "::")
+                    && closes_qualified_path(&tokens, index) =>
+                {
+                    sites.push((line, "<Command>:: (a qualified path)".to_owned()));
+                }
+                _ => {}
+            }
+        } else if name == "type" && next_ident.is_some() && !method {
+            // `type X = …;`: a type alias whose right side names Command.
+            let mut equals = false;
+            for later in &tokens[index + 2..] {
+                match &later.token {
+                    Token::Punct(";") => break,
+                    Token::Punct("=") => equals = true,
+                    Token::Ident(aliased) if equals && aliased == "Command" => {
+                        sites.push((later.line, "type alias of Command".to_owned()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        } else if SPAWN_FUNCTIONS.contains(&name.as_str()) && !method {
+            let called = punct_at(&tokens, after, "(");
+            if member || called || next_ident == Some("as") || import_root.is_some() {
+                sites.push((line, name.clone()));
+            }
+        } else if SYSTEM_SPAWN_FUNCTIONS.contains(&name.as_str()) && !punct_at(&tokens, before, ".")
+        {
+            let module = if member {
+                ident_at(&tokens, index.checked_sub(2))
+            } else {
+                None
+            };
+            match module {
+                Some(module) if SYSTEM_MODULES.contains(&module) => {
+                    sites.push((line, format!("{module}::{name}")));
+                }
+                _ if from_system_crate => sites.push((line, format!("{name} (imported)"))),
+                _ => {}
+            }
+        }
+    }
+    Ok(sites)
+}
+
+/// The spawn sites of one file (`relative` to `src/`) that [`ALLOWED`] does
+/// not name, as `src/<file>:<line>: <line text> (<spellings>)`; each allowed
+/// line found is counted in `allowed_hits`.
+fn violations_in(relative: &str, text: &str, allowed_hits: &mut [usize]) -> Vec<String> {
+    let sites =
+        spawn_sites(text).unwrap_or_else(|error| panic!("tokenize src/{relative}: {error}"));
+    let mut by_line: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (line, spelling) in sites {
+        by_line.entry(line).or_default().push(spelling);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut violations = Vec::new();
+    for (line, spellings) in by_line {
+        let trimmed = lines.get(line - 1).map_or("", |text| text.trim());
+        match ALLOWED
+            .iter()
+            .position(|(file, allowed)| *file == relative && *allowed == trimmed)
+        {
+            Some(allowed) => allowed_hits[allowed] += 1,
+            None => violations.push(format!(
+                "src/{relative}:{line}: {trimmed} ({})",
+                spellings.join(", ")
+            )),
+        }
+    }
+    violations
+}
+
 #[test]
 fn contain_fd_every_daemon_child_is_created_through_the_hooked_helper() {
     let log = log_path("contain-fd-every-daemon-child-is-created-through-the-hooked-helper");
@@ -74,16 +577,7 @@ fn contain_fd_every_daemon_child_is_created_through_the_hooked_helper() {
                 .split_once("fn daemon_std_command")
                 .and_then(|(_, rest)| rest.split_once("\n}\n").map(|(body, _)| body.to_string()));
         }
-        for (index, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") || !NEEDLES.iter().any(|n| trimmed.contains(n)) {
-                continue;
-            }
-            match ALLOWED.iter().position(|(f, l)| *f == relative && *l == trimmed) {
-                Some(allowed) => allowed_hits[allowed] += 1,
-                None => violations.push(format!("src/{relative}:{}: {trimmed}", index + 1)),
-            }
-        }
+        violations.extend(violations_in(&relative, &text, &mut allowed_hits));
     }
 
     let diagnostics = format!(
@@ -107,5 +601,49 @@ fn contain_fd_every_daemon_child_is_created_through_the_hooked_helper() {
     assert!(
         helper_body.contains(".pre_exec(") && helper_body.contains("mark_inherited_fds_cloexec("),
         "daemon_std_command no longer installs the descriptor hook; {context}"
+    );
+}
+
+/// Every fixture of [`REJECTED`] fails the scan, read as the file that
+/// holds the allowed constructions: an allowlisted file is no hiding place.
+#[test]
+fn contain_fd_the_scan_rejects_every_spelling_of_a_spawn() {
+    let log = log_path("contain-fd-the-scan-rejects-every-spelling-of-a-spawn");
+    let mut report = String::new();
+    let mut passed = Vec::new();
+    for (name, fixture) in REJECTED {
+        let mut allowed_hits = vec![0_usize; ALLOWED.len()];
+        let violations = violations_in("supervisor_process.rs", fixture, &mut allowed_hits);
+        writeln!(report, "{name}: {violations:#?}").expect("write to a string");
+        if violations.is_empty() {
+            passed.push(*name);
+        }
+    }
+    std::fs::write(&log, &report).expect("write scan diagnostics");
+    assert!(
+        passed.is_empty(),
+        "the scan let these spawn spellings through: {passed:?}; log={}",
+        log.display()
+    );
+}
+
+/// Every fixture of [`ACCEPTED`] passes the scan.
+#[test]
+fn contain_fd_the_scan_passes_code_that_starts_no_process() {
+    let log = log_path("contain-fd-the-scan-passes-code-that-starts-no-process");
+    let mut report = String::new();
+    let mut rejected = Vec::new();
+    for (name, fixture) in ACCEPTED {
+        let sites = spawn_sites(fixture).unwrap_or_else(|error| panic!("tokenize {name}: {error}"));
+        writeln!(report, "{name}: {sites:?}").expect("write to a string");
+        if !sites.is_empty() {
+            rejected.push((*name, sites));
+        }
+    }
+    std::fs::write(&log, &report).expect("write scan diagnostics");
+    assert!(
+        rejected.is_empty(),
+        "the scan rejected code that starts no process: {rejected:?}; log={}",
+        log.display()
     );
 }

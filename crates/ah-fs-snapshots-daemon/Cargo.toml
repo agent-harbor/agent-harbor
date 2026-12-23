@@ -22,6 +22,8 @@ shlex = "1.3"
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# tests/daemon_child_spawns.rs reads src/ as Rust tokens, with their lines.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 tempfile = { workspace = true }
 tokio-test = "0.4"
 
