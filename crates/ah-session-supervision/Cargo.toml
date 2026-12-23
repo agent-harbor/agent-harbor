@@ -39,6 +39,9 @@ async-trait = { workspace = true }
 proc-macro2 = "1"
 # The §5 decision table's property test (M3 P2) draws injected observations.
 proptest = "1.6"
+# `runner_reports::busy_ledger_tests` hold a real SQLite write lock on a pooled
+# connection.
+sqlx = { version = "0.8", default-features = false, features = ["any"] }
 syn = { workspace = true, features = ["visit"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

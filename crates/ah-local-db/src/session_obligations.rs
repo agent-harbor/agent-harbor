@@ -1397,6 +1397,12 @@ pub trait SessionObligationLifecycleProbe: Send + Sync {
     /// Observe a failed publication after transaction completion/rollback.
     /// This boundary performs no reconciliation reads or filesystem deletion.
     async fn pin_publication_failed(&self, _session_id: &str) {}
+
+    /// Observe [`SessionObligationStore::record_runner_report`] between its
+    /// read of the obligation row and its conditional write of the report,
+    /// inside its transaction, so a test can commit a concurrent writer at
+    /// exactly that point (`issues/2026-12-12-an-ended-runner-report-that-meets-a-busy-sqlite-ledger-is-dropped-and-the-session-is-never-recovered.org`).
+    async fn runner_report_read(&self, _session_id: &str) {}
 }
 
 impl SessionObligationStore {
@@ -3062,11 +3068,14 @@ impl SessionObligationStore {
     /// transition, and a heartbeat every five seconds must not make a
     /// concurrent claim's compare-and-swap fail. The update is itself
     /// conditioned on the epoch and on the report it replaces, so a claim
-    /// that advanced the epoch in between wins.
+    /// that advanced the epoch in between wins. On SQLite the transaction
+    /// takes the write lock before it reads, so a concurrent writer is waited
+    /// out on the busy timeout rather than failing the store.
     ///
     /// # Errors
     ///
-    /// An invalid report, a database error, or a lost race with another
+    /// An invalid report, a database error (a busy ledger that outlasted the
+    /// busy timeout is [`Error::is_busy`]), or a lost race with another
     /// writer of the same column.
     pub async fn record_runner_report(
         &self,
@@ -3111,6 +3120,26 @@ impl SessionObligationStore {
             }
         }
         let (org_id, mut tx) = self.begin_operation().await?;
+        // On SQLite, take the write lock before the read. The write below is
+        // conditional on what this transaction reads, and a WAL transaction
+        // that has read cannot wait for the write lock: when another writer
+        // commits between its read and its write, SQLite fails the write at
+        // once with SQLITE_BUSY_SNAPSHOT (517), whatever the busy timeout,
+        // and the report would be lost. A write as the first statement waits
+        // on the busy timeout with a fresh snapshot, as `BEGIN IMMEDIATE`
+        // would (<https://www.sqlite.org/rescode.html#busy_snapshot>). The
+        // lock is a no-op update of the obligation row
+        // (`lock_obligation_in_tx`), which changes neither `revision` nor the
+        // observed state, so storing a report still never makes a
+        // concurrent claim's compare-and-swap fail. PostgreSQL keeps its
+        // behaviour: READ COMMITTED re-reads the row the conditional update
+        // targets, so a concurrent commit cannot fail it this way.
+        if !conn_is_postgres(tx.as_mut())
+            && !lock_obligation_in_tx(&mut tx, org_id.as_str(), &report.session_id).await?
+        {
+            tx.commit().await?;
+            return Ok(RunnerReportRecording::NoObligation);
+        }
         let org_bind = uuid_bind(tx.as_mut());
         let sql = portable_conn(
             tx.as_mut(),
@@ -3128,6 +3157,9 @@ impl SessionObligationStore {
             tx.commit().await?;
             return Ok(RunnerReportRecording::NoObligation);
         };
+        if let Some(probe) = self.lifecycle_probe.as_ref() {
+            probe.runner_report_read(&report.session_id).await;
+        }
         let current: i64 = row.try_get("execution_epoch")?;
         let desired: String = row.try_get("desired_progress")?;
         let stored: Option<String> = row.try_get("latest_heartbeat_json")?;
