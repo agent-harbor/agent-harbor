@@ -627,7 +627,7 @@ reconciled.
   changes nothing, with another horizon it is refused, and raising another
   restore while one is closed is refused, naming the open one.
 - **Reconcile.** While the barrier is closed, the reconciler's singleton
-  holder runs steps 2-4 instead of a destructive pass (§ 10 FHA-AREQ8 keeps
+  holder runs steps 2-4 instead of a destructive pass (§ 10 FHA-REQ8 keeps
   it to one replica): it inventories every provider account/region it
   resolves, records each one's progress in the row, compares creation times
   with the restored horizon and reconstructs the leases it can prove. A
@@ -908,7 +908,7 @@ answers only whether that session is placed on that SVID-proven executor of
 that organization and still live
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
 It reads and writes no login request either: to verify a compute order when a
-machine the order bought enrolls (FBAL-AREQ9) it executes two SECURITY
+machine the order bought enrolls (FBAL-REQ9) it executes two SECURITY
 DEFINER functions, `compute_orders_for_enrollment()`, which lists the
 SVID-proven organization's approved orders, and
 `compute_order_record_enrollment()`, which records that executor on one line
@@ -1029,7 +1029,7 @@ A network the module cannot name and check (a cloud VPC, a VLAN, a firewall
 rule) is not one of these transports: a backend on it uses mutual TLS. On
 every transport the replica reads the forwarding headers only from the load
 balancer's address on that transport (`webui.trusted-proxies`,
-[WebUI-PRD.md](WebUI-PRD.md) WSIGN-AREQ5).
+[WebUI-PRD.md](WebUI-PRD.md) WSIGN-REQ5).
 
 **First-release status (implementation note).** The internal owner-routing
 mechanism (`OwnerRouter`/`OwnerHandler`: authenticated internal proxy, signed
@@ -1048,7 +1048,7 @@ on the hot path. This is the intended staging, not a
 gap. Either way, the **no-client-`307`** invariant holds: the first-release path
 never redirects clients across replicas.
 
-**Requests for a connection another hub replica holds (§10, FHA-AREQ7;
+**Requests for a connection another hub replica holds (§10, FHA-REQ7;
 plan milestone FHA-M9).** Writes need no owner routing, but a daemon's reverse
 stream and an executor's QUIC connection end on one replica, and a request on
 another replica that needs them must reach that one. In a hub's `db-claimed`
@@ -1975,7 +1975,7 @@ of the lease layer:
    (`OperationsStore::renew_claim`, amended 2026-11-22). A create can run
    for minutes: an AWS session on the plain base image waits for the
    instance and provisions it over SSH ([Cloud-VM-Adapters.md
-   CVA-AREQ3](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3)).
+   CVA-REQ3](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-req3)).
    A live worker's op is therefore never reclaimed and re-run by a peer,
    and a dead worker's renewal stops and its claim expires as before.
    The worker runs each create on a task of its own (amended 2026-11-22),
@@ -2219,23 +2219,23 @@ How a particular deployment places these pieces on hosts (hosts, names,
 cutover window, backups) belongs to that deployment, not to this spec.
 
 The requirements below were proposed and approved by the operator on
-2026-12-01. Their ids (`FHA-AREQ<n>`) are kept from the first draft, which
-numbered them; FHA-AREQ10, FHA-AREQ11, FHA-AREQ13 and FHA-AREQ14 are not
+2026-12-01. Their ids (`FHA-REQ<n>`) are kept from the first draft, which
+numbered them; FHA-REQ10, FHA-REQ11, FHA-REQ13 and FHA-REQ14 are not
 product requirements: 10 and 11 were deployment choices, 13 was withdrawn,
-and 14's general rule is part of FHA-AREQ6.
+and 14's general rule is part of FHA-REQ6.
 
-### FHA-AREQ1: Two active-active hub replicas on one PostgreSQL database `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ1: Two active-active hub replicas on one PostgreSQL database `[status:approved]` (operator, 2026-12-01)
 
 Two replicas of `ah server` in single-owner mode share one PostgreSQL
 database. Each serves every route, and either one alone carries the full
-load at HPA-AREQ2's targets.
+load at HPA-REQ2's targets.
 Rationale: one hub process is a single point of failure for every session,
 daemon and LLM proxy that depends on it.
 Observation: the two-replica tests of the plan's milestones FHA-M8 to FHA-M10
 and FHA-M13 pass, with one replica killed at random under the hot-path
 harness load.
 
-### FHA-AREQ2: A primary with a streaming standby `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ2: A primary with a streaming standby `[status:approved]` (operator, 2026-12-01)
 
 The hub supports a PostgreSQL primary with a streaming-replication standby
 on a separate host. Replication is synchronous while the standby is
@@ -2250,7 +2250,7 @@ Observation: the NixOS VM test that kills the primary under load promotes
 the standby within 30 s, and every write committed before the kill is
 present after it.
 
-### FHA-AREQ3: The hub holds no state outside its database `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ3: The hub holds no state outside its database `[status:approved]` (operator, 2026-12-01)
 
 This is MRP9's invariant. In-memory structures (topics, the roster, the inbox
 set, the account-limits view) are caches that rebuild from rows plus the
@@ -2263,7 +2263,7 @@ other replica cannot read.
 Observation: the server runs the e2e suite with its state directory
 read-only, and MRP9's restart-from-database test passes on PostgreSQL.
 
-### FHA-AREQ4: A hub upgrade is a rolling restart `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ4: A hub upgrade is a rolling restart `[status:approved]` (operator, 2026-12-01)
 
 Each replica is drained, upgraded and restarted in turn. Schema migrations
 are expand/contract, so versions N and N+1 run on one schema. The upgrade
@@ -2285,7 +2285,7 @@ previous build keeps serving. Single-node and single-owner hubs are
 unaffected (approved by the operator on 2026-12-09, relayed by
 agent-upgrades).
 
-### FHA-AREQ5: A verified copy from SQLite to PostgreSQL with a bounded cutover `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ5: A verified copy from SQLite to PostgreSQL with a bounded cutover `[status:approved]` (operator, 2026-12-01)
 
 `ah server db migrate` copies a hub's SQLite database (SQLCipher included)
 into PostgreSQL. It verifies each table by count and content hash, copies a
@@ -2299,7 +2299,7 @@ Observation: a fixture with every table populated round-trips SQLite →
 PostgreSQL → SQLite with equal hashes, and a table without a delta rule
 makes the tool refuse.
 
-### FHA-AREQ6: Encryption at rest: SQLCipher on single-host setups; unencrypted PostgreSQL on dedicated hosts is recommended for HA `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ6: Encryption at rest: SQLCipher on single-host setups; unencrypted PostgreSQL on dedicated hosts is recommended for HA `[status:approved]` (operator, 2026-12-01)
 
 - A single-host hub on SQLite keeps SQLCipher. Its threat, other software
   on the same machine reading the hub's data, is real where the hub shares
@@ -2314,7 +2314,7 @@ makes the tool refuse.
   holds. Backups are encrypted by the backup tool with a separate key, and
   every connection uses TLS with `verify-full`.
 - A deployment that cannot dedicate its database hosts uses the option in
-  FHA-AREQ15.
+  FHA-REQ15.
 
 Rationale: SQLCipher was chosen to keep other software on the same machine
 from reading the data; dedicated database hosts remove that threat, and
@@ -2323,7 +2323,7 @@ gain there (operator, 2026-12-01).
 Observation: `docs/PostgreSQL-Deployment.md` § "Encryption at rest" states
 this, and the HA NixOS module's defaults match it.
 
-### FHA-AREQ7: Losing one replica fails no client request `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ7: Losing one replica fails no client request `[status:approved]` (operator, 2026-12-01)
 
 A replica crash, kill or power loss fails no client request. Clients retry
 on the other replica, and every non-idempotent request carries an
@@ -2336,7 +2336,7 @@ Observation: the hot-path harness, which counts sequence-number gaps and
 duplicates per stream, shows zero failed requests, gaps and duplicates
 across a replica kill.
 
-### FHA-AREQ8: Singleton jobs under database leases with fencing terms `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ8: Singleton jobs under database leases with fencing terms `[status:approved]` (operator, 2026-12-01)
 
 The planner owner, the claim executor, inventory per cloud account,
 pre-warm, history sync, the account-limits import and crash recovery each
@@ -2346,7 +2346,7 @@ Rationale: with two replicas every leaderless loop runs twice.
 Observation: with two replicas, each singleton's effects carry one term at a
 time, and killing the holder moves the job within one lease period.
 
-### FHA-AREQ9: The LLM proxy runs as a pair with account-aware client failover `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ9: The LLM proxy runs as a pair with account-aware client failover `[status:approved]` (operator, 2026-12-01)
 
 From the operator's LLM-HA request (2026-11-13):
 
@@ -2367,7 +2367,7 @@ Observation: with the primary proxy killed, and again with the hub also
 stopped, running sessions keep their bound accounts on the fallback, and no
 LLM request fails after the client's retry.
 
-### FHA-AREQ12: Continuous backups and point-in-time recovery `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ12: Continuous backups and point-in-time recovery `[status:approved]` (operator, 2026-12-01)
 
 The hub's PostgreSQL database supports continuous off-host backups (base
 backups plus the WAL archive) and point-in-time recovery. M20's restore
@@ -2378,7 +2378,7 @@ Observation: the NixOS VM test restores a pgBackRest backup to a point in
 time on a fresh node, and the restored replicas start behind the restore
 barrier.
 
-### FHA-AREQ15: Optional storage-level encryption for deployments that cannot dedicate their database hosts `[status:approved]` (operator, 2026-12-01)
+### FHA-REQ15: Optional storage-level encryption for deployments that cannot dedicate their database hosts `[status:approved]` (operator, 2026-12-01)
 
 An HA deployment can run Percona Server for PostgreSQL with `pg_tde`. This
 is the SQLCipher analogue: pages are encrypted on disk, and the keyed

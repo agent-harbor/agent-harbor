@@ -402,7 +402,7 @@ GUI session. Cross-agent comparison: [Agent-Subscription-Auth.md](../Agent-Subsc
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.config/cursor/auth.json` (`accessToken`, `refreshToken`). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`, and one routing setting, `network.useHttp1ForAgent` in `~/.cursor/cli-config.json`: the agent turn is an HTTP/2 bidirectional stream the listener cannot carry. Connect RPCs answered by `llm-api-proxy test-server`. **Sessions:** `cursor-agent --trust -p` and the TUI.
 

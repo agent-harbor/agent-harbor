@@ -11,7 +11,7 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: The operator's decisions of 2026-11-03, recorded as LU-AREQ1 to LU-AREQ10 and the decided OD-1 to OD-20 in specs/Live-Upgrades.md.
+  :initiative_goals: The operator's decisions of 2026-11-03, recorded as LU-REQ1 to LU-REQ10 and the decided OD-1 to OD-20 in specs/Live-Upgrades.md.
   :related_specs: [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]], [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/CLI/session.md][CLI/session.md]]
   :END:
 
@@ -54,11 +54,11 @@
    Operator decision of 2026-11-18 (canary deployments; hub/client
    compatibility for the fleet and for users in the wild), after pin 22's hub
    broke pin 21's clients. Specs: REST-Service/API.md § Hub/client version
-   compatibility (HCC-AREQ1 to HCC-AREQ6); Live-Upgrades.md LU-AREQ12 to
-   LU-AREQ17 and § Canary Rollout; Auto-Daemonization.md AD-AREQ8;
-   Self-Hosted-Fleet.md SHF-AREQ4; Daemon-Hot-Upgrades.md § Client Reconnect
+   compatibility (HCC-REQ1 to HCC-REQ6); Live-Upgrades.md LU-REQ12 to
+   LU-REQ17 and § Canary Rollout; Auto-Daemonization.md AD-REQ8;
+   Self-Hosted-Fleet.md SHF-REQ4; Daemon-Hot-Upgrades.md § Client Reconnect
    Contracts; Versioning-Strategy.md § Release Manager; Packaging.md
-   PKG-AREQ6 and § Release Metadata.
+   PKG-REQ6 and § Release Metadata.
 
    The operator's answers of the same day decided the parameters: the window
    in the operator's own words (at least 3 months for users in the wild;
@@ -71,7 +71,7 @@
    section.
 
    Why here and not in a new plan: the track extends this plan's fleet
-   procedure (LU-M7) and LU-AREQ7's per-pin compatibility, and the same
+   procedure (LU-M7) and LU-REQ7's per-pin compatibility, and the same
    manager (agent-upgrades) sequences pin rollouts. The pin move to
    =metacraft-github-actions= is a separate plan (agent-upgrades'
    =ah-pin-actions-repo= proposal, not a milestones file yet); LU-M12 depends
@@ -479,7 +479,7 @@
    :END:
 
    Spec: Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture
-   (LU-AREQ8, LU-AREQ9, LU-AREQ10), § Versions no declaration covers; OD-4,
+   (LU-REQ8, LU-REQ9, LU-REQ10), § Versions no declaration covers; OD-4,
    OD-15, OD-17, OD-19, OD-20 (all decided).
 
    Progress (eaed370e8): the tracker for live signals, the per-agent
@@ -507,7 +507,7 @@
       schedules do not), the restart capture with redaction and draft
       exclusion, and the discrepancy rules (38a57e490). Fed by live signals
       in the items below.
-    - [X] Wire compatibility across builds (LU-AREQ7): the successor decodes
+    - [X] Wire compatibility across builds (LU-REQ7): the successor decodes
       every event an older runner sends. Observed 2026-11-04 on gpu-server-001:
       =Failed to decode inner SessionEvent from SessionEventSeq ...
       OffsetSkipsVariableBytes(13)= for an older recorder after a hand-over.
@@ -529,7 +529,7 @@
       (=crates/ah-core/tests/commit_patch_id_mixed_build.rs=).
     - [-] =tool_executions= for every agent from the agent's direct command
       relays (background keepers and watchers are recorded but do not block,
-      LU-AREQ8).
+      LU-REQ8).
       - [X] The native recorder lists the command-tree supervisor's tree once
         a second (Linux): the outermost relays under its main child are tool
         executions, its other children background
@@ -1522,7 +1522,7 @@
       long-draft abort (=draft-unreadable=, built) and the 30 s stop for late
       input; check the stop's code against that text before relying on it,
       since it was held back while it awaited approval. The Remote LLM Proxy
-      Upgrades section (LU-AREQ11, LU-M8) is not LU-M6's and is still
+      Upgrades section (LU-REQ11, LU-M8) is not LU-M6's and is still
       proposed. Pre-existing failures seen on a clean tree:
       =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native=,
       =tmux_areq2=/=tmux_areq3= under load, the recorder-hijack test's leaked
@@ -1853,7 +1853,7 @@
    :END:
 
    Spec: Live-Upgrades.md § Remote LLM Proxy Upgrades (proposed, awaiting
-   operator approval; LU-AREQ11). Recorded 2026-11-03 at the fleet manager's
+   operator approval; LU-REQ11). Recorded 2026-11-03 at the fleet manager's
    request, after a =home-switch= restarted the hub's
    =agent-harbor-llm-proxy= unit and every session's in-flight requests
    failed. Starts only once the operator approves the section.
@@ -1882,8 +1882,8 @@
    :depends_on:
    :END:
 
-   Spec: REST-Service/API.md HCC-AREQ4 ("Never spin"); Auto-Daemonization.md
-   AD-AREQ8; Daemon-Hot-Upgrades.md § Client Reconnect Contracts. The
+   Spec: REST-Service/API.md HCC-REQ4 ("Never spin"); Auto-Daemonization.md
+   AD-REQ8; Daemon-Hot-Upgrades.md § Client Reconnect Contracts. The
    operator's "ah in general should note have high CPU usage" (2026-11-18)
    already decides that a reconnect loop may not spin; the bounds (1 s to
    60 s back-off, 2 % of a core) were decided on 2026-11-18, the operator
@@ -1926,9 +1926,9 @@
    :depends_on:
    :END:
 
-   Spec: REST-Service/API.md HCC-AREQ1 (the revision and floors), HCC-AREQ2,
-   HCC-AREQ3's client rules, HCC-AREQ4's refusals, HCC-AREQ6's notice;
-      Self-Hosted-Fleet.md SHF-AREQ4. Decided by the operator on 2026-11-18.
+   Spec: REST-Service/API.md HCC-REQ1 (the revision and floors), HCC-REQ2,
+   HCC-REQ3's client rules, HCC-REQ4's refusals, HCC-REQ6's notice;
+      Self-Hosted-Fleet.md SHF-REQ4. Decided by the operator on 2026-11-18.
 
 *** Deliverables
         - [ ] =apiRevision= and the window (=minPinRevision=,
@@ -1944,11 +1944,11 @@
       every component) and exported as a metric by component and revision.
     - [ ] The =426= refusal of a client below the floor, the client-side
       refusal of a server below its floor, and =incompatible= in
-      =ah hubs status= and for executors (SHF-AREQ4).
-    - [ ] Clients read unknown enum values as unknown per item (HCC-AREQ3
+      =ah hubs status= and for executors (SHF-REQ4).
+    - [ ] Clients read unknown enum values as unknown per item (HCC-REQ3
       rule 2), starting with every enum of the session list and the event
       stream.
-    - [ ] The once-a-day notice of a coming floor (HCC-AREQ6).
+    - [ ] The once-a-day notice of a coming floor (HCC-REQ6).
 
 *** Verification
     - =a_client_skips_a_capability_the_server_does_not_list=,
@@ -1970,20 +1970,20 @@
    :depends_on: LU-M10
    :END:
 
-   Spec: REST-Service/API.md HCC-AREQ3 (the contract check), HCC-AREQ5,
-   HCC-AREQ6 (the release check); Live-Upgrades.md § Fleet Procedure
+   Spec: REST-Service/API.md HCC-REQ3 (the contract check), HCC-REQ5,
+   HCC-REQ6 (the release check); Live-Upgrades.md § Fleet Procedure
    ("Cutting a pin").
 
 *** Deliverables
     - [ ] The contract check: the candidate's generated OpenAPI document
       against the window's oldest build's, failing on any change the
-      HCC-AREQ3 table calls non-additive.
+      HCC-REQ3 table calls non-additive.
     - [ ] =just test-hub-client-skew= on =tests/fleet-e2e/=: the four pairs
-      of HCC-AREQ5 with real binaries, the old ones taken from the binary
+      of HCC-REQ5 with real binaries, the old ones taken from the binary
       cache at their pins' revisions, the scenario and the bounds
       (timeouts, reconnect rate, CPU, no =5xx=).
     - [ ] =just test-pin-compatibility= runs it; the release workflow runs it
-      and the floor-change check of HCC-AREQ6.
+      and the floor-change check of HCC-REQ6.
     - [ ] Run once for pin 21 against pin 22: it must fail as the fleet did
       on 2026-11-18 (the usage-post timeout, the reconnect spin), which
       proves the matrix would have stopped pin 22.
@@ -2016,7 +2016,7 @@
       reference for a forward promotion.
         - [ ] The three CI checks: ring order by ancestry; the rings' span within
       the window (each ring's =apiRevision= from LU-M10's file); and no fleet
-      floor above a pin the rollout record has not shown dropped (LU-AREQ16).
+      floor above a pin the rollout record has not shown dropped (LU-REQ16).
     - [ ] No host name in the public repository: rings are named, hosts are
       not.
 
@@ -2035,7 +2035,7 @@
    :depends_on: LU-M12
    :END:
 
-   Spec: Live-Upgrades.md § Canary Rollout, "Deployment", LU-AREQ15.
+   Spec: Live-Upgrades.md § Canary Rollout, "Deployment", LU-REQ15.
    Repositories =metacraft-labs/infra= (=live=, PR-gated; the merge is the
    deploy), the dotfiles, and agent-harbor for the hub's =ahead= start.
 
@@ -2069,7 +2069,7 @@
    :depends_on: LU-M10, LU-M11, LU-M13
    :END:
 
-   Spec: Live-Upgrades.md LU-AREQ14, § Canary Rollout ("Promotion gate",
+   Spec: Live-Upgrades.md LU-REQ14, § Canary Rollout ("Promotion gate",
    "Rollout record"), § Fleet Test Plan. Also depends on the alerts
    observability-mgr adds to Fleet-Observability.md.
 
@@ -2077,7 +2077,7 @@
     - [ ] =ah fleet rollout check --stage <ring> --pin <rev> [--json]=, which
             evaluates every signal of the gate table from what the hub and the
       hosts publish and changes nothing; =--stage fleet --hours 72= for
-      LU-AREQ16.
+      LU-REQ16.
     - [ ] The Fleet Procedure and the dotfiles deployment guide rewritten to
       the three stages.
     - [ ] The first pin rolled out through =canary=, =hub= and =stable=, with
@@ -2106,8 +2106,8 @@
    :depends_on: LU-M10
    :END:
 
-   Spec: Versioning-Strategy.md § Release Manager; Packaging.md PKG-AREQ6
-   and § Release Metadata; REST-Service/API.md HCC-AREQ6. Decided in
+   Spec: Versioning-Strategy.md § Release Manager; Packaging.md PKG-REQ6
+   and § Release Metadata; REST-Service/API.md HCC-REQ6. Decided in
    principle by the operator on 2026-11-18 (agents run the whole process,
    people may review and give feedback, breaking changes are part of it, the
    channels publish the metadata user fleets need); the details are
@@ -2150,7 +2150,7 @@
    :depends_on: LU-M14, LU-M15
    :END:
 
-   Spec: Live-Upgrades.md LU-AREQ17, § Canary Rollout ("User fleets");
+   Spec: Live-Upgrades.md LU-REQ17, § Canary Rollout ("User fleets");
    Self-Hosted-Fleet.md § 3.11. Decided in principle by the operator on
    2026-11-18; the details are ☐ Proposed, so it starts once the operator
    has read "User fleets".

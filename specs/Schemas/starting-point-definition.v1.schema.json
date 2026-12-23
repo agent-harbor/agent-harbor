@@ -80,7 +80,7 @@
           "minItems": 1
         },
         "paths": {
-          "description": "Path prefixes of one repository. Focus-only in version 1 (NSP-AREQ11): the whole repository is present.",
+          "description": "Path prefixes of one repository. Focus-only in version 1 (NSP-REQ11): the whole repository is present.",
           "type": "object",
           "properties": {
             "repository": {

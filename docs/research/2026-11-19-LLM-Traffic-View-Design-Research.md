@@ -3,7 +3,7 @@
 <!-- cspell:words Braintrust colouring Gantt konghq mitmweb neighbours screenful seeked Timi wireshark Wireshark zoomable llmt taskdetails -->
 
 Date: 2026-11-19. Scope: the task page's RAW LLM centre view (`raw-llm`,
-TDP-AREQ24) and the `/traffic/{id}` page, which both render
+TDP-REQ24) and the `/traffic/{id}` page, which both render
 `webui/app/src/components/llm-traffic/LlmTrafficView.tsx` through
 `LlmTrafficPanel` and `createLlmTrafficPageVM`.
 
@@ -13,7 +13,7 @@ Sources read: `LlmTrafficView.tsx`, `LlmTrafficPanel.tsx`,
 wiring), `viewmodel/llm-traffic-vm.ts`, the shared filter language
 (`webui/shared/src/lib/filter-language.ts`, `changes-query.ts`), and the specs
 `LLM-Request-Capture.md` (captured data model, cost/cache accounting,
-LRC-AREQ1..4) and `LLM-Traffic-Visualizer.md` (the view's own spec: data
+LRC-REQ1..4) and `LLM-Traffic-Visualizer.md` (the view's own spec: data
 model, threads and lanes, WebUI page, TUI keys, "What is left").
 
 Screenshots (Storybook, 1400x900 and 1920x1000):
@@ -37,7 +37,7 @@ What it gets right, and should keep:
   is shared with the TUI.
 - URL-held filters and selection (`?x=`), HAR/JSONL export (opens in Chrome
   DevTools, mitmweb, claude-trace), the honest empty/availability wording
-  (LTS-AREQ1), the cap and metadata-only banners.
+  (LTS-REQ1), the cap and metadata-only banners.
 
 What is weak (observed in the screenshots, at the real centre-column width):
 
@@ -100,9 +100,9 @@ What is weak (observed in the screenshots, at the real centre-column width):
    waterfall of concurrency even though the data (ms precision, threads) is
    there.
 10. **Tokens and cost.** No cost anywhere in the view, although the session
-    already computes it (`ah_llm_cost`, LRC-AREQ1/2) and the status row shows
+    already computes it (`ah_llm_cost`, LRC-REQ1/2) and the status row shows
     `$` and `ctx %`. No cache hit indicator per row, no context-window
-    occupancy per main request (LRC-AREQ3).
+    occupancy per main request (LRC-REQ3).
 11. **Long bodies.** Everything is rendered into the DOM at once
     (`max-h-[32rem]` per section, unbounded `<pre>` for Request/Response). A
     session of hundreds of exchanges with 100 KB+ requests will be slow, and
@@ -608,7 +608,7 @@ Register them with the page's shortcut help (`Ctrl+?`).
   enabled; not a centred grey line.
 - **Detail loading**: keep the previous detail dimmed with a thin progress
   bar under the header (no flash), as Chrome does.
-- **Empty, nothing captured**: keep LTS-AREQ1's wording and sources, in the
+- **Empty, nothing captured**: keep LTS-REQ1's wording and sources, in the
   list area, with the config line as a copyable code chip.
 - **Empty after filter**: "No exchange matches `!error tool:Bash`" with
   `Clear filter` and the count of hidden ones.

@@ -11,8 +11,8 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: The fleet keeps access to each scarce model through its limit window (MAS-AREQ1), never selects an account whose plan cannot serve the need (MAS-AREQ6), strands no launch and refuses no interactive one (MAS-AREQ4), spends banked resets by the value rule (OD-29..35), and tells the operator when it is mis-balanced (MAS-AREQ5); one library at the local launcher and the proxy host (MAS-CON1), enforcing at once (OD-16).
-  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (Model Access and Reserve Planning: MAS-AREQ1..6, MAS-CON1..5, MAS-INV1..28, E1..E28, OD-1..35, AL48-SEL), [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] (SEL-T-101..910, SEL-P-S/L, MUT-01..93), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-AREQ8), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:2026-11-14-Expiry-Weighted-Selection.milestones.org][2026-11-14-Expiry-Weighted-Selection.milestones.org]] (EWS8, the admission gate)
+  :initiative_goals: The fleet keeps access to each scarce model through its limit window (MAS-REQ1), never selects an account whose plan cannot serve the need (MAS-REQ6), strands no launch and refuses no interactive one (MAS-REQ4), spends banked resets by the value rule (OD-29..35), and tells the operator when it is mis-balanced (MAS-REQ5); one library at the local launcher and the proxy host (MAS-CON1), enforcing at once (OD-16).
+  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (Model Access and Reserve Planning: MAS-REQ1..6, MAS-CON1..5, MAS-INV1..28, E1..E28, OD-1..35, AL48-SEL), [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] (SEL-T-101..910, SEL-P-S/L, MUT-01..93), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-REQ8), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:2026-11-14-Expiry-Weighted-Selection.milestones.org][2026-11-14-Expiry-Weighted-Selection.milestones.org]] (EWS8, the admission gate)
   :external_prereqs: EWS8
   :END:
 
@@ -23,9 +23,9 @@
   supervised claim is recorded (OD-32). No milestone builds an =off= or =advise=
   ladder beyond those two.
 
-  *Not in this file.* The weekly-reset ordering (MAS-AREQ7) is the
+  *Not in this file.* The weekly-reset ordering (MAS-REQ7) is the
   Expiry-Weighted-Selection campaign (EWS1 to EWS7). The 5-hour/binding-window
-  admission gate (MAS-AREQ2, OD-5, OD-10, OD-11, OD-13, OD-15, OD-17, AL48-SEL) is
+  admission gate (MAS-REQ2, OD-5, OD-10, OD-11, OD-13, OD-15, OD-17, AL48-SEL) is
   EWS8 in that file and is /not/ repeated here; the milestones below take it as a
   prerequisite (=:external_prereqs: EWS8=) and call its entry point. Reading
   rules for readings and credits (OD-11) are part of EWS8's inputs.
@@ -233,7 +233,7 @@
       status: pending
       allowed_mocks: none
 
-** MRP1: Luna Reserve is a user setting the proxy applies only at exhaustion (RLP-AREQ8)
+** MRP1: Luna Reserve is a user setting the proxy applies only at exhaustion (RLP-REQ8)
    :PROPERTIES:
    :status: planned
    :depends_on:
@@ -245,7 +245,7 @@
     - [ ] A user-config key for Luna fallback (default off), read by the Codex
       launch (=crates/ah-cli=, codex launch) so that with it on Codex starts with
       the feature enabled, and with it off no request carries
-      =x-openai-codex-luna-reserve: 1= (RLP-AREQ8, OD-30).
+      =x-openai-codex-luna-reserve: 1= (RLP-REQ8, OD-30).
     - [ ] The proxy strips the opt-in header from every Codex request while any
       OpenAI account of the fleet can still serve, and passes it only when every
       active, servable account is limited (including accounts only one device
@@ -272,7 +272,7 @@
       falsifying_mutation: MUT-69 (a passive read sends the header) turns it red.
 
 *** Modules to Study & Entry Points
-    - =specs/Remote-LLM-Proxy.md= RLP-AREQ8, the issue file, =crates/llm-api-proxy/src/mitm.rs= and =account_limits.rs= (where the header would pass), =crates/ah-cli/src/daemon/agent_screen_collector.rs= (the collector route the 2026-10-26 issue names).
+    - =specs/Remote-LLM-Proxy.md= RLP-REQ8, the issue file, =crates/llm-api-proxy/src/mitm.rs= and =account_limits.rs= (where the header would pass), =crates/ah-cli/src/daemon/agent_screen_collector.rs= (the collector route the 2026-10-26 issue names).
 
 ** MRP2: The deterministic simulator, fakes, metric records and the mutation gate
    :PROPERTIES:
@@ -354,7 +354,7 @@
 *** Modules to Study & Entry Points
     - Credentials-Management.md § Model-access map, § Research findings (C2, C3, C4, D1..D3); =crates/ah-account-limits=.
 
-** MRP4: Entitlement gating at the local launcher (MAS-AREQ6, library and local site)
+** MRP4: Entitlement gating at the local launcher (MAS-REQ6, library and local site)
    :PROPERTIES:
    :status: planned
    :depends_on: MRP3
@@ -539,7 +539,7 @@
       allowed_mocks: none
       falsifying_mutation: MUT-38 (tenant scope dropped from a query key) turns it red.
 
-** MRP8: The reserve planner on the hub (MAS-AREQ1, OD-18, OD-14)
+** MRP8: The reserve planner on the hub (MAS-REQ1, OD-18, OD-14)
    :PROPERTIES:
    :status: planned
    :depends_on: MRP3 MRP4 MRP7
@@ -552,7 +552,7 @@
       service quantile q*, the floor monotone in q and the forecast, holds that
       cap at =max-hold-fraction=, infeasible windows reported with the unfunded
       amount, hold placement on the account with the latest weekly reset first
-      (OD-14; consistent with MAS-AREQ7), no checkpoint for a rolling window.
+      (OD-14; consistent with MAS-REQ7), no checkpoint for a rolling window.
     - [ ] The depletion horizon with achievable relaxation (E12,
       Credentials-Management.md § Depletion horizon and pace): =H^ach= from
       =lambda_5 = C5 / W5=, =H^eff=, =attainable_deplete_at=,
@@ -681,7 +681,7 @@
       allowed_mocks: none (the MRP2 simulator with two hub replicas on one database)
       falsifying_mutation: MUT-96 (a notice applied without its version check, or a lost one never repaired), MUT-97 (a lease renewed without its fencing term), MUT-98 (a hub plans or claims without the lease), MUT-45 and MUT-46 turn it red.
 
-** MRP10: The scheduler queue, backfill across classes and the bounded wait (MAS-AREQ4, OD-12)
+** MRP10: The scheduler queue, backfill across classes and the bounded wait (MAS-REQ4, OD-12)
    :PROPERTIES:
    :status: planned
    :depends_on: MRP2
@@ -722,7 +722,7 @@
 *** Notes
     - *What the queue is.* Admission (EWS8) answers a launch with =Admit=, =Wait=
       or a refusal. When no permitted account is admitted, or every admitted one is
-      protected by the reserve planner's hold (MAS-AREQ1), a scheduled or automated
+      protected by the reserve planner's hold (MAS-REQ1), a scheduled or automated
       request is not dropped and not forced: it waits in this queue with a finite eta
       (the earliest instant an account would pass if its sessions kept their burn),
       for at most =queue-max-wait= (30 min), then is handed back to the scheduler as
@@ -750,7 +750,7 @@
     - [ ] When no account passes admission, an interactive launch is never
       refused: the launcher shows the gate (proceed on the least-harmful account
       with a warning, wait until the eta, or exit). The operator's own choice to
-      exit is not a refusal for MAS-AREQ4. A named account is never refused.
+      exit is not a refusal for MAS-REQ4. A named account is never refused.
     - [ ] With no terminal (an ACP client, the daemon) the same choice is asked
       through the client or a daemon notification, and the launch proceeds with
       the warning only after a timeout.
@@ -852,7 +852,7 @@
       allowed_mocks: a fixture provider for the consume call; never the real endpoint in CI
       falsifying_mutation: MUT-72, MUT-73, MUT-74, MUT-75, MUT-76, MUT-77, MUT-78, MUT-79, MUT-88 turn it red.
 
-** MRP14: Observability, the status surfaces and the capacity-balance advisor stage 1 (MAS-AREQ5)
+** MRP14: Observability, the status surfaces and the capacity-balance advisor stage 1 (MAS-REQ5)
    :PROPERTIES:
    :status: planned
    :depends_on: MRP5 MRP8 MRP11 MRP13 MRP16
@@ -863,7 +863,7 @@
 *** Deliverables
     - [ ] =ah credentials status= and the WebUI report, per scarce model, whether
       access is protected, infeasible with the shortfall, or unplanned with the
-      inputs it lacks and its pool (MAS-AREQ1; Credentials-Management.md
+      inputs it lacks and its pool (MAS-REQ1; Credentials-Management.md
       § Integration into selection, Observability); the
       reason each binding was chosen and its admission outcome; the interactive
       gate and queue state; banked resets; entitlement; the metrics named in each
@@ -890,7 +890,7 @@
       allowed_mocks: none
       falsifying_mutation: a decision path with no reason variant turns it red.
 
-** MRP16: Account standing and its reason (MAS-AREQ8, MAS-INV30)
+** MRP16: Account standing and its reason (MAS-REQ8, MAS-INV30)
    :PROPERTIES:
    :status: planned
    :depends_on: MRP2
@@ -971,7 +971,7 @@
       carried into infra's service before the cutover. No operator approval for
       landing and applying (the operator, 2026-11-14), but every mechanism that is not yet enforcing by design (Codex
       entitlement, claims before the first supervised one) is reported as such.
-    - [ ] After one weekly cycle, the measures of MAS-AREQ1..6 are compared with the
+    - [ ] After one weekly cycle, the measures of MAS-REQ1..6 are compared with the
       recorded baseline and the result is written here.
     - [ ] The hub-redundancy follow-on file (MRP9's implementation) is written and
       shown to the operator before it is pushed.

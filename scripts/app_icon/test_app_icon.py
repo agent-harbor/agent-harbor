@@ -129,11 +129,11 @@ def _areq_section(areq: str) -> str:
 
 
 def spec_threshold() -> float:
-    """BSG-AREQ2's minimum contrast at Dock size, read from the spec so that
+    """BSG-REQ2's minimum contrast at Dock size, read from the spec so that
     raising it there raises it here."""
-    match = re.search(r"at least \*\*([0-9.]+):1\*\*", _areq_section("BSG-AREQ2"))
+    match = re.search(r"at least \*\*([0-9.]+):1\*\*", _areq_section("BSG-REQ2"))
     if match is None:
-        raise AssertionError("BSG-AREQ2 states no 'at least **N:1**' threshold")
+        raise AssertionError("BSG-REQ2 states no 'at least **N:1**' threshold")
     return float(match.group(1))
 
 
@@ -165,9 +165,9 @@ def _max_channel_diff(a: Image.Image, b: Image.Image) -> int:
 
 class MasterTest(unittest.TestCase):
     def test_master_matches_brand_style_guide(self):
-        # BSG-AREQ1's table fixes the palette; the master must use exactly it.
+        # BSG-REQ1's table fixes the palette; the master must use exactly it.
         rows = {}
-        for line in _areq_section("BSG-AREQ1").splitlines():
+        for line in _areq_section("BSG-REQ1").splitlines():
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 2:
                 rows[cells[0]] = cells[1]
@@ -267,7 +267,7 @@ class OperatorPickTest(unittest.TestCase):
 
 
 class DockLegibilityTest(unittest.TestCase):
-    """BSG-AREQ2: the icon is legible at Dock size."""
+    """BSG-REQ2: the icon is legible at Dock size."""
 
     def test_app_icon_contrast_at_dock_size(self):
         threshold = spec_threshold()

@@ -95,8 +95,8 @@ Used when branching an existing session where context is inherited.
 ### 2.6 Conversation Layout (New Conversation)
 
 ☐ Proposed (operator, 2026-11-18; the layout's requirements are
-[WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)
-and [WHOME-AREQ5](WebUI-PRD.md#whome-areq5-messages-go-through-the-router-unless-a-mode-is-forced)).
+[WebUI-PRD.md → WHOME-REQ4](WebUI-PRD.md#whome-req4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)
+and [WHOME-REQ5](WebUI-PRD.md#whome-req5-messages-go-through-the-router-unless-a-mode-is-forced)).
 The input of the TUI's home ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout))
 names no repository, branch, agent or model:
 
@@ -354,7 +354,7 @@ When suggestions are visible, the input system enters `Autocomplete Active` mode
 When buttons are activated (`keys:move-to-next-field`/`keys:activate-current-item`), overlay dialog windows are displayed.
 
 - **Common Characteristics**: every single-choice dialog here is an instance of
-  the [picker dialog](TUI-PRD.md#picker-dialog) (TPK-AREQ1 to TPK-AREQ5): the
+  the [picker dialog](TUI-PRD.md#picker-dialog) (TPK-REQ1 to TPK-REQ5): the
   fuzzy filter at the top, the keys and mouse, disabled items with a reason and
   the optional confirm step are defined there and not repeated. Each instance
   below states only its items and what choosing does.
@@ -369,7 +369,7 @@ When buttons are activated (`keys:move-to-next-field`/`keys:activate-current-ite
 
 - **Items**: the selected repository's branches.
 - **Match fields**: the branch name. The default order puts the current branch, then the default branch, first.
-- **Disabled items**: in `in-place` working copy mode every branch but the checked-out one, with the reason (TPK-AREQ4).
+- **Disabled items**: in `in-place` working copy mode every branch but the checked-out one, with the reason (TPK-REQ4).
 - **Choosing**: sets the draft's branch and returns focus to the task description.
 
 #### 6.3.3 Agent Multi-Selector
@@ -423,7 +423,7 @@ Opened from the Advanced Launch Options modal's **Account** row, one row per
 agent of the draft (a draft with two agents has two rows, each opening the
 picker for that agent's accounts). It is the
 [account picker](Credentials-Management.md#account-picker) of
-Credentials-Management.md (ACCP-AREQ1 to ACCP-AREQ3): choosing an account
+Credentials-Management.md (ACCP-REQ1 to ACCP-REQ3): choosing an account
 **pins** the launch to it, exactly as `--account NAME` does; choosing an
 **Auto** entry leaves the account to the selection policy and names the
 strategy, as `--accounts-strategy NAME` does. The row shows the choice

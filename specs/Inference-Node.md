@@ -40,8 +40,8 @@ These are the documented consumers. The node adds no purpose of its own.
 | -------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | A shared default LLM under one alias   | `llm-api-proxy` backends, agents, voice brain and judges | [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)                                               |
 | Talker, speech-to-text, text-to-speech | the voice channel                                        | [Voice-Channel.md](Voice-Channel.md), [Voice-Backend-System.md](Voice-Backend-System.md) |
-| Self-hosted models for restricted data | sensitive data sources                                   | [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) SDS-AREQ3                         |
-| Embeddings on a GPU host               | the semantic index                                       | [Semantic-Index.md](Semantic-Index.md) SI-AREQ2                                          |
+| Self-hosted models for restricted data | sensitive data sources                                   | [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) SDS-REQ3                          |
+| Embeddings on a GPU host               | the semantic index                                       | [Semantic-Index.md](Semantic-Index.md) SI-REQ2                                           |
 | Privacy-preserving inference           | AgentHarborOS                                            | platform `specs/AgentHarborOS-Privacy-Preserving-Inference.md` (proposed)                |
 | A local safety classifier              | the voice apps' child-safety output gate                 | [Voice-Apps.md](Voice-Apps.md) § Child Audiences, item d                                 |
 
@@ -76,20 +76,20 @@ What the node adds, and none of them provides:
 
 If an off-the-shelf server grows these, the node runs it as an engine. Nothing in this spec depends on a particular engine.
 
-## Authoritative Requirements
+## Requirements
 
 <!-- provenance: developer -->
 
-Namespace `IN`. IN-AREQ1 to IN-AREQ11 record the operator's direction of 2026-11-27 and his answers to questions 1 and 2 of the same day (Q1: discovery, overridable by configuration; Q2: composition with model management; Q10: Nix derivations now, reprobuild recipes later). _Approved 2026-11-27 by ZK._
+Namespace `IN`. IN-REQ1 to IN-REQ11 record the operator's direction of 2026-11-27 and his answers to questions 1 and 2 of the same day (Q1: discovery, overridable by configuration; Q2: composition with model management; Q10: Nix derivations now, reprobuild recipes later). _Approved 2026-11-27 by ZK._
 
-### IN-AREQ1: The node composes upstream engines and does not implement one `[status:approved]`
+### IN-REQ1: The node composes upstream engines and does not implement one `[status:approved]`
 
 **Outcome.** Each capability is served by an upstream engine that the node starts, supervises and reports on:
 
 - llama.cpp, vLLM, and SGLang for the LLM and embeddings;
 - Speaches (faster-whisper) for speech-to-text;
 - Kokoro, vLLM-Omni (Qwen3-TTS 1.7B CustomVoice), and SGLang-Omni (Fish Audio Drama 3, defaulting to `tp-size = 1` because TP > 1 corrupts GPTQ weights on Gated DeltaNet layers in sglang 0.5.23) for text-to-speech, all behind the same `openai-audio-speech` protocol (`/v1/audio/speech`), plus optional Piper in its own process;
-- ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), and Stable Audio Open (Stability AI Community License, gated under IN-AREQ13) for generative music (`POST /v1/audio/music`) and sound effects (`POST /v1/audio/sfx`), returning lossless `48 kHz` audio (`.flac` or `.wav`);
+- ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), and Stable Audio Open (Stability AI Community License, gated under IN-REQ13) for generative music (`POST /v1/audio/music`) and sound effects (`POST /v1/audio/sfx`), returning lossless `48 kHz` audio (`.flac` or `.wav`);
 - the talker server for speech-to-speech.
 
 Replacing an engine changes the node's configuration and catalog, not its API.
@@ -98,7 +98,7 @@ Replacing an engine changes the node's configuration and catalog, not its API.
 
 **Observed by.** A test that runs the node with a fixture engine in place of each real one and gets the same `/v1/node` shape.
 
-### IN-AREQ2: Every engine build and every model file is pinned `[status:approved]`
+### IN-REQ2: Every engine build and every model file is pinned `[status:approved]`
 
 **Outcome.** The catalog names each model by source, immutable revision, file, size and sha256. Each engine is named by its package revision. A file whose digest does not match is never served: the node reports the mismatch and the capability is down.
 
@@ -106,7 +106,7 @@ Replacing an engine changes the node's configuration and catalog, not its API.
 
 **Observed by.** A test that corrupts one byte of a cached model and checks that the capability reports `digest-mismatch` and does not start.
 
-### IN-AREQ3: The node manages its model files `[status:approved]`
+### IN-REQ3: The node manages its model files `[status:approved]`
 
 **Outcome.** Model files are managed through the node from its catalog. It can:
 
@@ -127,7 +127,7 @@ It does this through `ah inference-node models list|pull|verify|prune` and the s
 - refuse to prune an in-use file;
 - check the list states.
 
-### IN-AREQ4: `GET /v1/node` describes what the node serves `[status:approved]`
+### IN-REQ4: `GET /v1/node` describes what the node serves `[status:approved]`
 
 **Outcome.** The manifest lists:
 
@@ -143,7 +143,7 @@ The schema is versioned: `agent-harbor.inference-node.manifest.v1`.
 
 **Observed by.** A schema test, and a test that the manifest of a running node matches the engines it started.
 
-### IN-AREQ5: Configuration can supply everything discovery reports, and wins `[status:approved]`
+### IN-REQ5: Configuration can supply everything discovery reports, and wins `[status:approved]`
 
 **Outcome.** Any field of the manifest can also be set in configuration on any backend URL that Agent Harbor reaches:
 
@@ -156,7 +156,7 @@ Agent Harbor reads `/v1/node` when the endpoint exists and fills in only what co
 
 A backend entry names either the node's control URL or an engine's own URL. Agent Harbor reads `/v1/node` at the configured URL. When that is a node's control URL, the manifest is there, and Agent Harbor reaches the capability on the port and path the manifest gives for it. When the entry names an engine directly, no manifest answers there, and the entry is used as configured, with no discovery.
 
-_Approved 2026-12-07 by ZK (inference-node IN-AREQ5): this paragraph, and the design moved here from the plan the same day (the key check per connection, one key per node, the talker's `/health` fields, the cache budgets, the vLLM and SGLang build, the proxy's discovery and usage pass-through, the classifier's model, the talker's move)._
+_Approved 2026-12-07 by ZK (inference-node IN-REQ5): this paragraph, and the design moved here from the plan the same day (the key check per connection, one key per node, the talker's `/health` fields, the cache budgets, the vLLM and SGLang build, the proxy's discovery and usage pass-through, the classifier's model, the talker's move)._
 
 **Why.** The operator: "(b), but what discovery would discover can also be pre-configured in configuration" (2026-11-27, Q1).
 
@@ -166,7 +166,7 @@ _Approved 2026-12-07 by ZK (inference-node IN-AREQ5): this paragraph, and the de
 - a partly configured backend filled in by discovery;
 - a conflicting value, where configuration wins and the warning is printed once.
 
-### IN-AREQ6: Health and load report revisions and occupancy `[status:approved]`
+### IN-REQ6: Health and load report revisions and occupancy `[status:approved]`
 
 **Outcome.** `GET /health` aggregates the engines. For each one it reports:
 
@@ -185,7 +185,7 @@ For the talker it also reports its source digest; the talker's own `/health` car
 
 **Observed by.** A test that changes one setting and sees the settings digest change, and a test of the load fields against a fixture `nvidia-smi`.
 
-### IN-AREQ7: The GPU plan is configuration, and the node keeps to it `[status:approved]`
+### IN-REQ7: The GPU plan is configuration, and the node keeps to it `[status:approved]`
 
 **Outcome.** Configuration assigns each engine a GPU set and a memory budget. Each engine sees only its GPUs. At start, an engine whose GPUs hold more foreign memory than its budget allows does not start, and the node says which process holds what. All GPU queries are restricted to the engine's own set.
 
@@ -193,7 +193,7 @@ For the talker it also reports its source digest; the talker's own `/health` car
 
 **Observed by.** Tests against fixture GPU inventories: an engine confined to GPU 0 ignores GPU 1's use, and a foreign holder on its own card blocks its start with a message naming the holder.
 
-### IN-AREQ8: Each engine runs with a configured CPU weight and priority `[status:approved]`
+### IN-REQ8: Each engine runs with a configured CPU weight and priority `[status:approved]`
 
 **Outcome.** Each engine has a CPU weight and a nice value in configuration. The defaults follow measurements on CI-loaded GPU hosts:
 
@@ -207,7 +207,7 @@ For the talker it also reports its source digest; the talker's own `/health` car
 
 **Observed by.** A NixOS VM test that reads each engine's cgroup `cpu.weight` and nice value.
 
-### IN-AREQ9: A node reachable from the network requires a key `[status:approved]`
+### IN-REQ9: A node reachable from the network requires a key `[status:approved]`
 
 **Outcome.** When the node listens on a non-loopback address, every endpoint requires a bearer key, the talker's WebSocket included. The key comes from a credential file (for example an agenix secret on NixOS, a Docker secret or environment variable in the image), never from the command line.
 
@@ -215,7 +215,7 @@ For the talker it also reports its source digest; the talker's own `/health` car
 
 **Observed by.** Tests: a request without the key is refused on every endpoint, and a loopback-only node accepts requests without one.
 
-### IN-AREQ10: The node ships as a NixOS module and as Docker images built from the same recipes `[status:approved]`
+### IN-REQ10: The node ships as a NixOS module and as Docker images built from the same recipes `[status:approved]`
 
 **Outcome.** One set of package recipes builds:
 
@@ -231,7 +231,7 @@ Every use of the image is a one-line `docker run`, documented with the GPU flags
 
 **Observed by.** A check that the image's engine store paths equal the NixOS module's for the same revision, and a CI smoke test of each documented one-liner on a CPU fixture profile. Each GPU variant also passes the closure test of its approved NVIDIA licence check (§ Packaging and build, "NVIDIA licences"; `llm`, `voice` and `all` approved 2026-11-29). An image carrying vLLM or SGLang also proves that it holds none of the NVIDIA toolchain wheels the node fetches on first start, and its first start without the licence acceptance is refused with the flag named (Q36 (b), approved 2026-11-29).
 
-### IN-AREQ11: The node can enroll with a hub `[status:approved]`
+### IN-REQ11: The node can enroll with a hub `[status:approved]`
 
 **Outcome.** A node may enroll with a hub under the device identity of [Executor-Enrollment.md](Executor-Enrollment.md) and advertise its manifest. Clients can then find the node through the hub instead of by a configured URL.
 
@@ -239,7 +239,7 @@ Every use of the image is a one-line `docker run`, documented with the GPU flags
 
 **Observed by.** A hub integration test in which a node enrolls and its capabilities appear in the hub's device listing.
 
-### IN-AREQ12: Prefix caching matches the hosted providers `[status:approved]`
+### IN-REQ12: Prefix caching matches the hosted providers `[status:approved]`
 
 _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 
@@ -274,7 +274,7 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 - vLLM's and SGLang's CUDA kernels pass a licence check before any image with them is pushed publicly, as the voice engines' wheels did.
 - Hybrid models need more than a KV prefix. In such a model (for example Qwen3.6-35B-A3B, where 10 of 40 layers use full attention and 30 use linear attention), the linear layers carry a fixed recurrent state that can't be cut back, so a cached prefix also needs a snapshot of that state at its end.
 
-### IN-AREQ13: Fail-closed commercial license gate for public / multi-tenant hosting `[status:proposed]`
+### IN-REQ13: Fail-closed commercial license gate for public / multi-tenant hosting `[status:proposed]`
 
 **Outcome.**
 
@@ -306,7 +306,7 @@ Agent Harbor pairs with an inference stack it does not ship by URL, per capabili
 | Speech-to-text, text-to-speech | `[[voice.backends.asr]]` / `[[voice.backends.tts]]` with `kind = "openai-audio-http"`, `url`   | **new** `ah-voice` backends |
 | Talker                         | `[[voice.backends.dialogue]]` with `kind = "realtime-ws"`, `url`                               | **new** `ah-voice` backend  |
 
-Each of these entries accepts the manifest fields of IN-AREQ4 as configuration (IN-AREQ5). `llm-api-proxy` may read a node backend's `/v1/node` the same way; it is optional there, because the proxy's backends are already configured with what it needs. An inference node is configured with its URL alone. Ollama, vLLM or LocalAI is configured with its URL plus whatever it cannot report. A stack without a talker simply has no `dialogue` entry.
+Each of these entries accepts the manifest fields of IN-REQ4 as configuration (IN-REQ5). `llm-api-proxy` may read a node backend's `/v1/node` the same way; it is optional there, because the proxy's backends are already configured with what it needs. An inference node is configured with its URL alone. Ollama, vLLM or LocalAI is configured with its URL plus whatever it cannot report. A stack without a talker simply has no `dialogue` entry.
 
 A stack-wide trait was considered and rejected (operator, 2026-11-27, Q1). It would have duplicated the LLM proxy's registry and the voice registry, while abstracting over nothing but URLs.
 
@@ -317,8 +317,8 @@ A stack-wide trait was considered and rejected (operator, 2026-11-27, Q1). It wo
 | LLM, embeddings | llama.cpp `llama-server`                                                                                                     | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080         |
 | Speech-to-text  | Speaches (faster-whisper)                                                                                                    | OpenAI `/v1/audio/transcriptions`                                                | 8771         |
 | Text-to-speech  | Kokoro-FastAPI, vLLM-Omni (Qwen3-TTS), SGLang-Omni (Fish Audio Drama 3); Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech`                                                        | 8772         |
-| Music           | ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), Stable Audio Open (Community License, IN-AREQ13)                             | `POST /v1/audio/music` (`prompt`, `seed`, `duration_s`, `format`)                | 8777         |
-| Sound effects   | Stable Audio Open (Community License, IN-AREQ13) and commercial-safe open-weight SFX backends                                | `POST /v1/audio/sfx` (`prompt`, `seed`, `duration_s`, `format`)                  | 8778         |
+| Music           | ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), Stable Audio Open (Community License, IN-REQ13)                              | `POST /v1/audio/music` (`prompt`, `seed`, `duration_s`, `format`)                | 8777         |
+| Sound effects   | Stable Audio Open (Community License, IN-REQ13) and commercial-safe open-weight SFX backends                                 | `POST /v1/audio/sfx` (`prompt`, `seed`, `duration_s`, `format`)                  | 8778         |
 | Talker          | Agent Harbor's talker server (MiniCPM-o 4.5)                                                                                 | `/v1/realtime` WebSocket                                                         | 8770         |
 | Control         | `ah inference-node`                                                                                                          | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health`                        | 8769         |
 
@@ -356,13 +356,13 @@ nice = -20
 
 **vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so it gets none; vLLM gets the key in its environment (`VLLM_API_KEY`).
 
-**Every engine sits behind the node's key check.** An engine's own key check does not cover all of its endpoints: llama-server answers `/health`, `/v1/health`, `/models` and `/v1/models` without its `--api-key`, and vLLM checks `VLLM_API_KEY` only on its `/v1` routes. The talker, Kokoro and SGLang check no key at all. So on a node reachable from the network, every engine binds to loopback on an internal port (its port + 10000), and the node's key-checking front listens on the engine's public port (IN-AREQ9). The front checks the key on the first request of each connection: without it, the front answers HTTP 401 with `WWW-Authenticate: Bearer` and closes the connection before anything reaches the engine. With it, the front passes that connection through byte for byte, keep-alive requests and WebSocket upgrades included; the connection has authenticated. An engine that can check the key itself is also given it, as a second check (llama-server `--api-key-file`, Speaches `API_KEY`, vLLM `VLLM_API_KEY`). Each node has its own key (operator, 2026-12-01, inference-node question 34 (a)).
+**Every engine sits behind the node's key check.** An engine's own key check does not cover all of its endpoints: llama-server answers `/health`, `/v1/health`, `/models` and `/v1/models` without its `--api-key`, and vLLM checks `VLLM_API_KEY` only on its `/v1` routes. The talker, Kokoro and SGLang check no key at all. So on a node reachable from the network, every engine binds to loopback on an internal port (its port + 10000), and the node's key-checking front listens on the engine's public port (IN-REQ9). The front checks the key on the first request of each connection: without it, the front answers HTTP 401 with `WWW-Authenticate: Bearer` and closes the connection before anything reaches the engine. With it, the front passes that connection through byte for byte, keep-alive requests and WebSocket upgrades included; the connection has authenticated. An engine that can check the key itself is also given it, as a second check (llama-server `--api-key-file`, Speaches `API_KEY`, vLLM `VLLM_API_KEY`). Each node has its own key (operator, 2026-12-01, inference-node question 34 (a)).
 
 **One engine, several models.** Each engine loads one catalog model (`model`). An engine that loads a model per request may also serve `extra-models` on the same port, and today only Speaches does: clients name the Whisper model in each request, and a deployment may list several. Each extra model is pulled, verified and leased like `model`, and only `model` is warmed up.
 
 ## Packaging and build
 
-**Recipes.** IN-AREQ10 requires the image, the NixOS module and the AgentHarborOS profile to share recipes. That chain depends on two things that do not exist yet:
+**Recipes.** IN-REQ10 requires the image, the NixOS module and the AgentHarborOS profile to share recipes. That chain depends on two things that do not exist yet:
 
 - reprobuild recipes for inference engines (`reprobuild-packages` has none; reprobuild-pm `Reprobuild-LLM-Server-Packages` plans them);
 - an Agent Harbor build on reprobuild.
@@ -373,7 +373,7 @@ Until both exist, the engines are Nix derivations in the product repository, and
 
 _Approved 2026-11-29 by ZK (inference-node q12 and q14, Q29–Q31)._
 
-Shared prefix caching for llama.cpp (IN-AREQ12) is developed as a patch series on upstream llama.cpp, in agent-harbor `upstream-patches/llama.cpp-*/`, with one prepared bundle per future upstream PR:
+Shared prefix caching for llama.cpp (IN-REQ12) is developed as a patch series on upstream llama.cpp, in agent-harbor `upstream-patches/llama.cpp-*/`, with one prepared bundle per future upstream PR:
 
 1. cache namespaces;
 2. a disk tier for the prompt cache;
@@ -437,7 +437,7 @@ docker run -d --name ah-inference --restart unless-stopped --gpus all --cpu-shar
 docker run -d --name ah-inference --restart unless-stopped --gpus all --cpu-shares 8192 --tmpfs /tmp:exec,size=2g -p 8769-8772:8769-8772 -v ah-inference:/var/lib/ah-inference -v /etc/ah/inference-node-key:/run/secrets/inference-node-key:ro ghcr.io/agent-harbor/inference-node:<ver>-voice
 ```
 
-On hosts that use the NVIDIA Container Device Interface, `--device nvidia.com/gpu=all` replaces `--gpus all`. Model files are never in the image: they go into the volume on first start (IN-AREQ3).
+On hosts that use the NVIDIA Container Device Interface, `--device nvidia.com/gpu=all` replaces `--gpus all`. Model files are never in the image: they go into the volume on first start (IN-REQ3).
 
 **NixOS module.** `nix/nixos-modules/ah-inference-node.nix` runs one systemd unit per engine plus the control unit, with the GPU plan, CPU weights and key from its options.
 
@@ -451,7 +451,7 @@ This node is the workload that AgentHarborOS's inference profile is built from:
 - the same catalog;
 - the same pinned model digests.
 
-The node itself makes no confidentiality claim. Pinning (IN-AREQ2) and revision reporting (IN-AREQ6) are what an attested build later binds into its evidence.
+The node itself makes no confidentiality claim. Pinning (IN-REQ2) and revision reporting (IN-REQ6) are what an attested build later binds into its evidence.
 
 ## Code layout
 

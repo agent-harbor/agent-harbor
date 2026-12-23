@@ -325,7 +325,7 @@ Agent Harbor's logs are not sensitive: they must not carry secrets (§ Sensitive
 Handling), and a sandboxed workload may read
 and write them. On macOS `~/Library/Logs` stays read-write inside the sandbox
 ([Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)
-MACSB-AREQ3, operator decision of 2026-11-17).
+MACSB-REQ3, operator decision of 2026-11-17).
 
 #### Daemon log location
 

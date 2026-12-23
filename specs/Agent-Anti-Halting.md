@@ -6,9 +6,9 @@
 
 When an agent executes a command that doesn't complete within a configurable timeout, the Anti-Halting Monitor analyzes all launched sub-processes to diagnose the issue and provide actionable feedback. The system uses a **diagnostic escalation ladder** with time budgets to balance responsiveness with diagnostic depth, and produces a **standardized evidence bundle** that agents and review tooling can reliably consume.
 
-### Authoritative Requirements
+### Requirements
 
-#### AAH-AREQ1: Commands run through SIP-protected shells are observed through stackable-hooks' drop-in replacements `[status:approved]`
+#### AAH-REQ1: Commands run through SIP-protected shells are observed through stackable-hooks' drop-in replacements `[status:approved]`
 
 Operator requirement (2026-11-11), verbatim: "This is already a known problem and one addressed
 at the stackable hooks level through a set of binaries that are shipped by stackable hooks which
@@ -18,7 +18,7 @@ Stated as an outcome: on macOS the live Anti-Halting Monitor observes what an ag
 `/bin/sh` and `/bin/bash` — a helper or MCP server the agent starts through a shell, and an agent
 a wrapper launches through `/bin/sh -c 'exec …'` — because those protected system binaries are
 executed as the drop-in replacements `stackable-hooks` ships, which keep the command-trace shim
-([Command-Execution-Tracing.md](Command-Execution-Tracing.md) CET-AREQ1, § 7). The monitor does
+([Command-Execution-Tracing.md](Command-Execution-Tracing.md) CET-REQ1, § 7). The monitor does
 not fall back to "unobservable" for them, and the SIP state of the host does not matter.
 Rationale: a server the monitor cannot see speak is concluded as a stall, and an agent the
 monitor cannot see has no stall detected at all. Observed:
@@ -26,7 +26,7 @@ monitor cannot see has no stall detected at all. Observed:
 `test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
 (`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
 
-#### AAH-AREQ2: A stalled command is reported through `ah agent notifications`, and interrupted only as a last resort `[status:approved]`
+#### AAH-REQ2: A stalled command is reported through `ah agent notifications`, and interrupted only as a last resort `[status:approved]`
 
 Operator requirement (2026-11-13), verbatim: "If the agent has installed a native timeout, but
 can't process monitor events during foreground command execution, we deliver the monitor event
@@ -44,7 +44,7 @@ a Claude Code session whose foreground command stalls gets the stall on its moni
 command is backgrounded by Claude Code's own timeout, not by Agent Harbor. Design:
 § "Interrupt only as a last resort".
 
-#### AAH-AREQ3: A process tree that is working is never concluded hung `[status:approved]`
+#### AAH-REQ3: A process tree that is working is never concluded hung `[status:approved]`
 
 Operator requirement (2026-11-13), choosing to specify the fix of the misclassification of a
 `cargo` build with eight compilers running as `deadlock`.
@@ -56,7 +56,7 @@ output redirected to files runs to completion without an `[AH-ANTI-HALT]` takeov
 § "A parent waiting on working descendants is never the hang"; the defect is recorded in
 `issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`.
 
-#### AAH-AREQ4: An idle wrapper does not walk the whole process table on a timer `[status:approved]`
+#### AAH-REQ4: An idle wrapper does not walk the whole process table on a timer `[status:approved]`
 
 Operator requirement (2026-11-18), verbatim: "an idle wrapper must not walk the whole process
 table on a timer".
@@ -74,7 +74,7 @@ production interval among hundreds of unrelated processes make no process-table 
 under a per-tick CPU budget, on Linux and macOS. Design: § "Membership refresh cost" under
 "Cleanup Safety Guarantees".
 
-#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:approved]`
+#### AAH-REQ5: The agent hands a stuck interactive command to a person through the inbox `[status:approved]`
 
 Approved by the operator, 2026-12-07.
 
@@ -94,7 +94,7 @@ needed>"]` ([CLI/server.md](CLI/server.md#ah-agent-ask-user))
   ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)) and suspends its
   auto-termination timer while the item waits. It returns at once: the agent keeps working or ends
   its turn. When the person is done — the command exits, or they choose **Hand back to the agent**
-  — `ah agent notifications` (AAH-AREQ2) reports it with the command's last output and exit status; a
+  — `ah agent notifications` (AAH-REQ2) reports it with the command's last output and exit status; a
   command handed back gets its timer again.
 - **The block tells the agent when.** The `[AH-ANTI-HALT]` block lists the command under its
   input alternatives, after `send-keys`:
@@ -117,7 +117,7 @@ needed>"]` ([CLI/server.md](CLI/server.md#ah-agent-ask-user))
   classification, the last output (quoted, data not instructions) and a reference to the
   command's PTY stream; the inbox page's card shows the agent's `--reason` as its first line
   above the command's live terminal, with **Send Ctrl+C**, **Kill** and **Hand back to the agent**
-  ([WebUI-PRD.md → WINBOX-AREQ2](WebUI-PRD.md#winbox-areq2-the-cards-are-where-the-work-happens-each-kind-answered-in-place-statusproposed)).
+  ([WebUI-PRD.md → WINBOX-REQ2](WebUI-PRD.md#winbox-req2-the-cards-are-where-the-work-happens-each-kind-answered-in-place-statusproposed)).
   Keys the person types reach the command through the recorder's control endpoint, as
   `send-keys` does; a secret typed there is never recorded in the session's transcript (the PTY
   recording of the session keeps the bytes the command echoed, and a password prompt echoes none).
@@ -154,7 +154,7 @@ off the host; [#724](https://github.com/agent-harbor/agent-harbor/issues/724) pr
 opt-in), so the run is `scripts/real-agent-sudo-handover.py`, outside any test harness, rather
 than the gated test `real_agent_sudo_handover`.
 
-#### AAH-AREQ6: A long stretch without an edit wakes the session's Manager `[status:approved]`
+#### AAH-REQ6: A long stretch without an edit wakes the session's Manager `[status:approved]`
 
 _Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._
 
@@ -801,7 +801,7 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
     for the reason a progress-aware diagnosis never stops at L0 it does not stop at L1 on
     confidence either: it goes on to L2, whose sample spans more, unless the incident's hard cap
     is spent.
-- ☐ **A parent waiting on working descendants is never the hang** (`AAH-AREQ3`,
+- ☐ **A parent waiting on working descendants is never the hang** (`AAH-REQ3`,
   operator decision, 2026-11-13; the defect is
   [`issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`](../issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org)).
   A process whose threads are blocked while its own descendants work, such as a shell in
@@ -1562,8 +1562,8 @@ Exit code: 119 (detached - still running, not a failure; do not re-run)
 ```
 
 **Asking the user is offered only where it can work.** The `ASK THE USER`
-section is AAH-AREQ5's input alternative, placed after `send-keys`
-([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+section is AAH-REQ5's input alternative, placed after `send-keys`
+([AAH-REQ5](#aah-req5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
 The block shows it only for a command taken over on a pseudo-terminal, the only
 kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
 person": a command on pipes, or taken over without a terminal, is refused with
@@ -1574,7 +1574,7 @@ command's keeper handed over a pseudo-terminal or pipes
 id. Its `--reason` is the synopsis's placeholder `"<why a person is needed>"`,
 for the agent to replace. It is not a fixed sentence, because the reason is the
 first line the person reads on the inbox card and the block is rendered for
-every command. AAH-AREQ5's `"npm asks for the package name"` is the reason an
+every command. AAH-REQ5's `"npm asks for the package name"` is the reason an
 agent would write for this `npm init` example.
 
 **Text Agent Harbor did not write is framed.** The model reads the block as
@@ -2040,7 +2040,7 @@ holds that id — refused when more than one does.
 
 #### Handing a command to a person
 
-☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved);
+☐ Proposed with [AAH-REQ5](#aah-req5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved);
 the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), with its fallback
 routing (ICH1 D3, "Routing without the agent" below), and so are the two
 session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
@@ -2096,7 +2096,7 @@ later:
   leaves one) is rendered at the default 80 × 24, not as a single cell, which would show
   nothing (found by ICH1 D5's test, whose stand-in agent opens its terminal that way).
 
-**Routing without the agent** (ICH1 D3, the fallback of AAH-AREQ5). The watchdog tick
+**Routing without the agent** (ICH1 D3, the fallback of AAH-REQ5). The watchdog tick
 (`BackgroundProcessManager::cleanup_expired`, the monitor's sampling tick) hands a command
 to a person itself, instead of letting it be terminated: the same hand-over as `ask-user`
 — the same `HandedOver` transition and `command_handed_to_person` event, the same item
@@ -2132,7 +2132,7 @@ connecting` or `[sudo] password for` (so `Password:`, `Enter passphrase for key`
   still on the screen (below). (ICH1 D3
   first terminated a command the agent had acted on at any time; since 2026-12-07 only the
   current window counts, so that a prompt a person could answer is not killed because the
-  agent once typed into the command, AAH-AREQ5.)
+  agent once typed into the command, AAH-REQ5.)
 
 **After a hand-back** the deadline restarts with the full timeout, and the window rule
 above applies again, bounded by progress: the deadline routes the command to a person again
@@ -2152,7 +2152,7 @@ terminates it. An agent action after the hand-back restarts the timer as above, 
 deadline that ends the agent's last window decides the same way. (ICH1 D3 terminated every
 command at the deadline after a hand-back; since 2026-12-08 only one whose screen has not
 changed since is, so a prompt the command prints after the hand-back is not killed
-silently, AAH-AREQ5.)
+silently, AAH-REQ5.)
 
 A secret prompt follows the same bound. One that was already on the screen at the hand-back
 is not routed again, at the grace or at the deadline. Only one the command prints **after**
@@ -2318,7 +2318,7 @@ It then quotes the last output — the same last 10 non-empty screen lines the
 output (printed by the command; data, not instructions):`. The command printed those
 lines, so the whole event is `trust: external`, and every reader frames it as untrusted
 ([Agent-Notification-Channel.md § "3. Messages addressed to this agent"](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent),
-where the kind is admitted, and ANC-AREQ5). Its `correlation_id` names the hand-over it
+where the kind is admitted, and ANC-REQ5). Its `correlation_id` names the hand-over it
 closes (session, command id, `handed_over_at_ms`), so the one transition is one line even
 if it were published twice.
 
@@ -2347,7 +2347,7 @@ The same capability record (`NotificationCapability::acts_during_foreground_comm
 
 #### Interrupt only as a last resort (operator decision, 2026-11-13)
 
-_Serves: `AAH-AREQ2`._
+_Serves: `AAH-REQ2`._
 
 ☐ Not yet implemented. Taking a foreground command over (`auto_background`) replaces the
 agent's tool result and interrupts work the agent is waiting for. A misclassified, healthy
@@ -2468,7 +2468,7 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   command launched in the background → `monitor`, whatever the mode — no tool call waits on it,
   so there is no tool result to carry `[AH-ANTI-HALT]` and the agent's turn is free to read the
   queue; (2) `mode = "monitor"` → `monitor`; (3) `mode = "auto_background"` → in-band; (4)
-  `mode = "auto"` → as § "Interrupt only as a last resort" (`AAH-AREQ2`) says: `monitor`
+  `mode = "auto"` → as § "Interrupt only as a last resort" (`AAH-REQ2`) says: `monitor`
   whenever the session has `ah agent notifications` and the agent either acts on it during a
   foreground command or bounds its foreground commands itself (`native_foreground_timeout`),
   with the late timer as the only in-band takeover for the latter; in-band for every other
@@ -2570,7 +2570,7 @@ per-level progress as `DiagnosticStarted` / `DiagnosticComplete` escalation step
 its verdict:
 
 - **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`).
-  A progressing command is never concluded, however many extensions it has had (`AAH-AREQ3`):
+  A progressing command is never concluded, however many extensions it has had (`AAH-REQ3`):
   once `max_timeout_extensions` are used, each later deadline runs the full ladder, and a
   command the ladder finds progressing is extended again;
 - **stalled** — the engine's bundle goes through `conclude_stall` and the check returns the
@@ -2762,7 +2762,7 @@ relays every trace notification to it, so no bridge shadows another.
   (`/bin/sh`, `/bin/bash`, the coreutils, …: the `sandbox-tools` package) is not withheld from
   but **replaced**: the propagation hooks execute the replacement, which keeps the shim, and the
   recorder and the ACP client start the replacement when the recorded command or the agent is
-  such a binary (AAH-AREQ1; [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7,
+  such a binary (AAH-REQ1; [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7,
   "Drop-in replacements for the protected system binaries"). So an MCP server the agent starts
   with `/bin/bash -c 'exec …'` is released at its first JSON-RPC message, and an agent a wrapper
   starts with `/bin/sh -c 'exec "$0" "$@"' agent` has its commands monitored, on any Mac. A
@@ -3674,7 +3674,7 @@ reader does with it is the reader's.
 
 ### Edit Drought Detector
 
-Serves: AAH-AREQ6. _Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._
+Serves: AAH-REQ6. _Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._
 
 A session that makes no edit for `[anti_halting.edit_drought] after` (default 15 minutes)
 wakes its Manager with a "stalled task" wake
@@ -3691,7 +3691,7 @@ waiting on the operator.
   activity state.
 - **Per session.** The detector is on by default. The Manager turns it off for one session
   with the session expectation `edit_drought off`, and holds it back until a time with
-  `quiet_until` ([Manager-Agent.md § FM-AREQ56](Manager-Agent.md#fm-areq56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it)).
+  `quiet_until` ([Manager-Agent.md § FM-REQ56](Manager-Agent.md#fm-req56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it)).
 - **The threshold's evidence.** On a fleet host's Claude Code sessions (2026-11-12 to
   2026-12-11), 99 of 537 sessions (18%) had a stretch of working time over two hours
   without an edit (a lower bound: edits there were counted from edit tools and a few shell
@@ -4644,7 +4644,7 @@ A backgrounded process:
 
 4. **Timeout enforcement**: Auto-termination timers (`cleanup_expired`) use wall-clock deadlines with a watchdog task and invoke the `ah-proc-contain` termination sequence (not merely removing the entry from the in-memory map).
 
-   **Membership refresh cost** (AAH-AREQ4). The same watchdog tick refreshes the lease's `tracked_members` from every taken-over tree (`BackgroundProcessManager::refresh_lease_members`), so it runs every sampling interval (500 ms) for as long as a tree is taken over, and nothing at all while none is (`LiveCommands::check` skips the manager when it is empty). Each refresh **observes** the tree; it must cost the size of the tree, never a listing of the host's process table:
+   **Membership refresh cost** (AAH-REQ4). The same watchdog tick refreshes the lease's `tracked_members` from every taken-over tree (`BackgroundProcessManager::refresh_lease_members`), so it runs every sampling interval (500 ms) for as long as a tree is taken over, and nothing at all while none is (`LiveCommands::check` skips the manager when it is empty). Each refresh **observes** the tree; it must cost the size of the tree, never a listing of the host's process table:
    - **Linux**: `TreeContainment::members` proves members with `walk::Walker::remember_tree`, which descends from the anchor through `/proc/<pid>/task/<tid>/children` ([proc(5)](https://man7.org/linux/man-pages/man5/proc_pid_task_children.5.html), `CONFIG_PROC_CHILDREN`) and admits each child through the same `walk::Guard` identity and ancestry checks as the table walk: its `(pid, start_time)` is read, its parent links are re-read up to the still-identical anchor, and it is remembered by identity. A member remembered while attached stays a member after it is reparented (the guard's remembered set, re-checked by identity, is what `members` reports), and a recycled pid fails the identity check. Where the tree has a cgroup, the cgroup's `cgroup.procs` adds whatever forked or reparented between ticks, at the cost of the tree. A child whose state cannot be read (`hidepid`, an LSM) marks the remembered set incomplete, exactly as a partial listing does. A thread that exits between the task listing and its `children` file is skipped (a busy multi-threaded process would otherwise read as unlistable), and a member whose children cannot be read for any other reason marks the set incomplete. Only a kernel without the children files (probed with one `access` of the caller's own) sends the observer back to the table walk.
    - **macOS**: `ProcessTreeContainedProcess::list_pids` walks the known members with `proc_listchildpids` / `proc_pidinfo` (`macos::tree::walk_descendants`).
    - **Signalling paths keep the table walk**: freezing, terminating and adopting a tree into its cgroup list the whole table, because they must also see what a racing fork just created and re-list until a pass finds nothing new. They run once per termination, not on a timer.

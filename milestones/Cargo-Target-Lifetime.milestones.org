@@ -11,7 +11,7 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: CTL-AREQ1 to CTL-AREQ10 in specs/Cargo-Target-Lifetime.md. Operator request ledger row R25 (2026-11-05).
+  :initiative_goals: CTL-REQ1 to CTL-REQ10 in specs/Cargo-Target-Lifetime.md. Operator request ledger row R25 (2026-11-05).
   :related_specs: [[file:../specs/Cargo-Target-Lifetime.md][Cargo-Target-Lifetime.md]], [[file:../docs/contributors/Cargo-Target-Disk-Policy.md][Cargo-Target-Disk-Policy.md]]
   :related_issues: issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org, issues/2026-10-20-neither-cargo-target-sweep-reclaims-the-space-the-fleet-loses.org, issues/2026-10-21-cargo-target-sweep-cannot-see-repro-sibling-workspaces-so-owned-only-reaches-one-checkout.org
   :END:
@@ -49,7 +49,7 @@
    :parallel: no
    :END:
 
-   Spec: CTL-AREQ1, CTL-AREQ3, CTL-AREQ5.
+   Spec: CTL-REQ1, CTL-REQ3, CTL-REQ5.
 
 *** Deliverables
     - [X] =scripts/sweep-cargo-target-lru.sh=: evicts whole directories,
@@ -103,7 +103,7 @@
    :ledger: R25
    :END:
 
-   Spec: CTL-AREQ2, CTL-AREQ3, CTL-AREQ4, CTL-AREQ5. Observed on
+   Spec: CTL-REQ2, CTL-REQ3, CTL-REQ4, CTL-REQ5. Observed on
    gpu-server-001 (2026-11-05): one directory shared by four sessions grew
    142 → 296 GB in 12 h, mostly per-revision test binaries in =debug/deps=.
 
@@ -212,8 +212,8 @@
    :issue: agent-harbor#692
    :END:
 
-   Spec: CTL-AREQ6, CTL-AREQ7, CTL-AREQ8, CTL-AREQ9, CTL-AREQ10 (and
-   CTL-AREQ1's floor, after m1's dry run). Observed 2026-11-12/13
+   Spec: CTL-REQ6, CTL-REQ7, CTL-REQ8, CTL-REQ9, CTL-REQ10 (and
+   CTL-REQ1's floor, after m1's dry run). Observed 2026-11-12/13
    (#692): gpu-server-002 and gpu-server-001 at 16-18 GB free with dirs of
    78-125 GB, one of them dead, on volumes under the LRU cap; m1 (macOS)
    blocked from pushing by a 35 GB dir of a checkout last built 3 days earlier,
@@ -239,7 +239,7 @@
     - [X] After m1's dry run (2026-11-13): the floor follows the volume and
       the disk guard (=AH_CARGO_TARGET_FREE_FLOOR_GB= overrides it), the idle
       gate is 1 h below the floor instead of off, and a target whose checkout
-      is in use is held (CTL-AREQ10; the dev shell writes =.ah-checkout=).
+      is in use is held (CTL-REQ10; the dev shell writes =.ah-checkout=).
     - [ ] A run of the suite on a macOS host (the lsof backend is tested on
       Linux with the real lsof and ps only), and m1's dry run repeated: its
       active sessions' targets must show as held by their checkouts.

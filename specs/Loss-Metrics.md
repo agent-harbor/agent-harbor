@@ -17,7 +17,7 @@ Two costs of running a fleet of subscription accounts stay invisible today:
   series (2026-11-02 to 2026-11-14) show 4 of 47 completed weekly windows that ended with more than 5%
   unspent and were never limited (0.76 account-weeks; 7 of the 47 ended below 100% and were never limited at any
   unspent share, [LD-7](#loss-decisions)). Quota unspent at the weekly boundary is forfeited
-  ([MAS-AREQ7](Credentials-Management.md#mas-areq7)), and nothing counted it.
+  ([MAS-REQ7](Credentials-Management.md#mas-req7)), and nothing counted it.
 - **Cold Cache Loss (CCL).** A turn that had to write its provider prompt cache again, because the cache
   expired in a gap or because the session moved to another account, paid for a prefix a cache read would have
   served at a fraction of the price. The working definition is the operator's
@@ -48,30 +48,30 @@ readings and their retention, AL18),
 | LD-6  | An account whose standing is not good is not pinned for the campaign's manual depletion, and its windows are not ULL (coordinator, 2026-11-15; the operator named `account-A` and `account-B`).                                                                                                                                                                                                                                                               | Coordinator, 2026-11-15.                                                                                                                                                               |
 | LD-7  | The recorded baseline at the 5% threshold (LD-1) is 4 of 47 completed weekly windows (0.76 account-weeks). The original 7 was the count of windows that ended below 100% and were never limited, at any unspent share.                                                                                                                                                                                                                                        | Manager, 2026-11-16: the original 7 was the count of windows ended below 100% and never limited at any unspent share; at the 5% threshold the baseline is 4 of 47, 0.76 account-weeks. |
 | LD-8  | Money is shown only where the model's price is known. The loss series carry no model label (LOSS-INV3), so a per-model price cannot be applied to them in the dashboard. Until a per-model cost model, with the per-model token stats it needs, exists (the operator's cost model in dotfiles `docs/development-economics/` is the source to build it from), the dashboard shows tokens and no dollar panel; a model label on the loss series is not the way. | Operator, 2026-11-17: "The price depends on the model. We can show tokens when we don't have the stats and the cost model fully populated".                                            |
-| LD-9  | A gauge reading the account has none of yet (`account_unspent_ratio`, `account_hours_to_reset`) is NaN, not absent, so every served account is on every per-account series ([LOSS-INV1](#loss-invs), [LOSS-AREQ2](#loss-areq2)); an aggregate drops the NaN first.                                                                                                                                                                                            | Operator, 2026-12-19 (q-20261219T122751-c001fe).                                                                                                                                       |
+| LD-9  | A gauge reading the account has none of yet (`account_unspent_ratio`, `account_hours_to_reset`) is NaN, not absent, so every served account is on every per-account series ([LOSS-INV1](#loss-invs), [LOSS-REQ2](#loss-req2)); an aggregate drops the NaN first.                                                                                                                                                                                              | Operator, 2026-12-19 (q-20261219T122751-c001fe).                                                                                                                                       |
 | LD-10 | ULL has at most 1000 series, so every served account has its weekly and 5-hour account-windows on both families from the first scrape ([LOSS-INV3](#loss-invs)).                                                                                                                                                                                                                                                                                              | Operator, 2026-12-19 (q-20261219T110902-42a05e, q-20261219T122751-c001fe).                                                                                                             |
 | LD-11 | CCL names at most 64 `(agent, account)` pairs (585 series, bound 600; [LOSS-INV3](#loss-invs)).                                                                                                                                                                                                                                                                                                                                                               | Operator, 2026-12-19 (q-20261219T122751-c001fe).                                                                                                                                       |
 
 Open, for the operator: where the per-model split of the cold-cache loss would come from (LD-8): a recording rule fed by the proxy's own per-model token counters and joined at the proxy, not a label on the loss series, which LOSS-INV3 forbids. Not decided here.
 
-Open, for the operator (LSM8): which earlier turn a turn continues. [LOSS-AREQ3](#loss-areq3) pairs a turn with the
+Open, for the operator (LSM8): which earlier turn a turn continues. [LOSS-REQ3](#loss-req3) pairs a turn with the
 previous served turn of its AH session. An agent interleaves side requests (a sub-agent, a title or summary
 call) between the turns of its main conversation, so the predecessor of a main turn is often another
 conversation and the turn is classified `new_prefix`. Proposed: the predecessor is the most recent of the
 session's last 8 served turns whose full-prefix fingerprint is in this turn's chain, else the previous served
-turn as today. Not adopted until the offline report of [LOSS-AREQ4](#loss-areq4) over the production ledger
+turn as today. Not adopted until the offline report of [LOSS-REQ4](#loss-req4) over the production ledger
 shows how many `new_prefix` turns it would change.
 
-Open: the cold-turn rule and the cache-lifetime table ([LOSS-AREQ3](#loss-areq3)) await the operator's
+Open: the cold-turn rule and the cache-lifetime table ([LOSS-REQ3](#loss-req3)) await the operator's
 confirmation; `unknown` stays `unknown` until they do.
 
-<a id="loss-areqs"></a>
+<a id="loss-requirements"></a>
 
 ## Requirements
 
-<a id="loss-areq1"></a>
+<a id="loss-req1"></a>
 
-### LOSS-AREQ1: Unspent limits are counted `[status:proposed]`
+### LOSS-REQ1: Unspent limits are counted `[status:proposed]`
 
 - _Outcome_: For every account and limit window kind the product measures (weekly, rolling 5-hour, other), the
   quota left at the reset is counted once per window, per account. For one window, at the moment it resets,
@@ -92,18 +92,18 @@ confirmation; `unknown` stays `unknown` until they do.
   0.08, each within 0.005), and 7 windows that ended below 100% and were never limited at any unspent share
   ([LD-7](#loss-decisions), [LOSS-T-13](#loss-tests)). After a proxy or hub restart the detector's totals over
   the hub's history are unchanged ([LOSS-INV2](#loss-invs)); the exported counters count from 0 in each process
-  ([LOSS-AREQ7](#loss-areq7)). A running `serve-remote` whose service token may read the hub's history exports
+  ([LOSS-REQ7](#loss-req7)). A running `serve-remote` whose service token may read the hub's history exports
   both families from it ([LOSS-T-19](#loss-tests)).
 - _Rationale_: quota unspent at the boundary is lost, and the loss concentrates in the last day or two of a
-  window; without a count the expiry preference of MAS-AREQ7 cannot be shown to work.
+  window; without a count the expiry preference of MAS-REQ7 cannot be shown to work.
 - _Observation_: `ah_llm_proxy_account_unspent_limit_loss_ratio_total{agent,account,window,cause}` (counter, in
   fractions of one window) and `ah_llm_proxy_account_windows_ended_total{agent,account,window,outcome}` with
   `outcome` in `loss`, `spent`, `limited`, `unknown`, `unreachable`; `ah credentials status` shows the last window's unspent
   share.
 
-<a id="loss-areq2"></a>
+<a id="loss-req2"></a>
 
-### LOSS-AREQ2: The unspent quota at risk is visible before the reset `[status:proposed]`
+### LOSS-REQ2: The unspent quota at risk is visible before the reset `[status:proposed]`
 
 - _Outcome_: While a window runs, the share still unspent and the hours to its reset are visible per account,
   so the share at risk (unspent in accounts within N hours of the reset) is a PromQL expression and a
@@ -115,9 +115,9 @@ confirmation; `unknown` stays `unknown` until they do.
 - _Observation_: `ah_llm_proxy_account_unspent_ratio{agent,account,window}` and
   `ah_llm_proxy_account_hours_to_reset{agent,account,window}`.
 
-<a id="loss-areq3"></a>
+<a id="loss-req3"></a>
 
-### LOSS-AREQ3: Cold cache turns are counted by cause `[status:proposed]`
+### LOSS-REQ3: Cold cache turns are counted by cause `[status:proposed]`
 
 - _Outcome_: For a completed turn, the loss is the prefix cost paid minus the prefix cost of a cache read of the
   same prefix, counted only when the turn is **cold**: this turn **continues** the previous turn of the same
@@ -144,21 +144,21 @@ confirmation; `unknown` stays `unknown` until they do.
   `ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{agent,account,cause}`, using the price ratios
   (read 0.1, 5-minute write 1.25, 1-hour write 2.0) from a table in the library, not a label. Every
   account the proxy serves has its series in the three families at 0, for each of the three causes, from the
-  first scrape ([LOSS-AREQ7](#loss-areq7)): Prometheus' `increase()` ignores a series' first value, so a series
+  first scrape ([LOSS-REQ7](#loss-req7)): Prometheus' `increase()` ignores a series' first value, so a series
   born at its first cold turn would lose that turn. Only served accounts are declared and only the fixed cause
   set, so no label comes from user input. The three families together carry at most 600 series
   ([LOSS-INV3](#loss-invs)): 9 per served account for the first 64, and 9 for the `other` pair once more are
   served, 585 at most.
 
-<a id="loss-areq4"></a>
+<a id="loss-req4"></a>
 
-### LOSS-AREQ4: The cold-cache count can be diagnosed and its ledger stays bounded `[status:proposed]`
+### LOSS-REQ4: The cold-cache count can be diagnosed and its ledger stays bounded `[status:proposed]`
 
 - _Outcome_: Why a turn is or is not counted cold is visible in production, and the account cache ledger the
   counters derive from stays within a fixed size while the counters keep surviving a restart
   ([LOSS-INV2](#loss-invs)). Every completed turn the proxy classifies is counted under its class: `cold`,
   `not_served`, `first_turn`, `new_prefix`, `nothing_was_warm`, `cache_read`, `no_cache_write` (the classes of
-  [LOSS-AREQ3](#loss-areq3)). The proxy keeps the ledger as a checkpoint of the classifier's state plus the
+  [LOSS-REQ3](#loss-req3)). The proxy keeps the ledger as a checkpoint of the classifier's state plus the
   entries recorded since it; when the entries pass a size bound it writes a new checkpoint and starts a new
   segment, and it keeps at most one older segment. A restart loads the checkpoint and replays only the newer
   entries, reading them line by line. A session whose latest turn (served or refused) is older than a retention period
@@ -169,7 +169,7 @@ confirmation; `unknown` stays `unknown` until they do.
 - _Measure_: on a ledger with interleaved conversations the class counts and the report agree with a
   hand-count; a ledger driven past the size bound keeps at most two segments and one checkpoint, and a restart
   after the rotation restores the same lifetime counters ([LOSS-T-17, LOSS-T-18](#loss-tests)), which it
-  exports per process ([LOSS-AREQ7](#loss-areq7)).
+  exports per process ([LOSS-REQ7](#loss-req7)).
 - _Rationale_: on macbook-2012 (2026-11-25) the proxy had written a 756 MB ledger in 25 days and exported no
   cold-cache series after 65,724 successful requests: nothing shows whether no turn was cold or every turn was
   excluded by one rule, and the file grows without bound and is read whole at every start.
@@ -177,9 +177,9 @@ confirmation; `unknown` stays `unknown` until they do.
   from the first scrape at 0; no agent, account or session label) and the report
   `llm-api-proxy cold-cache-ledger report --state-dir <dir>`.
 
-<a id="loss-areq5"></a>
+<a id="loss-req5"></a>
 
-### LOSS-AREQ5: The limit history can come from a time-series database `[status:proposed]`
+### LOSS-REQ5: The limit history can come from a time-series database `[status:proposed]`
 
 - _Outcome_: The unspent-limits-loss detector reads its windows through one contract, `LimitHistorySource`:
   for an account and a window kind, the readings (observed-at time, reset time, used share, limited flag),
@@ -197,10 +197,10 @@ confirmation; `unknown` stays `unknown` until they do.
   a time-series database scraped every minute may keep more detail for longer, and a fleet that already runs
   one should not need the hub's history to see its losses.
 - _Observation_: none new beyond the inputs below; the detector's outputs are the series of
-  [LOSS-AREQ1](#loss-areq1).
+  [LOSS-REQ1](#loss-req1).
 - _Inputs the PromQL source needs, which do not exist today:_
   - the observed-at time of each reading. The window gauges carry the used share and the reset time, not when
-    the reading was made, so the six-hour freshness rule of LOSS-AREQ1 cannot be applied to them; a gauge
+    the reading was made, so the six-hour freshness rule of LOSS-REQ1 cannot be applied to them; a gauge
     `ah_llm_proxy_account_window_observed_timestamp_seconds{agent,account,window,scope}` is needed;
   - the banked-reset claims, which no series exports; a counter of claims per account and window is needed;
   - readings the remote proxy did not see: a TSDB holds only what its scrape targets export, so accounts used
@@ -215,15 +215,15 @@ confirmation; `unknown` stays `unknown` until they do.
   | TimescaleDB          | SQL         | Continuous aggregates and retention policies, in the hub's own Postgres; an adapter of its own.            |
   | InfluxDB, ClickHouse | their own   | An adapter per backend, written on demand.                                                                 |
 
-<a id="loss-areq6"></a>
+<a id="loss-req6"></a>
 
-### LOSS-AREQ6: The exporter never waits on the hub `[status:proposed]`
+### LOSS-REQ6: The exporter never waits on the hub `[status:proposed]`
 
 - _Outcome_: A scrape of the proxy's `/metrics` (and its status document) never waits on a read of the hub's
   limit history. The exporter serves the loss counters it computed last and, when they are older than the
   refresh interval (5 minutes), starts one refresh in the background; a second scrape during that refresh
   starts no other. Before the first refresh has finished the two ULL families carry only the series
-  [LOSS-AREQ7](#loss-areq7) declares at 0. Each history read has its own timeout (5 s) and at most 8 run at once, so a
+  [LOSS-REQ7](#loss-req7) declares at 0. Each history read has its own timeout (5 s) and at most 8 run at once, so a
   refresh over `n` account-windows ends within `ceil(n / 8) x 5` seconds however slow the hub is; a read that
   times out is skipped like any failed read. Serving the last values never lowers a counter, because the
   exporter keeps each series at its maximum. A hub outage stays visible: the exporter carries the time of
@@ -242,9 +242,9 @@ confirmation; `unknown` stays `unknown` until they do.
   `ah_llm_proxy_loss_history_reads_total{result}` (counter; `result` is `ok`, `timeout` or `failed`; the three
   series exist at 0 once a history source is set).
 
-<a id="loss-areq7"></a>
+<a id="loss-req7"></a>
 
-### LOSS-AREQ7: The loss counters start at 0 in every process `[status:proposed]`
+### LOSS-REQ7: The loss counters start at 0 in every process `[status:proposed]`
 
 - _Outcome_: The two ULL counter families count the windows that end while the proxy process runs. From the
   first scrape after the proxy starts, before any history has been read, every account-wide window of every
@@ -258,13 +258,13 @@ confirmation; `unknown` stays `unknown` until they do.
   ("Window outcomes are kept", not built yet) once they exist. The exported counters are per process. They are a stated lower bound: a window that ends while no proxy runs is never in them, so
   `increase()` over 7 or 14 days under-counts across restarts and outages. The recording rules' comment and
   the dashboard note say so, and `loss_last_refresh_timestamp_seconds` and `loss_history_reads_total`
-  ([LOSS-AREQ6](#loss-areq6)) together with the process start time show a reader whether such a gap
+  ([LOSS-REQ6](#loss-req6)) together with the process start time show a reader whether such a gap
   happened.
-- The cold-cache families and the class counter ([LOSS-AREQ3](#loss-areq3), [LOSS-AREQ4](#loss-areq4)) are
+- The cold-cache families and the class counter ([LOSS-REQ3](#loss-req3), [LOSS-REQ4](#loss-req4)) are
   exported the same way: at start the proxy restores its classifier and the lifetime counters from the
   checkpoint and the ledger, and exports each counter minus the value it restored, so every restored series
   is 0 at the first scrape and only rises. The accounts the proxy serves are declared at 0 for every cause from
-  the first scrape ([LOSS-AREQ3](#loss-areq3)), so on a fresh state directory too the first cold turn is a rise
+  the first scrape ([LOSS-REQ3](#loss-req3)), so on a fresh state directory too the first cold turn is a rise
   from 0. A cold turn of an account the proxy does not serve (one only the ledger names) is still born at its
   first value.
 - _Measure_: with a hub that holds an account's past loss of 0.38, a new feed exports 0 for every series of
@@ -276,20 +276,20 @@ confirmation; `unknown` stays `unknown` until they do.
   series' first sample was its lifetime count (a weekly loss sum of 7 to 9, `limited` 19 to 21). Prometheus'
   `increase()` ignores a series' first sample, so the 7-day and 14-day loss rules read 0 while losses existed,
   and a series that reappeared after a restart or a missed scrape was counted again.
-- _Observation_: the two ULL families of [LOSS-AREQ1](#loss-areq1); their `increase()` over a range that
+- _Observation_: the two ULL families of [LOSS-REQ1](#loss-req1); their `increase()` over a range that
   contains a restart is the sum of each process' counts.
 
 <a id="loss-invs"></a>
 
 ## Invariants
 
-| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Test                           |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `LOSS-INV1` | No loss figure is invented: a window without a reading in its last six hours is `unknown`, a gauge without a reading is NaN, and a cache lifetime that is not configured gives `cause="unknown"`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | LOSS-T-3, LOSS-T-12            |
-| `LOSS-INV2` | The loss record survives a proxy or hub restart: the ULL verdicts derive from the hub database ([MAS-INV29](Credentials-Management.md)), from window-outcome rows that history retention does not prune, so a restart loses no window's verdict. The exported ULL counters count from 0 in each process ([LOSS-AREQ7](#loss-areq7)), so a restart is a counter reset, never a series born at its lifetime value. The CCL series derive from the proxy's persisted account cache ledger, which a restart replays; they too are exported per process, minus what the restart restored.                                                                                                                                                                                                                                                                                                                                                          | LOSS-T-4, LOSS-T-12, LOSS-T-16 |
-| `LOSS-INV3` | No label carries a session id, a prompt, a model or a repository path. The label sets are `agent`, `account`, `window`, `outcome` or `cause`. ULL has at most 1000 series, so every account served has its weekly and 5-hour account-windows on both families from the first scrape. CCL has at most 600 series **as a whole**: the three families together, not each. The proxy names at most 64 `(agent, account)` pairs in the CCL series, in the order each was first declared (the accounts it serves, at 0) or first paid a cold-turn loss, and folds every later pair into `agent="other", account="other"`; the fold adds to the same counters, so no loss leaves the totals and no named series disappears (64 x 3 causes + 3 = 195 label sets, 585 series). With the class counter (7 series) and the refresh families of LOSS-AREQ6 (4), the loss and cold-cache families together carry at most 1000 + 585 + 7 + 4 = 1596 series. | LOSS-T-6                       |
-| `LOSS-INV5` | Unreachable is not wasted: a window of an account whose standing was not good at the rollover, as LOSS-AREQ1 determines standing, adds nothing to the loss counter, and is counted under `outcome="unreachable"` so it stays visible.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | LOSS-T-14                      |
-| `LOSS-INV4` | ULL is a share of a window, never converted to tokens or money in the product; CCL is counted in input-token equivalents, never in money in the product, and the dashboard shows money only where the model's price is known (LD-8).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | LOSS-T-5, LOSS-T-11            |
+| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Test                           |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `LOSS-INV1` | No loss figure is invented: a window without a reading in its last six hours is `unknown`, a gauge without a reading is NaN, and a cache lifetime that is not configured gives `cause="unknown"`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | LOSS-T-3, LOSS-T-12            |
+| `LOSS-INV2` | The loss record survives a proxy or hub restart: the ULL verdicts derive from the hub database ([MAS-INV29](Credentials-Management.md)), from window-outcome rows that history retention does not prune, so a restart loses no window's verdict. The exported ULL counters count from 0 in each process ([LOSS-REQ7](#loss-req7)), so a restart is a counter reset, never a series born at its lifetime value. The CCL series derive from the proxy's persisted account cache ledger, which a restart replays; they too are exported per process, minus what the restart restored.                                                                                                                                                                                                                                                                                                                                                           | LOSS-T-4, LOSS-T-12, LOSS-T-16 |
+| `LOSS-INV3` | No label carries a session id, a prompt, a model or a repository path. The label sets are `agent`, `account`, `window`, `outcome` or `cause`. ULL has at most 1000 series, so every account served has its weekly and 5-hour account-windows on both families from the first scrape. CCL has at most 600 series **as a whole**: the three families together, not each. The proxy names at most 64 `(agent, account)` pairs in the CCL series, in the order each was first declared (the accounts it serves, at 0) or first paid a cold-turn loss, and folds every later pair into `agent="other", account="other"`; the fold adds to the same counters, so no loss leaves the totals and no named series disappears (64 x 3 causes + 3 = 195 label sets, 585 series). With the class counter (7 series) and the refresh families of LOSS-REQ6 (4), the loss and cold-cache families together carry at most 1000 + 585 + 7 + 4 = 1596 series. | LOSS-T-6                       |
+| `LOSS-INV5` | Unreachable is not wasted: a window of an account whose standing was not good at the rollover, as LOSS-REQ1 determines standing, adds nothing to the loss counter, and is counted under `outcome="unreachable"` so it stays visible.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | LOSS-T-14                      |
+| `LOSS-INV4` | ULL is a share of a window, never converted to tokens or money in the product; CCL is counted in input-token equivalents, never in money in the product, and the dashboard shows money only where the model's price is known (LD-8).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | LOSS-T-5, LOSS-T-11            |
 
 Every counter never decreases.
 
@@ -305,7 +305,7 @@ Every counter never decreases.
   so a detector that sees the same rollover again writes nothing new. History retention prunes readings, never
   these rows. The lifetime ULL totals are sums over the rows, so a restart after the readings of a window have
   aged out keeps the same totals in the hub ([LOSS-INV2](#loss-invs)). The exporter counts only the windows
-  that end while its process runs ([LOSS-AREQ7](#loss-areq7)).
+  that end while its process runs ([LOSS-REQ7](#loss-req7)).
 - **CCL** is classified by the proxy from the account cache ledger (`account_cache.rs`): the previous turn of
   the session, the gap since it, whether the account changed, and the cache tokens read and written. The cache
   lifetime per provider and tier is a configured table with `unknown` as the fallback, never a guess. A turn
@@ -326,7 +326,7 @@ Every counter never decreases.
   account cache ledger on a file in its state directory (`cold-cache-ledger.jsonl`, owner-only), keyed by the
   AH session and the account the last attempt was presented as, and classifies the entry at once. At start it
   replays the file, so the classifier's state and the lifetime counters survive a restart
-  ([LOSS-INV2](#loss-invs)); it exports the counters minus what it restored ([LOSS-AREQ7](#loss-areq7)). The served accounts' series exist at 0 from the
+  ([LOSS-INV2](#loss-invs)); it exports the counters minus what it restored ([LOSS-REQ7](#loss-req7)). The served accounts' series exist at 0 from the
   first scrape. A ledger file that cannot be read leaves the file untouched and
   the counters in memory only, with an error in the log.
 - **Hub history read.** The exporter reads each window's history with `GET
@@ -337,19 +337,19 @@ Every counter never decreases.
   `account-limits:write` token does not read, and the scope opens no other route of the
   [`account-limits` source](Account-Limits-Dashboard.md#rest-api). Without the scope the reads fail, the
   windows are skipped and logged, and the two families have no series (milestone LSM2b).
-- **Background refresh** ([LOSS-AREQ6](#loss-areq6)). `LossFeed::collect`, which the status document and
+- **Background refresh** ([LOSS-REQ6](#loss-req6)). `LossFeed::collect`, which the status document and
   `/metrics` call, returns the last computed status without waiting and, when it is stale and no refresh is
   running, spawns one; the running refresh is marked by a flag that a drop guard clears, so a refresh that
   fails or panics never blocks the next one. `LossFeed::refresh_now` waits for the refresh and is for tests
   and offline use. The per-read timeout is the exporter's, independent of the HTTP client's.
 - **Standing.** The detector reads each account's standing at the rollover from the account standing of the
-  Model-Access plan (MAS-AREQ8). Without that source the detector applies the rule LOSS-AREQ1 gives for its
+  Model-Access plan (MAS-REQ8). Without that source the detector applies the rule LOSS-REQ1 gives for its
   absence: a window counts as `unreachable` only when an observed account fault held the account back at the
   rollover (a 403 account-suspended or organization-refused episode the second channel confirmed), so a
   suspended or payment-expired account whose fault the proxy did not observe is counted as a `loss`. Under
   that rule the loss counter is an upper bound on wasted quota and the `unreachable` count a lower bound on
   unreachable quota.
-- **Classifier counters and ledger retention** ([LOSS-AREQ4](#loss-areq4)). The classifier counts every turn
+- **Classifier counters and ledger retention** ([LOSS-REQ4](#loss-req4)). The classifier counts every turn
   under its class. The ledger lives in the state directory as `cold-cache-checkpoint.json` (the classifier's
   state: totals, named pairs, class counts, last sequence number, each live session's last served turn and
   last activity, and the account cache tracker's state), the segment being written,

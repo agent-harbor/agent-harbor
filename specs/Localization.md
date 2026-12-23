@@ -1,6 +1,6 @@
 # Localization
 
-<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgstr msgmerge Crockford procuces dystinct plugable hashlib unicodedata messageformat abcdefghjkmnpqrstvwxyz zbbz npsetxwa dmxx likelysubtags unmangled -->
+<!-- cspell:words L10N requirement Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgstr msgmerge Crockford procuces dystinct plugable hashlib unicodedata messageformat abcdefghjkmnpqrstvwxyz zbbz npsetxwa dmxx likelysubtags unmangled -->
 
 **Status:** ◐ In progress. The Rust runtime `ah-l10n` (L10N.T5) is implemented; the
 other surfaces are not. The plan is
@@ -16,9 +16,9 @@ extension PRD, the TUI colour theme) and the TUI has an unused `KeyboardLocaliza
 stub. This spec is the one design for localization; each of those documents agrees with
 it or links to it ([Related documents](#related-documents)).
 
-The operator chose the target languages on 2026-12-10 (D-L10N-1 A, L10N-AREQ1), and on
-2026-12-11 the message API (L10N-AREQ2, L10N-AREQ3) and the message format (D-L10N-4 C,
-L10N-AREQ4). Four decisions are open: scope, quality bar, where the shared rules live,
+The operator chose the target languages on 2026-12-10 (D-L10N-1 A, L10N-REQ1), and on
+2026-12-11 the message API (L10N-REQ2, L10N-REQ3) and the message format (D-L10N-4 C,
+L10N-REQ4). Four decisions are open: scope, quality bar, where the shared rules live,
 and translation management. Each is recorded below as a proposal for the operator to
 approve. The design is written on the proposed options, and every design element that
 depends on one says so (`Assumes: D-L10N-2 A`). When the operator answers, only the
@@ -28,9 +28,9 @@ The decision IDs `D-L10N-2` to `D-L10N-6` are shared with the localization specs
 the other products written from the same decision record, so one answer from the
 operator settles all of them.
 
-## Authoritative Requirements
+## Requirements
 
-### L10N-AREQ1: English plus seven first-wave languages, right-to-left-ready layouts `[status:approved]`
+### L10N-REQ1: English plus seven first-wave languages, right-to-left-ready layouts `[status:approved]`
 
 _Source: operator, 2026-12-10, D-L10N-1 A._ ☐ Not implemented.
 
@@ -57,7 +57,7 @@ physical-direction layout utility ([Source-code checks](#source-code-checks)).
 Which surfaces count as "the user interface" in this wave is
 [D-L10N-2](#d-l10n-2-scope), not this requirement.
 
-### L10N-AREQ2: Messages named by their source text or by a typed ID `[status:approved]`
+### L10N-REQ2: Messages named by their source text or by a typed ID `[status:approved]`
 
 _Source: operator, 2026-12-11._ ☐ Not implemented.
 
@@ -107,7 +107,7 @@ source-text keyed (`vscode.l10n.t("…")`, Slint's `@tr("…")`, SwiftUI's
 `LocalizedStringKey`); this requirement covers the code Agent Harbor's own runtimes
 serve.
 
-### L10N-AREQ3: One message API, with catalog backends selected at build time `[status:approved]`
+### L10N-REQ3: One message API, with catalog backends selected at build time `[status:approved]`
 
 _Source: operator, 2026-12-11; the second quote relayed by the campaign manager._ ☐
 Not implemented.
@@ -137,7 +137,7 @@ build without `static` (`source`) renders English; and a layering test shows a r
 override beating a data file beating a compiled catalog
 ([Catalog providers](#catalog-providers-selected-at-build-time)).
 
-### L10N-AREQ4: MessageFormat 2 in PO files, with Rust on Fluent until an MF2 crate exists `[status:approved]`
+### L10N-REQ4: MessageFormat 2 in PO files, with Rust on Fluent until an MF2 crate exists `[status:approved]`
 
 _Source: operator, 2026-12-11, D-L10N-4 C._ ☐ Not
 implemented.
@@ -162,7 +162,7 @@ writes XLIFF 2 that round-trips; the TUI's and the launcher's Rust catalogs are 
 pass the same checker's Fluent rules; and no Fluent dependency is reachable from the
 WebUI's bundle.
 
-### L10N-AREQ5: Pseudo-locales behave the same in every product `[status:approved]`
+### L10N-REQ5: Pseudo-locales behave the same in every product `[status:approved]`
 
 _Source: the campaign manager's ruling D-L10N-PSEUDO, 2026-12-11, approved under the
 operator's delegation of this spec's approval to the campaign manager ("You can consider
@@ -196,7 +196,7 @@ fails when the committed file is not what the script writes.
 
 D-L10N-4 is decided and records its answer. The four other blocks are open, and each
 marks its proposal **Proposed**. Nothing in this section is a requirement until the
-operator decides it; the decided option then becomes an areq of this spec, and the block
+operator decides it; the decided option then becomes a requirement of this spec, and the block
 records the answer and its date.
 
 ### D-L10N-2: Scope
@@ -252,11 +252,11 @@ records the answer and its date.
 
 > **Decided 2026-12-11: option C.** The operator chose "B, but Rust keeps Fluent for now
 > (split format) until an MF2 crate exists", B being MessageFormat 2 messages in PO files
-> with XLIFF 2 export. The answer is L10N-AREQ4 ([Authoritative Requirements](#authoritative-requirements));
+> with XLIFF 2 export. The answer is L10N-REQ4 ([Requirements](#requirements));
 > the options it chose among were A (Fluent everywhere), B (MessageFormat 2 in PO, XLIFF 2
 > export) and C, as the campaign manager's decision record of 2026-12-11 posed them, not
 > this block's earlier A and B (B was ICU MessageFormat). Design elements that assumed A
-> now serve L10N-AREQ4:
+> now serve L10N-REQ4:
 > [Message format and message IDs](#message-format-and-message-ids),
 > [Catalog layout](#catalog-layout), [Pseudo-locales](#pseudo-locales), the
 > [runtimes](#runtimes-by-surface), the [Message API](#message-api-source-text-and-typed-ids),
@@ -308,7 +308,7 @@ records the answer and its date.
 
 ### Surfaces in this wave
 
-Serves: L10N-AREQ1. Assumes: D-L10N-2 A.
+Serves: L10N-REQ1. Assumes: D-L10N-2 A.
 
 | Surface                   | Source                                     | This wave                                 | Executor            |
 | ------------------------- | ------------------------------------------ | ----------------------------------------- | ------------------- |
@@ -330,13 +330,13 @@ needs Xcode and the Android terminal the Android SDK.
 
 ### Locales
 
-Serves: L10N-AREQ1. Assumes: D-L10N-5 A for where the list is kept.
+Serves: L10N-REQ1. Assumes: D-L10N-5 A for where the list is kept.
 
 Locales are BCP 47 language tags ([RFC 5646](https://www.rfc-editor.org/rfc/rfc5646)).
 The source locale is `en`. The first wave is `zh-Hans`, `ja`, `de`, `es`, `fr`, `pt-BR`
 and `bg`. The pseudo-locales are `en-XA` and `ar-XB` ([Pseudo-locales](#pseudo-locales)).
 
-The list is declared once in the repository, in `l10n/locales.toml`, from L10N-AREQ1:
+The list is declared once in the repository, in `l10n/locales.toml`, from L10N-REQ1:
 the source locale, the first-wave locales, the pseudo-locales, the right-to-left
 languages (`ar`, `fa`, `he`, `ur`, so Arabic needs no edit there) and each platform's
 spelling of each tag. Nothing else lists locales. Each runtime discovers the locales it
@@ -361,7 +361,7 @@ effect when a language pack sets VS Code's display language to `bg`.
 
 ### Locale negotiation and fallback
 
-Serves: L10N-AREQ1.
+Serves: L10N-REQ1.
 
 Each surface resolves one locale at start, and again when the user changes it:
 
@@ -397,7 +397,7 @@ TypeScript), never for an ambient default the user did not choose.
 
 ### Pseudo-locales
 
-Serves: L10N-AREQ1, L10N-AREQ4, L10N-AREQ5.
+Serves: L10N-REQ1, L10N-REQ4, L10N-REQ5.
 
 Two pseudo-locales, named after Android's, find layout faults before any translation
 exists:
@@ -420,7 +420,7 @@ language picker.
 
 ### Message format and message IDs
 
-Serves: L10N-AREQ1, L10N-AREQ4.
+Serves: L10N-REQ1, L10N-REQ4.
 
 - **TypeScript (WebUI, Electron): MessageFormat 2 in PO.** Messages are
   [Unicode MessageFormat 2](https://www.unicode.org/reports/tr35/tr35-messageFormat.html)
@@ -443,7 +443,7 @@ charset=UTF-8` and `X-L10N-Format: messageformat-2`, and has no `Plural-Forms`;
     carries PO's own `#, fuzzy` flag, with the previous source as `#| msgid`.
 - **Rust (TUI, the launcher's Rust side): Fluent, for now.** The Rust crates keep
   [Fluent](https://projectfluent.org/fluent/guide/) `.ftl` until a MessageFormat 2 crate
-  exists (L10N-AREQ4). A message there is written in Fluent's syntax, and an unconfirmed
+  exists (L10N-REQ4). A message there is written in Fluent's syntax, and an unconfirmed
   translation carries the comment `# fuzzy: was <key>` above it. When Rust moves to
   MessageFormat 2, its catalogs convert to PO; plain literals keep their keys, since
   `{$name}` reads the same in both, and `tn!` keys do not depend on the syntax
@@ -475,9 +475,9 @@ charset=UTF-8` and `X-L10N-Format: messageformat-2`, and has no `Plural-Forms`;
 
 ### Message API: source text and typed IDs
 
-Serves: L10N-AREQ2, L10N-AREQ4.
+Serves: L10N-REQ2, L10N-REQ4.
 
-Both runtimes offer the two forms of L10N-AREQ2 over one message value. The model is
+Both runtimes offer the two forms of L10N-REQ2 over one message value. The model is
 the IsoNim message API (isonim-pm `spec/isonim-i18n.md` §7), so a developer who writes
 Nim, Rust and TypeScript in this workspace meets one design three times.
 
@@ -607,7 +607,7 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
 
 ### Catalog providers selected at build time
 
-Serves: L10N-AREQ3, L10N-AREQ4.
+Serves: L10N-REQ3, L10N-REQ4.
 
 The application calls the message API; which providers resolve it is build
 configuration, in the manner of nim-chronicles' `-d:chronicles_sinks`. The provider names
@@ -647,7 +647,7 @@ are the ones IsoNim and GRIP use:
 
 ### Catalog layout
 
-Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-6 A.
+Serves: L10N-REQ1, L10N-REQ4. Assumes: D-L10N-6 A.
 
 Each TypeScript namespace has a template and one PO file per locale; each Rust namespace
 has Fluent files per locale. A translation management system reads each with one file
@@ -676,7 +676,7 @@ catalog task. Repository-wide data lives in `l10n/`: `locales.toml`, `glossary.t
 
 ### Namespaces
 
-Serves: L10N-AREQ1.
+Serves: L10N-REQ1.
 
 Each WebUI source directory belongs to exactly one namespace, and code may use only the
 messages of its own namespace. Duplicated short texts ("Cancel") across namespaces are
@@ -716,7 +716,7 @@ the operator's delegation; `configure-credentials-vm` is rendered only by
 
 #### WebUI
 
-Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for the picker's label.
+Serves: L10N-REQ1, L10N-REQ4. Assumes: D-L10N-3 A for the picker's label.
 
 - **Module.** `webui/shared/src/l10n/`, exported as `@agent-harbor/webui-shared/l10n`, so
   `webui/app`, `webui/admin` and the Electron renderer share one runtime. It wraps
@@ -744,7 +744,7 @@ Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for the picker's label.
 
 #### Electron shell
 
-Serves: L10N-AREQ1, L10N-AREQ4.
+Serves: L10N-REQ1, L10N-REQ4.
 
 The main process (menus, tray, dialogs, notifications, the loading page) and the
 renderer's onboarding wizard and health page use the WebUI module above with
@@ -755,7 +755,7 @@ same first preference.
 
 #### VS Code extension
 
-Serves: L10N-AREQ1.
+Serves: L10N-REQ1.
 
 VS Code mandates the format, so D-L10N-4 does not apply. Manifest contributions
 (commands, views, settings descriptions) use `%key%` placeholders in `package.json`
@@ -768,7 +768,7 @@ higher engine floor than the extension already declares.
 
 #### ah-l10n (Rust)
 
-Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-2 A for its consumers.
+Serves: L10N-REQ1, L10N-REQ4. Assumes: D-L10N-2 A for its consumers.
 
 `crates/ah-l10n` depends on no workspace crate other than its companion procedural-macro
 crate `crates/ah-l10n-macros`, which depends on none. `ah-l10n` uses `fluent-bundle`,
@@ -779,7 +779,7 @@ the NFC of § Message API, Keys) for the key derivation; its `build` feature (th
 `ah-l10n-macros` uses `syn`, `quote`, `proc-macro2`, `sha2`, `unicode-normalization`,
 `fluent-syntax` and `toml`. All are at versions `Cargo.lock` already held, so both crates
 build in a cloud container. Rust stays on Fluent until a MessageFormat 2 crate
-exists (L10N-AREQ4); the switch replaces the Fluent dependencies and converts the
+exists (L10N-REQ4); the switch replaces the Fluent dependencies and converts the
 catalogs to PO, and changes no call site. It provides:
 
 - negotiation as in [Locale negotiation and fallback](#locale-negotiation-and-fallback),
@@ -798,7 +798,7 @@ Consumers: the TUI and the Slint launcher. The CLI is not one under D-L10N-2 A.
 
 ##### Design of ah-l10n
 
-Serves: L10N-AREQ2, L10N-AREQ3, L10N-AREQ4.
+Serves: L10N-REQ2, L10N-REQ3, L10N-REQ4.
 
 - **Crates.** `crates/ah-l10n` (runtime, `build.rs` helper and extractor behind the
   `build` feature, binary `ah-l10n-extract`) and `crates/ah-l10n-macros` (`t!`, `tn!`).
@@ -853,7 +853,7 @@ Serves: L10N-AREQ2, L10N-AREQ3, L10N-AREQ4.
 
 #### TUI
 
-Serves: L10N-AREQ1, L10N-AREQ4.
+Serves: L10N-REQ1, L10N-REQ4.
 
 The TUI's text moves to `crates/ah-tui/l10n/<locale>/tui.ftl` and `tui.literals.ftl`
 (namespace `tui`) through `ah-l10n`. The unused stub `KeyboardLocalization` in
@@ -879,7 +879,7 @@ shaping text inside a cell is left to the terminal.
 
 #### Slint launcher
 
-Serves: L10N-AREQ1, L10N-AREQ4 (Slint's own `.po` is platform-mandated).
+Serves: L10N-REQ1, L10N-REQ4 (Slint's own `.po` is platform-mandated).
 
 Strings in `crates/ah-background/ui/*.slint` use `@tr()`, with gettext catalogs bundled
 at build time; the launcher selects the bundled translation for the locale `ah-l10n`
@@ -895,7 +895,7 @@ mirror by itself, the `.slint` files read a direction property the Rust side set
   built by concatenation: `@tr("Remove {}", name)`, so a translation can move the value.
 - **Pseudo-locales.** Slint has no transform hook, so `build.rs` writes `en-XA` and
   `ar-XB` catalogs beside the real ones from the `.slint` files' `@tr()` calls
-  (`ah_l10n::slint_tr::bundle`), with the transforms of L10N-AREQ5 applied to the text
+  (`ah_l10n::slint_tr::bundle`), with the transforms of L10N-REQ5 applied to the text
   and Slint's `{}`, `{0}` and `{n}` placeholders left as they are.
 - **Selection.** When the launcher window is created, `ah_background::l10n` (the
   process localizer of `ah_l10n::process_localizer!`) resolves the locale, the window
@@ -908,7 +908,7 @@ mirror by itself, the `.slint` files read a direction property the Rust side set
 
 #### macOS app and Android terminal
 
-Serves: L10N-AREQ1.
+Serves: L10N-REQ1.
 
 Platform formats, platform negotiation. The macOS app (`apps/macos/AgentHarbor`) uses a
 String Catalog (`Localizable.xcstrings`) and SwiftUI's leading and trailing edges. The
@@ -919,7 +919,7 @@ translated or mirrored.
 
 #### Docs site and agent-harbor.com
 
-Serves: L10N-AREQ1. Assumes: D-L10N-2 B or C for the docs site; later otherwise. agent-harbor.com waits for a later marketing-copy decision.
+Serves: L10N-REQ1. Assumes: D-L10N-2 B or C for the docs site; later otherwise. agent-harbor.com waits for a later marketing-copy decision.
 
 Both sites are static exports (`output: 'export'`), which rules out the request-time
 middleware Next's and Nextra 4's locale routing rely on. Locales are therefore path
@@ -934,7 +934,7 @@ copy in scope; D-L10N-2 does not, under any of its options, so L10N.T9 stays blo
 
 ### Right-to-left layouts
 
-Serves: L10N-AREQ1.
+Serves: L10N-REQ1.
 
 - **Direction from the locale.** `<html dir>` (and the equivalent in each runtime)
   follows the resolved locale's direction.
@@ -954,7 +954,7 @@ Serves: L10N-AREQ1.
 
 ### Glossary and term base
 
-Serves: L10N-AREQ1. Assumes: D-L10N-5 A (the list moves to the policy).
+Serves: L10N-REQ1. Assumes: D-L10N-5 A (the list moves to the policy).
 
 `l10n/glossary.toml` lists what is never translated. The catalog checker verifies that a
 glossary term in an `en` message appears unchanged in every translation:
@@ -972,7 +972,7 @@ by that locale's catalog task and kept consistent by its reviewer.
 
 ### Never-localized outputs
 
-Serves: L10N-AREQ1. Assumes: D-L10N-2 A (CLI output); D-L10N-5 A (the list moves to the
+Serves: L10N-REQ1. Assumes: D-L10N-2 A (CLI output); D-L10N-5 A (the list moves to the
 policy).
 
 These stay English and byte-identical whatever the locale:
@@ -989,7 +989,7 @@ These stay English and byte-identical whatever the locale:
 
 ### Translation status and review
 
-Serves: L10N-AREQ1. Assumes: D-L10N-3 A, D-L10N-6 A.
+Serves: L10N-REQ1. Assumes: D-L10N-3 A, D-L10N-6 A.
 
 Each locale's `_locale.toml` records `review = "machine"` or `review = "native"`, and its
 reviewers. Catalogs are written by AI translation, ship with `review = "machine"`, and
@@ -1004,7 +1004,7 @@ translation exists.
 
 ### Catalog checker
 
-Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for rule 3.
+Serves: L10N-REQ1, L10N-REQ4. Assumes: D-L10N-3 A for rule 3.
 
 One checker (`just l10n-check`, also a pre-commit hook on catalog files) reads every
 PO tree (as PO, and each message as MessageFormat 2), every Fluent tree, the VS Code NLS
@@ -1034,7 +1034,7 @@ prove it.
 
 ### Source-code checks
 
-Serves: L10N-AREQ1.
+Serves: L10N-REQ1.
 
 - **Literal strings.** An ESLint rule reports text in JSX and string literals in
   user-facing attributes of WebUI and Electron source, and a `msg.<namespace>` typed
@@ -1064,7 +1064,7 @@ Serves: L10N-AREQ1.
 
 ### Tests
 
-Serves: L10N-AREQ1.
+Serves: L10N-REQ1.
 
 - **English stays the default.** With no `locale` set and `LANG=C`, `POSIX` or unset,
   every surface resolves `en`, and output is byte-identical to today's, so existing

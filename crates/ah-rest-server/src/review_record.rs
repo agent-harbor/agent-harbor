@@ -230,20 +230,40 @@ fn areq_heading_id(line: &str) -> Option<String> {
     is_areq_id(token).then(|| token.to_string())
 }
 
-/// `<NS>-AREQ<n>`: an uppercase or digit namespace, the literal `-AREQ`, then digits.
-fn is_areq_id(token: &str) -> bool {
-    let Some((namespace, number)) = token.split_once("-AREQ") else {
-        return false;
-    };
-    !namespace.is_empty()
-        && namespace.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        && !number.is_empty()
-        && number.chars().all(|c| c.is_ascii_digit())
+/// Split `<NS>-REQ<n>` or `<NS>-AREQ<n>` into `(namespace, number)`.
+fn split_req_key(token: &str) -> Option<(&str, u64)> {
+    let (namespace, number) = token.split_once("-REQ").or_else(|| token.split_once("-AREQ"))?;
+    let valid_ns = !namespace.is_empty()
+        && namespace.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let valid_num = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+    (valid_ns && valid_num)
+        .then(|| number.parse().ok())
+        .flatten()
+        .map(|n| (namespace, n))
 }
 
-/// Diff the AREQ cards of each spec snapshot. A card present only after is
-/// `Added`, only before is `Removed`, and on both sides with a different body
-/// is `Modified`. Output is ordered by path, then id.
+fn is_areq_id(token: &str) -> bool {
+    split_req_key(token).is_some()
+}
+
+fn normalize_heading_id(card_text: &str, id: &str, canonical_id: &str) -> String {
+    if id == canonical_id {
+        return card_text.to_string();
+    }
+    match card_text.strip_prefix("### ") {
+        Some(rest) if rest.starts_with(id) => format!("### {canonical_id}{}", &rest[id.len()..]),
+        _ => card_text.to_string(),
+    }
+}
+
+#[derive(Default)]
+struct CardSnapshots<'a> {
+    before: Option<(&'a str, &'a str)>,
+    after: Option<(&'a str, &'a str)>,
+}
+
+/// Diff the requirement cards of each spec snapshot, reconciling `(namespace, number)`
+/// across `-AREQ` -> `-REQ` identifier renames. Output is ordered by path, then id.
 pub fn areq_changes(snapshots: &[SpecSnapshot]) -> Vec<AreqChange> {
     let mut ordered: Vec<&SpecSnapshot> = snapshots.iter().collect();
     ordered.sort_by(|a, b| a.path.cmp(&b.path));
@@ -252,20 +272,48 @@ pub fn areq_changes(snapshots: &[SpecSnapshot]) -> Vec<AreqChange> {
     for snapshot in ordered {
         let before = snapshot.before.as_deref().map(extract_areqs).unwrap_or_default();
         let after = snapshot.after.as_deref().map(extract_areqs).unwrap_or_default();
-        let ids: BTreeSet<&str> = before.keys().chain(after.keys()).map(String::as_str).collect();
-        for id in ids {
-            let change = match (before.get(id), after.get(id)) {
-                (Some(_), None) => AreqChangeKind::Removed,
-                (None, Some(_)) => AreqChangeKind::Added,
-                (Some(old), Some(new)) if old != new => AreqChangeKind::Modified,
-                _ => continue,
-            };
-            changes.push(AreqChange {
-                id: id.to_string(),
-                path: snapshot.path.clone(),
-                change,
-            });
+
+        let mut by_key: BTreeMap<(String, u64), CardSnapshots<'_>> = BTreeMap::new();
+        for (id, body) in &before {
+            if let Some((ns, num)) = split_req_key(id) {
+                by_key.entry((ns.to_string(), num)).or_default().before =
+                    Some((id.as_str(), body.as_str()));
+            }
         }
+        for (id, body) in &after {
+            if let Some((ns, num)) = split_req_key(id) {
+                by_key.entry((ns.to_string(), num)).or_default().after =
+                    Some((id.as_str(), body.as_str()));
+            }
+        }
+
+        let mut file_changes: Vec<AreqChange> = Vec::new();
+        for (_, pair) in by_key {
+            match (pair.before, pair.after) {
+                (Some((b_id, _)), None) => file_changes.push(AreqChange {
+                    id: b_id.to_string(),
+                    path: snapshot.path.clone(),
+                    change: AreqChangeKind::Removed,
+                }),
+                (None, Some((a_id, _))) => file_changes.push(AreqChange {
+                    id: a_id.to_string(),
+                    path: snapshot.path.clone(),
+                    change: AreqChangeKind::Added,
+                }),
+                (Some((b_id, b_body)), Some((a_id, a_body))) => {
+                    if normalize_heading_id(b_body, b_id, a_id) != a_body {
+                        file_changes.push(AreqChange {
+                            id: a_id.to_string(),
+                            path: snapshot.path.clone(),
+                            change: AreqChangeKind::Modified,
+                        });
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        file_changes.sort_by(|x, y| x.id.cmp(&y.id));
+        changes.extend(file_changes);
     }
     changes
 }
@@ -975,5 +1023,41 @@ mod tests {
         assert_eq!(status_of(&[Deleted, Added]), Some(Modified));
         assert_eq!(status_of(&[Modified, Modified]), Some(Modified));
         assert_eq!(status_of(&[Modified, Deleted]), Some(Deleted));
+    }
+
+    #[test]
+    fn cross_form_rename_reconciles_by_namespace_and_number_without_collision() {
+        let snaps = vec![SpecSnapshot {
+            path: "specs/Auth.md".into(),
+            before: Some(
+                "### AUTH-AREQ1: Same card\n\nUnchanged.\n\n### AUTH-AREQ2: Edited card\n\nOld.\n\n### AUTH-AREQ3: Removed\n\nGone.\n"
+                    .into(),
+            ),
+            after: Some(
+                "### AUTH-REQ1: Same card\n\nUnchanged.\n\n### AUTH-REQ2: Edited card\n\nNew.\n\n### AUTH-REQ4: Added\n\nFresh.\n"
+                    .into(),
+            ),
+        }];
+        let diff = areq_changes(&snaps);
+        assert_eq!(
+            diff,
+            vec![
+                AreqChange {
+                    id: "AUTH-AREQ3".into(),
+                    path: "specs/Auth.md".into(),
+                    change: AreqChangeKind::Removed,
+                },
+                AreqChange {
+                    id: "AUTH-REQ2".into(),
+                    path: "specs/Auth.md".into(),
+                    change: AreqChangeKind::Modified,
+                },
+                AreqChange {
+                    id: "AUTH-REQ4".into(),
+                    path: "specs/Auth.md".into(),
+                    change: AreqChangeKind::Added,
+                },
+            ]
+        );
     }
 }

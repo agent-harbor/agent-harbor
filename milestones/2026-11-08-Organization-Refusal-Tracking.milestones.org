@@ -5,13 +5,13 @@
   :next_steps: land the infra pull request (metacraft-labs/infra#2327, branch =org-refusal-grafana= to =live=); then the manager deploys (dotfiles =agent-harbor= pin bump, one proxy restart on macbook-2012, fleet relaunch pass)
   :last_updated: 2026-11-13
   :current_milestone: ORT2
-  :executive_summary: Re-check refused accounts until their access returns, keep the episode visible for 30 days, operator notes, metrics, a Grafana table and an alert (RLP-AREQ7).
+  :executive_summary: Re-check refused accounts until their access returns, keep the episode visible for 30 days, operator notes, metrics, a Grafana table and an alert (RLP-REQ7).
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: An account its provider refuses (organization access off, subscription paused) leaves rotation at its first refusal, is re-checked until the access returns, serves again by itself, and the operator sees every refusal and its resolution without asking a session.
-  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-AREQ7), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] (§ The organization refusal, § Tracking a refusal to its resolution), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (ah credentials note, status), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] (AL-AREQ11's second exception)
+  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-REQ7), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] (§ The organization refusal, § Tracking a refusal to its resolution), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (ah credentials note, status), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] (AL-REQ11's second exception)
   :END:
 
   The specs define the behaviour; this file only plans the work. The
@@ -46,7 +46,7 @@
    :END:
 
 *** Goal
-    RLP-AREQ7 in the proxy and the CLI, as designed in
+    RLP-REQ7 in the proxy and the CLI, as designed in
     Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its
     resolution.
 
@@ -123,7 +123,7 @@
 
 *** Goal
     The operator sees refusals and their resolution in Grafana and is
-    alerted when one starts (RLP-AREQ7, the Grafana item of the design).
+    alerted when one starts (RLP-REQ7, the Grafana item of the design).
 
 *** Deliverables
     - [x] infra =services/monitoring/dashboards/agent-harbor-control-plane.json=:

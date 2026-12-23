@@ -1,11 +1,11 @@
 # Process Memory Bounds
 
-> **Status:** areqs PMB-AREQ1..3 stated by the operator on 2026-11-23
+> **Status:** requirements PMB-REQ1..3 stated by the operator on 2026-11-23
 > (relayed from the operator-side managers with the AH-MEM-CAP brief);
-> PMB-AREQ4 relayed on 2026-11-25 with the placement brief; PMB-AREQ5
-> relayed on 2026-12-03 with the AH-WRAPPER-ARENAS brief. PMB-AREQ6
+> PMB-REQ4 relayed on 2026-11-25 with the placement brief; PMB-REQ5
+> relayed on 2026-12-03 with the AH-WRAPPER-ARENAS brief. PMB-REQ6
 > approved by the operator on 2026-12-08 (relayed by agent-upgrades), with
-> § [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6) ☐
+> § [Escalation of the recorder](#escalation-of-the-recorder-pmb-req6) ☐
 > not implemented yet.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
 > limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
@@ -36,9 +36,9 @@ limit:
 Nothing in the process noticed: it kept growing until the host, not the
 process, failed.
 
-## Authoritative Requirements
+## Requirements
 
-### PMB-AREQ1: No wrapper or daemon grows without bound `[status:partial]`
+### PMB-REQ1: No wrapper or daemon grows without bound `[status:partial]`
 
 No agent wrapper and no daemon holds memory that grows with the volume of
 input it has processed or the time it has run. Every structure that
@@ -52,7 +52,7 @@ session's recording for upload, the structures that grew in the incidents, are
 bounded; the per-command sets of § [Other structures](#other-structures) are
 not yet.
 
-### PMB-AREQ2: No wrapper or daemon takes a host down `[status:implemented]`
+### PMB-REQ2: No wrapper or daemon takes a host down `[status:implemented]`
 
 Whatever a defect makes a wrapper or the daemon allocate, the process itself
 stops it before the host runs out of memory or thrashes swap. Each process
@@ -60,17 +60,17 @@ watches its own memory against a cap that is configurable and has a sane
 default relative to the host's memory. On a breach it first sheds what it can
 free, logs loudly, and as a last resort exits cleanly so the supervisor or
 relaunch path can start it again. The recorder (`ah agent record` and the
-recording wrapper) is the exception PMB-AREQ6 states: its last resort is to
+recording wrapper) is the exception PMB-REQ6 states: its last resort is to
 restart in place, then to detach, and it never ends its agent.
 _Why:_ the operator's requirement: an unbounded structure nobody has found
 yet must cost one process, never the host. _Observed by:_ the memory guard's
 tests (§ [Key Integration Tests](#key-integration-tests)): a process held
 above its cap sheds, then exits cleanly within its grace period.
 
-### PMB-AREQ3: A capped exit keeps the session's transcript `[status:implemented]`
+### PMB-REQ3: A capped exit keeps the session's transcript `[status:implemented]`
 
 When the guard ends a wrapper, or restarts or detaches a recorder
-(PMB-AREQ6), the agent's own conversation transcript and the AH recording stay
+(PMB-REQ6), the agent's own conversation transcript and the AH recording stay
 complete up to the exit, the restart (the next generation continues the
 recording) or the detach marker, so the session can be resumed (`--resume`)
 and replayed.
@@ -82,15 +82,15 @@ last line. A process that does not finish that stop within its grace period
 is exited without it (§ [Escalation](#escalation) step 3); what that can lose
 is stated there.
 
-### PMB-AREQ4: The kernel caps the daemon however it was started `[status:partial]`
+### PMB-REQ4: The kernel caps the daemon however it was started `[status:partial]`
 
 On Linux, the per-user daemon an `ah` command starts on demand (the
 `ah daemon serve --daemon-child` spawn, [Auto-Daemonization.md](Auto-Daemonization.md)
-AD-AREQ7) and the successor a hot upgrade starts
+AD-REQ7) and the successor a hot upgrade starts
 ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)) run in a cgroup of their
 own, never in their spawner's, and that cgroup carries a memory limit for the
 daemon. Where no systemd user manager answers, the spawn falls back to the
-detached child it starts today, and the guard (PMB-AREQ2) is the only cap.
+detached child it starts today, and the guard (PMB-REQ2) is the only cap.
 When several wrappers spawn at once, one daemon starts and the others use it.
 _Why:_ the operator's requirement after the bare-001 placement finding
 (2026-11-25): a daemon that an `ah claude` started stayed in that wrapper's
@@ -102,7 +102,7 @@ spawn starts has a `/proc/<pid>/cgroup` different from its spawner's, its
 unit's `MemoryMax` is the one § [Placement](#placement) gives, and with no user
 manager the daemon still starts.
 
-### PMB-AREQ5: A wrapper bounds its allocator's arenas, and only its own `[status:implemented]`
+### PMB-REQ5: A wrapper bounds its allocator's arenas, and only its own `[status:implemented]`
 
 On Linux with glibc, every long-lived `ah` process, the agent wrappers
 included, limits glibc's `malloc` to a small fixed number of arenas
@@ -120,7 +120,7 @@ the agent's.
 _Observed by:_ `crates/ah-cli/tests/wrapper_malloc_arenas.rs`
 (§ [Key Integration Tests](#key-integration-tests)).
 
-### PMB-AREQ6: The recorder's own memory never ends its agent `[status:approved]`
+### PMB-REQ6: The recorder's own memory never ends its agent `[status:approved]`
 
 When the recorder's memory guard acts on the recorder's own footprint, it
 never signals the recorded agent or anything the agent started. It sheds its
@@ -148,7 +148,7 @@ _Observed by:_ the recorder tests of
 
 ## Bounded structures
 
-Serves: PMB-AREQ1.
+Serves: PMB-REQ1.
 
 ### Terminal parser OSC payload
 
@@ -245,7 +245,7 @@ a `Write` or `Edit` wrote among them
 The recorder's structures are shed through the guard's process-wide
 shedders (`ah_memory_guard::add_shedder`, registered by the recorder once
 it runs, since the guard starts before it): what it sheds so far is in
-§ [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6), step 2.
+§ [Escalation of the recorder](#escalation-of-the-recorder-pmb-req6), step 2.
 
 The daemon growth reported from bare-002 was not reproduced on bare-004,
 where daemons of two builds kept replacing each other every few minutes
@@ -258,7 +258,7 @@ parser, and its memory guard bounds it either way.
 
 ## The allocator's arenas
 
-Serves: PMB-AREQ5.
+Serves: PMB-REQ5.
 
 <!-- cspell:ignore mallopt preparse -->
 
@@ -313,11 +313,11 @@ with blocks of 64 B to 256 KiB. That program ended at 250–290 MiB of
 arenas and stop them from shrinking. With only transient blocks it ended at
 7–18 MiB either way. The wrappers and the daemon, as measured above and in
 FSA13, gain from the limit. A wrapper whose memory grows in a way the
-limit does not help is still stopped by its memory guard (PMB-AREQ2).
+limit does not help is still stopped by its memory guard (PMB-REQ2).
 
 ## The memory guard
 
-Serves: PMB-AREQ2, PMB-AREQ3.
+Serves: PMB-REQ2, PMB-REQ3.
 
 The long-lived `ah` processes start a memory guard (`crates/ah-memory-guard`)
 when they start, under a component name:
@@ -375,7 +375,7 @@ microseconds per minute.
 
 ### Growth
 
-Serves: PMB-AREQ2.
+Serves: PMB-REQ2.
 
 A cap high enough for a process's legitimate peaks stops a leak late, so the
 daemon's guard also stops it on sustained growth below the cap
@@ -437,9 +437,9 @@ transcript, which grows for as long as the session does.
    terminal is not restored. The agent's conversation transcript is the
    agent's own file, written as it goes, so it is not affected.
 
-### Escalation of the recorder (PMB-AREQ6)
+### Escalation of the recorder (PMB-REQ6)
 
-Serves: PMB-AREQ6. ◐ Step 2 partly implemented; step 1's notification
+Serves: PMB-REQ6. ◐ Step 2 partly implemented; step 1's notification
 and steps 3–4 are not yet; until they are, the recorder follows
 § [Escalation](#escalation). For the recorder the steps above become:
 
@@ -490,11 +490,11 @@ and steps 3–4 are not yet; until they are, the recorder follows
 
 **Transcript.** The agent's conversation transcript is the agent's own file,
 written as it goes, so stopping the agent with `SIGTERM` leaves it complete;
-the AH recording is finished by the normal stop path (PMB-AREQ3).
+the AH recording is finished by the normal stop path (PMB-REQ3).
 
 ### Placement
 
-Serves: PMB-AREQ4.
+Serves: PMB-REQ4.
 
 On Linux the daemon's spawner starts it as a transient user service
 (`systemd-run --user`, `ah_server::spawn::spawn_in_user_unit`, the primitive
@@ -558,14 +558,14 @@ there, so the daemon's limit never covers an agent's processes:
 - `crates/ah-memory-guard`: the cap, the probe, the escalation and the guard
   thread.
 - `crates/ah-cli/src/main.rs` (after `preparse_command_line`) and
-  `crates/ah-rest-server/src/allocator.rs`: the arena limit (PMB-AREQ5).
+  `crates/ah-rest-server/src/allocator.rs`: the arena limit (PMB-REQ5).
 - `crates/ah-cli/src/memory_guard.rs` (started from `crates/ah-cli/src/main.rs`):
   which commands run a guard, under which component.
 - `blocksense-network/vt100-rust` (branch `agent-harbor`), `src/parser.rs`:
   the OSC payload limit; pinned through `Cargo.lock`.
 - `crates/ah-server/src/daemon_placement.rs` (from `ah_server::client`'s
   spawner and `crates/ah-cli/src/daemon/upgrade_overlap.rs`'s
-  `start_successor`): the daemon's placement (PMB-AREQ4).
+  `start_successor`): the daemon's placement (PMB-REQ4).
 - `crates/ah-server/src/recording_tail.rs`, over
   `ah_recorder::AhrReader::block_at` and `read_block_records`: the
   incremental reading of a recording for upload.

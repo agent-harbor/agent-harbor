@@ -11,7 +11,7 @@ last_updated: 2026-12-04
 # The agent's own sandbox
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> SAC-AREQ2, SAC-AREQ3 and SAC-AREQ4. Security-critical and monotonic
+> SAC-REQ2, SAC-REQ3 and SAC-REQ4. Security-critical and monotonic
 > ([README § Security](README.md#security)).
 
 Ten of the surveyed agents can confine their own shell tool: an OS sandbox

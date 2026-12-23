@@ -39,7 +39,7 @@ widen any access RAR already denies. Mechanism proposals that change the RAR sch
   **accepted in principle as PROPOSALS**: they take effect only when the RAR owner writes them into
   RAR2 and the operator approves the spec.
 - The entitlement and model-access design this composes with is the MAS spec (the account selection
-  and entitlement design, `MAS-AREQ1`..`MAS-AREQ6` and the OD table). **It is proposed and pending
+  and entitlement design, `MAS-REQ1`..`MAS-REQ6` and the OD table). **It is proposed and pending
   operator approval**, and its invariant numbers are not stable. This spec cites them by name only.
 - The subscription model ([Subscription-Model.md](Subscription-Model.md)) is the other input. An
   account's subscription carries its default repository-class policy, and its surfaces inherit it
@@ -211,7 +211,7 @@ The RAR owner's reply is recorded here as their view. It is not operator approva
 - **INV-4 Deny-elsewhere includes unclassified (owner-accepted, fail closed).** An account with a
   classification policy is never admitted to a repository whose class is unknown. The exclusion is
   **never silent**: it carries a reason (`repo_unclassified`) in `ah credentials status` and the
-  dashboard, using the reason vocabulary of MAS-AREQ6 (pending approval).
+  dashboard, using the reason vocabulary of MAS-REQ6 (pending approval).
 - **INV-4a No stranded launch.** An interactive launch that would have no admissible account lists
   the excluded accounts with their reasons and offers to classify the repository. The classification
   override is written to the **operator's own** config layer (User or DB Org/Team as the operator
@@ -327,7 +327,7 @@ false }`;
 1. **(RAR owner, answered in principle)** P1 stores the policy per account; P2 enforces it as
    `denied-accounts`. The owner accepts P2 with the conditions above. Still open: the exact RAR2 text.
 2. **(RAR owner, answered in principle)** Unclassified repositories are excluded for accounts with a
-   classification policy (INV-4). Still open: the exact reason vocabulary, pending MAS-AREQ6.
+   classification policy (INV-4). Still open: the exact reason vocabulary, pending MAS-REQ6.
 3. **(Operator)** The public-visibility equation: is "public host repository = open-source" the
    operator's intent, or should derivation require an explicit license signal?
 4. **(Operator)** The staleness TTL for derived visibility. The default is not set here.

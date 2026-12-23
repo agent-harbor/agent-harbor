@@ -117,8 +117,8 @@ operator's ruling of 2026-11-27):
   [Voice Apps](#voice-apps) describes. Its context is its prompt and what happens in it.
 - **`journal`:** the app's sessions are operated with the Manager's journal and fork-on-input
   machinery: a seeded context with a journal, and short-lived forks that process each input. That
-  machinery is specified once, in [Manager Agent](Manager-Agent.md) (the three-part context, FM-AREQ22;
-  journal scoping, FM-AREQ23; event forks, FM-AREQ25; how a session is made from the seed), and is
+  machinery is specified once, in [Manager Agent](Manager-Agent.md) (the three-part context, FM-REQ22;
+  journal scoping, FM-REQ23; event forks, FM-REQ25; how a session is made from the seed), and is
   not restated here.
 
 An app in `journal` mode is still not a Manager: it gets no Manager claim, its consent comes from

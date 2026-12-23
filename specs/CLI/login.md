@@ -47,7 +47,7 @@ Migration from `ah enroll` (removed):
 
 ☐ Planned. `ah login --server <NAME|URL>` and `ah logout --server` become
 `--hub`, as on every command
-([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ16). This
+([Fleet-Observability.md](../Fleet-Observability.md) FOBS-REQ16). This
 rename was not part of folding `ah enroll` into `ah login`; until it lands,
 every form above takes `--server`.
 

@@ -29,7 +29,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 
 - **WUI-SH-1, WUI-SH-3, TOP-34.** **Requires:** the dashboard and secondary
   pages' Navbar match the shell top bar. **Spec:** § Dashboard Layout and
-  TDP-AREQ18 cover only the three shell pages. **Proposed:** "Pages that render
+  TDP-REQ18 cover only the three shell pages. **Proposed:** "Pages that render
   the app layout's Navbar (dashboard, Settings, Portal, Analytics) use the same
   44 px row, hamburger position, icon-button size and states as the shell top
   bar, without blur or wrapping."
@@ -45,19 +45,19 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   Theme-Dark-NeonCyan.md. **Proposed:** replace the line with links to the two
   theme files.
 
-### WUI-AREQ2 and popups, dialogs, toasts
+### WUI-REQ2 and popups, dialogs, toasts
 
 - **POP-11, POP-12, WUI criterion 8.** **Requires:** popup anchoring rules.
-  **Spec:** WUI-AREQ2 covers the look only. **Proposed:** "Every popup is
+  **Spec:** WUI-REQ2 covers the look only. **Proposed:** "Every popup is
   anchored 4 px from its trigger, aligned to the trigger's start (or end, for
   trailing triggers), flips when it would overflow, stays 8 px inside the
   viewport and is never clipped by a scrolling ancestor."
 - **POP-8.** **Requires:** popup max heights (70 vh popovers, 60 vh completion
-  lists, upward popups ≤ the room above). **Spec:** WUI-AREQ2 is silent.
+  lists, upward popups ≤ the room above). **Spec:** WUI-REQ2 is silent.
   **Proposed:** add these limits.
 - **POP-15..POP-17.** **Requires:** one keyboard contract per popup role (menu,
   listbox/combobox, dialog; non-modal panels not `aria-modal`). **Spec:** spread
-  per component over TDP-AREQ5/8/20. **Proposed:** a new WUI-AREQ3 "Every popup
+  per component over TDP-REQ5/8/20. **Proposed:** a new WUI-REQ3 "Every popup
   obeys one keyboard contract by role".
 - **POP-19..POP-24.** **Requires:** one modal frame, backdrop,
   header/body/footer, primary action token and motion. **Spec:** silent
@@ -79,89 +79,89 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 
   **Done (2026-11-24):** `ExportDialog`, `ConversationSearch` and `SubSessionMenu` were removed as retired (Share → Download, the timeline search and top-bar search, the progress popup's Sessions view); `ToolConfigurationPanel` was removed as unreferenced, its ViewModel kept for the PRD's Tool Configuration.
 
-### Home and sidebars (WHOME-AREQ1..9)
+### Home and sidebars (WHOME-REQ1..9)
 
 - **HOME-8.** **Requires:** intro and input as one unit, input centred until the
-  first message. **Spec:** WHOME-AREQ1 says only "an empty chat column with the
+  first message. **Spec:** WHOME-REQ1 says only "an empty chat column with the
   input box focused". **Proposed:** "On an empty conversation the input sits
   under the intro in the vertical centre band and docks to the column's bottom
   after the first message" (default; operator may revise).
 - **LSB-2.** **Requires:** New Conversation reads as a button at rest (label ≥
-  4.5:1, boundary ≥ 3:1). **Spec:** WHOME-AREQ2 specifies capitalization only.
+  4.5:1, boundary ≥ 3:1). **Spec:** WHOME-REQ2 specifies capitalization only.
   **Proposed:** "…heads the group as a full-width button, legible and outlined
   at rest."
 - **LSB-8.** **Requires:** the visible group headings as built. **Spec:**
-  WHOME-AREQ2 — contradicts the code: "Manager conversations" (code
+  WHOME-REQ2 — contradicts the code: "Manager conversations" (code
   "Conversations"), "Active Branches" (code "Active branches"). **Proposed:**
   state the headings verbatim: "Conversations", "Active Branches", "History".
 - **LSB-18.** **Requires:** settled conversations dimmed by colour at ≥ 4.5:1,
-  not by opacity. **Spec:** WHOME-AREQ2 says "dimmed" only. **Proposed:** "…then
+  not by opacity. **Spec:** WHOME-REQ2 says "dimmed" only. **Proposed:** "…then
   the settled ones, in a muted text colour that keeps AA contrast, until
   hidden."
 - **LSB-22.** **Requires:** History rows end with a short relative date
-  (operator, 2026-11-21). **Spec:** WHOME-AREQ2 still lists "what History rows
+  (operator, 2026-11-21). **Spec:** WHOME-REQ2 still lists "what History rows
   show" as ☐ Open. **Proposed:** "A History row is the usual row and ends with
   its last activity as a short relative date (`3d`, `2w`), the full time in its
   tooltip."
-- **LSB-47.** **Requires:** tree keyboard navigation. **Spec:** WHOME-AREQ2 is
+- **LSB-47.** **Requires:** tree keyboard navigation. **Spec:** WHOME-REQ2 is
   silent. **Proposed:** "The tree is a keyboard-navigable tree view: arrows move
   and expand or collapse, Enter opens."
 - **TDP-28, LSB-7, LSB-54.** **Requires:** one group/section heading style and
-  one row rhythm across both sidebars. **Spec:** WHOME-AREQ2 and RS-AREQ19
-  specify only the filter boxes' alignment. **Proposed (RS-AREQ19):** "The two
+  one row rhythm across both sidebars. **Spec:** WHOME-REQ2 and RS-REQ19
+  specify only the filter boxes' alignment. **Proposed (RS-REQ19):** "The two
   sidebars share the header height, the filter box, the group heading style, the
   content inset and the separator token."
 - **DASH-32.** **Requires:** the sidebar's card breakpoint the code uses.
-  **Spec:** WHOME-AREQ3 — contradicts: "default 480 px" vs 600 px in code
+  **Spec:** WHOME-REQ3 — contradicts: "default 480 px" vs 600 px in code
   (`CARD_MIN_WIDTH`, container queries 600/900/1200). **Proposed:** "past a
   breakpoint (default 600 px of the sidebar's width; two columns from about 640,
   three from about 960, four from about 1280 px)".
 - **DASH-33.** **Requires:** one card family in the maximized sidebar's grid.
-  **Spec:** WHOME-AREQ3 is silent. **Proposed:** "Conversation, branch and
+  **Spec:** WHOME-REQ3 is silent. **Proposed:** "Conversation, branch and
   History cards use the session card's frame, padding and title style, headed by
-  the row's pie, title and sub-session count (WHOME-AREQ8)."
+  the row's pie, title and sub-session count (WHOME-REQ8)."
 - **TDP-17, TDP-18.** **Requires:** default column proportions per viewport and
   minimum region widths (today left 288 px fixed, rest split equally; at 900 the
   right tab bar wraps, at 1280 the card's indicator group disappears). **Spec:**
-  no spec states them (WHOME-AREQ3 or TDP-AREQ10 would). **Proposed:**
+  no spec states them (WHOME-REQ3 or TDP-REQ10 would). **Proposed:**
   "Defaults: left 288 px; centre ≥ 560 px at ≥ 1280 px; below 1100 px the right
   sidebar starts collapsed; minimums left 240, centre 360, right 320 px; a
   region below its minimum collapses to its toggle" (defaults; operator may
   revise).
 - **RSB-45, TDP-40.** **Requires:** keyboard-resizable gutters with a ≥ 8 px hit
-  area and a visible focus state. **Spec:** WHOME-AREQ3 covers the toggles, not
+  area and a visible focus state. **Spec:** WHOME-REQ3 covers the toggles, not
   the handles. **Proposed:** "Each sidebar's resize handle is a focusable
   separator (arrows resize, Enter toggles full width) with a pointer target at
   least 8 px wide."
 - **RSB-46, LSB-32.** **Requires:** maximize animation ≤ 150 ms and none under
   reduced motion (see also WUI-HF-11/12 under Design-System.md). **Spec:**
-  WHOME-AREQ3 is silent. **Proposed:** "…animate the width fast (at most 150
+  WHOME-REQ3 is silent. **Proposed:** "…animate the width fast (at most 150
   ms), and not at all under `prefers-reduced-motion: reduce`."
-- **HOME-9.** **Requires:** a recognizable settings icon. **Spec:** WHOME-AREQ4
+- **HOME-9.** **Requires:** a recognizable settings icon. **Spec:** WHOME-REQ4
   says "a settings icon"; the control is a `≡` glyph. **Proposed:** "a sliders
   icon with the tooltip 'Advanced launch options'".
 - **POP-29.** **Requires:** Send to as the Advanced Launch dialog's first
-  section. **Spec:** WHOME-AREQ4 adds Send to without a position. **Proposed:**
+  section. **Spec:** WHOME-REQ4 adds Send to without a position. **Proposed:**
   "Send to is the dialog's first section."
 - **HOME-19.** **Requires:** a placement for the routing outcome ("Sent to the
-  Manager · Send to web chat instead"). **Spec:** WHOME-AREQ5 specifies it
+  Manager · Send to web chat instead"). **Spec:** WHOME-REQ5 specifies it
   without wording or placement (not built, no story). **Proposed:** "a one-line
   system note under the first message".
 - **LSB-14, LSB-15.** **Requires:** the pie (10 px ring) and count (16 px pill)
   keep their visuals but get ≥ 24 × 24 px hit areas; expanded and collapsed
-  counts look different. **Spec:** WHOME-AREQ8 is silent. **Proposed:** "The pie
+  counts look different. **Spec:** WHOME-REQ8 is silent. **Proposed:** "The pie
   and the count are buttons with a pointer target of at least 24 × 24 px around
   their small visuals. The count shows whether its sub-tree is open (default:
   outlined when open, filled when collapsed)."
 - **TOP-25, RSB-7, LSB-4.** **Requires:** search and filter boxes recognizable
   as inputs (boundary ≥ 3:1 or a perceptible fill plus a search glyph; today
-  ~1.05–1.08:1). **Spec:** WHOME-AREQ9 asks only for a background "close to the
+  ~1.05–1.08:1). **Spec:** WHOME-REQ9 asks only for a background "close to the
   interface's blue". **Proposed:** "…a shade close to the page background, with
   a boundary of at least 3:1 against the sidebar (WCAG 1.4.11) so the box reads
   as an input."
 - **TDP-21, LSB-53.** **Requires:** the two sidebars' filter boxes share top
-  edge, height and styling (today they differ by 1–2 px). **Spec:** WHOME-AREQ9
-  and RS-AREQ19 say "same vertical position" only. **Proposed:** "…at the same
+  edge, height and styling (today they differ by 1–2 px). **Spec:** WHOME-REQ9
+  and RS-REQ19 say "same vertical position" only. **Proposed:** "…at the same
   vertical position, with the same height and styling."
 
 ### Left column and Session Graph
@@ -181,12 +181,12 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 
 - **FEED-74.** **Requires:** one background, rows grouped by spacing and author
   cues. **Spec:** § Activity Card Types ("alternating subtle background tints")
-  — contradicts TDP-AREQ23 (one background, subtle borders). **Proposed:** "Rows
+  — contradicts TDP-REQ23 (one background, subtle borders). **Proposed:** "Rows
   are separated by spacing and author cues; alternating tints, if used, are ≤ 4
   % luminance and never the only grouping cue."
-- **FEED-20.** **Requires:** row forms (verb + subject per AFP-AREQ5). **Spec:**
+- **FEED-20.** **Requires:** row forms (verb + subject per AFP-REQ5). **Spec:**
   § Activity Card Types still names carded labels ("YOU WROTE", "RAN", "PLAN",
-  "DELETED", "TASK COMPLETED") — contradicts the cardless feed and AFP-AREQ5.
+  "DELETED", "TASK COMPLETED") — contradicts the cardless feed and AFP-REQ5.
   **Proposed:** amend the list to row forms.
 - **FEED-23, FEED-24.** **Requires:** output size on the result line and Inspect
   as a row action, not a permanent row. **Spec:** § RAN Card — contradicts:
@@ -244,8 +244,8 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 
 - **FB-20, FB-21.** **Requires:** what remains in the feed after a question is
   answered or withdrawn. **Spec:** § Human Feedback System still describes a
-  pending "FEEDBACK REQUEST" card — contradicts TDP-AREQ22, which superseded it;
-  TDP-AREQ22 is silent on answered rows. **Proposed (TDP-AREQ22):** "An answered
+  pending "FEEDBACK REQUEST" card — contradicts TDP-REQ22, which superseded it;
+  TDP-REQ22 is silent on answered rows. **Proposed (TDP-REQ22):** "An answered
   question leaves one feed row authored by the user: the title and the answer
   (choice label, text, Approved/Rejected, Acknowledged, or a one-line summary of
   a custom form's JSON). A withdrawn or expired question leaves a one-line
@@ -263,7 +263,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 - **DASH-13.** **Requires:** the progress bar opens the Task Progress Viewer
   anchored below it. **Spec:** § Task Feed Cards says only "opens
   TaskProgressViewer". **Proposed:** "…anchored below the bar like the pie's
-  popup (TDP-AREQ19), never a modal".
+  popup (TDP-REQ19), never a modal".
 - **DASH-24.** **Requires:** keyboard selection in `--border-active` only, no
   hard-coded glow. **Spec:** § Task Feed Cards ("blue border ONLY when selected
   via keyboard"). **Proposed:** "The keyboard-selected card has a 2 px ring in
@@ -310,7 +310,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   `NotificationPanel`, `GlobalSearchPanel` are not mounted). **Spec:** § Account
   Menu ("appears in the upper-right corner of the header") — contradicts the
   Header model, which has no such slot. **Proposed:** "The account menu's
-  entries are in the hamburger menu (TDP-AREQ8); there is no upper-right account
+  entries are in the hamburger menu (TDP-REQ8); there is no upper-right account
   menu", or give it a slot.
   **Done (2026-11-24):** `NotificationPanel` and `GlobalSearchPanel` were removed; `AccountMenu` was removed on 2026-11-26 (no route mounted it); its entries are to be built into the hamburger menu (TOP-36).
 - **TOP-21.** **Requires:** the Manager chevron a ≥ 24 px target, its popover
@@ -356,11 +356,11 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 
 - **AUTH-1, AUTH-34.** **Requires:** every auth-step page uses SignInShell (the
   device page does not; invite and verify-email are not mentioned). **Spec:**
-  WSIGN-AREQ2 names only some pages. **Proposed:** "Every auth-step page
+  WSIGN-REQ2 names only some pages. **Proposed:** "Every auth-step page
   (password, passkey, device, invitation accept, email verification, reset
   password) uses SignInShell."
 - **AUTH-22.** **Requires:** the both-factors passkey step says "Step 2 of 2".
-  **Spec:** WSIGN-AREQ2 is silent. **Proposed:** "In password+passkey mode the
+  **Spec:** WSIGN-REQ2 is silent. **Proposed:** "In password+passkey mode the
   passkey step says it is the second of two steps."
 - **AUTH-63, AUTH-64.** **Requires:** a Forbidden (403) page and a "Not
   available on this server" page. **Spec:** § Sign-in gate specifies only 401
@@ -374,12 +374,12 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 
 ## [WebUI-Task-Details-Page.md](../../WebUI-Task-Details-Page.md)
 
-### Header model and top bar (TDP-AREQ8, 9, 18, 19)
+### Header model and top bar (TDP-REQ8, 9, 18, 19)
 
 - **WUI (anchor).** **Requires:** working links to the Header model. **Spec:**
-  the heading is now "Header model (shared by TDP-AREQ2, 5, 6, 8, 9, 18)", which
+  the heading is now "Header model (shared by TDP-REQ2, 5, 6, 8, 9, 18)", which
   breaks `#header-model-shared-by-tdp-areq2-5-6-8-9` links in other specs.
-  **Proposed:** add `<a id="header-model-shared-by-tdp-areq2-5-6-8-9"></a>`
+  **Proposed:** add `<a id="header-model-shared-by-tdp-req2-5-6-8-9"></a>`
   above the heading.
 - **HOME-3.** **Requires:** Share on the home and conversation pages, or not.
   **Spec:** the Header model marks Share "every page"; the home top bar has
@@ -391,81 +391,81 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   (Settle/Reopen) and the origin chip, Manager conversation pages only" after
   the title.
 - **TOP-1.** **Requires:** a 54 px bar (10 px edge + 44 px row) on every page.
-  **Spec:** TDP-AREQ18 and the Header model give no height. **Proposed:** "The
+  **Spec:** TDP-REQ18 and the Header model give no height. **Proposed:** "The
   top bar is one 44 px row under a 10 px top edge (the strip's room), the same
   on every page of the shell."
 - **TOP-4, TOP-22.** **Requires:** bar icon buttons 28 px with 16 px glyphs,
-  crumb buttons 24 px with 14 px glyphs. **Spec:** TDP-AREQ18 says only "the
+  crumb buttons 24 px with 14 px glyphs. **Spec:** TDP-REQ18 says only "the
   same size, shape and hover style". **Proposed:** add the two sizes.
-- **TOP-18.** **Requires:** the title is not a dropdown. **Spec:** TDP-AREQ18
+- **TOP-18.** **Requires:** the title is not a dropdown. **Spec:** TDP-REQ18
   states it as a default ("operator may revise") but the title still opens the
   SessionGraph dropdown. **Proposed:** state the check ("the title has no
   `aria-haspopup`") and whether `SessionBreadcrumbs`' dropdown is retired.
 - **TOP-14.** **Requires:** the [Milestones | Sessions] switch as a segmented
-  control with ≥ 24 px segments and 12 px text. **Spec:** TDP-AREQ19 is silent.
+  control with ≥ 24 px segments and 12 px text. **Spec:** TDP-REQ19 is silent.
   **Proposed:** add.
 - **TOP-37..TOP-40.** **Requires:** per-width visibility of the bar's slots (<
-  640, 900, 1280, 1600+). **Spec:** TDP-AREQ9 tests non-overlap but gives no
+  640, 900, 1280, 1600+). **Spec:** TDP-REQ9 tests non-overlap but gives no
   drop order. **Proposed:** "Below 640 px the workspace name collapses to its
   icon and Open in IDE folds into Share; the title keeps at least 120 px at 900
   px."
 
-### Timeline strip and seek (TDP-AREQ7, TDP-AREQ15)
+### Timeline strip and seek (TDP-REQ7, TDP-REQ15)
 
 - **TOP-29, TOP-30.** **Requires:** the strip drawn 1–2 px at rest. **Spec:**
-  TDP-AREQ7 Design — contradicts: "6 px strip". **Proposed:** "drawn 1–2 px at
+  TDP-REQ7 Design — contradicts: "6 px strip". **Proposed:** "drawn 1–2 px at
   rest, up to 4 px on hover, in a 10 px edge with a ≥ 16 px hit area".
 - **TOP-29.** **Requires:** the live "now" marker never animates infinitely
-  (the brief asks for a static marker). **Spec:** TDP-AREQ15 covers infinite
+  (the brief asks for a static marker). **Spec:** TDP-REQ15 covers infinite
   animation only "while the terminal is shown", and
-  [PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page)
+  [PLB-REQ9](../../WebUI-Task-Page-Load-Budget.md#plb-req9-no-infinite-animation-runs-on-an-idle-page)
   already caps `.animate-pulse`/`.animate-ping` at three cycles, so a pulse of
   up to three cycles is allowed by the spec: the brief is **stricter** than
-  the spec. **Proposed:** either keep PLB-AREQ9's three-cycle pulse for the
-  marker (align the brief), or amend TDP-AREQ7: "The strip's live marker is
+  the spec. **Proposed:** either keep PLB-REQ9's three-cycle pulse for the
+  marker (align the brief), or amend TDP-REQ7: "The strip's live marker is
   static (a filled dot), on every view." Operator to decide.
 - **TOP-31.** **Requires:** the strip popup opens downward, 256 px wide.
-  **Spec:** TDP-AREQ7 says "anchored at the pointer" only. **Proposed:** add
+  **Spec:** TDP-REQ7 says "anchored at the pointer" only. **Proposed:** add
   direction and width.
 - **VIEW-11.** **Requires:** the seek preview's pill and "Back to live" not over
-  the grid's first row. **Spec:** TDP-AREQ7 describes behaviour only.
+  the grid's first row. **Spec:** TDP-REQ7 describes behaviour only.
   **Proposed:** state their placement.
 - **FEED-48.** **Requires:** a row selected from elsewhere (`?at=`, LLM's
   GUI button, the strip) outlined distinctly from focus, for a stated time.
-  **Spec:** TDP-AREQ7 and LTV-AREQ7 are silent. **Proposed:** "The row a link or
+  **Spec:** TDP-REQ7 and LTV-REQ7 are silent. **Proposed:** "The row a link or
   another view lands on is marked with the seek outline (not the focus ring)
   until the next interaction or for 3 s."
 - **VIEW-7.** **Requires:** a focus cue on the terminal pane (keys go to the
-  agent). **Spec:** TDP-AREQ4 and TDP-AREQ11 are silent. **Proposed:** add.
+  agent). **Spec:** TDP-REQ4 and TDP-REQ11 are silent. **Proposed:** add.
 
-### Questions (TDP-AREQ17, TDP-AREQ22)
+### Questions (TDP-REQ17, TDP-REQ22)
 
 - **FB-8, HOME-21.** **Requires:** questions on the home / Manager conversation
   page. **Spec:** in WebUI-PRD.md § Feedback Request UI but not in
-  WHOME-AREQ1..9 or TDP-AREQ17 (`HomePageView` has no strip). **Proposed
-  (TDP-AREQ17):** "The question strip of TDP-AREQ22 sits at the top of the
+  WHOME-REQ1..9 or TDP-REQ17 (`HomePageView` has no strip). **Proposed
+  (TDP-REQ17):** "The question strip of TDP-REQ22 sits at the top of the
   conversation's centre column, as on a session's page."
 - **FB-10.** **Requires:** action labels as verbs (the UI shows "Acknowledged";
-  Agent-Feedback.md says "Acknowledge"). **Spec:** TDP-AREQ22 is silent.
+  Agent-Feedback.md says "Acknowledge"). **Spec:** TDP-REQ22 is silent.
   **Proposed:** "Action labels are verbs: Submit, Approve, Reject, Acknowledge."
 - **FB-23.** **Requires:** no user-facing "feedback" wording (the status bar
-  says "Feedback requested"). **Spec:** TDP-AREQ21/22 are silent. **Proposed:**
+  says "Feedback requested"). **Spec:** TDP-REQ21/22 are silent. **Proposed:**
   "No user-facing text says 'feedback'; the status bar and inbox say 'Question
   from <asker>'."
 - **FB-28.** **Requires:** the open form's actions stay visible. **Spec:**
-  TDP-AREQ22 is silent. **Proposed:** "When the open form scrolls, its actions
+  TDP-REQ22 is silent. **Proposed:** "When the open form scrolls, its actions
   stay visible at its bottom edge."
 - **FB-30.** **Requires:** at narrow centre widths the asker shrinks before the
-  title. **Spec:** TDP-AREQ22 is silent. **Proposed:** add.
+  title. **Spec:** TDP-REQ22 is silent. **Proposed:** add.
 
-### Activity feed (TDP-AREQ23, 25)
+### Activity feed (TDP-REQ23, 25)
 
 - **FEED-10..FEED-14.** **Requires:** the model as an avatar-like mark at the
   event's top-right that adds 0 px, shown on the first event of an author run
   and on a model change; no row whose only content is the model name. **Spec:**
-  TDP-AREQ23 ("each operator and agent message starts with a leading avatar";
+  TDP-REQ23 ("each operator and agent message starts with a leading avatar";
   "the logo of its model's family") and WebUI-PRD.md § Activity Card Types ("a
-  leading sender avatar and name") — contradicts. **Proposed (TDP-AREQ23
+  leading sender avatar and name") — contradicts. **Proposed (TDP-REQ23
   amendment, operator 2026-11-21):** "**Model mark.** The model is not a row or
   a name of its own: it is an avatar-like mark (the model family glyph, 16–20
   px) at the event's top-right, inside the first line's box, on the first event
@@ -475,13 +475,13 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 - **FEED-11, CARD-12.** **Requires:** one provider glyph set (Anthropic, OpenAI,
   Google, xAI, Meta, Mistral, DeepSeek, Qwen) with a neutral monogram fallback,
   also used by the card's model chip (no such assets exist in
-  `webui/*/src/assets/icons`). **Spec:** TDP-AREQ23, the model names note under
-  TDP-AREQ24 and TDP-AREQ24's chip are silent. **Proposed:** "The marks come
+  `webui/*/src/assets/icons`). **Spec:** TDP-REQ23, the model names note under
+  TDP-REQ24 and TDP-REQ24's chip are silent. **Proposed:** "The marks come
   from one glyph set keyed by the model family of the shared name mapping, with
   a neutral monogram for an unknown family; one optical size and stroke, legible
   at 16 px in both themes; the model chip carries the same mark."
 - **FEED-11, VIEW-22 (provider logos).** **Requires:** a provider/model mark
-  that works whether or not brand artwork is allowed. **Spec:** TDP-AREQ23
+  that works whether or not brand artwork is allowed. **Spec:** TDP-REQ23
   asks for "the logo of its model's family", while
   [Account-Limits-Dashboard.md § WebUI dashboard](../../Account-Limits-Dashboard.md#webui-dashboard)
   (AL44) forbids "a provider's logo or other brand artwork" and uses monogram
@@ -491,7 +491,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   variants, a plain glyph/monogram (default, AL44-safe) and a logo slot
   ([activity-feed-gui.md](activity-feed-gui.md) FST-7).
 - **FEED-1..FEED-9.** **Requires:** author roles with colour coding, always
-  paired with a non-colour cue, distinct from status hues. **Spec:** TDP-AREQ23
+  paired with a non-colour cue, distinct from status hues. **Spec:** TDP-REQ23
   and [Multi-Participant-Sessions.md](../../Multi-Participant-Sessions.md) have
   no colour rule. **Proposed:** "**Authors.** Every feed row belongs to one
   author role: you, another operator, the agent, a sub-agent, or the system.
@@ -500,29 +500,29 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   hash of their account id over ≥ 8 hues; two operators of one session never
   share a hue while one is free."
 - **FEED-58..FEED-62.** **Requires:** vertical economy budgets. **Spec:**
-  TDP-AREQ23 and Activity-Feed-Presentation.md are silent. **Proposed
-  (TDP-AREQ23 amendment):** "**Vertical economy.** A one-line event takes ≤ 28
+  TDP-REQ23 and Activity-Feed-Presentation.md are silent. **Proposed
+  (TDP-REQ23 amendment):** "**Vertical economy.** A one-line event takes ≤ 28
   px at 1280; an agent message adds no row over its text; the three reference
   recordings at default verbosity are at most 65 % of their 2026-11-21 heights
   (3148, 3850, 1580 px)."
 - **FEED-63.** **Requires:** feed prose at a 45–75 ch measure. **Spec:**
-  TDP-AREQ23 is silent (only the new WebUI-Design-Brief.md has the rule).
+  TDP-REQ23 is silent (only the new WebUI-Design-Brief.md has the rule).
   **Proposed:** "Prose rows are set at 45–75 characters per line; code, commands
   and diffs may take the full column."
 - **FEED-55..FEED-57.** **Requires:** the feed's empty, loading and load-error
-  states. **Spec:** TDP-AREQ23 and WebUI-PRD.md § Task Details Page are silent.
+  states. **Spec:** TDP-REQ23 and WebUI-PRD.md § Task Details Page are silent.
   **Proposed:** "Empty: one quiet line with the session's state. Loading:
   skeleton rows in the feed's row form. Error: an inline banner with the reason
   and Retry."
 - **FEED-53, FEED-54.** **Requires:** the list of sticky elements in the feed
   column (question rows, Jump to latest, the card) and nothing else sticky.
-  **Spec:** TDP-AREQ22/23/25 are silent. **Proposed:** add the list.
+  **Spec:** TDP-REQ22/23/25 are silent. **Proposed:** add the list.
 
-### Instructions Card (TDP-AREQ3, TDP-AREQ24)
+### Instructions Card (TDP-REQ3, TDP-REQ24)
 
 - **CARD-10, CARD-14.** **Requires:** at least `[ model | spend ◔ ]` visible at
   1280 with both sidebars open, and one consistent drop order. **Spec:**
-  TDP-AREQ24 — contradicts the code and the brief: it drops halts below 680 px
+  TDP-REQ24 — contradicts the code and the brief: it drops halts below 680 px
   and the group below 540 px (the 492 px card at 1280 loses the group); the code
   drops changes < 960, halts < 740, rate < 600, group < 540, and at 1920 the
   group overlaps Attach and Record. **Proposed:** "The row fits at least `[
@@ -530,13 +530,13 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
   rate, group) and "never wraps, clips or overlaps", thresholds as defaults
   measured by the Playwright test.
 - **CARD-8.** **Requires:** the verbosity control in the row inventory.
-  **Spec:** TDP-AREQ24 omits it (AFP-AREQ4 allows "the view switch's row").
+  **Spec:** TDP-REQ24 omits it (AFP-REQ4 allows "the view switch's row").
   **Proposed:** "In GUI the view switch is followed by the verbosity knob
-  (AFP-AREQ4), which moves into a menu before the indicator group is dropped."
+  (AFP-REQ4), which moves into a menu before the indicator group is dropped."
 - **CARD-3.** **Requires:** a height budget at rest (≤ 104 px; today 123 px) and
-  growth to 40 % of the viewport. **Spec:** TDP-AREQ24 and WebUI-PRD.md §
+  growth to 40 % of the viewport. **Spec:** TDP-REQ24 and WebUI-PRD.md §
   Instructions Card are silent. **Proposed:** add both numbers.
-- **CARD-15, POP-40.** **Requires:** a clear rule per chip. **Spec:** TDP-AREQ24
+- **CARD-15, POP-40.** **Requires:** a clear rule per chip. **Spec:** TDP-REQ24
   says "Every popup and the dialog are anchored to their chip", but halts
   navigates to Analytics, changes opens the Snapshot Browser modal, and the
   model dialog is a fixed `aria-modal` dialog. **Proposed:** "Halts prevented
@@ -544,24 +544,24 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
   browser; each chip's tooltip says which"; decide anchored panel vs centred
   modal for the model dialog.
 - **CARD-7.** **Requires:** LLM disabled with its reason (never hidden) when
-  the session has no traffic. **Spec:** TDP-AREQ24 is silent
+  the session has no traffic. **Spec:** TDP-REQ24 is silent
   (LLM-Traffic-Sources.md gives the reasons). **Proposed:** state the view
   switch's behaviour.
 - **CARD-23.** **Requires:** Go becomes Stop while the agent works
   (danger/neutral style, not brand primary) with a stated label size. **Spec:**
-  TDP-AREQ24 is silent; WebUI-PRD.md § Task Entry Card says only "GO/STOP".
+  TDP-REQ24 is silent; WebUI-PRD.md § Task Entry Card says only "GO/STOP".
   **Proposed:** add.
 - **CARD-34, CARD-35.** **Requires:** disabled (session ended, view only) and
   blocked (agent waits on a question) states, each with a visible reason.
-  **Spec:** TDP-AREQ24 and WebUI-PRD.md § Instructions Card are silent.
+  **Spec:** TDP-REQ24 and WebUI-PRD.md § Instructions Card are silent.
   **Proposed:** add both states.
 - **CARD-39.** **Requires:** reference stories that show the page's bottom row.
-  **Spec:** TDP-AREQ3 makes Storybook the reference, but the standalone
+  **Spec:** TDP-REQ3 makes Storybook the reference, but the standalone
   InstructionsCard stories render the older card (ModelsDropdown, percentage
   ring). **Proposed:** point the reference at the page's bottom row or new
   `task-details-instructionscard--page-bottom-row-*` stories.
 
-### Status bar (TDP-AREQ21)
+### Status bar (TDP-REQ21)
 
 - **STAT-3.** **Requires:** the status bar carries none of the session handle
   chip, upgrade badges, inline InboxItemStrip or session `<select>` (portaled in
@@ -570,7 +570,7 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
   warmth and explanation (they are in the strip under the header,
   Inbox-Prioritization.md § Navigation)".
 - **STAT-5, STAT-29.** **Requires:** keys mono 600, labels in the UI sans.
-  **Spec:** TDP-AREQ21 gives only the 12 px base size; WebUI-PRD.md § Keyboard
+  **Spec:** TDP-REQ21 gives only the 12 px base size; WebUI-PRD.md § Keyboard
   Shortcuts Footer ("Monospace text") contradicts. **Proposed:** "Keys in
   monospace, labels in the UI font, both 12 px."
 - **STAT-6, STAT-7, STAT-27.** **Requires:** hint hit areas ≥ 24 px tall, one
@@ -590,15 +590,15 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
 ## [Activity-Feed-Presentation.md](../../Activity-Feed-Presentation.md)
 
 - **FEED-21.** **Requires:** the thought stub's expand hint on the same line.
-  **Spec:** AFP-AREQ5 says "thinking as a one-line stub"; the implementation
-  adds a result line and a show-all line. **Proposed (AFP-AREQ5 Adopted):** "a
+  **Spec:** AFP-REQ5 says "thinking as a one-line stub"; the implementation
+  adds a result line and a show-all line. **Proposed (AFP-REQ5 Adopted):** "a
   one-line stub whose expand hint (`+N lines`) is on the same line".
 - **FEED-23.** **Requires:** one row grammar per kind. **Spec:** silent (a
   command renders as a RanCard box and as a compact `● Bash(…)` row in the same
   feed). **Proposed (new AFP rule):** "Each event kind has one row form per
   verbosity level; the same kind never renders in two forms in one feed."
 - **FEED-44.** **Requires:** the verbosity control is not a native `<select>`.
-  **Spec:** AFP-AREQ4 is silent on its form. **Proposed:** "The knob is a
+  **Spec:** AFP-REQ4 is silent on its form. **Proposed:** "The knob is a
   compact menu button or segmented control in the WebUI's own style showing the
   level's name."
 
@@ -607,9 +607,9 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
 - **FEED-33.** **Requires:** open requests (questions, approvals,
   sudo/domain/login requests, budget pauses) are the most prominent feed row,
   labelled like the question rows ("Question", "Approval needed"). **Spec:** §
-  WebUI presentation and TDP-AREQ22 cover only the top rows. **Proposed:** "An
+  WebUI presentation and TDP-REQ22 cover only the top rows. **Proposed:** "An
   open request inline in the feed uses the label and warning hue of its question
-  row (TDP-AREQ22) and collapses to `Answered: <choice>` once answered."
+  row (TDP-REQ22) and collapses to `Answered: <choice>` once answered."
 - **FB-15.** **Requires:** form states for submitting, and for withdrawn or
   expired while open. **Spec:** § WebUI presentation is silent. **Proposed:**
   "While an answer is in flight the form's controls are read-only and its action
@@ -624,28 +624,28 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
 ## [Task-Details-Review-Sidebar.md](../../Task-Details-Review-Sidebar.md)
 
 - **RSB-3.** **Requires:** the tab bar never wraps (at 900 the sidebar is
-  ~220–260 px). **Spec:** RS-AREQ19 requires one row at the default width only.
+  ~220–260 px). **Spec:** RS-REQ19 requires one row at the default width only.
   **Proposed:** "At every width the tab bar is one row; where the five titles do
   not fit, the tabs show short titles (Reqs, Specs, Impl., Tests, Code) whose
   full titles are their tooltips and accessible names (default; operator may
   revise)."
-- **RSB-16.** **Requires:** inline AREQ edit saves on Enter, Shift+Enter inserts
-  a line break, as built. **Spec:** RS-AREQ11 — contradicts: "saved on blur or
+- **RSB-16.** **Requires:** inline requirement edit saves on Enter, Shift+Enter inserts
+  a line break, as built. **Spec:** RS-REQ11 — contradicts: "saved on blur or
   Ctrl/⌘+Enter". **Proposed:** "saved on blur or Enter (Shift+Enter inserts a
   line break), Escape reverts", or change the code (operator decides).
-- **RSB-17.** **Requires:** AREQ actions show a busy label and an in-card error;
-  Reject's reason resolved. **Spec:** RS-AREQ11 is silent on busy/error; it says
+- **RSB-17.** **Requires:** requirement actions show a busy label and an in-card error;
+  Reject's reason resolved. **Spec:** RS-REQ11 is silent on busy/error; it says
   Reject "takes an optional reason" but the card's Reject is one click.
   **Proposed:** "While an action runs its buttons are disabled and the clicked
   one names the action in progress; a failure is one line inside the card." Add
   a reason popover (one-line input, Reject / Cancel), or amend to "Reject is one
   click; a reason can be sent as a Comment".
-- **RSB-19.** **Requires:** agent-added AREQs (FM-AREQ50) carry an `agent-added`
-  badge. **Spec:** RS-AREQ9 says "with their own badge" without naming it.
+- **RSB-19.** **Requires:** agent-added requirements (FM-REQ50) carry an `agent-added`
+  badge. **Spec:** RS-REQ9 says "with their own badge" without naming it.
   **Proposed:** "…follow them, each with an `agent-added` badge."
 - **RSB-50, RSB-51.** **Requires:** a skeleton while loading and a failed
   refresh that keeps the data with Retry. **Spec:** no loading/error states
-  (TDP-AREQ12 covers only the sessions sidebar). **Proposed (new RS-AREQ):**
+  (TDP-REQ12 covers only the sessions sidebar). **Proposed (new RS-REQ):**
   "The changes sidebar never silently empties: a failed read keeps the last good
   data and shows a one-line notice with Retry; before the first read each tab
   shows a skeleton of its content."
@@ -654,39 +654,39 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
 
 - **TDP-4..TDP-8.** **Requires:** a visual form for page loading, stale, error
   and not-found states (skeletons at real geometry, no full-page spinner, no
-  layout jump). **Spec:** PLB-AREQ2/7 and TDP-AREQ1/12 state behaviour only;
-  PLB-AREQ7 lists the visible Retry as outstanding. **Proposed (PLB-AREQ2):**
+  layout jump). **Spec:** PLB-REQ2/7 and TDP-REQ1/12 state behaviour only;
+  PLB-REQ7 lists the visible Retry as outstanding. **Proposed (PLB-REQ2):**
   "Each stage shows a skeleton at its final geometry until its data arrives; no
   column changes width when data arrives."
 
 ## [WebUI-Terminal-Size.md](../../WebUI-Terminal-Size.md)
 
 - **VIEW-3.** **Requires:** the pane says when the session's grid and the
-  viewer's differ. **Spec:** TSIZE-AREQ1 describes the drawing, not telling the
+  viewer's differ. **Spec:** TSIZE-REQ1 describes the drawing, not telling the
   viewer. **Proposed:** "When the shared grid differs from the viewer's own, the
   pane says so (`Session 120 × 40, this view 61 × 38`) on hover or briefly after
   a change."
 - **VIEW-4, VIEW-58.** **Requires:** a themed terminal background and
   light-theme look (`TerminalPanel.tsx` hard-codes `#0b0f14`). **Spec:** silent
-  here and in TDP-AREQ23. **Proposed:** "The terminal panel's colours come from
+  here and in TDP-REQ23. **Proposed:** "The terminal panel's colours come from
   theme tokens: its background is the page background (or `--surface-inset`) and
   its ANSI palette is defined per theme."
 - **VIEW-5, VIEW-6.** **Requires:** ANSI palette contrast per theme and a
-  non-blinking visible cursor. **Spec:** TSIZE-AREQ8 requires no blink; the 16
+  non-blinking visible cursor. **Spec:** TSIZE-REQ8 requires no blink; the 16
   colours' contrast is specified nowhere. **Proposed:** add a contrast target
   for the palette.
 
 ## [LLM-Traffic-Visualizer.md](../../LLM-Traffic-Visualizer.md)
 
 - **VIEW-46.** **Requires:** LLM's default stacked split (≥ 12 list rows and
-  ≥ 300 px of detail at 1280) and a persisted splitter. **Spec:** LTV-AREQ1 is
+  ≥ 300 px of detail at 1280) and a persisted splitter. **Spec:** LTV-REQ1 is
   silent. **Proposed:** add both.
 - **VIEW-47.** **Requires:** the filter box aligned with the sidebars' filter
-  boxes. **Spec:** LTV-AREQ3 asks for the same language, not geometry.
+  boxes. **Spec:** LTV-REQ3 asks for the same language, not geometry.
   **Proposed:** "…and the same box: height, radius and top edge as the sidebars'
   filter boxes."
 - **VIEW-22.** **Requires (optional):** the model column may carry the model
-  mark. **Spec:** LTV-AREQ2 says "model, short name". **Proposed:** no change
+  mark. **Spec:** LTV-REQ2 says "model, short name". **Proposed:** no change
   required.
 
 ## [Inbox-Prioritization.md](../../Inbox-Prioritization.md)
@@ -697,7 +697,7 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
   colour and by glyph (filled vs outline bell); both meet 3:1 in both themes."
 - **STAT-14, STAT-15.** **Requires:** the waiting-items list geometry (upward,
   448 px, ≤ the room above, rows ≥ 44 px, row content). **Spec:** § Navigation
-  and TDP-AREQ21 say only "lists the waiting items in a dropdown". **Proposed:**
+  and TDP-REQ21 say only "lists the waiting items in a dropdown". **Proposed:**
   add a "The bell's list" paragraph.
 - **STAT-22.** **Requires:** one placement for the explanation strip. **Spec:**
   "under the header", while the implementation has an inline status-bar variant.
@@ -719,7 +719,7 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
   rename the § Products row "WebUI Dashboard" to "WebUI".
 - **PORT-100, TOP-8, TOP-11.** **Requires:** headings, nav, menu entries
   (hamburger, workspace switcher) and buttons in the UI sans; mono only for
-  code-like values. **Spec:** § Typography and TDP-AREQ8 are silent.
+  code-like values. **Spec:** § Typography and TDP-REQ8 are silent.
   **Proposed:** "JetBrains Mono is for code, identifiers, keys, commands and
   numbers in dense tables; headings, labels, nav items, menu entries and buttons
   are Manrope."
@@ -752,7 +752,7 @@ Grotesk'`. **Proposed:** "Headline font: none in the app (Space Grotesk is for
 - **WUI-HF-5, POP-2, SET-10..SET-24 (boundary).** **Requires:** control and
   popup boundaries ≥ 3:1 (popups: border ≥ 3:1, or fill ≥ 1.4:1 plus shadow);
   section dividers exempt. **Spec:** § Borders has no contrast rule
-  (`--border-interactive` 1.20:1 dark, 1.47:1 light); WebUI-PRD.md WUI-AREQ2
+  (`--border-interactive` 1.20:1 dark, 1.47:1 light); WebUI-PRD.md WUI-REQ2
   asks only for "more contrast than the section borders" (met at 1.87:1).
   **Proposed:** "`--border-interactive`, `--border-input` and `--border-popup`
   reach 3:1 against the surface outside them (WCAG 1.4.11), or a popup's fill
@@ -769,7 +769,7 @@ Grotesk'`. **Proposed:** "Headline font: none in the app (Space Grotesk is for
   add "### Tables", "### Tabs", "### Badges", "### Empty states", "### Banners"
   with the numbers of settings.md §2.1–§2.3.
 - **POP-3, POP-4, POP-5, POP-7.** **Requires:** one radius, z-index, padding and
-  width scale for popups and modals. **Spec:** § Cards & Surfaces and WUI-AREQ2
+  width scale for popups and modals. **Spec:** § Cards & Surfaces and WUI-REQ2
   are silent. **Proposed:** a "Popups and modals" subsection: radius 8/12, z
   50/60/70/80, menu padding 4 px with 6 × 12 rows, widths 160/256/320/448/640,
   modals sm/md/lg/xl 448/672/896/1024.
@@ -913,57 +913,57 @@ Grotesk'`. **Proposed:** "Headline font: none in the app (Space Grotesk is for
 - **WSI-13.** **Requires:** the page's count agrees with the switcher's for the
   same `revision`, and a `truncated` listing says so (`first 500 of 1002`, a
   notice to narrow the filter). **Spec:** the list answers carry `truncated`
-  (REST-Service/API.md → Workspaces), but WSIX-AREQ4 is silent on how the page
+  (REST-Service/API.md → Workspaces), but WSIX-REQ4 is silent on how the page
   shows it and on its count. **Proposed:** "The page shows how many items the
   filter admits of how many were listed; when the listing is truncated it says
   so and how many the index holds (from the summary), and asks to narrow the
   filter."
 - **WSI-12, WSI-35, WSI-42..WSI-45.** **Requires:** the page's own loading,
   no-match, nothing-listed, not-hosted and item-error states (no `0 of 0`, the
-  workspace named by its name, Reset filter, Retry). **Spec:** WSIX-AREQ2
-  covers the selector's unknown counts only; WSIX-AREQ4 has no page states.
+  workspace named by its name, Reset filter, Retry). **Spec:** WSIX-REQ2
+  covers the selector's unknown counts only; WSIX-REQ4 has no page states.
   **Proposed:** "While a listing loads the page shows card skeletons and no
   count; a workspace the server does not host shows one notice naming it, with
   the filter and sort disabled; a filter that admits nothing offers Reset; an
   item that cannot be read says so with Retry."
 - **WSI-26.** **Requires:** one tone per status, with `proposed`, `approved`
   and `planned` distinguishable and `open` not in the error tone. **Spec:**
-  WSIX-AREQ5/WSIX-AREQ6 define the statuses, not their presentation.
+  WSIX-REQ5/WSIX-REQ6 define the statuses, not their presentation.
   **Proposed:** a tone table: `proposed` warning, `approved` neutral-info,
   `planned` active, `implemented` success, terminal stages neutral; `filed`
   neutral, `provisional` warning, `open` info, `in_progress` active,
   `nonconforming` warning outline.
 - **WSI-46.** **Requires:** `legacyMarkdown` and `uncarded` shown as one line at
-  the end of their tab. **Spec:** WSIX-AREQ5/WSIX-AREQ6 report them "so the
+  the end of their tab. **Spec:** WSIX-REQ5/WSIX-REQ6 report them "so the
   gap is visible instead of silent" but name no surface that shows them.
   **Proposed:** "The issues tab ends with the number of legacy Markdown issue
-  files not listed, the AREQs tab with the number of AREQ headings not at the
+  files not listed, the requirements tab with the number of requirement headings not at the
   card level, when either is non-zero."
 - **WSI-17 (contradiction).** **Requires:** a `nonconforming` card shows its
-  `:status:` text. **Spec:** WSIX-AREQ5 lists such a file "with its full
-  `:status:` text", but WSIX-AREQ4's card carries only status, title, `:area:`
+  `:status:` text. **Spec:** WSIX-REQ5 lists such a file "with its full
+  `:status:` text", but WSIX-REQ4's card carries only status, title, `:area:`
   and `:recorded:`. **Proposed:** add "and, for a nonconforming issue, its
-  `:status:` text" to WSIX-AREQ4's card.
-- **WSI-34.** **Requires:** the AREQ's spec section collapsed by default so the
-  card's text is not read twice. **Spec:** WSIX-AREQ4 lists the section among
+  `:status:` text" to WSIX-REQ4's card.
+- **WSI-34.** **Requires:** the requirement's spec section collapsed by default so the
+  card's text is not read twice. **Spec:** WSIX-REQ4 lists the section among
   the contents without saying how. **Proposed:** "The spec section the card sits
   in is a disclosure, closed at first."
 - **WSI-49, WSI-50.** **Requires:** the counters in aligned columns across
-  rows, and their meaning readable without hovering (a quiet `Issues` / `AREQs`
-  caption, or glyphs a first-time reader names). **Spec:** WSIX-AREQ1 gives a
+  rows, and their meaning readable without hovering (a quiet `Issues` / requirements
+  caption, or glyphs a first-time reader names). **Spec:** WSIX-REQ1 gives a
   glyph, an accessible name and a tooltip only. **Proposed:** "The counters of
   all rows align in two columns, which the popup names once."
 - **WSI-7.** **Requires:** the centre toolbar in two rows whose filter box
-  aligns with the left sidebar's filter box. **Spec:** RS-AREQ19 and
-  WHOME-AREQ9 align the two sidebars' boxes; WSIX-AREQ4 does not place the
+  aligns with the left sidebar's filter box. **Spec:** RS-REQ19 and
+  WHOME-REQ9 align the two sidebars' boxes; WSIX-REQ4 does not place the
   centre's. **Proposed:** "The centre's tabs and filter box sit in the rows of
   the sidebars' header blocks, the filter boxes on one line."
 - **WSI-4 (contradiction).** **Requires:** the global search is the task page's
-  control. **Spec:** WSIX-AREQ4 says it completes the Manager conversations and
+  control. **Spec:** WSIX-REQ4 says it completes the Manager conversations and
   the sessions here (as on the home page), while the shared control's
   placeholder reads "Search specs, tasks, sessions…" on every page.
   **Proposed:** decide whether the placeholder names what the page's search
-  completes or the shared control's full scope, and state it in TDP-AREQ20.
+  completes or the shared control's full scope, and state it in TDP-REQ20.
 
 ## No spec owns this
 
@@ -976,7 +976,7 @@ Grotesk'`. **Proposed:** "Headline font: none in the app (Space Grotesk is for
   title."
 - **HOME-29.** **Requires:** placeholder copy for the no-changes sidebar (today
   it names an internal track). **Spec:** none. **Proposed:** owner to choose
-  (WHOME-AREQ3 or RS-AREQ19).
+  (WHOME-REQ3 or RS-REQ19).
 - **SET-56.** **Requires:** the Extras settings spec the code cites
   (`specs/Extras.md`, EX5/D9/EX16), which does not exist. **Spec:** missing
   file. **Proposed:** create `specs/Extras.md` or point the code at
@@ -992,13 +992,13 @@ The briefs also found gaps the specs already cover; they are for implementers,
 not for the spec update.
 
 - **FEED-15.** Model attribution differs per event in `claude_code_all_events`
-  ("Fable 5.1" messages, "Sonnet 4.5" tool cards and chip); TDP-AREQ24 is clear.
+  ("Fable 5.1" messages, "Sonnet 4.5" tool cards and chip); TDP-REQ24 is clear.
 - **VIEW-27.** Recorded fixtures lack the parsed
   `conversation`/`responseContent` (LLM-Traffic-Visualizer.md § Server support);
   the Turn tab shows "The request has no parsable body" on
   `pages-taskdetails--recorded-codex-raw-llm` and
   `components-llmtraffic-rawllmview--wide-1100`.
-- **LSB-35.** The sidebar pie opens TaskProgressViewer unanchored; TDP-AREQ19
+- **LSB-35.** The sidebar pie opens TaskProgressViewer unanchored; TDP-REQ19
   says anchored.
 - **AUTH-40, AUTH-52.** The invite page ignores organization, inviter and role;
   email verification errors lack "Resend" (Platform-Commercial §1.4–1.5).
@@ -1007,16 +1007,16 @@ not for the spec update.
   built.
 - **ARENA-9.** Battle History is specified but not built.
 - **WSI-16.** Cards print org inline markup raw (`=crates/…=`) in the `:area:`
-  line; WSIX-AREQ4 says the card shows `:area:`.
+  line; WSIX-REQ4 says the card shows `:area:`.
 - **WSI-28, WSI-29.** A deep-linked item (`?item=`) is not scrolled into view
   (`pages-workspace-index--areqs`), and the listbox's keyboard focus has no
-  visible ring; WSIX-AREQ4 specifies the URL selection and the keyboard.
+  visible ring; WSIX-REQ4 specifies the URL selection and the keyboard.
 - **WSI-13 (fixtures).** The generated summary (809 live of 1002 issues, 430
-  outstanding AREQs) disagrees with the 60-issue and 80-AREQ listing sample the
+  outstanding requirements) disagrees with the 60-issue and 80-AREQ listing sample the
   page stories show, which is not marked `truncated`.
 - **WSI-47.** `pages-workspace-index--not-hosted` shows `agent-harbor` in the
   crumb for `ws-client-projects`, and the raw error string.
-- **RS-AREQ15..RS-AREQ17.** Summary ⇄ Diff toggle, origin badge, staged
+- **RS-REQ15..RS-REQ17.** Summary ⇄ Diff toggle, origin badge, staged
   `require-approval` cards and the milestone selector are not built, so no story
   shows them; note for the spec's status lines.
 

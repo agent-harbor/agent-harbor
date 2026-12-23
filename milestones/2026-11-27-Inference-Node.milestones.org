@@ -12,7 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Agent Harbor ships an inference node, and a first deployment's GPU executors run it in place of their hand-run LLM service and voice containers, with no consumer reconfigured.
-  :related_specs: [[file:../specs/Inference-Node.md][Inference-Node.md]] (IN-AREQs), [[file:../specs/Voice-Backend-System.md][Voice-Backend-System.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]]; platform specs/AgentHarborOS.milestones.org M8 (proposed)
+  :related_specs: [[file:../specs/Inference-Node.md][Inference-Node.md]] (IN-REQs), [[file:../specs/Voice-Backend-System.md][Voice-Backend-System.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]]; platform specs/AgentHarborOS.milestones.org M8 (proposed)
   :END:
 
   The specs define the behaviour; this file only plans the work.
@@ -25,16 +25,16 @@
       we need to build one for the documented purposes of AgentHarborOS. I
       think our inference stack on the GPU servers is the starting point."
    2. Q1: "(b), but what discovery would discover can also be pre-configured
-      in configuration" (IN-AREQ4, IN-AREQ5).
+      in configuration" (IN-REQ4, IN-REQ5).
    3. Q2: "Composition, but we may also have features for managing model
-      downloads and the like" (IN-AREQ1, IN-AREQ3).
+      downloads and the like" (IN-REQ1, IN-REQ3).
    4. Q3: "Privacy-preserving inference is part of my vision for
       AgentHarborOS. This should be added to the specs and it needs to be
       tracked somewhere in the implementation milestones" (platform, M8,
       proposed; IN10 here).
    5. Q4: the images are built from the recipes that build AgentHarborOS;
       one image versus several is decided from the measured overlap,
-      together with BPP (IN-AREQ10, IN3).
+      together with BPP (IN-REQ10, IN3).
    6. Question 2 (2026-11-27): Q5-Q8 (a) and Q10 (a) accepted; the spec text
       approved as written. IN7 still needs a fallback LLM for =:8080=, or
       the operator's OK for the minute: ask then.
@@ -97,8 +97,8 @@
 
 *** Deliverables
     - [ ] =crates/ah-inference-node=: supervisor, =/v1/node=, =/health=,
-          =/v1/node/load=, key check, GPU plan (IN-AREQ1, 4, 6, 7, 9).
-    - [ ] Model manager and catalog (IN-AREQ2, IN-AREQ3).
+          =/v1/node/load=, key check, GPU plan (IN-REQ1, 4, 6, 7, 9).
+    - [ ] Model manager and catalog (IN-REQ2, IN-REQ3).
     - [ ] =services/voice-talker= moved from =PoC/voice-mode/talker= with history,
           in one commit, in the window VUC names (agreed 2026-11-27, question 4
           (a)): after =vuc-chunk= and then =vuc-integ= land, and infra#2492 is
@@ -113,11 +113,11 @@
           =python3 PoC/voice-mode/talker/integ/check_integ_results.py PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.json=,
           and =PoC/voice-mode/talker/integ/tests=.
           Until then nothing edits the talker's sources.
-    - [x] NixOS module with per-engine CPU weight and nice (IN-AREQ8):
+    - [x] NixOS module with per-engine CPU weight and nice (IN-REQ8):
           =nix/nixos-modules/ah-inference-node.nix=, verified by
           =checks.x86_64-linux.ah-inference-node-test= (2026-11-29: both
           engines' cgroup cpu.weight and nice as configured).
-    - [x] The key on every engine port (IN-AREQ9), as Inference-Node.md
+    - [x] The key on every engine port (IN-REQ9), as Inference-Node.md
           § Configuration "Every engine sits behind the node's key check"
           specifies (=src/front.rs=). Found by IN3's smoke
           run on 2026-11-29: the =cpu= image's port 8080 answered without the
@@ -141,7 +141,7 @@
 *** Deliverables
     - [x] The =openai-audio-http= and =realtime-ws= backends of
           Voice-Backend-System.md § Self-Hosted Server Backends, with the
-          discovery of IN-AREQ5: e3441f645c (discovery on first use, the
+          discovery of IN-REQ5: e3441f645c (discovery on first use, the
           disagreement warning, the configurable manifest fields),
           f76396c0a2 (the dialogue traits and =realtime-ws=), 3c73a8f6fe (the
           control URL), 3d3b895fc4 (streamed WAV answers); all on =agents=.
@@ -167,7 +167,7 @@
 
 *** Deliverables
     - [ ] The =inference-node= image variants of Inference-Node.md § Packaging
-          and build (IN-AREQ10), through BPP's =mkServerImage=.
+          and build (IN-REQ10), through BPP's =mkServerImage=.
     - [X] The NVIDIA licence check for =llm= (Attachment A per file, the stand-alone
           question, notices and SBOM), approved by the operator on 2026-11-29 (Q18 (a));
           the closure test is =inference-node-image-llm-closure-check=.
@@ -221,7 +221,7 @@
           container, revert the PR.
 
 *** Verification
-    - The talker's =/health= (=sources=, =settings=, IN-AREQ6) matches the pre-cut-over
+    - The talker's =/health= (=sources=, =settings=, IN-REQ6) matches the pre-cut-over
       values; one VUC latency bench run (first audio, stalls) is within its
       recorded baseline.
 
@@ -253,7 +253,7 @@
 
 *** Deliverables
     The operator chose on 2026-11-30 (Q43, question 17, option (a)): the
-    clients send the key first, then the cut-over, so IN-AREQ9 holds on :8080
+    clients send the key first, then the cut-over, so IN-REQ9 holds on :8080
     too.
     - [ ] The node's key (Inference-Node.md § Configuration), an agenix
           secret on the LLM executor and dev-credentials copies on the client
@@ -300,13 +300,13 @@
    :END:
 
 *** Deliverables
-    - [ ] IN-AREQ11: enrollment under Executor-Enrollment's device identity;
+    - [ ] IN-REQ11: enrollment under Executor-Enrollment's device identity;
           the hub lists the node's capabilities; clients may resolve the node
           through the hub.
 
 *** Verification
     - A hub integration test: a node enrolls and its capabilities appear in
-      the hub's device listing (IN-AREQ11's "Observed by").
+      the hub's device listing (IN-REQ11's "Observed by").
 
 ** IN10: The node's engines and catalog are the AgentHarborOS inference workload
    :PROPERTIES:
@@ -335,7 +335,7 @@
    :END:
 
 *** Deliverables
-    - [ ] vLLM and SGLang as =llm= engines, as IN-AREQ12 "Engines"
+    - [ ] vLLM and SGLang as =llm= engines, as IN-REQ12 "Engines"
           specifies, with the default LLM's 4-bit build pinned in the catalog.
     - [X] The licence check for vLLM's and SGLang's CUDA kernels, brought to
           the operator as for Q24, before any image with them is pushed
@@ -345,17 +345,17 @@
           as Inference-Node.md § Packaging and build specifies (Q36 (b)); a
           closure test proving the image holds none of it, and a refusal test
           without the licence-acceptance flag.
-    - [ ] The llama.cpp patch series of IN-AREQ12 as prepared bundles under
+    - [ ] The llama.cpp patch series of IN-REQ12 as prepared bundles under
           =upstream-patches/llama.cpp-*/=, carried in the node's build.
     - [ ] A measurement window on the LLM executor, under its GPU lock: all
-          three engines against IN-AREQ12's benchmark; each GPU class's
+          three engines against IN-REQ12's benchmark; each GPU class's
           default recorded in Inference-Node.md with its numbers and hardware
           class (GPU model, RAM).
-    - [ ] IN-AREQ12's tiered offload, tenant namespaces, private-inference
+    - [ ] IN-REQ12's tiered offload, tenant namespaces, private-inference
           mode, explicit cache handles and cached-token usage.
 
 *** Verification
-    - IN-AREQ12's benchmark: a fan-out of forks from one prefix, an
+    - IN-REQ12's benchmark: a fan-out of forks from one prefix, an
       evict-and-reload cycle through RAM and disk against the recompute
       baseline, and the isolation test (a second tenant sees zero cached
       tokens and no time-to-first-token gap).
@@ -377,10 +377,10 @@
 
 *** Deliverables
     - [ ] The classifier model of Inference-Node.md § Purposes in the
-          catalog, pinned by revision and sha256 (IN-AREQ2).
+          catalog, pinned by revision and sha256 (IN-REQ2).
     - [ ] Infra PR: the module on the LLM executor with one =llm= engine
           serving it on the GPU with room, its GPU budget allowing the
-          hand-run LLM's use of that GPU (IN-AREQ7), and the node's key.
+          hand-run LLM's use of that GPU (IN-REQ7), and the node's key.
     - [ ] Voice-apps gets the URL, model name and key path.
 
 *** Verification
@@ -401,7 +401,7 @@
 *** Deliverables
     - [ ] =llm-api-proxy= reads a node backend's =/v1/node= as
           Inference-Node.md § External inference stacks describes, with the
-          discovery rules of IN-AREQ5.
+          discovery rules of IN-REQ5.
 
 *** Verification
     - A proxy test against a node with a manifest and against a backend

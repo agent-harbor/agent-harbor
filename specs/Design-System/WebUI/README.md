@@ -17,29 +17,29 @@ changed since the last round. It answers in 200–300 words with a 1–10 rating
 
 ## The briefs
 
-| Brief                                        | Surface                                                                                   |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| [top-bar.md](top-bar.md)                     | (a) the shared top bar, timeline strip and its popups                                     |
-| [left-sidebar.md](left-sidebar.md)           | (b) the tree sidebar: conversations, Active Branches, History, card-grid reflow           |
-| [right-sidebar.md](right-sidebar.md)         | (c) the changes sidebar: five tabs, filters, AREQ cards, diff viewer, range comments      |
-| [activity-feed.md](activity-feed.md)         | (d) the central feed: authors, model marks, row kinds, tool runs, diffs, verbosity        |
-| [activity-feed-gui.md](activity-feed-gui.md) | the activity feed (GUI): its rows, GUI styles, titles, times, avatars, cards              |
-| [instruction-card.md](instruction-card.md)   | (e) the instruction card: view switch, indicator group and popups, composer               |
-| [center-views.md](center-views.md)           | the TUI view and the LLM view (LLM traffic) in the central column                         |
-| [status-bar.md](status-bar.md)               | (f) the single-row status bar and the inbox                                               |
-| [feedback.md](feedback.md)                   | (g) feedback rows, forms (rich HTML), the lightbox, the Questions page                    |
-| [home.md](home.md)                           | (h) the home page, the Manager conversation, the new-conversation page                    |
-| [task-details.md](task-details.md)           | the Task Details page as a whole (the 44 `Pages/TaskDetails` states)                      |
-| [dashboard.md](dashboard.md)                 | (i) the dashboard page and the maximized sidebar's card grid                              |
-| [modals-and-popups.md](modals-and-popups.md) | (j) Advanced Launch and the other modals; the cross-surface popups-and-overlays group     |
-| [workspace-index.md](workspace-index.md)     | the workspace issues/AREQs browse page and the workspace switcher's index counters        |
-| [inbox-page.md](inbox-page.md)               | the inbox page (`/inbox`): every waiting item as a card, the bell list's Show all         |
-| [settings.md](settings.md)                   | Settings, the account-limits dashboard, extras/editors, channel settings                  |
-| [auth.md](auth.md)                           | sign-in, device verification, invite accept, verify email, forbidden                      |
-| [arena-leaderboard.md](arena-leaderboard.md) | Arena mode and the Leaderboard                                                            |
-| [portal-and-admin.md](portal-and-admin.md)   | Portal (API keys, credentials, browser profiles, configuration), admin fleet, marketplace |
-| [benchmarks.md](benchmarks.md)               | the competitor benchmark index (images live outside git)                                  |
-| [spec-audit.md](spec-audit.md)               | requirements the briefs state that the specs do not                                       |
+| Brief                                        | Surface                                                                                     |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| [top-bar.md](top-bar.md)                     | (a) the shared top bar, timeline strip and its popups                                       |
+| [left-sidebar.md](left-sidebar.md)           | (b) the tree sidebar: conversations, Active Branches, History, card-grid reflow             |
+| [right-sidebar.md](right-sidebar.md)         | (c) the changes sidebar: five tabs, filters, requirement cards, diff viewer, range comments |
+| [activity-feed.md](activity-feed.md)         | (d) the central feed: authors, model marks, row kinds, tool runs, diffs, verbosity          |
+| [activity-feed-gui.md](activity-feed-gui.md) | the activity feed (GUI): its rows, GUI styles, titles, times, avatars, cards                |
+| [instruction-card.md](instruction-card.md)   | (e) the instruction card: view switch, indicator group and popups, composer                 |
+| [center-views.md](center-views.md)           | the TUI view and the LLM view (LLM traffic) in the central column                           |
+| [status-bar.md](status-bar.md)               | (f) the single-row status bar and the inbox                                                 |
+| [feedback.md](feedback.md)                   | (g) feedback rows, forms (rich HTML), the lightbox, the Questions page                      |
+| [home.md](home.md)                           | (h) the home page, the Manager conversation, the new-conversation page                      |
+| [task-details.md](task-details.md)           | the Task Details page as a whole (the 44 `Pages/TaskDetails` states)                        |
+| [dashboard.md](dashboard.md)                 | (i) the dashboard page and the maximized sidebar's card grid                                |
+| [modals-and-popups.md](modals-and-popups.md) | (j) Advanced Launch and the other modals; the cross-surface popups-and-overlays group       |
+| [workspace-index.md](workspace-index.md)     | the workspace issues/AREQs browse page and the workspace switcher's index counters          |
+| [inbox-page.md](inbox-page.md)               | the inbox page (`/inbox`): every waiting item as a card, the bell list's Show all           |
+| [settings.md](settings.md)                   | Settings, the account-limits dashboard, extras/editors, channel settings                    |
+| [auth.md](auth.md)                           | sign-in, device verification, invite accept, verify email, forbidden                        |
+| [arena-leaderboard.md](arena-leaderboard.md) | Arena mode and the Leaderboard                                                              |
+| [portal-and-admin.md](portal-and-admin.md)   | Portal (API keys, credentials, browser profiles, configuration), admin fleet, marketplace   |
+| [benchmarks.md](benchmarks.md)               | the competitor benchmark index (images live outside git)                                    |
+| [spec-audit.md](spec-audit.md)               | requirements the briefs state that the specs do not                                         |
 
 ## The format every brief follows
 
@@ -52,7 +52,7 @@ fail from a screenshot (or, for behaviour, from a play-function capture).
    must make fast.
 2. **Elements and states** — every element, per state (empty, loading, error,
    populated, long content, many items, narrow, disabled, selected, focused,
-   popup open), each with the spec section and AREQ ids it implements (link
+   popup open), each with the spec section and requirement ids it implements (link
    the spec anchors).
 3. **Layout and density** — behaviour at 900, 1280, 1600 and 1920 px; vertical
    economy budgets (px per row/event) where it matters; alignment with

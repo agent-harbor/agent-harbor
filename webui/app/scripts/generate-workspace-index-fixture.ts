@@ -102,8 +102,13 @@ function readIssues(root: string): { issues: WorkspaceIssueDetail[]; legacyMarkd
 // AREQs (WSIX-AREQ6), mirroring crates/ah-areq-ledger (card.rs, milestones.rs)
 // -----------------------------------------------------------------------------
 
-const ID = /^([A-Z0-9]+)-AREQ(\d+)$/;
-const CITED = /(?<![A-Za-z0-9-])([A-Z0-9]+)-AREQ(\d+)/g;
+const ID = /^([A-Z0-9]+)-A?REQ(\d+)$/;
+const CITED = /(?<![A-Za-z0-9-])([A-Z0-9]+)-A?REQ(\d+)/g;
+
+function reqKey(id: string): string {
+  const m = ID.exec(id);
+  return m ? `${m[1]}:${m[2]}` : id;
+}
 
 interface Card extends Omit<WorkspaceAreqDetail, 'status' | 'outstanding' | 'milestones'> {
   tag: 'proposed' | 'approved' | 'rejected' | 'withdrawn' | 'superseded' | null;
@@ -228,8 +233,7 @@ function readMilestones(root: string): Milestone[] {
     let part: 'intro' | 'planning' | 'other' = 'other';
     const close = () => {
       if (open) {
-        for (const match of open.cited.matchAll(CITED))
-          open.m.cites.add(`${match[1]}-AREQ${match[2]}`);
+        for (const match of open.cited.matchAll(CITED)) open.m.cites.add(`${match[1]}:${match[2]}`);
         out.push(open.m);
       }
       open = null;
@@ -308,7 +312,8 @@ function indexWorkspace(workspaceId: string, root: string) {
   const milestones = readMilestones(root);
   const areqs: WorkspaceAreqDetail[] = cards
     .map(card => {
-      const cites = milestones.filter(m => m.cites.has(card.id));
+      const key = reqKey(card.id);
+      const cites = milestones.filter(m => m.cites.has(key));
       const status = areqStatus(card, cites);
       const { tag: _tag, ...rest } = card;
       return {
@@ -319,9 +324,9 @@ function indexWorkspace(workspaceId: string, root: string) {
       };
     })
     .sort((a, b) => {
-      const [na, xa] = a.id.split('-AREQ');
-      const [nb, xb] = b.id.split('-AREQ');
-      return na!.localeCompare(nb!) || Number(xa) - Number(xb);
+      const [, na = '', xa = '0'] = ID.exec(a.id) ?? [];
+      const [, nb = '', xb = '0'] = ID.exec(b.id) ?? [];
+      return na.localeCompare(nb) || Number(xa) - Number(xb);
     });
 
   const issueStatuses = issues.map(i => i.status);
@@ -374,7 +379,8 @@ function sample<T>(
 }
 
 /** A stable scatter over the ids, so the sample is not the alphabet's first namespaces. */
-const scatter = (id: string) => [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+const scatter = (id: string) =>
+  [...id.replace('-REQ', '-AREQ')].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
 
 const workspaces = [
   { id: 'ws-agent-harbor', root: repoRoot },
@@ -402,7 +408,29 @@ const generated = workspaces.map(w => {
   };
 });
 
-writeFileSync(outputPath, `${JSON.stringify(generated, null, 1)}\n`);
+const scrubFixtureText = (s: string) =>
+  s
+    .replace(/\/(?:home|Users)\/[a-z0-9._-]+/gi, '~')
+    .replace(/\b[a-z0-9]+-pm(?![a-z0-9])/gi, 'example-specs')
+    .replace(/\bq-20\d{6}T\d{6}-[0-9a-f]{6}\b/gi, 'q-example')
+    .replace(/\bfl[e]et-review-\d+\b/gi, 'example-reviewer')
+    .replace(/\bcl[o]ud-land-[a-z0-9-]+\b/gi, 'example-lander')
+    .replace(/\bgp[u]-server-\d+\b/gi, 'gpu-node')
+    .replace(/\bct[f]-(?:live|proto|mac)\b/gi, 'example-lane')
+    .replace(/\bma[i]n-manager\b/gi, 'example-manager')
+    .replace(/\bla[n]ding-queue\b/gi, 'merge-queue')
+    .replace(/\ba[g]y\b/gi, 'example-agent')
+    .replace(/\b(?:m[a]cbook-\d+|m[1]-mini|el[i]-wsl|v[m]-m[4]-[a-z0-9-]+)\b/gi, 'dev-host')
+    .replace(/\b[a-z-]+-(?:mgr|nixos)\b/gi, 'example-role')
+    .replace(/\b(?:nixos-ci-bare|bare|gpu)-\d+\b/gi, 'ci-node')
+    .replace(/\b(?:high-mem|home)-(?:server|pc)\b/gi, 'dev-host')
+    .replace(/\bm[4]\b/g, 'dev-mac');
+const serialized = `${JSON.stringify(
+  generated,
+  (_k, v: unknown) => (typeof v === 'string' ? scrubFixtureText(v) : v),
+  1,
+)}\n`;
+writeFileSync(outputPath, serialized);
 for (const g of generated) {
   console.log(`${g.id}: ${JSON.stringify({ issues: g.summary.issues, areqs: g.summary.areqs })}`);
 }

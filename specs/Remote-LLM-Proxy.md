@@ -26,10 +26,10 @@
 > incomplete: [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) lists, per agent and launch path, what
 > the proxy serves, and the gaps against the requirement that credential
 > management, account selection and rollover work for every agent `ah`
-> launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
-> requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
-> their verification on a Mac; ⚠ RLP-AREQ6 is implemented except for provider
-> restrictions on Goose and Qwen Code accounts; 🚧 RLP-AREQ5 is
+> launches ([RLP-REQ1](#rlp-req1-every-agent-ah-launches-is-covered)). 🚧 The
+> requirements RLP-REQ2 to RLP-REQ4 of 2026-10-23 are implemented and await
+> their verification on a Mac; ⚠ RLP-REQ6 is implemented except for provider
+> restrictions on Goose and Qwen Code accounts; 🚧 RLP-REQ5 is
 > implemented for host-network devcontainers and local QEMU VMs through a
 > per-session guest relay on the host (decisions Q63-Q66), verified in a real
 > container and a real QEMU/KVM guest. ✓ Four gaps found deploying the proxy to a fleet are closed
@@ -52,11 +52,11 @@
 > Goose's Gemini and Copilot providers stay open). ☐ Approved 2026-10-26, not
 > yet implemented: the vault becomes the one registry of every account, held
 > logins included, so every enrolled device lists and manages them
-> ([Vault-Account-Registry.md](Vault-Account-Registry.md), VAR-AREQ1,
+> ([Vault-Account-Registry.md](Vault-Account-Registry.md), VAR-REQ1,
 > decisions Q67-Q79). ☐ Revision approved 2026-10-27, being implemented: each account
 > is listed with the credentials minted in it, so several devices, the proxy
 > host among them, use one account at once with a credential each
-> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-AREQ2,
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-REQ2,
 > decisions Q81-Q92). ✓ Both `serve-remote` and `proxy` expose their inner
 > state (`/status`) and Prometheus metrics (`/metrics`) on an admin surface
 > whose authentication is disjoint from every session credential, disabled
@@ -106,12 +106,12 @@ wait-out across all of a user's devices.
 - Serving untrusted tenants. A remote proxy serves one user's (or one team's)
   devices. Hosted multi-tenant proxying is out of scope.
 
-## Authoritative Requirements
+## Requirements
 
 Decisions of the operator, 2026-10-23. They change only by the operator's
-decision ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+decision ([Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 
-### RLP-AREQ1: Every agent `ah` launches is covered
+### RLP-REQ1: Every agent `ah` launches is covered
 
 ✗ Not met; the open gaps are G3-G11 and G13 of
 [Remote-LLM-Proxy-Coverage.md § Gaps](Remote-LLM-Proxy-Coverage.md#gaps)
@@ -133,7 +133,7 @@ on. An agent that is served only through `llm-proxy.direct-agents` or
   is served, with selection and rollover, by launch tests that set neither
   key.
 
-### RLP-AREQ2: On macOS, installing Agent Harbor makes the proxy CA trusted
+### RLP-REQ2: On macOS, installing Agent Harbor makes the proxy CA trusted
 
 🚧 Implemented; the macOS tests and the installer hook await a run on a Mac,
 and the DMG drag-install and Nix paths have no installer step yet. Design:
@@ -142,7 +142,7 @@ and the DMG drag-install and Nix paths have no installer step yet. Design:
 On macOS, once Agent Harbor is installed, the agents `ah` launches trust the
 local proxy's CA, and on an enrolled device the remote proxy's CA, including
 agents that verify only against the system's trust settings. Installation
-establishes this trust (the repair command of RLP-AREQ4 restores it); a
+establishes this trust (the repair command of RLP-REQ4 restores it); a
 launch never modifies the trust settings.
 
 - _Rationale:_ Go-based agents ignore per-process trust on macOS (Q11), so
@@ -153,7 +153,7 @@ launch never modifies the trust settings.
   proxy and through an enrolled remote proxy; the trust settings are
   identical before and after a launch.
 
-### RLP-AREQ3: No other application can obtain a proxy CA private key
+### RLP-REQ3: No other application can obtain a proxy CA private key
 
 🚧 Implemented; the macOS Keychain tests await a run on a Mac. Design:
 [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody).
@@ -179,13 +179,13 @@ public names.
   after installation or repair; every proxy CA carries a critical
   name-constraints extension.
 - _Known limit:_ the Linux Secret Service does not bind an item to an
-  application, so on Linux the outcome holds only as far as KC-AREQ1 does
+  application, so on Linux the outcome holds only as far as KC-REQ1 does
   ([Sensitive-Store-Key-Custody.md § Local custody](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding)).
   Where no Secret Service exists (typically a headless proxy host), or the
   build does not link it, the OS-store-first policy falls back to an
   owner-only key file (`ca-key.pem`, `0600`) that any process of the same
   user can read; there the outcome does not hold, and `ah health` reports
-  the file with the cause (RLP-AREQ4). The Nix packages for Linux link the
+  the file with the cause (RLP-REQ4). The Nix packages for Linux link the
   Secret Service (Q52). A headless Linux proxy host meets this requirement
   with an encrypted systemd credential of a `serve-remote` unit running
   under a user of its own (Q62,
@@ -194,13 +194,13 @@ public names.
   service still starts unattended after a reboot; the boundary is that user
   id, not the binary.
 
-### RLP-AREQ4: A privileged repair command, named by `ah health`
+### RLP-REQ4: A privileged repair command, named by `ah health`
 
 🚧 Implemented; the privileged macOS steps await a run on a Mac. Interface:
 [CLI/repo.md § ah health fix-proxy-trust](CLI/repo.md#ah-health-fix-proxy-trust).
 
 A privileged repair command under `ah health` installs or repairs
-RLP-AREQ2 and RLP-AREQ3 on the device it runs on, including moving a CA key
+RLP-REQ2 and RLP-REQ3 on the device it runs on, including moving a CA key
 stored in a file into the OS secret store and deleting the file copy after
 the operator confirms. It explains each change before making it, and obtains
 the administrator authorization a trust change needs through the OS's own
@@ -210,12 +210,12 @@ without root, decision Q107). Plain
 
 - _Rationale:_ trust and custody can break after installation (a CA
   rotation, a device enrolled later, an older installation that stored the
-  key in a file), and the launch may not repair them (RLP-AREQ2).
+  key in a file), and the launch may not repair them (RLP-REQ2).
 - _Observed:_ on a device with an untrusted CA or a file-stored CA key,
   `ah health` names the command; after running it and confirming, both
   checks pass and the key file is gone.
 
-### RLP-AREQ5: Devcontainer and VM guests are served by the relay on the host
+### RLP-REQ5: Devcontainer and VM guests are served by the relay on the host
 
 🚧 Implemented for a host-network devcontainer and a local QEMU VM
 (decisions Q63-Q66); other guest channels and the agents listed there are
@@ -232,7 +232,7 @@ real provider credential enters the guest.
   complete a request, and the guest's files, environment and process
   arguments contain neither the device token nor a real credential.
 
-### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
+### RLP-REQ6: Sessions under a repository LLM policy are served in remote mode
 
 ⚠ Partial: a policy that restricts providers refuses every Goose and Qwen
 Code account, whose provider is per account
@@ -244,8 +244,8 @@ and [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.m
 
 A session whose repository LLM policy restricts providers or accounts runs in
 remote mode. The policy holds for the proxy host's accounts as
-[RAR-AREQ2, RAR-AREQ3, RAR-AREQ4, RAR-AREQ6 and RAR-AREQ8](Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)
-(with RAR-AREQ1 for provider restrictions) define it for a device's own
+[RAR-REQ2, RAR-REQ3, RAR-REQ4, RAR-REQ6 and RAR-REQ8](Credentials-Management.md#requirements-rar-req1rar-req8)
+(with RAR-REQ1 for provider restrictions) define it for a device's own
 accounts: at account selection, on runtime switching and wait-out, and in
 auxiliary calls. The session is refused only when no account of the proxy
 host satisfies the policy.
@@ -257,7 +257,7 @@ host satisfies the policy.
   refused with the policy error when the proxy host has no permitted
   account.
 
-### RLP-AREQ7: An account its organization refuses is tracked until its access returns
+### RLP-REQ7: An account its organization refuses is tracked until its access returns
 
 ✗ Not met. Design:
 [Remote-LLM-Proxy-Account-Selection.md § The organization refusal](Remote-LLM-Proxy-Account-Selection.md#the-organization-refusal)
@@ -286,7 +286,7 @@ and the episode's start, end and how it ended stay visible for a month.
   the metrics and the Grafana table, and the alert fires while it is
   refused.
 
-### RLP-AREQ8: Luna fallback is a user setting the proxy applies only at exhaustion
+### RLP-REQ8: Luna fallback is a user setting the proxy applies only at exhaustion
 
 ✗ Not met. Not designed yet; the decision came out of
 [Credentials-Management.md § Operator decisions](Credentials-Management.md#mas-operator-decisions) (OD-30).
@@ -314,13 +314,13 @@ only once every OpenAI account is really exhausted.
   account is exhausted, and with the setting off it never carries it; Codex's own state shows the feature enabled in
   the first two cases; the decision to pass or strip is an audit event and a metric.
 
-### RLP-AREQ9: `agy`'s cloud Remote Agents (`aicode.googleapis.com`) and Remote Control RPCs are served by the remote proxy
+### RLP-REQ9: `agy`'s cloud Remote Agents (`aicode.googleapis.com`) and Remote Control RPCs are served by the remote proxy
 
 🚧 Implemented and verified hermetically for unary, server-streaming and
 bidirectional gRPC, agy's voice RPCs included (approved 2026-12-14 and
 2026-12-15, operator decisions; M1–M3). The live
 observation below awaits the rotation of the proxy CA on
-the fleet's proxy host, because a CA generated before RLP-AREQ9 does not
+the fleet's proxy host, because a CA generated before RLP-REQ9 does not
 permit `aicode.googleapis.com` (it then refuses that host with
 `remote_proxy_ca_rotation_required` and keeps serving `agy`'s Cloud Code
 hosts). Plan: [2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org](../milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org).
@@ -343,7 +343,7 @@ denied, on `aicode.googleapis.com` as on the Cloud Code hosts. gRPC
 responses reach the agent with their trailers (`grpc-status`,
 `grpc-message`), and a gRPC client's `te: trailers` reaches the upstream.
 `aicode.googleapis.com` is an optional CA host, like the auth hosts
-(decision Q26): a CA from before RLP-AREQ9 keeps serving every other host.
+(decision Q26): a CA from before RLP-REQ9 keeps serving every other host.
 Bidirectional gRPC streaming over HTTP/2 is part of this requirement, so
 `agy`'s voice RPCs on `aicode.googleapis.com` (`StreamVoice`,
 `StreamAudioTranscription`, `PredictionService/BidiGenerateContent`) work
@@ -374,25 +374,25 @@ head, before anything is forwarded, as for every other call.
 
 ## Documents
 
-| Document                                                                           | Holds                                                                                                                                                      |
-| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| This file                                                                          | Requirements, the proxy service, the decision index, the key integration tests                                                                             |
-| [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                       | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-AREQ1; the evidence E1-E18                                                   |
-| [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)             | Token counts by type, list-price dollars and rate-limit headroom as Prometheus series (RUM-AREQ1-5); proposed                                              |
-| [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                             | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30, Q62   |
-| [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                           | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); Q31, Q63-Q66                                                 |
-| [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)                 | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24           |
-| [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)   | How a login reaches the proxy host, retiring the other copies, sync of held logins, adoption; decisions Q18, Q19, Q22, Q25, Q80                            |
-| [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md)   | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                                 |
-| [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)             | agy's and Gemini CLI's Google logins, served without custody; decisions Q32, Q48                                                                           |
-| [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md)                           | Cursor API keys exchanged on the proxy host, Cursor logins without custody, the device's placeholder exchange, the Cursor GUI; decisions Q45-Q47           |
-| [Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md)   | Goose and Qwen Code keys bound to their provider or endpoint, Copilot CLI's GitHub tokens, the Antigravity GUI; decisions Q53-Q56                          |
-| [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)     | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-AREQ6); decisions Q33-Q38, Q94-Q95 |
-| [Vault-Account-Registry.md](Vault-Account-Registry.md)                             | ☐ Approved: the vault as the one account registry (VAR-AREQ1), held entries, holder status, the custodian store, migration; decisions Q67-Q79              |
-| [Vault-Account-Credentials.md](Vault-Account-Credentials.md)                       | ☐ Approved revision: accounts and the credentials minted in them (VAR-AREQ2), identity, objects, status, merge, custody; Q81-Q84, Q87, Q88, Q92            |
-| [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md) | ☐ Approved: minting a credential in an account, limits and selection per account, retire and remove at both levels, CLI; Q85, Q86, Q89, Q90                |
-| [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migration.md)   | ☐ Approved: migration of the current deployment into accounts with credentials, and the verification of the two-level model; Q91                           |
-| [Unified-Capture-Path.md](Unified-Capture-Path.md)                                 | ☐ Planned: one transparent capture path for local and remote mode (UCP-AREQ1, UCP-AREQ2); open UCP-Q1-Q3                                                   |
+| Document                                                                           | Holds                                                                                                                                                     |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This file                                                                          | Requirements, the proxy service, the decision index, the key integration tests                                                                            |
+| [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                       | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-REQ1; the evidence E1-E18                                                   |
+| [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)             | Token counts by type, list-price dollars and rate-limit headroom as Prometheus series (RUM-REQ1-5); proposed                                              |
+| [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                             | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-REQ2-4); decisions Q11, Q26, Q28-Q30, Q62   |
+| [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                           | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-REQ5); Q31, Q63-Q66                                                 |
+| [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)                 | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24          |
+| [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)   | How a login reaches the proxy host, retiring the other copies, sync of held logins, adoption; decisions Q18, Q19, Q22, Q25, Q80                           |
+| [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md)   | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                                |
+| [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)             | agy's and Gemini CLI's Google logins, served without custody; decisions Q32, Q48                                                                          |
+| [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md)                           | Cursor API keys exchanged on the proxy host, Cursor logins without custody, the device's placeholder exchange, the Cursor GUI; decisions Q45-Q47          |
+| [Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md)   | Goose and Qwen Code keys bound to their provider or endpoint, Copilot CLI's GitHub tokens, the Antigravity GUI; decisions Q53-Q56                         |
+| [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)     | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-REQ6); decisions Q33-Q38, Q94-Q95 |
+| [Vault-Account-Registry.md](Vault-Account-Registry.md)                             | ☐ Approved: the vault as the one account registry (VAR-REQ1), held entries, holder status, the custodian store, migration; decisions Q67-Q79              |
+| [Vault-Account-Credentials.md](Vault-Account-Credentials.md)                       | ☐ Approved revision: accounts and the credentials minted in them (VAR-REQ2), identity, objects, status, merge, custody; Q81-Q84, Q87, Q88, Q92            |
+| [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md) | ☐ Approved: minting a credential in an account, limits and selection per account, retire and remove at both levels, CLI; Q85, Q86, Q89, Q90               |
+| [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migration.md)   | ☐ Approved: migration of the current deployment into accounts with credentials, and the verification of the two-level model; Q91                          |
+| [Unified-Capture-Path.md](Unified-Capture-Path.md)                                 | ☐ Planned: one transparent capture path for local and remote mode (UCP-REQ1, UCP-REQ2); open UCP-Q1-Q3                                                    |
 
 Related: [LLM-Request-Capture.md](LLM-Request-Capture.md) (the `serve-remote`
 and device-relay interfaces), [Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)
@@ -408,7 +408,7 @@ and device-relay interfaces), [Credentials-Management.md § Remote proxy account
   URL (`ANTHROPIC_BASE_URL`). TLS on the listener itself, so device-to-proxy
   traffic is encrypted even on an untrusted network.
 - **CA:** generated on first start, kept on the proxy host (its key in the
-  OS secret store, RLP-AREQ3), and rotated on request. The CA is
+  OS secret store, RLP-REQ3), and rotated on request. The CA is
   **name-constrained** (RFC 5280 §4.2.1.10)
   to the hosts the proxy intercepts (`api.anthropic.com`,
   `chatgpt.com`, `api.openai.com`, `generativelanguage.googleapis.com`,
@@ -506,7 +506,7 @@ A refusal is logged with the device id the presented credential resolved to,
 or, for a credential the proxy does not know, the first 8 hex characters of
 its SHA-256 digest, so repeated attempts with one credential can be grouped
 (operator decision of 2026-11-04,
-[Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ13; ☐ planned). The
+[Fleet-Observability.md](Fleet-Observability.md) FOBS-REQ13; ☐ planned). The
 status documents and the metrics still carry neither.
 
 `--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
@@ -647,42 +647,42 @@ reasons, shim outcomes, pass-on causes, backend names, cold-cache causes
 and turn classes, and the closed selection, admission and limit-event sets below; no token, token
 digest, credential, device id or capture session id is exported.
 
-| Metric                                                                                                                                                                                                                                                        | Type           | Served by    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------ |
-| `requests_total{outcome}`                                                                                                                                                                                                                                     | counter        | both         |
-| `active_requests`                                                                                                                                                                                                                                             | gauge          | both         |
-| `request_duration_seconds` (`_sum`, `_count`)                                                                                                                                                                                                                 | summary        | both         |
-| `credential_wait_seconds_total`, `rate_limit_wait_seconds_total`                                                                                                                                                                                              | counter        | both         |
-| `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                                                                                                                                                                                 | gauge          | serve-remote |
-| `account_health_cause{agent,account,cause}`, `account_refused_since_timestamp_seconds{agent,account}`, `account_refusal_last_recheck_timestamp_seconds{agent,account,outcome}`, `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (RLP-AREQ7) | gauge          | serve-remote |
-| `account_refusal_rechecks_total{agent,account,outcome}` (RLP-AREQ7)                                                                                                                                                                                           | counter        | serve-remote |
-| `account_limited{agent,account}`                                                                                                                                                                                                                              | gauge          | serve-remote |
-| `account_window_utilization_ratio{agent,account,window,scope}`                                                                                                                                                                                                | gauge          | serve-remote |
-| `account_window_reset_timestamp_seconds{agent,account,window,scope}`                                                                                                                                                                                          | gauge          | serve-remote |
-| `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                             | gauge          | serve-remote |
-| `account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4; `idle` is `lt_5m`, `lt_30m`, `lt_3h`, CUMULATIVE: see below)                                                                                                                                   | gauge          | serve-remote |
-| `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
-| `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
-| `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
-| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause,window}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17; `window`: MAS-AREQ9)                                                              | counter        | serve-remote |
-| `account_max_concurrent_sessions{agent,account}` (OBS-AREQ17)                                                                                                                                                                                                 | gauge          | serve-remote |
-| `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`, `account_limit_events_total{agent,window,cause}` (OBS-AREQ17)                                                                                                               | counter        | serve-remote |
-| `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
-| `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-AREQ1)                                                                                                                | counter        | serve-remote |
-| `loss_last_refresh_timestamp_seconds` (LOSS-AREQ6; absent until a refresh read a history)                                                                                                                                                                     | gauge          | serve-remote |
-| `loss_history_reads_total{result}` (LOSS-AREQ6; `ok`, `timeout`, `failed`)                                                                                                                                                                                    | counter        | serve-remote |
-| `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
-| `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; the served accounts at 0 for every cause from the first scrape)        | counter        | serve-remote |
-| `cold_cache_classified_turns_total{class}` (LOSS-AREQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
-| `account_tokens_total{agent,account,plan,direction}` (M6c; every served account's four series from the first scrape)                                                                                                                                          | counter        | serve-remote |
-| `ingest_buffer_entries`; `ingest_dropped_total{reason}` (`full_plain`, `full_transition`; the sum is every dropped observation, LSM8-D14), `ingest_rejected_total`                                                                                            | gauge; counter | serve-remote |
-| `usage_feed_dropped_total{reason}` (LRC-AREQ1 "Record numbers"; `queue_full`, `backlog_full`, `refused`, `backlog_file`, each at 0 once the usage feed exists)                                                                                                | counter        | serve-remote |
-| `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
-| `http_requests_total{method,route,status_class,credential_kind}`, `http_requests_in_flight{route,credential_kind}` (OBS-AREQ19)                                                                                                                               | counter; gauge | serve-remote |
-| `http_request_duration_seconds{method,route,credential_kind}` (`_bucket`, `_sum`, `_count`; OBS-AREQ19)                                                                                                                                                       | histogram      | serve-remote |
-| `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
-| `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
-| `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+| Metric                                                                                                                                                                                                                                                       | Type           | Served by    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ------------ |
+| `requests_total{outcome}`                                                                                                                                                                                                                                    | counter        | both         |
+| `active_requests`                                                                                                                                                                                                                                            | gauge          | both         |
+| `request_duration_seconds` (`_sum`, `_count`)                                                                                                                                                                                                                | summary        | both         |
+| `credential_wait_seconds_total`, `rate_limit_wait_seconds_total`                                                                                                                                                                                             | counter        | both         |
+| `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                                                                                                                                                                                | gauge          | serve-remote |
+| `account_health_cause{agent,account,cause}`, `account_refused_since_timestamp_seconds{agent,account}`, `account_refusal_last_recheck_timestamp_seconds{agent,account,outcome}`, `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (RLP-REQ7) | gauge          | serve-remote |
+| `account_refusal_rechecks_total{agent,account,outcome}` (RLP-REQ7)                                                                                                                                                                                           | counter        | serve-remote |
+| `account_limited{agent,account}`                                                                                                                                                                                                                             | gauge          | serve-remote |
+| `account_window_utilization_ratio{agent,account,window,scope}`                                                                                                                                                                                               | gauge          | serve-remote |
+| `account_window_reset_timestamp_seconds{agent,account,window,scope}`                                                                                                                                                                                         | gauge          | serve-remote |
+| `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                            | gauge          | serve-remote |
+| `account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4; `idle` is `lt_5m`, `lt_30m`, `lt_3h`, CUMULATIVE: see below)                                                                                                                                  | gauge          | serve-remote |
+| `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                    | gauge          | serve-remote |
+| `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                   | counter        | serve-remote |
+| `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-REQ7)                                                                                                                                                               | counter        | serve-remote |
+| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause,window}`, `account_over_cap_bindings_total{agent,reason}` (OBS-REQ17; `window`: MAS-REQ9)                                                               | counter        | serve-remote |
+| `account_max_concurrent_sessions{agent,account}` (OBS-REQ17)                                                                                                                                                                                                 | gauge          | serve-remote |
+| `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`, `account_limit_events_total{agent,window,cause}` (OBS-REQ17)                                                                                                               | counter        | serve-remote |
+| `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                        | counter        | serve-remote |
+| `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-REQ1)                                                                                                                | counter        | serve-remote |
+| `loss_last_refresh_timestamp_seconds` (LOSS-REQ6; absent until a refresh read a history)                                                                                                                                                                     | gauge          | serve-remote |
+| `loss_history_reads_total{result}` (LOSS-REQ6; `ok`, `timeout`, `failed`)                                                                                                                                                                                    | counter        | serve-remote |
+| `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-REQ2)                                                                                                                                                    | gauge          | serve-remote |
+| `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-REQ3; the served accounts at 0 for every cause from the first scrape)        | counter        | serve-remote |
+| `cold_cache_classified_turns_total{class}` (LOSS-REQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
+| `account_tokens_total{agent,account,plan,direction}` (M6c; every served account's four series from the first scrape)                                                                                                                                         | counter        | serve-remote |
+| `ingest_buffer_entries`; `ingest_dropped_total{reason}` (`full_plain`, `full_transition`; the sum is every dropped observation, LSM8-D14), `ingest_rejected_total`                                                                                           | gauge; counter | serve-remote |
+| `usage_feed_dropped_total{reason}` (LRC-REQ1 "Record numbers"; `queue_full`, `backlog_full`, `refused`, `backlog_file`, each at 0 once the usage feed exists)                                                                                                | counter        | serve-remote |
+| `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                  | gauge; counter | serve-remote |
+| `http_requests_total{method,route,status_class,credential_kind}`, `http_requests_in_flight{route,credential_kind}` (OBS-REQ19)                                                                                                                               | counter; gauge | serve-remote |
+| `http_request_duration_seconds{method,route,credential_kind}` (`_bucket`, `_sum`, `_count`; OBS-REQ19)                                                                                                                                                       | histogram      | serve-remote |
+| `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                             | gauge          | serve-remote |
+| `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                        | gauge; counter | proxy        |
+| `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                              | gauge          | proxy        |
 
 <a id="every-account-on-every-series"></a>
 
@@ -701,7 +701,7 @@ or computes on a reading drops the NaN first (`>= 0`); a comparison drops it
 on its own. _(Operator, 2026-12-19; q-20261219T122751-c001fe.)_
 
 `account_live_sessions{agent,account}` counts the open capture sessions bound
-to the account that are live load (Credentials-Management.md `MAS-AREQ10`):
+to the account that are live load (Credentials-Management.md `MAS-REQ10`):
 the last answered inference is less than 3 hours old, or, with none yet, the
 session was issued less than 30 minutes ago.
 `account_live_sessions_by_idle{agent,account,idle}` splits them by the time
@@ -721,7 +721,7 @@ all three buckets (zeros included): 3 series per pair, 120 for 40 accounts.
 <a id="request-accounting"></a>
 
 Every HTTP request `serve-remote` answers, on its listener and on its
-`--admin-listen` socket, is counted, timed and attributed (OBS-AREQ19, the
+`--admin-listen` socket, is counted, timed and attributed (OBS-REQ19, the
 fleet-observability requirement "Every request to the hub and the LLM proxy is
 counted, timed and attributed"), in the shape of the hub's own request
 families (`ah_hub_http_*`), so one dashboard covers both services:
@@ -771,7 +771,7 @@ The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage
 
 `account_tokens_total{agent,account,plan,direction}` (operator decisions of 2026-11-23 and 2026-11-29,
 milestone M6c) counts the tokens of each request the proxy served, once per request, from the
-request's usage record ([LLM-Request-Capture.md § LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)): the
+request's usage record ([LLM-Request-Capture.md § LRC-REQ1](LLM-Request-Capture.md#lrc-req1)): the
 same figures the plan-cost oracle prices, under the account the record names (the one the request's
 last attempt was sent on). `direction` is the window meter's token kind: `input` (neither read from
 nor written to a cache), `output`, `cache_read`, and `cache_creation` (every cache lifetime
@@ -818,7 +818,7 @@ is `0`; `account_health_state` tells suspect from unhealthy). A family with no
 sample (no server link, no window observed yet) is still described by its
 `# HELP` and `# TYPE` lines.
 
-`account_bindings_total` (MAS-AREQ7, `specs/Credentials-Management.md`
+`account_bindings_total` (MAS-REQ7, `specs/Credentials-Management.md`
 § Expiry-weighted ordering) counts the capture-session bindings made since the
 proxy started, one increment per binding, so that an operator can ask whether the
 weekly reset ordering is spending the accounts that expire first. `reason` is the
@@ -836,7 +836,7 @@ kept in the proxy host's store file `account-bindings.json`, which
 account's latest record to the hub with its limit batches (EWS10,
 `specs/Account-Limits-Dashboard.md` § "Push: every collection point to the hub").
 
-The RLP-AREQ7 series exist only while they say something. `account_health_cause`
+The RLP-REQ7 series exist only while they say something. `account_health_cause`
 has one sample, `1`, for the cause of an account's current unhealthy mark
 (`persisted`, `second_channel_confirmed`, `organization_refused`), and none once
 the mark ends, so an alert on `{cause="organization_refused"} == 1` resolves when
@@ -860,9 +860,9 @@ HTTP status of a re-check are in the status document and the record only.
 #### Selection and admission counters
 
 The families below measure whether account selection meets its objectives
-(`MAS-AREQ7` (a), `MAS-AREQ2`, `MAS-AREQ9` in `specs/Credentials-Management.md`);
+(`MAS-REQ7` (a), `MAS-REQ2`, `MAS-REQ9` in `specs/Credentials-Management.md`);
 their names, labels and semantics come from the operator-approved requirement
-OBS-AREQ17 (metacraft-pm `infrastructure/fleet-observability.md` § 4.9, "New
+OBS-REQ17 (metacraft-pm `infrastructure/fleet-observability.md` § 4.9, "New
 proxy counters"), which also defines the recording rules and the dashboard
 built on them in infra. They report the selection and never change it. Every
 counter is exported at `0` for its whole closed label set from the first scrape,
@@ -886,7 +886,7 @@ session id, prompt, model or path.
   associated account, an only account or a switch) and at least two candidates
   that passed the hard exclusions (limited, unhealthy, refused, inactive,
   expired, outside the repository policy) each hold at least 10% unspent weekly
-  quota with weekly resets at least 6 hours apart: the population of `MAS-AREQ7`
+  quota with weekly resets at least 6 hours apart: the population of `MAS-REQ7`
   measure (a). Of those, `earliest` is bound to the candidate with the earliest
   weekly reset, `blocked` bound elsewhere because admission denied that candidate
   or it was at its concurrency bound (the spill the spec allows), and `other`
@@ -917,7 +917,7 @@ session id, prompt, model or path.
   `entitlement_unknown` (no entitlement check refuses an account today), and
   `denied` with `max_concurrent` (an opening whose candidates are all at their cap
   is bound as `cap_override` or waits, so the cap never refuses one).
-  `window` (`MAS-AREQ9`'s Observation: admissions and refusals by gating window)
+  `window` (`MAS-REQ9`'s Observation: admissions and refusals by gating window)
   is the window that gated the account the decision is about, `five_hour` or
   `weekly` (`gating_window` of the admission library, `MAS-INV31`): for a
   binding the admission stage ranked, the bound account's, whatever the
@@ -942,13 +942,13 @@ session id, prompt, model or path.
   account's window goes from not limited to limited (a provider `429` that marks
   it, or a header reading whose status becomes `limited`; the repeats while it
   stays limited count nothing). `window` is `weekly`, `rolling_5h` or `other` (a
-  `429` that names no window). `cause` is the split `MAS-AREQ2` asks for, read
+  `429` that names no window). `cause` is the split `MAS-REQ2` asks for, read
   from the sessions live on the account at that instant: `placed` when at least
   one of them was bound by Agent Harbor's choice (`policy`, `only_account`,
   `load_fallback`, `switched`, `session_affinity`, `native_session_affinity`,
   `associated_account`), `forced` when all of them are bound as `named` or as an
   override, `five_hour_override`, `weekly_override` or `cap_override` (the named
-  account and the explicit override after a warning that `MAS-AREQ2`'s measure
+  account and the explicit override after a warning that `MAS-REQ2`'s measure
   lists; the two later overrides are launched with a warning as the first is),
   `outside` when none is live (spending outside Agent Harbor). Affinity and
   associated bindings count as placed because they continue a placement Agent
@@ -976,21 +976,21 @@ session id, prompt, model or path.
 
 The tokens, list-price dollars and coverage of the traffic the proxy relays are
 specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)
-(RUM-AREQ1 to RUM-AREQ5); the families exported so far (milestone EWS12) are:
+(RUM-REQ1 to RUM-REQ5); the families exported so far (milestone EWS12) are:
 
-- `usage_tokens_total{agent,provider,account,model,type}` (RUM-AREQ1, EWS12 S1);
-- `usage_reasoning_tokens_total{agent,provider,account,model}` (RUM-AREQ1, EWS12 S1);
-- `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-AREQ2, EWS12 S1),
+- `usage_tokens_total{agent,provider,account,model,type}` (RUM-REQ1, EWS12 S1);
+- `usage_reasoning_tokens_total{agent,provider,account,model}` (RUM-REQ1, EWS12 S1);
+- `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-REQ2, EWS12 S1),
   which also counts, as `absent`, each fault answer the proxy replays or detours,
   under the account that attempt was sent on.
-- `usage_list_price_cost_usd_total{agent,provider,account,model,source}` (RUM-AREQ3,
+- `usage_list_price_cost_usd_total{agent,provider,account,model,source}` (RUM-REQ3,
   EWS12 S2): the API-equivalent list price, `source` `provider_reported` (the
   provider's own `usage.cost`) or `price_table`, computed by the function the session
   viewer's `request_cost` uses;
-- `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-AREQ3, EWS12 S2):
+- `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-REQ3, EWS12 S2):
   exchanges with usage that cannot be priced, which add no dollar.
 - `account_ratelimit_limit`, `account_ratelimit_remaining` and
-  `account_ratelimit_reset_timestamp_seconds{agent,account,resource}` (RUM-AREQ4,
+  `account_ratelimit_reset_timestamp_seconds{agent,account,resource}` (RUM-REQ4,
   EWS12 S3): gauges of the headroom an API-key account's provider reports
   (`anthropic-ratelimit-<resource>-*`, `x-ratelimit-*-<resource>`), `resource` in
   `requests`, `tokens`, `input_tokens`, `output_tokens`, from its latest response; a
@@ -1004,7 +1004,7 @@ increment.
 
 `agent` and `account` are written as every `account_*` family writes them, and
 `model` is an id of the price table's section of the exchange's provider, else
-`other` (RUM-AREQ5).
+`other` (RUM-REQ5).
 
 ## Decisions
 
@@ -1026,7 +1026,7 @@ in the file named.
 | Q8   | The proxy refuses non-provider `CONNECT`; the relay tunnels such targets from the device                                                                    | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
 | Q9   | The intercepted host set and the CA's name constraints come from one source                                                                                 | [§ The proxy service](#the-proxy-service)                                                        |
 | Q10  | Rotating credentials are refused unless the proxy host holds them                                                                                           | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
-| Q11  | Go agents on macOS are served once installation trusts the CA; a launch never modifies trust (amended by RLP-AREQ2)                                         | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q11  | Go agents on macOS are served once installation trusts the CA; a launch never modifies trust (amended by RLP-REQ2)                                          | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
 | Q12  | Remote mode scrubs exported provider credentials; the proxy replaces every account-bound header                                                             | [Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts)                     |
 | Q13  | Revocation is per device and per token                                                                                                                      | [Trust § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)                 |
 | Q14  | A CA rotation takes effect at once; a pin that disagrees with the report fails closed                                                                       | [Trust § Certificate distribution](Remote-LLM-Proxy-Trust.md#certificate-distribution)           |
@@ -1144,8 +1144,8 @@ resolved on 2026-10-26, each with its recommended option
 and its revision (Q81-Q92, approved 2026-10-27) raises none. Every earlier question is
 resolved; the resolutions are indexed
 in [§ Decisions](#decisions) and kept, with their rationale, in the file each
-row names. The last one, RLP-AREQ3 on a headless Linux proxy host, is
-answered by Q62; RLP-AREQ5's guest channel and guest authentication by Q63
+row names. The last one, RLP-REQ3 on a headless Linux proxy host, is
+answered by Q62; RLP-REQ5's guest channel and guest authentication by Q63
 and Q64.
 
 ## Key Integration Tests
@@ -1298,7 +1298,7 @@ separate network namespaces, decision Q16):
   the real Goose (on keys and a held ChatGPT login), Qwen Code and Copilot CLI complete a
   turn on them (Q53-Q55, Q57,
   [Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Verification](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#verification)).
-- CA key custody and trust (RLP-AREQ2-4): a CA state directory with an OS
+- CA key custody and trust (RLP-REQ2-4): a CA state directory with an OS
   store writes no key file, falls back to `ca-key.pem` only where the store
   does not exist and the platform allows it, moves a file key into the store
   and deletes the file only once the store holds the identical key, and a
@@ -1337,7 +1337,7 @@ separate network namespaces, decision Q16):
   migration steps and deletes the file after confirmation
   (`crates/ah-cli/src/health/proxy_trust/tests.rs`,
   `crates/ah-cli/tests/health_proxy_trust_e2e.rs`).
-- Devcontainer and VM guests (RLP-AREQ5, Q63-Q66): a guest relay serves a
+- Devcontainer and VM guests (RLP-REQ5, Q63-Q66): a guest relay serves a
   connection only under its own capture session and with its own guest key,
   refuses another session's key, no key and the device token, and is gone
   with its open tunnels once its session ends

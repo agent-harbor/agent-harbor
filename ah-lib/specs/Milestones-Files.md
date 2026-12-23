@@ -33,19 +33,19 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
   either an index `.milestones.org` file or a directory of split milestone pages
   such as `milestones/<initiative>/`.
 
-### Authoritative requirements
+### Requirements
 
 <!-- cspell:ignore MILEORG -->
 
-#### MILEORG-AREQ1 Keep active milestone tracking in Org
+#### MILEORG-REQ1 Keep active milestone tracking in Org
 
 Active Agent Harbor milestone work has a canonical Org plan. Open work from a legacy tracker goes into its existing Org plan or a new one. Historical records remain available outside the active milestone directory, with a pointer to their Org successor where one exists. This gives operators and agents one place to update work while preserving implementation and verification evidence. The repository's milestone directory contains zero Markdown status trackers, and the migration inventory accounts for every legacy tracker and its open work.
 
-#### MILEORG-AREQ2 Enforce the milestone tracker format
+#### MILEORG-REQ2 Enforce the milestone tracker format
 
 The Agent Harbor repository check rejects tracked `*.status.md` files at any depth under `milestones/`. This prevents a second tracker from appearing in the active milestone directory. A staged legacy tracker fails the check with its path and the Org format to use. Org plans and historical Markdown outside the milestone directory pass the check.
 
-#### MILEORG-AREQ3 Verify claims when migrating status records
+#### MILEORG-REQ3 Verify claims when migrating status records
 
 The remaining legacy status files have canonical Org plans for unresolved milestone work. Preserve the intent and acceptance criteria of each carried item. Retain dated verification results and design evidence in reference documents. A migrated plan claims a current implementation or passing result only when supported by current code, verification, or evidence cited by the governing Org plan. This keeps past observations available while making current claims auditable. The migration inventory accounts for every source and records the evidence or remaining uncertainty for its disposition.
 
@@ -389,15 +389,15 @@ wiki directory, the supervisor updates the detail page only.
 
 Document-level properties are placed in a `* Document` section at the top of the file (after `#+TITLE`):
 
-| Property              | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| --------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations. ☐ A turn's executive summary may reuse it only when the turn ended because of the plan's progress ([Executive-Turn-Summary.md → ETS-AREQ11](../specs/Executive-Turn-Summary.md#ets-areq11-the-plan-summary-and-the-managers-say))                                                                                    |
-| `:manager:`           | No       | ☐ Alias of the campaign manager that drives this plan (`@<plan-slug>`), written when one is assigned ([Manager-Agent.md → The campaign manager](../specs/Manager-Agent.md#the-campaign-manager)). Empty or absent: no manager is assigned                                                                                                                                                                                                                 |
-| `:landing_branch:`    | No       | ☐ The **active branch** this plan's work lands on (operator, 2026-11-19; [Manager-Agent.md → FM-AREQ43](../specs/Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)): a branch name shared by the workspace's repositories, such as one made with `repro branch` (not required). Plans naming the same branch are grouped under it. Absent: the plan lands on its repository's agentic mainline |
+| Property              | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations. ☐ A turn's executive summary may reuse it only when the turn ended because of the plan's progress ([Executive-Turn-Summary.md → ETS-REQ11](../specs/Executive-Turn-Summary.md#ets-req11-the-plan-summary-and-the-managers-say))                                                                                           |
+| `:manager:`           | No       | ☐ Alias of the campaign manager that drives this plan (`@<plan-slug>`), written when one is assigned ([Manager-Agent.md → The campaign manager](../specs/Manager-Agent.md#the-campaign-manager)). Empty or absent: no manager is assigned                                                                                                                                                                                                                      |
+| `:landing_branch:`    | No       | ☐ The **active branch** this plan's work lands on (operator, 2026-11-19; [Manager-Agent.md → FM-REQ43](../specs/Manager-Agent.md#fm-req43-who-works-on-each-requirement-is-computed-and-the-manager-fills-the-gaps-in-its-journal)): a branch name shared by the workspace's repositories, such as one made with `repro branch` (not required). Plans naming the same branch are grouped under it. Absent: the plan lands on its repository's agentic mainline |
 
 ### Introduction Section Properties
 
@@ -905,9 +905,9 @@ decision, 2026-11-24): a passing `ah review milestone` writes
 `:review: passed <YYYY-MM-DD> by <who>` into the milestone's drawer beside
 `:status: completed`, and a later passing review rewrites it. Nothing else writes
 it: `ah milestone complete` closes a milestone without a review, and an agent
-does not hand-edit it. The AREQ ledger computes its `reviewed` stage from this
+does not hand-edit it. The requirements ledger computes its `reviewed` stage from this
 line, separately from `:status: completed`
-([Manager-Agent.md → FM-AREQ42](../../specs/Manager-Agent.md#fm-areq42-the-areq-lifecycle)).
+([Manager-Agent.md → FM-REQ42](../../specs/Manager-Agent.md#fm-req42-the-requirement-lifecycle)).
 
 Agents already maintain these facts as part of their work, so the record costs no
 extra tokens, and it outlives the sessions that wrote it as the long-term account of

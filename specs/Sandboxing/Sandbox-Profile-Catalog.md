@@ -20,7 +20,7 @@ Profiles are ordinary configuration. They live in files and in the
 merge by the ordinary precedence, honour non-overridable pins and report
 provenance. There is no profile-specific storage or merge logic.
 
-Serves: SBP-AREQ1, SBP-AREQ2, SBP-AREQ3 ([Sandbox-Profiles.md § Authoritative Requirements](../Sandbox-Profiles.md#authoritative-requirements)).
+Serves: SBP-REQ1, SBP-REQ2, SBP-REQ3 ([Sandbox-Profiles.md § Requirements](../Sandbox-Profiles.md#requirements)).
 
 ## Configuration representation
 
@@ -120,7 +120,7 @@ configuration (`extends = "default-tight"`, `network = "allowlist"`,
 
 ## Resolution
 
-Serves: SBP-AREQ1, SBP-AREQ2.
+Serves: SBP-REQ1, SBP-REQ2.
 
 1. **Scope.** A name resolves in the scope of the consumer: the org, team,
    workspace and repository the launch belongs to. The same name may therefore
@@ -234,7 +234,7 @@ when it is saved, not when it first fires.
 
 ## Storage in the database
 
-Serves: SBP-AREQ2.
+Serves: SBP-REQ2.
 
 Database-held profiles are the **`sandbox-profiles` fragment** of the org,
 team, workspace and repo layers
@@ -247,7 +247,7 @@ fragment owns the `sandbox-profiles` subtree. No dedicated table exists. The
 
 ## Editing projections and write targets
 
-Serves: SBP-AREQ3.
+Serves: SBP-REQ3.
 
 A projection (the WebUI profile editor, the TUI settings dialog, the REST
 `sandbox-profiles` endpoints) edits profiles field by field. Before it saves, it

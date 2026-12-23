@@ -14,7 +14,7 @@
   :related_specs: [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/Logging-Guidelines.md][Logging-Guidelines.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Session-Routing.md][Session-Routing.md]], [[file:../specs/CLI/session.md][CLI/session.md]], [[file:../specs/CLI/server.md][CLI/server.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]], [[file:../specs/Versioning-Strategy.md][Versioning-Strategy.md]]
   :END:
 
-  The requirements are FOBS-AREQ1 to FOBS-AREQ15 in Fleet-Observability.md
+  The requirements are FOBS-REQ1 to FOBS-REQ15 in Fleet-Observability.md
   § 2, all decided by the operator on 2026-11-04. The audit that motivated
   them is docs/research/2026-11-03-Fleet-Observability-Audit.md. Session
   routing (which server a session goes to) has its own plan,
@@ -32,12 +32,12 @@
 
 *** Deliverables
     - [X] Audit the four processes and record the gaps (docs/research/2026-11-03-Fleet-Observability-Audit.md).
-    - [X] Put every product choice to the operator as a decision with options; record the decisions as FOBS-AREQ1 to FOBS-AREQ15 and the decision record (Fleet-Observability.md § 2, § 7).
+    - [X] Put every product choice to the operator as a decision with options; record the decisions as FOBS-REQ1 to FOBS-REQ15 and the decision record (Fleet-Observability.md § 2, § 7).
     - [X] Record the planned CLI changes in CLI/session.md, CLI/server.md and CLI/login.md, and the fleet build rule in Versioning-Strategy.md.
 
 *** Spec Changes
     - spec: specs/Fleet-Observability.md
-      sections: Authoritative requirements; Introspection; Metrics; Decision record
+      sections: Requirements; Introspection; Metrics; Decision record
       summary: Turns the draft's sixteen open decisions into the operator's requirements and states the target design for events, introspection and metrics.
       commits: aff8dc5981 d633609297 ef995810a6 376f45c89a
       approval: approved 2026-11-04 by operator (decisions given in session)
@@ -78,7 +78,7 @@
    :depends_on: FOBS-M0
    :END:
 
-   Serves FOBS-AREQ5.
+   Serves FOBS-REQ5.
 
 *** Deliverables
     - [X] Every registration carries daemonVersion, daemonCommit and daemonInstance; the daemon and the hub log them; the hub stores them and shows them as origin; the session's show output prints a Daemon: line.
@@ -91,7 +91,7 @@
       commits: 1522d1c771
       approval: approved 2026-11-04 by operator (D6)
     - spec: specs/Auto-Daemonization.md
-      sections: AD-AREQ6
+      sections: AD-REQ6
       summary: The server's record of a session also names the daemon that registered it.
       commits: 1522d1c771
       approval: approved 2026-11-04 by operator (D6)
@@ -143,7 +143,7 @@
    :complexity: large
    :END:
 
-   Serves FOBS-AREQ1, FOBS-AREQ4, FOBS-AREQ12, FOBS-AREQ14.
+   Serves FOBS-REQ1, FOBS-REQ4, FOBS-REQ12, FOBS-REQ14.
 
 *** Deliverables
     - [ ] Log every event of Fleet-Observability.md § 3 not marked ✓: daemon_started, local_session_status_changed, the reverse stream's open and close, the hub's daemon_channel_replaced, daemon_channel_request_failed, recording_append_refused, executor_accepted, executor_heartbeat_rejected, executor_svid_issued, the relay and tunnel events, and the LLM proxy events at the levels § 3 gives. Landed except serve-remote's llm_proxy_request_completed and llm_proxy_upstream_failed (the forwarding proxy logs both), the refusals of an authenticated device in serve-remote, and enrollment_identity_expired on install (§ 3 marks each ⚠ or leaves it unmarked).
@@ -153,7 +153,7 @@
 
 *** Spec Changes
     - spec: specs/Fleet-Observability.md
-      sections: FOBS-AREQ4; 3.1 Common rules; 8. Implementation
+      sections: FOBS-REQ4; 3.1 Common rules; 8. Implementation
       summary: A log record is scrubbed at its writer with redact_secret_tokens (secrets recognised by their own shape) rather than redact_secrets, whose key/value patterns run to the end of a JSON record and corrupt it; error text stored or reported still passes redact_secrets.
       approval: pending operator review (amendment found during implementation, reported 2026-11-06)
     - spec: specs/Fleet-Observability.md
@@ -193,7 +193,7 @@
    :complexity: large
    :END:
 
-   Serves FOBS-AREQ7, FOBS-AREQ8. Resolves issue
+   Serves FOBS-REQ7, FOBS-REQ8. Resolves issue
    2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server
    and issue 2026-11-02-ah-server-sends-every-log-line-to-a-file-so-a-service-managers-journal-sees-none.
 
@@ -229,7 +229,7 @@
    :complexity: large
    :END:
 
-   Serves FOBS-AREQ6.
+   Serves FOBS-REQ6.
 
 *** Deliverables
     - [ ] Rename the ah session group to ah sessions and remove the singular, with every subcommand and option kept.
@@ -255,7 +255,7 @@
    :complexity: large
    :END:
 
-   Serves FOBS-AREQ2, FOBS-AREQ6.
+   Serves FOBS-REQ2, FOBS-REQ6.
 
 *** Deliverables
     - [ ] The daemon RPC GetUpstreamSessions with the fields of Fleet-Observability.md § 4.1.
@@ -285,13 +285,13 @@
    :complexity: medium
    :END:
 
-   Serves FOBS-AREQ9 (the ordinary surfaces), FOBS-AREQ10, FOBS-AREQ11.
+   Serves FOBS-REQ9 (the ordinary surfaces), FOBS-REQ10, FOBS-REQ11.
 
 *** Deliverables
     - [ ] The hub stores each direct session's last upload time and acknowledged sequence; origin gains deviceId, registeredAt, lastRegisteredAt, lastUploadAt, acknowledgedSeq, channelConnected and lastHeardAt.
     - [ ] GET /api/v1/direct-origins and ah servers origins.
     - [ ] GET /api/v1/executors reports presence as health, with lastHeartbeatAt and connectedAt; healthy=true matches available only.
-    - [ ] Amend AD-AREQ6 (the device id is shown) and REST-Service/API.md.
+    - [ ] Amend AD-REQ6 (the device id is shown) and REST-Service/API.md.
 
 *** Verification
     - test_name: test_fobs_m6_last_heard_follows_uploads_without_re_registration
@@ -308,7 +308,7 @@
    :complexity: large
    :END:
 
-   Serves FOBS-AREQ9 (the admin surface).
+   Serves FOBS-REQ9 (the admin surface).
 
 *** Deliverables
     - [ ] The admin scope on the hub owner's credential (and the organization administrator role on a multi-tenant hub) per Fleet-Observability.md § 4.5.
@@ -329,7 +329,7 @@
    :complexity: large
    :END:
 
-   Serves FOBS-AREQ3.
+   Serves FOBS-REQ3.
 
 *** Deliverables
     - [ ] Render the metrics of Fleet-Observability.md § 5 from the status documents.
@@ -354,7 +354,7 @@
    :complexity: medium
    :END:
 
-   Serves FOBS-AREQ13.
+   Serves FOBS-REQ13.
 
 *** Deliverables
     - [ ] Per-request lines at DEBUG; refusals and upstream failures at WARN with the client status given.
@@ -380,7 +380,7 @@
    :depends_on: FOBS-M0
    :END:
 
-   Serves FOBS-AREQ5 (telling fleet pins apart from the hub).
+   Serves FOBS-REQ5 (telling fleet pins apart from the hub).
 
 *** Deliverables
     - [ ] Each fleet pin is a patch bump (just bump-patch, committed, no tag), per Versioning-Strategy.md § Fleet Builds.
@@ -398,7 +398,7 @@
    :complexity: large
    :END:
 
-   Serves FOBS-AREQ16.
+   Serves FOBS-REQ16.
 
 *** Deliverables
     - [ ] Rename ah servers to ah hubs and --server to --hub on every command; the catalog becomes [hubs.<name>].

@@ -9,8 +9,8 @@
 > Prioritization M4, 2026-11-04) without `--executor` and `--launched-by`;
 > `watch`, `next` and `prev` are not. Behaviour is specified in
 > [Inbox-Prioritization.md](../Inbox-Prioritization.md); this page is the command
-> surface (FM-AREQ16 in
-> [Manager-Agent.md](../Manager-Agent.md#fm-areq16-cli-and-streaming-access-to-the-inbox)).
+> surface (FM-REQ16 in
+> [Manager-Agent.md](../Manager-Agent.md#fm-req16-cli-and-streaming-access-to-the-inbox)).
 
 The inbox is the server's ordered list of items waiting for the operator: blocked
 questions, ended turns, permission gates, login requests and async feedback
@@ -24,7 +24,7 @@ All commands accept `--hub <NAME>` and resolve and authenticate it as
 Mode the local daemon federates the inbox across connected hubs, and each item
 names its hub.
 
-> **Renamed.** [Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ16 (operator
+> **Renamed.** [Fleet-Observability.md](../Fleet-Observability.md) FOBS-REQ16 (operator
 > decision, 2026-11-04) calls the central side a **hub** and replaces
 > `--server <NAME|URL>` with `--hub <NAME>` in every command; this page now uses
 > `--hub`. The code still implements `--server` and the `server` field of the item
@@ -35,7 +35,7 @@ names its hub.
 ## ah inbox answer and approve
 
 Approved 2026-11-26 (decided 2026-11-26 by operator, relayed by fm-mgr: B32;
-[Manager-Agent.md → FM-AREQ54](../Manager-Agent.md#fm-areq54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)).
+[Manager-Agent.md → FM-REQ54](../Manager-Agent.md#fm-req54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)).
 The commands a Manager (or a script) uses to act on an item. Each reads the inbox
 (`GET /api/v1/inbox`), finds the item by its id, and is a client of an existing route; neither adds a
 server route:
@@ -59,7 +59,7 @@ own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is
   under (the item's `requestId`). An item that names none cannot be answered or approved by the
   command and is refused, as is an unknown item id.
 - `answer` takes a `blocked_question` or an `async_feedback` item. `approve` takes a
-  `permission_gate` item only. An approval request (`approval_request`, an AREQ), a
+  `permission_gate` item only. An approval request (`approval_request`, a requirement), a
   `budget_approval_required`, an `areq_approval` and a `security_approval` item (decided through its
   sudo- or domain-approval route) are decided by a person: `ah inbox approve` refuses them with a
   message saying so and sends nothing, and the server refuses the routes that decide them
@@ -68,7 +68,7 @@ own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is
 - The server and the credential resolve as for every REST command (`--hub`/`--server`, or
   `AH_API_BASE_URL` with `AH_JWT`, as in a Manager session).
 - Under a Manager's token the route enforces the target session's consent
-  ([Manager-Agent.md → FM-AREQ8](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline)):
+  ([Manager-Agent.md → FM-REQ8](../Manager-Agent.md#fm-req8-drafted-and-automatic-answers-on-a-timeline)):
   `answer` needs `questions` (or `all`), `approve` needs `permissions` (or `all`). The server decides
   by what the request is, not by the command: a held permission gate answered on this route, by
   `approve`, by `confirm` or by text such as "Allow once", needs `permissions`. Otherwise the

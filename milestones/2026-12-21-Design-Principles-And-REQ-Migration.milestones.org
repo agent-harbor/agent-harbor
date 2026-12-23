@@ -84,17 +84,29 @@
    Migrate `<NS>-AREQ<n>` identifiers to `<NS>-REQ<n>` and prose `"authoritative requirement(s)"` / `"areq(s)"` to plain `"requirement(s)"` across `specs/`, `ah-lib/`, `docs/`, and active `milestones/`, updating `crates/ah-identifiers`, `crates/ah-areq-ledger`, `crates/ah-rest-server` (`review_record` and `workspace_index`), `webui` workspace-index fixture recognizers, and prompt goldens while keeping `AREQ` in `specs/Glossary.md` as a retired historical spelling and preserving wire/protocol/route/CLI/Storybook/issue-file identifiers.
 
 *** Deliverables
-    - [ ] `specs/Glossary.md` defines **Requirements** (`<NS>-REQ<n>`) with developer provenance as canonical and records `AREQ` as a retired legacy term with cleanup and wire-compatibility rules.
-    - [ ] Rust and TypeScript requirement ID recognizers (`ah-identifiers`, `ah-areq-ledger`, `ah-rest-server`, `webui/app/scripts/generate-workspace-index-fixture.ts`) parse `<NS>-REQ<n>` and reconcile `(namespace, number)` citations across `-REQ` and legacy `-AREQ`, with regenerated `enabled-practices-ep2` reviewer goldens.
-    - [ ] Identifier-safe rename across `specs/`, `ah-lib/`, `docs/`, and conforming `milestones/*.org` preserving all wire, route, CLI, configuration, Storybook, test-file, and issue-file names and verified Markdown anchors.
+    - [X] `specs/Glossary.md` defines **Requirements** (`<NS>-REQ<n>`) with developer provenance as canonical and records `AREQ` as a retired legacy term with cleanup and wire-compatibility rules.
+    - [X] Rust and TypeScript requirement ID recognizers (`ah-identifiers`, `ah-areq-ledger`, `ah-rest-server`, `webui/app/scripts/generate-workspace-index-fixture.ts`) parse `<NS>-REQ<n>` and reconcile `(namespace, number)` citations across `-REQ` and legacy `-AREQ`, with regenerated `enabled-practices-ep2` reviewer goldens.
+    - [X] Identifier-safe rename across `specs/`, `ah-lib/`, `docs/`, and conforming `milestones/*.org` preserving all wire, route, CLI, configuration, Storybook, test-file, and issue-file names and verified Markdown anchors.
+
+*** Spec Changes
+    - spec: specs/Glossary.md
+      sections: Requirements (<NS>-REQ<n>); AREQ / Authoritative Requirement (retired)
+      summary: Retire AREQ in favour of plain Requirements (<NS>-REQ<n>) while preserving wire, REST, CLI, configuration, and Storybook compatibility (companion mechanical <NS>-AREQ<n> to <NS>-REQ<n> identifier renames across specs/ and ah-lib/ are editorial).
+      commits: (this change)
+      approval: approved 2026-12-23 by operator
+    - spec: ah-lib/specs/Milestones-Files.md
+      sections: Review Record; Spec Changes
+      summary: Migrate requirement identifier references and cross-file anchors to <NS>-REQ<n> across milestone specifications.
+      commits: (this change)
+      approval: approved 2026-12-23 by operator
 
 *** Verification
     #+begin_src yaml
     - test_name: dp_m2_req_identifier_and_ledger_migration
       file: crates/ah-identifiers/src/token.rs
       description: Focused unit and integration tests for `ah-identifiers`, `ah-areq-ledger`, `ah-rest-server`, and `ah-cli` (`spec_areq_coverage`, `agent_areq`, `enabled_practices_ep2`) verify `<NS>-REQ<n>` parsing, cross-form citation matching, and golden parity without mangled IDs or wire-contract drift.
-      status: pending
+      status: passing 2026-12-21 (ah-identifiers, ah-areq-ledger, ah-rest-server, spec_areq_coverage, agent_areq, enabled_practices_ep2)
       vacuity_guard: assert `is_requirement_id("FM-REQ30")` and `parse_cards` on `### FM-REQ30` return parsed requirement entries across migrated `specs/*.md`.
       negative_control: feeding malformed requirement tokens (`xFM-REQ1`, `FM-REQ`, `FM-REQabc`) returns false / None.
-      falsifying_mutation: reverting `-REQ` support in `split_areq_id` causes `ah-areq-ledger` tests on migrated specs to parse zero cards and fail.
+      falsifying_mutation: reverting `(namespace, number)` cross-form matching in `ah-identifiers`, `ah-areq-ledger`, `ah-rest-server` (`workspace_index` and `review_record`), or `webui` `workspace-index-vm` fails the cross-form reconciliation and `REQ2`-before-`REQ10` sort tests.
     #+end_src

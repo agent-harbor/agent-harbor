@@ -3,8 +3,8 @@
 # Review-Bench: Fix Comparisons and Match Ratings
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ20](Requirements.md#rvb-areq20-competing-work-in-the-same-match-is-compared-rating-models-on-quality),
-[RVB-AREQ4](Requirements.md#rvb-areq4-each-model-receives-a-score-with-stated-uncertainty).
+Serves: [RVB-REQ20](Requirements.md#rvb-req20-competing-work-in-the-same-match-is-compared-rating-models-on-quality),
+[RVB-REQ4](Requirements.md#rvb-req4-each-model-receives-a-score-with-stated-uncertainty).
 
 ## A review run is a match
 

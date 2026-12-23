@@ -6,7 +6,7 @@
 
 > **Status:** to be removed (decided 2026-12-15). The operator had the
 > decision-key code removed (relayed by the manager in Note 1455); the
-> requirements it served, APR-AREQ12 to APR-AREQ15 in
+> requirements it served, APR-REQ12 to APR-REQ15 in
 > [Interactive-Login-Requests.md](../Interactive-Login-Requests.md), are
 > retired.
 
@@ -20,5 +20,5 @@ A local front-end app decides approval requests as an approved app instead:
 the person approves its connection once, and its Approve and Reject then
 take effect directly
 ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md)
-APR-AREQ16 to APR-AREQ21). The person decides from Agent Harbor's own app or
+APR-REQ16 to APR-REQ21). The person decides from Agent Harbor's own app or
 WebUI, or from such an approved app.

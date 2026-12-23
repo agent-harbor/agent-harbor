@@ -58,7 +58,7 @@
 ** VUC-S1: Apply Voice-Channel.md: prepared calls and urgent calls
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: small
    :END:
 
@@ -115,7 +115,7 @@
 ** VUC-S2: Create Voice-Activation.md and move the activation sections into it
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: small
    :END:
 
@@ -170,7 +170,7 @@
 ** VUC-S3: Create Voice-Transcription.md and move Stages 1-2 and the providers into it
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: small
    :END:
 
@@ -209,7 +209,7 @@
 ** VUC-S4: Create Voice-Read-Back.md
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: small
    :END:
 
@@ -231,7 +231,7 @@
 ** VUC-S5: Create Voice-Dictation-Intents.md and move Intent Parsing and the task-dictation flow into it
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: small
    :END:
 
@@ -315,7 +315,7 @@
       commits: fc566c9125
       approval: approved 2026-11-21 by ZK (relayed by voice-mgr)
     - spec: specs/Task-Details-Review-Sidebar.md
-      sections: RS-AREQ11
+      sections: RS-REQ11
       summary: A comment may be spoken, anchored, and sent on OK.
       commits: fc566c9125
       approval: approved 2026-11-21 by ZK (relayed by voice-mgr)
@@ -427,18 +427,18 @@
 ** VUC-S11: Create Eye-Tracking.md and re-point the FES plan
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [x] specs/Eye-Tracking.md (v3 C.2, with its configuration); FES-AREQ8 reworded; FES-M0 and FES-M16 lines re-pointed
+    - [x] specs/Eye-Tracking.md (v3 C.2, with its configuration); FES-REQ8 reworded; FES-M0 and FES-M16 lines re-pointed
     - [x] The Slint tray plan's Voice-Channel.md prerequisites (STL-M9, STL-M10) re-pointed to Voice-Activation.md
 
 *** Spec Changes
     - spec: specs/Eye-Tracking.md
       sections: (new)
-      summary: New spec: gaze sources detected and chosen by quality, one gaze record format, pairing with utterances, consumers, privacy, and what each platform allows (visionOS gives apps no gaze); FES-AREQ8 reworded to any voice input mode.
+      summary: New spec: gaze sources detected and chosen by quality, one gaze record format, pairing with utterances, consumers, privacy, and what each platform allows (visionOS gives apps no gaze); FES-REQ8 reworded to any voice input mode.
       commits: fd85bf6266
       approval: approved 2026-11-21 by ZK (relayed by voice-mgr)
 
@@ -664,7 +664,7 @@
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: medium
    :END:
 
@@ -1058,7 +1058,7 @@
 ** VUC-T1: Corpus and baseline (Voice-Transcription.md)
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: medium
    :END:
 
@@ -1206,7 +1206,7 @@
     - [ ] Test-first; landed through the landing queue; built and tested on a build host and installed on the desk device (the operator's hosts are in his dotfiles)
 
 *** Implementation Details
-    - No voice input in the TUI session viewer or over ssh or tmux, per [[file:../specs/Voice-Activation.md][Voice-Activation.md § Non-Goals]] (decided 2026-11-25 by ZK (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7-6)). The finding behind it: a TUI or =ah task= on a fleet host reached over ssh and tmux has no path to the microphone of the user's local device. Four designs were weighed: hub routing (needs AD-AREQ1 and cross-machine delivery, owned by the Self-Hosted-Fleet and Session-Routing plans), an escape-sequence request through tmux (needs passthrough in every layer and input injection), keystroke injection (loses the remote read-back and context), and an ssh-forwarded voice socket like ssh-agent forwarding (recommended then). Filed as =issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org=
+    - No voice input in the TUI session viewer or over ssh or tmux, per [[file:../specs/Voice-Activation.md][Voice-Activation.md § Non-Goals]] (decided 2026-11-25 by ZK (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7-6)). The finding behind it: a TUI or =ah task= on a fleet host reached over ssh and tmux has no path to the microphone of the user's local device. Four designs were weighed: hub routing (needs AD-REQ1 and cross-machine delivery, owned by the Self-Hosted-Fleet and Session-Routing plans), an escape-sequence request through tmux (needs passthrough in every layer and input injection), keystroke injection (loses the remote read-back and context), and an ssh-forwarded voice socket like ssh-agent forwarding (recommended then). Filed as =issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org=
 
 *** Verification
     - test_name: vuc_t7b_voice_input_product_tests
@@ -1265,7 +1265,7 @@
 ** VUC-R2: End of input (Voice-Read-Back.md, Q-B8)
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: medium
    :END:
 
@@ -1282,7 +1282,7 @@
 ** VUC-R3: Answer patterns (Voice-Read-Back.md, Q-B3)
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: medium
    :END:
 
@@ -1523,7 +1523,7 @@
 ** VUC-E5: Apple re-check (Eye-Tracking.md, Q-C5)
    :PROPERTIES:
    :status: completed
-   :depends_on: 
+   :depends_on:
    :complexity: small
    :END:
 

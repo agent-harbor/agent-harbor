@@ -2,7 +2,7 @@
 
 # ebay — bundled site pack
 
-eBay as a [site pack](../../../specs/Extensions.md#site-packs-site-areq1site-areq6),
+eBay as a [site pack](../../../specs/Extensions.md#site-packs-site-req1site-req6),
 bundled with Agent Harbor and **disabled until a person enables it**
 (`ah extensions enable ebay`).
 
@@ -18,7 +18,7 @@ express permission of eBay"
 effective 2026-06-28; read on 2026-11-26).
 
 So the pack declares `terms_posture = "forbids-agents"`, which makes every eBay
-domain it lists `operator-only` (SITE-AREQ4). Enabling the pack writes that
+domain it lists `operator-only` (SITE-REQ4). Enabling the pack writes that
 mode into every Agent Browser Profile that has no rule of its own for the
 domain, with `source = "site-pack:ebay/ebay"` as the stated reason; a profile
 created later gets it too, and disabling the pack removes exactly those rules.
@@ -56,7 +56,7 @@ link in a browser and never contacts a seller through eBay.
 `read-item` reads one listing page (title, price, condition). It is refused
 for every agent while eBay is `operator-only`, which is how the pack ships. It
 runs only on a profile whose operator deliberately set eBay to `read-only` or
-`agent` (SITE-AREQ4: the operator can change the mode per profile, and takes
+`agent` (SITE-REQ4: the operator can change the mode per profile, and takes
 responsibility for doing so against eBay's terms).
 
 ## Fixtures

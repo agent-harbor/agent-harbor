@@ -16,7 +16,7 @@ WebUI, background process, sandboxing, credential vault, LLM proxy, and
 Agent Harbor follows the three-layer design-principles architecture defined in
 [`metacraft-dev-guidelines/policies/design-principles.md`](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/design-principles.md):
 
-1. **Owner Requirements (`<NS>-AREQ<n>`):** Explicit outcomes and non-negotiable
+1. **Owner Requirements (`<NS>-REQ<n>`):** Explicit outcomes and non-negotiable
    constraints stated or confirmed by the [developer](Glossary.md) in
    `Requirements.md` / governing specifications. Principles guide design; they
    never override or narrow an owner requirement.

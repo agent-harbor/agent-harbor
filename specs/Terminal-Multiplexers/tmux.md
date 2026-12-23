@@ -159,7 +159,7 @@ Measured on nixos-ci-bare-002 the same day:
     which a restart or resume in the pane leaves stale;
   - before the stamping work (dotfiles `0c2abbc`), most panes carried no id.
 
-### TMUX-AREQ1: The view opens the session the pane runs, or refuses
+### TMUX-REQ1: The view opens the session the pane runs, or refuses
 
 ☐ Planned.
 
@@ -200,7 +200,7 @@ directory or on the host, or to an id set on the window or tmux session.
   - an ah-lite pane with no `ah` under it yet, in a window carrying another
     session's id, opens no view and shows the refusal.
 
-### TMUX-AREQ2: The view starts at once
+### TMUX-REQ2: The view starts at once
 
 ☐ Planned.
 
@@ -229,7 +229,7 @@ terminal content within 1 s of the click, however long the recording is.
   - A daemon test times the moments request on a recording of at least
     4 MB against a fixed bound.
 
-### TMUX-AREQ3: The view shows what the pane shows
+### TMUX-REQ3: The view shows what the pane shows
 
 ☐ Planned.
 

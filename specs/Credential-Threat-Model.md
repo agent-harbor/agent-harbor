@@ -209,7 +209,7 @@ rotating it everywhere.
     certificate's private key) exists only in the vault and, for the duration
     of one minting, in the memory of the process that mints a session
     ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md),
-    AWC-AREQ2). It is sealed like every vault object (control 1) and:
+    AWC-REQ2). It is sealed like every vault object (control 1) and:
     - is signed with in-process, never handed to a child process, an
       environment variable or a file: a launch's `RunInstances` and every
       later call are signed with a one-hour STS session that is named after

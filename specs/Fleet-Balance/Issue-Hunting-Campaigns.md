@@ -6,9 +6,9 @@ last_updated: 2026-11-30
 # Issue-Hunting Campaigns
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
-> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help)
+> [FBAL-REQ5](Fleet-Balance.md#fbal-req5-a-backlog-deficit-can-be-remedied-with-automated-help)
 > and
-> [FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it).
+> [FBAL-REQ10](Fleet-Balance.md#fbal-req10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Started by the
 > triggers the fleet manager sets up with the operator
 > ([Backlog-Remedies.md → Hunt](Backlog-Remedies.md#6-hunt),
@@ -51,9 +51,9 @@ Reuses the refinement loop of `ah spec refine`
 ([Spec-Writing.md → Specification Refinement Methodology](../Spec-Writing.md#specification-refinement-methodology)).
 A finding against design is filed as a spec issue, and a fix is proposed as a
 spec change that waits for the operator's approval. A finding against an
-authoritative requirement is never filed as work. It becomes a
+requirement is never filed as work. It becomes a
 `requirements.change` question for the operator
-([Spec-Writing.md → Findings against authoritative requirements](../Spec-Writing.md#findings-against-authoritative-requirements)).
+([Spec-Writing.md → Findings against requirements](../Spec-Writing.md#findings-against-requirements)).
 
 Most of what a spec review finds is in the text alone: two statements that
 cannot both hold, a statement the project has moved past, a behaviour nothing
@@ -66,7 +66,7 @@ answers once. A finding that the code already contradicts is handed to a
 ### Conformance audit
 
 Each iteration takes one spec section, lists its normative statements and each
-authoritative requirement's "Observed" clause, and checks each one against the
+requirement's "Observed" clause, and checks each one against the
 code and the tests. The highest-yield sources are a spec that changed after the
 code that implements it, and code that changed after its spec. Sections are
 therefore picked in order of the gap between the spec's last change and the
@@ -452,5 +452,5 @@ workspace is below its floor, the workspace has been hunted out for now, and
   rank drops.
 - **QA isolation.** A `qa-session` campaign runs in a VM or sandbox and never
   sends input events to the host desktop.
-- **Requirements.** A spec-review finding against an authoritative requirement
+- **Requirements.** A spec-review finding against a requirement
   produces a `requirements.change` question and no issue.

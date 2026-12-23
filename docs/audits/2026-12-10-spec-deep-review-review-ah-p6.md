@@ -97,7 +97,7 @@ draft).
    backend never saw. Reprobuild's reattach delivers "remaining events", not
    a replay from a cursor (reprobuild-pm spec/Distributed-Execution.md:663-668
    @56b9e70e). Define a per-platform-run backend cursor.
-5. **medium.** RTX-AREQ1 forbids test CPU on the front-end's machine, but
+5. **medium.** RTX-REQ1 forbids test CPU on the front-end's machine, but
    selection and placement (RTX:204-208, :224) never exclude the front-end's
    host. specs/CLI/executor.md:174 shows a laptop enrolled as an executor.
 6. **medium.** Agentic-Issue-Tracking.md:675-682 reports an unfiled finding to

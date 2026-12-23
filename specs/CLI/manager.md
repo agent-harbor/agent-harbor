@@ -206,8 +206,8 @@ ah manager tui --workspace <DIR> [--print-seed] [--no-sandbox]
 
 DESCRIPTION
   Launch the Manager as an interactive TUI in the current directory, seeded
-  from the workspace (Manager-Agent.md § The seed script, FM-AREQ4,
-  FM-AREQ36; approved by the operator 2026-11-24). The current directory
+  from the workspace (Manager-Agent.md § The seed script, FM-REQ4,
+  FM-REQ36; approved by the operator 2026-11-24). The current directory
   supplies the tools and the environment; the workspace supplies the
   Manager's state, configured in <DIR>/.agents/config.toml
   ([manager_agent.context], [manager_agent.seed]).
@@ -303,15 +303,15 @@ composition instead of its items:
 - the mean time between restarts.
 
 `--json` prints the same as one document. The behaviour is in
-[Manager-Agent.md → Zero-Compaction Rolling Session Restart](../Manager-Agent.md#zero-compaction-rolling-session-restart-fm-areq24),
+[Manager-Agent.md → Zero-Compaction Rolling Session Restart](../Manager-Agent.md#zero-compaction-rolling-session-restart-fm-req24),
 item 6.
 
-## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
+## The Manager's conversation and requirement tools (`ah agent conversation`, `ah agent areq`)
 
 Decided (operator, 2026-11-18: "When I say that the manager is given tools to
 do something, I typically mean having suitable `ah agent` commands and having
 corresponding instructions how to use them."; details accepted 2026-11-19). The
-requirements are [Manager-Agent.md → FM-AREQ41..FM-AREQ50](../Manager-Agent.md#fm-areq45-the-manager-can-start-conversations);
+requirements are [Manager-Agent.md → FM-REQ41..FM-REQ50](../Manager-Agent.md#fm-req45-the-manager-can-start-conversations);
 this section owns the commands' syntax. They run inside a session. A
 Manager-only command is refused with exit 2, naming the reason, unless
 `AH_SESSION_ID` names a session whose task carries the `ah.manager.role` label
@@ -332,7 +332,7 @@ ah agent conversation history <CONVERSATION> [--turns <N>] [--since <TIME>]
 ah agent conversation current
 ```
 
-- `start` creates a conversation (`FM-AREQ45`), posts the message as the
+- `start` creates a conversation (`FM-REQ45`), posts the message as the
   Manager's first turn, records a journal entry, and prints the conversation id.
   `--reason split` requires `--split-from`. `--why` records the origin reason
   in the Manager's words (the event, the scheduled task's finding, or the topic
@@ -340,8 +340,8 @@ ah agent conversation current
 - `reply` posts the Manager's answer as a Manager turn of the conversation; the
   turn carries the id of the session that wrote it (from `AH_SESSION_ID`),
   so `history` and `ah session transcript` can find it.
-- `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
-  `settle` is refused, naming them, while a proposed AREQ or an open feedback
+- `settle` / `reopen` set the state (`FM-REQ46`, which also owns the rule that
+  `settle` is refused, naming them, while a proposed requirement or an open feedback
   request belongs to the conversation).
 - `history` prints the turns, oldest first, each with the id of the session
   that served it, for `ah session transcript`: the conversation's session, or
@@ -364,23 +364,23 @@ ah agent areq list [--stage <STAGE>]... [--undelivered] [--stuck] [--approved-by
 ah agent areq show <ID>
 ```
 
-- `propose` writes the card into the governing spec file (`FM-AREQ41`): on
+- `propose` writes the card into the governing spec file (`FM-REQ41`): on
   `--branch` (default: the repository's agentic mainline; any other branch must
   be an active branch), with the next free number of its namespace, an
   `Origin:` line naming the calling conversation and `--origin` (the
-  operator's words), and the status the approval policy allows (`FM-AREQ50`):
+  operator's words), and the status the approval policy allows (`FM-REQ50`):
   `--status approved` is refused under `manual` and is written
   `[status:approved by policy:<value>] [origin:agent]
 [approved-by:policy:<value>]`. It commits and pushes the edit the way the
   branch takes spec edits (the landing queue, or a pull request to `latest`),
-  appends a journal entry naming the policy, and prints the id. The AREQ is in
+  appends a journal entry naming the policy, and prints the id. The requirement is in
   the ledger once the edit is pushed.
-- `track` appends a journal entry naming the AREQ and the milestones or
-  sessions that no file names yet (`FM-AREQ43`); `--remove` records that they
+- `track` appends a journal entry naming the requirement and the milestones or
+  sessions that no file names yet (`FM-REQ43`); `--remove` records that they
   no longer work on it.
 - `withdraw` writes `[status:withdrawn]` and the reason on the caller's own
   proposed card.
-- `list` and `show` print the ledger (`FM-AREQ40`, `FM-AREQ44`) and are also
+- `list` and `show` print the ledger (`FM-REQ40`, `FM-REQ44`) and are also
   allowed outside a Manager session, read-only.
 - There is no `approve`: an agent approves only by writing a card under the
   approval policy (`propose --status approved`); the operator approves from the

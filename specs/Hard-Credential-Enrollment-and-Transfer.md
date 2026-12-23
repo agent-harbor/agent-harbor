@@ -14,8 +14,8 @@ related:
 
 # Hard-Credential Enrollment & Credential Transfer
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6, CRED-AREQ9
-([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ4, CRED-REQ6, CRED-REQ9
+([Credential-Automation.md § Requirements](Credential-Automation.md#requirements)).
 
 ## Overview
 
@@ -52,7 +52,7 @@ This specification defines two user-facing workflows in the credential-automatio
 
 ## Part 1 — Soft-Credential Capture & Hard-Credential Enrollment
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ4, CRED-REQ9.
 
 ### 1.1 Principle: Warm Soft Credentials First, Optional Hard Credentials for Unattended Renewal
 
@@ -88,7 +88,7 @@ and disclosed in the transparency and Advanced expanders.
 
 ### 1.2 Per-Provider Capability Descriptor
 
-Serves: CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-REQ3, CRED-REQ4.
 
 The WebUI renders the consent step from a per-provider descriptor served by
 `GET /api/v1/login-capabilities/{provider}` so copy and available options are data-driven:
@@ -137,7 +137,7 @@ missing control, and refuses enrollment of a hard factor (§1.5) and transfer of
 
 ### 1.3 The Consent UX
 
-Serves: CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-REQ3, CRED-REQ4.
 
 ```
 Connect your ChatGPT account
@@ -183,7 +183,7 @@ Your agents will be able to use Deep Research, Pro models, Projects, and your pl
 
 ### 1.4 Contract Additions
 
-Serves: CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-REQ3, CRED-REQ4.
 
 `CreateLoginRequest` (`ah-rest-api-contract` + `ah-rest-client`) carries three optional fields that
 default to the soft-credential-only (`SessionOnly` / `HumanAlways`) posture:
@@ -205,7 +205,7 @@ establish. `LoginAutonomy` maps 1:1 onto `ah_credentials::two_factor::AutonomyLe
 
 ### 1.5 Post-Login Capture and Enrollment Behavior
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ4.
 
 On the `completed` transition (or inline during the driven login), Agent Harbor **always captures
 the soft credential** produced by the session (extracting a `SessionBundle` via
@@ -370,7 +370,7 @@ extra flags the pending credentials need: `--pages`, `--totp-key-stdin`, `--serv
 
 ### 1.6 Multi-Profile Personal Browser Onboarding & Batch Automation
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ4, CRED-REQ9.
 
 Power users frequently maintain many LLM subscriptions isolated across distinct personal browser
 profiles (`Default`, `Profile 1`, `Profile 2`, … in Chrome, Brave, Edge, Arc, or Firefox) before
@@ -433,7 +433,7 @@ Harbor provides a **multi-profile discovery and batch onboarding** flow (`ah cre
 
 ## Part 2 — Credential Transfer (Local → Remote Server / Platform)
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ6, CRED-REQ9.
 
 ### 2.1 Goal
 

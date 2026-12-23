@@ -79,7 +79,7 @@
       "$ref": "#/$defs/operator_block"
     },
     "inference": {
-      "description": "Approved 2026-11-26 (Fleet-Balance/Inference-Remedies.md, Acquisition open or capped; FBAL-AREQ16): whether the workspace can buy more inference. While capped, the bottleneck names inference as the workspace's limit and only the free inference remedies are offered. Optional until approved; absent reads as open.",
+      "description": "Approved 2026-11-26 (Fleet-Balance/Inference-Remedies.md, Acquisition open or capped; FBAL-REQ16): whether the workspace can buy more inference. While capped, the bottleneck names inference as the workspace's limit and only the free inference remedies are offered. Optional until approved; absent reads as open.",
       "type": "object",
       "additionalProperties": false,
       "required": ["acquisition", "reason"],
@@ -623,7 +623,7 @@
       ],
       "properties": {
         "near_limit": {
-          "description": "Approved 2026-11-26 (Fleet-Balance/Remedies.md, Near the practical limit; FBAL-AREQ16): how far the fleet is from its end state. near-practical-limit: the operator binds, resolved without them is at least fleet.balance.operator.near-limit-autonomy over at least 20 answers, their active time is at least fleet.balance.operator.healthy-active-hours, and the reasonable remedies are exhausted; remedies-left: the first three hold and remedies remain; otherwise normal. Optional: a presentation computes it while absent.",
+          "description": "Approved 2026-11-26 (Fleet-Balance/Remedies.md, Near the practical limit; FBAL-REQ16): how far the fleet is from its end state. near-practical-limit: the operator binds, resolved without them is at least fleet.balance.operator.near-limit-autonomy over at least 20 answers, their active time is at least fleet.balance.operator.healthy-active-hours, and the reasonable remedies are exhausted; remedies-left: the first three hold and remedies remain; otherwise normal. Optional: a presentation computes it while absent.",
           "type": "string",
           "enum": ["normal", "remedies-left", "near-practical-limit"]
         },

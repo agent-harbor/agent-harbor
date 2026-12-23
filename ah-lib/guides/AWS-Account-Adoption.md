@@ -11,7 +11,7 @@ proven.
 The specs are authoritative and this guide does not repeat their tables:
 
 - [Cloud-VM-AWS-Account-Contract.md](../../specs/Cloud-VM-AWS-Account-Contract.md):
-  the contract (AWC-AREQ1 to AWC-AREQ10), its parameters, the doctor, audit
+  the contract (AWC-REQ1 to AWC-REQ10), its parameters, the doctor, audit
   and reap rules, and the known gaps.
 - [CLI/cloud-aws.md](../../specs/CLI/cloud-aws.md): `ah cloud aws doctor`,
   `audit` and `reap`, their JSON documents and exit codes.
@@ -28,17 +28,17 @@ that nothing it created keeps costing money after the session. It can keep
 that promise only on an account set up in a known way. The contract states
 that setup. `ah` depends on what the contract states and the doctor can
 verify, never on Terraform, account layout, or role and resource names
-(AWC-AREQ1).
+(AWC-REQ1).
 
 ### The layers
 
 The deadline tag (`ah:deadline`) is the single source of truth. Every
 cleanup layer reads it, and each layer works without the others
-(AWC-AREQ5):
+(AWC-REQ5):
 
 | Layer                       | What it does                                                                                                                          | Who provides it                                               |
 | :-------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------ |
-| Tags (AWC-AREQ4)            | `ah:managed`, `ah:run`, `ah:session`, `ah:deadline`, `ah:owner`, set in the create call itself                                        | `ah` sets them; the account's policy requires them            |
+| Tags (AWC-REQ4)             | `ah:managed`, `ah:run`, `ah:session`, `ah:deadline`, `ah:owner`, set in the create call itself                                        | `ah` sets them; the account's policy requires them            |
 | L1, teardown and the ledger | The session's end deletes everything its run created and proves it by describing the run tag; a local per-run ledger records every id | `ah`                                                          |
 | L2, the guest's dead-man    | `InstanceInitiatedShutdownBehavior=terminate` plus a power-off at the deadline from user data; volumes `DeleteOnTermination`          | `ah`, at launch                                               |
 | L3, the account reaper      | A scheduled function deletes `ah:managed` resources past their deadline, without `ah`, the vault or any person                        | The account                                                   |
@@ -52,19 +52,19 @@ deadline (at most `limits.max_deadline` after creation) by more than
 
 ### Requirements the operator acts on
 
-- **AWC-AREQ2, credentials.** Launches mint a short-lived STS session,
+- **AWC-REQ2, credentials.** Launches mint a short-lived STS session,
   narrowed by a session policy to the run's tag, from one credential source.
   The long-lived secret lives only in the vault.
-- **AWC-AREQ3, roles.** Roles are defined by capability: provisioner,
+- **AWC-REQ3, roles.** Roles are defined by capability: provisioner,
   optional guest instance profile, reaper and budget action. The contract's
   table lists what each must and must not do. A permission boundary (or a
   service control policy) caps the provisioner.
-- **AWC-AREQ4 and AWC-AREQ5.** The account's policies require the tags at
+- **AWC-REQ4 and AWC-REQ5.** The account's policies require the tags at
   creation, and the account runs the reaper (L3), the budget (L4) and the
   boundary (L5).
-- **AWC-AREQ6.** `ah` refuses a real launch until the doctor has passed
+- **AWC-REQ6.** `ah` refuses a real launch until the doctor has passed
   recently on the current configuration.
-- **AWC-AREQ9.** No secret in Terraform state, ever.
+- **AWC-REQ9.** No secret in Terraform state, ever.
 
 `ah` enforces the tags, the deadline cap, the allowlists, the volume limit,
 the instance and vCPU counts, teardown and the dead-man. The account must
@@ -95,7 +95,7 @@ doctor looks for the reaper in the first region of
 ### By hand, or with your own tooling
 
 Any implementation passes if the doctor passes: CloudFormation, the console,
-or an existing landing zone (AWC-AREQ1). The module README's "Adapting it, or
+or an existing landing zone (AWC-REQ1). The module README's "Adapting it, or
 writing your own" lists what must hold, and `policies.tf` is the reference
 policy text. Check your policies with the IAM policy simulator before you
 rely on them.

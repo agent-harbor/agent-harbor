@@ -178,7 +178,7 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   the purpose `voice.contextual_pass`, the `fast` tier, `answer = json` (the `Correction` records) and
   the deadline below, in a warm one-shot session where the agent offers one; the conversation-kind
   router makes the same kind of call
-  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
+  ([External-Conversation-Routing.md → CKR-REQ1](External-Conversation-Routing.md#ckr-req1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
   Its typed failures are logged as rejections (`late` for `timeout`, `no_model` for
   `no_fast_model` and `no_one_shot_mode`, `failed` otherwise).
   The account or subscription is chosen automatically by the
@@ -190,7 +190,7 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   which, unless the operator configures it, the tier resolver takes from ah-lib's world data: the
   `fast` models of the provider catalog for the agent's provider, limited to the models the installed
   version of the agent offers
-  ([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)). The model names live
+  ([ah-lib-overview.md → AHLIB-REQ1](ah-lib/ah-lib-overview.md#ahlib-req1)). The model names live
   in that world data, per provider, and in the agent's own catalog, per version; not in this spec.
   Every LLM provider has a fast model, so a tier that resolves to no model is a gap in that data,
   which the upkeep check reports

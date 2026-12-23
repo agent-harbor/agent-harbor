@@ -1,12 +1,12 @@
 # One Transparent Capture Path for Local and Remote Mode
 
-> **Status:** ☐ Planned. The authoritative requirements below were stated by
+> **Status:** ☐ Planned. The requirements below were stated by
 > the operator on 2026-11-01. The design is a proposal: nothing here is
 > implemented yet, and the sections it supersedes describe what runs today
 > (§ What this replaces). The operator answered UCP-Q1 to UCP-Q6 on
 > 2026-11-03 (§ Decisions).
 >
-> Namespace `UCP` (unified capture path): requirements `UCP-AREQn`,
+> Namespace `UCP` (unified capture path): requirements `UCP-REQn`,
 > milestones `UCP-Mn`, questions `UCP-Qn`.
 
 ## The problem
@@ -48,14 +48,14 @@ The two modes differ in three ways that matter:
    their logging, the sandbox's egress rules and the tests exist twice, and
    behaviour drifts between them.
 
-## Authoritative Requirements
+## Requirements
 
 Stated by the operator on 2026-11-01 (in the session that diagnosed
 `ERR_PROXY_TUNNEL` in remote-mode Claude Code sessions). They change only by
 the operator's decision
-([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 
-### UCP-AREQ1: Local and remote mode capture an agent's provider traffic the same way
+### UCP-REQ1: Local and remote mode capture an agent's provider traffic the same way
 
 An agent's provider traffic is captured by one transparent mechanism whether
 the launch is local or remote. The only difference between the modes is
@@ -73,7 +73,7 @@ should cover both the local proxy and remote proxy case".
   which gets them in both modes alike. The integration tests of both modes
   run the same capture listener, and differ only in its upstream.
 
-### UCP-AREQ2: A remote-mode session gives event fusion everything a local one does
+### UCP-REQ2: A remote-mode session gives event fusion everything a local one does
 
 In remote mode, the session's recorder receives the same request-capture
 notifications as in local mode: expected tool calls, tool results, token
@@ -94,11 +94,11 @@ conditions as a local one.
 ### No impersonation of the agent's own login
 
 This is not a new requirement here. It is
-[ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
+[ACS-REQ1](3rd-Party-Agents/Credential-Switching.md#acs-req1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
 where an agent's measured behaviour lets the agent present a credential
 itself, Agent Harbor uses that way, and the proxy rewrites no field of the
 agent's own. Proxy-side substitution (M6) is the allowed alternative only
-where measurements rule out every other way. ACS-AREQ1 is stated for
+where measurements rule out every other way. ACS-REQ1 is stated for
 switching accounts. The operator's answer to UCP-Q1 (§ Decisions) refines
 when the proxy may touch an agent's auth headers, per agent and version. How
 that applies to the credential a remote-mode session **starts** with is
@@ -107,7 +107,7 @@ proxy's header handling.
 
 ## Design
 
-_Serves: UCP-AREQ1, UCP-AREQ2._
+_Serves: UCP-REQ1, UCP-REQ2._
 
 ```text
  agent process tree                      device                          proxy host
@@ -185,8 +185,8 @@ forwards follows UCP-Q1 and UCP-Q4.
   ([LLM-Request-Capture.md § The notification sink](LLM-Request-Capture.md#the-notification-sink)),
   and the egress allowlist admits the remote proxy's address for its port
   (Q93) instead of the provider hosts.
-- A devcontainer or VM guest (RLP-AREQ5) runs its capture listener in the
-  guest, with the host-side relay of RLP-AREQ5 as its upstream path to the
+- A devcontainer or VM guest (RLP-REQ5) runs its capture listener in the
+  guest, with the host-side relay of RLP-REQ5 as its upstream path to the
   proxy. The guest never holds the device token. How the guest's listener
   reaches the host relay is a refinement of
   [Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests),
@@ -233,7 +233,7 @@ Read as four rules, applied per agent and version:
    that the agent itself can take a new account's credential mid-session
    with its auth headers untouched (M1 to M4 of
    [Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md#methods)),
-   that is the path, as ACS-AREQ1 already says.
+   that is the path, as ACS-REQ1 already says.
 2. **Open-source agents: chosen from the source.** For each version, the
    source decides which path is easier to build, agent-side rotation or the
    proxy's header intervention. Proxy-side intervention does not have to wait
@@ -249,10 +249,10 @@ Read as four rules, applied per agent and version:
    resumes the session by restarting the agent with the new account's
    start-up credentials.
 
-What this changes elsewhere: ACS-AREQ1 allows M6 (substitution) only where
+What this changes elsewhere: ACS-REQ1 allows M6 (substitution) only where
 measurements rule out M1 to M4. Rule 2 relaxes that for open-source agents,
 and rules 3 and 4 add the blessing and the stop-and-resume fallback. Both are
-changes to an authoritative requirement. The amended ACS-AREQ1 wording is
+changes to a requirement. The amended ACS-REQ1 wording is
 drafted in [Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
 only after the operator approves it.
 
@@ -374,7 +374,7 @@ The questions the operator's answers raised for switching were decided
 on 2026-11-03 and are recorded in
 [Credential-Switching.md § Decisions](3rd-Party-Agents/Credential-Switching.md#decisions):
 Q3 (cloaking is an opt-in with a disclaimer), Q4 (today's substitution is
-reviewed against the amended ACS-AREQ1 and put behind configuration flags,
+reviewed against the amended ACS-REQ1 and put behind configuration flags,
 ACS-M1 to ACS-M4) and Q5 (an agent blesses a closed-source version after an
 independent review).
 
@@ -401,12 +401,12 @@ everything on the proxy host except its header handling (UCP-Q1, UCP-Q4).
   proxy as its upstream for one agent (Claude Code), on Linux, unsandboxed:
   no proxy variable, full notifications to the recorder, shielding on. The
   remote leg uses `/p/` over the verified-CA TLS connection, with the token
-  on the credential pipe. Verified by the UCP-AREQ2 test with the probe
+  on the credential pipe. Verified by the UCP-REQ2 test with the probe
   agent, and by the real Claude Code against a simulated provider.
 - **UCP-M2.** Every agent that remote mode serves, the Linux sandbox (Q93,
   the notification sink), macOS, and the removal of the device relay's
   `CONNECT` path.
-- **UCP-M3.** Devcontainer and VM guests (RLP-AREQ5).
+- **UCP-M3.** Devcontainer and VM guests (RLP-REQ5).
 - **UCP-M4.** UCP-Q1's and UCP-Q4's rules for the start-up credential and
   the remote proxy's header handling, UCP-Q5's nested agents, and UCP-Q6's
   refresh handling for rotating logins on the device.

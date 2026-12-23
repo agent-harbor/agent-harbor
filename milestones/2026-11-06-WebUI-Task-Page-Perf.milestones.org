@@ -14,9 +14,9 @@
   :END:
 
   Operator reports of 2026-11-06. The page took too long to show session data,
-  and "Try again" after an error was slow too; both are PLB-AREQ1 to PLB-AREQ6
+  and "Try again" after an error was slow too; both are PLB-REQ1 to PLB-REQ6
   in the load-budget spec, with the operator's words quoted there. Switching
-  Activity and Terminal lost the changes sidebar's state; that is TDP-AREQ16 in
+  Activity and Terminal lost the changes sidebar's state; that is TDP-REQ16 in
   the task-details spec.
 
   The work moved here from `nixos-ci-bare-004:webui-taskpage@agent-upgrades`,
@@ -32,8 +32,8 @@
    :END:
 
 *** Deliverables
-    - [X] TDP-AREQ16 (sidebars keep their state across the view switch) in specs/WebUI-Task-Details-Page.md
-    - [X] PLB-AREQ1 to PLB-AREQ6 (load budget, progressive order, ETag, client cache, retry, step-up) in specs/WebUI-Task-Page-Load-Budget.md
+    - [X] TDP-REQ16 (sidebars keep their state across the view switch) in specs/WebUI-Task-Details-Page.md
+    - [X] PLB-REQ1 to PLB-REQ6 (load budget, progressive order, ETag, client cache, retry, step-up) in specs/WebUI-Task-Page-Load-Budget.md
     - [X] Baseline recorded as "not yet measured" with the known code facts (no ETag on session or history reads, no client cache)
 
 *** Verification

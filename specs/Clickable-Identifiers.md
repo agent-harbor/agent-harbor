@@ -1,6 +1,6 @@
 # Clickable Identifiers — Turning Agent Harbor's Unique Identifiers into Links
 
-**Status:** Authoritative requirements approved by the developer; the design below serves them.
+**Status:** Requirements approved by the developer; the design below serves them.
 **Audience:** TUI/CLI developers, WebUI developers, REST/daemon owners
 **Related:** [ah-agent-record.md](ah-agent-record.md) (SessionViewer UI),
 [AHR-Event-Fusion.md](AHR-Event-Fusion.md) (the recorder's event pipeline),
@@ -26,12 +26,12 @@ third-party TUI's screen scrolls and is rewritten constantly. Recognition is the
 **registry of the identifiers that exist**, populated from several sources, run by **one annotation
 stage** over everything a session shows, and tied at every moment to the screen as it is.
 
-## Authoritative requirements
+## Requirements
 
 Stated by the developer on 2026-11-16. Namespace `CLK`. Only the developer changes these; the
 design below serves them.
 
-### CLK-AREQ1: Clicking a file path opens that file
+### CLK-REQ1: Clicking a file path opens that file
 
 A file path shown in a session's output (native TUI, Agent Activity cards, thoughts, tool results,
 diffs) opens its file, in the same way in the terminal SessionViewer and the WebUI. Paths cited
@@ -39,7 +39,7 @@ absolute, workspace-relative, cwd-relative, bare or with `:line[:col]` all resol
 existing file is not a link. _Why:_ agents cite paths constantly and finding them by hand is slow.
 _Observed:_ the real-agent E2E scenario in which a printed path is clicked on every surface.
 
-### CLK-AREQ2: Every unique Agent Harbor identifier is clickable
+### CLK-REQ2: Every unique Agent Harbor identifier is clickable
 
 Besides file paths, at least these kinds become links wherever they appear, and any further kind of
 unique identifier Agent Harbor introduces joins the same mechanism by registering with it (no new
@@ -47,7 +47,7 @@ scanning or rendering code per kind):
 
 - **milestone identifiers** (as defined by [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md)) and
   **issue identifiers** (as defined by [Issue-Files.md](../ah-lib/specs/Issue-Files.md));
-- **authoritative requirement identifiers** (`<NS>-AREQ<n>`);
+- **requirement identifiers** (`<NS>-REQ<n>`);
 - **git commits**, in **long and short** (abbreviated) form;
 - **session identifiers**: session ids (full and short), session names, and the `<host>:<name>`
   session handles of [Session-Handles.md](Session-Handles.md);
@@ -55,7 +55,7 @@ scanning or rendering code per kind):
   terminal makes and must keep making;
 - **glossary terms**: the terms (and their listed aliases) that the project glossary defines. They
   are marked like the other kinds and, in addition, explain themselves on hover
-  ([CLK-AREQ10](#clk-areq10-a-glossary-term-shows-its-definition-on-hover-after-a-short-delay-and-at-once-on-a-click)).
+  ([CLK-REQ10](#clk-req10-a-glossary-term-shows-its-definition-on-hover-after-a-short-delay-and-at-once-on-a-click)).
 
 Only text that is a real, currently known identifier becomes a link; plausible-looking text that
 resolves to nothing stays inert. An identifier that resolves to several things (a bare `M6` in a
@@ -64,7 +64,7 @@ these identifiers are how agents and developers refer to work; each is one click
 _Observed:_ per kind, a scenario prints the identifier and a click opens the right thing; a printed
 non-identifier of the same shape is not marked.
 
-### CLK-AREQ3: Clickable things are visibly marked, in one style across both viewers
+### CLK-REQ3: Clickable things are visibly marked, in one style across both viewers
 
 A clickable identifier is visible as such without hovering, and the marking has **one style
 definition per kind that the WebUI viewer and the TUI session viewer both apply** (the same color
@@ -73,13 +73,13 @@ of it. _Why:_ the user must see what can be clicked, and the two viewers must no
 golden screenshots/snapshots of both viewers for the same scenario, and a check that both read the
 same style table.
 
-### CLK-AREQ4: Every surface that shows session content supports it
+### CLK-REQ4: Every surface that shows session content supports it
 
 The native-TUI view and the Agent Activity view of the terminal SessionViewer, and the activity
 timeline and live terminal panel of the WebUI Task Details page. The same scenario file is asserted
 on every surface.
 
-### CLK-AREQ5: Matching is by an identifier registry with constant-time lookup
+### CLK-REQ5: Matching is by an identifier registry with constant-time lookup
 
 Identifiers are recognized by looking candidate tokens up in a **registry**, a table of every known
 identifier that is **populated from various sources** (the workspace file index, milestone and issue
@@ -100,7 +100,7 @@ build and 178–196 µs on the test build of `just test-rust-package ah-identifi
 i9-13900K, best of 50 runs (`crates/ah-identifiers/benches/annotate_screen.rs`,
 [Measurements](#measurements)).
 
-### CLK-AREQ6: What is marked and what a click opens always match what is displayed now
+### CLK-REQ6: What is marked and what a click opens always match what is displayed now
 
 Whatever the third-party agent's TUI does to its screen, the marks a viewer shows, their styles and
 what a click on them opens correspond to the content displayed at that moment. A click never opens
@@ -110,7 +110,7 @@ every way a TUI changes it (scrolling, in-place redrawing, clearing, resizing, s
 each asserting the marks and a click against the screen as it is at that moment, driven through a
 real PTY with the `tui-testing` primitives.
 
-### CLK-AREQ7: What opens, per kind, is configurable in the TUI and fixed in the WebUI
+### CLK-REQ7: What opens, per kind, is configurable in the TUI and fixed in the WebUI
 
 In the WebUI the clicked content is shown in the sidebar that shows the session branch's changes
 (for files, a diff when the session modified the file). In the TUI **each kind has its own
@@ -118,7 +118,7 @@ configurable "open" command** (for example an editor for files, a diff viewer fo
 `ah session view` for session identifiers), with a sensible default per kind. A command can be
 assigned to each kind independently of the others.
 
-### CLK-AREQ8: Every split the viewer opens goes through one routine
+### CLK-REQ8: Every split the viewer opens goes through one routine
 
 Opening an editor, a diff viewer, a terminal, a follower pane (`show-sandbox-execution`) or any
 other view beside the session uses **one shared routine**. Under an outer multiplexer that can split,
@@ -130,7 +130,7 @@ session again. The routine marks the panes it opened so that the next request, a
 can find them. _Observed:_ opening several kinds in a row leaves the session pane's size unchanged
 and stacks the others in the side half, under tmux, under zellij and under the built-in multiplexer.
 
-### CLK-AREQ9: Identifiers are recognized in one place, for every surface and every text source
+### CLK-REQ9: Identifiers are recognized in one place, for every surface and every text source
 
 One filter decides what is an identifier, and its output reaches **every** viewer: the terminal
 SessionViewer's native-TUI view, the WebUI's native-TUI (xterm.js) view, and the Agent Harbor
@@ -142,7 +142,7 @@ correct and fast, and parity between surfaces by construction. _Observed:_ a tes
 same content through each source and asserts all surfaces receive the same marks; a review check that
 no viewer contains its own identifier detection.
 
-### CLK-AREQ10: A glossary term shows its definition on hover after a short delay, and at once on a click
+### CLK-REQ10: A glossary term shows its definition on hover after a short delay, and at once on a click
 
 A glossary term is highlighted wherever it appears, in the same marking mechanism as every other
 kind, and holding the pointer over it for a short, configurable delay shows a tooltip with the
@@ -181,11 +181,11 @@ and the Playwright tests under `webui/e2e-tests/`.
 
 ## User-facing behavior
 
-_Serves: CLK-AREQ1, CLK-AREQ3, CLK-AREQ4, CLK-AREQ7._
+_Serves: CLK-REQ1, CLK-REQ3, CLK-REQ4, CLK-REQ7._
 
 ### Terminal (SessionViewer)
 
-_Serves: CLK-AREQ1, CLK-AREQ3, CLK-AREQ4, CLK-AREQ7._
+_Serves: CLK-REQ1, CLK-REQ3, CLK-REQ4, CLK-REQ7._
 
 - Marked identifiers are visibly styled without hovering, in the style of their kind (see
   [Marking style](#marking-style)); hovering adds an emphasis, the cursor becomes a pointer
@@ -202,7 +202,7 @@ is reachable without a mouse.
 
 ### WebUI (Task Details page)
 
-_Serves: CLK-AREQ1, CLK-AREQ3, CLK-AREQ4, CLK-AREQ7._
+_Serves: CLK-REQ1, CLK-REQ3, CLK-REQ4, CLK-REQ7._
 
 - Marked identifiers in the activity timeline (thought text, tool output,
   `EDITED`/`READ`/`DELETED` cards, native-output blocks) and in the live terminal panel render as
@@ -218,7 +218,7 @@ _Serves: CLK-AREQ1, CLK-AREQ3, CLK-AREQ4, CLK-AREQ7._
 
 ## Architecture: one registry, one annotation stage, a sidecar source map
 
-_Serves: CLK-AREQ2, CLK-AREQ5, CLK-AREQ9._
+_Serves: CLK-REQ2, CLK-REQ5, CLK-REQ9._
 
 The decision "this span of text is an identifier of kind K naming target T" is made by **one
 annotation stage on the executor** (the process that drives the session, co-located with the
@@ -239,7 +239,7 @@ workspace and the recorder's model of the session's terminal) and travels with t
 
 ### Where the one filter sits
 
-_Serves: CLK-AREQ5, CLK-AREQ9._
+_Serves: CLK-REQ5, CLK-REQ9._
 
 The filter is the recorder's annotation stage, at the point where the recorder writes the AHR: after
 its vt100 model (`TerminalState::process_data`) has taken a PTY chunk, and where it writes each
@@ -256,11 +256,11 @@ redraws) are replaced by the stage, and the WebUI terminal's own matchers by its
   [The annotation stage](#the-annotation-stage), against 16–599 µs the vt100 model already spends
   on the same chunk, and 26–28 µs (2.3 KiB thought) to 118–121 µs (9 KiB tool result) per event.
 - Recording the spans in the AHR makes replay, every viewer and every later reader receive the same
-  marks (CLK-AREQ9, parity by construction).
+  marks (CLK-REQ9, parity by construction).
 
 ### The registry
 
-_Serves: CLK-AREQ2, CLK-AREQ5._
+_Serves: CLK-REQ2, CLK-REQ5._
 
 A table of known identifiers per **kind**. A kind registers a normalizer (how a candidate token is
 cleaned and keyed), the **sources** that add and remove its entries, the candidates an entry yields,
@@ -293,21 +293,21 @@ A new source or kind adds registry code only; the stage and the clients do not c
 
 #### Kind precedence
 
-_Serves: CLK-AREQ2._
+_Serves: CLK-REQ2._
 
 A token is offered to the kinds in this order, and the first kind that knows it marks it: URL,
 session name or held handle, file, requirement, milestone, issue, commit, session id, superseded
 handle, glossary term. A held session handle claims its whole extent ahead of a file name its host reads as
 (`mac-mini.local`), and a handle that resolves only to the session that held it last comes after
-every other kind, as TLINK-AREQ9 requires, so `Cargo.toml:dependencies` stays a file. The other
+every other kind, as TLINK-REQ9 requires, so `Cargo.toml:dependencies` stays a file. The other
 kinds' shapes barely overlap (a path has a `/` or an extension, a requirement id ends in
-`-AREQ<n>`, a milestone id is uppercase, a commit or session id is hex digits), and where two could
+`-REQ<n>`, a milestone id is uppercase, a commit or session id is hex digits), and where two could
 match, the more specific shape goes first, so the order never hides an identifier that only a later
 kind knows.
 
 #### Ambiguity and short forms per kind
 
-_Serves: CLK-AREQ2._
+_Serves: CLK-REQ2._
 
 - **Milestone** ids are unique within one milestone file only
   ([Milestones-Files.md](../ah-lib/specs/Milestones-Files.md)), so a bare `M6` names every
@@ -315,7 +315,7 @@ _Serves: CLK-AREQ2._
   CLK5: the session's repository first, then the plan the session works on).
 - **Issue** ids are the issue file's stem (`2026-09-26-review-run-hangs-…`), unique within a
   repository's `issues/` folder; several repositories of a workspace can each have one.
-- **Requirement** ids `<NS>-AREQ<n>` are unique within a repository
+- **Requirement** ids `<NS>-REQ<n>` are unique within a repository
   ([Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md), rule 1), so they are
   ambiguous only across the repositories of a workspace.
 - **Commits** are recognized from **7 hex digits**, the shortest abbreviation git prints by default
@@ -326,19 +326,19 @@ _Serves: CLK-AREQ2._
   1 000 000 / 16⁷ ≈ 0.4 %, the rate at which a hex word that is not meant as a commit gets marked.
 - **Session ids** are recognized in full (canonical `8-4-4-4-12` hex, any case, with the child
   suffix `<uuid>.<suffix>` of `ah review`) and as short ids of at least **8** hex digits, the length
-  `ah session list` prints, whose `-` sit where the canonical form has them (TLINK-AREQ1). A prefix
-  that names several sessions offers all of them, as CLK-AREQ2 requires of a short hash.
-- **Session names and handles** link in the spellings TLINK-AREQ1 and TLINK-AREQ9 give
+  `ah session list` prints, whose `-` sit where the canonical form has them (TLINK-REQ1). A prefix
+  that names several sessions offers all of them, as CLK-REQ2 requires of a short hash.
+- **Session names and handles** link in the spellings TLINK-REQ1 and TLINK-REQ9 give
   (`<qualifier>:<name>` with the qualifier compared case-insensitively, `@<name>`, a bare name that
   holds `@`, `@<label>` and `<host>:<label>`), because those are the spellings agents and managers
   quote. Which spellings a session gets, and the superseded and ambiguous answers of
-  [Session-Handles.md](Session-Handles.md) SH-AREQ5 and SH-AREQ7, are decided by the session source
+  [Session-Handles.md](Session-Handles.md) SH-REQ5 and SH-REQ7, are decided by the session source
   when it registers the session, so the stage only looks spellings up. A handle that several live
-  sessions answer to is not a link (TLINK-AREQ9, rule 3).
+  sessions answer to is not a link (TLINK-REQ9, rule 3).
 
 ### Registry sources
 
-_Serves: CLK-AREQ2, CLK-AREQ5, CLK-AREQ6._
+_Serves: CLK-REQ2, CLK-REQ5, CLK-REQ6._
 
 Every source runs on the executor beside the stage, adds and removes entries, and bumps the
 registry's **generation** on each change.
@@ -348,17 +348,17 @@ registry's **generation** on each change.
 | file index      | workspace files at the viewed snapshot                     | a walk of the workspace honoring VCS and Agent Harbor ignore rules, cached per `(session, snapshot)` | the recorder's filesystem change events for the workspace; a full-path citation (absolute, `./`, `../`, `~/`) that misses is checked with one `stat` before it is declared inert, so a file the agent just created is marked |
 | milestone files | `** <ID>:` headings of `*.milestones.org` and `*.plan.org` | a scan of the workspace's milestone files                                                            | re-parsing a milestone file when the file index reports it changed                                                                                                                                                           |
 | issue folders   | the stems of `issues/*.org` / `*.md`                       | the file index's `issues/` entries                                                                   | the file index (an added or deleted issue file is an added or removed issue)                                                                                                                                                 |
-| spec headings   | `### <NS>-AREQ<n>:` headings of Markdown specs             | a scan of the workspace's spec files                                                                 | re-parsing a spec when the file index reports it changed                                                                                                                                                                     |
+| spec headings   | `### <NS>-REQ<n>:` headings of Markdown specs              | a scan of the workspace's spec files                                                                 | re-parsing a spec when the file index reports it changed                                                                                                                                                                     |
 | commits         | object names of the session repository's commits           | `git rev-list --all` at session start                                                                | the repository's ref changes (a commit, fetch, rebase or branch deletion re-reads the reachable set; unreachable commits are removed)                                                                                        |
-| session store   | ids, names and handle spellings of the sessions in scope   | the broker's session list for the principal the session runs as                                      | the broker's session events: a session started, ended, renamed (SH-AREQ8) or its handle moved (SH-AREQ5)                                                                                                                     |
+| session store   | ids, names and handle spellings of the sessions in scope   | the broker's session list for the principal the session runs as                                      | the broker's session events: a session started, ended, renamed (SH-REQ8) or its handle moved (SH-REQ5)                                                                                                                       |
 | glossary        | the terms and aliases of `specs/Glossary.org`              | parsing the glossary file at the viewed snapshot                                                     | re-parsing the file when the file index reports it changed                                                                                                                                                                   |
 
 **A source changing while a session runs.** An added entry is marked in text already shown as well
 as in text shown later, because agents commonly name a file in a thought and then create it
-(CLK-AREQ1), and marks must match what is displayed now (CLK-AREQ6):
+(CLK-REQ1), and marks must match what is displayed now (CLK-REQ6):
 
 - **On screen**, the stage re-annotates the logical lines on screen when the generation changes (a
-  full screen is within the CLK-AREQ5 budget).
+  full screen is within the CLK-REQ5 budget).
 - **Event text and lines that left the screen** are reached through the stage's **miss table**:
   each candidate token of annotated text that resolved to nothing, but has the shape of some kind's
   key, is filed under the key it was looked up by (for a hex token, its first 7 digits as a commit
@@ -382,7 +382,7 @@ included, in event text already displayed as well as on the terminal.
 
 ### The annotation stage
 
-_Serves: CLK-AREQ5, CLK-AREQ6, CLK-AREQ9._
+_Serves: CLK-REQ5, CLK-REQ6, CLK-REQ9._
 
 The recorder already owns both inputs and writes both into the AHR that every viewer replays: the PTY
 stream with its vt100 `TerminalState` (the live screen) and the fused `RecAgentEvent` stream (thoughts,
@@ -410,7 +410,7 @@ later addition to the registry reaches them.
 The grid is known at all times (inherent to how Agent Harbor works, like a multiplexer), so the
 stage is correct under scrolling, redrawing, clearing, resizing and screen switches by construction:
 every line it annotates is a line of the grid as it is, and every mark is tied to the exact text it
-was made for (CLK-AREQ6). Because no client contains recognition, a remote WebUI needs no copy of
+was made for (CLK-REQ6). Because no client contains recognition, a remote WebUI needs no copy of
 any registry source.
 
 Candidate tokens are normalized first: surrounding punctuation, quotes and OSC-8 wrappers are
@@ -431,7 +431,7 @@ given snapshot and token, independent of index build order.
 
 ### Source-map format
 
-_Serves: CLK-AREQ6, CLK-AREQ9._
+_Serves: CLK-REQ6, CLK-REQ9._
 
 A map entry is a `(kind, span, targets)` triple:
 
@@ -499,7 +499,7 @@ text in the session, including an empty set when a text's marks went away.
 
 ### Transport
 
-_Serves: CLK-AREQ4, CLK-AREQ6, CLK-AREQ9._
+_Serves: CLK-REQ4, CLK-REQ6, CLK-REQ9._
 
 Spans are ordinary **session events** (`SessionEvent::IdentifierSpans`, with the `LinkSpans`
 batches of [Source-map format](#source-map-format)), persisted as AHR `RecAgentEvent`
@@ -523,7 +523,7 @@ registry. File bodies and diffs for the sidebar come from
 
 ### Client rendering and hit-testing
 
-_Serves: CLK-AREQ3, CLK-AREQ4, CLK-AREQ6._
+_Serves: CLK-REQ3, CLK-REQ4, CLK-REQ6._
 
 "Given the span map and a pointer position, is there a mark here and what are its targets?" is
 implemented twice, in Rust (the TUI viewers) and TypeScript (the WebUI DOM and the xterm.js terminal),
@@ -540,20 +540,20 @@ WebAssembly is an alternative, to be adopted only if measured cheaper than the c
 
 #### The WebUI terminal panel
 
-_Serves: CLK-AREQ4, CLK-AREQ6, CLK-AREQ9._
+_Serves: CLK-REQ4, CLK-REQ6, CLK-REQ9._
 
 The terminal panel keeps every behavior of [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md)
-TLINK-AREQ3 to TLINK-AREQ9 and takes the links from the stage's spans instead of its own matchers:
+TLINK-REQ3 to TLINK-REQ9 and takes the links from the stage's spans instead of its own matchers:
 
-| Behavior kept                                                                                                                                                                                                                                                                                                                          | On the stage's spans                                                                                                                                                                                                                                                                                                          |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TLINK-AREQ3, click: a file opens in the files sidebar through `createFileLinkOpener` (diff when modified, read-only otherwise, at the line), several candidates open a menu; a session switches by client-side route change, and hovering it warms it through the warm-item cache; a URL opens in a new tab with `noopener noreferrer` | The action follows the span's kind; a file target carries `path`, `line` and `modified_in_session`, so the panel sends no `resolve-path` request; a session target carries the session id; a URL's target is its text                                                                                                         |
-| TLINK-AREQ4, hover: underline, pointer cursor and a tooltip naming the action ("Open `src/lib.rs:12` in the sidebar", "Switch to session `<handle>` (`<short id>`)", "`2` files match `lib.rs`: click to choose")                                                                                                                      | The tooltip is built from the span's text, kind and targets (a session target carries its display handle and short id); the mark is visible before hover in the kind's style (CLK-AREQ3), and hover adds the emphasis                                                                                                         |
-| TLINK-AREQ5, keyboard: Ctrl+Shift+L and the Links… control list the links of the visible screen, top to bottom                                                                                                                                                                                                                         | The list is the spans placed on the visible rows, in row order                                                                                                                                                                                                                                                                |
-| TLINK-AREQ6, read-only viewers and ended sessions follow links the same way                                                                                                                                                                                                                                                            | Spans arrive on the session-event stream, which observers, watch-only viewers and recordings receive too                                                                                                                                                                                                                      |
-| TLINK-AREQ7, a wrapped token is one link across its rows; columns are cells, so a wide character before a token does not shift it; links work on the alternate screen; nothing is cached by buffer line                                                                                                                                | Spans are placed by logical-line text through the panel's logical-line reader, which joins wrapped rows and maps offsets to cells; the active buffer is read when the provider is asked; span sets are keyed by line text, never by buffer line                                                                               |
-| TLINK-AREQ8, the bytes written to xterm.js are the session's bytes                                                                                                                                                                                                                                                                     | Spans travel as session events, never in the PTY stream                                                                                                                                                                                                                                                                       |
-| TLINK-AREQ9, handles: shape, resolution rules 1–4, precedence, superseded handles, the viewed session not linked to itself                                                                                                                                                                                                             | Shape and precedence are the stage's session kind ([Kind precedence](#kind-precedence)); which spellings link and the superseded and ambiguous answers are the session source's; the panel drops only a session target that is the page's own session, and the mark's extent stays claimed so nothing inside it links instead |
+| Behavior kept                                                                                                                                                                                                                                                                                                                         | On the stage's spans                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TLINK-REQ3, click: a file opens in the files sidebar through `createFileLinkOpener` (diff when modified, read-only otherwise, at the line), several candidates open a menu; a session switches by client-side route change, and hovering it warms it through the warm-item cache; a URL opens in a new tab with `noopener noreferrer` | The action follows the span's kind; a file target carries `path`, `line` and `modified_in_session`, so the panel sends no `resolve-path` request; a session target carries the session id; a URL's target is its text                                                                                                         |
+| TLINK-REQ4, hover: underline, pointer cursor and a tooltip naming the action ("Open `src/lib.rs:12` in the sidebar", "Switch to session `<handle>` (`<short id>`)", "`2` files match `lib.rs`: click to choose")                                                                                                                      | The tooltip is built from the span's text, kind and targets (a session target carries its display handle and short id); the mark is visible before hover in the kind's style (CLK-REQ3), and hover adds the emphasis                                                                                                          |
+| TLINK-REQ5, keyboard: Ctrl+Shift+L and the Links… control list the links of the visible screen, top to bottom                                                                                                                                                                                                                         | The list is the spans placed on the visible rows, in row order                                                                                                                                                                                                                                                                |
+| TLINK-REQ6, read-only viewers and ended sessions follow links the same way                                                                                                                                                                                                                                                            | Spans arrive on the session-event stream, which observers, watch-only viewers and recordings receive too                                                                                                                                                                                                                      |
+| TLINK-REQ7, a wrapped token is one link across its rows; columns are cells, so a wide character before a token does not shift it; links work on the alternate screen; nothing is cached by buffer line                                                                                                                                | Spans are placed by logical-line text through the panel's logical-line reader, which joins wrapped rows and maps offsets to cells; the active buffer is read when the provider is asked; span sets are keyed by line text, never by buffer line                                                                               |
+| TLINK-REQ8, the bytes written to xterm.js are the session's bytes                                                                                                                                                                                                                                                                     | Spans travel as session events, never in the PTY stream                                                                                                                                                                                                                                                                       |
+| TLINK-REQ9, handles: shape, resolution rules 1–4, precedence, superseded handles, the viewed session not linked to itself                                                                                                                                                                                                             | Shape and precedence are the stage's session kind ([Kind precedence](#kind-precedence)); which spellings link and the superseded and ambiguous answers are the session source's; the panel drops only a session target that is the page's own session, and the mark's extent stays claimed so nothing inside it links instead |
 
 The matcher cases of the panel's own recognition, which the stage's spans replace (`terminal-link-tokens`,
 the recognition of `terminal-buffer-text`, `session-link-directory`), become cases of the registry's and the stage's tests
@@ -561,7 +561,7 @@ with the same inputs and expected results (CLK7).
 
 ### Glossary terms and tooltips
 
-_Serves: CLK-AREQ2, CLK-AREQ10._
+_Serves: CLK-REQ2, CLK-REQ10._
 
 **The glossary is an org document.** `specs/Glossary.org` is the glossary, in the same family as the
 issue and milestone files: an org document whose structure is fixed by a schema
@@ -589,12 +589,12 @@ not open another file: the tooltip carries an "open in glossary" action that fol
 command (default: the glossary file at the term's entry, in the default placement). The WebUI shows it as a
 tooltip element; the terminal viewer draws it as a small box over the screen, on the next frame
 after the delay elapses, and removes it on the next pointer movement off the mark. Like every
-mark, a tooltip's term is placed by the displayed text (CLK-AREQ6), so a scroll or redraw that
+mark, a tooltip's term is placed by the displayed text (CLK-REQ6), so a scroll or redraw that
 moves the term moves or dismisses the tooltip.
 
 ### Marking style
 
-_Serves: CLK-AREQ3._
+_Serves: CLK-REQ3._
 
 One **style table** with an entry per kind (color and decoration, plus hover and focus emphasis) is
 the only source of marking style. It is one data file, `crates/ah-identifiers/marking-styles.json`,
@@ -606,7 +606,7 @@ the nearest one it supports and a decoration it lacks to underline).
 
 ## Measurements
 
-_Serves: CLK-AREQ5._
+_Serves: CLK-REQ5._
 
 Measured on 2026-11-16 on an Intel Core i9-13900K (8 performance and 16 efficiency cores, NixOS,
 Linux 6.18), a shared host whose load average was 12–20 during the runs. Workloads are deterministic
@@ -639,7 +639,7 @@ touches one per level.
 
 **Full screen** (`annotate_screen.rs`, 200x60, 11 313 characters, 207 marks of all seven kinds against
 the full registry): 157–158 µs optimized (three runs), 178–196 µs on the test build (four runs). The
-soft budget of CLK-AREQ5 is set to 1 ms: 6 % of a 60 Hz frame (16.7 ms), so annotating every visible
+soft budget of CLK-REQ5 is set to 1 ms: 6 % of a 60 Hz frame (16.7 ms), so annotating every visible
 line on every frame stays a small share of one core, with five times the headroom of the slowest
 measured build for slower hosts.
 
@@ -661,7 +661,7 @@ every workload.
 
 ## Opening
 
-_Serves: CLK-AREQ7._
+_Serves: CLK-REQ7._
 
 Each kind has an **open command**: a template with the kind's placeholders (for a file `{file}`,
 `{line}`, `{col}`; for a commit `{commit}` and `{repo}`; for a session `{session}`; for a URL `{url}`),
@@ -682,9 +682,9 @@ others `ah editor-mux` already detects), not from the configured backend.
 
 ## Split routine
 
-_Serves: CLK-AREQ8._
+_Serves: CLK-REQ8._
 
-One routine opens every view beside the session (CLK-AREQ8). It decides the backend: under an outer
+One routine opens every view beside the session (CLK-REQ8). It decides the backend: under an outer
 multiplexer that can split it uses that multiplexer's `split_pane` through the `Multiplexer` trait;
 otherwise it composes `ah-mux-ah`'s building blocks (its pane and terminal types, split tree and
 render helpers) inside the viewer's own surface. A multiplexer that can split but cannot aim the
@@ -763,7 +763,7 @@ multiplexer ([ah-agent-record.md](ah-agent-record.md) §6.0.4).
 
 ### Status-bar view switcher
 
-_Serves: CLK-AREQ8._
+_Serves: CLK-REQ8._
 
 The status bar carries a **view switcher** (`session-viewer.view-switcher`) that shows the displayed
 view, lets the user move between the session's primary views (native TUI, Agent Activity) and opened
@@ -772,7 +772,7 @@ closed. With no extra view open it is the native ⇄ Activity toggle.
 
 ## Disambiguation
 
-_Serves: CLK-AREQ2._
+_Serves: CLK-REQ2._
 
 When a mark carries more than one target, the candidates are already in the map (no round-trip):
 
@@ -784,7 +784,7 @@ When a mark carries more than one target, the candidates are already in the map 
 
 ## Configuration
 
-_Serves: CLK-AREQ3, CLK-AREQ7, CLK-AREQ8, CLK-AREQ10._
+_Serves: CLK-REQ3, CLK-REQ7, CLK-REQ8, CLK-REQ10._
 
 | Key                                   | Values                                    | Default              | Meaning                                                                                                            |
 | ------------------------------------- | ----------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -806,7 +806,7 @@ first, plus a higher-layer test at the user boundary):
 
 - **Registry**: zero/one/many lookups per kind, source additions and removals visible to the next
   lookup, a benchmark showing lookup time independent of registry size with a linear scan as its
-  negative control, and the full-screen budget of CLK-AREQ5 (`crates/ah-identifiers/benches/`, run as
+  negative control, and the full-screen budget of CLK-REQ5 (`crates/ah-identifiers/benches/`, run as
   tests by `just test-rust-package ah-identifiers`).
 - **Resolver and annotation unit tests**: absolute, cwd-relative, partial relative with prefix filter,
   bare filename with several candidates, `:line:col` suffixes, `..`/`.` normalization, snapshot-scoped
@@ -818,14 +818,14 @@ first, plus a higher-layer test at the user boundary):
 - **Wire tests**: the SSZ golden of `SessionEvent` still decodes and writes `LinkSpans` unchanged;
   a batch with file marks is written as `LinkSpans` then `IdentifierSpans` with one timestamp, and a
   reader that knows both shows each mark once.
-- **Live-screen tests** (CLK-AREQ6): a scripted agent that scrolls, redraws in place, clears, resizes and
+- **Live-screen tests** (CLK-REQ6): a scripted agent that scrolls, redraws in place, clears, resizes and
   switches screens, with marks and a click asserted against the screen after every step, through a real
   PTY; a WebUI terminal narrower than the recorder's grid places marks by line text.
 - **Hit-test unit tests** in both implementations plus the cross-language conformance suite.
 - **Split routine tests**: layout arithmetic; the same open sequence under real tmux, real zellij and
   the built-in multiplexer leaves the anchor's size unchanged; no consumer splits directly.
 - **Style test**: both viewers read the same style table.
-- **Glossary tests** (CLK-AREQ10): the schema accepts a conforming `Glossary.org` and rejects each
+- **Glossary tests** (CLK-REQ10): the schema accepts a conforming `Glossary.org` and rejects each
   malformed entry (no definition, duplicate term, alias that is another entry's term); a term inside
   a path or URL is not marked; a hover shorter than the delay shows no tooltip one that rests for
   it shows the definition, a click shows it at once, on every surface that has a pointer, with the tooltip dismissed by moving

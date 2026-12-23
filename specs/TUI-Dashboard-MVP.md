@@ -112,14 +112,14 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 
 ### R8: Repository path selector clarity
 
-The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-dialog); its filter, keys, mouse and disabled items are the picker's (TPK-AREQ1 to TPK-AREQ5), and the requirements below are what it adds.
+The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-dialog); its filter, keys, mouse and disabled items are the picker's (TPK-REQ1 to TPK-REQ5), and the requirements below are what it adds.
 
 ✅ **Implemented (core)** — the repository dialog as a picker instance (`repository_picker`) with fuzzy search, sort orders, and virtual scrolling.
 
 - Repository selection MUST accept manually typed directory paths.
 - While typing a filesystem path, the modal SHOULD show available child directories for the current path level.
 - Temporary/stale path noise (for example under `/tmp`) SHOULD be filtered from default enumerated repository lists.
-- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL (matching as TPK-AREQ2 defines it). Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
+- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL (matching as TPK-REQ2 defines it). Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
 - Pin-first sorting is implemented in metadata-backed selector paths; current dashboard integration
   uses the simple repository enumerator path where pin metadata is not yet surfaced.
 
@@ -166,17 +166,17 @@ The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-di
 ### R13: Conversations and active branches head the tree (decided 2026-11-18 and 2026-11-19)
 
 - The tree of R12 is ordered as the WebUI's home tree
-  ([WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)):
+  ([WebUI-PRD.md → WHOME-REQ2](WebUI-PRD.md#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches)):
   New Conversation, the Manager conversations (active, then settled and
   dimmed), then the active branches, each with every live session under it,
   expandable down to sub-sessions and sub-agents as R12 shows them; a row shows
   its state, its title and its sub-session count.
 - The tree is the sessions sidebar of the manager window
-  ([TUI-PRD.md → TWK-AREQ4](TUI-PRD.md#twk-areq4),
+  ([TUI-PRD.md → TWK-REQ4](TUI-PRD.md#twk-req4),
   [Home](TUI-PRD.md#home-the-conversation-layout)). Maximizing it
-  (a double click on its button, or `keys:toggle-sidebar-fullscreen`, TWK-AREQ7) reflows its rows into cards; this
+  (a double click on its button, or `keys:toggle-sidebar-fullscreen`, TWK-REQ7) reflows its rows into cards; this
   dashboard, the card grid of R1 with the managers row of R11, is a screen of
-  its own opened by `keys:open-dashboard` (WHOME-AREQ1, WHOME-AREQ3).
+  its own opened by `keys:open-dashboard` (WHOME-REQ1, WHOME-REQ3).
 - Enter on a conversation opens it in the manager window's centre; `keys:settle-conversation`
   settles or reopens it ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md)).
 

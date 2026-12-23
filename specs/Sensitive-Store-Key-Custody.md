@@ -18,7 +18,7 @@ spec asks how far that model ports to Windows and Linux, and which other
 custodians (hardware tokens, a second device, a confidential VM) could hold
 the key, and how each of them would know that the requester is Agent Harbor.
 
-The threat this serves is SDS-AREQ1 in
+The threat this serves is SDS-REQ1 in
 [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md): same-user malware
 (T4 in [Credential-Threat-Model.md](Credential-Threat-Model.md)) that treats
 the store as loot. A second threat is new here: **compelled access to a
@@ -26,17 +26,17 @@ hosted store**, where the vendor is asked, legally or otherwise, to hand over
 a user's data.
 
 The private keys of the LLM proxy's CAs are held by the same local custody
-([RLP-AREQ3](Remote-LLM-Proxy.md#rlp-areq3-no-other-application-can-obtain-a-proxy-ca-private-key),
+([RLP-REQ3](Remote-LLM-Proxy.md#rlp-req3-no-other-application-can-obtain-a-proxy-ca-private-key),
 [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)):
 a signing key, not a store's read key, but its loss is as serious, because a
 trusted CA key lets its holder intercept the user's traffic. The per-OS
 limits below apply to it unchanged.
 
-## Authoritative Requirements
+## Requirements
 
 `[status:proposed]`.
 
-### KC-AREQ1: Same-user malware cannot obtain a read key silently
+### KC-REQ1: Same-user malware cannot obtain a read key silently
 
 On every supported platform, a process running as the user that is not an
 Agent Harbor binary cannot obtain a store's read key without a prompt or
@@ -45,14 +45,14 @@ says so in `ah doctor` and in the setup flow. Observed: a test binary running
 as the user fails to read the key, or triggers a visible prompt, on each
 platform that claims support.
 
-### KC-AREQ2: Writing never needs the read key
+### KC-REQ2: Writing never needs the read key
 
 Every writer of a sensitive store (history ingest, the recorder, the screen
 capture tool) holds only a public key. Observed: a writer process has no
 access to any private key, and a compromise of it reveals nothing already
 written.
 
-### KC-AREQ3: A hosted store gives the vendor nothing to hand over
+### KC-REQ3: A hosted store gives the vendor nothing to hand over
 
 When a store, or the key that reads it, is held by an Agent Harbor-operated
 service, the operator of that service cannot read the content, and the user
@@ -93,7 +93,7 @@ ceremony the user confirms.
 | -------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | macOS    | Keychain (+ Secure Enclave for keys)                    | **Yes.** Items carry a trusted-application ACL or a keychain access group tied to the signing team and entitlements; another binary gets a visible prompt ([Apple: keychain access groups](https://developer.apple.com/documentation/security/sharing-access-to-keychain-items-among-a-collection-of-apps)) | Already the design: signed, hardened-runtime builds; the daemon also checks a peer's code signature from its audit token ([Sensitive-Data-Sources.md § Daemon authentication](Sensitive-Data-Sources.md#daemon-authentication)). Secure Enclave keys are non-exportable ([Apple](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)).                                                                                                                                                                                                                                                                                                                    |
 | Windows  | DPAPI, Credential Manager                               | **No.** DPAPI protects data to the user's logon credentials: any process of the same user can decrypt it ([CryptProtectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)). Optional entropy is just another secret to store.                                       | Options, none free: (a) **VBS enclaves**: a signed enclave inside the app's address space holds the key and releases data only after its own checks; needs Windows 11 24H2-class builds with VBS/HVCI and a Trusted Signing certificate ([VBS enclaves](https://learn.microsoft.com/windows/win32/trusted-execution/vbs-enclaves)). This is how Recall protects its store. (b) **A separate-account broker service**: the key lives in a service running as another account; it checks the caller's process image signature (Authenticode) before serving. (c) **Packaged app identity** (MSIX/AppContainer): storage isolated per package; to be verified for the daemon and CLI shapes we ship. |
-| Linux    | Secret Service (GNOME Keyring, KWallet), kernel keyring | **No.** Any client on the user's session bus can request any item once the collection is unlocked ([Secret Service API](https://specifications.freedesktop.org/secret-service-spec/latest/)).                                                                                                               | (a) **A broker running as a separate uid** (a system service) holds the key, accepts requests on a Unix socket, identifies the peer with `SO_PEERCRED` / a pidfd, and serves only when the peer's executable is a root-owned, immutable path (a `/nix/store` path of a known Agent Harbor build) and `ptrace` of it is restricted (Yama `ptrace_scope` ≥ 1, [Yama](https://www.kernel.org/doc/html/latest/admin-guide/LSM/Yama.html)). Same-user malware can then still drive the real binary (confused deputy) but cannot read the key. (b) TPM-sealed key with the broker as the only unsealer. (c) Without either, Linux meets KC-AREQ1 only through step-up (a passphrase per unlock).        |
+| Linux    | Secret Service (GNOME Keyring, KWallet), kernel keyring | **No.** Any client on the user's session bus can request any item once the collection is unlocked ([Secret Service API](https://specifications.freedesktop.org/secret-service-spec/latest/)).                                                                                                               | (a) **A broker running as a separate uid** (a system service) holds the key, accepts requests on a Unix socket, identifies the peer with `SO_PEERCRED` / a pidfd, and serves only when the peer's executable is a root-owned, immutable path (a `/nix/store` path of a known Agent Harbor build) and `ptrace` of it is restricted (Yama `ptrace_scope` ≥ 1, [Yama](https://www.kernel.org/doc/html/latest/admin-guide/LSM/Yama.html)). Same-user malware can then still drive the real binary (confused deputy) but cannot read the key. (b) TPM-sealed key with the broker as the only unsealer. (c) Without either, Linux meets KC-REQ1 only through step-up (a passphrase per unlock).         |
 
 On macOS the app binding is only as stable as the binary's designated
 requirement. A Developer ID build's names its team, so updates keep their
@@ -276,7 +276,7 @@ Agent Harbor holder app.
   asked.
 - **Fit:** good for the read path of a personal archive (search sessions start
   with a touch), poor for continuous use. The write path needs no token
-  because writers hold only public keys (KC-AREQ2). The vault already plans
+  because writers hold only public keys (KC-REQ2). The vault already plans
   these adapters
   ([Credential-Threat-Model.md § 3, item 4](Credential-Threat-Model.md#3-controls-the-product-provides-or-must-provide)).
 
@@ -290,7 +290,7 @@ key above, a holder releases its share only to the paired Agent Harbor client.
 
 ### An AgentHarborOS confidential VM as holder
 
-For users who want hosted storage without trusting the vendor (KC-AREQ3):
+For users who want hosted storage without trusting the vendor (KC-REQ3):
 
 - The holder is an AgentHarborOS image (a ReproOS configuration) running in a
   confidential VM (AMD SEV-SNP or Intel TDX). Its memory is encrypted against
@@ -327,7 +327,7 @@ For users who want hosted storage without trusting the vendor (KC-AREQ3):
 - **Windows:** TPM key attestation proves a key is TPM-resident, not which
   app uses it. App identity on the client remains local (VBS enclave or broker).
 
-## Comparison against SDS-AREQ1
+## Comparison against SDS-REQ1
 
 | Model                              | Same-user malware reading files | Same-user malware asking for the key | Confused deputy (driving AH) | Stolen device              | Vendor / subpoena     |
 | ---------------------------------- | ------------------------------- | ------------------------------------ | ---------------------------- | -------------------------- | --------------------- |

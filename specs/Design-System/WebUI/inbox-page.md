@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs taskdetails INBP WINBOX collaprsed -->
+<!-- cspell:words requirement requirements taskdetails INBP WINBOX collaprsed -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Inbox page — design brief
@@ -17,7 +17,7 @@ brief owns the centre column's toolbar and cards, the item block at the top
 of the right sidebar, the refresh control and the page's states.
 
 **Implements:**
-[WebUI-PRD.md → WINBOX-AREQ1](../../WebUI-PRD.md#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)
+[WebUI-PRD.md → WINBOX-REQ1](../../WebUI-PRD.md#winbox-req1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)
 (proposed). The order is the server's
 ([Inbox-Prioritization.md § Next-Item Selector](../../Inbox-Prioritization.md#next-item-selector));
 the read is `GET /api/v1/inbox`
@@ -26,7 +26,7 @@ the read is `GET /api/v1/inbox`
 **Operator request** (2026-12-03, verbatim): "the popup displayed when
 clicking the inbox bell icon should offer a way to take the user to a
 dedicated page where all inbox items are displayed as a long scrollable list
-(the same type of display we use to list all issues or AREQs). Focusing a
+(the same type of display we use to list all issues or requirements). Focusing a
 card or clicking links inside it would still use the right column to load
 relevant content. The list should be sorted by the regular inbox priority
 and auto updated from time to time (not constantly as this may be too
@@ -58,7 +58,7 @@ feed of its originating session somehow".
 The page is optimized for that case: under an active Manager nearly every item
 is a (reframed) question or an approval, and the person works the list top to
 bottom, answering or deciding **in the card**. The right column is context for
-the focused card (its session, its changes or AREQs), never where a decision is
+the focused card (its session, its changes or requirements), never where a decision is
 made. Every form and every decision in a card is the component the task page
 (or the changes sidebar) already uses for it, mounted as is: there is no second
 question form, approval card, composer, terminal or activity feed.
@@ -117,7 +117,7 @@ question form, approval card, composer, terminal or activity feed.
   like a new order, until the form is sent or emptied.
 - **INBP-6 The right sidebar** is the focused card's context: the item's
   header and **Open session** above the session's changes sidebar (its
-  changes, its AREQs), one rule between them. It holds no form: a decision is
+  changes, its requirements), one rule between them. It holds no form: a decision is
   made in the card.
 - **INBP-7 States**: skeletons (WSI-42's), empty ("Nothing waits for you"),
   failed first read (centred, Retry), failed later read (toolbar line),
@@ -153,7 +153,7 @@ question form, approval card, composer, terminal or activity feed.
   the agent**.
 - **INBP-13 Peek.** Every card has **Peek** (a `btn-ghost btn-sm` in its header
   row; `p` or Space): it opens the session's latest activity under the card —
-  the task page's activity feed in its embedded size (as TDP-AREQ26's embedded
+  the task page's activity feed in its embedded size (as TDP-REQ26's embedded
   session view), read-only, scrolled to the end, `max(320px, 40vh)` high, one
   Tab stop, Escape closes it. One peek is open at a time; it reads the session
   only when opened (a closed card reads nothing). **Open session** still opens

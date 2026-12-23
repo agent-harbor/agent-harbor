@@ -97,7 +97,7 @@ fn areq_ledger_rebuild_equals_incremental() {
             };
             writes::decide(
                 &input,
-                "spec-repo:S-AREQ2",
+                "spec-repo:S-REQ2",
                 Decision::Approve {
                     by,
                     title: None,

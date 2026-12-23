@@ -2,7 +2,7 @@
 
 <!-- cspell:ignore backtest rollover -->
 
-Replay of Unspent Limits Loss ([LOSS-AREQ1](../../specs/Loss-Metrics.md#loss-areq1))
+Replay of Unspent Limits Loss ([LOSS-REQ1](../../specs/Loss-Metrics.md#loss-req1))
 over the recorded proxy series 2026-11-02 08:50 to 2026-11-14 09:00 UTC
 (`crates/ah-credentials/tests/fixtures/ews/proxy-account-series-2026-11-02.jsonl.gz`),
 by the production detector (`ah_credentials::unspent_loss::detect_windows`) driven

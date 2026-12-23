@@ -3,20 +3,20 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-18: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item remains; the local launcher now reads the configured cap, 2026-11-19). EWS8 (the 5-hour gate) steps 1 to 3 are on agents: step 3 (OD-40, an account with no binding window takes the configured cap) and the operator's shipped time constant of 0.5 d landed in 40862eae8bbd7cadee2e4bf11a9e654c3c7702c1; it is partially_completed: its two partial deliverables (windows of 24 hours or less other than the account-wide 5-hour one, and the burn rungs above rung 4) moved to EWS9 and from there to EWS9b, because neither the telemetry nor the estimator can feed them today. EWS9 (the proper solution, no time pressure) and the EWS5 remainder run as fresh sessions started 2026-11-18, on top of EWS8's landing commit 2c646422b00e710d220aaebf167cc42a1bb95ce9. EWS6 is partially_completed: its verification test, run on that tree on the branch ews6-areq7-verification-2, meets (b), (c) and (d) and misses (a) (0.195 against at least 0.9), so it stays off agents; EWS9 (MAS-AREQ9, approved 2026-11-17) or an operator decision on (a) is what can turn it green. EWS7 is the manager's and no longer waits for EWS9; agent-upgrades does the pin rollout. EWS5 is completed: its WebUI item moved to EWS10 (operator, 2026-11-21: Option A, two optional wire fields), a fresh session ews10@selection-and-accounts.
+  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-18: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item remains; the local launcher now reads the configured cap, 2026-11-19). EWS8 (the 5-hour gate) steps 1 to 3 are on agents: step 3 (OD-40, an account with no binding window takes the configured cap) and the operator's shipped time constant of 0.5 d landed in 40862eae8bbd7cadee2e4bf11a9e654c3c7702c1; it is partially_completed: its two partial deliverables (windows of 24 hours or less other than the account-wide 5-hour one, and the burn rungs above rung 4) moved to EWS9 and from there to EWS9b, because neither the telemetry nor the estimator can feed them today. EWS9 (the proper solution, no time pressure) and the EWS5 remainder run as fresh sessions started 2026-11-18, on top of EWS8's landing commit 2c646422b00e710d220aaebf167cc42a1bb95ce9. EWS6 is partially_completed: its verification test, run on that tree on the branch ews6-areq7-verification-2, meets (b), (c) and (d) and misses (a) (0.195 against at least 0.9), so it stays off agents; EWS9 (MAS-REQ9, approved 2026-11-17) or an operator decision on (a) is what can turn it green. EWS7 is the manager's and no longer waits for EWS9; agent-upgrades does the pin rollout. EWS5 is completed: its WebUI item moved to EWS10 (operator, 2026-11-21: Option A, two optional wire fields), a fresh session ews10@selection-and-accounts.
   :last_updated: 2026-11-21
   :current_milestone: EWS9
-  :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
+  :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-REQ7, proposed 2026-11-14 after the operator approved MAS-REQ1..MAS-REQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: A new session is bound to the admitted account whose weekly window resets soonest and still holds unspent quota, almost always; load spills in reset order when 5-hour admission or the concurrency cap blocks; nothing is admitted that admission refused; local and proxy sites agree.
-  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (MAS-AREQ7, MAS-INV28, E28, X14; MAS-CON3), [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] (SEL-P-S31, SEL-P-L22, SEL-T-515..522), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] (step 4 and the load fallback, step 5)
+  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (MAS-REQ7, MAS-INV28, E28, X14; MAS-CON3), [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] (SEL-P-S31, SEL-P-L22, SEL-T-515..522), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] (step 4 and the load fallback, step 5)
   :END:
 
   The specs are the authority; this file is the delivery ledger and defines no
-  product behavior. The requirement is MAS-AREQ7 and its design is
+  product behavior. The requirement is MAS-REQ7 and its design is
   Credentials-Management.md § Expiry-weighted ordering.
 
   *Executors.* Every milestone is platform-neutral Rust or data work, so Linux
@@ -26,16 +26,16 @@
   | Executor (window)              | Milestones         | Why                                                                                                                                   |
   |--------------------------------+--------------------+---------------------------------------------------------------------------------------------------------------------------------------|
   | ews-a (closed 2026-11-15)      | EWS3, EWS4, EWS5   | the selection-code chain; its host, nixos-ci-bare-004, is now the landing gate's; EWS5's remainder is a fresh session after EWS8 |
-  | (fresh session, Linux host)    | EWS9               | MAS-AREQ9, weekly-window admission; launched by the manager after EWS8 lands, on a host that `fleet-campaign capacity` says has room |
+  | (fresh session, Linux host)    | EWS9               | MAS-REQ9, weekly-window admission; launched by the manager after EWS8 lands, on a host that `fleet-campaign capacity` says has room |
   | (not launched)                 | EWS9b              | the weekly gate's estimator inputs, split from EWS9 on 2026-11-26 (plan change by the manager); planned, after EWS9 |
   | (not launched)                 | EWS13              | the WebUI's admission problem per account, only a problem (operator 2026-12-04), split from EWS9 on 2026-11-26 (the manager); proposed, a wire change for the operator |
   | (not launched)                 | EWS15              | optional renderings of the per-account detail EWS13's default view leaves out (2026-12-04); after EWS13's wire |
   | (fresh session, Linux host)    | EWS10              | the WebUI binding (Option A, operator 2026-11-21); launched by the manager as ews10@selection-and-accounts                           |
-  | selmetrics@selection-and-accounts (nixos-ci-bare-003) | EWS11 | the OBS-AREQ17 proxy counters (operator 2026-11-21); launched by the manager 2026-11-22, branch =selmetrics= |
+  | selmetrics@selection-and-accounts (nixos-ci-bare-003) | EWS11 | the OBS-REQ17 proxy counters (operator 2026-11-21); launched by the manager 2026-11-22, branch =selmetrics= |
   | nixos-ci-bare-002 (ews-b)      | EWS2, EWS8, EWS6   | the data export, the admission gate (added 2026-11-15) and the backtest; EWS6 reruns once EWS8 is completed                          |
   | (manager)                      | EWS1, EWS7         | spec text; EWS7: the =agents= commit for agent-upgrades, who bump the pin and apply it (operator, 2026-11-14, 2026-11-17)                |
 
-  The admission stage (MAS-AREQ2, MAS-INV1 stage 2) is separate work with its own
+  The admission stage (MAS-REQ2, MAS-INV1 stage 2) is separate work with its own
   milestones: until it lands, the boost ranks the candidates the shipped hard
   exclusions and the per-account cap of 2 leave, and the dynamic cap and the
   no-5-hour-limit rule apply as that stage ships.
@@ -49,7 +49,7 @@
 
 * Milestones
 
-** EWS1: Approve MAS-AREQ1..6 and add MAS-AREQ7, its design and its tests to the specs
+** EWS1: Approve MAS-REQ1..6 and add MAS-REQ7, its design and its tests to the specs
    :PROPERTIES:
    :status: done
    :depends_on:
@@ -57,8 +57,8 @@
    :END:
 
 *** Deliverables
-    - [X] MAS-AREQ1..MAS-AREQ6 are =[status:approved]= (the operator, 2026-11-14) in
-      =specs/Credentials-Management.md=; MAS-AREQ7, MAS-INV28, E28 and X14 are added
+    - [X] MAS-REQ1..MAS-REQ6 are =[status:approved]= (the operator, 2026-11-14) in
+      =specs/Credentials-Management.md=; MAS-REQ7, MAS-INV28, E28 and X14 are added
       there, proposed.
     - [X] =specs/Account-Selection-Test-Strategy.md= gains the expiry-ordering
       section (SEL-P-S31, SEL-P-L22, SEL-T-515..522, FM-23, MUT-89..92).
@@ -66,7 +66,7 @@
 *** Verification
     - test_name: spec review
       file: specs/Credentials-Management.md
-      description: The operator reads MAS-AREQ7 and confirms or changes its numbers (90% ordering share, 10% quota floor, 6 h reset gap, factor 2 load ratio, half the baseline unspent) and its wording.
+      description: The operator reads MAS-REQ7 and confirms or changes its numbers (90% ordering share, 10% quota floor, 6 h reset gap, factor 2 load ratio, half the baseline unspent) and its wording.
       status: pending
       allowed_mocks: none
 
@@ -93,7 +93,7 @@
     - [X] A reader in the simulator's replay layer (=#sel-replay= of the test
       strategy) that feeds the series as limit readings and live loads.
       =ah_credentials::replay= (feature =test-support=).
-    - [X] The baseline numbers of MAS-AREQ7 recomputed from the fixture by a
+    - [X] The baseline numbers of MAS-REQ7 recomputed from the fixture by a
       script in the repository, so the measures (b) and (d) have a checked baseline
       (47 completed weekly windows, 7 unlimited below 100%, 6.9 against 6.4).
       The recording differs from these numbers in part; see the Notes of 2026-11-14.
@@ -246,7 +246,7 @@
     - [X] No fixed concurrency ceiling is added: the shipped cap of 2 stays as the
       no-telemetry fallback and the admission stage determines the dynamic cap.
     - [X] The existing =weekly_pressure=, =new_window_bonus= and =five_hour_risk=
-      tests keep passing unchanged (AL-AREQ8).
+      tests keep passing unchanged (AL-REQ8).
 
 *** Verification
     - test_name: test_overdue_boost_orders_by_reset_is_exponential_dominant_and_never_adds_a_candidate
@@ -267,7 +267,7 @@
       defaults), so the operator-facing setting, per agent and per account, is
       tracked as a residual deliverable of EWS5 below (review, 2026-11-14).
     - =admission_min_headroom= (default: the shipped at-limit fraction) stands
-      in for the lowest headroom MAS-AREQ2 admission accepts, which has not
+      in for the lowest headroom MAS-REQ2 admission accepts, which has not
       shipped; =other_terms_spread= uses it for the spread =B= must exceed.
       =overdue_scale= raises a configured =B= below that spread (or not
       finite) to just above it.
@@ -670,7 +670,7 @@
       fields"). It is EWS10's. EWS5's remaining deliverables are all done, so EWS5 reads
       completed; the WebUI still shows the weekly reset and the unspent share it shows today.
 
-** EWS6: Backtest and simulation against the MAS-AREQ7 measures
+** EWS6: Backtest and simulation against the MAS-REQ7 measures
    :PROPERTIES:
    :status: partially_completed
    :depends_on: EWS2 EWS4 EWS8
@@ -681,7 +681,7 @@
 *** Deliverables
     - [X] X14: the recorded series replayed with and without the boost, over N of 1 to 3 days and τ of 0.5 to 2 days; the
       measures (a), (b) and (d) and FM-23 reported, and (c) checked against the
-      MAS-AREQ2 bound (SEL-T-522). The EWS2 fixture is replayed through a closed-loop
+      MAS-REQ2 bound (SEL-T-522). The EWS2 fixture is replayed through a closed-loop
       simulator (=ah_credentials::selection_sim=, feature =test-support=) that binds
       every recorded arrival again through the production selection library, for the
       boost neutral and N ∈ {1, 2, 3} d × τ ∈ {0.5, 1, 2} d, at the shipped cap of 2 and,
@@ -702,7 +702,7 @@
     - [ ] The SEL-T-522 verification (=test_expiry_backtest_meets_the_areq7_measures=)
       passes. It does not: the shipped defaults miss (a), (b) and (d). The test is
       kept unchanged on the branch =ews6-areq7-verification=, one commit on top of
-      =agents=, and not on =agents=. It passes once the admission stage (MAS-AREQ2,
+      =agents=, and not on =agents=. It passes once the admission stage (MAS-REQ2,
       OD-10) replaces the fixed cap of 2, or once the operator changes the measures
       (Notes, review of 2026-11-15). — 2026-11-16: =b505a4b0ab= cherry-picked, its
       assertions unchanged, and run at cap 25 with the admission gate on. It still fails:
@@ -718,7 +718,7 @@
 *** Verification
     - test_name: test_expiry_backtest_meets_the_areq7_measures
       file: crates/ah-credentials/tests/expiry_backtest.rs
-      description: SEL-T-522 over the EWS2 fixture and the simulator: (a) at least 90% of the bindings with two or more admitted candidates holding at least 10% unspent quota and resets at least 6 h apart go to the earliest reset, (b) at most half the baseline's 4 windows that ended with more than 5% unspent and were never limited, so at most 2 (the manager's correction of 2026-11-16; since the manager's answer of 2026-11-17 the count is the measure, and FM-23 and the count below 100% are reported, not asserted), (c) the 5-hour limit rate within the MAS-AREQ2 bound, (d) the load ratio at least 2.
+      description: SEL-T-522 over the EWS2 fixture and the simulator: (a) at least 90% of the bindings with two or more admitted candidates holding at least 10% unspent quota and resets at least 6 h apart go to the earliest reset, (b) at most half the baseline's 4 windows that ended with more than 5% unspent and were never limited, so at most 2 (the manager's correction of 2026-11-16; since the manager's answer of 2026-11-17 the count is the measure, and FM-23 and the count below 100% are reported, not asserted), (c) the 5-hour limit rate within the MAS-REQ2 bound, (d) the load ratio at least 2.
       status: failing 2026-11-18 on (a) only, on the branch ews6-areq7-verification-2 (d2d9509637, the landed tree 40862eae8b with EWS8 step 3 and the shipped τ of 0.5 d, assertions unchanged; not on agents): (a) 0.195 against at least 0.9; (b) met with 2 windows (FM-23 1.595 reported), (c) met with 1 of 393 windows, (d) met with 3.604. The boost-neutral run still misses (a) or (d), so the measures discriminate. Before: failing 2026-11-17 (the manager's answer of 2026-11-17; the change prepared, uncommitted, on ews6-areq7-verification-2): the shipped defaults miss (a) 0.068, (b) 8 windows (at most 2) and (d) 0.530, and meet (c) with 1 of 418; FM-23 4.891 is reported. Before: failing 2026-11-16, kept on the branch ews6-areq7-verification (b505a4b0ab cherry-picked, assertions unchanged, rebased onto agents; not on agents) and run in the fleet's configuration (cap 25, the admission gate on, the proxy's reading cadence, interactive openings). The shipped defaults miss (a) 0.068 (1,151 of 16,917), (b) 8 baseline windows ended with more than 5% unspent and never limited, against at most 2 (the manager's correction of 2026-11-16; 8 below 100%), and FM-23 4.891 against at most 0.5 (4.109 account-weeks unspent, 1.172 of the boost-neutral run) and (d) 0.530, and meet (c) with 1 of 418 windows (0.0024). The boost-neutral run misses (a) 0.054 and (d) 1.018, so the measures discriminate. The cause is in the Notes of 2026-11-16. Before: 2026-11-15, at the cap of 2 without admission, (a) 0.064, FM-23 2.80, (d) 1.22, (c) 0 of 694
       allowed_mocks: none (recorded fixture and the in-repo simulator)
       falsifying_mutation: the boost neutral gives measures (a) and (d) at the baseline and the test is red. Applied on 2026-11-15 (=overdue_boost= returning 0): red, but the unmutated test is red too and the two runs differ by 0.001 in (a), so on this recording the test does not tell the boost from its absence (Notes).
@@ -823,7 +823,7 @@
 
 *** Notes
     - 2026-11-15 (ews-b, nixos-ci-bare-002; for the manager and the operator): *the shipped
-      defaults miss measures (a), (b) and (d) of MAS-AREQ7, and no point of the X14 grid
+      defaults miss measures (a), (b) and (d) of MAS-REQ7, and no point of the X14 grid
       meets all four.* The thresholds and the spec are unchanged; the verification test is
       red (the review note below blocks EWS6 on it). The grid (the test log of
       =test_x14_grid_reports_the_measures_for_each_target_and_time_constant=; (b) is the
@@ -866,7 +866,7 @@
       recording itself, at 2,268 of 3,388 samples (67%) every account the proxy did not
       hold already carried two or more live sessions (on average 15 accounts were not
       held and the fleet had 90 live sessions). The plan expects the admission stage
-      (MAS-AREQ2, OD-10, not part of this campaign) to replace the fixed cap with a
+      (MAS-REQ2, OD-10, not part of this campaign) to replace the fixed cap with a
       dynamic one; until it ships, measure (a) counts every cap-blocked binding as a miss
       and (d) cannot rise above the spread the load fallback enforces. This is for the
       operator to decide (the measures, the cap, or the order of the campaigns); this
@@ -970,7 +970,7 @@
       touch none of the files above (=crates/llm-api-proxy/src/mitm.rs= and one of its
       tests only).
     - 2026-11-15 review (ews-b review agent, nixos-ci-bare-002; *for the manager*):
-      *EWS6 is blocked. MAS-AREQ7 is missed, and the miss is real.* It is not a bug in
+      *EWS6 is blocked. MAS-REQ7 is missed, and the miss is real.* It is not a bug in
       the simulator or in the test. The shipped defaults (N 2 d, τ 1 d) give (a) 0.064,
       (b) 2.349 account-weeks unspent (FM-23 2.80, 0.999 of the boost-neutral run),
       (c) 0 of 694 and (d) 1.22. The thresholds are (a) at least 0.90, FM-23 at most
@@ -1002,16 +1002,16 @@
         accounts are the ones not held and not backed off, with at least 10% unspent and
         a future reset. Resets must be at least 6 h apart, and a binding within 5 min of
         the earliest reset counts as a hit. (b) is the unspent share at the 47 baseline
-        resets over the recorded 0.84 (=FM-23=). (d) follows MAS-AREQ7's wording (see the
+        resets over the recorded 0.84 (=FM-23=). (d) follows MAS-REQ7's wording (see the
         spec note on "unspent quota").
-      - *The reading of (a) does not decide the verdict.* MAS-AREQ7 says the remainder
+      - *The reading of (a) does not decide the verdict.* MAS-REQ7 says the remainder
         of (a) is "bindings that admission or the cap blocked at that candidate". The
         test counts a cap-blocked binding as a miss against the 90%. If cap-blocked
         bindings left the denominator instead, (a) would be about 0.97 (1,079 hits
         against 1,079 + 38). This is an estimate from the counts above, not a run. (b)
         and (d) are missed either way, so the verdict does not change.
       - *What would unblock it.* There are three options, and each is the operator's
-        decision. (1) The admission stage (MAS-AREQ2, OD-10, not part of this campaign)
+        decision. (1) The admission stage (MAS-REQ2, OD-10, not part of this campaign)
         replaces the fixed cap with a dynamic one, as § Expiry-weighted ordering,
         "Admission is the dynamic cap", intends. With the cap lifted the boost meets (b)
         and (d) at every grid point and reaches (a) 0.86 (N 1 d, τ 2 d). Without
@@ -1073,7 +1073,7 @@
           exit 0. The pre-commit hooks, including the clippy of the touched packages
           and their dependents, passed on each commit.
         - Before the split, on =883b69fdd9=, the implementation's tree reproduced its
-          numbers: the verification test failed with "the shipped defaults miss MAS-AREQ7
+          numbers: the verification test failed with "the shipped defaults miss MAS-REQ7
           measure(s) (a), (b), (d)" (exit 100), and every grid row matched the table
           above.
 
@@ -1131,7 +1131,7 @@
         more than 5% unspent and never limited (the manager's correction of 2026-11-16: the
         recording has 4 such windows, not 7; 7 counts every never-limited window below 100%,
         three of them with only 4%, 3% and 1% unspent; =specs/Credentials-Management.md=
-        MAS-AREQ7 (b) and =BASELINE_UNSPENT_NEVER_LIMITED= in the test say 4, and the test
+        MAS-REQ7 (b) and =BASELINE_UNSPENT_NEVER_LIMITED= in the test say 4, and the test
         asserts the recording gives 4 and 7), and FM-23 (the unspent share summed, over the
         recorded 0.84 account-weeks) at most 0.5: (b) holds only when both hold (review of
         2026-11-16: the count is added, the FM-23 threshold is kept); (c) at most 0.02; (d)
@@ -1202,12 +1202,12 @@
         =telemetry-max-age=; fresh telemetry is reported beside it ((a) 0.076, FM-23 4.18,
         (d) 0.69 for the shipped defaults). With the lagging readings an idle account whose
         weekly reset has passed gets the full B (the issue recorded on 2026-11-15), which is
-        part of the 1,325 stale-reading misses. (3) MAS-AREQ7 (a) counts "admitted
+        part of the 1,325 stale-reading misses. (3) MAS-REQ7 (a) counts "admitted
         candidates", whose admission passed, so a candidate the gate denied for an opening
         does not count; the share counting them is reported and differs by at most 0.002.
         (4) A cap-blocked earliest reset stays a miss of (a), as in 2026-11-15. (5) (c)
         counts every binding Agent Harbor placed; the windows with a =five_hour_override=
-        binding are reported apart (MAS-AREQ2: "an explicit override after a warning" is a
+        binding are reported apart (MAS-REQ2: "an explicit override after a warning" is a
         forced launch): 2 of the limited windows of one grid point had one.
       - *Mutations (2026-11-16)*, each applied alone, the focused test run
         (=just test-rust-package-focused <crate> -E 'binary(<test>)'=), the file restored from
@@ -1261,7 +1261,7 @@
           fail-open one.
         The proptest seed files: none were left by these runs (=git status= shows none).
       - *Spec amendments in this change* (the manager's decisions of 2026-11-16, not this
-        file's): =specs/Credentials-Management.md= MAS-AREQ7 measure (b) now counts the
+        file's): =specs/Credentials-Management.md= MAS-REQ7 measure (b) now counts the
         baseline as the windows that ended with more than 5% unspent and were never limited,
         4 of 47, so at most 2, besides FM-23 at most 0.5 (before: FM-23 alone).
         =specs/Account-Selection-Test-Strategy.md=: SEL-T-125 and MUT-106 (new, EWS8 Notes of
@@ -1311,7 +1311,7 @@
       - *Changed in review.* (1) Measure (b) is both checks: the counted windows (at most 2)
         and FM-23 at most 0.5, asserted together in =Measures::meets= (the rerun had
         demoted FM-23 to report only; the manager: "Do not weaken any threshold"), and
-        =specs/Credentials-Management.md= MAS-AREQ7 (b) says both. No grid assertion
+        =specs/Credentials-Management.md= MAS-REQ7 (b) says both. No grid assertion
         changes outcome: the rows with the cap lifted meet both (FM-23 at most 0.004). (2)
         MUT-89 in its stage-1-only form was not equivalent (the survivors above); SEL-T-517
         now kills it, and the strategy's MUT-89 row says so. (3) The verification test is
@@ -1357,7 +1357,7 @@
         =crates/ah-credentials/tests/expiry_backtest.rs=; the grid test's check that the rows
         with the cap lifted meet (b) now checks the count, which they meet with 0 windows;
         the same change is prepared, uncommitted, for the verification test on
-        =ews6-areq7-verification-2=). =specs/Credentials-Management.md= MAS-AREQ7 (b) says so
+        =ews6-areq7-verification-2=). =specs/Credentials-Management.md= MAS-REQ7 (b) says so
         (Spec amendments below). No other threshold changed. Under it the shipped defaults
         in the fleet's configuration still miss (b) with 8 windows, and (a) 0.068 and (d)
         0.530; (c) holds with 1 of 418.
@@ -1411,7 +1411,7 @@
         weekly reading (used share, weekly reset, 7-day length) is handed to the gate in the
         =rolling_5h= row, so the gate tests the live sessions and the candidate at the rung-4
         burn 0.85 × 100 / (168 h × cap) over the time to the weekly reset. This is not the
-        =MAS-AREQ9= rule of =#mas-weekly-admission=: no expected durations, no reserve =R=. The
+        =MAS-REQ9= rule of =#mas-weekly-admission=: no expected durations, no reserve =R=. The
         cap is the one =max-concurrent-per-account=, so it is the fail-safe of the other 19
         accounts too. And the score's 5-hour risk term reads the same row, so it penalises those
         accounts by their weekly headroom; the two control runs (50, 51) measure that alone.
@@ -1448,13 +1448,13 @@
         the fleet's configuration are the 10 accounts held at the cap of 2 (EWS8 Notes of
         2026-11-17: probably no 5-hour limit, unconfirmed) and the fail-safe of 25 for (a).
         Both are the operator's; nothing here changes the gate.
-      - *Spec amendments in this change.* =specs/Credentials-Management.md= =MAS-AREQ7= measure
+      - *Spec amendments in this change.* =specs/Credentials-Management.md= =MAS-REQ7= measure
         (b): the count (at most 2 of the baseline's 4 windows over 5% unspent and never limited)
         is the measure; =FM-23= and the count below 100% (baseline 7) are reported, not
         thresholds (before: both the count and =FM-23= at most 0.5; the manager's answer of
         2026-11-17). =specs/Account-Selection-Test-Strategy.md=: SEL-T-133
         (=override_above_cap_is_logged=) and MUT-113 (the override logged below WARN), the next
-        free ids after =MAS-AREQ9='s SEL-T-126..132 and MUT-107..112 (EWS8 Notes of 2026-11-17).
+        free ids after =MAS-REQ9='s SEL-T-126..132 and MUT-107..112 (EWS8 Notes of 2026-11-17).
       - *Evidence (2026-11-17, nixos-ci-bare-002, =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=, load
         average 60 to 90, tree =ews6-rerun= on =agents= =57b093c886=, uncommitted):*
         - =just test-rust-package-focused ah-credentials -E 'binary(expiry_backtest)'=: exit 0
@@ -1511,7 +1511,7 @@
       condition was added (shipped (a) 0.225, (b) 4, (c) 0.017, (d) 1.021: red); it was not rerun
       after it.
     - 2026-11-26, the operator's decision on measure (a) ("measure live first", through the manager). The
-      target of =MAS-AREQ7= (a), at least 0.9, stays as written, and the boost and its thresholds are not
+      target of =MAS-REQ7= (a), at least 0.9, stays as written, and the boost and its thresholds are not
       changed. On the recorded series (a) is 0.198 at the shipped defaults with the weekly gate of EWS9 in
       place (0.195 before it; EWS9 Notes of 2026-11-26, the EWS6 rerun): that is a recorded fact of the
       replay, not the decision. EWS6 stays partially completed with (a) as its one open measure; (b), (c)
@@ -1541,12 +1541,12 @@
       mechanisms ship enforcing, not through an off or advise ladder.
     - [ ] After one full weekly cycle, the live measures (a) to (d) are read from
       the fleet's Prometheus and compared with the baseline; the result is recorded
-      in MAS-AREQ7's status note.
+      in MAS-REQ7's status note.
 
 *** Verification
     - test_name: fleet comparison after one weekly cycle
       file: specs/Credentials-Management.md
-      description: Live bindings by days-to-reset and the unspent share per completed window are within the MAS-AREQ7 measures, proxy-hosted sessions only (local launches are not visible).
+      description: Live bindings by days-to-reset and the unspent share per completed window are within the MAS-REQ7 measures, proxy-hosted sessions only (local launches are not visible).
       status: pending
       allowed_mocks: none (the live fleet)
 
@@ -1564,7 +1564,7 @@
    no behavior of its own.
 
 *** Deliverables
-    - [-] A hard admission filter (=MAS-AREQ2=, =MAS-INV1= stage 2, =MAS-INV2=) in
+    - [-] A hard admission filter (=MAS-REQ2=, =MAS-INV1= stage 2, =MAS-INV2=) in
       =crates/ah-credentials=: the inputs, window state, reading hygiene, projected spend
       =E_i=, gate load =L_a= against =θ_a= with the margin =μ= (default 0.15) and the
       closed-state hysteresis of =#mas-admission= (=OD-10=), on the binding window of 24
@@ -1594,7 +1594,7 @@
       account; every other unavailable reason, including no reading of any window
       (=NoReading=) and a stale weekly reading (=StaleReading=), keeps =min(configured, 2)=. Decided in the library
       (=UnavailableReason::takes_configured_cap=, read by =concurrency_bound=), so both sites
-      apply it; weekly-window admission (EWS9, =MAS-AREQ9=) will gate these accounts within
+      apply it; weekly-window admission (EWS9, =MAS-REQ9=) will gate these accounts within
       that cap (Notes, 2026-11-17, step 3).
     - [X] The gate runs before the scores and the overdue boost, which rank only what it
       admits (=MAS-INV28=); named, affinity, restored and load-fallback bindings are not
@@ -1604,7 +1604,7 @@
       account, reason =five_hour_override=, with the warning of =#mas-admission=); other
       launch classes get =Wait= locally and =409 remote_proxy_admission_deferred= with
       =retry_after_ms= at the proxy. The queue's ordering and backfill rules
-      (=MAS-AREQ4=, =OD-12=) stay with the scheduler and are not part of this entry.
+      (=MAS-REQ4=, =OD-12=) stay with the scheduler and are not part of this entry.
       — Step 2 (2026-11-15): done in the library and at both sites; no local caller
       passes a non-interactive class yet (Notes, step 2, reading 5).
     - [X] One library at both sites (=MAS-INV7=, =MAS-CON1=): the proxy's step 4 and the
@@ -1776,7 +1776,7 @@
       gate is unavailable for any reason stays at =min(configured, 2)=; the cap is not
       widened without admission. Step-1 gap 3 ("percent-only windows") is resolved by it.
       Spec amendments in this change (implementation agent):
-      - =specs/Credentials-Management.md= =MAS-AREQ2=: a dated sentence (before: silent;
+      - =specs/Credentials-Management.md= =MAS-REQ2=: a dated sentence (before: silent;
         now: a percent-only window is gated with =C-hat = 100= in points and does not wait
         for a calibration).
       - § Five-hour admission, "Inputs for account a": =C-hat= (before: =limit_value=,
@@ -1821,7 +1821,7 @@
       When every account is only at its cap, nothing waits: the shipped fallbacks apply.
       Entry points: =select_assignments_admitted= (tiers),
       =select_assignments_admitted_with_repo_policy= (the launcher),
-      =reset_ordering_decided_admitted= (the =MAS-AREQ7= reason among the admitted). Inputs:
+      =reset_ordering_decided_admitted= (the =MAS-REQ7= reason among the admitted). Inputs:
       =gate_input_from_limits= reads the account-wide =rolling_5h= row of the
       account-limits telemetry both sites already hold (counts give =C-hat= and the used
       share; a percent-only row has =C-hat = 100=, points, or a caller's calibrated
@@ -1945,7 +1945,7 @@
          =burn_hint= (not read yet) the sites would diverge until per-session burns exist.
       5. The local launcher's configured cap is the shipped 2 (=PolicyWeights::default=;
          its =CredentialsConfig= does not read =[credentials.selection]=); no local caller
-         passes a non-interactive class yet (the scheduler's queue, =MAS-AREQ4=, is not in
+         passes a non-interactive class yet (the scheduler's queue, =MAS-REQ4=, is not in
          this entry), so =AdmissionDeferredError= is reachable only through
          =select_credential_with_admission=. =ah review codebase=, the session forker and
          =select_permitted_fallback= keep the ungated entry points.
@@ -2061,8 +2061,8 @@
       24 hours or less other than =rolling_5h= (above). The step-2 "Not done" items are
       outside EWS8's deliverables and verification:
       - SEL-T-111 (the scheduled queue, MUT-35/36): the deliverable leaves the queue to the
-        scheduler (=MAS-AREQ4=, =OD-12=, =OD-25=), so it belongs to the later
-        MAS-AREQ4 campaign (Decisions that shape later campaigns).
+        scheduler (=MAS-REQ4=, =OD-12=, =OD-25=), so it belongs to the later
+        MAS-REQ4 campaign (Decisions that shape later campaigns).
       - SEL-T-115 to SEL-T-119 (the gate simulations, X4 and E20): in no milestone of this
         file. Their nearest home is EWS6's rerun with admission, but EWS6 lists only
         SEL-T-522/X14, so the manager places them.
@@ -2261,9 +2261,9 @@
       higher cap, and the risk is launching so many sessions that none completes before the
       weekly limit. Mapped onto =X15= ("which accounts report no 5-hour window, since when, and
       how their live session count exceeds the configured cap of 25"); 5-hour state in the
-      terms of =MAS-AREQ9= (by the readings; formally =unknown= until a marker says =absent=,
+      terms of =MAS-REQ9= (by the readings; formally =unknown= until a marker says =absent=,
       see the note above). Prometheus at 2026-11-17 09:00 UTC: exactly these 10 Claude accounts
-      report no 5-hour-style window (8 healthy, 2 unhealthy: the 8 of 26 of the =MAS-AREQ9=
+      report no 5-hour-style window (8 healthy, 2 unhealthy: the 8 of 26 of the =MAS-REQ9=
       baseline).
       | account  | no 5-hour window since                                              | other windows (weekly normal?)                                    | live at 09:00 UTC / max 11-02..11-17 / 5-min samples above 25 | how the count exceeds 25                    |
       |----------+---------------------------------------------------------------------+-------------------------------------------------------------------+---------------------------------------------------------------+---------------------------------------------|
@@ -2291,7 +2291,7 @@
         bounds (the step-5 load fallback, and the ungated hint and affinity bindings), not from
         the 5-hour state. The deployed proxy's configured cap is not visible in the series.
       - *The grid* with the 10 gated on their weekly window at caps 25, 50 and 100 is in the
-        EWS6 Notes of 2026-11-17 (report only; it is not the =MAS-AREQ9= rule, and the harness
+        EWS6 Notes of 2026-11-17 (report only; it is not the =MAS-REQ9= rule, and the harness
         substitution also reaches the score's five_hour_risk term, which its control runs
         measure: compare each weekly-gated row with the control that carries the same
         substituted row and no gate, not with today's fleet rows).
@@ -2383,7 +2383,7 @@
       Revisited when a better solution lands. MUT-119 (the default back at 1 day) turns the
       default-settings tests and SEL-T-516 red. No threshold changed.
 
-** EWS9: Weekly-window admission for accounts with no 5-hour limit (MAS-AREQ9)
+** EWS9: Weekly-window admission for accounts with no 5-hour limit (MAS-REQ9)
    :PROPERTIES:
    :status: completed
    :depends_on: EWS8
@@ -2392,7 +2392,7 @@
    :END:
 
    Added 2026-11-17 for the operator's request (verbatim in the Operator Requests Ledger, R65, and
-   in =MAS-AREQ9=, approved by the operator 2026-11-17; its measure numbers, the plan-tier question,
+   in =MAS-REQ9=, approved by the operator 2026-11-17; its measure numbers, the plan-tier question,
    the meaning of "complete a session" and the staleness of the weekly reading are pending,
    =OD-36=, =OD-38=, =OD-39= and =OD-41=; the tapering reserve =OD-37= and the cap of 25 =OD-40= were
    decided by the operator on 2026-11-17). EWS9 is the proper solution and has no time pressure:
@@ -2419,8 +2419,8 @@
       weekly limit (S7, Notes of 2026-11-26). The WebUI's part moved to EWS13 (the manager,
       2026-11-26): it needs a wire field that the operator decides first.
     - [X] The simulator binds =absent= accounts through the weekly gate and =X15= is run (=SEL-T-131=; S8, Notes of 2026-11-26):
-      fail-safe caps 25, 50, 100 and reserves 5%, 10%, 20%; the numbers of =MAS-AREQ9= and of
-      =MAS-AREQ7= (a), (b), (d) go to the manager and, through the manager, to the operator, who
+      fail-safe caps 25, 50, 100 and reserves 5%, 10%, 20%; the numbers of =MAS-REQ9= and of
+      =MAS-REQ7= (a), (b), (d) go to the manager and, through the manager, to the operator, who
       decides =OD-36= on them; =OD-40= is decided (25) and X15 may only show a reason to revisit it. The verification test of EWS6
       (=test_expiry_backtest_meets_the_areq7_measures=, branch =ews6-areq7-verification=) is rerun in
       this configuration with its thresholds unchanged.
@@ -2429,8 +2429,8 @@
 
 *** Spec Changes
     - spec: specs/Credentials-Management.md
-      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; Several slots; When no account passes; What the gate does not touch); Known Gaps (Multi-slot wiring in ah review codebase); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31); Accounts known to be at a limit (rule 2); Durable Persistence and Lifecycle Preservation (item 2 and its implementation note); MAS-AREQ9 (Baseline); Experiments (X15); MAS-AREQ9 decisions (OD-36, Why); Weekly-window admission (Observation)
-      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). S2c: a local continuation's re-binding is bounded too: a session that is not Live (at the launcher, a row not running) keeps its persisted account only below its bound when the gate does not refuse it, else chooses through the admission-aware scored selection over the accounts its persisted policy permits (persisted account included, so with no account with room the gate's override or the logged cap_override applies); the resume rule of Durable Persistence item 2 names the bound and the refusal as reasons to rotate; assumptions pending approval: the continuation selects as an interactive launch, and only a running row is live at the launcher (a crash-restored, interrupted row is a new binding). S3: the two local paths that hand an implicit choice to a child launch as --account are bounded too: the ah review codebase fan-out places one slot per reviewer through the admission-aware selection (live sessions counted, each reviewer counting the ones before it, the 5-hour and weekly gates, the configured cap), and the Manager's manifest-only triage launch chooses through it among the accounts [manager_agent.llm-policy] permits; assumption pending approval: both select as an interactive launch. Status: implemented at every binding path; the issue is closed. S8: the baseline of MAS-AREQ9 is the behavior before the weekly gate, the interim rule of OD-40 (the configured cap with no weekly test while the weekly reading is fresh, else 2), measured in the replay as the weekly rule with no reserve; X15 treats an account with no usable rolling_5h reading as having no 5-hour limit (unknown with no short window, which the weekly gate decides as an absent one), its cap is the agent's one configured cap (OD-40), measure (b) counts every new session bound to such an account, and (c) is checked against the rule computed from each reading; the OD-36 Why names X15 as the measurement. S7: the proxy host keeps each account's latest admission decision in its store (account-admissions.json), copied from the decision the gate returned (gating window, outcome, refusal reason over_budget, no_budget or closed, live sessions, load, threshold, headroom, projected consumption and the weekly terms), which ah credentials status reads; the headroom is the budget the gate tested; the WebUI shows it once a wire field carries it to the hub (none yet); the exporter's family is admission_decisions_total{agent,decision,cause,window} with window none for a decision about no one account's gate.
+      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; Several slots; When no account passes; What the gate does not touch); Known Gaps (Multi-slot wiring in ah review codebase); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31); Accounts known to be at a limit (rule 2); Durable Persistence and Lifecycle Preservation (item 2 and its implementation note); MAS-REQ9 (Baseline); Experiments (X15); MAS-REQ9 decisions (OD-36, Why); Weekly-window admission (Observation)
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). S2c: a local continuation's re-binding is bounded too: a session that is not Live (at the launcher, a row not running) keeps its persisted account only below its bound when the gate does not refuse it, else chooses through the admission-aware scored selection over the accounts its persisted policy permits (persisted account included, so with no account with room the gate's override or the logged cap_override applies); the resume rule of Durable Persistence item 2 names the bound and the refusal as reasons to rotate; assumptions pending approval: the continuation selects as an interactive launch, and only a running row is live at the launcher (a crash-restored, interrupted row is a new binding). S3: the two local paths that hand an implicit choice to a child launch as --account are bounded too: the ah review codebase fan-out places one slot per reviewer through the admission-aware selection (live sessions counted, each reviewer counting the ones before it, the 5-hour and weekly gates, the configured cap), and the Manager's manifest-only triage launch chooses through it among the accounts [manager_agent.llm-policy] permits; assumption pending approval: both select as an interactive launch. Status: implemented at every binding path; the issue is closed. S8: the baseline of MAS-REQ9 is the behavior before the weekly gate, the interim rule of OD-40 (the configured cap with no weekly test while the weekly reading is fresh, else 2), measured in the replay as the weekly rule with no reserve; X15 treats an account with no usable rolling_5h reading as having no 5-hour limit (unknown with no short window, which the weekly gate decides as an absent one), its cap is the agent's one configured cap (OD-40), measure (b) counts every new session bound to such an account, and (c) is checked against the rule computed from each reading; the OD-36 Why names X15 as the measurement. S7: the proxy host keeps each account's latest admission decision in its store (account-admissions.json), copied from the decision the gate returned (gating window, outcome, refusal reason over_budget, no_budget or closed, live sessions, load, threshold, headroom, projected consumption and the weekly terms), which ah credentials status reads; the headroom is the budget the gate tested; the WebUI shows it once a wire field carries it to the hub (none yet); the exporter's family is admission_decisions_total{agent,decision,cause,window} with window none for a decision about no one account's gate.
       commits: 696ad7fb410, a4ea62df8e, 7685d3883d, ff7530c8be, de2aff8122, S8 (the commit that adds this entry) and S7
       approval: pending
     - spec: specs/Remote-LLM-Proxy-Account-Selection.md
@@ -2445,7 +2445,7 @@
       approval: pending
     - spec: specs/Remote-LLM-Proxy.md
       sections: Observability (the metric table; Selection and admission counters: admission_decisions_total, account_weekly_limit_interrupted_sessions_total)
-      summary: S7: admission_decisions_total gains the label window (five_hour, weekly: the window that gated the account the decision is about, for a ranked binding the bound account's, for a five_hour or weekly wait its cause's; none for denied, the max_concurrent wait and a load_fallback binding), every window exported at 0 with every decision and cause (90 series per agent); the interrupted-sessions family no longer claims that five_hour_state="absent" is MAS-AREQ9's population, since the weekly gate also decides unknown accounts with no window of 24 h or less.
+      summary: S7: admission_decisions_total gains the label window (five_hour, weekly: the window that gated the account the decision is about, for a ranked binding the bound account's, for a five_hour or weekly wait its cause's; none for denied, the max_concurrent wait and a load_fallback binding), every window exported at 0 with every decision and cause (90 series per agent); the interrupted-sessions family no longer claims that five_hour_state="absent" is MAS-REQ9's population, since the weekly gate also decides unknown accounts with no window of 24 h or less.
       commits: S7
       approval: pending
     - spec: specs/CLI/credentials.md
@@ -2492,7 +2492,7 @@
       vacuity_guard: decisions at 49 h, 27 h, 7 h, 6 h and 5 h to the reset, one of them refused by the constant reserve and admitted by the taper
     - test_name: test_x15_weekly_admission_backtest
       file: crates/ah-credentials/tests/expiry_backtest.rs
-      description: SEL-T-131, X15: the recorded series replayed with the weekly gate deciding the accounts with no usable rolling_5h reading, at caps 25, 50, 100 and reserves R0 5%, 10%, 20%, against the MAS-AREQ9 baseline (the weekly rule with no reserve, standing for the interim rule of OD-40) at each cap; the MAS-AREQ9 measures and interrupted sessions per account-week reported in the notes, with the MAS-AREQ7 measures (a), (b), (d) and the MAS-AREQ2 5-hour rate beside them. Asserts at every grid point (c) = 0, no weekly refusal or admission against the rule computed independently from the reading, no binding on a denied account but by the override and none on such an account at its bound; and at the shipped point (cap 25, R0 10%) the proposed OD-36 numbers (a) and (b), which hold there. Moved from crates/llm-api-proxy/tests/remote_account_selection_expiry_sim.rs (S8): the simulator, the recorded fixture and the X14 helpers live in ah-credentials, and the proxy's own ordering is not in the replay (the simulator's parity with it is SEL-P-S13's).
+      description: SEL-T-131, X15: the recorded series replayed with the weekly gate deciding the accounts with no usable rolling_5h reading, at caps 25, 50, 100 and reserves R0 5%, 10%, 20%, against the MAS-REQ9 baseline (the weekly rule with no reserve, standing for the interim rule of OD-40) at each cap; the MAS-REQ9 measures and interrupted sessions per account-week reported in the notes, with the MAS-REQ7 measures (a), (b), (d) and the MAS-REQ2 5-hour rate beside them. Asserts at every grid point (c) = 0, no weekly refusal or admission against the rule computed independently from the reading, no binding on a denied account but by the override and none on such an account at its bound; and at the shipped point (cap 25, R0 10%) the proposed OD-36 numbers (a) and (b), which hold there. Moved from crates/llm-api-proxy/tests/remote_account_selection_expiry_sim.rs (S8): the simulator, the recorded fixture and the X14 helpers live in ah-credentials, and the proxy's own ordering is not in the replay (the simulator's parity with it is SEL-P-S13's).
       status: passing 2026-11-26 with the S8 change on afbefe159e (nixos-ci-bare-001)
       allowed_mocks: none (the production library over the recorded fixture; the simulator replaces the fleet and the provider, as in X14)
       falsifying_mutation: MUT-107 (an unknown account with no 5-hour window gated on the 5-hour window): red, the vacuity guard (0 weekly refusals and admissions). MUT-109 (the reserve dropped; or taken of the remaining quota): red, admissions without headroom by the rule (538 at the shipped point) and OD-36 (a). MUT-110 (the refusal lost before the boost): red, bindings on a denied account without the override. MUT-111 (the configured cap while unavailable): red, bindings at the bound. MUT-112 (live sessions left out): red, admissions without headroom. MUT-108 (consumption past the reset): green, the report unchanged to the digit, an equivalent mutant on this replay (Notes of 2026-11-26); SEL-T-128 binds it.
@@ -2715,13 +2715,13 @@
       =gating_window= gates such an account on its weekly window while its weekly reading is fresh (an =unknown=
       account with no window of 24 h or less), the shipped cap of 2 while it is older than 15 minutes (=OD-41=).
       In the recording 10 of 29 Claude accounts are such (6 of them with no =rolling_5h= utilization reading at
-      all), present for 17.15 account-weeks. =SimOutcome::weekly= (=WeeklyGateTally=) counts the =MAS-AREQ9=
+      all), present for 17.15 account-weeks. =SimOutcome::weekly= (=WeeklyGateTally=) counts the =MAS-REQ9=
       measures for them; (c) and the gate's agreement are checked against =weekly_rule_headroom=, the rule
       computed from each candidate's reading, live count and the rung-4 burn, independently of the library's
-      evaluation. *Baseline* (amended in =MAS-AREQ9= _Baseline_): the behavior before the weekly gate, the
+      evaluation. *Baseline* (amended in =MAS-REQ9= _Baseline_): the behavior before the weekly gate, the
       interim rule of =OD-40= (the configured cap, no weekly test, while the weekly reading is fresh), measured
       through the library as the weekly rule with no reserve (=R0= 0, no floor), which refuses only within about
-      a point of the limit; at cap 25 its =MAS-AREQ7= numbers are those of EWS6's interim run to the digit
+      a point of the limit; at cap 25 its =MAS-REQ7= numbers are those of EWS6's interim run to the digit
       ((a) 0.195, (b) 2, (d) 3.604, 5-hour 1/393). The test =test_x15_weekly_admission_backtest= moved to
       =crates/ah-credentials/tests/expiry_backtest.rs= (the simulator and the fixture live there). The grid
       (openings interactive, the proxy's reading cadence, the shipped boost; every run binds all 16 917
@@ -2750,13 +2750,13 @@
       such an account at its bound. *The =OD-36= numbers (proposed, pending the operator).* At the shipped point
       (cap 25, =R0= 10%) all three hold: (a) 0.036 of the baseline (at most 0.5), (b) 0.999 (at least 0.95), (c) 0
       of 3 607 refuse-all decisions; the test asserts them there. Elsewhere (a) and (b) hold at every grid point
-      but cap 100 with =R0= 5% (0.616 of the baseline, 0.943), and (c) holds everywhere. =MAS-AREQ9= (d) does not
-      hold, because =MAS-AREQ7= (a) misses at every grid point as it does without the weekly gate (0.195 to 0.301
-      against at least 0.9); =MAS-AREQ7= (b) is met at cap 25 at every reserve (2 windows) and missed at cap 50
+      but cap 100 with =R0= 5% (0.616 of the baseline, 0.943), and (c) holds everywhere. =MAS-REQ9= (d) does not
+      hold, because =MAS-REQ7= (a) misses at every grid point as it does without the weekly gate (0.195 to 0.301
+      against at least 0.9); =MAS-REQ7= (b) is met at cap 25 at every reserve (2 windows) and missed at cap 50
       with =R0= 5% and 10% (3) and cap 100 with 10% (4); (d) is met at cap 25 at every reserve (2.641 to 3.439)
-      and moves widely elsewhere (0.000 to 5.793, as in the EWS6 grid); the =MAS-AREQ2= 5-hour rate is within
+      and moves widely elsewhere (0.000 to 5.793, as in the EWS6 grid); the =MAS-REQ2= 5-hour rate is within
       2% everywhere (cap 100, 10%: 5/256 = 0.0195). On this recording nothing argues for a cap above 25: at caps
-      50 and 100 the interruptions rise at every reserve and =MAS-AREQ7= (b) and (d) degrade. The interruptions
+      50 and 100 the interruptions rise at every reserve and =MAS-REQ7= (b) and (d) degrade. The interruptions
       do not fall monotonically with the reserve (cap 25: 2.798, 0.408, 1.574): a refusal moves the session to
       another account and changes which account reaches its limit when, so the grid shows the shipped reserve
       as the best of the three, not a trend. The tapering reserve cannot guarantee that the weekly limit is
@@ -2838,7 +2838,7 @@
       Interrupted sessions at a weekly limit needed no new counter: EWS11's
       =account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}= already adds the live
       sessions once per transition; S7 registers its test as SEL-T-138 and amends the spec sentence that
-      called =five_hour_state="absent"= MAS-AREQ9's population (the weekly gate also decides =unknown=
+      called =five_hour_state="absent"= MAS-REQ9's population (the weekly gate also decides =unknown=
       accounts with no window of 24 h or less). *Status.* The selection returns the gate's own decision on
       every account it tested for the first slot (=AdmittedSelection::evaluations=); the proxy host writes
       each as the account's latest admission to =account-admissions.json= in its store
@@ -2857,7 +2857,7 @@
       under their mutations, green with the change): SEL-T-137 =test_admission_decisions_by_gating_window=
       and =test_weekly_gated_openings_end_to_end= (a real =serve-remote= at cap 25; its first run was red
       because the fixture's cap of 2 turned two openings into =cap_override=), SEL-T-138 (EWS11's
-      =test_weekly_limit_interrupted_sessions_by_five_hour_state=, registered for =MAS-AREQ9=), SEL-T-139
+      =test_weekly_limit_interrupted_sessions_by_five_hour_state=, registered for =MAS-REQ9=), SEL-T-139
       =e2e_credentials_status_shows_the_gating_window_and_the_headroom= (offline, the real =ah= binary over
       the weekly worked case: headroom 29.0 = 34.0 less 5.0 admitted, 28.0 = 33.0 less 5.0 refused
       =over_budget=; its first run was red on a fixture registry the test lacked), and the unit test
@@ -2893,12 +2893,12 @@
       the merge; S7's status change only reads =account-admissions.json= beside =account-bindings.json=).
       The manager judged the three not S7's (2026-11-27); the watch pair needs a rerun on an idle host,
       with and without the change, since the clean-base run there did not finish.
-    - 2026-11-26, the operator's decision on =MAS-AREQ7= measure (a) ("measure live first", through the
-      manager) and what it means here. The 0.9 target of =MAS-AREQ7= (a) stays as written; the boost and the
-      thresholds are not changed. The 0.198 of the EWS6 rerun above is a recorded fact of the replay. =MAS-AREQ9=
-      (d) ("the measures of =MAS-AREQ7= hold with this stage in place") is therefore pending on that decision,
+    - 2026-11-26, the operator's decision on =MAS-REQ7= measure (a) ("measure live first", through the
+      manager) and what it means here. The 0.9 target of =MAS-REQ7= (a) stays as written; the boost and the
+      thresholds are not changed. The 0.198 of the EWS6 rerun above is a recorded fact of the replay. =MAS-REQ9=
+      (d) ("the measures of =MAS-REQ7= hold with this stage in place") is therefore pending on that decision,
       not failed: the weekly gate leaves (a) where it was without it (0.195), and (b), (c) and (d) of
-      =MAS-AREQ7= hold at the shipped point. (a) is decided on about a week of live data from
+      =MAS-REQ7= hold at the shipped point. (a) is decided on about a week of live data from
       =ah_llm_proxy_account_reset_order_bindings_total= (EWS11, which rides pin 25.2); EWS6 records the same
       decision. The =X15= numbers are in the =OD-36= row of the spec (cap 25, =R0= 10%: 0.036 of the
       baseline, 0.999, 0 of 3 607), and =OD-40= (25) stands: caps 50 and 100 do worse on every measure.
@@ -2915,7 +2915,7 @@
    defers these items and drops nothing). Reason: cost and sequencing. Each needs telemetry or
    estimator work that does not exist yet (no recorded durations reach the proxy host, no per-session
    burn is measured at either site, the account-limits snapshot holds no window of 24 hours or less
-   other than the 5-hour one), and the =MAS-AREQ9= rule does not need them: the weekly gate runs on
+   other than the 5-hour one), and the =MAS-REQ9= rule does not need them: the weekly gate runs on
    the 2-hour default duration (=DEFAULT_SESSION_DURATION_MS=, tuned by =X15=) and the rung-4 burn
    until they exist. The text of the items is unchanged from EWS9; the design is
    Credentials-Management.md § Weekly-window admission (the Estimator bullet, =OD-39=) and the
@@ -2937,7 +2937,7 @@
       =crates/ah-credentials/src/selection_sim.rs= today counts such a session as ended before the
       limit. =X15= is
       rerun under the rule and its numbers replace the ones reported in EWS9 and the figures the
-      =OD-36= row of Credentials-Management.md (§ =MAS-AREQ9= decisions) quotes for the shipped point
+      =OD-36= row of Credentials-Management.md (§ =MAS-REQ9= decisions) quotes for the shipped point
       (0.999 of the sessions ending before the weekly limit was counted under the old rule).
 
 *** Verification
@@ -3099,7 +3099,7 @@
       proxy host, then the WebUI. Each step is safe alone: an older hub ignores =bindings= (the proxy keeps
       resending until a new hub acknowledges them) and a WebUI on an older hub shows nothing.
 
-** EWS11: Selection and admission counters on the remote proxy (OBS-AREQ17 § 4.9)
+** EWS11: Selection and admission counters on the remote proxy (OBS-REQ17 § 4.9)
    :PROPERTIES:
    :status: completed
    :depends_on: EWS8
@@ -3108,12 +3108,12 @@
    :END:
 
    Added 2026-11-22 for the operator's requests of 2026-11-21 (verbatim in the Operator Requests Ledger,
-   R69). The requirement is OBS-AREQ17, approved by the operator and written in metacraft-pm
+   R69). The requirement is OBS-REQ17, approved by the operator and written in metacraft-pm
    =infrastructure/fleet-observability.md= § 4.9, "New proxy counters (for =selection-and-accounts= to
    build)", items 1 to 5 (metacraft-pm =latest=, 2af5ec4 or later): it fixes the names, the label sets, the
    semantics and the tests named below; the Agent Harbor text is
    [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics, "Selection and admission counters".
-   The counters measure the objectives of =MAS-AREQ7= (a), =MAS-AREQ2= and =MAS-AREQ9=
+   The counters measure the objectives of =MAS-REQ7= (a), =MAS-REQ2= and =MAS-REQ9=
    (=specs/Credentials-Management.md=); =observability-mgr= builds the recording rules and the dashboard
    against these names in infra (OBS-M13). This entry builds no rule and no dashboard, and changes no
    selection or admission decision: the shared library (=crates/ah-credentials=, also used by the local
@@ -3159,13 +3159,13 @@
     - [X] *S2, over cap.* =account_over_cap_bindings_total{agent,reason}=, a new binding made while the
       account's live sessions were already at or above its cap in force, by the binding's existing =reason=
       (the =selection_reason= spelling of =account_bindings_total=), so the 38 live sessions against a cap of
-      25 seen on 2026-11-21 get a cause (=MAS-AREQ9= baseline, "not established").
-    - [X] *S3, interrupted sessions (MAS-AREQ9).*
+      25 seen on 2026-11-21 get a cause (=MAS-REQ9= baseline, "not established").
+    - [X] *S3, interrupted sessions (MAS-REQ9).*
       =account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}=: when an account's
       account-wide weekly window enters a limit, add the number of sessions live on the account at that
       instant; =five_hour_state= (=present=, =absent=, =unknown=, AL48-SEL) is read at the same instant from
       the snapshot the selection reads.
-    - [X] *S3, limit events (MAS-AREQ2's Observation).* =account_limit_events_total{agent,window,cause}=, one
+    - [X] *S3, limit events (MAS-REQ2's Observation).* =account_limit_events_total{agent,window,cause}=, one
       count when an (account, window) goes from not limited to limited (a provider 429 that marks it, or a
       header reading whose status becomes =limited=; the repeats while it stays limited count nothing),
       =window= =weekly=, =rolling_5h= or =other= (a 429 that names no window is =other=); =cause= from the
@@ -3184,7 +3184,7 @@
     slice's review.
     - test_name: test_reset_order_outcomes_partition_the_bindings
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
-      description: T1 (OBS-AREQ17 item 5): through the real serve-remote binary, for a recorded binding set (named, session-affinity and unnamed openings), per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total; with T9 on the live exposition (every registry agent at 0 before a binding).
+      description: T1 (OBS-REQ17 item 5): through the real serve-remote binary, for a recorded binding set (named, session-affinity and unnamed openings), per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total; with T9 on the live exposition (every registry agent at 0 before a binding).
       status: passed
       allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
       falsifying_mutation: M1, skip the reset-order count on one binding path (named, or every binding): red
@@ -3233,7 +3233,7 @@
       vacuity_guard: at least three repeats of one limit and one case per window and per cause
     - test_name: test_weekly_limit_interrupted_sessions_by_five_hour_state
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
-      description: T8: a weekly limit entry adds the live sessions of the account at that instant under its five_hour_state; a 5-hour entry adds nothing; a repeat adds nothing. Also SEL-T-138, the interrupted sessions of MAS-AREQ9 (EWS9 S7 registers it; a weekly limit on an unknown account, the weekly gate's population, adds its session under unknown).
+      description: T8: a weekly limit entry adds the live sessions of the account at that instant under its five_hour_state; a 5-hour entry adds nothing; a repeat adds nothing. Also SEL-T-138, the interrupted sessions of MAS-REQ9 (EWS9 S7 registers it; a weekly limit on an unknown account, the weekly gate's population, adds its session under unknown).
       status: passed; 2026-11-26 with the EWS9 S7 change on 6d739bc40c, where MUT-122 (0 sessions added; every limited response counted, not only the transition) each turned it red
       allowed_mocks: none
       falsifying_mutation: M8, add 1 per entry instead of the live sessions, or read the state of another account: red
@@ -3278,7 +3278,7 @@
     - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=, launched
       2026-11-22. Slices: S1 (reset order), S2 (admission, cap, over cap), S3 (interrupted sessions and
       limit events); one reviewed commit each, the mutations run by an independent review agent.
-    - *The account label (manager's decision, 2026-11-22, option A).* OBS-AREQ17 § 4.9 (and the usage-metrics
+    - *The account label (manager's decision, 2026-11-22, option A).* OBS-REQ17 § 4.9 (and the usage-metrics
       proposal of PR #702) say =account= goes "through the function the existing series use
       (=hash_account_names= honoured)". In the code no Prometheus family hashes: every =account_*= family
       writes the account name, and =hash_account_names= is the OTel switch of =[telemetry.otel]=, applied by
@@ -3290,8 +3290,8 @@
       concurrency bound a silent skip, so the per-opening mapping is the one in the deliverable; the load
       fallback over the cap is =overridden= with =max_concurrent= because it is the path where the cap is not
       enforced today, the one the over-cap counter shows (=reason= =load_fallback=).
-    - *Limit-event cause (manager, 2026-11-22, MAS-AREQ2 literally).* =forced= is a named account or an
-      explicit =five_hour_override= only, as MAS-AREQ2's Measure lists. =session_affinity=,
+    - *Limit-event cause (manager, 2026-11-22, MAS-REQ2 literally).* =forced= is a named account or an
+      explicit =five_hour_override= only, as MAS-REQ2's Measure lists. =session_affinity=,
       =native_session_affinity= and =associated_account= count as =placed=: they continue a placement Agent
       Harbor made or follow its own repository policy, and counting them as forced would make the selection
       look better than it is in the very measure that audits it. With both kinds live the event is =placed=.
@@ -3304,7 +3304,7 @@
       admission counts =weekly_override= as =overridden= with its window, and =cap_override= and a
       =CapOverridden= slot as =overridden= with =max_concurrent=; the =concurrency_cap= wait is =deferred= with
       =max_concurrent=; both overrides are =forced= for the limit-event cause, as =five_hour_override= is (each is
-      launched after a warning, the explicit override =MAS-AREQ2='s measure lists). The manager's rule of
+      launched after a warning, the explicit override =MAS-REQ2='s measure lists). The manager's rule of
       2026-11-22 named the overrides that existed then; this extends it and is reported to the manager.
     - *Limit events at the proxy (S3).* The proxy learns of a limit only from the answer to a request, so a
       session is live at every entry it sees and =cause="outside"= is exported at 0 and stays there; a
@@ -3319,7 +3319,7 @@
       the next Agent Harbor pin that agent-upgrades rolls out to the proxy host; the infra rules of OBS-M13
       read "no data: counter not exported yet" until then.
 
-** EWS12: Usage metrics on the remote proxy (OBS-AREQ16, RUM-AREQ1 to RUM-AREQ5)
+** EWS12: Usage metrics on the remote proxy (OBS-REQ16, RUM-REQ1 to RUM-REQ5)
    :PROPERTIES:
    :status: completed
    :depends_on: EWS11
@@ -3327,7 +3327,7 @@
    :requires: os.linux
    :END:
 
-   Added 2026-11-23 for the operator-approved OBS-AREQ16 (metacraft-pm =infrastructure/fleet-observability.md=
+   Added 2026-11-23 for the operator-approved OBS-REQ16 (metacraft-pm =infrastructure/fleet-observability.md=
    § 4.8, milestone OBS-M12), routed through =main-manager= and =observability-mgr= on 2026-11-23 (Operator
    Requests Ledger, R70). The Agent Harbor text is
    [[file:../specs/Remote-LLM-Proxy-Usage-Metrics.md][Remote-LLM-Proxy-Usage-Metrics.md]] (=agents=, from
@@ -3339,11 +3339,11 @@
    It does not change the usage feed (=remote/usage_feed.rs=), whose buffer and retry fix belongs to
    =ah-status-row= (issues/2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org).
 
-   Common to every family: the prefix =ah_llm_proxy_usage_= (=ah_llm_proxy_account_ratelimit_= for RUM-AREQ4),
+   Common to every family: the prefix =ah_llm_proxy_usage_= (=ah_llm_proxy_account_ratelimit_= for RUM-REQ4),
    rendered by =render_usage= in =remote/observability.rs=, called from =render_metrics= beside
    =render_cold_cache_loss=, with =# HELP= and =# TYPE= even with no sample; a =UsageLedger= fed at the remote
    path's hook in =remote/injection.rs=, next to =self.accounts.cold_cache.record(exchange)=, with the same
-   exchange, after the response is relayed (RUM-INV1). Labels (RUM-AREQ5): =agent= is the account's agent
+   exchange, after the response is relayed (RUM-INV1). Labels (RUM-REQ5): =agent= is the account's agent
    (=cli_arg=, as every =account_*= family); =account= is written exactly as the =account_*= families write it
    (the manager's decision A of EWS11); =provider= is =anthropic=, =openai=, =gemini=, =xai= or =other=, from
    the upstream the exchange went to; =model= is the served model id when it is in the allow-list, else
@@ -3358,7 +3358,7 @@
    =price_table= dollar series are created at their first increment.
 
 *** Deliverables
-    - [X] *S1, tokens and coverage (RUM-AREQ1, RUM-AREQ2, RUM-AREQ5).*
+    - [X] *S1, tokens and coverage (RUM-REQ1, RUM-REQ2, RUM-REQ5).*
       =usage_tokens_total{agent,provider,account,model,type}=, =type= in =input=, =cache_read=,
       =cache_write_5m=, =cache_write_1h=, =cache_write=, =output=, from =normalize_usage= and
       =UsageBreakdown::from_usage= per the spec's table (a count the response does not carry adds nothing);
@@ -3373,7 +3373,7 @@
       account it was sent on, through a new =UpstreamRequestHooks::record_replayed_fault= call in the loop
       (manager, 2026-11-23); the usage feed is not touched. The model allow-list and the =provider= mapping;
       =promtool= joins the dev shell for RUM-T-7.
-    - [X] *S2, list-price dollars (RUM-AREQ3, RUM-AREQ5 zero-born).*
+    - [X] *S2, list-price dollars (RUM-REQ3, RUM-REQ5 zero-born).*
       =usage_list_price_cost_usd_total{agent,provider,account,model,source}=, =source= =provider_reported=
       (=reported_cost_usd=, verbatim) or =price_table= (=PriceTable::builtin_shared()=, the UTC day of the
       response), computed by the code =session_cost::request_cost= uses, factored to take the model,
@@ -3381,7 +3381,7 @@
       =usage_unpriced_exchanges_total{agent,provider,account,model}= for an exchange with usage that cannot be
       priced, adding nothing to the dollars; the zero-born series of the two rare families. Never
       =RealCostBasis= or =plan_real_cost=.
-    - [X] *S3, rate-limit headroom (RUM-AREQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
+    - [X] *S3, rate-limit headroom (RUM-REQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
       =account_ratelimit_reset_timestamp_seconds{agent,account,resource}=, gauges, =resource= in =requests=,
       =tokens=, =input_tokens=, =output_tokens=, from the =anthropic-ratelimit-*= and =x-ratelimit-*= response
       headers of API-key accounts (a reset as an RFC 3339 time or a duration becomes a Unix timestamp);
@@ -3422,7 +3422,7 @@
       falsifying_mutation: M6, propagate the parse error to the exchange (or skip the relay on it): red; M6b, drop the record_replayed_fault call: red
     - test_name: test_usage_switch_counts_the_fault_on_the_account_it_was_sent_on
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
-      description: S1 review fix (RUM-AREQ2, each under its own account): through the real serve-remote binary, an organization refusal on account-A switches the session to account-B, which answers; the refused attempt is account-A's absent exchange and account-B has none.
+      description: S1 review fix (RUM-REQ2, each under its own account): through the real serve-remote binary, an organization refusal on account-A switches the session to account-B, which answers; the refused attempt is account-A's absent exchange and account-B has none.
       status: passed
       allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
       falsifying_mutation: M6c, resolve the attempt's account after the replay decision (the switch): red
@@ -3472,7 +3472,7 @@
       vacuity_guard: the configured fleet has at least two accounts of two agents, and the series count per family equals the sum over accounts of (the account provider's allow-listed ids + 1)
     - test_name: test_usage_rare_series_of_a_new_account_are_zero_born
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
-      description: S2 review fix (RUM-AREQ5): an account the proxy had not seeded gets, with its first exchange, the rare series of every other model of that exchange's provider at 0; the counted one reads 1.
+      description: S2 review fix (RUM-REQ5): an account the proxy had not seeded gets, with its first exchange, the rare series of every other model of that exchange's provider at 0; the counted one reads 1.
       status: passed
       allowed_mocks: none
       falsifying_mutation: M8c, drop the seeding in UsageCounters::add (keep the scrape-time seeding): red
@@ -3505,7 +3505,7 @@
       family; each id is therefore allowed under its own provider only. On the fleet of 2026-11-21 (16 Claude,
       3 Codex, 2 agy accounts) the bounds are: each rare family 16 x 19 + 3 x 27 + 2 x 10 = 405 series at 0;
       =usage_tokens_total= 1,904 (each dialect carries only its own types: 5, 4 and 3); =usage_exchanges_total=
-      1,215; the dollar counter 810; the reasoning counter 405. The spec's RUM-AREQ5 is amended with this
+      1,215; the dollar counter 810; the reasoning counter 405. The spec's RUM-REQ5 is amended with this
       entry.
     - *Open questions of the spec.* RUM-Q1 (a provider dollar field): =provider_reported= reads =usage.cost=
       only, as =reported_cost_usd= does; xAI's =cost_in_usd_ticks= is not read. RUM-Q2 (other entry points):
@@ -3551,7 +3551,7 @@
    Split from EWS9 on 2026-11-26 (the manager): the WebUI part of EWS9's status-surfaces
    deliverable. Rewritten on 2026-12-04 for the operator's decision that the account listing shows
    something only when there is a problem, as specific as possible about it
-   ([[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] AL-AREQ1, "Problems
+   ([[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] AL-REQ1, "Problems
    only"): an admitted account gets no admission line at all; a refused or gated one gets a line
    that names the gating window, the refusal reason and when the account can be admitted again.
    The full decision for every account (gating window, outcome, headroom) is an optional rendering,
@@ -3586,7 +3586,7 @@
 *** Notes
     - 2026-11-26: created by the manager's plan change (EWS9 S7 option (1)); the proposal is EWS9's
       S7 Notes entry.
-    - 2026-12-04: rewritten for the problem-only decision (AL-AREQ1 "Problems only"); the full
+    - 2026-12-04: rewritten for the problem-only decision (AL-REQ1 "Problems only"); the full
       per-account detail moved to EWS15 (selmetrics3@selection-and-accounts, on the manager's order).
 
 ** EWS15: Optional renderings of the per-account selection detail
@@ -3598,7 +3598,7 @@
    :END:
 
    Created 2026-12-04 with the EWS13 rewrite. The default account listing shows only problems
-   (AL-AREQ1, "Problems only"); what it leaves out stays available as renderings the user turns on,
+   (AL-REQ1, "Problems only"); what it leaves out stays available as renderings the user turns on,
    never shown by default. Spec text only until EWS13's wire is decided: these renderings read the
    same =latest_admission= and =latest_binding= fields and add nothing to the wire.
 
@@ -3628,7 +3628,7 @@
    :requires: os.linux
    :END:
 
-   Added 2026-12-01 for =MAS-AREQ10= (specs/Credentials-Management.md), the operator's decision of
+   Added 2026-12-01 for =MAS-REQ10= (specs/Credentials-Management.md), the operator's decision of
    2026-12-01, verbatim: "I think we can consider a session truly idle after 3 hours of no
    inference" (relayed by the selection-and-accounts manager, Operator Requests Ledger R73). The
    finding behind it is LSM8 D13 (milestones/2026-11-15-Loss-Metrics.milestones.org): the remote
@@ -3653,7 +3653,7 @@
       once a minute (the 3-hour window needs no finer time across a restart).
     - [X] D2. Live load (=live_account_at=, =live_counts=, the cap and =concurrent_sessions=)
       counts a session whose =last_inference_at= is less than 3 hours old, or, with none yet,
-      whose issue is less than 30 minutes old (the proposed grace of MAS-AREQ10).
+      whose issue is less than 30 minutes old (the proposed grace of MAS-REQ10).
       =LIVE_SESSION_WINDOW= becomes the 3-hour inference window and a 30-minute grace constant.
       (Built: =LIVE_INFERENCE_WINDOW=, =LIVE_GRACE_WITHOUT_INFERENCE= and =is_live_load= in
       =remote/selection.rs=; the status document's =live_window_secs= now reports the 3 hours.)
@@ -3756,20 +3756,20 @@
 
   The operator decided the open rows of [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
   § Operator decisions (OD-1 to OD-35) on 2026-11-14. None of them is built by this campaign, which ships only
-  the weekly-reset ordering of MAS-AREQ7. The rows that bind the rest of MAS, and so a second milestones file
+  the weekly-reset ordering of MAS-REQ7. The rows that bind the rest of MAS, and so a second milestones file
   that this campaign does not write, are:
 
-  - Admission (MAS-AREQ2): OD-5 (the binding window of 24 hours or less, never an invented 5-hour limit, AL48-SEL),
+  - Admission (MAS-REQ2): OD-5 (the binding window of 24 hours or less, never an invented 5-hour limit, AL48-SEL),
     OD-10 (no fixed ceiling: a dynamic cap from admission, a very conservative hard cap only as a fail-safe),
     OD-11 (one provider-neutral reading rule), OD-13 (a single admission owner), OD-15, OD-17 (the request fields).
   - Enforcement: OD-16 and OD-22 (enforce at once, Codex entitlement in advise until probed, OD-4).
-  - Entitlement (MAS-AREQ6): OD-19 to OD-24, OD-27.
-  - Reserve planner (MAS-AREQ1): OD-3, OD-9, OD-14, OD-18 (the hub is the planner owner; hub redundancy is open, see the issue
+  - Entitlement (MAS-REQ6): OD-19 to OD-24, OD-27.
+  - Reserve planner (MAS-REQ1): OD-3, OD-9, OD-14, OD-18 (the hub is the planner owner; hub redundancy is open, see the issue
     on it), OD-6 (description words as features, configurable).
-  - Queue and interactive launches (MAS-AREQ4): OD-12 (backfill across classes), OD-25 (the interactive gate).
+  - Queue and interactive launches (MAS-REQ4): OD-12 (backfill across classes), OD-25 (the interactive gate).
   - Banked resets: OD-28 to OD-35 (automatic claims after one supervised claim, Claude advisory, consume more while a
     credit exists); the policy is in the banked-reset section of the spec.
-  - Not selection: OD-30 became RLP-AREQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
+  - Not selection: OD-30 became RLP-REQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
 
   That second file is =2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=. It has the executor table and the
   dependency order (admission before entitlement and the reserve planner, banked resets last). The tests it needs are in the

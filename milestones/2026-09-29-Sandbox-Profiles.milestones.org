@@ -11,7 +11,7 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Let a user define a named sandbox configuration once and select it by name from every launch surface (CLI, scheduled tasks, triggers, execution profiles, delegated agents), stored in files or the database configuration layers and editable through UI projections with a known write target; make every command reduce sandbox flags and configuration to one validated SandboxSpec domain type that backends and the execution core consume without depending on the configuration system; and route third-party grant sessions through the existing conformance gate and Linux confinement. Authoritative requirements SBP-AREQ1..6 are in specs/Sandbox-Profiles.md.
+  :initiative_goals: Let a user define a named sandbox configuration once and select it by name from every launch surface (CLI, scheduled tasks, triggers, execution profiles, delegated agents), stored in files or the database configuration layers and editable through UI projections with a known write target; make every command reduce sandbox flags and configuration to one validated SandboxSpec domain type that backends and the execution core consume without depending on the configuration system; and route third-party grant sessions through the existing conformance gate and Linux confinement. Requirements SBP-REQ1..6 are in specs/Sandbox-Profiles.md.
   :related_specs: [[file:../specs/Sandbox-Profiles.md][Sandbox-Profiles.md]], [[file:../specs/Sandboxing/Sandbox-Spec.md][Sandboxing/Sandbox-Spec.md]], [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md][Sandboxing/Sandbox-Profile-Catalog.md]], [[file:../specs/CLI/sandbox.md][CLI/sandbox.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]], [[file:../specs/Execution-Profiles.md][Execution-Profiles.md]], [[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../specs/Sandboxing/Egress-Broker.md][Egress-Broker.md]], platform/specs/Third-Party-Web-Integration.md (TPWI M19)
   :END:
 
@@ -46,12 +46,12 @@
    :END:
 
 *** Deliverables
-    - [x] Specs drafted: =specs/Sandbox-Profiles.md= (areqs, vocabulary, current
+    - [x] Specs drafted: =specs/Sandbox-Profiles.md= (requirements, vocabulary, current
       state, open questions), =specs/Sandboxing/Sandbox-Spec.md=,
       =specs/Sandboxing/Sandbox-Profile-Catalog.md=, =specs/CLI/sandbox.md= § Planned
       Changes, =specs/REST-Service/API.md= § Sandbox Profiles, planned-change entries
       in =specs/Configuration.md=, =specs/Delegated-Agent-Layer.md= and =specs/Glossary.md=.
-    - [x] The developer confirmed SBP-AREQ1..6 (2026-10-09); =[status:proposed]= is removed.
+    - [x] The developer confirmed SBP-REQ1..6 (2026-10-09); =[status:proposed]= is removed.
     - [x] The five open questions are decided (2026-10-09) and written into the
       owning specs: =local= is the default profile on every command; user-defined
       profiles default to =overrides = "tighten-only"=; =mastodon-egress= is a
@@ -76,7 +76,7 @@
    :END:
 
    Implements [[file:../specs/Sandboxing/Sandbox-Spec.md::*The type][Sandbox-Spec § The type]] and
-   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Dependency boundary][§ Dependency boundary]]. Serves SBP-AREQ5.
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Dependency boundary][§ Dependency boundary]]. Serves SBP-REQ5.
 
 *** Deliverables
     - [X] =ah-domain-types::sandbox=: =SandboxSpec= and its parts, with parsing
@@ -145,7 +145,7 @@
    Implements [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Configuration representation][Catalog § Configuration representation]],
    [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Built-in profiles][§ Built-in profiles]],
    [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Resolution][§ Resolution]] and
-   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Reduction at the edge][Sandbox-Spec § Reduction at the edge]]. Serves SBP-AREQ1, SBP-AREQ2, SBP-AREQ4.
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Reduction at the edge][Sandbox-Spec § Reduction at the edge]]. Serves SBP-REQ1, SBP-REQ2, SBP-REQ4.
 
 *** Deliverables
     - [X] One schema type for a profile body and the =[sandbox]= section, plus the
@@ -260,7 +260,7 @@
    changes with the matrix.
 
    Implements [[file:../specs/CLI/sandbox.md::*Sandbox Profile Selection and Shared Flags][CLI/sandbox.md § Sandbox Profile Selection and Shared Flags]] (formerly its Planned Changes section) and
-   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]]. Serves SBP-AREQ4, SBP-AREQ5.
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]]. Serves SBP-REQ4, SBP-REQ5.
 
 *** Deliverables
     - [x] Shared clap groups (selection, overrides) flattened into =ah sandbox=,
@@ -456,7 +456,7 @@
       commits: the commit that makes the upstream LLM and the REST server necessary services of a Linux sandboxed session
       approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
     - spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md
-      sections: MACSB-AREQ2 (Differences from Linux that Seatbelt leaves)
+      sections: MACSB-REQ2 (Differences from Linux that Seatbelt leaves)
       summary: States the same necessary services for macOS: the upstream LLM (already admitted, capture route upstreams among the model endpoints) and the REST server as the session listener's port alone, authenticated as the session; records that the profile does not admit the session listener yet.
       commits: the commit that makes the upstream LLM and the REST server necessary services of a Linux sandboxed session
       approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
@@ -540,7 +540,7 @@
    :END:
 
    Implements [[file:../specs/Sandboxing/Sandbox-Spec.md::*Backend admission][Sandbox-Spec § Backend admission]] for Linux =local=,
-   =devcontainer= and =vm=. Serves SBP-AREQ4.
+   =devcontainer= and =vm=. Serves SBP-REQ4.
 
 *** Deliverables
     - [x] =admit()= for each of the three backends; an unmeasured field set to a
@@ -1040,7 +1040,7 @@
    :END:
 
    Implements [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Placement][Catalog § Placement]] and the planned
-   =sandbox_profile_id= resolution in [[file:../specs/Delegated-Agent-Layer.md::*Sandbox profile][Delegated-Agent-Layer § Sandbox profile]]. Serves SBP-AREQ1.
+   =sandbox_profile_id= resolution in [[file:../specs/Delegated-Agent-Layer.md::*Sandbox profile][Delegated-Agent-Layer § Sandbox profile]]. Serves SBP-REQ1.
 
 *** Deliverables
     - [ ] =LinuxSandboxProvisioner= takes a =SandboxSpec= resolved from the catalog in
@@ -1080,7 +1080,7 @@
 
    Implements [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Storage in the database][Catalog § Storage in the database]],
    [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Editing projections and write targets][§ Editing projections and write targets]] and
-   [[file:../specs/REST-Service/API.md::*Sandbox Profiles][REST-Service/API.md § Sandbox Profiles]]. Serves SBP-AREQ2, SBP-AREQ3.
+   [[file:../specs/REST-Service/API.md::*Sandbox Profiles][REST-Service/API.md § Sandbox Profiles]]. Serves SBP-REQ2, SBP-REQ3.
 
 *** Deliverables
     - [ ] The =sandbox-profiles= fragment registered at the tenant, team, workspace
@@ -1119,7 +1119,7 @@
    :END:
 
    Implements the projection rules of [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Editing projections and write targets][Catalog § Editing projections and write targets]]
-   in the TUI settings dialog and launch modal, and in the WebUI. Serves SBP-AREQ3.
+   in the TUI settings dialog and launch modal, and in the WebUI. Serves SBP-REQ3.
 
 *** Deliverables
     - [ ] The TUI settings dialog's agent =sandbox-profile= setting (today =local= /
@@ -1223,7 +1223,7 @@
 
    Implements [[file:../specs/CLI/sandbox.md::*Planned Changes: =ah sandbox= on Every Sandbox Kind][CLI/sandbox.md § Planned Changes: ah sandbox on every sandbox kind]]
    and the [[file:../specs/CLI/sandbox.md::*Purpose][§ Purpose]] it serves: testing the sandboxes,
-   and running builds and tests locally and in CI. Serves SBP-AREQ4.
+   and running builds and tests locally and in CI. Serves SBP-REQ4.
 
 *** Deliverables
     - [ ] Spec first: a command-session mode of =POST /api/v1/vm-sessions/launch=
@@ -1272,7 +1272,7 @@
    [[file:../specs/Sandboxing/Sandbox-Spec.md::*Backend admission][Sandbox-Spec § Backend admission]],
    which SBP-M4 left "refused" in every row, so a user's own limits and path
    classes stop refusing guest launches (operator, SBP-M4 Q4, 2026-12-06).
-   Serves SBP-AREQ4.
+   Serves SBP-REQ4.
 
 *** Deliverables
     - [ ] Each guest launcher applies the path classes (=rw_paths=,
@@ -1288,5 +1288,5 @@
       status: pending
 
 * References
-  - =ah-lib/guides/Spec-Driven-Development.md=: areqs, =Serves:=, the separation of specs from milestones.
+  - =ah-lib/guides/Spec-Driven-Development.md=: requirements, =Serves:=, the separation of specs from milestones.
   - =specs/Milestones-Files.md=: this file's format.

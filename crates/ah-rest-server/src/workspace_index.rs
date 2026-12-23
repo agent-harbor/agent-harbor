@@ -438,10 +438,16 @@ impl WorkspaceIndex {
                 if !seen.insert(card.id.clone()) {
                     continue;
                 }
+                let card_key = split_areq_id(&card.id);
                 let cites: Vec<(&str, &Milestone)> = milestones
                     .iter()
                     .copied()
-                    .filter(|(_, m)| m.cites.contains(&card.id))
+                    .filter(|(_, m)| {
+                        m.cites.contains(&card.id)
+                            || card_key.is_some_and(|ck| {
+                                m.cites.iter().any(|c| split_areq_id(c) == Some(ck))
+                            })
+                    })
                     .collect();
                 let status = areq_status(card.tag.as_ref(), &cites);
                 items.push(WorkspaceAreq {
@@ -479,7 +485,11 @@ impl WorkspaceIndex {
 
     /// One card with the spec section around it; `None` when no card has that id.
     pub fn areq(&self, id: &str) -> Option<WorkspaceAreqDetail> {
-        let areq = self.areqs().items.into_iter().find(|a| a.id == id)?;
+        let target_key = split_areq_id(id);
+        let areq =
+            self.areqs().items.into_iter().find(|a| {
+                a.id == id || (target_key.is_some() && split_areq_id(&a.id) == target_key)
+            })?;
         let text =
             read_capped(&self.root.join(&areq.spec_path), MAX_FILE_BYTES).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
@@ -813,5 +823,41 @@ mod tests {
         );
         assert_eq!(spec.cards[0].line, 3);
         assert_eq!(spec.uncarded, 1);
+    }
+
+    #[test]
+    fn cross_form_milestone_citations_and_lookup_match_without_collision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "specs/x.md",
+            "# Spec\n\n## Requirements\n\n### WSIX-REQ1: First `[status:approved]`\n\nBody 1.\n\n### WSIX-REQ2: Second `[status:approved]`\n\nBody 2.\n",
+        );
+        write(
+            dir.path(),
+            "milestones/p.milestones.org",
+            "* Milestones\n\n** M1: legacy citation\n   :PROPERTIES:\n   :status: in_progress\n   :END:\n   Implements WSIX-AREQ1 and OTHER-AREQ2.\n",
+        );
+        let mut index = WorkspaceIndex::new(dir.path());
+        index.refresh();
+        let list = index.areqs();
+        let r1 = list.items.iter().find(|a| a.id == "WSIX-REQ1").expect("WSIX-REQ1");
+        let r2 = list.items.iter().find(|a| a.id == "WSIX-REQ2").expect("WSIX-REQ2");
+        assert_eq!(
+            r1.milestones.len(),
+            1,
+            "legacy WSIX-AREQ1 citation attaches to WSIX-REQ1"
+        );
+        assert_eq!(r1.milestones[0].id, "M1");
+        assert_eq!(
+            r2.milestones.len(),
+            0,
+            "OTHER-AREQ2 and WSIX-AREQ1 must not match WSIX-REQ2"
+        );
+        assert_eq!(
+            index.areq("WSIX-AREQ1").map(|d| d.areq.id),
+            Some("WSIX-REQ1".into())
+        );
+        assert!(index.areq("WSIX-AREQ99").is_none());
     }
 }

@@ -24,27 +24,27 @@ The Semantic Index is the foundational knowledge retrieval layer for Agent Harbo
 - Storing experiential or accumulated knowledge — that is the domain of [Agent Memory](Agent-Memory.md).
 - Real-time streaming search (queries are request/response).
 
-## Authoritative Requirements: Search That Understands Concepts
+## Requirements: Search That Understands Concepts
 
 The index is used by agents and the Manager to find specs by concept. These requirements were approved by the operator on 2026-11-26. Delivery is planned in [the Semantic Index embeddings milestones](../milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org).
 
-### SI-AREQ1: Search ranks by meaning, and never silently drops to keywords
+### SI-REQ1: Search ranks by meaning, and never silently drops to keywords
 
 **Outcome.** Where an embedding provider is configured, `ah search` fuses keyword and vector ranking. When it cannot (no provider, endpoint down, documents not yet embedded), the output says it is keyword-only and why.
 
 **Why.** A query phrased as a question ("how does the manager remember past decisions") should reach the spec that answers it. Today every query is keyword-only and nothing says so.
 
-**Observed by.** Retrieval evaluation ([SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs)) and a test that a provider outage prints the keyword-only notice.
+**Observed by.** Retrieval evaluation ([SI-REQ5](#si-req5-retrieval-quality-is-measured-against-our-own-specs)) and a test that a provider outage prints the keyword-only notice.
 
-### SI-AREQ2: Embeddings can come from a self-hosted endpoint on a fleet GPU host
+### SI-REQ2: Embeddings can come from a self-hosted endpoint on a fleet GPU host
 
 **Outcome.** A workspace may point the index at an OpenAI-compatible embeddings endpoint that it hosts, such as a GPU server of the fleet. The local ONNX model remains the offline default. Each stored vector records the model and dimension that produced it, and a change of model re-embeds the affected documents.
 
 **Why.** A larger model on fleet hardware gives better retrieval than the small local one, without sending repository text to a third party.
 
-**Observed by.** An integration test against a real endpoint process, a re-embedding test on model change, and the evaluation of SI-AREQ5 run per model.
+**Observed by.** An integration test against a real endpoint process, a re-embedding test on model change, and the evaluation of SI-REQ5 run per model.
 
-### SI-AREQ3: Long documents are retrievable by section
+### SI-REQ3: Long documents are retrievable by section
 
 **Outcome.** A document is split into heading-aware chunks (`chunk_size` and `chunk_overlap` of the configuration below). A result names the document, the section and its anchor. A query for a term defined in the middle of a very long spec finds that section.
 
@@ -52,7 +52,7 @@ The index is used by agents and the Manager to find specs by concept. These requ
 
 **Observed by.** Evaluation queries whose target is a section deep inside the longest specs.
 
-### SI-AREQ4: A search covers the whole workspace once
+### SI-REQ4: A search covers the whole workspace once
 
 **Outcome.** One query fans out over every repository of the workspace, names the repository of each result, and lists a document once although a mirror (such as `specs/Public/`) exposes it twice.
 
@@ -60,9 +60,9 @@ The index is used by agents and the Manager to find specs by concept. These requ
 
 **Observed by.** A multi-repository fixture test, and a check that no result path repeats under a mirror.
 
-### SI-AREQ5: Retrieval quality is measured against our own specs
+### SI-REQ5: Retrieval quality is measured against our own specs
 
-**Outcome.** A committed evaluation set of queries with known target sections, covering natural-language questions, identifiers (`FM-AREQ22`) and exact phrases, reports recall@5 and recall@10 per query class for a given configuration. The keyword-only result is the recorded baseline, and vector or hybrid search must not fall below it on any class. The margin it must exceed on natural-language queries is set from the first measurement and recorded here.
+**Outcome.** A committed evaluation set of queries with known target sections, covering natural-language questions, identifiers (`FM-REQ22`) and exact phrases, reports recall@5 and recall@10 per query class for a given configuration. The keyword-only result is the recorded baseline, and vector or hybrid search must not fall below it on any class. The margin it must exceed on natural-language queries is set from the first measurement and recorded here.
 
 **Why.** Vendor benchmarks do not transfer to this corpus. The choice of model and of the fusion weights needs a measure that the operator can read.
 
@@ -102,7 +102,7 @@ The same evaluation with the vectors of a local model, over the same index (reca
 
 Score fusion with equal weights is the default because it is the only configuration measured that keeps every class at or above the baseline; rank fusion with more weight on vectors finds more natural-language targets and loses identifiers to chunks that merely cite them. The default local model stays all-MiniLM-L6-v2: bge-small-en-v1.5 does no better here at almost five times the indexing time.
 
-The target of SI-AREQ5 (natural-language recall@10 of 0.48 + 0.25 = 0.73, no other class below the baseline) asks that a vector or hybrid configuration beat the baseline, not that the offline default does. It is met through the OpenAI-compatible provider by the self-hosted model of [SIE4](../milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org), which records its result. The offline default's own result, below the target, is recorded next. Rows are produced by `just eval-semantic-index --mode hybrid --fusion convex|rrf --weights <bm25>,<vector>`.
+The target of SI-REQ5 (natural-language recall@10 of 0.48 + 0.25 = 0.73, no other class below the baseline) asks that a vector or hybrid configuration beat the baseline, not that the offline default does. It is met through the OpenAI-compatible provider by the self-hosted model of [SIE4](../milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org), which records its result. The offline default's own result, below the target, is recorded next. Rows are produced by `just eval-semantic-index --mode hybrid --fusion convex|rrf --weights <bm25>,<vector>`.
 
 #### Offline default result
 
@@ -114,7 +114,7 @@ The local model all-MiniLM-L6-v2 with the default fusion (score fusion, 0.5 / 0.
 | identifier       | 16      | 16/16 (1.00) | 16/16 (1.00) |
 | exact_phrase     | 13      | 13/13 (1.00) | 13/13 (1.00) |
 
-### SI-AREQ6: Document text goes only to endpoints a trusted configuration names
+### SI-REQ6: Document text goes only to endpoints a trusted configuration names
 
 **Outcome.** The embedding endpoint is set only by a trusted configuration layer, and a repository's own configuration cannot redirect its documents to another endpoint. The call is authenticated like other model access of the workspace.
 
@@ -124,21 +124,21 @@ The local model all-MiniLM-L6-v2 with the default fusion (score fusion, 0.5 / 0.
 
 ## Retrieval Evaluation
 
-Serves: [SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs).
+Serves: [SI-REQ5](#si-req5-retrieval-quality-is-measured-against-our-own-specs).
 
 The evaluation set is `crates/ah-semantic-index/eval/queries.json`. Each query has an id, a class, the query text exactly as it is given to the search, and a target: the path of a document and the heading text of the section that answers it.
 
 | Class              | What the query is                                                              | The target section     |
 | ------------------ | ------------------------------------------------------------------------------ | ---------------------- |
 | `natural_language` | A question or description in the asker's own words, not copied from the target | answers it             |
-| `identifier`       | An identifier such as `FM-AREQ22`                                              | defines the identifier |
+| `identifier`       | An identifier such as `FM-REQ22`                                               | defines the identifier |
 | `exact_phrase`     | A phrase quoted from the target                                                | contains the phrase    |
 
 The set is drawn from this repository's specs, including sections deep inside the longest ones. A target that no longer exists would count every configuration as missing it, so the set is checked against the documents (every path and heading exists, an identifier or phrase occurs in its section, ids are unique), and a stale set fails its test.
 
 A search configuration is evaluated by asking it for the top ten places for each query. A query is answered at rank _k_ when the target is among the first _k_ distinct results. Recall@5 and recall@10 are the fractions of a class's queries answered, reported per class. A result answers a target when it is in the target's document and the target's heading is on the result's heading path ([Chunking](#chunking)): a result in a subsection is inside the section, and a result from the text before a document's first heading answers no section. The corpus is the documents `ah search reindex` indexes, each once although a mirror such as `specs/Public/` exposes it twice ([Scanning](#scanning)).
 
-Only configurations that can actually run are evaluated. Asking for hybrid or semantic mode on an index without an embedding provider is an error, never a silent keyword run ([SI-AREQ1](#si-areq1-search-ranks-by-meaning-and-never-silently-drops-to-keywords)).
+Only configurations that can actually run are evaluated. Asking for hybrid or semantic mode on an index without an embedding provider is an error, never a silent keyword run ([SI-REQ1](#si-req1-search-ranks-by-meaning-and-never-silently-drops-to-keywords)).
 
 ### Implementation
 
@@ -153,7 +153,7 @@ Only configurations that can actually run are evaluated. Asking for hybrid or se
 
 - [sie1_evaluation.rs](../crates/ah-semantic-index/tests/sie1_evaluation.rs): recall per class over a fixture repository with known answers (mirror link included), the soundness of the committed set, and the equality of the recorded baseline with a fresh keyword-only run.
 - [sie2_chunking.rs](../crates/ah-semantic-index/tests/sie2_chunking.rs): a term defined deep in a long spec finds its section, a mirrored document appears once, an index built before chunking is chunked when opened, and re-indexing replaces a document's chunks.
-- [sie3_embeddings.rs](../crates/ah-semantic-index/tests/sie3_embeddings.rs): hybrid search through an endpoint with its key, the keyword-only notice when the endpoint refuses connections, a repository's endpoint refused with nothing sent to it, a change of model re-embedding every chunk and comparing only vectors of the new model, the evaluation of SI-AREQ5 through the endpoint provider over this repository's specs, and (run explicitly) the recorded result of the offline default.
+- [sie3_embeddings.rs](../crates/ah-semantic-index/tests/sie3_embeddings.rs): hybrid search through an endpoint with its key, the keyword-only notice when the endpoint refuses connections, a repository's endpoint refused with nothing sent to it, a change of model re-embedding every chunk and comparing only vectors of the new model, the evaluation of SI-REQ5 through the endpoint provider over this repository's specs, and (run explicitly) the recorded result of the offline default.
 - [semantic_index_floor.rs](../crates/ah-config-types/tests/semantic_index_floor.rs): the trusted-scope rule through the real configuration loader.
 - [sie5_workspace.rs](../crates/ah-semantic-index/tests/sie5_workspace.rs): one query over three repositories returns sections of each, named by repository and ordered by fused score; a document one repository links from another is listed once, under its own repository; a repository without vectors makes the query keyword-only and is named.
 - [sie5_workspace_search.rs](../crates/ah-cli/tests/sie5_workspace_search.rs): `ah search` in a Reprobuild workspace lists its repositories with the real `repro`; with no repository marked first-party it searches the one it runs in and says so, it refuses under `third-party/`, and outside a workspace it searches the one repository.
@@ -302,7 +302,7 @@ The schema version is SQLite's `user_version` (3). An index of version 0 or 1, w
 
 ### Configuration
 
-Serves: [SI-AREQ1](#si-areq1-search-ranks-by-meaning-and-never-silently-drops-to-keywords), [SI-AREQ2](#si-areq2-embeddings-can-come-from-a-self-hosted-endpoint-on-a-fleet-gpu-host), [SI-AREQ6](#si-areq6-document-text-goes-only-to-endpoints-a-trusted-configuration-names).
+Serves: [SI-REQ1](#si-req1-search-ranks-by-meaning-and-never-silently-drops-to-keywords), [SI-REQ2](#si-req2-embeddings-can-come-from-a-self-hosted-endpoint-on-a-fleet-gpu-host), [SI-REQ6](#si-req6-document-text-goes-only-to-endpoints-a-trusted-configuration-names).
 
 ```toml
 [semantic-index]
@@ -327,7 +327,7 @@ The section follows the naming of every other section ([Configuration.md § `[se
 
 ### Chunking
 
-Serves: [SI-AREQ3](#si-areq3-long-documents-are-retrievable-by-section).
+Serves: [SI-REQ3](#si-req3-long-documents-are-retrievable-by-section).
 
 Every heading starts a chunk that runs to the next heading of any level, and the text before a document's first heading is a chunk of its own. Headings are Markdown ATX headings (`#` to `######`) outside code fences, and Org headlines (`*`) outside `#+BEGIN_`…`#+END_` blocks; other files are one run of text. A section longer than `chunk_size` is cut into windows of `chunk_size` words, each starting `chunk_overlap` words before the end of the previous one, and every window keeps the section. Sizes are counted in whitespace-separated words, an approximation of model tokens that needs no tokenizer.
 
@@ -335,13 +335,13 @@ Each chunk carries its section: the heading text, the anchor and the heading pat
 
 ### Scanning
 
-Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
+Serves: [SI-REQ4](#si-req4-a-search-covers-the-whole-workspace-once).
 
 The scanner lists each document once, under its real path. A file reached through a symbolic link into the repository, such as `specs/Public` pointing back at `specs/`, is the file the link resolves to, and a directory is read once however many links reach it, so a link to an ancestor does not recurse. A file outside the repository reached through a link keeps the path it was found at, unless its real path is inside another repository of the workspace ([Workspace Search](#workspace-search)): it is then that repository's document, listed in its index only, and a directory inside another repository is not read. A file or directory inside a repository that is not searched, or under the workspace's `third-party/`, is not read at all. A file belongs to the repository whose root is the longest prefix of its real path, so a repository checked out inside another is its own. Directories are read in name order, so the listing does not depend on the filesystem.
 
 ### Workspace Search
 
-Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
+Serves: [SI-REQ4](#si-req4-a-search-covers-the-whole-workspace-once).
 
 `ah search` run inside a Reprobuild workspace searches the workspace's first-party repositories (SEC-965). The workspace is the nearest directory at or above the directory `ah search` runs in that holds `repro-workspace.toml`, and its repositories are those `repro ws repos list --enabled --json` lists ([Reprobuild workspace CLI](https://github.com/metacraft-labs/reprobuild)), each under its name and checkout path, skipping one that is not checked out. Reprobuild owns the workspace's membership, so the index does not read its manifests itself.
 
@@ -355,7 +355,7 @@ Each result names its repository. The text output prints `<repository>: <path>#<
 
 ## Embedding Providers
 
-Serves: [SI-AREQ1](#si-areq1-search-ranks-by-meaning-and-never-silently-drops-to-keywords), [SI-AREQ2](#si-areq2-embeddings-can-come-from-a-self-hosted-endpoint-on-a-fleet-gpu-host), [SI-AREQ6](#si-areq6-document-text-goes-only-to-endpoints-a-trusted-configuration-names).
+Serves: [SI-REQ1](#si-req1-search-ranks-by-meaning-and-never-silently-drops-to-keywords), [SI-REQ2](#si-req2-embeddings-can-come-from-a-self-hosted-endpoint-on-a-fleet-gpu-host), [SI-REQ6](#si-req6-document-text-goes-only-to-endpoints-a-trusted-configuration-names).
 
 ```typescript
 interface EmbeddingProvider {

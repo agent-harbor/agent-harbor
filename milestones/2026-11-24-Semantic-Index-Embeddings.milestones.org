@@ -11,7 +11,7 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Make `ah search` rank by meaning over the whole workspace, with embeddings from the local ONNX model or from a self-hosted endpoint on a fleet GPU host, and measure it against our own specs (SI-AREQ1 to SI-AREQ6).
+  :initiative_goals: Make `ah search` rank by meaning over the whole workspace, with embeddings from the local ONNX model or from a self-hosted endpoint on a fleet GPU host, and measure it against our own specs (SI-REQ1 to SI-REQ6).
   :related_specs: [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Agent-Memory.md][Agent-Memory.md]]
   :END:
 
@@ -43,9 +43,9 @@
    :END:
 
 *** Deliverables
-    - [x] A committed evaluation set of queries with known target sections: natural-language questions, identifiers (=FM-AREQ22=) and exact phrases, drawn from the specs of this repository (SI-AREQ5).
+    - [x] A committed evaluation set of queries with known target sections: natural-language questions, identifiers (=FM-REQ22=) and exact phrases, drawn from the specs of this repository (SI-REQ5).
     - [x] A test target that runs a configuration against the set and reports recall@5 and recall@10 per query class.
-    - [x] The keyword-only baseline recorded in =specs/Semantic-Index.md= (SI-AREQ5), and the margin on natural-language queries that later milestones must exceed.
+    - [x] The keyword-only baseline recorded in =specs/Semantic-Index.md= (SI-REQ5), and the margin on natural-language queries that later milestones must exceed.
 
 *** Verification
     - test_name: sie1_evaluation_reports_recall_per_query_class
@@ -69,8 +69,8 @@
    :END:
 
 *** Deliverables
-    - [x] Heading-aware chunking with =chunk_size= and =chunk_overlap= (SI-AREQ3); a result names the document, section and anchor.
-    - [x] The scanner indexes a document once when a mirror such as =specs/Public/= exposes it twice (SI-AREQ4).
+    - [x] Heading-aware chunking with =chunk_size= and =chunk_overlap= (SI-REQ3); a result names the document, section and anchor.
+    - [x] The scanner indexes a document once when a mirror such as =specs/Public/= exposes it twice (SI-REQ4).
     - [x] The evaluation of SIE1 re-run on keyword search with chunks.
 
 *** Verification
@@ -95,11 +95,11 @@
    :END:
 
 *** Deliverables
-    - [x] =ah search= and the daemon attach the configured provider: the local ONNX model by default, or an OpenAI-compatible HTTP provider (SI-AREQ1, SI-AREQ2).
-    - [x] The =[semantic-index]= configuration keys of the spec are read, and the endpoint is accepted only from a trusted configuration layer (SI-AREQ6).
+    - [x] =ah search= and the daemon attach the configured provider: the local ONNX model by default, or an OpenAI-compatible HTTP provider (SI-REQ1, SI-REQ2).
+    - [x] The =[semantic-index]= configuration keys of the spec are read, and the endpoint is accepted only from a trusted configuration layer (SI-REQ6).
     - [x] Each stored vector records its model and dimension; a model change re-embeds the affected chunks.
-    - [x] Keyword-only operation prints the reason (SI-AREQ1).
-    - [x] The evaluation runs with each provider, and the local model's hybrid result is recorded in =specs/Semantic-Index.md= as the offline default's measured result, below the SI-AREQ5 target. Criterion amended 2026-11-30 by memory-mgr: SI-AREQ5 asks that a vector or hybrid configuration beat the baseline, not the offline default, so the target moved to SIE4.
+    - [x] Keyword-only operation prints the reason (SI-REQ1).
+    - [x] The evaluation runs with each provider, and the local model's hybrid result is recorded in =specs/Semantic-Index.md= as the offline default's measured result, below the SI-REQ5 target. Criterion amended 2026-11-30 by memory-mgr: SI-REQ5 asks that a vector or hybrid configuration beat the baseline, not the offline default, so the target moved to SIE4.
 
 *** Verification
     - test_name: sie3_evaluation_runs_through_the_endpoint_provider
@@ -139,7 +139,7 @@
     - [ ] An embeddings endpoint (vLLM or llama-server, OpenAI-compatible) on the named GPU server, declared in =metacraft-labs/infra= and reachable from fleet hosts through the home link or NetBird, authenticated.
     - [ ] The evaluation run for at least two candidate models and the local model; the results table committed with the chosen model and the reason.
     - [ ] The chosen endpoint named as the fleet's =semantic-index= endpoint in the trusted configuration.
-    - [ ] The SI-AREQ5 target met through SIE3's OpenAI-compatible provider against the self-hosted model: natural-language recall@10 of at least the baseline plus the margin (0.73), and no other class below the baseline. Moved here from SIE3 on 2026-11-30 by memory-mgr; SIE4 measured Qwen3-Embedding-0.6B at 0.81.
+    - [ ] The SI-REQ5 target met through SIE3's OpenAI-compatible provider against the self-hosted model: natural-language recall@10 of at least the baseline plus the margin (0.73), and no other class below the baseline. Moved here from SIE3 on 2026-11-30 by memory-mgr; SIE4 measured Qwen3-Embedding-0.6B at 0.81.
 
 *** Verification
     - test_name: sie4_endpoint_embeds_through_the_provider
@@ -163,7 +163,7 @@
    :END:
 
 *** Deliverables
-    - [x] One query fans out over the workspace's repositories and names the repository of each result (SI-AREQ4). The repositories are those =repro ws repos list --enabled --json= lists; outside a workspace, or when the listing fails (said on stderr), =ah search= searches the one repository.
+    - [x] One query fans out over the workspace's repositories and names the repository of each result (SI-REQ4). The repositories are those =repro ws repos list --enabled --json= lists; outside a workspace, or when the listing fails (said on stderr), =ah search= searches the one repository.
     - [x] Per-repository indexes stay per repository, in the user cache rather than the checkouts; the fan-out merges by fused score, normalising each leg over the candidates of every repository together. A document one repository links from another is listed once, in the repository it is in.
 
 *** Verification

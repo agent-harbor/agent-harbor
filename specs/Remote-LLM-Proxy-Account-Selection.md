@@ -5,12 +5,12 @@
 > over on a limit, and how a session's repository LLM policy holds on the
 > proxy host.
 
-_Serves:_ [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered)
+_Serves:_ [RLP-REQ1](Remote-LLM-Proxy.md#rlp-req1-every-agent-ah-launches-is-covered)
 (account selection and rollover through the proxy, gap G1),
-[RLP-AREQ6](Remote-LLM-Proxy.md#rlp-areq6-sessions-under-a-repository-llm-policy-are-served-in-remote-mode)
-(gap G12), and on the proxy host's accounts `RAR-AREQ1`-`RAR-AREQ4`,
-`RAR-AREQ6` and `RAR-AREQ8`
-([Credentials-Management.md § Authoritative Requirements](Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)).
+[RLP-REQ6](Remote-LLM-Proxy.md#rlp-req6-sessions-under-a-repository-llm-policy-are-served-in-remote-mode)
+(gap G12), and on the proxy host's accounts `RAR-REQ1`-`RAR-REQ4`,
+`RAR-REQ6` and `RAR-REQ8`
+([Credentials-Management.md § Requirements](Credentials-Management.md#requirements-rar-req1rar-req8)).
 
 _Implementation status:_ ✓ proxy-side selection, durable session affinity,
 the portable policy and its enforcement, runtime switching and wait-out in
@@ -84,7 +84,7 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 `retry_after_ms` and `cause`. The whole design is in
 [Credentials-Management.md § Placement](Credentials-Management.md#mas-placement).
 
-🚧 Proposed, with the entitlement gate of `MAS-AREQ6`: the request may also carry `entitlement_aware`
+🚧 Proposed, with the entitlement gate of `MAS-REQ6`: the request may also carry `entitlement_aware`
 (a boolean), and the host advertises the capability `entitlement` next to the fields above. The answer
 may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
 [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
@@ -94,7 +94,7 @@ with its listing only to an `entitlement_aware` device; what an older device rec
 
 ## Which account a session gets
 
-Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
+Serves: RLP-REQ1, RAR-REQ4, RAR-REQ6.
 
 > ✓ **Approved and implemented 2026-10-27** (Q86 of
 > [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86),
@@ -146,7 +146,7 @@ In order; the first that applies wins:
    account is at its bound, or refused by the 5-hour or weekly gate, does not
    continue on the parent's account, but spills to the scored selection and
    starts without the parent's prompt cache, and as step 4's live window
-   lengthens (MAS-AREQ10) such spills grow more frequent. A device or proxy
+   lengthens (MAS-REQ10) such spills grow more frequent. A device or proxy
    older than `forked_from` degrades to the behaviour before it, with no
    error: an older device sends no `forked_from` (its fork is answered by the
    device hint), and an older proxy refuses the field as unknown, so the
@@ -169,7 +169,7 @@ In order; the first that applies wins:
      capture sessions of every device bound to it whose last inference
      request is less than 3 hours old, or, with no inference request yet,
      issued less than 30 minutes ago (proposed), the session being opened
-     excluded ([Credentials-Management.md `MAS-AREQ10`](Credentials-Management.md#added-requirement-live-load-counts-a-session-until-3-hours-after-its-last-inference-mas-areq10-statusapproved),
+     excluded ([Credentials-Management.md `MAS-REQ10`](Credentials-Management.md#added-requirement-live-load-counts-a-session-until-3-hours-after-its-last-inference-mas-req10-statusapproved),
      the operator's decision of 2026-12-01; until EWS14 ships, any request
      within the last 30 minutes counts). Unnamed openings are
      serialized from their selection to their issue, and every move of a
@@ -188,9 +188,9 @@ In order; the first that applies wins:
    - the reason is `only_account` when one candidate is left, else `policy`.
    - 🚧 Proposed: the proxy host also applies the model-access map and reserve plan of
      [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
-     (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
+     (`MAS-REQ1`) here, through the same planner library; it changes new bindings only, and the
      opening request may carry a `model` hint for it. Step 5 ignores holds.
-   - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-AREQ6`) removes the candidates whose
+   - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-REQ6`) removes the candidates whose
      current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
      for a need that requires a known one, reading the proxy host's own custody store and limit book
      (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
@@ -200,7 +200,7 @@ In order; the first that applies wins:
    - ✓ Implemented (`ah_credentials::admission` and `ah_credentials::selection_admission`, applied at
      the proxy host by `candidate_order_admitted`; the deferral is `remote_proxy_admission_deferred`):
      before the score, a 5-hour admission stage keeps the candidates that fit their
-     account's remaining 5-hour capacity (`MAS-AREQ2`,
+     account's remaining 5-hour capacity (`MAS-REQ2`,
      [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
      The opening request may also carry `launch_class`, `deferral_age_ms` and `burn_hint`; an
      interactive opening is never refused (an override carries a `selection_warning`), and an
@@ -213,8 +213,8 @@ In order; the first that applies wins:
      the concurrency bound but count as load; the other hints of steps 2 and 3 skip the
      ranking but are honoured only below their account's bound and when admission did not
      refuse it, and step 5 binds only below the bound and keeps its reason.
-   - ✓ Implemented, inactive until a claim owner is configured (VAR-AREQ3, decisions Q120 and Q121
-     of [Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)):
+   - ✓ Implemented, inactive until a claim owner is configured (VAR-REQ3, decisions Q120 and Q121
+     of [Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-req3)):
      the pool's admission hook (`ah_credentials::pool_admission`, `held_after_pool`) acts on the
      accounts held back as limited, before this stage. An account held only for its tried
      credential's own fault (account health, Q95) stays a candidate while its pool has an unused,
@@ -309,11 +309,11 @@ this, so relays built before Q118 recover as soon as the proxy runs it.
 
 ## Selection strategies
 
-Serves: SVSB-AREQ7, ACCP-AREQ1.
+Serves: SVSB-REQ7, ACCP-REQ1.
 
-<a id="astr-areq1"></a>
+<a id="astr-req1"></a>
 
-### ASTR-AREQ1: An automatic choice names its strategy, and `balanced` is the default
+### ASTR-REQ1: An automatic choice names its strategy, and `balanced` is the default
 
 Approved by the operator on 2026-11-12.
 
@@ -392,7 +392,7 @@ How a strategy name travels:
 
 ## Affinity
 
-Serves: RAR-AREQ6.
+Serves: RAR-REQ6.
 
 A capture session is bound to one account for its lifetime; a runtime switch
 re-binds it. The binding is durable on the proxy host:
@@ -479,7 +479,7 @@ the conditions below.
 
 ## The portable policy
 
-Serves: RAR-AREQ1, RAR-AREQ2, RAR-AREQ3, RLP-AREQ6.
+Serves: RAR-REQ1, RAR-REQ2, RAR-REQ3, RLP-REQ6.
 
 The device's effective policy is evaluated against its own accounts
 (`EffectiveRepoLlmPolicy`), which may not exist in remote mode. The capture
@@ -500,7 +500,7 @@ session therefore carries the policy **before** that evaluation
 ```
 
 - One entry per governed repository, $\text{GovernedRepos}(S)$ (remaining
-  plus history-exposed, RAR-AREQ3), with its intersected
+  plus history-exposed, RAR-REQ3), with its intersected
   `allowed-providers` (absent: unrestricted) and one account-token set per
   constraint that applies to it (its intersected `[repo.llm-policy]
 allowed-accounts`, each matched trusted routing rule's
@@ -520,7 +520,7 @@ The proxy evaluates it against its own registry
 gets an `EffectiveRepoLlmPolicy` over its own accounts, which every step
 above uses. Tokens are the user's own labels from trusted configuration
 (user, workspace, organisation routing rules), resolved on the device: a
-repository still never carries a personal account label (RAR-AREQ2), and
+repository still never carries a personal account label (RAR-REQ2), and
 labels match within the proxy host's registry, which is the same user's
 (or team's) credential namespace.
 
@@ -541,7 +541,7 @@ later is admitted only if the policy's tokens name it.
 
 ## Runtime switching and wait-out
 
-Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ8.
+Serves: RLP-REQ1, RAR-REQ4, RAR-REQ8.
 
 On an upstream `429`, `401` or `403` to a request the proxy forwarded, before
 anything is passed to the agent, the proxy reads the answer's body (at most
@@ -654,7 +654,7 @@ is never replayed.
 
 ### Fault bodies are read decoded
 
-Serves: RLP-AREQ1. Decision Q116.
+Serves: RLP-REQ1. Decision Q116.
 
 The proxy forwards the agent's `Accept-Encoding` upstream unchanged, so the
 provider may compress a fault answer, and Anthropic does: a request offering
@@ -700,7 +700,7 @@ accounts stayed healthy and selected while refusing every request
 
 ## Telemetry and health
 
-Serves: RLP-AREQ1.
+Serves: RLP-REQ1.
 
 - The **limit book** (in memory, per proxy process) keeps, per account, the
   latest windows parsed from the limit headers of every non-refused response
@@ -748,7 +748,7 @@ Serves: RLP-AREQ1.
 
 ## Account health
 
-Serves: RLP-AREQ1, RAR-AREQ4. Decision Q95.
+Serves: RLP-REQ1, RAR-REQ4. Decision Q95.
 
 The operator's rule (2026-10-27): a `401` from the provider that persists for
 a few minutes, or one independently confirmed through a second channel (the
@@ -924,7 +924,7 @@ answering it while inference is refused. It ends with a verification
 recorded after it (`ah credentials verify`, a re-authentication or a new
 login), or when the proxy's own re-check finds inference served again
 ([§ Tracking a refusal to its resolution](#tracking-a-refusal-to-its-resolution),
-RLP-AREQ7); if the refusal recurs the account is marked again at its first
+RLP-REQ7); if the refusal recurs the account is marked again at its first
 answer. `ah credentials status` shows it as "refused by its organization".
 The `403` form adds no five-minute back-off: the mark alone holds the
 account back, so its end makes the account selectable at once.
@@ -937,7 +937,7 @@ cause, and keep the rest of the file.
 
 ### Tracking a refusal to its resolution
 
-Serves: [RLP-AREQ7](Remote-LLM-Proxy.md#rlp-areq7-an-account-its-organization-refuses-is-tracked-until-its-access-returns).
+Serves: [RLP-REQ7](Remote-LLM-Proxy.md#rlp-req7-an-account-its-organization-refuses-is-tracked-until-its-access-returns).
 
 An organization refusal has an outside cause that the proxy cannot see: an
 admin turned the access off, or the subscription is paused (on 2026-11-07
@@ -989,7 +989,7 @@ the mark rather than only flagging it for a manual verification.
 Quota: a refused re-check spends none (the provider served nothing). The
 one re-check that comes back `restored` spends one request of at most one
 output token per episode; this is the second exception to
-[AL-AREQ11](Account-Limits-Dashboard.md#al-areq11-collecting-limits-spends-no-model-quota),
+[AL-REQ11](Account-Limits-Dashboard.md#al-req11-collecting-limits-spends-no-model-quota),
 and it applies only to accounts the provider is refusing.
 
 **The record.** The account's `account-health.json` record
@@ -1156,13 +1156,13 @@ account a `health` object (the record, `state` as of now, and `why`).
 
 Approved 2026-11-05 (operator); the account picker and the strategy choice
 approved by the operator on 2026-11-12. Serves:
-[SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7). The operator chooses
+[SVSB-REQ7](Session-Viewer-Status-Bar.md#svsb-req7). The operator chooses
 the target, or an automatic strategy, in the
 [account picker](Credentials-Management.md#account-picker) behind the account
 popup's **Switch Account** button, and confirms the cost.
 
 The operator may switch a session's account before any fault, from the session
-viewer's account popup (SVSB-AREQ7) or the WebUI's, or with
+viewer's account popup (SVSB-REQ7) or the WebUI's, or with
 `POST /api/v1/sessions/{id}/account-switch`
 ([REST API](REST-Service/API.md#switch-session-account)) carrying either a
 `target_account` or a `strategy` (never both):
@@ -1170,7 +1170,7 @@ viewer's account popup (SVSB-AREQ7) or the WebUI's, or with
 - the device's daemon forwards the request through the hub to the proxy host
   that holds the session's capture session; that proxy performs it;
 - without a `target_account`, the account is the one the named strategy
-  chooses ([ASTR-AREQ1](#astr-areq1); `balanced`, the scored selection of
+  chooses ([ASTR-REQ1](#astr-req1); `balanced`, the scored selection of
   [§ Which account a session gets](#which-account-a-session-gets) step 4, when
   none or `auto` is named) under the session's policy, excluding the current and the
   limited accounts; a target must be one the policy permits and not limited;
@@ -1194,12 +1194,12 @@ The first request after the switch reads no cache the old account wrote
 ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)), so it rewrites the
 whole prefix. The viewer's confirmation names the target and states that price
 before the switch is sent
-([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); the proxy performs
+([SVSB-REQ7](Session-Viewer-Status-Bar.md#svsb-req7)); the proxy performs
 the switch whenever the request arrives and does not itself ask for it.
 
 ## Auxiliary calls
 
-Serves: RAR-AREQ4.
+Serves: RAR-REQ4.
 
 An auxiliary LLM call on repository content (an `ah review` reviewer, an
 ask-expert agent) in remote mode runs through `ah agent start`, so it opens
@@ -1220,7 +1220,7 @@ its session's capture session.
   [crates/llm-api-proxy/src/mitm.rs](../crates/llm-api-proxy/src/mitm.rs),
   decided by `ConnectionInjection` (injection.rs); a detour is
   `ReplayDecision::Detour`.
-- How a switched session's new account reaches its agent (ACS-AREQ1): the
+- How a switched session's new account reaches its agent (ACS-REQ1): the
   switch coordinator
   ([crates/llm-api-proxy/src/remote/switch_coordinator.rs](../crates/llm-api-proxy/src/remote/switch_coordinator.rs)),
   consulted by `ConnectionInjection` after every fault-path switch; with no
@@ -1369,7 +1369,7 @@ The index of every decision is in
   evaluated by the proxy host against its own accounts with the local
   resolver's final phase. Rationale: the device's evaluated policy names the
   device's accounts, which are not the proxy host's; repositories still
-  carry no personal labels (RAR-AREQ2).
+  carry no personal labels (RAR-REQ2).
 - **Q36. The device's policy narrows and is trusted as such.** _Resolved:_
   the token-authenticated device could already name any account, so the
   policy can only narrow what the token permits; the proxy refuses only on
@@ -1465,7 +1465,7 @@ The index of every decision is in
   version, and its source commit when the build was given one), so an
   operator can tell a proxy host that predates a fix.
   A named session keeps Q37: it never switches. Local mode is unchanged.
-  Rationale: RAR-AREQ8's wait-out keeps the account's warm prompt cache for
+  Rationale: RAR-REQ8's wait-out keeps the account's warm prompt cache for
   a wait the agent survives; a wait longer than the hold ends the agent's
   turn on the limit (Claude Code ends it) while free accounts sit idle,
   contradicting Q98's "remote mode keeps Q94's roll-over, which already
@@ -1507,7 +1507,7 @@ The index of every decision is in
   device's relay passes on the proxy's refusal of its own capture-session
   request, and spaces those requests 10 s apart, doubling after each
   failure to at most 5 minutes
-  ([LLM-Request-Capture.md LRC-AREQ5](LLM-Request-Capture.md#lrc-areq5)).
+  ([LLM-Request-Capture.md LRC-REQ5](LLM-Request-Capture.md#lrc-req5)).
   Rationale: Q111 made these refusals final because retrying cannot change
   them until an operator acts; removing the account _is_ the operator's act,
   and an unnamed session was never tied to that account by anyone's choice,
@@ -1520,7 +1520,7 @@ The index of every decision is in
   sessions (whose relay would refuse a new session bound to a login of
   another shape) and the in-tunnel and auth-host paths the relay cannot see.
 - **Q119. A launch that continues a native conversation keeps its
-  account.** _Resolved (2026-11-13, for RAR-AREQ6; from the issue
+  account.** _Resolved (2026-11-13, for RAR-REQ6; from the issue
   `issues/2026-11-13-a-launch-that-resumes-a-native-agent-session-gets-a-fresh-account-and-loses-its-prompt-cache.org`,
   resolved by the change that implements this decision and kept in git
   history):_ the proxy keys a second affinity record on the agent's

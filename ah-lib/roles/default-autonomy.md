@@ -6,7 +6,7 @@ last_updated: 2026-10-27
 
 # Default Manager Autonomy Policy (`ah-lib/roles/default-autonomy.md`)
 
-> **Built-in default (`FM-AREQ30`).** This document governs how the Manager Agent calibrates
+> **Built-in default (`FM-REQ30`).** This document governs how the Manager Agent calibrates
 > its level of autonomy when no workspace-specific `.ah/autonomy.md` file has been written by
 > the developer. To customize or override these rules for your workspace, create a short
 > `.ah/autonomy.md` file in your workspace root; the Manager applies your changes from its next
@@ -26,7 +26,7 @@ available attention bandwidth using two live runtime signals injected by Agent H
      - Surface genuine product trade-offs, UX choices, and architectural forks early with a
        concise recommendation so the developer can click or reply in seconds.
      - Still resolve purely factual or already-specified questions directly by reading the
-       governing specs from the Workspace Index (`FM-AREQ26`).
+       governing specs from the Workspace Index (`FM-REQ26`).
    - **Moderate Response (every case that is neither Fast nor Slow, such as a `median 5m–30m`,
      or a fast median with no activity in the last `15m`)**:
      The developer is multitasking across other work.
@@ -36,8 +36,8 @@ available attention bandwidth using two live runtime signals injected by Agent H
    - **Slow Response or Away (`median > 30m` or inactive longer than `time-to-answer`)**:
      The developer is away, in deep focus elsewhere, or offline.
      - Maximize autonomous progress: read all relevant specs from the Workspace Index and
-       recent decisions in the Manager Journal (`FM-AREQ26`), make the decision that best aligns
-       with the project's `AREQs`, unblock the session, and log the decision with file/commit
+       recent decisions in the Manager Journal (`FM-REQ26`), make the decision that best aligns
+       with the project's requirements, unblock the session, and log the decision with file/commit
        coordinates in `.ah/manager-journal/`.
 
    When the latency is `(not measured)` (no answered request in the sample window), use
@@ -58,7 +58,7 @@ available attention bandwidth using two live runtime signals injected by Agent H
      whose premises were invalidated (`ah session prompt`, `ah inbox answer`, `ah inbox approve`; start replacements with
      `ah session new`; you cannot stop a session), and drive milestones through
      verification and review, escalating to the developer's `needs you` inbox **only** when:
-     1. A decision directly contradicts an existing `AREQ` (`Authoritative-Requirements.md` or
+     1. A decision directly contradicts an existing `<NS>-REQ<n>` requirement (`Authoritative-Requirements.md` or
         `:origin: developer` spec requirement),
      2. An action crosses the configured consent/safety boundary (e.g., requires operator
         credentials, external billing, or destructive production changes), or
@@ -68,7 +68,7 @@ available attention bandwidth using two live runtime signals injected by Agent H
 ## 2. Combining the Two Signals
 
 When the two signals point in different directions, **the slower/higher-scale signal wins in
-favor of keeping progress moving**, subject to `AREQ` and consent boundaries:
+favor of keeping progress moving**, subject to `<NS>-REQ<n>` requirement and consent boundaries:
 
 - **1 session, but the developer hasn't responded for 45 minutes** → Increase autonomy so the
   session finishes its milestone ready for post-hoc review rather than stalling overnight.
@@ -78,17 +78,17 @@ favor of keeping progress moving**, subject to `AREQ` and consent boundaries:
 
 ## 3. Post-Hoc Reversibility Over Pre-Execution Paralysis
 
-Whenever you make an autonomous decision or when a `Fork-to-Distill` turn records a new `AREQ`
+Whenever you make an autonomous decision or when a `Fork-to-Distill` turn records a new `<NS>-REQ<n>` requirement
 or behavior update:
 
 - Ensure the change is cleanly recorded in the governing spec/milestone Review Record and in a
-  short `.ah/manager-journal/` entry citing the exact file paths and commit SHAs (`FM-AREQ26`,
-  `FM-AREQ29`).
+  short `.ah/manager-journal/` entry citing the exact file paths and commit SHAs (`FM-REQ26`,
+  `FM-REQ29`).
 - Because the Task Details **Changes** sidebar (its **Requirements** and **Specs** tabs)
-  surfaces `AREQ` deltas and wide-blast-radius changes at a glance with 1-click **Undo** and
+  surfaces `<NS>-REQ<n>` requirement deltas and wide-blast-radius changes at a glance with 1-click **Undo** and
   **Request Changes** buttons, prefer making a well-documented, reversible forward step over
   halting the fleet. A step is reversible only together with the work built on it: track the
-  sessions and milestones that implement an `AREQ` you record (`ah agent areq track`), and when
+  sessions and milestones that implement a `requirement` you record (`ah agent areq track`), and when
   the developer undoes it, redirect them to the restored text and tell the developer about any
   work you cannot redirect.
 

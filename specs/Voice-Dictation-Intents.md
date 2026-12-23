@@ -38,7 +38,7 @@ _Approved 2026-11-21 by Zahary Karadjov. Intent Parsing moved here from
 
 | Intent          | Destination                 | Surfaces that fix it                                                                                                                                | The read-back's "understood" sentence                                                        | What OK commits                                                                                                       |
 | --------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `feedback`      | the waiting session's input | the task-details composer and review sidebar while a session waits or runs; an editor's reply input; an always-on wake on a focused waiting session | "N feedback items for <session>, anchored to …"                                              | one message to the session, anchored items in RS-AREQ11's form ([Anchoring Feedback](#anchoring-feedback))            |
+| `feedback`      | the waiting session's input | the task-details composer and review sidebar while a session waits or runs; an editor's reply input; an always-on wake on a focused waiting session | "N feedback items for <session>, anchored to …"                                              | one message to the session, anchored items in RS-REQ11's form ([Anchoring Feedback](#anchoring-feedback))             |
 | `task`          | a task                      | the WebUI composer before Go; `ah task --voice-input`; the launcher's hold-to-talk                                                                  | "Launch a task in <repository> on <branch> with <agent>: <title>", or "Save a task draft: …" | the task launched where the read-back says "launch", otherwise saved as a draft ([What OK Commits](#what-ok-commits)) |
 | `project_draft` | a project draft             | — (parsed)                                                                                                                                          | "Create a project draft: <title>"                                                            | a draft only                                                                                                          |
 | `spec_draft`    | a spec draft                | — (parsed)                                                                                                                                          | "Create a spec draft: <title>"                                                               | a draft only, never marked approved ([Spec-Writing.md](Spec-Writing.md))                                              |
@@ -88,7 +88,7 @@ range in a diff, a hunk, a spec section or a paragraph of a report. The anchor i
 object of the item's moment ([Eye Tracking → Consumers](Eye-Tracking.md#consumers)), from gaze,
 the selection, the cursor and the viewport. The read-back shows each anchor and its source. An anchored item is sent as
 `Regarding "<anchor>": <text>`, the form the review sidebar's Comment uses
-([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md), RS-AREQ11).
+([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md), RS-REQ11).
 
 ```typescript
 interface Anchor {
@@ -206,7 +206,7 @@ The bars a parser must meet before it ships, as starting points that evidence ma
 - [Voice Transcription](Voice-Transcription.md) — the corrected text the intent is parsed from.
 - [Voice Activation](Voice-Activation.md) — where an always-on wake goes.
 - [Eye Tracking](Eye-Tracking.md) — gaze anchors.
-- [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md) — RS-AREQ11's comment form.
+- [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md) — RS-REQ11's comment form.
 - [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) — the composer.
 - [CLI/task.md](CLI/task.md) — `ah task --voice-input`.
 - [Communication Channels](Communication-Channels.md) — memos, channel voice messages and rough notes.

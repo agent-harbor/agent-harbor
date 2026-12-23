@@ -8,7 +8,7 @@ last_updated: 2026-11-25
 > **Status:** ☐ Proposed 2026-11-24; operator answers of 2026-11-25 recorded
 > in [Operator-Capacity.md](Operator-Capacity.md). Nothing here is
 > implemented. Serves
-> [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
+> [FBAL-REQ13](Fleet-Balance.md#fbal-req13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,
 > autonomy and spend rules: [Remedies.md](Remedies.md). What is measured:
 > [Operator-Capacity.md](Operator-Capacity.md).
@@ -32,7 +32,7 @@ sessions:
   the repository specs, or the [workspace knowledge base](#the-workspace-knowledge-base).
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "The ultimate bottleneck is decision making. When the operator
 is present, their time is used to steer sessions that need steering. More
 detailed specs reduce the need for steering. well defined issues with clear
@@ -52,7 +52,7 @@ Four levers lower it, and the remedies here and in
 - **Well-defined issues with clear verification criteria**: an issue that
   states how its fix is verified can often be fixed without steering. Hunted
   issues become ready only with a failing test
-  ([FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)),
+  ([FBAL-REQ10](Fleet-Balance.md#fbal-req10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)),
   and triage states the criteria when an issue lacks them
   ([Backlog-Remedies.md → Intake](Backlog-Remedies.md#5-intake)).
 - **Codified policies**: dreaming finds the decisions the operator keeps
@@ -116,7 +116,7 @@ When the operator binds, the manager already resolves most blocked
 sessions and the operator already puts in a full load, `backlog.unblock` is
 not offered, and these remedies are what is left before the practical
 limit. _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 they are no longer optional ("If you have time"): the fleet is
 [near the practical limit](Remedies.md#near-the-practical-limit), and the
 presentations reassure, only once none of them is left unaddressed (done,
@@ -136,10 +136,10 @@ something else.
 
 Lists the waiting items the fleet manager may answer under the workspace's
 autonomy policy (`.ah/autonomy.md`,
-[FM-AREQ30](../Manager-Agent.md#fm-areq30-self-adjusting-manager-autonomy-driven-by-operator-response-time-and-concurrent-session-count))
+[FM-REQ30](../Manager-Agent.md#fm-req30-self-adjusting-manager-autonomy-driven-by-operator-response-time-and-concurrent-session-count))
 and prepares drafted answers for the others, on the answering timeline of
 [Agent-Question-Automation.md](../Agent-Question-Automation.md#the-answering-timeline).
-FM-AREQ30's autonomy already rises as the operator's response time grows; it
+FM-REQ30's autonomy already rises as the operator's response time grows; it
 reads the latencies of [Operator-Capacity.md → S1](Operator-Capacity.md#s1-response-latency).
 A drafted answer the operator sends unchanged costs a glance instead of a
 composition, which lowers the handling time.
@@ -168,7 +168,7 @@ workspace (at most `operator.dream.lookback`, default 30 days):
   context the session gave, and the operator's answer;
 - **corrections**: interruptions and steering messages, Request Changes and
   the undo or revert of an agent's change
-  ([FM-AREQ29](../Manager-Agent.md#fm-areq29-at-a-glance-review-and-post-hoc-undorefinement-for-areq-and-wide-blast-radius-changes)),
+  ([FM-REQ29](../Manager-Agent.md#fm-req29-at-a-glance-review-and-post-hoc-undorefinement-for-requirement-and-wide-blast-radius-changes)),
   and drafted answers the operator edited before sending;
 - **repeated feedback**: review comments and voice feedback that recur
   across sessions or projects;
@@ -190,7 +190,7 @@ Dreaming writes no policy itself. It writes the candidates into an
 ends.
 
 Dreaming differs from the two existing distillation paths. Spawn-to-Distill
-([FM-AREQ28](../Manager-Agent.md#fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-spawn-to-distill))
+([FM-REQ28](../Manager-Agent.md#fm-req28-evaluating-every-operator-message-for-requirements-manager-behavior-or-host-memory-spawn-to-distill))
 evaluates each operator message as it arrives, so it sees what the operator
 said once; dreaming sees what the operator did across many sessions,
 including patterns no single message states. Memory consolidation
@@ -284,7 +284,7 @@ Where dreaming finds an item class the operator approves unchanged nearly
 always (`operator.autonomy.approval-share`, default 95 % over at least 20
 items), the remedy prepares an edit to `.ah/autonomy.md` that lets the
 manager decide that class, with the evidence. The edit is a wide-blast-radius
-change ([FM-AREQ29](../Manager-Agent.md#fm-areq29-at-a-glance-review-and-post-hoc-undorefinement-for-areq-and-wide-blast-radius-changes))
+change ([FM-REQ29](../Manager-Agent.md#fm-req29-at-a-glance-review-and-post-hoc-undorefinement-for-requirement-and-wide-blast-radius-changes))
 and needs the operator's acceptance; it is often asked as an interview
 question instead.
 
@@ -305,20 +305,20 @@ are specified in [Away-Hours.md](Away-Hours.md).
 Every accepted or edited answer is written to one destination, chosen by
 what it governs:
 
-| Destination                                                                                                                                                                                                           | What goes there                                                                                                                                                                                                                                                                                                  |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Manager behavior files** (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`, [FM-AREQ22](../Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)) | How the manager decides, answers, escalates and delegates: autonomy thresholds, which classes it answers alone, how it routes work                                                                                                                                                                               |
-| **Repository specs**                                                                                                                                                                                                  | What the product must do and how it is designed: an operator answer that is a requirement becomes an AREQ in the operator's words, a design decision becomes spec text, under the workspace's approval policy ([FM-AREQ50](../Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)) |
-| **[Workspace knowledge base](#the-workspace-knowledge-base)**                                                                                                                                                         | Everything else durable and workspace-wide: conventions, preferences, procedures, the reasons behind decisions, facts about the projects and their environment                                                                                                                                                   |
+| Destination                                                                                                                                                                                                         | What goes there                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Manager behavior files** (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`, [FM-REQ22](../Manager-Agent.md#fm-req22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)) | How the manager decides, answers, escalates and delegates: autonomy thresholds, which classes it answers alone, how it routes work                                                                                                                                                                                          |
+| **Repository specs**                                                                                                                                                                                                | What the product must do and how it is designed: an operator answer that is a requirement becomes a requirement in the operator's words, a design decision becomes spec text, under the workspace's approval policy ([FM-REQ50](../Manager-Agent.md#fm-req50-the-approval-policy-decides-which-requirements-land-approved)) |
+| **[Workspace knowledge base](#the-workspace-knowledge-base)**                                                                                                                                                       | Everything else durable and workspace-wide: conventions, preferences, procedures, the reasons behind decisions, facts about the projects and their environment                                                                                                                                                              |
 
 - Each codified policy records its provenance: the interview's date, the
   question, the operator's answer verbatim, and the evidence it came from.
 - The codifying session writes one Manager Journal entry naming the files it
   changed, so the next spawned manager session reads it
-  ([FM-AREQ23](../Manager-Agent.md#fm-areq23-new-journal-entries-reach-the-next-spawn-scoped-per-manager)).
+  ([FM-REQ23](../Manager-Agent.md#fm-req23-new-journal-entries-reach-the-next-spawn-scoped-per-manager)).
 - Edits to behavior files are wide-blast-radius changes and show in the
-  review surfaces with Undo (FM-AREQ29).
-- Host-specific facts go to host memory, as FM-AREQ28 rules, and never to
+  review surfaces with Undo (FM-REQ29).
+- Host-specific facts go to host memory, as FM-REQ28 rules, and never to
   these destinations.
 
 ## The interview agenda
@@ -362,7 +362,7 @@ product spec and not the manager's own behavior.
   ```
 
   This keeps the seed small and its cache prefix stable
-  ([FM-AREQ25](../Manager-Agent.md)), while every agent knows what exists and
+  ([FM-REQ25](../Manager-Agent.md)), while every agent knows what exists and
   when it applies.
 
 - **Maintenance.** Only the manager (or a session it starts) edits pages: it

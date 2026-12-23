@@ -34,7 +34,7 @@ GLOBAL OPTIONS
 
 ### Secret prompts
 
-Serves: CRED-AREQ11
+Serves: CRED-REQ11
 ([Credential-Automation.md § Secret prompts](../Credential-Automation.md#secret-prompts)).
 
 Every `ah` prompt that reads a passphrase, password, key, token or other secret (the vault
@@ -663,7 +663,7 @@ DESCRIPTION
   `--secret-file` names; `--secret-file` is refused with any other agent) and stores its
   `providers.meta` entry verbatim: an API key, or a Meta-account login, which is recorded
   `rotating-token` and stays on this device (single holder, never handed over: the proxy does
-  not serve Muse) until the measurement of CRED-AREQ14 shows sharing it is safe. A
+  not serve Muse) until the measurement of CRED-REQ14 shows sharing it is safe. A
   `schema_version` other than 1 or an entry of another shape is refused, and the source file is
   never written. Muse's Keychain and Secret Service items are not read; with no file login the
   import is refused with the command that signs Muse in once more into a temporary file and
@@ -1182,7 +1182,7 @@ OUTPUT
         401s             3 from 2026-10-27 12:01 UTC to 2026-10-27 12:04 UTC (window 3m, at least 2)
         second channel   unavailable via none at 2026-10-27 12:01 UTC: no account-page check is available on this proxy host
 
-  An account its organization refuses (RLP-AREQ7) reads "refused by its
+  An account its organization refuses (RLP-REQ7) reads "refused by its
   organization since <time>" in AVAILABLE (the table's cell and this view),
   and its block adds the re-checks, the operator's note follows, and an
   episode that ended within 30 days keeps its block with how it ended.
@@ -1218,7 +1218,7 @@ OUTPUT
   checked yet".
 
   On a host that runs the remote LLM proxy, an account the proxy's admission
-  gate decided on (MAS-AREQ9, Credentials-Management.md § Weekly-window
+  gate decided on (MAS-REQ9, Credentials-Management.md § Weekly-window
   admission, Observation) has the gate's latest decision on it, from the
   proxy's file in this store (account-admissions.json): the window that
   gated it, the outcome (admitted, refused with its reason, or unavailable
@@ -1273,9 +1273,9 @@ OUTPUT
   last_recheck_at_ms?, last_recheck_outcome? (refused | restored |
   inconclusive), last_recheck_detail?}) with state as of now and why, the
   human view's explanation. An account the operator noted (ah credentials
-  note; RLP-AREQ7) also carries note and note_at_ms, on the account itself, with
+  note; RLP-REQ7) also carries note and note_at_ms, on the account itself, with
   or without a health record. An account the proxy's admission gate decided
-  on (MAS-AREQ9) also carries admission: the record as the proxy stored it
+  on (MAS-REQ9) also carries admission: the record as the proxy stored it
   ({at_ms, window (five_hour | weekly), five_hour_limit (present | absent |
   unknown), outcome (admitted | denied | unavailable), reason?,
   live_sessions, load?, threshold, budget?, projected?, weekly? {capacity,
@@ -1330,7 +1330,7 @@ a credential selector is refused. ah credentials status shows it in the
 account's single-account view (a "Note" line after the health block), --json
 as note and note_at_ms. Never a metric label. Design:
 Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its
-resolution (RLP-AREQ7).
+resolution (RLP-REQ7).
 
 EXAMPLES
   ah credentials note claude:work-b "unpaid invoice, subscription paused; owner to pay"
@@ -1442,7 +1442,7 @@ exit codes and `--json` (`standing`): record or clear an account's synced standi
 `detail`, `since`, `source`) and, with `enable --from-vault`, re-register an account whose sealed
 objects are in the vault but in no registry. Specified in
 [Account-Onboarding.md § `ah accounts disable` and `ah accounts enable`](../Account-Onboarding.md#ah-accounts-disable-and-ah-accounts-enable-milestones-ob9-to-ob11);
-the requirement is `MAS-AREQ8` of [Credentials-Management.md](../Credentials-Management.md).
+the requirement is `MAS-REQ8` of [Credentials-Management.md](../Credentials-Management.md).
 `ah credentials note` is unchanged: a host-local free-text note, no state. `retire` is not a
 disable: it removes the secret from every device. As for the group's other verbs, `--json` is also
 accepted before the subcommand (`ah credentials --json disable <ACCOUNT>`).
@@ -1661,7 +1661,7 @@ VAULT UNLOCK ORDER
      Q75). One that is a symlink, readable by group or others, another user's,
      empty or wrong is an error.
   3. The default passphrase file `~/.local/share/agent-harbor/vault-passphrase`,
-     only when AH_HOME is unset (CRED-AREQ13: it belongs to the store at the
+     only when AH_HOME is unset (CRED-REQ13: it belongs to the store at the
      default location). One that does not open the vault is skipped silently.
   4. The OS keystore, when `os-keychain` is enrolled and the preferred method is
      not `password` (`unlock-method set password` keeps the enrollment but turns
@@ -1687,7 +1687,7 @@ VAULT UNLOCK ORDER
 
 ### ah credentials passphrase change
 
-Serves: CRED-AREQ12, CRED-AREQ11
+Serves: CRED-REQ12, CRED-REQ11
 ([Credential-Automation.md § Changing the passphrase](../Credential-Automation.md#changing-the-passphrase)).
 
 ```text
@@ -1959,7 +1959,7 @@ DESCRIPTION
     ([Remote-LLM-Proxy-Held-Login-Custody.md § Adopting a login already in the proxy's store](../Remote-LLM-Proxy-Held-Login-Custody.md#adopting-a-login-already-in-the-proxys-store),
     Q80).
 
-  **The vault as the account registry** (VAR-AREQ1, ✓ phase 1 implemented 2026-10-27;
+  **The vault as the account registry** (VAR-REQ1, ✓ phase 1 implemented 2026-10-27;
   [Vault-Account-Credentials.md](../Vault-Account-Credentials.md)): `push` and `sync` also
   record every credential whose secret this device holds as a credential entry
   (`cred/<name>/<agent>/<id>`), its status object (`credstatus/…`, non-reusable credentials
@@ -2294,13 +2294,13 @@ DESCRIPTION
 
 ## Planned Changes
 
-- ✓ **Vault passphrase change (CRED-AREQ12):**
+- ✓ **Vault passphrase change (CRED-REQ12):**
   [ah credentials passphrase change](#ah-credentials-passphrase-change) is implemented
   ([`passphrase_change.rs`](../../crates/ah-cli/src/credentials/passphrase_change.rs); the staged
   change, recorded in a journal, and its recovery in
   [`ah-vault`](../../crates/ah-vault/src/passphrase_change.rs);
   [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
-  VP2). The no-echo [Secret prompts](#secret-prompts) (CRED-AREQ11) are implemented (VP1,
+  VP2). The no-echo [Secret prompts](#secret-prompts) (CRED-REQ11) are implemented (VP1,
   [`ah-secret-prompt`](../../crates/ah-secret-prompt/src/lib.rs)).
 - ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full
   Disk Access) so Safari profiles appear in the scan; implemented today: Chromium family and
@@ -2355,7 +2355,7 @@ DESCRIPTION
   of its last refresh) and `retired` accounts and `status` a held login's state in the
   CREDENTIAL column
   ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)).
-- ☐ **Vault account registry (approved 2026-10-26, not yet implemented, VAR-AREQ1, decisions Q67-Q79):**
+- ☐ **Vault account registry (approved 2026-10-26, not yet implemented, VAR-REQ1, decisions Q67-Q79):**
 
   ```text
   ah credentials retire <ACCOUNT> [--force] [--json]
@@ -2375,7 +2375,7 @@ DESCRIPTION
   adoption writes
   ([Vault-Account-Registry.md](../Vault-Account-Registry.md#cli-presentation-q79)).
 
-- ◐ **Accounts and their credentials (revision approved 2026-10-27, VAR-AREQ2, decisions Q81-Q92; phase 2 implemented 2026-10-27: `retire`, `remove` and `merge` at both levels, `--same-account`, `--device-code`, `[credentials.minting] on-demand-accounts` (the configuration and the decision; the daemon does not start an unattended mint yet), the credential selector of `push`/`sync --account`; phase 3 implemented 2026-10-27: the credential selector of `reauth` and `verify` (both act on a credential on its holder; another device's credential is refused naming its holder), a re-authentication recording the credential's new token family, and `retire` (or `remove` of one credential) while the vault is locked, recorded on the device and applied by its next unlocked `push`, `sync` or background sync (the confirmation is asked when it is recorded, from the device's view of the vault); `login` into an existing account is not yet implemented: `login` stores its capture as vault objects, not as a registry account, so it creates no credential yet and refuses an existing account's name, naming `add` and `mint --device-code`):**
+- ◐ **Accounts and their credentials (revision approved 2026-10-27, VAR-REQ2, decisions Q81-Q92; phase 2 implemented 2026-10-27: `retire`, `remove` and `merge` at both levels, `--same-account`, `--device-code`, `[credentials.minting] on-demand-accounts` (the configuration and the decision; the daemon does not start an unattended mint yet), the credential selector of `push`/`sync --account`; phase 3 implemented 2026-10-27: the credential selector of `reauth` and `verify` (both act on a credential on its holder; another device's credential is refused naming its holder), a re-authentication recording the credential's new token family, and `retire` (or `remove` of one credential) while the vault is locked, recorded on the device and applied by its next unlocked `push`, `sync` or background sync (the confirmation is asked when it is recorded, from the device's view of the vault); `login` into an existing account is not yet implemented: `login` stores its capture as vault objects, not as a registry account, so it creates no credential yet and refuses an existing account's name, naming `add` and `mint --device-code`):**
 
   ```text
   ah credentials retire <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]

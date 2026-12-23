@@ -344,7 +344,7 @@ conformance suite's "`resolve` writes only to the cache" check excludes it.
 
 **Path-prefix selections (schema version 2).** ✓ Implemented by NSP1 of the
 [Named Starting Points campaign](../milestones/2026-11-13-Named-Starting-Points.milestones.org)
-([Named Starting Points](Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)).
+([Named Starting Points](Named-Starting-Points.md#definition-serves-nsp-req1-nsp-req2-nsp-req5)).
 Within protocol version 1 the schema has a revision, `schema_version`, which
 `describe` reports (an integer; absent means 1). Schema version 2 adds
 path-prefix selections of a monorepo:
@@ -360,7 +360,7 @@ path-prefix selections of a monorepo:
 - The closure is exactly the closure without `paths`: the whole repository is
   materialized. The plan reports `path_selection` — the repository, the
   prefixes and `isolation`, whose only value is `focus-only`. A path subset
-  focuses but does not isolate (Named Starting Points, NSP-AREQ11): the excluded
+  focuses but does not isolate (Named Starting Points, NSP-REQ11): the excluded
   paths stay in the repository and readable, and enforced isolation applies to
   whole repositories only.
 - The plan's `path_selection` also reports the prefixes' **build inputs**
@@ -907,7 +907,7 @@ directory. Verification checks that Git's sparse checkout lists exactly the
 sparse directories, that Git reports no change to a tracked file, that each
 sparse directory is present and that no directory outside the cone remains. The
 instance record keeps the focus. A path subset is focus-only (Named Starting
-Points, NSP-AREQ11): the repository's object store holds every path, so a
+Points, NSP-REQ11): the repository's object store holds every path, so a
 request whose placement needs `enforced` isolation is refused before an instance
 is recorded (`SessionSubsetError::EnforcedPathIsolation`), and the session records
 `selection_isolation = "focus"`.
@@ -943,7 +943,7 @@ record last); only the first half's result reaches the second, so a baseline is
 never captured from a root whose recipe did not finish. The preparation of a named
 starting point runs its cache backend and records its artifacts between them, and
 adds four abort points of its own with the same control and the same release-build
-guarantee ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+guarantee ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-req1-nsp-req2-nsp-req3--nsp3),
 "Crash recovery").
 
 When the selection finds no copy-on-write provider for the baseline's root,
@@ -1145,7 +1145,7 @@ dependencies/capabilities unavailable on the chosen executor.
 **Per-repository LLM provider and account restrictions over the reduced session subset ✓**
 (`RAR3`: `ah_execution_profiles::session_policy` reads `.ah-parked/`, parks members with
 `park_repositories` and refuses in-place restoration)
-(_Serves: `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ5`_).
+(_Serves: `RAR-REQ1`, `RAR-REQ2`, `RAR-REQ3`, `RAR-REQ5`_).
 Each repository in a workspace may carry metadata restricting which LLM providers
 (`allowed-providers`) and which specific named LLM credential accounts
 (`allowed-accounts`) are allowed to see its code, plus classification

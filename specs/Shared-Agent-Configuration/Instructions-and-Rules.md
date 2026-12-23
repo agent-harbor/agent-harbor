@@ -11,8 +11,8 @@ last_updated: 2026-12-06
 # Instructions and scoped rules
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> [SAC-AREQ2](README.md#sac-areq2-every-configuration-concept-that-third-party-agents-share-has-agent-harbor-configuration-values)
-> and SAC-AREQ3.
+> [SAC-REQ2](README.md#sac-req2-every-configuration-concept-that-third-party-agents-share-has-agent-harbor-configuration-values)
+> and SAC-REQ3.
 
 Every surveyed agent reads standing instructions from Markdown files
 (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `QWEN.md`, `.goosehints`, …), at a user

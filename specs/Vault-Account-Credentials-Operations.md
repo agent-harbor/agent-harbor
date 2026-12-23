@@ -2,7 +2,7 @@
 
 # Vault Accounts and Their Credentials: Operations
 
-> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2). Implemented (phase 2,
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-REQ1 and VAR-REQ2). Implemented (phase 2,
 > 2026-10-27): Q85 except the daemon's unattended trigger (the configuration
 > and the decision are implemented), Q89, and the CLI additions of Q90.
 > Implemented (phase 3, 2026-10-27): Q86 (see
@@ -17,7 +17,7 @@
 
 ## Minting a credential in an existing account (Q85)
 
-Serves: VAR-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6.
+Serves: VAR-REQ2, CRED-REQ3, CRED-REQ4, CRED-REQ6.
 
 A device needs a credential of an account when an agent or client there must
 hold a credential file of it (a local-mode launch, or the custodian serving
@@ -104,7 +104,7 @@ selector and refuse a credential held by another device, naming it.
 
 ## Selection and limits per account (Q86)
 
-Serves: VAR-AREQ1, VAR-AREQ2, RLP-AREQ1, RAR-AREQ4.
+Serves: VAR-REQ1, VAR-REQ2, RLP-REQ1, RAR-REQ4.
 
 A provider counts usage per account, so everything that reasons about usage
 works on the account, whichever credential carried the request:
@@ -217,7 +217,7 @@ works on the account, whichever credential carried the request:
   its store (the AL16 sync keeps the proxy's rows there) to its live counts.
 - **Not done:** a workstation's daemon does not report its own local-mode
   sessions yet. The session registry records the account of a remote-mode
-  launch as the session's account too (RAR-AREQ6), so its counts cannot
+  launch as the session's account too (RAR-REQ6), so its counts cannot
   tell a local-mode session from a remote-mode one, which the proxy counts;
   reporting them needs that distinction recorded first. Until then the
   proxy's cap counts its own sessions and the workstations' counts include
@@ -225,7 +225,7 @@ works on the account, whichever credential carried the request:
 
 ## Retire and remove at both levels (Q89)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 A **credential selector** is `<agent>:<name>/<credential>`, where
 `<credential>` is the credential's label or id; `<name>/<credential>` names
@@ -253,7 +253,7 @@ credential`); the next credential is minted into it (Q85). A retired
 
 ## CLI presentation (Q90)
 
-Serves: VAR-AREQ1, VAR-AREQ2.
+Serves: VAR-REQ1, VAR-REQ2.
 
 **`ah credentials list`** shows one line per account and one indented line
 per credential: label, kind, holder, whether the proxy serves it, state and
@@ -318,11 +318,11 @@ of the model); `local_copy` is `null` or `retired`; `conflict` (✓ added in
 phase 1, 2026-10-27) is `null`, `account_identity_mismatch` or
 `concurrent_creation` ([Vault-Account-Credentials.md § Merging concurrent
 edits](Vault-Account-Credentials.md#merging-concurrent-edits-q88)), shown in
-text as `conflict: <code>`. `pool_member` (✓ added with VAR-AREQ3,
+text as `conflict: <code>`. `pool_member` (✓ added with VAR-REQ3,
 milestone M27.1, 2026-11-19) marks a member of the account's pool: a
 non-reusable credential, active and recorded in the vault; a reusable
 credential never is ([Vault-Account-Credentials.md § Pooled credentials,
-admission and central assignment](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3),
+admission and central assignment](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-req3),
 Q124, Q126). It is in both `list --json` and the `status --json` array, so
 `status` lists each member with its holder and state and never a token.
 Nothing in the vault marks the custodian, so

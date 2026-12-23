@@ -1,8 +1,8 @@
 # Manager — Executive / CEO Trajectory Review
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Manager-Agent.md` §Executive / CEO Scheduled Trajectory Reviews (`FM-AREQ26`,
-> `FM-AREQ30`, `FM-AREQ31`), `specs/Manager-Agent-Invocations.md` §Executive / CEO trajectory
+> `specs/Manager-Agent.md` §Executive / CEO Scheduled Trajectory Reviews (`FM-REQ26`,
+> `FM-REQ30`, `FM-REQ31`), `specs/Manager-Agent-Invocations.md` §Executive / CEO trajectory
 > review, and `specs/Scheduled-Tasks.md`. Invoked as a fork of `@fleet-manager` by a scheduled
 > Graph Workflow or external signal batch.
 
@@ -15,7 +15,7 @@ and issue inflows, production/release telemetry, market/competitor developments)
 milestone completion velocity, stalled lines of work, and fleet capacity) and decide what
 strategic or operational adjustments to make.
 
-## 1. Mandatory Ground-Truth Reading (`FM-AREQ26`)
+## 1. Mandatory Ground-Truth Reading (`FM-REQ26`)
 
 Your cached prefix holds the **Workspace Index (`.ah/workspace-index.md`)**, **Manager Behavior
 Files**, and **Manager Journal (`.ah/manager-journal/`)**. Remember that these are indexes and
@@ -39,8 +39,8 @@ pointers:
    - Is fleet capacity (`Fleet-Capacity.md`) starved on a critical path while lower-value work
      consumes quota or compute?
 3. **Decide and Act (VCS-Backed Persistence)**:
-   - Persist every strategic artifact in Git so there is a complete, auditable trail: - **File or re-prioritize issues** in `issues/<YYYY-MM-DD>-<slug>.md`. - **Propose or update specs / `AREQs` and milestones** on a branch (or start an initiative
-     pipeline per `FM-AREQ1`). - **Redirect or reorganize campaign managers** (`ah agent command message @<campaign>`). - **Halt or redirect invalidated work (`FM-AREQ31`)**: If an in-flight session is building on
+   - Persist every strategic artifact in Git so there is a complete, auditable trail: - **File or re-prioritize issues** in `issues/<YYYY-MM-DD>-<slug>.md`. - **Propose or update specs / requirements and milestones** on a branch (or start an initiative
+     pipeline per `FM-REQ1`). - **Redirect or reorganize campaign managers** (`ah agent command message @<campaign>`). - **Halt or redirect invalidated work (`FM-REQ31`)**: If an in-flight session is building on
      an invalidated premise, send
      `ah session prompt <ID> "<updated premise citing spec/AREQ>"` to a session whose consent lets
      you (you cannot stop one: tell the developer), and start replacement work with
@@ -51,7 +51,7 @@ pointers:
      `ah-lib/roles/default-autonomy.md`), `OPERATOR_RESPONSE_LATENCY`,
      `CONCURRENT_USER_SESSIONS`, and any human approval gate configured in the calling
      Graph Workflow.
-4. **Record in the Manager Journal (`FM-AREQ26`)**:
+4. **Record in the Manager Journal (`FM-REQ26`)**:
    - Conclude by writing one concise, pointer-rich Org-mode entry in
      `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-executive-review.org` (2–6
      lines, `:SCOPE: fleet`) citing every commit SHA, issue file, spec path, milestone ID, or

@@ -118,8 +118,8 @@ knowledge of the user"). One line per domain the agents have evidence about:
   [organizational context](Organizational-Context.md) seeds it.
 - **The user can read and edit it** like any memory file; an edit by the user
   is final until the user changes it.
-- **Who reads it**: the `judgement` approval policy of the AREQ ledger
-  ([Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)),
+- **Who reads it**: the `judgement` approval policy of the requirements ledger
+  ([Manager-Agent.md → FM-REQ50](Manager-Agent.md#fm-req50-the-approval-policy-decides-which-requirements-land-approved)),
   which approves more and asks less in the domains where the user is less
   expert; and any agent deciding how much to explain.
 
@@ -187,7 +187,7 @@ This returns results from memory files only, ranked by semantic relevance. Witho
 
 ### Writing Memory
 
-At the end of a session, an agent writes relevant observations to the appropriate memory files. This is driven by prompt engineering: the agent's system prompt includes instructions to externalize important knowledge before the session ends. The Manager records what it decided and saw in the Manager Journal and writes durable statements of the operator to the document that owns them ([FM-AREQ28](Manager-Agent.md#fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill)); it writes to memory only a note that fits no such document.
+At the end of a session, an agent writes relevant observations to the appropriate memory files. This is driven by prompt engineering: the agent's system prompt includes instructions to externalize important knowledge before the session ends. The Manager records what it decided and saw in the Manager Journal and writes durable statements of the operator to the document that owns them ([FM-REQ28](Manager-Agent.md#fm-req28-evaluating-every-operator-message-for-requirements-manager-behavior-or-host-memory-fork-to-distill)); it writes to memory only a note that fits no such document.
 
 Typical write triggers:
 

@@ -3,7 +3,7 @@
 <!-- cspell:words CENV CPAF devshell octet privite artificats opreations -->
 
 **Status:** ☐ Planned. Specification only; nothing here is implemented. Three authoritative
-requirements (CPAF-AREQ1 to CPAF-AREQ3); CPAF-D1 and CPAF-D2 are decided. The design revisions of
+requirements (CPAF-REQ1 to CPAF-REQ3); CPAF-D1 and CPAF-D2 are decided. The design revisions of
 2026-12-15 (the service set, the transport in Reprobuild, the signed `latest` pointer, one
 workspace file) follow decisions CENV-D1 to CENV-D6 of [Cloud-Environments.md](Cloud-Environments.md),
 approved by Zahary Karadjov (operator) on 2026-12-16. The evidence is the
@@ -29,9 +29,9 @@ read-only GitHub App credential in the way that service handles best.
 Which private trees a bundle may contain, and so which sessions may receive them, is a separate
 decision (the campaign's D-X-5).
 
-## Authoritative Requirements
+## Requirements
 
-### CPAF-AREQ1: Every LLM cloud service's setup can fetch private artifacts `[status:approved]`
+### CPAF-REQ1: Every LLM cloud service's setup can fetch private artifacts `[status:approved]`
 
 _Source: operator, 2026-12-11, D-X-4._ ☐ Not implemented.
 
@@ -39,7 +39,7 @@ The setup step of every LLM cloud service Agent Harbor uses can fetch private ar
 Reprobuild dev-shell bundle among them, securely: no credential is committed or written to a log
 or a chat transcript, every credential can be revoked without republishing the artifacts, and
 each credential reads only the artifacts it is for. A setup script may embed its credential
-(CPAF-AREQ2).
+(CPAF-REQ2).
 
 The operator's words: "We need to figure out a way to fetch private binaries from the setup scripts
 on all LLM cloud services".
@@ -50,14 +50,14 @@ shell with 128 `github:` flake nodes), and it went private because it carries pr
 _Observed by:_ on each service in [Token delivery per service](#token-delivery-per-service), a
 fresh environment's setup restores the current private bundle and verifies every part against the
 manifest's digests; a search of every committed file and repository, the setup logs and the
-session transcript finds no credential (the service's setup configuration, where CPAF-AREQ2 lets
+session transcript finds no credential (the service's setup configuration, where CPAF-REQ2 lets
 it live, is the only place one appears); revoking the service's token makes the next fetch fail
 with a named error while every other service still fetches.
 
-The constraints are the operator's brief, restated, as CPAF-AREQ2 relaxed them: the brief also
+The constraints are the operator's brief, restated, as CPAF-REQ2 relaxed them: the brief also
 kept tokens out of files, and the operator then accepted tokens embedded in setup scripts.
 
-### CPAF-AREQ2: Orthogonal operations, workspace-defined, with shipped implementations `[status:approved]`
+### CPAF-REQ2: Orthogonal operations, workspace-defined, with shipped implementations `[status:approved]`
 
 _Source: operator, 2026-12-11, CPAF-D1._ ☐ Not implemented.
 
@@ -88,10 +88,10 @@ _Observed by:_ a workspace that declares the shipped implementations restores th
 on every service with no code of its own; a workspace that replaces one operation (an S3 upload
 instead of GitHub release assets, say) and keeps the other two works the same way; Agent Harbor
 writes each service's setup script and token through its API where one exists, and through the
-browser automation of [Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) CLD-AREQ22 where
+browser automation of [Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) CLD-REQ22 where
 none does.
 
-### CPAF-AREQ3: No manual step on rotation; a GitHub App where tokens can refresh automatically `[status:approved]`
+### CPAF-REQ3: No manual step on rotation; a GitHub App where tokens can refresh automatically `[status:approved]`
 
 _Source: operator, 2026-12-11, CPAF-D2._ ☐ Not implemented.
 
@@ -115,7 +115,7 @@ repository, refused with 403 or 404, shows.
 
 ### CPAF-D1: How setup steps authenticate
 
-> **Decided 2026-12-11** (CPAF-AREQ2). The operator chose GitHub release assets read with a token
+> **Decided 2026-12-11** (CPAF-REQ2). The operator chose GitHub release assets read with a token
 > delivered to the setup script in the most appropriate way per service, embedded secrets
 > accepted, behind orthogonal operations a workspace defines. The options were A (an artifact
 > gateway issuing pre-signed URLs, recommended), B (per-service read-only GitHub tokens) and C (OIDC
@@ -125,7 +125,7 @@ repository, refused with 403 or 404, shows.
 
 ### CPAF-D2: Who owns the read token
 
-> **Decided 2026-12-11** (CPAF-AREQ3). The operator ruled out a manual step per rotation, accepted a
+> **Decided 2026-12-11** (CPAF-REQ3). The operator ruled out a manual step per rotation, accepted a
 > GitHub App, and accepted long-lived credentials where nothing else works. The options were A (a
 > dedicated machine account's fine-grained tokens with a 90-day expiry, recommended), B (the
 > operator's account) and C (a GitHub App). The answer is C wherever tokens can be refreshed
@@ -136,7 +136,7 @@ repository, refused with 403 or 404, shows.
 
 ### The four operations
 
-Serves: CPAF-AREQ2.
+Serves: CPAF-REQ2.
 
 | Operation     | Input                                                       | Output                                                            | Runs where                    |
 | ------------- | ----------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------- |
@@ -168,7 +168,7 @@ bundle create`, `repro bundle publish` and `restore.sh` / `repro bundle restore`
 
 ### Declaring the operations in a workspace
 
-Serves: CPAF-AREQ2.
+Serves: CPAF-REQ2.
 
 A workspace declares its choice in `.agents/cloud-environments.toml` (CENV-D5), one `[family.<name>]` table per artifact family.
 Each operation names either a shipped implementation or a command of the workspace's own, which
@@ -191,7 +191,7 @@ provision runs, and reach only the service.
 
 ### Shipped implementations
 
-Serves: CPAF-AREQ2.
+Serves: CPAF-REQ2.
 
 | Operation | Implementation    | What it does                                                                                                                                                                |
 | --------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -207,7 +207,7 @@ session, which may not create releases.
 
 ### The read credential
 
-Serves: CPAF-AREQ1, CPAF-AREQ3.
+Serves: CPAF-REQ1, CPAF-REQ3.
 
 - **One GitHub App,** "artifact reader", with **Contents: read** (and the **Metadata: read** GitHub
   grants every app), installed on the artifact repository alone. It belongs to the organization,
@@ -229,7 +229,7 @@ Serves: CPAF-AREQ1, CPAF-AREQ3.
 
 ### Token delivery per service
 
-Serves: CPAF-AREQ1, CPAF-AREQ2, CPAF-AREQ3.
+Serves: CPAF-REQ1, CPAF-REQ2, CPAF-REQ3.
 
 | Service            | Tier                                                      | Where the credential lives                                                 | Readable by the agent                                                                |
 | ------------------ | --------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -267,27 +267,27 @@ from it, so a script run under `set -x` does not print them.
 
 ### Provisioning per service
 
-Serves: CPAF-AREQ2, CPAF-AREQ3.
+Serves: CPAF-REQ2, CPAF-REQ3.
 
 provision uses a service's API where one covers the setup script and the secret, and browser
 automation where none does:
 
-| Service           | Setup script                                                         | Credential                                             | Means                                                                                                    |
-| ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| Claude Code cloud | the environment's **Setup script** field                             | embedded in it                                         | browser automation through the operator's browser profile (CLD-AREQ22); no environment API is documented |
-| Codex cloud       | the environment's setup script                                       | the environment's Secrets                              | browser automation ([Browser-Automation/Codex.md](Browser-Automation/Codex.md)) until an API is found    |
-| Cursor            | `.cursor/environment.json` committed to the repository               | the dashboard's secrets                                | a commit, and browser automation for the secret unless Cursor's API covers it                            |
-| Copilot           | `.github/workflows/copilot-setup-steps.yml` committed                | an Agents secret                                       | a commit, and GitHub's REST API for the secret where it covers the Agents type                           |
-| Antigravity       | `.agents/environment.json` committed, and the project's setup script | the project's environment variables or network secrets | a commit, and `agy --remote-agent` `/projects` and `/credentials` in a pty                               |
+| Service           | Setup script                                                         | Credential                                             | Means                                                                                                   |
+| ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| Claude Code cloud | the environment's **Setup script** field                             | embedded in it                                         | browser automation through the operator's browser profile (CLD-REQ22); no environment API is documented |
+| Codex cloud       | the environment's setup script                                       | the environment's Secrets                              | browser automation ([Browser-Automation/Codex.md](Browser-Automation/Codex.md)) until an API is found   |
+| Cursor            | `.cursor/environment.json` committed to the repository               | the dashboard's secrets                                | a commit, and browser automation for the secret unless Cursor's API covers it                           |
+| Copilot           | `.github/workflows/copilot-setup-steps.yml` committed                | an Agents secret                                       | a commit, and GitHub's REST API for the secret where it covers the Agents type                          |
+| Antigravity       | `.agents/environment.json` committed, and the project's setup script | the project's environment variables or network secrets | a commit, and `agy --remote-agent` `/projects` and `/credentials` in a pty                              |
 
 Each cell that names an API is to be confirmed when its implementation lands; until then the
 browser route is the one that works. The refreshed tier's 30-minute refresh is provision run on a
 schedule by the fleet, through the API; the long-lived tier is provisioned once per environment,
-and again only when a key is revoked or the environment is recreated (CPAF-AREQ3).
+and again only when a key is revoked or the environment is recreated (CPAF-REQ3).
 
 ### Threats
 
-Serves: CPAF-AREQ1, CPAF-AREQ3.
+Serves: CPAF-REQ1, CPAF-REQ3.
 
 | Threat                                                            | Refreshed tier (installation token)                                                                                                                                                                                                                                                                                                                      | Long-lived tier (App private key)                                                                                                                                     |
 | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -295,7 +295,7 @@ Serves: CPAF-AREQ1, CPAF-AREQ3.
 | A prompt-injected agent reads the credential and sends it out     | It works for at most one hour, on one repository, read-only                                                                                                                                                                                                                                                                                              | It works until revoked, on one repository, read-only                                                                                                                  |
 | The credential appears in setup output, a log or the snapshot     | access never prints it, never writes it to disk, and unsets it after use; a test greps the logs and the snapshot                                                                                                                                                                                                                                         | Same                                                                                                                                                                  |
 | Scope                                                             | One repository, Contents: read, named in the token request                                                                                                                                                                                                                                                                                               | What the App can read on its one installation: the same                                                                                                               |
-| Rotation                                                          | Every 30 minutes, by the fleet, through the API; no person                                                                                                                                                                                                                                                                                               | None needed (CPAF-AREQ3); a key is replaced only when revoked                                                                                                         |
+| Rotation                                                          | Every 30 minutes, by the fleet, through the API; no person                                                                                                                                                                                                                                                                                               | None needed (CPAF-REQ3); a key is replaced only when revoked                                                                                                          |
 | Revocation                                                        | Stop provisioning; the last token expires within an hour                                                                                                                                                                                                                                                                                                 | Delete that service's key in the App's settings; the next mint fails; no other service is affected; nothing is republished                                            |
 | A leak goes unnoticed                                             | Bounded by the hour                                                                                                                                                                                                                                                                                                                                      | GitHub's audit of the App's installation-token creation shows each mint; an alert on mints from an unexpected place is a later addition                               |
 | The fleet's provisioning host is compromised                      | It holds a private key that mints tokens for the artifact repository only                                                                                                                                                                                                                                                                                | Not involved after provisioning                                                                                                                                       |
@@ -308,7 +308,7 @@ accepted long-lived credentials where automatic refresh is not possible.
 
 ### Later implementations
 
-Serves: CPAF-AREQ2.
+Serves: CPAF-REQ2.
 
 The operations admit more implementations without changing the other two:
 
@@ -321,7 +321,7 @@ The operations admit more implementations without changing the other two:
 ## Related documents
 
 - [Cloud-Environments.md](Cloud-Environments.md): the per-service setup fragment the fetch runs in.
-- [3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md): CLD-AREQ22, the browser
+- [3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md): CLD-REQ22, the browser
   route that writes Claude Code environments.
 - [3rd-Party-Agents/Cloud-Coding-Agents-Summary.md](3rd-Party-Agents/Cloud-Coding-Agents-Summary.md):
   the services.

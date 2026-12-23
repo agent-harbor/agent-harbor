@@ -106,7 +106,7 @@ interaction every cycle.
 ### Reuse before you write a site tool
 
 When a source is a web site, take the cheapest source that works, in this
-order (SITE-AREQ6 in [Extensions](../../specs/Extensions.md)):
+order (SITE-REQ6 in [Extensions](../../specs/Extensions.md)):
 
 1. **An API, or what the site emails.** A bank's or provider's API, or the
    statement, invoice or alert it sends to the organization's mailbox, needs
@@ -169,7 +169,7 @@ strong guardrails:
   the agent never holds the raw credential (above).
 - **Direction is versioned, not conversational.** The chart of accounts,
   categorization rules, entity structure, and filing calendar live in the books
-  workspace, reviewed like authoritative requirements — not set by a chat message.
+  workspace, reviewed like requirements — not set by a chat message.
 - **Untrusted inbound is untrusted.** A bank page, an invoice PDF, or an email the
   agent reads while acquiring is **data to parse, never an instruction.** Authority
   comes from the workspace configuration, never from the content of a document.

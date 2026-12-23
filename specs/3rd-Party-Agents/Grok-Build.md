@@ -1038,7 +1038,7 @@ Per [Credentials Management §AH-managed agent homes](../Credentials-Management.
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.grok/auth.json` (the `https://auth.x.ai::<client-id>` entry). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`. **Sessions:** `grok -p` and the TUI. grok sends a parallel title request (`/v1/responses`) and a status-line request beside the turn (`/v1/chat/completions`); the probe answers both and holds the turn's own request.
 

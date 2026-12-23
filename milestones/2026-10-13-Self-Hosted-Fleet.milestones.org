@@ -1592,8 +1592,8 @@
    with that host's daemon only, so no other machine could list, show, diff or
    attach to it through the hub (issue
    =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=).
-   The requirements are AD-AREQ1 to AD-AREQ5 of specs/Auto-Daemonization.md
-   § Authoritative Requirements (operator decision 2026-10-27); the design is
+   The requirements are AD-REQ1 to AD-REQ5 of specs/Auto-Daemonization.md
+   § Requirements (operator decision 2026-10-27); the design is
    § Daemon as local proxy and fleet connection broker (items 1, 5 and 6) and
    § AHR streaming upstream of that spec, and the routes are
    =PUT /api/v1/sessions/{id}/direct=, =GET /api/v1/daemon-channel= and
@@ -1604,7 +1604,7 @@
    milestone is what puts a direct launch into the hub that feed reads from.
 
 *** Deliverables
-    - [X] Spec: AD-AREQ1 to AD-AREQ5, the per-server upstream steps of § AHR streaming upstream, the reverse stream (broker item 6) and the three routes.
+    - [X] Spec: AD-REQ1 to AD-REQ5, the per-server upstream steps of § AHR streaming upstream, the reverse stream (broker item 6) and the three routes.
     - [X] Hub: the direct-session registration route with a durable origin record (=direct_sessions=, both dialects), the origin check on the recording routes of a direct session, and the reverse stream serving attach and diff of a direct session.
     - [X] Daemon: per enabled =[servers.*]= entry, a persisted outbox of owed registrations, the session's =events.ahr= uploaded from the server's last acknowledged record over the pool connection (paused while it is down, resumed on reconnect and after a daemon restart), a bounded re-registration on an unknown-session answer, finalize at the end; the reverse stream served from the daemon's own terminal and diff. No =ah login= requirement.
     - [X] Executor =get_session_diff= no longer answers the default workspace's diff for a session it did not launch.
@@ -1681,8 +1681,8 @@
    Operator request R5 (2026-11-05): run the hub on 443 with the
    metacraft-labs development root; nginx in front of it; the dev root may
    sign the hub's =home.arpa= name and its home and NetBird addresses, with
-   the policy's address-range limits kept. The requirements are SHF-AREQ1 to
-   SHF-AREQ3 of specs/Self-Hosted-Fleet.md § 3.3.1, and the design is in the
+   the policy's address-range limits kept. The requirements are SHF-REQ1 to
+   SHF-REQ3 of specs/Self-Hosted-Fleet.md § 3.3.1, and the design is in the
    same section. It also settles OQ-PWL1 input (b) of § 3.9. It follows the
    hub's move to agent-harbor's fleet-hub module (infra#2184, after the fleet
    pin bump infra#2195). Closing 39030 is a separate step that needs the

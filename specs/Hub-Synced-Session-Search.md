@@ -6,12 +6,12 @@ last_updated: 2026-12-08
 
 # Hub-Synced Session Search
 
-Authoritative requirements (operator, 2026-11-17 to 2026-12-08) for searching
+Requirements (operator, 2026-11-17 to 2026-12-08) for searching
 every agent session and chat on the hub from any device. The design of the
 archive and its index is [Fleet-Session-Archive.md](Fleet-Session-Archive.md);
 the plan is [the milestones file](../milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org).
 
-## HSS-AREQ1: Scope is the OSS hub first
+## HSS-REQ1: Scope is the OSS hub first
 
 Operator, 2026-11-17: all sessions from all fleet hosts are indexed and
 searchable on the hub (tenant zero, macbook-2012). Commercial tenants come
@@ -20,7 +20,7 @@ later; their per-tenant database and AgentHarborOS holder stay under FSA12 and
 
 - _Observed by:_ the acceptance runbook of HSS7 on the OSS hub.
 
-## HSS-AREQ2: New sessions are indexed automatically, by default
+## HSS-REQ2: New sessions are indexed automatically, by default
 
 Operator: "I'd like all new sessions to be automatically index (this could be a
 fleet setting, although it should also be the default in agent harbor)."
@@ -31,7 +31,7 @@ fleet setting, although it should also be the default in agent harbor)."
 - _Observed by:_ the HSS5 test that a new session is found by a phrase of its
   prompt within a minute.
 
-## HSS-AREQ3: Chats from other services sync on demand
+## HSS-REQ3: Chats from other services sync on demand
 
 Operator: "I consider these on-demand sync operations. If possible, we can
 recover the HMS store, if not, we'll have to do the re-import again."
@@ -55,14 +55,14 @@ recover the HMS store, if not, we'll have to do the re-import again."
   - _Approved 2026-12-07 by ZK (how to recover the old HMS chat store)._
 - _Observed by:_ the HSS6 idempotence test; the HMS count report.
 
-## HSS-AREQ4: Chats made by Agent Harbor's browser automation are indexed on creation
+## HSS-REQ4: Chats made by Agent Harbor's browser automation are indexed on creation
 
 Operator: "When agent harbor itself uses browser automation to create
 sessions, it indexes them in the hub."
 
 - _Observed by:_ the HSS6 test that such a chat is searchable without any sync.
 
-## HSS-AREQ5: The WebUI search box sits where the storybook puts it and speaks the `?` filter language
+## HSS-REQ5: The WebUI search box sits where the storybook puts it and speaks the `?` filter language
 
 Operator: the search must be in the WebUI "with the same position of the search
 box as the design of the dashboard and task details page from StoryBook", and
@@ -70,12 +70,12 @@ box as the design of the dashboard and task details page from StoryBook", and
 such as `agent:` and `host:`.
 
 - The box is the sidebar filter box of
-  [WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help),
+  [WHOME-REQ9](WebUI-PRD.md#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help),
   on the dashboard and on task details, with its `?` menu, the `?key:` alias
   and the placeholder ending "Type ? for help".
 - _Observed by:_ the HSS4 Playwright test.
 
-## HSS-AREQ6: The CLI serves humans and agents with the same query language
+## HSS-REQ6: The CLI serves humans and agents with the same query language
 
 Operator: "There should be a CLI interfaces designed for both humans and agents
 to find sessions matching various queries (sophisticated operators should be
@@ -85,7 +85,7 @@ available)."
   keys of HSS2, and has stable machine-readable output.
 - _Observed by:_ the HSS2 operator matrix and the HSS3 end-to-end test.
 
-## HSS-AREQ7: The search box searches everything, narrowed by a scope
+## HSS-REQ7: The search box searches everything, narrowed by a scope
 
 Operator direction, 2026-11-30 (relayed by agent-upgrades): "the search box in
 the WebUI's upper right searches EVERYTHING: session titles and handles,
@@ -100,11 +100,11 @@ session contents, issues, milestones, and so on."
   `milestone:` by the daemon's workspace index (HSS8).
 - _Observed by:_ the HSS2 operator matrix and the HSS8 end-to-end test.
 
-## HSS-AREQ8: Typing `?` proposes the search scope and the other operators
+## HSS-REQ8: Typing `?` proposes the search scope and the other operators
 
 Operator direction, 2026-11-30: keep the UX pattern the operator already uses in
 the inbox and the sidebar filter box
-([WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)):
+([WHOME-REQ9](WebUI-PRD.md#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)):
 typing `?` opens a completion that proposes a **search scope** filter and the
 other operators that affect the search (the shared filter language).
 
@@ -112,7 +112,7 @@ other operators that affect the search (the shared filter language).
   the question mark; `?key:` stays an alias of `key:`.
 - _Observed by:_ the HSS4 Playwright test.
 
-## HSS-AREQ9: Global shortcuts focus the search box with a scope entered
+## HSS-REQ9: Global shortcuts focus the search box with a scope entered
 
 Operator direction, 2026-11-30: global shortcuts focus the search box with a
 scope operator already entered, so there is a quick shortcut for, for example,
@@ -128,7 +128,7 @@ searching only session titles.
 
 - The other scopes (`session:`, `content:`, `issue:`, `milestone:`) have no
   dedicated keys; they are reached through the `?` completion
-  ([HSS-AREQ8](#hss-areq8-typing--proposes-the-search-scope-and-the-other-operators)).
+  ([HSS-REQ8](#hss-req8-typing--proposes-the-search-scope-and-the-other-operators)).
 - The keys do not clash with an existing global shortcut. Left alone: Ctrl+N /
   ⌘N (new draft), Ctrl+M / ⌘M (manager message on task details), Ctrl+F and `/`
   (timeline search on task details), Ctrl+G, Ctrl+Shift+O. `/` is not used for
@@ -138,14 +138,14 @@ searching only session titles.
 - _Observed by:_ the HSS4 Playwright test: each combination focuses the box
   with the stated scope; neither fires while typing in another field.
 
-## HSS-AREQ10: The hub joins the history vault as a device
+## HSS-REQ10: The hub joins the history vault as a device
 
 Operator decision, 2026-12-08: the hub joins the history vault as a device. It
 opens sealed `AHH1` bundles of format version 2 with the vault's keys and
 indexes the chats in plaintext, as it indexes coding sessions.
 
 - The hub holds the vault's identity keys, so it can read every chat synced to
-  it. Its stores search plaintext (SDS-AREQ13), so a chat the hub could not
+  it. Its stores search plaintext (SDS-REQ13), so a chat the hub could not
   read could not be searched there.
 - At rest the synced chats are protected only by the hub's disk encryption
   (LUKS2 under HA). On a SQLite hub `history.sqlite` is also page-encrypted,
@@ -158,7 +158,7 @@ indexes the chats in plaintext, as it indexes coding sessions.
   and Encrypted-Chat-History-Database.md, "Moving history between devices"
   and "Who loads the daemon key". A database key needs an escrow outside its
   directory before any at-rest conversion
-  ([SDS-AREQ15](Encrypted-Chat-History-Database.md#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+  ([SDS-REQ15](Encrypted-Chat-History-Database.md#sds-req15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
 - _Approved 2026-12-08 by ZK (does the hub join the history vault as a
   device)._
 - _Observed by:_ the HSS6 tests `chat_sync_idempotence` (the hub opens the
@@ -169,24 +169,24 @@ indexes the chats in plaintext, as it indexes coding sessions.
 ## The search box (HSS4)
 
 ☐ Proposed by the HSS4 implementation (2026-12-03), for the operator's
-review: what HSS-AREQ5 to HSS-AREQ9 leave to the implementation. Implemented
+review: what HSS-REQ5 to HSS-REQ9 leave to the implementation. Implemented
 in `webui/shared/src/components/task-details/SessionSearchBox.tsx` and
 `webui/shared/src/lib/session-search-results.ts`.
 
 ### Where the box is
 
-- The box is the top bar's search box, in the upper right (HSS-AREQ7), on
+- The box is the top bar's search box, in the upper right (HSS-REQ7), on
   every page that has one: the dashboard (the shell's bar, as on every page in
   the app shell), task details, where the storybook draws it
   (`shell-top-bar--search-completions`), the home and Manager conversation
-  pages and the workspace index. It is one component, so the HSS-AREQ9
+  pages and the workspace index. It is one component, so the HSS-REQ9
   shortcuts work on each of these pages. It is the filter box of
-  [WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)
-  in the sense of HSS-AREQ5: the same box component as the sidebars' filter
+  [WHOME-REQ9](WebUI-PRD.md#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)
+  in the sense of HSS-REQ5: the same box component as the sidebars' filter
   boxes, at the bar's 28 px height, with the `?` menu, the `?key:` alias, the
   placeholder ending "Type ? for help" and the one background token
   (`--surface-input`).
-- The equal-top-edges check of RS-AREQ19 is between the two sidebars' filter
+- The equal-top-edges check of RS-REQ19 is between the two sidebars' filter
   boxes. It applies where both exist (task details). The dashboard has no
   right sidebar panel, so it has one sidebar filter box.
 - The box replaced the earlier top bar search (`TopBarSearch`) on each of
@@ -263,7 +263,7 @@ does not change.
   replaces it and has no scope. Ctrl+Shift+K / ⌘+Shift+K replaces the text with
   `title:` and puts the caret after it. Nothing is searched until more is
   typed. Both keys also work with the focus in the box itself. "Another field"
-  (HSS-AREQ9) is an `input`, `textarea`, `select`, an editable element, or the
+  (HSS-REQ9) is an `input`, `textarea`, `select`, an editable element, or the
   terminal. The keys are listed in the settings page's Keyboard Shortcuts
   table and in the status bar's All shortcuts list, from one registry
   (`webui/shared/src/lib/search-shortcuts.ts`).
@@ -283,8 +283,8 @@ does not change.
 
 ✓ Approved 2026-12-03 by Zahary Karadjov, the operator (relayed by
 session-search-mgr): the
-rules this section records for what HSS-AREQ6 to HSS-AREQ8 and the plan left
-open are authoritative requirements, each marked "approved 2026-12-03 by the
+rules this section records for what HSS-REQ6 to HSS-REQ8 and the plan left
+open are requirements, each marked "approved 2026-12-03 by the
 operator". ✓ Approved 2026-12-05 by the operator (relayed by
 session-search-mgr): `-word` is an exclusion, per session ("Exclusion" under
 "Text operators"), replacing the rule left ☐ Proposed on 2026-12-03 that a
@@ -312,17 +312,17 @@ keys, its scopes and its text operators.
 The language as the amendment leaves it, and what session search needs on
 top:
 
-| Area           | In the language today                                                                                                                                                                            | Session search needs                                                                                                                       |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Keys           | History: `kind`, `provider`, `account`, `profile`, `origin`, `model`, `after`, `before`, `has`. Changes filter: `branch`, `agent`, `status`, `repo`, `milestone`, `path` (page-local substrings) | The scope keys of HSS-AREQ7 and `agent`, `host`, `repo`, `branch`, `cwd`, `tool`, `file`, `url`, `pr`, `role`, `source`, `since`           |
-| Scope          | None: every key is a filter                                                                                                                                                                      | A scope key that may stand alone (`title:`) and narrows where the free text matches (HSS-AREQ7)                                            |
-| `has:` values  | `citations`, `attachments`                                                                                                                                                                       | Also whether a session carries a pull request, a file, a tool call or a URL                                                                |
-| Time           | `after:`, `before:` with `Nd`, `Nw`, `Nm`, `Ny`                                                                                                                                                  | `since:`, the same lower bound written the way people say it                                                                               |
-| Free text      | Passed to the store unchanged (`q`); no syntax of its own                                                                                                                                        | The FTS5 store's operators, stated (phrases, `prefix*`), and an error for what the store does not run (regular expressions)                |
-| Errors         | A code and the term's span, in UTF-16 code units, for the WebUI only                                                                                                                             | One error shape for the hub, the CLI and the WebUI that names the operator and its position                                                |
-| Implementation | TypeScript only (`filter-language.ts`); the history REST route takes structured parameters and parses no user syntax                                                                             | A parser in Rust for the hub and the CLI (HSS-AREQ6), and one key catalogue that the `?` menu, the CLI's help and the parser all read from |
-| `?` menu order | The box's keys in canonical order                                                                                                                                                                | Scope keys first (HSS-AREQ8)                                                                                                               |
-| Sigils         | Each box maps `#`, `@`, `!` to its own keys                                                                                                                                                      | A mapping for the session search box                                                                                                       |
+| Area           | In the language today                                                                                                                                                                            | Session search needs                                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Keys           | History: `kind`, `provider`, `account`, `profile`, `origin`, `model`, `after`, `before`, `has`. Changes filter: `branch`, `agent`, `status`, `repo`, `milestone`, `path` (page-local substrings) | The scope keys of HSS-REQ7 and `agent`, `host`, `repo`, `branch`, `cwd`, `tool`, `file`, `url`, `pr`, `role`, `source`, `since`           |
+| Scope          | None: every key is a filter                                                                                                                                                                      | A scope key that may stand alone (`title:`) and narrows where the free text matches (HSS-REQ7)                                            |
+| `has:` values  | `citations`, `attachments`                                                                                                                                                                       | Also whether a session carries a pull request, a file, a tool call or a URL                                                               |
+| Time           | `after:`, `before:` with `Nd`, `Nw`, `Nm`, `Ny`                                                                                                                                                  | `since:`, the same lower bound written the way people say it                                                                              |
+| Free text      | Passed to the store unchanged (`q`); no syntax of its own                                                                                                                                        | The FTS5 store's operators, stated (phrases, `prefix*`), and an error for what the store does not run (regular expressions)               |
+| Errors         | A code and the term's span, in UTF-16 code units, for the WebUI only                                                                                                                             | One error shape for the hub, the CLI and the WebUI that names the operator and its position                                               |
+| Implementation | TypeScript only (`filter-language.ts`); the history REST route takes structured parameters and parses no user syntax                                                                             | A parser in Rust for the hub and the CLI (HSS-REQ6), and one key catalogue that the `?` menu, the CLI's help and the parser all read from |
+| `?` menu order | The box's keys in canonical order                                                                                                                                                                | Scope keys first (HSS-REQ8)                                                                                                               |
+| Sigils         | Each box maps `#`, `@`, `!` to its own keys                                                                                                                                                      | A mapping for the session search box                                                                                                      |
 
 ### Where the session-search language differs from the history filter language
 
@@ -395,13 +395,13 @@ positive term, and a positive URL is text). `is_url_shaped` in `crates/ah-search
 cases.
 
 `?key:value` parses exactly as `key:value`, and `-?key:value` as
-`-key:value` (HSS-AREQ8). The canonical form of a sigil or `?key:` term is
+`-key:value` (HSS-REQ8). The canonical form of a sigil or `?key:` term is
 `key:value`, as in the amendment.
 
 ### The key catalogue
 
 One catalogue lists the keys. It is the order of the `?` menu: the scope keys
-first (HSS-AREQ8), then the filters. Keys already in the shared language keep
+first (HSS-REQ8), then the filters. Keys already in the shared language keep
 the meaning the history search gives them.
 
 | Key         | Sigil | Value                                                   | `-` | Items      | Matches                                                                                                |
@@ -489,7 +489,7 @@ kind **date** above).
 ### Scopes
 
 With no scope key, the free text searches every kind of item: session titles,
-handles and contents, issues and milestones (HSS-AREQ7).
+handles and contents, issues and milestones (HSS-REQ7).
 
 - A scope key alone (`title:`) narrows the search to that scope: the free
   text matches only there. Several scope keys are alternatives: `title:
@@ -508,7 +508,7 @@ issue: flaky` finds sessions whose title matches `flaky` and issues that
 _Approved 2026-12-03 by the operator:_ several scope keys are alternatives,
 and scoped terms of one kind of item combine with AND, as the bullets above
 say. `title:` alone is a complete, valid term, so the shortcut of
-HSS-AREQ9 enters `title:` and the box is valid before anything else is
+HSS-REQ9 enters `title:` and the box is valid before anything else is
 typed. A non-scope key alone (`agent:`) stays a `missing_value` error, as in
 the shared language.
 
@@ -720,7 +720,7 @@ to the build.
 
 ## The CLI (HSS3)
 
-✓ Decided 2026-12-03 by the manager: what HSS-AREQ6 leaves to the
+✓ Decided 2026-12-03 by the manager: what HSS-REQ6 leaves to the
 implementation, written by the HSS3 implementation the same day. Each choice
 is marked "decided 2026-12-03 by the manager"; none records an operator
 choice. Implemented on the client only, in
@@ -843,9 +843,9 @@ The CLI's codes, beside the parser's:
 ## On-demand chat sync and browser-automation chats (HSS6)
 
 _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object); the
-hub's custody is operator decision HSS-AREQ10._
+hub's custody is operator decision HSS-REQ10._
 
-Serves: HSS-AREQ1, HSS-AREQ3, HSS-AREQ4, HSS-AREQ7, HSS-AREQ10. The plan is
+Serves: HSS-REQ1, HSS-REQ3, HSS-REQ4, HSS-REQ7, HSS-REQ10. The plan is
 HSS6 in
 [the milestones file](../milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org).
 Four pieces: the device's `ah chat-history sync`, the hub's ingestion route it
@@ -856,7 +856,7 @@ made are listed under "Decisions" at the end, with who made them.
 ### What the hub can and cannot see
 
 _Approved 2026-12-08 by ZK (does the hub join the history vault as a device);
-HSS-AREQ10._
+HSS-REQ10._
 
 - A chat travels to the hub only as an `AHH1` bundle of format version 2
   ([Encrypted-Chat-History-Database.md → "Moving history between devices"](Encrypted-Chat-History-Database.md#-moving-history-between-devices-ah-chat-history-export--import)):
@@ -865,10 +865,10 @@ HSS-AREQ10._
   body holds nothing else, so a proxy, a TLS terminator or a request log sees
   sealed bytes only. No route takes a chat in the clear.
 - The hub indexes only what it can read. The FTS5 store and the PostgreSQL
-  content store search plaintext (SDS-AREQ13; "The PostgreSQL content store"
+  content store search plaintext (SDS-REQ13; "The PostgreSQL content store"
   in [Encrypted-Chat-History-Database.md → "Tenant-scoped history (FSA12)"](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12)),
   and SDS30 drops the blind index, the only structure that matched text it
-  could not read. So the hub is a device of the same vault (HSS-AREQ10): it
+  could not read. So the hub is a device of the same vault (HSS-REQ10): it
   opens each bundle with the vault's identity keys, as
   `ah chat-history import` does on any device, and it can read every chat
   synced to it.
@@ -887,7 +887,7 @@ HSS-AREQ10._
 
 _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._
 
-Serves: HSS-AREQ3. The command's page is
+Serves: HSS-REQ3. The command's page is
 [CLI/chat-history.md → "ah chat-history sync"](CLI/chat-history.md#ah-chat-history-sync).
 The device pushes: it seals the bundles and posts them to the hub (Decision
 1).
@@ -947,7 +947,7 @@ _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object). The
 `501` on a multi-tenant server and the per-org, per-owner store are accepted
 by fsa-mgr._
 
-Serves: HSS-AREQ1, HSS-AREQ3, HSS-AREQ4, HSS-AREQ10.
+Serves: HSS-REQ1, HSS-REQ3, HSS-REQ4, HSS-REQ10.
 
 ```text
 POST /api/v1/chat-history/import[?dry_run=true]
@@ -1082,7 +1082,7 @@ Body: one AHH1 bundle, format version 2, at most 80 MiB
 
 _Approved 2026-12-08 by session-search-mgr (design)._
 
-Serves: HSS-AREQ3, HSS-AREQ4. It completes Decision 2 for a device that has
+Serves: HSS-REQ3, HSS-REQ4. It completes Decision 2 for a device that has
 no API key for its hub: the enrollment's token with the
 `chat_history_import` scope. It mirrors the issuance of the
 `session_import` scope
@@ -1165,7 +1165,7 @@ vault, and a multi-tenant server does not serve it.
 
 _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._
 
-Serves: HSS-AREQ4.
+Serves: HSS-REQ4.
 
 - **Which paths create a provider chat.** Every chat Agent Harbor creates at
   a chat service goes through one function: `query_chat_service`
@@ -1206,7 +1206,7 @@ Serves: HSS-AREQ4.
   §5.2) opens a temporary chat, which has no provider conversation id and so
   no key to deduplicate by. It is not recorded as a chat and not sent. Inside
   a recorded session the consultation is part of that session's recording,
-  which is indexed (HSS-AREQ2); outside one, the person asked for privacy.
+  which is indexed (HSS-REQ2); outside one, the person asked for privacy.
 - **The account.** The key needs the provider's account id. The automation
   host establishes it for `submitResearchBrief` by the provider's rule of
   [Chat-History-Sync-State.md §4.1.2](Chat-History-Sync-State.md#412-account-ids-per-provider)
@@ -1229,7 +1229,7 @@ Serves: HSS-AREQ4.
   the hub has not acknowledged since its last local write, at most 100,
   oldest write first. So browser chats whose send failed catch up on the next ask, and
   the next `ah chat-history sync` sends whatever is left. Human chats wait
-  for a sync (HSS-AREQ3: on demand).
+  for a sync (HSS-REQ3: on demand).
 - **Bundle entries of origin `agent_ask`.** Such an entry carries
   `ahrSessionId` and never `ahrPath`, a path on the device that recorded it.
   The bundle's entry rules accept it (the import's step 6,
@@ -1242,7 +1242,7 @@ _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object). The
 stored source of a coding session is a schema change of
 Encrypted-Chat-History-Database.md, which SDS30 owns._
 
-Serves: HSS-AREQ7 (the catalogue's `source` key, "The key catalogue").
+Serves: HSS-REQ7 (the catalogue's `source` key, "The key catalogue").
 
 - **Each item's source.** It is derived from what the item already is, never
   from a label a client sends:
@@ -1268,7 +1268,7 @@ Serves: HSS-AREQ7 (the catalogue's `source` key, "The key catalogue").
   [Federated-Session-Search.md §5](Federated-Session-Search.md#5-hit-classification--data-schema):
   `session_id`, `provider`, `account` (the label), `title`, `created_at`,
   `updated_at`, `matched_snippet`, `score`, `tier` (`authored`: a chat's
-  text is all authored, SDS-AREQ17), `phrase`, and `source`. Every hit, of
+  text is all authored, SDS-REQ17), `phrase`, and `source`. Every hit, of
   every kind, carries `source`.
 - **The order of chat hits among coding hits** (Decision 6). The two
   sources' hits are merged by the cross-source rule of
@@ -1395,4 +1395,4 @@ Each is in the body where it applies.
    ("Browser-automation chats are indexed when they are created"). _Decided
    (session-search-mgr, 2026-12-08; fsa-mgr may object)._
 
-The hub's custody of the vault keys is the operator's decision, HSS-AREQ10.
+The hub's custody of the vault keys is the operator's decision, HSS-REQ10.

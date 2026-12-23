@@ -41,7 +41,7 @@ executions.
 
 - Install a global CA root by default. The one exception is the
   name-constrained proxy CA that installation trusts on macOS
-  ([RLP-AREQ2](Remote-LLM-Proxy.md#rlp-areq2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted));
+  ([RLP-REQ2](Remote-LLM-Proxy.md#rlp-req2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted));
   a launch never changes trust settings.
 - Require provider base URL override flags as the production monitoring path.
 - Route all provider-host traffic to a custom backend.
@@ -186,7 +186,7 @@ The production-grade path is transparent capture:
    do not pass through them. Production launches leave it off, since agents
    legitimately reach hosts outside the capture; a hermetic test turns it on so
    that a host the redirect does not cover fails the run instead of being
-   reached ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ1).
+   reached ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-REQ1).
    Node agents redirected by the `NODE_OPTIONS` connect shim
    (`scripts/ah_node_connect_redirect.cjs`) honour the same variable: the
    shim fails such a connect with an `ECONNREFUSED` socket error before
@@ -228,9 +228,9 @@ The production-grade path is transparent capture:
    reaches the upstream: gRPC carries a call's status in the trailers and
    its clients send `te: trailers`
    ([gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md);
-   RLP-AREQ9 in `specs/Remote-LLM-Proxy.md`). Every other `TE` stays
+   RLP-REQ9 in `specs/Remote-LLM-Proxy.md`). Every other `TE` stays
    hop-by-hop. A gRPC request's DATA frames are streamed upstream as they
-   arrive, so a client-streaming or bidirectional call works (RLP-AREQ9,
+   arrive, so a client-streaming or bidirectional call works (RLP-REQ9,
    operator 2026-12-15): a gRPC request is one whose `content-type` is
    `application/grpc`, alone or with a `+<format>` suffix or parameters
    (gRPC-Web is not one). Every check on the request head (the route, the
@@ -698,7 +698,7 @@ Codex and Goose verify with their platform verifier, which ignores
 --inject-codex-ca` / `--inject-goose-ca`, chosen by
 `llm_api_proxy::trust_env::TrustEnvFlags::for_agent`). An `--agent acp`
 launch adds the variables of the agent its `--acp-agent-cmd` names to its
-own ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ4).
+own ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-REQ4).
 
 Trust injection must be scoped to the launched agent process tree. Agent
 Harbor should not install a global root CA as part of normal monitoring setup.
@@ -838,7 +838,7 @@ is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
 bounded per session, and refused for third-party grants.
 
 The per-request `plaintext/` files of the transparent capture
-(`--plaintext-artifacts`, [LRC-AREQ8](#lrc-areq8)) redact credential
+(`--plaintext-artifacts`, [LRC-REQ8](#lrc-req8)) redact credential
 headers, credential-named query parameters of the request line and the
 bodies of recognised credential exchanges, over HTTP/1.1, HTTP/2 and a
 WebSocket upgrade alike. Everything else they record is kept byte for byte,
@@ -1036,7 +1036,7 @@ for that case:
   outside can reach it) and passes the proxy `--notification-sink <path>`.
   One built for the macOS default sandbox binds no socket at all and passes
   only `--notification-sink <path>`, because Seatbelt refuses a sandboxed
-  `bind(2)` ([LRC-AREQ6](#lrc-areq6)). The
+  `bind(2)` ([LRC-REQ6](#lrc-req6)). The
   proxy connects to the sink **before it starts the agent** and sends over
   that connection exactly the stream an accepted client of its own socket
   receives (length-prefixed SSZ `ExpectedEventRequest` frames), drained at
@@ -1099,9 +1099,9 @@ directly to the table's endpoint, as before.
 
 approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
-<a id="lrc-areq6"></a>
+<a id="lrc-req6"></a>
 
-#### LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`
+#### LRC-REQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`
 
 <!-- cspell:ignore MACSB -->
 
@@ -1109,7 +1109,7 @@ approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed ca
 2026-11-11, settling item 3 of "Decision needed (2026-11-08)" in
 `issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
 The wrapper's loopback TCP MITM listener, which this requirement does not
-cover, is admitted by MACSB-AREQ2 of
+cover, is admitted by MACSB-REQ2 of
 [Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)
 (decided 2026-11-12): the launch binds the listener on `127.0.0.1` outside
 the profile and hands it to the wrapper (`raw-tls-mitm-launch --listen-fd`),
@@ -1122,7 +1122,7 @@ A capture wrapper (`llm-api-proxy raw-tls-mitm-launch`) that the macOS
 default sandbox runs delivers its notifications only through the recorder's
 sink: it connects to `AH_NOTIFICATION_SINK_SOCKET` before it starts the agent
 and sends there the stream described above. It binds no notification socket
-of its own, in the sandbox's private temporary directory (MACSB-AREQ1 of
+of its own, in the sandbox's private temporary directory (MACSB-REQ1 of
 [Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)) or
 anywhere else, so the launch hands it no `--notification-socket` to bind. The
 launcher treats the macOS sandbox arm as "inside the local sandbox" for this
@@ -1146,7 +1146,7 @@ in either order (measured on macOS 26 and pinned by `ah-sandbox-macos`'s
 `2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny`,
 closed).
 This requirement covers the notification channel only, not the wrapper's
-loopback TCP listener for the agent's provider traffic (MACSB-AREQ2 does).
+loopback TCP listener for the agent's provider traffic (MACSB-REQ2 does).
 
 As implemented: `ah agent start`'s macOS sandbox arm builds the wrapper with
 `WrapperSandbox::MacosSeatbelt`
@@ -1323,7 +1323,7 @@ The first production integration is in place:
   `--no-monitoring` for the degraded profile.
 - The listener's CA key never leaves the `raw-tls-mitm-launch` process: it
   writes only `ca.pem` to `--out-dir` for the child's trust environment
-  (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
+  (RLP-REQ3). On macOS, when the local proxy's persistent device CA
   exists, `ah` reads its key from the Keychain without a dialog and passes
   `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled
   pipe that carries the key (decision Q108); the listener then signs with it, so
@@ -1455,7 +1455,7 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`) and
   `ca.json` (`{sha256, not_after, rotated_at, name_constraints}`). They are
   generated on the first start and reused afterwards. The CA private key is
-  kept in the OS secret store (RLP-AREQ3,
+  kept in the OS secret store (RLP-REQ3,
   [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)):
   the login Keychain on macOS, with an access list of `llm-api-proxy` and
   `ah`; the Secret Service on Linux; under service `agent-harbor.llm-proxy-ca`
@@ -1483,7 +1483,7 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   holds `device-token-answers.json`, the last good answers of decision Q117
   ([§ Hub outages](#device-token-hub-outages)), and, while the hub does not
   take the proxy's usage posts, `usage-backlog.json`, the usage records it
-  has not delivered yet ([LRC-AREQ1](#lrc-areq1), "Remote proxy"); no other
+  has not delivered yet ([LRC-REQ1](#lrc-req1), "Remote proxy"); no other
   file is needed.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
@@ -1704,12 +1704,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - A session has **no maximum age** by default (operator decision
     2026-11-14): a busy session never expires for being old. The idle TTL,
     the per-device cap below, and a relay that opens a new session itself
-    when its session closes ([LRC-AREQ5](#lrc-areq5)) together bound the
+    when its session closes ([LRC-REQ5](#lrc-req5)) together bound the
     table, so an age limit protects nothing and only ends sessions that are
     working. `--capture-session-max-age` sets one when an operator wants it
     ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2 rule 1). The evidence:
     on 2026-11-14 a seven-day age limit closed the session of an agent on
-    arch, launched with a relay that predates LRC-AREQ5, exactly seven days
+    arch, launched with a relay that predates LRC-REQ5, exactly seven days
     after launch, and the agent failed every request with `ERR_PROXY_TUNNEL`
     until it was relaunched.
   - A device holds at most `--capture-sessions-per-device` sessions (default
@@ -1722,7 +1722,7 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     `403` `remote_proxy_capture_session_expired` (`502` with that code when
     it arrives inside an already open tunnel). Nothing is sent upstream. The
     device opens a new session: a running relay does so itself and retries
-    the refused tunnel ([LRC-AREQ5](#lrc-areq5)). Any other device still gets
+    the refused tunnel ([LRC-REQ5](#lrc-req5)). Any other device still gets
     `remote_proxy_capture_session_rejected`.
   - After a restart, a reloaded session's last use is the later of its
     creation and the last write to its `requests.jsonl`.
@@ -1904,10 +1904,10 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       release and its real-binary test, never admitted by its namespace.
     - Antigravity Remote Control's remote-instance methods
       (`:listInstances`, `:connectInstance`, `:proxyCommand`) are allowed
-      (RLP-AREQ9, `specs/Remote-LLM-Proxy.md`): they drive the user's own
+      (RLP-REQ9, `specs/Remote-LLM-Proxy.md`): they drive the user's own
       instances and mint no credential.
   - `aicode.googleapis.com` (agy's cloud Remote Agents, `agy --remote-agent`;
-    RLP-AREQ9). gRPC over HTTP/2, so every call is a `POST` of
+    RLP-REQ9). gRPC over HTTP/2, so every call is a `POST` of
     `/<package>.<Service>/<Method>`; the services are those whose descriptors
     agy 1.5.18 embeds, all in `google.gca.aicode.v1main`:
     - Allowed: `JetskiRemoteAgentProxyService/*` (163 methods: projects,
@@ -2094,7 +2094,7 @@ logins ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-
 ### Remote-mode launch (device relay)
 
 > ☐ **To be replaced.** [Unified-Capture-Path.md](Unified-Capture-Path.md)
-> (UCP-AREQ1, UCP-AREQ2) replaces the device relay with the local capture
+> (UCP-REQ1, UCP-REQ2) replaces the device relay with the local capture
 > listener, which takes the remote proxy as its upstream: no `HTTPS_PROXY`,
 > and full request capture on the device. This section describes what runs
 > today.
@@ -2193,7 +2193,7 @@ provider traffic goes.
    ([Credentials-Management.md](Credentials-Management.md) § Remote proxy
    accounts).
 7. When the agent's measured switching strategy writes its native login
-   (ACS-AREQ1; a Goose on a held ChatGPT login), the relay also runs the
+   (ACS-REQ1; a Goose on a held ChatGPT login), the relay also runs the
    session's **credential shim** (`--remote-proxy-credential-shim-*`, its
    key on the credential pipe): as the agent starts it opens its own
    link to the proxy (`POST /.well-known/agent-harbor/credential-shim`,
@@ -2251,7 +2251,7 @@ capture.
 **Refused launches.** Remote mode refuses, with a diagnostic and no fallback
 to direct access: `agy` on macOS (its Go frontend ignores `SSL_CERT_FILE` there
 and would need the CA in the login keychain, which a launch never modifies;
-☐ served once installation trusts the CA, RLP-AREQ2);
+☐ served once installation trusts the CA, RLP-REQ2);
 an ACP client whose bridged command names no agent remote mode serves (an
 ACP client bridged to Claude Code, Codex, OpenCode or grok is served as that
 agent, decision Q96,
@@ -2259,7 +2259,7 @@ agent, decision Q96,
 and the browser-automation agents (no local agent process the relay could
 attribute); devcontainer and VM executors (the guest starts the
 agent outside this device's relay) other than a host-network devcontainer
-and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
+and a local QEMU VM, which a guest relay on the host serves (RLP-REQ5,
 [Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); on a native Windows device, `agy` (it trusts only the Windows certificate store) and a default-sandboxed launch without `--allow-network` (Q97); hosts that are neither Unix nor Windows (no credential pipe); and a launch whose
 configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
@@ -2271,9 +2271,9 @@ remote mode is ruled out and the launch proceeds as before.
 `session_metadata.llm_proxy`, so the remote proxy's per-session capture log
 can be correlated with the AHR recording.
 
-<a id="lrc-areq5"></a>
+<a id="lrc-req5"></a>
 
-#### LRC-AREQ5: A relay whose capture session was closed opens a new one and retries
+#### LRC-REQ5: A relay whose capture session was closed opens a new one and retries
 
 (Requested by the fleet's main-manager on 2026-11-07 after the incident
 below; approved by the operator on 2026-11-14, together with removing the
@@ -2343,7 +2343,7 @@ it answers the agent. The agent sees an opened tunnel, not
   (Q28). A device running more relays than `--capture-sessions-per-device`
   allows (64 by default) makes each re-registration evict the least
   recently used session of another relay, which re-registers on its next
-  `CONNECT`; before LRC-AREQ5 that relay stopped working instead.
+  `CONNECT`; before LRC-REQ5 that relay stopped working instead.
 - **Recorded.** Each request is one line of `relay-tunnels.jsonl`, written
   even past the file's 4 MiB soft limit as a refusal is:
   `{"time", "method": "POST", "target": <the proxy's host:port>, "sent":
@@ -2609,9 +2609,9 @@ daemon.
 
 ### Requirements
 
-<a id="lrc-areq1"></a>
+<a id="lrc-req1"></a>
 
-#### LRC-AREQ1: Every request yields one usage record, live, in every proxy mode
+#### LRC-REQ1: Every request yields one usage record, live, in every proxy mode
 
 Each LLM request a session makes yields exactly one usage record carrying the
 provider's usage (every `UsageBreakdown` category), the model, the provider
@@ -2667,12 +2667,12 @@ compaction delivers each record once, live.
   field travels as JSON only: the shipped SSZ layout of `llm_usage` has no such
   key, so a reader of the SSZ union, and the local capture's recorder, which
   builds its records from the notification socket's `LlmApiCall` (that layout has
-  no window either), get it absent (`issues/2026-11-13-the-local-capture-cannot-read-the-effective-context-window-so-its-views-measure-against-the-price-table.org`). A reader measures occupancy (LRC-AREQ3)
+  no window either), get it absent (`issues/2026-11-13-the-local-capture-cannot-read-the-effective-context-window-so-its-views-measure-against-the-price-table.org`). A reader measures occupancy (LRC-REQ3)
   against the field when present and against the price table, then 200K, when
   absent (an older record, the transcript's). `model` is unchanged and still prices the request. The
   variant is not yet in a deployed fleet release (M2 awaits its deploy), so
   the field joins it without a compatibility step; once a release carries the
-  variant, a further field needs the fleet-compatibility handling of LU-AREQ7.
+  variant, a further field needs the fleet-compatibility handling of LU-REQ7.
 - **The request id** is the response's `request-id` header (Anthropic; Claude Code
   records the same value as `requestId`), else `x-request-id` / `openai-request-id`,
   else the response message's own id.
@@ -2790,7 +2790,7 @@ compaction delivers each record once, live.
     so without the stored binding a restarted hub refused the stream of every
     idle session until its agent's next request. A binding still lasts its
     day after the device token or user it came from is revoked, across a
-    restart as in memory. Without [LRC-AREQ7](#lrc-areq7)'s
+    restart as in memory. Without [LRC-REQ7](#lrc-req7)'s
     `llm-proxy.persist-usage` (off by default), only the bindings are stored: a
     restart still loses the records the hub held, which the device's
     recording keeps. With it on, the hub also commits each usage record as a
@@ -2818,7 +2818,7 @@ compaction delivers each record once, live.
   again. A loss before the hub can see it gets the same marker: the proxy
   numbers each capture session's records (`seq`, **Record numbers** below), so
   a record dropped by the queue or the backlog, or held by a hub that restarted
-  without [LRC-AREQ7](#lrc-areq7)'s persistence, leaves a hole the reader sees as
+  without [LRC-REQ7](#lrc-req7)'s persistence, leaves a hole the reader sees as
   a missing `seq`, and the reader marks its figures partial from that record on. A
   recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
@@ -3033,12 +3033,12 @@ compaction delivers each record once, live.
 - **A cut stream** (`ah_llm_cost::live_usage::stream_usage`): an Anthropic stream
   with a `message_start` and no `message_delta` usage keeps `message_start`'s counts
   and takes as output the larger of its output count and ⌈characters / 4⌉ of the
-  text, thinking and tool input it streamed (the tokenizers of LRC-AREQ4 count
+  text, thinking and tool input it streamed (the tokenizers of LRC-REQ4 count
   the prompt on demand and are not used here); it is marked `estimated`.
 
-<a id="lrc-areq7"></a>
+<a id="lrc-req7"></a>
 
-#### LRC-AREQ7: The hub can keep the proxy's usage records in its database, off by default `[status:approved]`
+#### LRC-REQ7: The hub can keep the proxy's usage records in its database, off by default `[status:approved]`
 
 Operator decision of 2026-12-01: "persistence should be optional and disabled
 by default". It settles the open question of
@@ -3049,7 +3049,7 @@ by default". It settles the open question of
 ([Configuration.md § `[llm-proxy]` Section (server)](Configuration.md#llm-proxy-section-server)),
 a usage record the hub has answered for is never lost: neither a hub
 restart nor a session that no recorder reads loses it. With the setting off,
-which is the default, nothing changes from [LRC-AREQ1](#lrc-areq1): a
+which is the default, nothing changes from [LRC-REQ1](#lrc-req1): a
 restart loses the records no reader has taken, and the reader sees the loss as
 a `seq` gap and marks its figures partial.
 
@@ -3087,14 +3087,14 @@ With the setting on:
   to isolate the record and keep the others, and logs the code and message.
 - **Notices are not rows.** A capture session's opening notice (an item
   without `record`) makes or refreshes the session's binding, which the hub
-  already stores (LRC-AREQ1, "A binding outlasts a hub restart"); it is not
+  already stores (LRC-REQ1, "A binding outlasts a hub restart"); it is not
   written as a usage row.
 - **A retention bound.** A row is deleted `llm-proxy.usage-retention-days`
   days after it was written (default 30), by a sweep the hub runs at start
   and hourly. A session deleted through the API
   (`DELETE /api/v1/sessions/{id}`) takes its rows with it at once; the rows
   of a session that ends any other way, or that the hub holds no row for,
-  go with the sweep. The in-memory bounds of LRC-AREQ1 still bound the live
+  go with the sweep. The in-memory bounds of LRC-REQ1 still bound the live
   channel; they no longer drop what is stored.
 - **Readers resume from the rows.** After a restart the hub serves a session's
   stored rows on `GET /api/v1/sessions/{id}/events`, ordered by capture
@@ -3104,11 +3104,11 @@ With the setting on:
   nothing twice. A record the proxy never delivered is still a `seq` gap.
 
 The proxy side does not change in either mode: it posts, re-posts and numbers
-records as LRC-AREQ1 says. With the setting off, the `seq` gap is the only
+records as LRC-REQ1 says. With the setting off, the `seq` gap is the only
 trace of a record the hub lost.
 
 A highly available hub needs the setting on. Its replicas hold no state outside
-the database (FHA-AREQ3 of
+the database (FHA-REQ3 of
 [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md), "The
 hub holds no state outside its database"), and FHA-M10's cross-replica fan-out
 of usage records defers to this requirement, so an HA deployment turns
@@ -3125,9 +3125,9 @@ restarts the hub between the post and the read, and reads every record back
 on the session's event stream; the same test with the setting off reads a
 `seq` gap marker instead.
 
-<a id="lrc-areq8"></a>
+<a id="lrc-req8"></a>
 
-#### LRC-AREQ8: A session's local capture directory is on disk and bounded `[status:approved]`
+#### LRC-REQ8: A session's local capture directory is on disk and bounded `[status:approved]`
 
 Proposed 2026-12-09 (milestone M2h of the status-row plan) from
 `issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org`;
@@ -3145,7 +3145,7 @@ conversation so far, so each copy grows with the square of the
 conversation: on 2026-12-09 arch held 17 GB of them in its RAM-backed `/tmp`
 for 36 sessions, one directory 4.1 GB (2.1 GB in each copy, 15,728 requests
 of up to 2.1 MB), and on 2026-12-10 the per-user `/tmp` quota was exhausted
-twice, so writes failed with `EDQUOT` and sessions got `502`s. LRC-AREQ7 does
+twice, so writes failed with `EDQUOT` and sessions got `502`s. LRC-REQ7 does
 not cover it: it governs the hub's database, not this directory.
 
 What reads the bodies:
@@ -3164,7 +3164,7 @@ What reads the bodies:
   [Shared-Agent-Configuration](Shared-Agent-Configuration/README.md)), which
   launches each agent recorded, with fixtures asked for, and checks the
   requests it sent.
-- The context breakdown (LRC-AREQ4) keeps the last `main` body in memory and
+- The context breakdown (LRC-REQ4) keeps the last `main` body in memory and
   reads neither.
 
 The requirement:
@@ -3247,9 +3247,9 @@ keeps its newest bodies within the cap and logs the evicted ones; a closed
 session's directory older than the retention period is gone after the next
 launch.
 
-<a id="lrc-areq2"></a>
+<a id="lrc-req2"></a>
 
-#### LRC-AREQ2: The session cost counts every request once, across resets
+#### LRC-REQ2: The session cost counts every request once, across resets
 
 (Operator, 2026-11-04.) A session's cost is the sum over its usage records of
 each request's API-equivalent cost and of its plan cost
@@ -3281,7 +3281,7 @@ rate history is kept in 1-minute buckets over the session's life, for the
 
 **As implemented (M5 of the status-row campaign, 2026-11-10).**
 `ah_llm_cost::session_cost` builds the ledger from the session's
-`UsageLedger` (each provider request once, LRC-AREQ1):
+`UsageLedger` (each provider request once, LRC-REQ1):
 
 - **API-equivalent cost** of a request: the provider's own dollars when its
   usage reports them (OpenRouter's `usage.cost`), verbatim; otherwise the
@@ -3315,7 +3315,7 @@ rate history is kept in 1-minute buckets over the session's life, for the
   so a `/clear`, a crash, a restart or a `--resume` inside the session,
   a replayed feed and a retried request change nothing. One correction can
   lower it: a record that replaces an estimated one (a cut stream's,
-  LRC-AREQ1) by the exact one.
+  LRC-REQ1) by the exact one.
 - **Lineage total**: the chain is found by the agent's own session id.
   Claude Code keeps its session id on `--resume <id>` and `--continue`
   (a new one only with `--fork-session`) and reports it, with its running
@@ -3424,9 +3424,9 @@ rate history is kept in 1-minute buckets over the session's life, for the
   the context breakdown and this ledger once per frame that reads them after
   a change, never once per record.
 
-<a id="lrc-areq3"></a>
+<a id="lrc-req3"></a>
 
-#### LRC-AREQ3: Context occupancy is the last main request
+#### LRC-REQ3: Context occupancy is the last main request
 
 (Operator, 2026-11-04.) A session's context occupancy is its last `main`
 request's `input + cache_read + cache_write + output` tokens over the context
@@ -3451,7 +3451,7 @@ request differ shows the last request.
   every Anthropic row from the provider's "Context window sizes by model",
   retrieved 2026-11-09), the price table being the model catalog the code
   has; a model id ending in `[1m]` has 1M; any other model 200K. The
-  record's own `contextWindowTokens` (LRC-AREQ1, "The effective context
+  record's own `contextWindowTokens` (LRC-REQ1, "The effective context
   window") comes first when present, so a request that asked for the 1M
   window by a beta header on a 200K model is measured against 1M; the
   table is the fallback for a record without it
@@ -3459,9 +3459,9 @@ request differ shows the last request.
 - **Compactions** are listed with the occupancy of the main request that
   completed last before each and first after it.
 
-<a id="lrc-areq4"></a>
+<a id="lrc-req4"></a>
 
-#### LRC-AREQ4: The context breakdown is computed on demand where the plaintext is
+#### LRC-REQ4: The context breakdown is computed on demand where the plaintext is
 
 (Operator, 2026-11-05; approved by the operator on 2026-11-11.) The operator
 decided that the breakdown is **not an event**, that its primary content is
@@ -3479,7 +3479,7 @@ requested, computed and answered per ask, never per request, and it is never
 carried on the session's event streams or written to a recording.
 
 **Which request.** The last `main` request that completed with provider-reported
-usage, the request whose figure `N% ctx` shows (LRC-AREQ3). Its usage record
+usage, the request whose figure `N% ctx` shows (LRC-REQ3). Its usage record
 is the one the viewer already holds, so the answer names it by `requestId` and
 the viewer can check that it describes the figure it shows. A `main` request
 still in flight is not the subject; the holder keeps its body aside until its
@@ -3505,7 +3505,7 @@ usage completes.
 - **Files still in context, with line ranges.** The primary content. Each file
   whose content is still present in the request, with the line ranges present
   (`src/foo.rs 1-200, 410-460`) and the tokens that content takes, as defined
-  under [File attribution](#lrc-areq4-files) below.
+  under [File attribution](#lrc-req4-files) below.
 - **Other contributors.** The largest tool results and attachments, each named
   by its tool (or media type) and its turn number and never by its content,
   at most 10; and the tokens of the tool results that no extractor attributes
@@ -3525,7 +3525,7 @@ usage completes.
   records whose role is `compaction` (the occupancy before and after each,
   `ah_llm_cost::compactions`), as it already does.
 
-<a id="lrc-areq4-files"></a>
+<a id="lrc-req4-files"></a>
 
 **File attribution.** A per-agent extractor reads only what the latest
 `main` request still contains, so content the agent dropped by compaction,
@@ -3657,7 +3657,7 @@ leaves the component.
 `GET /api/v1/sessions/{id}/context-breakdown`. The hub (for a session served by
 a remote proxy) or the local daemon (for a local-MITM session) forwards the
 viewer's request to the place that holds the body, under the same owner rules
-as the session's usage records (LRC-AREQ1): a session the hub has a row for
+as the session's usage records (LRC-REQ1): a session the hub has a row for
 answers its launcher on record, and a session with no row the owner its
 records are bound to; anyone else gets `404`, as for the records. The proxy
 holds no inbound channel from the hub: it long-polls the hub for pending
@@ -3722,9 +3722,9 @@ refused; no body, summary or path is in the recording or the hub's store.
 | Provider `usage` per response, read by the proxy holding the plaintext             | Anthropic: uncached input, cache reads, 5-minute and 1-hour cache writes, output, server tool use, `service_tier`, `inference_geo`, `speed`. OpenAI: input, cached input, reasoning, output | **Ground truth** for tokens and billing. What was cached never has to be inferred: the response states what was read from and written to the cache. ChatGPT-plan traffic reports 0 cache writes; OpenAI bills no write premium, so cost is unaffected ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)) |
 | Provider-reported dollars                                                          | OpenRouter `usage.cost`; Codex's server-side thread estimates                                                                                                                               | Used verbatim as the API-equivalent cost where present. Anthropic and OpenAI return no dollar amount                                                                                                                                                                                                         |
 | Price table × usage                                                                | API-equivalent cost                                                                                                                                                                         | Exact for API-key accounts, given the multipliers below                                                                                                                                                                                                                                                      |
-| The agent's own counters (Claude Code `total_cost_usd`, Codex `total_token_usage`) | client-side totals                                                                                                                                                                          | A cross-check only (LRC-AREQ2)                                                                                                                                                                                                                                                                               |
-| Tokenizer counts (offline: tiktoken, legacy Claude BPE, the scaled estimate)       | sizes of prompt parts and files                                                                                                                                                             | Never billed; scaled to the provider's total (LRC-AREQ4); a cut stream's output is estimated from characters (LRC-AREQ1)                                                                                                                                                                                     |
-| Agent transcripts                                                                  | provider usage per `requestId`                                                                                                                                                              | Trusted counts, incomplete; the fallback of LRC-AREQ1                                                                                                                                                                                                                                                        |
+| The agent's own counters (Claude Code `total_cost_usd`, Codex `total_token_usage`) | client-side totals                                                                                                                                                                          | A cross-check only (LRC-REQ2)                                                                                                                                                                                                                                                                                |
+| Tokenizer counts (offline: tiktoken, legacy Claude BPE, the scaled estimate)       | sizes of prompt parts and files                                                                                                                                                             | Never billed; scaled to the provider's total (LRC-REQ4); a cut stream's output is estimated from characters (LRC-REQ1)                                                                                                                                                                                       |
+| Agent transcripts                                                                  | provider usage per `requestId`                                                                                                                                                              | Trusted counts, incomplete; the fallback of LRC-REQ1                                                                                                                                                                                                                                                         |
 | Window headers (`anthropic-ratelimit-unified-*`, `x-codex-*`)                      | per-account `used_percent`                                                                                                                                                                  | Ground truth for limits, per account, not per session ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                                                                                                                                                           |
 
 ### Pricing parity

@@ -20,10 +20,10 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 * Introduction
 :PROPERTIES:
 :initiative_goals: One searchable archive on the hub. New sessions index automatically by default. ChatGPT-style chats are synced on demand. The WebUI and the CLI search the same index with the same query language.
-:related_specs: Fleet-Session-Archive.md, Federated-Session-Search.md, CLI/search.md, Encrypted-Chat-History-Database.md, Design-System/WebUI/dashboard.md, Design-System/WebUI/task-details.md, WebUI-PRD.md (WHOME-AREQ9)
+:related_specs: Fleet-Session-Archive.md, Federated-Session-Search.md, CLI/search.md, Encrypted-Chat-History-Database.md, Design-System/WebUI/dashboard.md, Design-System/WebUI/task-details.md, WebUI-PRD.md (WHOME-REQ9)
 :END:
 
-The governing requirements are HSS-AREQ1 to HSS-AREQ9 in
+The governing requirements are HSS-REQ1 to HSS-REQ9 in
 [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]; the
 decisions below are recorded there.
 
@@ -59,7 +59,7 @@ to SDS30, and merge =origin/agents= before starting backend work.
    on the hub when created, with no separate sync step.
 5. The WebUI search box sits where the storybook designs of the dashboard and
    task-details pages put it, and uses the =?= completion practice of
-   WHOME-AREQ9 (operator 2026-11-18/19).
+   WHOME-REQ9 (operator 2026-11-18/19).
 
 * Milestones
 
@@ -277,7 +277,7 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 *** Deliverables
 - [X] Read the amendment's current key set and sigil meanings; list the gaps
   for session search.
-- [X] Add the scope keys of HSS-AREQ7: =title:=, =session:=, =content:=,
+- [X] Add the scope keys of HSS-REQ7: =title:=, =session:=, =content:=,
   =issue:=, =milestone:=; a query with no scope searches every kind.
 - [X] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
   =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
@@ -474,13 +474,13 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 :depends_on: HSS2
 :complexity: large
 :END:
-Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
+Implements WHOME-REQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [X] Search box on the dashboard and on task details at the position drawn
   in the storybook (the sidebar filter box).
 - [X] The box is the upper-right search box and searches everything
-  (HSS-AREQ7); typing =?= proposes the scope keys first (HSS-AREQ8).
-- [X] Global shortcuts (HSS-AREQ9): Ctrl/Cmd+K focuses the box with no
+  (HSS-REQ7); typing =?= proposes the scope keys first (HSS-REQ8).
+- [X] Global shortcuts (HSS-REQ9): Ctrl/Cmd+K focuses the box with no
   scope, Ctrl/Cmd+Shift+K with =title:= entered; the other scopes only
   through the =?= completion. Listed in the Keyboard Shortcuts settings table.
 - [X] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
@@ -490,7 +490,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   known to the hub).
 - [X] Placeholder ends with "Type ? for help"; the box shares the one
   background token of the other filter boxes and has the same vertical
-  position as the right sidebar's (RS-AREQ19).
+  position as the right sidebar's (RS-REQ19).
 - [X] Results: hit list with excerpts, source and host badges, a link to the
   session and its recording.
 - [X] Storybook stories: empty, ? menu open, value completion, loading,
@@ -500,7 +500,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]
   new section "The search box (HSS4)", marked Proposed: where the box is (the
   top bar's search box, upper right, on every page that has one; the
-  RS-AREQ19 alignment is between the two sidebars' filter boxes, which only
+  RS-REQ19 alignment is between the two sidebars' filter boxes, which only
   task details has), the kinds-of-item model (a source per catalogue =items=
   value; a page's own kind answers free text alone), what the box sends, the
   hits, the keys and the value sources.
@@ -516,7 +516,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   /api/v1/search/sessions?q=<valid terms, canonical>&limit=20=; a newer query
   aborts the older request and drops its late answer, and a query whose
   canonical form was the last one sent is not sent again.
-- The shortcuts are global (HSS-AREQ9), so the box replaced the old
+- The shortcuts are global (HSS-REQ9), so the box replaced the old
   =TopBarSearch= on every page with the upper-right search: the shell bar
   (=Navbar=/=AppShell=: the dashboard and every shell page), the home and
   Manager conversation pages, the workspace index, and task details. On the
@@ -626,7 +626,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 - [ ] Investigate the old HMS chat store (key-storage failure through Secret
   Service): recover it, or record why it cannot be and re-import instead.
   Operator decisions 2026-12-07: specs/Hub-Synced-Session-Search.md
-  HSS-AREQ3. Findings (2026-12-07), all read only:
+  HSS-REQ3. Findings (2026-12-07), all read only:
   - high-mem-server's own =daemon.sqlite= holds no chat rows. There is no
     =history.sqlite= and no chat backup. The Secret Service keyring cannot
     prompt, and there is no key file.
@@ -647,8 +647,8 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
     §3 step 11). That is HBR8's outstanding operator step in
     milestones/2026-10-18-History-Backfill-Robustness.milestones.org.
 - Governing spec sections (approved 2026-12-08 by session-search-mgr,
-  fsa-mgr may object; operator decisions HSS-AREQ10 and §10 question 13 of
-  Chat-History-Sync-State.md): specs/Hub-Synced-Session-Search.md HSS-AREQ10
+  fsa-mgr may object; operator decisions HSS-REQ10 and §10 question 13 of
+  Chat-History-Sync-State.md): specs/Hub-Synced-Session-Search.md HSS-REQ10
   and "On-demand chat sync and browser-automation chats (HSS6)": sync in
   "=ah chat-history sync=" (and specs/CLI/chat-history.md "ah chat-history
   sync"), the route in "The ingestion route"
@@ -691,7 +691,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   description: A batch that fails leaves the earlier ones acknowledged, and the next run sends only the rest.
   status: pending
 - test_name: chat_import_route_refuses_another_vaults_bundle
-  description: Another vault's bundle is refused =wrong-recipient= or =unknown-source= without unlocking the vault, and a bundle of the hub's vault while it is locked is refused =vault-locked=; nothing is written (HSS-AREQ10).
+  description: Another vault's bundle is refused =wrong-recipient= or =unknown-source= without unlocking the vault, and a bundle of the hub's vault while it is locked is refused =vault-locked=; nothing is written (HSS-REQ10).
   status: pending
 - test_name: chat_import_route_refuses_a_session_capability_token
   description: A session capability token is refused 403 and nothing is written; the API key and a token with the =chat_history_import= scope are admitted.
@@ -744,7 +744,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 :complexity: medium
 :END:
 *** Deliverables
-- [ ] The =issue:= and =milestone:= scopes (HSS-AREQ7) are served from the
+- [ ] The =issue:= and =milestone:= scopes (HSS-REQ7) are served from the
   daemon's workspace index: its in-memory issue index and the milestone
   files it already reads (Agentic-Issue-Tracking.md).
 - [ ] The search box merges their hits with the session hits when no scope is

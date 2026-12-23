@@ -69,7 +69,7 @@ strongest guardrails in the system:
 - **Direction is versioned, not conversational.** Campaign goals,
   target channels, voice, do-not-say lists, and the main thesis live
   in the product's spec repo (below), reviewed and changed like
-  authoritative requirements — not set by a chat message. An agent
+  requirements — not set by a chat message. An agent
   reads them; it does not invent them.
 - **`spend.approve` gates paid actions** (ads, sponsorships, paid
   listings) under the bootstrap cash-gate discipline from

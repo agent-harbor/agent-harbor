@@ -3,7 +3,7 @@
 This guide covers how Agent Harbor's Linux packages are named and built, what changed, and how to
 move a host from an earlier package. The authoritative text is
 [Packaging § Linux Packaging](../specs/Packaging.md#linux-packaging) and
-[PKG-AREQ10](../specs/Packaging.md#pkg-areq10-agent-harbor-is-one-package-and-a-name-and-version-identify-one-file-statusapproved).
+[PKG-REQ10](../specs/Packaging.md#pkg-req10-agent-harbor-is-one-package-and-a-name-and-version-identify-one-file-statusapproved).
 
 ## Summary
 
@@ -118,7 +118,7 @@ brew install --cask agent-harbor/tap/agent-harbor
 
 `agent-harbor-fs-nix` (`.deb` and `.rpm`, about 23 MB) is the only package the release still builds
 with the Nix bundler. It is a self-contained AgentHarborFS for hosts without `fuse3`, published as a
-release asset and never in a repository (PKG-AREQ1). The full-suite bundle is no longer built
+release asset and never in a repository (PKG-REQ1). The full-suite bundle is no longer built
 (2026-11-18).
 
 ## Sizes

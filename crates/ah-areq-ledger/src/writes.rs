@@ -160,12 +160,16 @@ fn target_tree<'a>(repo: &'a RepoInput, branch: Option<&str>) -> Result<&'a RefT
     }
 }
 
+fn same_req_id(a: &str, b: &str) -> bool {
+    a == b || (split_areq_id(a).is_some() && split_areq_id(a) == split_areq_id(b))
+}
+
 fn locate<'a>(input: &'a LedgerInput, key: &str) -> Result<Located<'a>, OpError> {
     let (repo_name, id, branch) = parse_key(key)?;
     let repo = find_repo(input, repo_name)?;
     // The newest write on the card that has not landed yet, if any.
     let pending = writes_on(&repo.edits, id).into_iter().next().and_then(|edit| {
-        let (path, card) = edit.tree.cards.iter().find(|(_, c)| c.id == id)?;
+        let (path, card) = edit.tree.cards.iter().find(|(_, c)| same_req_id(&c.id, id))?;
         Some((edit, path.clone(), card.clone()))
     });
     let tree = target_tree(repo, branch).ok();
@@ -173,7 +177,7 @@ fn locate<'a>(input: &'a LedgerInput, key: &str) -> Result<Located<'a>, OpError>
         t.tree
             .cards
             .iter()
-            .find(|(_, c)| c.id == id)
+            .find(|(_, c)| same_req_id(&c.id, id))
             .map(|(p, c)| (t, p.clone(), c.clone()))
     });
     match (pending, on_tree) {
@@ -356,7 +360,7 @@ pub fn decide(
     let branch = free_branch(located.repo, kind, &id);
     let title = crate::card::parse_cards(&edited)
         .into_iter()
-        .find(|c| c.id == id)
+        .find(|c| same_req_id(&c.id, &id))
         .map_or_else(|| card.title.clone(), |c| c.title);
     let commit = commit_on_new_branch(
         repo_path,
@@ -465,7 +469,7 @@ pub fn propose(
     let spec = file_at(&repo.roles.path, &tree.commit, &proposal.spec)
         .ok_or_else(|| OpError::NotFound(format!("{} on {}", proposal.spec, tree.branch)))?;
     let namespace = match &proposal.namespace {
-        Some(ns) if split_areq_id(&format!("{ns}-AREQ1")).is_some() => ns.clone(),
+        Some(ns) if split_areq_id(&format!("{ns}-REQ1")).is_some() => ns.clone(),
         Some(ns) => return Err(OpError::Invalid(format!("bad namespace `{ns}`"))),
         None => namespace_of(&spec).ok_or_else(|| {
             OpError::Invalid(format!(
@@ -474,7 +478,7 @@ pub fn propose(
             ))
         })?,
     };
-    let id = format!("{namespace}-AREQ{}", next_number(input, &namespace));
+    let id = format!("{namespace}-REQ{}", next_number(input, &namespace));
     let origin = match &proposal.conversation {
         Some(conversation) => format!("operator, {}, conversation {conversation}", day(now)),
         None => format!("operator, {}", day(now)),

@@ -34,10 +34,10 @@ and refinement are different problems and get different loop modes.
   "independently reviewed and found sound" (refinement).
 - Make refinement a **first-class, resumable, checkpointed campaign** — like
   `ah implement` — with an honest convergence ledger, not a one-shot pass.
-- **Refinement revises design, never the authoritative requirements.** A
-  finding that would change an authoritative requirement goes to the developer
+- **Refinement revises design, never the requirements.** A
+  finding that would change a requirement goes to the developer
   as a `requirements.change` decision (see
-  [Findings against authoritative requirements](#findings-against-authoritative-requirements)).
+  [Findings against requirements](#findings-against-requirements)).
 - **Keep specifications compressed, never turning specs into prose code.**
   Express contracts in minimal tokens by referencing established protocols,
   domain terminology, and standard patterns
@@ -355,7 +355,7 @@ mechanisms encode this:
 1. **`Authoritative-Requirements.md`** (Tier 1, always generated) — the developer's authoritative
    intent, captured **verbatim or explicitly confirmed** from their description: the project's
    purpose, mandated features, hard constraints, and non-negotiables. It is the canonical
-   source of the **authoritative requirements** that the [Manager Agent](Manager-Agent.md) stays
+   source of the **requirements** that the [Manager Agent](Manager-Agent.md) stays
    aligned with. Content here is _developer-authoritative_; agents may propose additions
    but must mark them as proposals until the developer confirms. Everything else in the
    spec set (the agent-generated `PRD.md`, `Architecture.md`, the discovered table-stakes
@@ -369,9 +369,9 @@ input (not from agent inference) and MUST set provenance on generated items. Dow
 consumers — most importantly the Manager Agent — **read these files**; the authoritative
 requirements are never re-derived ad hoc or injected as free text.
 
-How to write authoritative requirements (as outcomes, with required means labelled as
+How to write requirements (as outcomes, with required means labelled as
 non-negotiable constraints) and how design traces to them is defined once, in
-[Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
+[Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design).
 The generated suite follows it: architecture components and technology decisions carry a
 `Serves:` field (see the [Architecture Template](#architecture-template)).
 
@@ -667,7 +667,7 @@ Each round, per subsystem:
 1. **Bundle by subsystem.** Assemble a focused review pack (one named
    [bundle](CLI.md#ah-bundle) per subsystem: the specs under review, preceded by
    the bundle's Glossary and Architecture-Map primer so a cold reviewer can
-   orient, and by the project's authoritative requirements so the reviewer can
+   orient, and by the project's requirements so the reviewer can
    tell what is binding from what is design). Keep packs small
    enough for a single review submission; the full suite in one bundle produces
    shallow reviews.
@@ -717,8 +717,8 @@ Distinguish two review kinds and do not conflate them:
   spec.
 
   A frame challenge aimed at agent-decided design is an ordinary finding. One
-  aimed at an authoritative requirement is welcome too, but it is
-  [routed to the developer](#findings-against-authoritative-requirements) and
+  aimed at a requirement is welcome too, but it is
+  [routed to the developer](#findings-against-requirements) and
   never applied.
 
 ### Reviewer diversity and isolation
@@ -825,9 +825,9 @@ only one in which a single answer can be part legible and part not.
   field stays legible. The four fields the apply step consumes have no such
   latitude: without them there is nothing to apply.
 
-### Findings against authoritative requirements
+### Findings against requirements
 
-A finding that would change an authoritative requirement
+A finding that would change a requirement
 (`Authoritative-Requirements.md` or `:origin: developer` content) is triaged
 `REQUIREMENT_CHANGE`, in addition to `ACCEPT` / `ALREADY_PRESENT` / `NO_FINDINGS`.
 The name mirrors the [`requirements.change`](Organizational-Context.md) consent
@@ -1001,7 +1001,7 @@ subsystem that is merely early.
   else.
 - **Accepting a gutted document as a round's work** — an apply that re-emitted
   the spec instead of editing it, with nothing downstream that would notice.
-- **Applying a finding that rewrites an authoritative requirement** as if it
+- **Applying a finding that rewrites a requirement** as if it
   were a design fix, so the suite quietly starts building a different product.
   The authoritative-requirements floor refuses it.
 - **Recording a means as if it were the outcome**, which shields an incidental
@@ -1438,7 +1438,7 @@ C4Container
 
 ### Component: <Name> [status:proposed]
 
-**Serves:** <areq IDs, e.g. `AUTH-AREQ3`, or `:origin: developer` features this realizes>
+**Serves:** <requirement IDs, e.g. `AUTH-REQ3`, or `:origin: developer` features this realizes>
 
 **Responsibility:** <What this component does>
 
@@ -1473,7 +1473,7 @@ sequenceDiagram
 
 ### TD-001: <Decision Title> [status:proposed]
 
-**Serves:** <areq IDs, e.g. `AUTH-AREQ3`, or `:origin: developer` features this realizes>
+**Serves:** <requirement IDs, e.g. `AUTH-REQ3`, or `:origin: developer` features this realizes>
 
 **Context:** <Why this decision is needed>
 
@@ -2169,11 +2169,11 @@ Do not limit yourself to gaps in the text as written. In priority order:
    race does here.
 6. **Scale** — what breaks at 10×–100× tenants/load/data.
 
-The bundle opens with the developer's AUTHORITATIVE REQUIREMENTS. They are
+The bundle opens with the developer's REQUIREMENTS. They are
 binding. You may challenge one, but mark that finding REQUIREMENT-CHANGE and
 quote the requirement; it will be put to the developer rather than applied.
 Everything else is agent-decided design: propose replacing any of it, and say
-which authoritative requirements your alternative serves. Also report any
+which requirements your alternative serves. Also report any
 requirement or design element that records a means as if it were the outcome.
 
 For each finding: SEVERITY (CRITICAL/HIGH/MEDIUM/LOW), exact location

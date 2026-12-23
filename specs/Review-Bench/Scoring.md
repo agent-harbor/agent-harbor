@@ -3,9 +3,9 @@
 # Review-Bench: Scoring
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ4](Requirements.md#rvb-areq4-each-model-receives-a-score-with-stated-uncertainty),
-[RVB-AREQ6](Requirements.md#rvb-areq6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
-[RVB-AREQ8](Requirements.md#rvb-areq8-the-cost-of-each-contestants-reviews-is-recorded).
+Serves: [RVB-REQ4](Requirements.md#rvb-req4-each-model-receives-a-score-with-stated-uncertainty),
+[RVB-REQ6](Requirements.md#rvb-req6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
+[RVB-REQ8](Requirements.md#rvb-req8-the-cost-of-each-contestants-reviews-is-recorded).
 
 ## Clustering: unique and shared findings
 
@@ -130,7 +130,7 @@ $\lambda \in [1, 4]$. Every snapshot publishes the $\lambda$ range over which
 its orderings hold. The default changes only by a new
 [methodology version](Methodology-Write-Up.md), which cites the report. A
 **value per unit of access** divides $S_c$ by the contestant's mean
-consumption per review ([RVB-AREQ8](Requirements.md#rvb-areq8-the-cost-of-each-contestants-reviews-is-recorded)),
+consumption per review ([RVB-REQ8](Requirements.md#rvb-req8-the-cost-of-each-contestants-reviews-is-recorded)),
 when that is known.
 
 ## Statistical caveats, handled by construction

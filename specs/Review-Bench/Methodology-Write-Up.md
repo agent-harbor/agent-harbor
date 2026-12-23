@@ -1,8 +1,8 @@
 # Review-Bench: Methodology Write-Up
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ17](Requirements.md#rvb-areq17-every-published-board-links-to-a-dedicated-write-up-of-its-methodology),
-[RVB-AREQ6](Requirements.md#rvb-areq6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time).
+Serves: [RVB-REQ17](Requirements.md#rvb-req17-every-published-board-links-to-a-dedicated-write-up-of-its-methodology),
+[RVB-REQ6](Requirements.md#rvb-req6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time).
 
 Every published board page links, from a fixed place on the page, to a
 dedicated methodology write-up. The write-up is a versioned document, and a

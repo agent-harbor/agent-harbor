@@ -129,12 +129,12 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   streaming) and clarifies who hosts them; it does not redesign
   [REST-Service/API.md](REST-Service/API.md).
 
-## Authoritative Requirements
+## Requirements
 
 Decisions of the operator, 2026-10-27, on how sessions that run on this
 machine reach the servers it is connected to. They change only by the
 operator's decision
-([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 The operator's words:
 
 > build something that resembles a federated model where the local instances
@@ -147,7 +147,7 @@ The design that serves these requirements is
 [§ Daemon as local proxy and fleet connection broker](#daemon-as-local-proxy-and-fleet-connection-broker-for-connected-servers)
 (items 1 and 5) and [§ AHR streaming upstream](#ahr-streaming-upstream).
 
-### AD-AREQ1: Local sessions reach the upstream servers through the local daemon
+### AD-REQ1: Local sessions reach the upstream servers through the local daemon
 
 ✗ Not met (issue `2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub`).
 
@@ -168,7 +168,7 @@ run an interactive `ah login`.
   against the server list and show a session launched directly on this
   machine, and its events reach the server while it runs.
 
-### AD-AREQ2: A session created while an upstream is unreachable is registered once it is back
+### AD-REQ2: A session created while an upstream is unreachable is registered once it is back
 
 ✗ Not met.
 
@@ -183,7 +183,7 @@ running still.
 - _Observed:_ a session launched while the server is down appears on the
   server, with its events, after the server is back.
 
-### AD-AREQ3: Events buffered during a disconnect are delivered in order, without loss or duplication
+### AD-REQ3: Events buffered during a disconnect are delivered in order, without loss or duplication
 
 ✗ Not met.
 
@@ -197,7 +197,7 @@ restart of the daemon or of the server in between.
 - _Observed:_ after the server is stopped and restarted in the middle of a
   session, the server's recording of the session equals the local one.
 
-### AD-AREQ4: The upstream need not be live; local work never waits for it
+### AD-REQ4: The upstream need not be live; local work never waits for it
 
 ✗ Not met.
 
@@ -213,13 +213,13 @@ that is down, slow or refusing; the daemon reconnects in the background.
   ends with the same latency and outcome as on a machine with no server
   configured.
 
-### AD-AREQ5: Several upstream servers are served alike
+### AD-REQ5: Several upstream servers are served alike
 
 ✗ Not met. ☐ The routing sentence below is a planned change
 ([Session-Routing.md](Session-Routing.md)).
 
-When this machine is connected to more than one upstream server, AD-AREQ1 to
-AD-AREQ4 hold for each of them independently: one server being down, slow or
+When this machine is connected to more than one upstream server, AD-REQ1 to
+AD-REQ4 hold for each of them independently: one server being down, slow or
 refusing delays nothing that goes to another. Within one server, likewise,
 a session the server keeps answering `5xx` about (any `5xx` but `502`, `503`
 and `504`) is retried after a backoff of its own, doubling up to the
@@ -236,7 +236,7 @@ every session is tried in turn (amended 2026-11-26, issue
 `2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`).
 Each session goes to the one
 server it is routed to ([Session-Routing.md](Session-Routing.md)), and the
-daemon shows the sessions of every server (SR-AREQ3).
+daemon shows the sessions of every server (SR-REQ3).
 
 - _Rationale:_ the operator expects one upstream typically, but more are
   allowed ("there could be more").
@@ -244,7 +244,7 @@ daemon shows the sessions of every server (SR-AREQ3).
   routed to the live one reaches it at once, and one routed to the stopped
   one reaches it after it is back.
 
-### AD-AREQ6: The server's record of a session identifies it without its working directory
+### AD-REQ6: The server's record of a session identifies it without its working directory
 
 ✓ Met (issue `2026-10-31-the-hubs-record-of-a-direct-session-does-not-identify-it`;
 `direct_launch_is_identified_on_the_hub_by_host_agent_and_description`).
@@ -271,7 +271,7 @@ Decision of the `agent-upgrades` manager, 2026-11-06, under the operator's
 request R32 ([Session-Handles.md](Session-Handles.md)): the record also
 carries the session's name, and the launch's `--replace` when it was given.
 The server stores the name in its own scope, the host the registration
-names, and answers with the name it gave the session (SH-AREQ5). The name is
+names, and answers with the name it gave the session (SH-REQ5). The name is
 the identifier people quote. The description stays the free-text label.
 
 Decision of the operator, 2026-11-10: the record may also carry the
@@ -293,7 +293,7 @@ session's estimate stays unknown.
   and its description, and print no working directory, prompt or placeholder
   for them.
 
-### AD-AREQ7: The on-demand spawn runs the hidden `ah daemon serve`, which prints no deprecation banner
+### AD-REQ7: The on-demand spawn runs the hidden `ah daemon serve`, which prints no deprecation banner
 
 ✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
 and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
@@ -338,7 +338,7 @@ VM or devcontainer session starts also keeps `ah server start
   `ah … daemon serve --daemon-child …`, and its `daemon.log` has no line
   saying `ah daemon serve` is deprecated.
 
-### AD-AREQ8: An upstream server of another build is served within the window, refused outside it, and never spun on
+### AD-REQ8: An upstream server of another build is served within the window, refused outside it, and never spun on
 
 ☐ Not met. Decided by the operator on 2026-11-18, after pin 21's recorder
 wrappers on m4 spun reconnecting to pin 22's hub (6 to 7 cores):
@@ -354,22 +354,22 @@ proxy relay), follows the hub/client compatibility rules of
 
 - It reads each upstream server's version and capabilities when its link to
   that server opens and when the server's `AH-Api-Revision` header changes
-  (HCC-AREQ2), and uses a feature only on a server that lists it.
+  (HCC-REQ2), and uses a feature only on a server that lists it.
 - Against a server inside the window it degrades the features that server
   lacks; against one outside the window it marks the link `incompatible`,
-  logs one WARN naming both versions, keeps serving local work (AD-AREQ4) and
+  logs one WARN naming both versions, keeps serving local work (AD-REQ4) and
   keeps the session's events for the server as for an unreachable one
-  (AD-AREQ3) (HCC-AREQ4).
-- Every reconnect and every repeated upload backs off by HCC-AREQ4's policy;
+  (AD-REQ3) (HCC-REQ4).
+- Every reconnect and every repeated upload backs off by HCC-REQ4's policy;
   none retries at once after a refusal, a decode failure, a timeout or a
   `5xx`.
 
-Each upstream server is judged on its own (AD-AREQ5): one incompatible
+Each upstream server is judged on its own (AD-REQ5): one incompatible
 server does not affect the others.
 
 What is decided is the rule: serve a server of another build, and never spin
 on one. The window, the `incompatible` state and the back-off bounds are
-HCC-AREQ1 and HCC-AREQ4's, decided by the operator on 2026-11-18 (the
+HCC-REQ1 and HCC-REQ4's, decided by the operator on 2026-11-18 (the
 window's length in the operator's own words, the rest adopting the
 recommendation).
 
@@ -378,9 +378,9 @@ recommendation).
 - _Observed:_ against a fake server that refuses with `426`, one that answers
   `5xx`, and one that closes every stream at once, the daemon's link reads
   `incompatible` or `reconnecting` in `ah hubs status`, local sessions keep
-  working, and the daemon's CPU stays under HCC-AREQ4's bound.
+  working, and the daemon's CPU stays under HCC-REQ4's bound.
 
-### AD-AREQ9: Work every concurrent `ah` process would repeat is done once, by the daemon
+### AD-REQ9: Work every concurrent `ah` process would repeat is done once, by the daemon
 
 ☐ Not met. Decided by the operator on 2026-11-25. Pin 25 had made every
 `ah` wrapper watch the whole `~/.claude/projects` tree, and on m4, with about
@@ -420,7 +420,7 @@ Two things are design, recorded in
   grows at most linearly, and the hub sees one connection per daemon, not
   one per wrapper.
 
-### AD-AREQ10: An `AH_HOME` daemon's task-manager socket is in its own directory in `$AH_HOME/run/`, and older clients keep working during the transition
+### AD-REQ10: An `AH_HOME` daemon's task-manager socket is in its own directory in `$AH_HOME/run/`, and older clients keep working during the transition
 
 ☐ Not met. Decided by the operator on 2026-11-25, on the issue
 `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed` (resolved by this requirement and removed with its implementation):
@@ -715,7 +715,7 @@ JSON contents extend the structure already used for `webui.pid`
 }
 ```
 
-An `AH_HOME` daemon (AD-AREQ10) also names its `run/task-manager/` socket,
+An `AH_HOME` daemon (AD-REQ10) also names its `run/task-manager/` socket,
 and keeps the transition path in `task_manager_sock`, the field every build
 reads:
 
@@ -728,10 +728,10 @@ reads:
 
 A current client tries `task_manager_run_sock` first and then
 `task_manager_sock` (`DaemonPidFile::task_manager_socks`); a file without
-`task_manager_run_sock` (any other daemon, or one that predates AD-AREQ10)
+`task_manager_run_sock` (any other daemon, or one that predates AD-REQ10)
 names one socket. An `AH_HOME` daemon whose `run/task-manager/`
 directory was refused publishes no `task_manager_run_sock` and says why in
-`task_manager_run_sock_problem` (AD-AREQ10). `ah daemon status` prints both
+`task_manager_run_sock_problem` (AD-REQ10). `ah daemon status` prints both
 fields after `task_manager_sock`, as `task_manager_run_sock=` and
 `task_manager_run_sock_problem=` lines (empty when absent) and as JSON keys
 (`null` when absent).
@@ -746,7 +746,7 @@ package (§ _One package, whichever side of the wrapper_ in
 [Live-Upgrades.md](Live-Upgrades.md)), whether it already runs the installed
 version (§ activation keep rule in [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)),
 and which `PATH` a hand-over successor inherits (OD-18 in Live-Upgrades.md).
-The kernel refuses those entries for a non-dumpable daemon (APR-AREQ6), even
+The kernel refuses those entries for a non-dumpable daemon (APR-REQ6), even
 to the same user, and the PID file's values stand in for a refused entry, and
 only for one: a readable `/proc` entry always decides. A file written before
 the fields existed has none of them, and a reader tells it apart from a daemon
@@ -987,7 +987,7 @@ sessions.
   Foreground agent processes (recorders) write
   `TaskManagerMessage::SessionEvent`/`PtyData`/… here. When `AH_HOME` is
   set and `AH_SOCKET_DIR` is not, the default task-manager socket is
-  `$AH_HOME/run/task-manager/task-manager.sock` (AD-AREQ10), below the
+  `$AH_HOME/run/task-manager/task-manager.sock` (AD-REQ10), below the
   AH_HOME-scoped PID file and control socket, so an AH_HOME-scoped daemon
   and the recorders started in its environment never use the normal
   per-user daemon's socket. `run/task-manager/` is the socket's own leaf in
@@ -1006,9 +1006,9 @@ sessions.
   agent's home. (Until 2026-11-17 the default ignored `AH_HOME`; a
   recorder's auto-spawned daemon then took over the per-user socket, issue
   [2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub](../issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org).
-  From then until AD-AREQ10 it was `$AH_HOME/task-manager.sock`.)
+  From then until AD-REQ10 it was `$AH_HOME/task-manager.sock`.)
 
-  _The transition (AD-AREQ10)._ An `AH_HOME` daemon configured with either
+  _The transition (AD-REQ10)._ An `AH_HOME` daemon configured with either
   `$AH_HOME/run/task-manager/task-manager.sock` or the transition path
   `$AH_HOME/task-manager.sock` (the path an older recorder spawns it with,
   and the one a hot-upgrade successor inherits from a predecessor's PID file)
@@ -1070,7 +1070,7 @@ sessions.
    `/api/health` outside `webui/mock-server`.
 5. A recorder connects to the task-manager socket the PID file names:
    task_manager_run_sock first, then task_manager_sock, each but the last
-   probed (AD-AREQ10, § Sockets and ports).
+   probed (AD-REQ10, § Sockets and ports).
 ```
 
 This is the same probe→spawn→retry pattern implemented by
@@ -1109,7 +1109,7 @@ no `<checkout>` and uses the per-user path. A hot-upgrade successor keeps
 the task-manager socket its predecessor names, so a dev daemon of an older
 build keeps a per-user socket it holds until it is restarted; an `AH_HOME`
 successor handed the transition path also binds `run/task-manager/`
-(AD-AREQ10). A `release`
+(AD-REQ10). A `release`
 build ignores `AH_DEV_MODE`, so a release daemon started from a dev shell is
 the user's own daemon and still reclaims its default paths.
 
@@ -1139,7 +1139,7 @@ The new spawn path uses the same primitives. Differences:
   `ah acp server --daemon-child` and the foreground `ah webui`). It is the
   argv of every internal spawner, and `--daemon-child` keeps the deprecation
   banner a person running `ah daemon serve` is shown out of the daemon's log
-  (AD-AREQ7, operator decision of 2026-11-17).
+  (AD-REQ7, operator decision of 2026-11-17).
 - A daemon-mode log file (`ah_logging::get_standard_log_path_for_component("daemon")`)
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
@@ -1241,7 +1241,7 @@ that never itself waits for the child.
 ### Activity and idle shutdown
 
 The per-user daemon — `ah daemon serve --daemon-child`, the argv of the
-on-demand spawn (AD-AREQ7), and `ah server start --no-access-point-loop`, the
+on-demand spawn (AD-REQ7), and `ah server start --no-access-point-loop`, the
 one the resident registration starts — shuts itself down
 once it has been idle for `daemon.idle-timeout-secs`. That includes the
 per-user daemon the VM-session path starts with `--fleet-listen`: its fleet
@@ -1512,7 +1512,7 @@ in one replicated test sessions to the developer's hub (issue of
 2026-11-20, resolved).
 A test process gets no default state root at all
 ([Local-State-Channels.md § Test processes](Local-State-Channels.md#test-processes),
-DBISO-AREQ4). The real user is never `HOME`, which a test may point anywhere:
+DBISO-REQ4). The real user is never `HOME`, which a test may point anywhere:
 it is `ah_core::resolve_real_user_home` (the passwd entry, or the
 `_AH_TEST_HOME` stand-in a test supplies) and always the OS account's own home,
 which no variable moves. Outside the test harness the dev-mode namespace works
@@ -1687,7 +1687,7 @@ Two valid topologies; both supported.
 6. The daemon writes `events.ahr`, updates SQLite, and (for each
    connected server) registers the session there and streams its events
    upstream, whenever that server's connection is live
-   (AD-AREQ1, AD-AREQ4; § AHR streaming upstream).
+   (AD-REQ1, AD-REQ4; § AHR streaming upstream).
 7. When the agent exits, the recorder closes its socket; the daemon
    marks the session `succeeded`/`failed` and (if applicable) flushes
    the upstream stream.
@@ -2325,17 +2325,17 @@ To eliminate ambiguity across commands and daemon behavior, the system discrimin
 
 When the user has one or more remote servers configured under `[servers]`:
 
-1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC). Implemented by Federated-Remote-Daemon M1 as the daemon's upstream connection pool (`ah_server::server_pool`): one HTTP/2 connection per server carrying its requests and one long-lived event stream (the tray feed), health probes, jittered exponential-backoff reconnects, presence notifications, and a `GetServerConnections` control-socket RPC (`ah servers status`); see [`Remote-Mode.md`](Remote-Mode.md) §3.1. The connection is not required to be live: everything the daemon owes a server while it is down (session registrations, buffered events) is delivered when it comes back, and nothing local waits for it (AD-AREQ2 to AD-AREQ5). A connection can stay alive and answer nothing (its HTTP/2 PINGs are answered, so no keep-alive closes it, while every request multiplexed on it waits): a health probe that times out, or a request that cannot reach the server, makes the next attempt dial a fresh connection instead of reusing that one, keeping the credential and its renewal, so such a connection costs one probe timeout and a reconnect, not the outage until the server closes it (issue `2026-12-09-the-pool-keeps-reusing-a-connection-that-answers-nothing-so-the-server-stays-offline`).
+1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC). Implemented by Federated-Remote-Daemon M1 as the daemon's upstream connection pool (`ah_server::server_pool`): one HTTP/2 connection per server carrying its requests and one long-lived event stream (the tray feed), health probes, jittered exponential-backoff reconnects, presence notifications, and a `GetServerConnections` control-socket RPC (`ah servers status`); see [`Remote-Mode.md`](Remote-Mode.md) §3.1. The connection is not required to be live: everything the daemon owes a server while it is down (session registrations, buffered events) is delivered when it comes back, and nothing local waits for it (AD-REQ2 to AD-REQ5). A connection can stay alive and answer nothing (its HTTP/2 PINGs are answered, so no keep-alive closes it, while every request multiplexed on it waits): a health probe that times out, or a request that cannot reach the server, makes the next attempt dial a fresh connection instead of reusing that one, keeping the credential and its renewal, so such a connection costs one probe timeout and a reconnect, not the outage until the server closes it (issue `2026-12-09-the-pool-keeps-reusing-a-connection-that-answers-nothing-so-the-server-stays-offline`).
 2. **Adaptive Traffic Throttling (Smart Subscriptions)**:
    - **Coarse baseline**: In the ambient state, the daemon subscribes only to high-level lifecycle events (`SessionCreated`, `SessionStatusChanged`, `SessionCompleted`, token rates).
    - **Dynamic elevation**: When a local UI surface (TUI dashboard, WebUI tab, or `ah session attach` CLI process) focuses or inspects a remote session, the daemon dynamically elevates the subscription for that session to receive fine-grained PTY frames and telemetry.
    - **Automatic downgrade**: As soon as the last local viewer detaches, the daemon drops the granular stream, reducing network traffic and remote egress overhead to the absolute minimum.
 3. **Transparent CLI Brokering**: CLI commands for inspecting or manipulating sessions (`ah session list`, `ah session view`, `ah session attach`, `ah session stop`, `ah session prompt`, `ah tasks`) talk strictly to the local daemon over `control_sock`. The daemon checks its session routing table and transparently brokers operations to the appropriate upstream server.
 4. **Multi-Dashboard Coordination**: Multiple local dashboards (`ah tui`) or WebUI clients can run concurrently on the workstation. All connect to the single local daemon, which serves a unified federated task feed and manages subscription fan-out without duplicate remote network requests.
-5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
+5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-REQ1, AD-REQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. On a hub that runs as several replicas the stream ends on one of them, which records it in a presence row; a request on another replica is forwarded to that one, and the daemon's answer reaches the request whichever replica it is posted to. When that replica stops, the daemon's reopened stream lands on a survivor, which takes the row over ([Durable-Execution-State-and-HA.md § 4](Durable-Execution-State-and-HA.md), "Requests for a connection another hub replica holds"; amended 2026-12-05 for FHA-M9). What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. A message sent to the session through the server (`ah session prompt --server`) passes through it on the same stream (`prompt`): the daemon delivers it as its own `POST /api/v1/sessions/{id}/prompt` would, and the server keeps no copy beyond what the upload then carries. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-REQ1, AD-REQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. On a hub that runs as several replicas the stream ends on one of them, which records it in a presence row; a request on another replica is forwarded to that one, and the daemon's answer reaches the request whichever replica it is posted to. When that replica stops, the daemon's reopened stream lands on a survivor, which takes the row over ([Durable-Execution-State-and-HA.md § 4](Durable-Execution-State-and-HA.md), "Requests for a connection another hub replica holds"; amended 2026-12-05 for FHA-M9). What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. A message sent to the session through the server (`ah session prompt --server`) passes through it on the same stream (`prompt`): the daemon delivers it as its own `POST /api/v1/sessions/{id}/prompt` would, and the server keeps no copy beyond what the upload then carries. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
@@ -2376,8 +2376,8 @@ Upstream streaming is the next gap.
 > See [REST-Service/API.md §"The enrollment channel"](REST-Service/API.md#the-enrollment-channel-server--executor)
 > for which transport applies when.
 
-**Daemon behavior for each connected server** (Serves: AD-AREQ1 to
-AD-AREQ5):
+**Daemon behavior for each connected server** (Serves: AD-REQ1 to
+AD-REQ5):
 
 0. When a session registers on `task_manager_sock`, the daemon records
    that it owes each connected server a registration of that session, and
@@ -2392,7 +2392,7 @@ AD-AREQ5):
    A server that answers an upload for the session as unknown gets the
    registration again rather than ending the session's upload. The
    registration names the session's agent with its version and model, this
-   machine's device name and the launch's `--description` (AD-AREQ6) — each
+   machine's device name and the launch's `--description` (AD-REQ6) — each
    only when known, never a launch-time stand-in such as `latest` or
    `default` — the authentication mode of the credentials account the
    launch picked, when it picked one (`subscription` or `api_key`,
@@ -2525,7 +2525,7 @@ through `redact_secrets`.
   `failures`, `error`; its repeats at DEBUG, except that while the server
   stays offline it is warned again at the first failed attempt at least
   10 minutes (`offline_report_interval`) after the last WARN, with
-  `outage_ms` ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ14). `upstream_server_online` (INFO) when it
+  `outage_ms` ([Fleet-Observability.md](Fleet-Observability.md) FOBS-REQ14). `upstream_server_online` (INFO) when it
   connects: `server`, `protocol`, `recovered` (whether it ends a streak),
   `outage_ms` and `failures`.
 
@@ -2945,8 +2945,8 @@ Because a user can be connected to multiple independent servers simultaneously (
 
 > **Memory bound.** Whatever its idle strategy, the daemon may not grow
 > without bound and may not take its host down
-> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1 and
-> PMB-AREQ2, operator 2026-11-23): `ah daemon serve` runs a memory guard
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-REQ1 and
+> PMB-REQ2, operator 2026-11-23): `ah daemon serve` runs a memory guard
 > that stops it cleanly (`SIGTERM`, the shutdown phases below) when it
 > stays over its cap (`AH_MEMORY_CAP`), and the next `ah` that needs a
 > daemon starts a fresh one.
@@ -3228,7 +3228,7 @@ process-topology change, not an interface change.
 
 ## Work that runs once per host
 
-This section serves [AD-AREQ9](#ad-areq9-work-every-concurrent-ah-process-would-repeat-is-done-once-by-the-daemon).
+This section serves [AD-REQ9](#ad-req9-work-every-concurrent-ah-process-would-repeat-is-done-once-by-the-daemon).
 It records the 2026-11-25 audit of `agents` at `705a90bf24`, which looked for
 work that every concurrent `ah` process does on its own. The plan that
 carries out the designs below is
@@ -3496,7 +3496,7 @@ Required updates (out of scope here, listed for traceability):
 - **[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_WebUI Process
   Management_** — `ah webui` becomes an alias / thin wrapper that
   starts the per-user daemon with the on-demand spawn
-  (`ah daemon serve --daemon-child`, AD-AREQ7); the PID-file path moves to
+  (`ah daemon serve --daemon-child`, AD-REQ7); the PID-file path moves to
   `server.pid` (with a deprecation period accepting `webui.pid` as
   fallback for older GUI builds).
 - **[REST-Service/API.md](REST-Service/API.md)** — add the AHR
@@ -3532,7 +3532,7 @@ Required updates (out of scope here, listed for traceability):
   required.
 - **Version skew with upstream servers** (decided by the operator,
   2026-11-18): the daemon and an upstream server of
-  another build follow AD-AREQ8 and
+  another build follow AD-REQ8 and
   [REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility);
   the local CLI-and-daemon rule above is unchanged.
 

@@ -1256,7 +1256,7 @@
    :complexity: large
    :END:
 
-   Note (2026-10-28): Under =FM-AREQ22= (=specs/Manager-Agent.md=,
+   Note (2026-10-28): Under =FM-REQ22= (=specs/Manager-Agent.md=,
    [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM2),
    the Workspace Index (=.ah/workspace-index.md= in the workspace root repository)
    is held directly inside the Manager Agent's cached prefix and kept current via
