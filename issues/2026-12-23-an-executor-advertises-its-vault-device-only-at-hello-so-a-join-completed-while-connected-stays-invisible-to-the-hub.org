@@ -42,10 +42,25 @@
     join, and the hub's features for that executor carry the new device
     id without a daemon restart.
 
+* Evidence
+
+  - Measured on two NixOS executors: =ah credentials device list= on each
+    executor and on the approving device after the joins; the hub's
+    =GET /api/v1/executors/<id>/features= for each executor before and
+    after the first executor's unit restart.
+  - Read from the sources: =vault_device_feature= is evaluated only when the
+    Hello is built, and =FeatureAdvertiser::for_hello= sends the cached
+    inventory on a reconnect.
+
+* Related
+
+  - =2026-12-09-a-session-scope-daemon-replaces-the-unit-daemon-at-boot-and-the-declared-vault-join-loses-its-passphrase.org=
+    (why the join may complete long after the daemon connected).
+  - =issues/2026-12-23-a-vault-device-never-learns-of-devices-approved-after-it-so-it-cannot-project-a-credential-to-them.org=
+    (the other blocker of a launch onto a joined executor).
+
 * Notes
 
   - On a shared host, restarting the daemon to work around this
     interrupts every agent session the daemon serves, so the workaround is
     not cheap.
-  - Related: =2026-12-09-a-session-scope-daemon-replaces-the-unit-daemon-at-boot-and-the-declared-vault-join-loses-its-passphrase.org=
-    (why the join may complete long after the daemon connected).
