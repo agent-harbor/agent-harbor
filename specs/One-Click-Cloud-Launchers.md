@@ -122,7 +122,7 @@ Every cloud image and 1-click stack provisions two storage volumes:
   `true` cannot evaluate without a certificate, and an operator who exposes PostgreSQL sets it back
   with certificate paths). The units are ordered after the volume
   (`RequiresMountsFor=/var/lib/ah`) and the hub starts after PostgreSQL.
-  _Amended 2026-11-15 (operator decision, relayed by fm-mgr):_ with `database.backend =
+  _Amended 2026-11-15 (operator decision):_ with `database.backend =
 "postgresql"` the hub's own state lives in that PostgreSQL, through the explicitly selected
   **single-owner PostgreSQL** deployment mode described below. (The 2026-11-14 text said the hub's
   state stayed on SQLite pending this decision.)
@@ -135,9 +135,9 @@ database's data does, are in § Runtime Selection of TLS Mode and Database (Appl
 
 #### Backups of the PostgreSQL profile
 
-_Added 2026-11-26 (M6; J, approved 2026-11-26 by operator, relayed by fm-mgr; the earlier text only
+_Added 2026-11-26 (M6; J, approved 2026-11-26 by operator; the earlier text only
 said that "pgBackRest keeps the backups"). The encryption choice below is approved 2026-11-27 by
-operator, relayed by fm-mgr._ In PostgreSQL mode, and only then (the units
+operator._ In PostgreSQL mode, and only then (the units
 are gated on the `db-postgresql` selection marker, so in SQLite mode none of them exists as a running
 unit and `postgresql/pgbackrest/` is never created), the appliance keeps its backups with
 [pgBackRest](https://pgbackrest.org/):
@@ -236,8 +236,7 @@ third combination: **the single-owner hub's own database, on PostgreSQL.**
   and also overrides `AH_HUB_POSTGRES_URL` through `environment` (a remote PostgreSQL, a password
   in a file-backed URL) is on their own for that connection; the mode and its checks are the same.
 
-**Where each store lives in this mode** (operator decisions 2026-11-17, relayed by
-fm-mgr; `approval: approved 2026-11-17` in the milestone's Spec Changes):
+**Where each store lives in this mode** (operator decisions 2026-11-17; `approval: approved 2026-11-17` in the milestone's Spec Changes):
 
 - **The notification-routing store and the notification inbox are in the hub's
   PostgreSQL.** They are hub state: what the hub routes, what it told its owner and
@@ -333,8 +332,8 @@ must supply its own address. TLS-ALPN-01 is not offered (amended M2; reworded 20
 appliance's `lego` unit, which is configured for HTTP-01 only, and NixOS's ACME path validate by
 HTTP-01 only.
 
-_Amended 2026-11-23 (M6; approved 2026-11-23 by operator, relayed by fm-mgr; the wording, `lego` from
-the hub module's own unit, confirmed as written: approved 2026-11-27 by operator, relayed by fm-mgr):_ on the appliance image the
+_Amended 2026-11-23 (M6; approved 2026-11-23 by operator; the wording, `lego` from
+the hub module's own unit, confirmed as written: approved 2026-11-27 by operator):_ on the appliance image the
 certificate is issued by `lego`, the ACME client, run from the hub module's own unit with the domain
 and the email of the recorded choice, not by NixOS's `security.acme` module. That module's domain,
 virtual host and certificate paths are evaluated into the Nix store at build time, while on the image
@@ -347,7 +346,7 @@ requirement describe an operator's own NixOS configuration; the launcher still r
 the same input is refused in both. In every mode other than `acme` the ACME units and timers exist in
 the image but are inactive and never started: nothing renews, requests or contacts an ACME directory.
 
-_Amended 2026-11-24 (M6; stage 5 of the runtime selector; approved 2026-11-26 by operator, relayed by fm-mgr):_ how the appliance's unit
+_Amended 2026-11-24 (M6; stage 5 of the runtime selector; approved 2026-11-26 by operator):_ how the appliance's unit
 behaves, as implemented. `ah-hub-acme.service` is a oneshot started by `ah-hub-acme.timer`, 30 seconds
 after boot and then one hour after each run (a failed order is retried by the same timer; Let's
 Encrypt allows five failed validations per hour for one name), and it orders with `lego run` when
@@ -396,8 +395,8 @@ carries no `_fp_` suffix; the operator's certificate must be trusted by the clie
 
 ## Runtime Selection of TLS Mode and Database (Appliance Image)
 
-_Amended 2026-11-21 (M6; decision A; approved 2026-11-26 by operator, relayed by fm-mgr):_ the section is new. The operator decided
-on 2026-11-21 (relayed by fm-mgr) that the OSS Hub appliance is **one image per architecture**,
+_Amended 2026-11-21 (M6; decision A; approved 2026-11-26 by operator):_ the section is new. The operator decided
+on 2026-11-21 that the OSS Hub appliance is **one image per architecture**,
 and that a first-boot unit of the hub module reads `/etc/ah/hub-launcher.env` and selects, at
 boot, the TLS mode (ACME, operator certificate, internal CA) and the database (SQLite or
 PostgreSQL). This section states the behaviour; how NixOS units, nginx configuration and the
@@ -573,7 +572,7 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
    installed by its own unit (`ah-hub-creator-key.service`, `ah server bootstrap-from-carrier
 --creator-key-only`) that runs after cloud-init and the data volume's mount and does not wait for,
    or require, the selection, so it runs whatever the selection did.
-   _Amended 2026-11-26 (decision G; approved 2026-11-26 by operator, relayed by fm-mgr):_ item 3 narrows
+   _Amended 2026-11-26 (decision G; approved 2026-11-26 by operator):_ item 3 narrows
    from "the consumer must not start" to "the enrolling part must not start", and the creator-key step
    is split out of the consumer as above. The key unit installs the key and nothing else: it stages
    no payload, seeds no registry and leaves the carrier for the enrolling step.
@@ -594,8 +593,7 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
   instance can log in), the new document's root-owned handoff is scrubbed, its enrollment token is
   not used, and the payload consumer succeeds; it does not fail on that boot or on any later one. The
   key is taken only from the root-owned handoff that this launch's cloud-init wrote, never from the
-  service-owned staged copy. _Amended 2026-11-26 (decision L; approved 2026-11-26 by operator, relayed
-  by fm-mgr):_ this replaces the earlier behaviour, a failed unit and no key, and settles the
+  service-owned staged copy. _Amended 2026-11-26 (decision L; approved 2026-11-26 by operator):_ this replaces the earlier behaviour, a failed unit and no key, and settles the
   silence of this section about the payload. A scrub-and-re-enroll of the inherited identity
   (Cloud-VM-Bootstrap-Wire.md § 4.1) is not done by the appliance.
 - **A recorded choice is authoritative.** On every later boot the unit reads the record and applies
@@ -617,7 +615,7 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
   read). After it the next boot (or a restart of `ah-hub-selection.service`, then of the hub)
   selects again under §2, including the rule that data of
   another database refuses the choice. The database is never migrated by this path.
-  _Amended 2026-11-24 (M6, `--reset`; approved 2026-11-26 by operator, relayed by fm-mgr):_ the command is `ah server hub-select
+  _Amended 2026-11-24 (M6, `--reset`; approved 2026-11-26 by operator):_ the command is `ah server hub-select
 --reset` (specs/CLI/server.md § `ah server hub-select`). Chosen where this section was silent: with
   no record it succeeds and says there is nothing to remove; an unparsable record is removed (it is
   the remedy of its refusal); a PID file that cannot be read counts as a running hub; the state
@@ -644,8 +642,7 @@ and the problem, on the journal and the serial console (so a cloud console log s
   a failed nginx start);
 - `AH_TLS_SANS` is malformed;
 - a **new** selection resolves to `postgresql` on an instance whose `MemTotal` (the kernel's report,
-  `/proc/meminfo`) is below 7 GiB, or cannot be read (decision K, approved 2026-11-26 by operator,
-  relayed by fm-mgr): the PostgreSQL profile needs an instance of at least 8 GiB, and the 8 GiB
+  `/proc/meminfo`) is below 7 GiB, or cannot be read (decision K, approved 2026-11-26 by operator): the PostgreSQL profile needs an instance of at least 8 GiB, and the 8 GiB
   instance class reports 7.4 to 7.9 GiB of `MemTotal`, so the threshold is 7168 MiB
   (`ah server hub-select --postgres-min-memory-mib`, the module option
   `runtimeSelection.postgresMinMemoryMiB`; 0 turns the check off). The message names the key
@@ -677,7 +674,7 @@ separate PostgreSQL image variant (`ah-oss-hub-postgresql-<system>` configuratio
 known; the candidates the implementer must check before deleting it are listed as open questions in
 the milestone, and the decision to keep it is not the implementer's: a reason that holds is reported
 to the operator, and until then no document, manifest row or launcher refers to such an image.
-_Amended 2026-11-23 (M6; technical decision fm-mgr; approved 2026-11-26 by operator, relayed by fm-mgr):_ the retirement
+_Amended 2026-11-23 (M6; technical decision by the campaign manager; approved 2026-11-26 by operator):_ the retirement
 stands. The candidates were checked and no hard reason to keep a separate PostgreSQL image was
 found, so the `-postgresql` image is retired. _Amended 2026-11-24 (stage 7):_ the configurations and
 packages named above are deleted from the flake, and the evaluation test and a Rust contract test
@@ -816,9 +813,9 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
 
 ---
 
-## Container Form of the Hub (M7, approved 2026-11-29 by operator, relayed by fm-mgr)
+## Container Form of the Hub (M7, approved 2026-11-29 by operator)
 
-_Approved 2026-11-29 by operator, relayed by fm-mgr, with the rulings below (M7; requested for the
+_Approved 2026-11-29 by operator, with the rulings below (M7; requested for the
 hub's Docker image, whose own plan is outside this spec). Implementation is test-first, in slices._ The hub's container image runs
 `ah server start` from the release's portable `ah`, as uid 65532, with one volume at
 `/var/lib/ah` in the layout of § Directory Hierarchy (without `postgresql/` and `acme/`, which a
@@ -899,7 +896,7 @@ module that sets the input; the guide gives both routes for each provider.
   - Elastic IP, always allocated and associated (amended M3): its address is the public address
     the internal-CA certificate must cover (see Mode 2), and it survives a stop/start, so a
     `DomainName` record (Route 53 or other) can point at it. A stack output names it.
-- **Image import** (_amended 2026-11-23, M6; technical decision fm-mgr; approved 2026-11-26 by operator, relayed by fm-mgr; specified, not yet implemented_): the primary route from the raw disk to an AMI is the
+- **Image import** (_amended 2026-11-23, M6; technical decision by the campaign manager; approved 2026-11-26 by operator; specified, not yet implemented_): the primary route from the raw disk to an AMI is the
   EBS direct APIs (`StartSnapshot`, `PutSnapshotBlock`, `CompleteSnapshot`, which a snapshot-uploader
   tool uses), then `RegisterImage` on the snapshot with UEFI boot mode and the architecture of the row.
   It needs no VM Import service role and accepts the `arm64` image. `ec2 import-image` is only an `x86_64`
@@ -919,8 +916,8 @@ module that sets the input; the guide gives both routes for each provider.
     (T2A) in the image project `agent-harbor-images` (amended M3: an image family holds one
     architecture, so the two architectures are two families; the project name is provisional).
   - Terraform module: `packaging/cloud-launchers/terraform/gcp/`, which is the one definition of the
-    resources. _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, item B; the drafted
-    wording approved 2026-11-26 by operator, relayed by fm-mgr; **implemented 2026-11-23**, the Cloud Shell button was chosen):_ Google Cloud
+    resources. _Amended 2026-11-23 (M6; operator decision, item B; the drafted
+    wording approved 2026-11-26 by operator; **implemented 2026-11-23**, the Cloud Shell button was chosen):_ Google Cloud
     Deployment Manager is replaced before M3 completes, because its support ended on 2026-04-01
     (Google's documentation, re-verified 2026-11-23: see the milestone). The Deployment Manager
     template `packaging/cloud-launchers/gcp/deployment.yaml` and its tests are dropped. The 1-click
@@ -971,7 +968,7 @@ writes:
   `AH_TLS_CUSTOM_CERT_FILE`, `AH_TLS_CUSTOM_KEY_FILE` and `AH_DATABASE_BACKEND`): the stack parameters that become
   `tls.mode`, `tls.publicDomain`, `tls.acmeEmail` and `tls.custom.*`
   (`LauncherParams::nixos_tls_options` is the one place that mapping lives).
-  _Amended 2026-11-23 (M6; technical decision fm-mgr; approved 2026-11-26 by operator, relayed by fm-mgr):_ the launcher
+  _Amended 2026-11-23 (M6; technical decision by the campaign manager; approved 2026-11-26 by operator):_ the launcher
   parameter that becomes `AH_DATABASE_BACKEND` is named `database_backend` in Terraform (all
   modules: AWS, GCP, Azure, Hetzner, DigitalOcean, OCI), the OCI Resource Manager schema, the
   Hetzner and DigitalOcean documents, `DatabaseBackend` in CloudFormation and `databaseBackend` in
@@ -1089,7 +1086,7 @@ Operator-supplied certificates are given as file paths only; fetching them from 
     Free tier) and `VM.Standard.E4.Flex` (`x86_64`, the default). The image is the custom image
     `agent-harbor-oss-hub-x86_64` or `agent-harbor-oss-hub-arm64` (looked up by display name in
     the compartment, or given as an OCID; provisional until the image pipeline publishes it).
-  - _Amended 2026-11-23 (M6; decision relayed by fm-mgr, item C; the drafted wording awaits the
+  - _Amended 2026-11-23 (M6; decision, item C; the drafted wording awaits the
     operator's review):_ the OCI launcher stays **unlisted**: no README link, marketplace entry or
     other public listing names it as available until the stack and the image have been tested on a
     real tenancy. That test and the tenancy's credentials are an external item, recorded in the
@@ -1138,7 +1135,7 @@ names of the Provider-Specific sections (SSM parameter, image family, gallery de
 name, label selector); the feed described in the amendment below is the only way an id reaches a
 template default.
 
-_Amended 2026-11-21 (M6; approved 2026-11-26 by operator, relayed by fm-mgr):_ the feed from published ids to the manifest and the
+_Amended 2026-11-21 (M6; approved 2026-11-26 by operator):_ the feed from published ids to the manifest and the
 template defaults is offline and runs from an ids file, so it is tested with fixture ids and the real
 publication stays external. `build_release_artifacts.py --apply-ids <file>` (in place) and `--ids <file>`
 (at assembly) read a JSON file of schema `agent-harbor.cloud-launchers.image-ids.v1`: `release` and
@@ -1173,8 +1170,7 @@ image. It is an operator or release-environment step:
 `release/publish-images.sh --dry-run` prints the plan per provider and architecture and has no
 other mode.
 
-_Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, items Q2 and Q4; technical decision
-fm-mgr, item Q3; the drafted wording approved 2026-11-26 by operator, relayed by fm-mgr; **implemented in
+_Amended 2026-11-23 (M6; operator decision, items Q2 and Q4; technical decision by the campaign manager, item Q3; the drafted wording approved 2026-11-26 by operator; **implemented in
 `.github/workflows/cloud-launcher-release.yml` (job `oss-hub-images`) on 2026-11-23; the arm64 leg is
 gated off by the repository variable `OSS_HUB_IMAGE_ARM64` until the `eph-linux-arm64` facts below are
 verified; "attached to the release" was first implemented as workflow artifacts of the tag run and,
@@ -1199,11 +1195,11 @@ manual run of an untagged ref):
   A Rust test pins this allow-list: it reads the workflow and fails when any job names a secret
   outside it, when the secrets appear outside the image job, or when the image job holds a token with
   write permission other than the attic push token. _Amended 2026-11-26 (decision I; approved
-  2026-11-26 by operator, relayed by fm-mgr):_ the four names are the "read-only checkout token" of
+  2026-11-26 by operator):_ the four names are the "read-only checkout token" of
   this paragraph, accepted as they are (earlier text said "a read-only token", which two of the
   four secrets mint); no change to the workflow.
 - **The release assets are attached by a second job.** _Amended 2026-11-26 (decision H; approved
-  2026-11-26 by operator, relayed by fm-mgr):_ the checksums are real GitHub Release assets, attached
+  2026-11-26 by operator):_ the checksums are real GitHub Release assets, attached
   by a small separate job, `attach-release-checksums`, which holds `permissions: contents: write`
   and **no secret at all** (it authenticates with the run's own `github.token`, narrowed by that
   job-level permission): no attic token, no checkout token, no provider credential, no checkout and no
@@ -1233,7 +1229,7 @@ manual run of an untagged ref):
 Credentials for publishing stay outside the workflow, so "the workflow holds no provider credential"
 and "publishing is external" are the same rule.
 
-_Amended 2026-11-21 (M6; approved 2026-11-26 by operator, relayed by fm-mgr):_ the NixOS appliance image is a Nix output of this
+_Amended 2026-11-21 (M6; approved 2026-11-26 by operator):_ the NixOS appliance image is a Nix output of this
 repository. `nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub.nix` (which configures the load
 balancer and PostgreSQL), cloud-init and sshd on a 20 GiB ext4 root, with `/var/lib/ah` mounted from
 the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not stop the boot). `nix/ah-oss-hub-images.nix` exposes
@@ -1242,7 +1238,7 @@ the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not sto
 builds with `nix build .#ah-oss-hub-image` on a host of the image's architecture. Its fleet URL for
 executors is the first address of `AH_TLS_SANS`.
 
-_Amended 2026-11-22 (M6; approved 2026-11-26 by operator, relayed by fm-mgr):_ the sentence "Conversion to each provider's import
+_Amended 2026-11-22 (M6; approved 2026-11-26 by operator):_ the sentence "Conversion to each provider's import
 format (raw, fixed VHD, GCE tarball) is not built" is replaced by the following. The provider
 disk formats are plain file conversions of that one qcow2 (`nix/image-formats.nix`), with no second
 evaluation of the NixOS configuration, so there is still one image per architecture: AWS the raw
@@ -1286,7 +1282,7 @@ Every deployed appliance exposes:
   `{ "status": "ok", "timestamp": "<RFC 3339 time>" }` and nothing else. It is the endpoint a load
   balancer, a launcher's wait loop and `ah login` may probe, and its body MUST stay free of
   deployment facts, because anyone who can reach port `443` can read it.
-- `GET /api/v1/server/status` (**proposed path and wording; approved 2026-11-26 by operator, relayed by fm-mgr**): the authenticated
+- `GET /api/v1/server/status` (**proposed path and wording; approved 2026-11-26 by operator**): the authenticated
   detail endpoint. It requires the same credentials as the rest of the API (the shared API key,
   the owner key or a session) and returns `200 OK` with the JSON
   `{ "status": "ok", "edition": "oss", "deployment_mode": "single-user", "bootstrap_redeemed": true|false, "storage_mounted": true|false }`;
@@ -1298,10 +1294,10 @@ Every deployed appliance exposes:
   exempt from authentication (`auth_middleware`); every other route, including this one, is
   authenticated without a new exemption, which is why the detail does not go on `/healthz`.
   Not implemented: implementation is test-first after this wording is reviewed.
-- `ah server healthcheck` (M7, approved 2026-11-29 by operator, relayed by fm-mgr): the hidden local probe of the
+- `ah server healthcheck` (M7, approved 2026-11-29 by operator): the hidden local probe of the
   hub's container image; it performs the `GET /api/v1/healthz` above against the local listener,
   verifying the internal root, and exits `0` only on `200` with status `ok`
-  ([CLI/server.md](CLI/server.md#ah-server-healthcheck-hidden-m7-approved-2026-11-29-by-operator-relayed-by-fm-mgr)).
+  ([CLI/server.md](CLI/server.md#ah-server-healthcheck-hidden-m7-approved-2026-11-29-by-operator)).
 - `ah server status` (run locally on the appliance): verifies that `/var/lib/ah` is a separate
   mountpoint, checks SVID CA certificate validity, confirms SQLite/PostgreSQL connectivity, and
   reports connected fleet executors (the selection block, the certificate expiry and the connectivity
@@ -1311,7 +1307,7 @@ Every deployed appliance exposes:
   ([`CLI/server.md` § `ah server status`](CLI/server.md#ah-server-status)), so `sudo ah server status`
   works on an appliance without any environment.
 
-_Amended 2026-11-23 (M6; operator decision relayed by fm-mgr; the drafted wording awaits the
+_Amended 2026-11-23 (M6; operator decision; the drafted wording awaits the
 operator's review):_ earlier versions of this section and of § Runtime Selection named
 `GET /api/v1/health` and gave it the four deployment fields. The REST server has no such route:
 `/api/v1/healthz` is the real public endpoint and answers `{status, timestamp}` only. The operator
