@@ -28,7 +28,7 @@
   | ews-a (closed 2026-11-15)      | EWS3, EWS4, EWS5   | the selection-code chain; its host, nixos-ci-bare-004, is now the landing gate's; EWS5's remainder is a fresh session after EWS8 |
   | (fresh session, Linux host)    | EWS9               | MAS-AREQ9, weekly-window admission; launched by the manager after EWS8 lands, on a host that `fleet-campaign capacity` says has room |
   | (not launched)                 | EWS9b              | the weekly gate's estimator inputs, split from EWS9 on 2026-11-26 (plan change by the manager); planned, after EWS9 |
-  | (not launched)                 | EWS13              | the WebUI's admission problem per account, only a problem (operator 2026-12-04), split from EWS9 on 2026-11-26 (the manager); window ews13@selection-and-accounts, launched 2026-12-24 |
+  | (fresh session, Linux host)    | EWS13              | the WebUI's admission problem per account, only a problem (operator 2026-12-04), split from EWS9 on 2026-11-26 (the manager); window ews13@selection-and-accounts, launched 2026-12-24 |
   | (not launched)                 | EWS15              | optional renderings of the per-account detail EWS13's default view leaves out (2026-12-04); after EWS13's wire |
   | (fresh session, Linux host)    | EWS10              | the WebUI binding (Option A, operator 2026-11-21); launched by the manager as ews10@selection-and-accounts                           |
   | selmetrics@selection-and-accounts (nixos-ci-bare-003) | EWS11 | the OBS-AREQ17 proxy counters (operator 2026-11-21); launched by the manager 2026-11-22, branch =selmetrics= |
@@ -3684,10 +3684,10 @@
       new operator answer: a routine design serving an approved requirement (AL-AREQ1), only optional fields,
       the pattern the operator approved for EWS10; the owning manager reviews such designs under the
       operator's rule of 2026-12-21.
-    - 2026-12-24, choices made in the spec with this plan (ews13@selection-and-accounts), for the manager's
-      review: (1) the record lacked a 5-hour refusal's reset, so =window_resets_at_ms= is added to it; (2) a
-      refusal lapses at that reset, or 10 minutes after the decision when there is none; (3) =unavailable= is
-      not shown, because an idle account is normally in that state.
+    - 2026-12-24, choices made in the spec with this plan (ews13@selection-and-accounts), accepted by the
+      manager on 2026-12-24: (1) the record lacked a 5-hour refusal's reset, so =window_resets_at_ms= is
+      added to it; (2) a refusal lapses at that reset, or 10 minutes after the decision when there is none;
+      (3) =unavailable= is not shown, because an idle account is normally in that state.
 
 ** EWS15: Optional renderings of the per-account selection detail
    :PROPERTIES:
