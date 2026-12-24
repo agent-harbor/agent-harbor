@@ -591,7 +591,10 @@ Manager decisions (fsa-mgr; reversible by the operator):
     build: a debug build reads the test key variables. On Linux a Secret
     Service must be running and unlocked, with the default =[history]
     key-storage=. A keychain prompt is the operator's to answer.
-  - 1. Look for the entry in the account's store without showing its secret
+  - 1. Log in to the throwaway OS user account. Never run this check on an
+    account that already uses Agent Harbor: step 3 would read its real key
+    and step 4 would delete it. Then look for the entry in the account's
+    store without showing its secret
     (macOS: =security find-generic-password -s agent-harbor.daemon-db -a
     daemon-key-v1=, without =-w=; Windows: =cmdkey /list=; Linux: the
     desktop's password manager). Expected: no such entry. If there is one,
