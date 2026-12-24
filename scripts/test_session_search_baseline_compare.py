@@ -422,6 +422,21 @@ class Refusals(Case):
         self.write(f"baseline/{STEM}.tsv", "")
         self.refused("header is not 'rank host agent session")
 
+    def test_a_row_of_another_agent_without_a_uuid(self):
+        # The hits hold the very text of the row, so only a refusal keeps it from counting as found.
+        self.search(*[results(hit(uid(1)), hit("logs/notes.jsonl"), hit("-"))] * 2)
+        for agent in ("codex", "agy", "opencode"):
+            for rank in ("LINKED", "MENTION"):
+                for session in ("logs/notes.jsonl", "-"):
+                    with self.subTest(agent=agent, rank=rank, session=session):
+                        bad = row(rank, session, agent)
+                        self.baseline(row("LINKED", uid(1)), bad)
+                        self.refused(f"{STEM}.tsv line 3: the '{agent}' row has no UUID in its session or file")
+                        self.baseline(row("LINKED", uid(1)))
+                        self.baseline(bad, name=f"{STEM}.host-m")
+                        self.refused(f"{STEM}.host-m.tsv line 2: the '{agent}' row has no UUID in its session or file")
+                        os.remove(os.path.join(self.dir, f"baseline/{STEM}.host-m.tsv"))
+
     def test_results(self):
         for doc, reason in (
             ({"schema_version": 1, "query": "x", "errors": []}, "is an error document"),

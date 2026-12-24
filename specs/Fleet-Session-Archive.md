@@ -1912,9 +1912,10 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     session id, as an import registers it (§3): for `claude` the last
     component of `session` (`find` writes a sub-agent as
     `<parent>/agent-<id>`, and a sub-agent is a session of its own); for any
-    other agent the last UUID in `session`, else the last UUID in `file`,
-    else `session` itself. Keys ignore case. Rows with one key are one
-    session, whichever hosts hold a copy.
+    other agent the last UUID in `session`, else the last UUID in `file`. A
+    row of another agent with no UUID in either is refused: any other text
+    could match a hit of an unrelated session. Keys ignore case. Rows with
+    one key are one session, whichever hosts hold a copy.
   - **What must be found.** Every session with a row ranked `LINKED` or
     `CREATED`: the candidates for the pull request's creator and closer. The
     baseline cannot narrow them further, because `touched` is when a session
@@ -1951,7 +1952,9 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     marked `incomplete-search`. Neither changes a pull request's verdict.
   - **Strict input.** These are refused, with the reason on stderr, nothing on
     stdout and exit status `2`: a file whose header or columns are not as
-    above, an unknown rank, a URL that is no GitHub pull request, two
+    above, an unknown rank, a row that names no session or whose agent is not
+    `claude` and that holds no UUID (the message names the file, line and
+    agent), a URL that is no GitHub pull request, two
     sample rows with one stem, a sampled pull request without a baseline
     file, a `.tsv` in the baseline that belongs to no sampled pull request, a
     rerun with a row that is not in `<stem>.tsv` (the message names the rerun

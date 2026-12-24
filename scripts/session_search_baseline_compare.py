@@ -99,7 +99,7 @@ def stem_of(url: str, where: str) -> str:
     return "-".join(match.groups())
 
 
-def session_key(agent: str, session: str, file: str) -> str:
+def session_key(agent: str, session: str, file: str, where: str) -> str:
     """The native session id a baseline row stands for (spec: "Sessions, not rows")."""
     if agent == "claude":
         return session.rsplit("/", 1)[-1].lower()
@@ -107,7 +107,7 @@ def session_key(agent: str, session: str, file: str) -> str:
         found = UUID.findall(text)
         if found:
             return found[-1].lower()
-    return session.lower()
+    raise InputError(f"{where}: the '{agent}' row has no UUID in its session or file")
 
 
 def read_sample(path: str) -> Dict[str, str]:
@@ -147,7 +147,7 @@ def read_baseline(path: str) -> Dict[str, Dict[str, Any]]:
         triage = row["rank"].endswith(TRIAGE)
         rank = row["rank"][: -len(TRIAGE)] if triage else row["rank"]
         _require(rank in RANKS, where, f"unknown rank '{row['rank']}'")
-        key = session_key(row["agent"], row["session"], row["file"])
+        key = session_key(row["agent"], row["session"], row["file"], where)
         _require(key not in ("", "-"), where, "names no session")
         session = sessions.setdefault(key, {"agent": row["agent"], "hosts": set(), "ranks": set()})
         session["hosts"].add(row["host"])
