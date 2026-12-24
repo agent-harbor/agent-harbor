@@ -1,0 +1,72 @@
+#+TITLE: A refused boot can still change the owner and mode of a retained data volume's root
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor 917dd5b980 (review of the refused-boot fix of milestone M7b); not observed in a run
+  :area: nix/nixos-modules/ah-fleet-hub.nix (=systemd.tmpfiles.rules=, the rule for =cfg.stateDir=); the hub account (=users.users.ah=, no fixed uid)
+  :spec: specs/One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database (Appliance Image), 6. Failure behaviour
+  :kind: defect (a gap against the spec; the failure needs an image change to show)
+  :severity: low (no data is read, moved or deleted; the root's owner and mode can change on a refused boot)
+  :END:
+
+* Observed
+
+  The refused-boot fix (issues/2026-12-23-a-refused-runtime-selection-still-creates-the-hub-directory-tree-on-a-retained-volume.org)
+  removed the boot-time tmpfiles rules for the volume's tree under runtime
+  selection, but kept the rule for the root of the state directory:
+
+  #+begin_example
+  d /var/lib/ah 0700 ah ah -
+  #+end_example
+
+  For =d=, systemd-tmpfiles adjusts the mode and ownership of a directory
+  that already exists
+  (https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html,
+  type =d=). The volume's mount is =nofail=, so it is not ordered before
+  =systemd-tmpfiles-setup.service=, and on a retained volume the rule can
+  run after the volume is mounted (the race the refused-boot fix
+  describes). It then applies to the volume's root.
+
+  The hub account is a system user with no fixed uid
+  (=ah-fleet-hub.nix=, =users.users.${defaultAccount}=: =isSystemUser=,
+  no =uid=). On a volume that the same image wrote, the root already is
+  =0700 ah:ah=, so the rule changes nothing; the boot test checks that.
+  On a volume written by an image that gave =ah= another uid, the rule
+  re-owns the root to this image's =ah=, in a boot whose selection may
+  then be refused.
+
+* Expected
+
+  [[file:../specs/One-Click-Cloud-Launchers.md::*Runtime Selection of TLS Mode and Database (Appliance Image)][One-Click-Cloud-Launchers.md § Runtime Selection]],
+  6. Failure behaviour (approved 2026-12-24): apart from the empty
+  =config/= directory the selection unit prepares and the launcher's
+  =bootstrap.json= handoff, "the volume holds afterwards exactly what it
+  held before the boot". The root's owner and mode are part of what it
+  held.
+
+* Suggested direction
+
+  One of these, as a follow-up after milestone M8:
+
+  - Pin the hub account's uid and gid in the module (=users.users.ah.uid=,
+    =users.groups.ah.gid=), so every image agrees on them and the rule is
+    a no-op on any volume a hub wrote. Choosing the number is a decision:
+    it must not collide with other system ids on the appliance image.
+  - Under runtime selection, leave the root out of the boot-time rules
+    too, and create or adjust it only after a successful selection, in the
+    gated units' =layoutScript=. The mount point itself needs no rule
+    (systemd creates it for the mount), but check what on the root file
+    system expects =/var/lib/ah= before the volume is mounted: cloud-init
+    writes =/var/lib/ah/bootstrap.json= there, and the root's mode then
+    guards that payload until the volume-mount unit moves it.
+
+  Either way the boot test gains a check that a refused boot leaves the
+  root's owner and mode as the volume had them, with a volume whose root
+  is owned by another uid.
+
+* Related
+
+  - issues/2026-12-23-a-refused-runtime-selection-still-creates-the-hub-directory-tree-on-a-retained-volume.org
+    (fixed): the same race, for the tree below the root.
