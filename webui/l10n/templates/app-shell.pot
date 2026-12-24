@@ -41,7 +41,7 @@ msgid "No live session"
 msgstr ""
 
 #. message: the error the server or the network reported
-#: webui/app/src/components/common/InboxNavigation.tsx:97
+#: webui/app/src/components/common/InboxNavigation.tsx:98
 msgid "The inbox could not be read: {$message}"
 msgstr ""
 
@@ -61,7 +61,7 @@ msgstr ""
 msgid "The schedule is disabled"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:185
+#: webui/app/src/components/common/InboxNavigation.tsx:186
 msgid "Inbox by voice: on"
 msgstr ""
 
@@ -73,7 +73,7 @@ msgstr ""
 msgid "New Workspace"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:296
+#: webui/app/src/components/common/InboxNavigation.tsx:297
 msgid "The inbox lists only the sessions whose wait is known; the server builds the others’ in the background."
 msgstr ""
 
@@ -102,8 +102,8 @@ msgstr ""
 msgid "Index Local Recordings"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:428
-#: webui/app/src/components/common/InboxNavigation.tsx:438
+#: webui/app/src/components/common/InboxNavigation.tsx:429
+#: webui/app/src/components/common/InboxNavigation.tsx:439
 msgid "Waiting for you"
 msgstr ""
 
@@ -147,7 +147,7 @@ msgstr ""
 msgid "Steady weight profile — packs densely alongside active sessions."
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:487
+#: webui/app/src/components/common/InboxNavigation.tsx:516
 msgid "Nothing waits for you."
 msgstr ""
 
@@ -169,7 +169,7 @@ msgstr ""
 msgid "cumulative"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:185
+#: webui/app/src/components/common/InboxNavigation.tsx:186
 msgid "Inbox by voice"
 msgstr ""
 
@@ -265,7 +265,7 @@ msgstr ""
 msgid "Unable to load canvas replay"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:413
+#: webui/app/src/components/common/InboxNavigation.tsx:414
 #: webui/app/src/components/layout/Footer.tsx:421
 msgid "Next in inbox"
 msgstr ""
@@ -745,7 +745,7 @@ msgid "It may have been removed, or the link is wrong. Start a new conversation 
 msgstr ""
 
 #. done/total: how many sessions the server has indexed so far, of all
-#: webui/app/src/components/common/InboxNavigation.tsx:140
+#: webui/app/src/components/common/InboxNavigation.tsx:141
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -893,7 +893,7 @@ msgid "Send"
 msgstr ""
 
 #. seconds: how long the read has been running; s is the unit, seconds
-#: webui/app/src/components/common/InboxNavigation.tsx:108
+#: webui/app/src/components/common/InboxNavigation.tsx:109
 msgid "Loading the inbox… {$seconds} s"
 msgstr ""
 
@@ -1118,7 +1118,7 @@ msgstr ""
 msgid "Total"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:454
+#: webui/app/src/components/common/InboxNavigation.tsx:455
 msgid "Show all"
 msgstr ""
 
@@ -1221,7 +1221,7 @@ msgid "Close the completion menu"
 msgstr ""
 
 #. server: the name of a hub or daemon
-#: webui/app/src/components/common/InboxNavigation.tsx:470
+#: webui/app/src/components/common/InboxNavigation.tsx:471
 msgid "{$server} could not be read: its items are not shown."
 msgstr ""
 
@@ -1234,7 +1234,7 @@ msgstr ""
 msgid "Not now"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:326
+#: webui/app/src/components/common/InboxNavigation.tsx:327
 #: webui/app/src/pages/home/HomePageView.tsx:203
 msgid "Retry"
 msgstr ""
@@ -1337,7 +1337,7 @@ msgid "Manager conversation"
 msgstr ""
 
 #. explanation: why the item waits for the operator
-#: webui/app/src/components/common/InboxNavigation.tsx:346
+#: webui/app/src/components/common/InboxNavigation.tsx:347
 msgid "Inbox · {$explanation}"
 msgstr ""
 
@@ -1376,7 +1376,7 @@ msgctxt "AREQ status"
 msgid "rejected"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:118
+#: webui/app/src/components/common/InboxNavigation.tsx:119
 msgid "The server is reading every session’s history (after a restart this can take minutes)."
 msgstr ""
 
@@ -1414,12 +1414,12 @@ msgid "Execution destination"
 msgstr ""
 
 #. done/total: how many sessions the server has indexed so far, of all
-#: webui/app/src/components/common/InboxNavigation.tsx:155
+#: webui/app/src/components/common/InboxNavigation.tsx:156
 msgid "Indexing sessions… {$done}/{$total}"
 msgstr ""
 
 #. index of total: the item’s place in the inbox
-#: webui/app/src/components/common/InboxNavigation.tsx:356
+#: webui/app/src/components/common/InboxNavigation.tsx:357
 msgid "{$index} of {$total}"
 msgstr ""
 
@@ -1526,7 +1526,7 @@ msgid "Send (with a completion menu open: insert the row)"
 msgstr ""
 
 #. index of total: the item’s place in the inbox; explanation: why it waits
-#: webui/app/src/components/common/InboxNavigation.tsx:351
+#: webui/app/src/components/common/InboxNavigation.tsx:352
 msgid "Inbox item {$index} of {$total}: {$explanation}"
 msgstr ""
 
@@ -1552,6 +1552,14 @@ msgstr ""
 #. {$reset} is a short reset countdown like 25m
 #: webui/app/src/pages/home/HomeFleetSidebar.tsx:157
 msgid "At limit · {$reset}"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:490
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} matching {$query}}}\n"
+"* {{{$count} matching {$query}}}"
 msgstr ""
 
 #: webui/app/src/viewmodel/workspace-index-vm.ts:324
@@ -1644,7 +1652,7 @@ msgid ""
 "* {{{$count} live issues}}"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:150
+#: webui/app/src/components/common/InboxNavigation.tsx:151
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -1663,6 +1671,10 @@ msgstr ""
 
 #: webui/app/src/pages/home/HomePageView.tsx:746
 msgid "The Manager is working on it…"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:503
+msgid "Clear search"
 msgstr ""
 
 #: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:233

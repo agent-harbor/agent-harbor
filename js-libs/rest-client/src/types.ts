@@ -1549,7 +1549,7 @@ export interface InboxItem {
   managerRole?: string;
   /**
    * What the Manager did with the item, present once a Manager acted on it
-   * (specs/REST-Service/API.md § Inbox; specs/Manager-Agent.md FM-AREQ55).
+   * (specs/REST-Service/API.md § Inbox; specs/Manager-Agent.md FM-REQ55).
    * An item the Manager owns is not listed; its reframed question is, with
    * `reframes` naming it. Not sent by the server yet (API.md: not built);
    * the WebUI's stand-ins send it.
@@ -1567,6 +1567,21 @@ export interface InboxItem {
   call?: InboxCallVerdict;
   /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub (under `serverOrigin` for a connected server's). */
   note?: InboxNote;
+  /**
+   * The tags of the feedback request behind the item (specs/Agent-Feedback.md
+   * § Tags, AFB-REQ8): an `async_feedback` item's, and a `blocked_question`'s
+   * whose `requestId` names a feedback request. Absent when it has none. The
+   * inbox search reads them (`inbox-search.ts`).
+   */
+  tags?: string[];
+  /**
+   * The task of an item no session raised, when it has one (API.md § Inbox):
+   * the inbox search names such an item by its task's id and title, and
+   * `ah inbox tag` tags its request on the task route.
+   */
+  taskId?: string;
+  /** The title of {@link InboxItem.taskId}'s task, when it has one. */
+  taskTitle?: string;
 }
 
 /** The rough note an `unreviewed_note` item stands for (API.md § Inbox). */
@@ -1600,7 +1615,7 @@ export interface InboxSecurityApproval {
   summary: string;
 }
 
-/** An AREQ the Manager proposed that needs a person's approval (FM-AREQ40). */
+/** An AREQ the Manager proposed that needs a person's approval (FM-REQ40). */
 export interface InboxAreqApproval {
   key: string;
   title: string;
@@ -1621,7 +1636,7 @@ export interface InboxInteractiveCommand {
   pty: string;
 }
 
-/** What the Manager did with an inbox item (FM-AREQ55). */
+/** What the Manager did with an inbox item (FM-REQ55). */
 export type ManagerDispositionKind = 'answered' | 'reframed' | 'passed_on' | 'proposed';
 
 /** An inbox item's `managerDisposition`: the audit of the Manager's action on it. */
@@ -7357,6 +7372,11 @@ export interface CreateFeedbackRequest {
   /** Optional expiration timestamp */
   expiresAt?: string;
   /**
+   * Free-form tags (specs/Agent-Feedback.md § Tags, AFB-REQ8); the server
+   * normalizes them and refuses a list its rules refuse.
+   */
+  tags?: string[];
+  /**
    * The channel to deliver on. Normally omitted: the request returns on the
    * channel its task arrived on; a request with neither is refused.
    */
@@ -7515,10 +7535,32 @@ export interface FeedbackResponseItem {
   /**
    * Set by the server on a request a Manager's event fork creates while it
    * evaluates an inbox item: the item it reframes (specs/REST-Service/API.md
-   * § feedback requests; specs/Manager-Agent.md FM-AREQ55). Not sent by the
+   * § feedback requests; specs/Manager-Agent.md FM-REQ55). Not sent by the
    * server yet (API.md: not built); the WebUI's stand-ins send it.
    */
   reframes?: FeedbackReframes;
+  /** The request's tags (AFB-REQ8); `[]` (or absent, from an older server) when it has none. */
+  tags?: string[];
+}
+
+/**
+ * The body of `PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}/tags` and
+ * `PATCH /api/v1/sessions/{sessionId}/feedback/{requestId}/tags`, applied
+ * `clear` or `set`, then `remove`, then `add` (specs/Agent-Feedback.md § Tags).
+ */
+export interface FeedbackTagsChange {
+  add?: string[];
+  remove?: string[];
+  set?: string[];
+  clear?: boolean;
+}
+
+/** The answer of the tags routes: the tags the request carries after the change. */
+export interface FeedbackTagsResponse {
+  id: string;
+  taskId: string;
+  sessionId?: string;
+  tags: string[];
 }
 
 /** The original item a Manager's reframed question stands for. */
@@ -11014,7 +11056,7 @@ export const LIVE_ISSUE_STATUSES: readonly WorkspaceIssueStatus[] = [
 
 /**
  * An AREQ card's status as one checkout computes it: the AREQ ledger's stage
- * names (FM-AREQ42) up to `implemented`, from the card's status tag and the
+ * names (FM-REQ42) up to `implemented`, from the card's status tag and the
  * milestones that cite it, and the terminal ones.
  */
 export type WorkspaceAreqStatus =
