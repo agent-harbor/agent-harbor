@@ -642,6 +642,42 @@
     - crates/ah-cli/src/server/tls_internal.rs
     - crates/ah-cli/src/server/bootstrap_token.rs
 
+** M7b: Appliance boot test green (three defects that predate M8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :complexity: small
+   :END:
+
+   Interim milestone, inserted before M8: M8 does not close while the appliance boot test (=nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix=) is red, and a recorded issue does not stand in for a passing test. Run 20261223T211513Z-2700804 (ah 0ec5c5f6) passed M8's recovery scenario but was red on three defects that predate M8. This milestone fixes them.
+
+*** Deliverables
+    - [X] =pgcustom=: the boot test's two =hub.env= checks are stale. =hub.env= also carries =AH_DAEMON_ALLOWED_HOSTS=<domain>= when a domain is selected, by design (=crates/ah-cli/src/server/hub_selection.rs=, =write_runtime_outputs=). The file check now requires exactly the URL line plus that line when a domain is selected, and nothing else; the environment check compares the hub process's environment with =hub.env= line by line, not as one concatenated line. Written; red/green shown without a VM against the =hub.env= the run printed (the old checks fail on it, the new ones pass, and the new file check fails on an extra line); both checks pass on =pgcustom= in boot-test run 20261223T220459Z-3399151. The boot test passes as a whole in run 20261224T105659Z-1380288.
+    - [X] =ah-hub-volume-mount.service= no longer races systemd's own fsck and mount of the =ah-data= label (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org, both variants: the mount landing between the payload check and its copy, and the fsck holding the device so a staging mount fails). The script has one mounter: where the image has a mount unit it starts that unit and never mounts the device itself, and it moves cloud-init's payload only once the volume is mounted, reading the hidden root copy through a bind mount of =/=. The boot test now checks on every machine that the unit succeeded. Written; checked by a no-VM simulation of the script with stub commands; in boot-test run 20261223T220459Z-3399151 the unit succeeded on every machine. The boot test passes as a whole in run 20261224T105659Z-1380288.
+    - [X] A refused runtime selection leaves a retained volume unchanged (issues/2026-12-23-a-refused-runtime-selection-still-creates-the-hub-directory-tree-on-a-retained-volume.org; =sqlitevolpg=, and =pgvolsqlite= when the volume's mount wins the race). Cause: boot-time systemd-tmpfiles rules run after the retained volume's =nofail= label mount, which is not ordered before =systemd-tmpfiles-setup.service=. Fix (the operator approved the § 6 sentence and this fix on 2026-12-24): under runtime selection the hub module's boot-time rules create only the root of =/var/lib/ah= (=ah-fleet-hub.nix=; the gated units' =layoutScript= and =ah-hub-postgres-dir= create the tree after the selection), and the enrollment daemon module gains =createStateDirAtBoot= (default true), which the appliance turns off (=ah-bootstrap-from-carrier= creates the directory after the selection). The boot test passes as a whole in run 20261224T105659Z-1380288.
+
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Runtime Selection of TLS Mode and Database, 6. Failure behaviour
+      summary: OLD: a refused boot initialises no PostgreSQL cluster, creates no certificate or CA, generates no bootstrap token and writes no record; nothing is said about the rest of the volume. NEW: nor does the boot create anything else on the data volume: apart from the empty =config/= directory the selection unit prepares and the launcher's =bootstrap.json= handoff, the volume holds afterwards exactly what it held before, so a retained volume does not gain the hub's directory layout and a volume holding one database's data does not gain the other's directories. Why: the boot test already requires it, and a SQLite =db/= beside a PostgreSQL cluster contradicts the rule of § 2 that a volume's data decides its database.
+      commits: 917dd5b980e
+      approval: approved 2026-12-24 by operator (q-20261223T220758-2006bb)
+
+*** Verification
+    - test_name: ah-oss-hub-appliance-boot-test
+      file: nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix, run by =just test-nixos-oss-hub-appliance= (=tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance=) or the flake check =ah-oss-hub-appliance-boot-test=
+      description: The whole appliance boot test passes: every machine, with no problem listed. In particular =pgcustom='s =hub.env= checks, =ah-hub-volume-mount.service= succeeded on every machine (=check_volume_mount_unit=), and the refused boots of =pgvolsqlite= and =sqlitevolpg= leave the retained volume's tree as it was.
+      status: passed (run 20261224T105659Z-1380288 on this tree: every machine, no problem listed, test script finished in 583 s; ah 0ec5c5f6, built from a tree whose =crates/= and =Cargo.lock= equal this one's. Run 20261224T103531Z-1168100, before the review added the check that the volume-mount unit ran and stays active, also passed). Earlier runs were on a working tree that also held milestone M8's recovery machines: run 20261223T220459Z-3399151 (ah 0ec5c5f6), with the fixes for the first two deliverables, had one problem left, =[sqlitevolpg]= the refused boot changed the retained volume; run 20261223T211513Z-2700804, before those fixes, had four problems from the three defects.
+
+*** Key Source Files
+    - nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix - =check_postgres_selected=, =hub_env_lines=, =check_volume_mount_unit=
+    - packaging/cloud-launchers/common/ah-hub-volume-mount.sh (and its copies in hetzner/cloud-init.yaml and the Hetzner and DigitalOcean user-data.yaml.tftpl) - the single-mounter script
+    - nix/ah-oss-hub-appliance.nix - =ah-hub-volume-mount.service=, the =nofail= mount of the =ah-data= label
+    - nix/nixos-modules/ah-fleet-hub.nix, nix/nixos-modules/ah-enrollment-daemon.nix - the boot-time tmpfiles rules (the refused-boot fix)
+
+*** Outstanding Tasks
+    - [X] Run the appliance boot test again once the refused-boot fix is applied, and record the result (run 20261224T105659Z-1380288: passed).
+
 ** M8: Recovering a hub onto a retained data volume
    :PROPERTIES:
    :status: planned
