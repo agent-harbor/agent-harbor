@@ -70,7 +70,7 @@
 
 ** IN0: The operator approves Inference-Node.md and the amendments
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
