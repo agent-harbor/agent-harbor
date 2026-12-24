@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-12-24, milestone M7b: the check builds the expected hub.env from the selection and compares the process environment line by line; appliance boot test run 20261224T103531Z-1168100 passes as a whole)
   :recorded: 2026-12-23
   :observed_in: agent-harbor 68f915d97b; appliance boot test run 20261223T203511Z-2053795, machine =pgcustom=
   :area: nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix (=check_postgres_selected=); the behaviour it checks is in crates/ah-cli/src/server/hub_selection.rs (=write_runtime_outputs=)

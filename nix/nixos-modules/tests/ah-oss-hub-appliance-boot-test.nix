@@ -1001,7 +1001,7 @@ pkgs.testers.runNixOSTest {
           for marker in ("tls-acme", other, "refusal") + (("tls-internal-ca",) if custom else ("tls-custom",)):
               expect(machine, f"the marker {marker} does not exist", f"test ! -e {RUN}/{marker}")
           if postgres:
-              check_postgres_selected(machine)
+              check_postgres_selected(machine, domain=CUSTOM_DOMAIN if custom else None)
           else:
               expect(machine, "hub.env names no PostgreSQL database", f"! grep -q AH_HUB_POSTGRES_URL {RUN}/hub.env")
               expect(machine, "no PostgreSQL directory was created", f"test ! -e {VOL}/postgresql")
@@ -1058,13 +1058,25 @@ pkgs.testers.runNixOSTest {
               return ""
           return output.strip()
 
-      def check_postgres_selected(machine):
+      def hub_env_lines(domain):
+          """The lines hub.env holds when PostgreSQL is selected: the URL over the
+          local socket and, when a domain is selected, the host the hub answers
+          (crates/ah-cli/src/server/hub_selection.rs, write_runtime_outputs:
+          `AH_DAEMON_ALLOWED_HOSTS=<domain>` follows the URL)."""
+          lines = ["AH_HUB_POSTGRES_URL=postgresql:///ah?host=/run/postgresql&port=5432&user=ah"]
+          if domain:
+              lines.append(f"AH_DAEMON_ALLOWED_HOSTS={domain}")
+          return lines
+
+      def check_postgres_selected(machine, domain=None):
           """Spec section 2, postgresql: the cluster is on the volume, the units
-          run in order after the selection and the hub reads its URL from hub.env."""
+          run in order after the selection and the hub reads its URL from hub.env.
+          `domain` is the selected domain, if any."""
           n = machine.name
           env = machine.execute(f"cat {RUN}/hub.env")[1]
-          if not re.fullmatch(r"AH_HUB_POSTGRES_URL=postgresql:///ah\?host=/run/postgresql&port=5432&user=ah\n", env):
-              problems.append(f"[{n}] hub.env is not the hub's PostgreSQL URL over the local socket: {env!r}")
+          # Exactly these lines, in this order, and nothing else.
+          if env != "".join(line + "\n" for line in hub_env_lines(domain)):
+              problems.append(f"[{n}] hub.env is not the hub's PostgreSQL URL over the local socket (plus the allowed host when a domain is selected): {env!r}")
           expect(machine, "the cluster is on the volume", f"test -s {VOL}/postgresql/16/PG_VERSION")
           expect(machine, "postgresql/ and its cluster are 0700 postgres", f"test \"$(stat -c '%a %U:%G' {VOL}/postgresql {VOL}/postgresql/16 | tr '\\n' ' ')\" = '700 postgres:postgres 700 postgres:postgres '")
           expect(machine, "the volume's root stays the hub account's private directory", f"test \"$(stat -c '%a %U:%G' {VOL})\" = '700 ah:ah'")
@@ -1076,9 +1088,11 @@ pkgs.testers.runNixOSTest {
           entered = [int(unit_prop(machine, unit, "ActiveEnterTimestampMonotonic") or 0) for unit in chain]
           if not (0 < selected < entered[0] <= entered[1] <= entered[2] <= entered[3]):
               problems.append(f"[{n}] the PostgreSQL units and the hub did not start in order after the selection: selection {selected}, {dict(zip(chain, entered))}")
-          # The hub's process has the URL from hub.env; nothing else carries it.
+          # The hub's process has every line of hub.env (the URL among them) as
+          # one variable each; nothing else carries the URL. Line by line: the
+          # file has more than one line when a domain is selected.
           pid = unit_prop(machine, "ah-fleet-hub.service", "MainPID")
-          expect(machine, "the hub process reads AH_HUB_POSTGRES_URL from hub.env", f"tr '\\0' '\\n' < /proc/{pid}/environ | grep -qx \"$(cat {RUN}/hub.env | tr -d '\\n')\"")
+          expect(machine, "the hub process has every line of hub.env in its environment", f"test -s {RUN}/hub.env && while IFS= read -r line; do tr '\\0' '\\n' < /proc/{pid}/environ | grep -qxF -- \"$line\" || exit 1; done < {RUN}/hub.env")
           expect(machine, "the unit's own environment names no PostgreSQL URL", "! systemctl show -p Environment --value ah-fleet-hub.service | grep -q AH_HUB_POSTGRES_URL")
           # PostgreSQL's backups are pgBackRest's; the SQLite snapshot never ran.
           for unit in ("ah-hub-sqlite-backup.timer", "ah-hub-sqlite-backup.service"):
