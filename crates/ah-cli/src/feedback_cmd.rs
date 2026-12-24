@@ -32,6 +32,8 @@ pub enum FeedbackCommands {
     Respond(FeedbackRespondArgs),
     /// Withdraw a feedback request.
     Withdraw(FeedbackWithdrawArgs),
+    /// Change a feedback request's tags, at any time, whatever its status.
+    Tag(FeedbackTagArgs),
     /// Manage feedback content files.
     Content(FeedbackContentArgs),
 }
@@ -48,6 +50,86 @@ pub struct FeedbackListArgs {
     pub feedback_type: Option<String>,
     #[arg(long = "session")]
     pub session_id: Option<String>,
+    /// Only the requests carrying this tag (compared ignoring case).
+    #[arg(long = "tag")]
+    pub tag: Option<String>,
+}
+
+/// The tag changes `ah feedback tag` and `ah inbox tag` take
+/// (`specs/Agent-Feedback.md` § Tags, AFB-REQ8): applied `--clear` or
+/// `--set`, then `--remove`, then `--add`. The server normalizes the tags and
+/// refuses a list its rules refuse.
+#[derive(Debug, Clone, Default, Args)]
+pub struct TagChangeArgs {
+    /// Add a tag (repeatable).
+    #[arg(long = "add", value_name = "TAG")]
+    pub add: Vec<String>,
+    /// Remove a tag, compared ignoring case (repeatable).
+    #[arg(long = "remove", value_name = "TAG")]
+    pub remove: Vec<String>,
+    /// Replace every tag with these (repeatable).
+    #[arg(long = "set", value_name = "TAG", conflicts_with = "clear")]
+    pub set: Vec<String>,
+    /// Remove every tag.
+    #[arg(long = "clear")]
+    pub clear: bool,
+}
+
+impl TagChangeArgs {
+    /// The body of `PATCH …/tags`; an error naming the flags when none was
+    /// given, before anything is sent.
+    pub fn change(&self) -> Result<ah_rest_api_contract::FeedbackTagsChange> {
+        let change = ah_rest_api_contract::FeedbackTagsChange {
+            add: self.add.clone(),
+            remove: self.remove.clone(),
+            set: (!self.set.is_empty()).then(|| self.set.clone()),
+            clear: self.clear,
+        };
+        change.validate().map_err(|reason| {
+            anyhow::anyhow!("{reason} (give --add, --remove, --set or --clear)")
+        })?;
+        Ok(change)
+    }
+}
+
+/// `ah feedback tag`: change the tags of one feedback request of a task.
+#[derive(Debug, Clone, Args)]
+pub struct FeedbackTagArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    #[arg(long = "task")]
+    pub task_id: String,
+    pub feedback_id: String,
+    #[command(flatten)]
+    pub tags: TagChangeArgs,
+}
+
+/// The text line of a tags change's answer: the request and the tags it now
+/// carries, as `#tag`s (`(no tags)` when it has none).
+#[must_use]
+pub fn render_tags_line(response: &serde_json::Value) -> String {
+    let id = response["id"].as_str().unwrap_or_default();
+    format!("{id}\t{}", render_tags(&response["tags"]))
+}
+
+/// Tags as the CLI prints them: `#bios #release-gate`, or `(no tags)`. A
+/// character a tag may not hold (a server that does not enforce the rules may
+/// send one) is printed as `\u{XXXX}`, never raw
+/// ([`ah_rest_api_contract::escape_tag_for_display`]).
+#[must_use]
+pub fn render_tags(tags: &serde_json::Value) -> String {
+    let tags: Vec<String> = tags
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|tag| format!("#{}", ah_rest_api_contract::escape_tag_for_display(tag)))
+        .collect();
+    if tags.is_empty() {
+        "(no tags)".to_string()
+    } else {
+        tags.join(" ")
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -166,7 +248,31 @@ impl FeedbackArgs {
             FeedbackCommands::Show(args) => args.run(config, json).await,
             FeedbackCommands::Respond(args) => args.run(config, json).await,
             FeedbackCommands::Withdraw(args) => args.run(config, json).await,
+            FeedbackCommands::Tag(args) => args.run(config, json).await,
             FeedbackCommands::Content(args) => args.run(config, json).await,
+        }
+    }
+}
+
+impl FeedbackTagArgs {
+    async fn run(self, config: &Config, json_output: bool) -> Result<()> {
+        // Refused before any connection: a call that changes nothing.
+        let change = self.tags.change()?;
+        let target = self.rest.client(config)?;
+        let response: serde_json::Value = target
+            .patch_json(
+                &format!(
+                    "/api/v1/tasks/{}/feedback/{}/tags",
+                    urlencoding::encode(&self.task_id),
+                    urlencoding::encode(&self.feedback_id)
+                ),
+                &change,
+            )
+            .await?;
+        if json_output {
+            print_json_value(response)
+        } else {
+            write_stdout_line(render_tags_line(&response))
         }
     }
 }
@@ -185,6 +291,9 @@ impl FeedbackListArgs {
         if let Some(session_id) = self.session_id {
             params.push(("sessionId", session_id));
         }
+        if let Some(tag) = self.tag {
+            params.push(("tag", urlencoding::encode(&tag).into_owned()));
+        }
         if !params.is_empty() {
             path.push('?');
             path.push_str(
@@ -201,11 +310,14 @@ impl FeedbackListArgs {
         } else {
             let items = response["items"].as_array().cloned().unwrap_or_default();
             for item in items {
+                // Tags follow as `#tag`s, when the request has any.
+                let tags = item["tags"].as_array().filter(|tags| !tags.is_empty());
                 write_stdout_line(format!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}{}",
                     item["id"].as_str().unwrap_or_default(),
                     item["type"].as_str().unwrap_or_default(),
-                    item["status"].as_str().unwrap_or_default()
+                    item["status"].as_str().unwrap_or_default(),
+                    tags.map_or_else(String::new, |_| format!("\t{}", render_tags(&item["tags"])))
                 ))?;
             }
             Ok(())

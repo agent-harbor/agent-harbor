@@ -87,6 +87,17 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah lint",
         argv: &["lint"],
     },
+    // Inbox Question Tags IQT-M2: the search flags of `ah inbox list` and the
+    // tag changes of `ah inbox tag` (`specs/CLI/inbox.md`), pinned to the
+    // spec's OPTIONS blocks.
+    DocumentedCommand {
+        heading: "ah inbox list",
+        argv: &["inbox", "list"],
+    },
+    DocumentedCommand {
+        heading: "ah inbox tag",
+        argv: &["inbox", "tag"],
+    },
     // Fleet-Connect M11. Listed so the attach flags are pinned to the spec's
     // OPTIONS block, not merely that the command exists.
     DocumentedCommand {
