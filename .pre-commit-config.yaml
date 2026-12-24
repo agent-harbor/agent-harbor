@@ -583,6 +583,17 @@ repos:
         files: ^scripts/(?:(?:check|test_check)_cache_substitution\.py|fixtures/cache-substitution/.*\.json)$
         pass_filenames: false
 
+      - id: verify-session-import-reconcile
+        name: verify the session import's backfill reconciliation
+        # scripts/session_import_reconcile.py decides whether a host's
+        # backfill is complete (Fleet-Session-Archive.md §3, "The backfill's
+        # reconciliation"), and runs only by hand. This runs its tests on
+        # every change to it, so a wrong verdict is caught here.
+        entry: python3 -m unittest scripts/test_session_import_reconcile.py
+        language: system
+        files: ^scripts/(?:test_)?session_import_reconcile\.py$
+        pass_filenames: false
+
       - id: verify-app-icon
         name: verify the app-icon master and its Dock-size contrast
         # scripts/app_icon/ is the master every app-icon asset is generated
