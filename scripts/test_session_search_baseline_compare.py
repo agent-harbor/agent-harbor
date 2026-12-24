@@ -202,20 +202,51 @@ class Verdicts(Case):
             self.assertTrue(out.endswith("NOT ACCEPTED\n"))
             self.assertIn("search again", err)
 
-    def test_an_absent_index_pending_warns_and_does_not_fail(self):
+    def test_unknown_completeness_is_not_accepted_without_the_flag(self):
         self.baseline(row("LINKED", uid(1)))
         doc = results(hit(uid(1)))
         del doc["index_pending"]
         self.search(doc, results(hit(uid(1))))
         warning = "WARNING: 1 results files have no index_pending: whether the index was complete is unknown"
         code, out, _ = self.run_cmd("--require-accepted")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
         self.assertIn(warning + "\n", out)
-        code, out, err = self.run_cmd("--json")
-        self.assertEqual((code, json.loads(out)["completeness_unknown"]), (0, 1))
+        self.assertIn("\tfound\n", out)
+        self.assertTrue(out.endswith("\nNOT ACCEPTED\n"))
+        self.assertNotIn("--allow-unknown-completeness", out)
+        self.assertEqual(self.run_cmd()[0], 0)
+        code, out, err = self.run_cmd("--json", "--require-accepted")
+        doc = json.loads(out)
+        self.assertEqual((code, doc["completeness_unknown"], doc["unknown_completeness_allowed"], doc["accepted"]), (1, 1, False, False))
+        self.assertIn(warning, err)
+        # The flag accepts it, and the output keeps the warning and says that the flag was used.
+        code, out, _ = self.run_cmd("--require-accepted", "--allow-unknown-completeness")
+        self.assertEqual(code, 0)
+        self.assertIn(warning + "\nunknown completeness allowed by --allow-unknown-completeness\n", out)
+        self.assertTrue(out.endswith("\nACCEPTED\n"))
+        code, out, err = self.run_cmd("--json", "--require-accepted", "--allow-unknown-completeness")
+        doc = json.loads(out)
+        self.assertEqual((code, doc["unknown_completeness_allowed"], doc["accepted"]), (0, True, True))
         self.assertIn(warning, err)
         self.search(results(hit(uid(1))), None)
         self.assertNotIn("WARNING", self.run_cmd()[1])
+
+    def test_the_flag_is_reported_and_excuses_nothing_else(self):
+        self.baseline(row("LINKED", uid(1)))
+        flags = ("--require-accepted", "--allow-unknown-completeness")
+        both = results(hit(uid(1)))
+        self.search(both, both)
+        code, out, _ = self.run_cmd(*flags)
+        self.assertEqual(code, 0)
+        self.assertIn("\nunknown completeness allowed by --allow-unknown-completeness\n", out)
+        for url, body in ((results(hit(uid(1)), index_pending=3), both), (results(), both), (None, both)):
+            with self.subTest(url):
+                self.search(url, body)
+                if url is None:
+                    os.remove(os.path.join(self.dir, f"url/{STEM}.json"))
+                code, out, _ = self.run_cmd(*flags)
+                self.assertEqual(code, 1)
+                self.assertTrue(out.endswith("\nNOT ACCEPTED\n"))
 
 
 class SessionKeys(Case):
@@ -270,9 +301,42 @@ class Reruns(Case):
         self.search(results(), results(hit(uid(1))))
         before = [self.run_cmd(), self.run_cmd("--json")]
         long_name = "host-m.example"
-        self.baseline(row("CREATED", uid(2), host=long_name), row("LINKED", uid(3), host=long_name), name=f"{STEM}.host-m")
+        self.baseline(row("CREATED", uid(2).upper(), host=long_name), name=f"{STEM}.host-m")
         self.assertEqual([self.run_cmd(), self.run_cmd("--json")], before)
         self.assertIn(uid(2), before[1][1])
+
+    def test_a_rerun_row_that_was_not_merged_is_refused(self):
+        self.baseline(row("MENTION", uid(1)))
+        self.search(results(), results())
+        self.assertEqual(self.pull()["verdict"], "no-candidate")
+        for rank, key, reason in (
+            ("LINKED", uid(3), f"holds session '{uid(3)}', which '{STEM}.tsv' lacks"),
+            ("MENTION", uid(3), f"holds session '{uid(3)}', which '{STEM}.tsv' lacks"),
+            ("LINKED", uid(1), f"ranks session '{uid(1)}' LINKED, which '{STEM}.tsv' does not"),
+            ("MENTION+TRIAGE", uid(1), f"ranks session '{uid(1)}' MENTION+TRIAGE, which '{STEM}.tsv' does not"),
+        ):
+            with self.subTest(rank=rank, key=key):
+                self.baseline(row("MENTION", uid(1), host="host-m.example"), row(rank, key, host="host-m.example"), name=f"{STEM}.host-m")
+                self.refused(f"{STEM}.host-m.tsv: {reason}")
+
+    def test_every_rerun_of_every_pull_request_is_checked(self):
+        self.sample(URL, URL2)
+        for stem in (STEM, STEM2):
+            self.baseline(row("LINKED", uid(1)), name=stem)
+            self.search(*[results(hit(uid(1)))] * 2, stem=stem)
+        for stem in (STEM, STEM2):
+            for host in ("host-m", "host-n"):
+                with self.subTest(stem=stem, host=host):
+                    self.baseline(row("LINKED", uid(1)), row("LINKED", uid(9)), name=f"{stem}.{host}")
+                    self.refused(f"{stem}.{host}.tsv: holds session '{uid(9)}'")
+                    self.baseline(row("LINKED", uid(1)), name=f"{stem}.{host}")
+                    self.assertEqual(self.run_cmd("--require-accepted")[0], 0)
+
+    def test_a_malformed_rerun_is_refused(self):
+        self.baseline(row("LINKED", uid(1)))
+        self.search(results(hit(uid(1))), results(hit(uid(1))))
+        self.write(f"baseline/{STEM}.host-m.tsv", "")
+        self.refused(f"{STEM}.host-m.tsv: header is not 'rank host agent session")
 
     def test_the_rank_shown_is_the_one_that_made_the_session_required(self):
         self.search(results(), results())
@@ -283,7 +347,7 @@ class Reruns(Case):
     def test_a_dot_in_a_repository_name_is_not_a_rerun(self):
         self.sample(URL2)
         self.baseline(row("LINKED", uid(1)), name=STEM2)
-        self.baseline(row("LINKED", uid(2)), name=f"{STEM2}.host-m")
+        self.baseline(row("LINKED", uid(1)), name=f"{STEM2}.host-m")
         self.search(results(), results(), stem=STEM2)
         self.assertEqual(self.pull()["required"], plain(1))
 

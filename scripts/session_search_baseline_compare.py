@@ -9,8 +9,8 @@ authority for every rule below. The inputs are files only:
 
 * the sample (``source state url created closed``, tab-separated);
 * the baseline directory: ``<owner>-<repo>-<number>.tsv`` per pull request, as
-  ``fleet-session-search find`` prints it (``<owner>-<repo>-<number>.<host>.tsv``,
-  a rerun whose rows the first file already holds, is ignored);
+  ``fleet-session-search find`` prints it (``<owner>-<repo>-<number>.<host>.tsv``
+  is a rerun; the input is refused unless the first file already holds its rows);
 * two results directories of ``<owner>-<repo>-<number>.json``, the output of
   ``ah search --sessions --format json`` for the pull request's URL and for a
   sentence of its body.
@@ -122,15 +122,21 @@ def read_sample(path: str) -> Dict[str, str]:
     return sample
 
 
-def check_baseline(names: Sequence[str], stems: Sequence[str], where: str) -> None:
-    """Every stem has its ``<stem>.tsv``, and every other ``.tsv`` is a rerun, ``<stem>.<host>.tsv``."""
-    known = set(stems)
+def check_baseline(names: Sequence[str], stems: Sequence[str], where: str) -> Dict[str, List[str]]:
+    """The names of each stem's reruns, ``<stem>.<host>.tsv``.
+
+    Every stem must have its ``<stem>.tsv``, and every other ``.tsv`` must be a rerun.
+    """
+    reruns: Dict[str, List[str]] = {stem: [] for stem in stems}
     for name in names:
         stem = name[: -len(".tsv")]
-        if name.endswith(".tsv") and stem not in known:
-            _require(stem.rsplit(".", 1)[0] in known, f"{where}/{name}", "belongs to no pull request of the sample")
+        if name.endswith(".tsv") and stem not in reruns:
+            stem = stem.rsplit(".", 1)[0]
+            _require(stem in reruns, f"{where}/{name}", "belongs to no pull request of the sample")
+            reruns[stem].append(name)
     for stem in stems:
         _require(f"{stem}.tsv" in names, where, f"has no '{stem}.tsv'")
+    return reruns
 
 
 def read_baseline(path: str) -> Dict[str, Dict[str, Any]]:
@@ -147,6 +153,14 @@ def read_baseline(path: str) -> Dict[str, Dict[str, Any]]:
         session["hosts"].add(row["host"])
         session["ranks"].add((rank, triage))
     return sessions
+
+
+def check_rerun(path: str, main: str, sessions: Mapping[str, Mapping[str, Any]]) -> None:
+    """Refuse a rerun with a row that ``main``, the pull request's first file, lacks (spec: "Reruns are checked, not counted")."""
+    for key, rerun in read_baseline(path).items():
+        _require(key in sessions, path, f"holds session '{key}', which '{main}' lacks")
+        for rank, triage in sorted(rerun["ranks"] - sessions[key]["ranks"]):
+            _require(False, path, f"ranks session '{key}' {rank}{TRIAGE if triage else ''}, which '{main}' does not")
 
 
 def required_rank(session: Mapping[str, Any]) -> Optional[Tuple[str, bool]]:
@@ -230,16 +244,24 @@ def _verdict(required: int, searched: bool, pending: bool, missing: Sequence[Map
     return "found" if required else "no-candidate"
 
 
-def compare(sample_path: str, baseline_dir: str, results_dirs: Mapping[str, str], explained_path: Optional[str] = None) -> Dict[str, Any]:
+def compare(
+    sample_path: str,
+    baseline_dir: str,
+    results_dirs: Mapping[str, str],
+    explained_path: Optional[str] = None,
+    allow_unknown_completeness: bool = False,
+) -> Dict[str, Any]:
     """The whole comparison, as the ``--json`` object. Raises :class:`InputError`."""
     sample = read_sample(sample_path)
-    check_baseline(_list(baseline_dir), list(sample), baseline_dir)
+    reruns = check_baseline(_list(baseline_dir), list(sample), baseline_dir)
     explained = read_explained(explained_path, sample) if explained_path else {}
     present = {search: set(_list(results_dirs[search])) for search in SEARCHES}
     unused = dict(explained)
     pulls = []
     for stem, url in sample.items():
         sessions = read_baseline(os.path.join(baseline_dir, f"{stem}.tsv"))
+        for rerun in reruns[stem]:
+            check_rerun(os.path.join(baseline_dir, rerun), f"{stem}.tsv", sessions)
         ranks = {key: required_rank(s) for key, s in sessions.items()}
         required = {c: {key for key, r in ranks.items() if r is not None and r[1] == (c == "triage")} for c in CLASSES}
         found: Dict[str, Optional[Set[str]]] = {}
@@ -280,13 +302,15 @@ def compare(sample_path: str, baseline_dir: str, results_dirs: Mapping[str, str]
             }
         )
     totals = {v: sum(1 for p in pulls if p["verdict"] == v) for v in VERDICTS}
+    unknown = sum(1 for p in pulls for n in p["index_pending"].values() if n is None)
     return {
         "schema": COMPARE_SCHEMA,
         "pull_requests": pulls,
         "totals": totals,
         "unused_explanations": [{"url": sample[stem], "session": key, "reason": reason} for (stem, key), reason in unused.items()],
-        "completeness_unknown": sum(1 for p in pulls for n in p["index_pending"].values() if n is None),
-        "accepted": all(totals[v] == 0 for v in REFUSED_VERDICTS),
+        "completeness_unknown": unknown,
+        "unknown_completeness_allowed": allow_unknown_completeness,
+        "accepted": all(totals[v] == 0 for v in REFUSED_VERDICTS) and (unknown == 0 or allow_unknown_completeness),
     }
 
 
@@ -320,6 +344,8 @@ def render_table(result: Mapping[str, Any]) -> str:
         lines.append(f"unused explanation\t{u['url']}\t{_short(u['session'])}\t{u['reason']}")
     if completeness_warning(result):
         lines.append(completeness_warning(result))
+    if result["unknown_completeness_allowed"]:
+        lines.append("unknown completeness allowed by --allow-unknown-completeness")
     lines.append(", ".join(f"{v} {result['totals'][v]}" for v in VERDICTS))
     lines.append("ACCEPTED" if result["accepted"] else "NOT ACCEPTED")
     return "\n".join(lines) + "\n"
@@ -337,9 +363,13 @@ def main(argv: Optional[Sequence[str]] = None, stdout=None, stderr=None) -> int:
     ap.add_argument("--explained", help="TSV of missing sessions with the reason for each")
     ap.add_argument("--json", action="store_true", help=f"print one {COMPARE_SCHEMA} object")
     ap.add_argument("--require-accepted", action="store_true", help="exit 1 when the comparison is not accepted")
+    ap.add_argument(
+        "--allow-unknown-completeness", action="store_true", help="accept results files that do not say whether the index was complete"
+    )
     args = ap.parse_args(argv)
+    results = {"url": args.url_results, "body": args.body_results}
     try:
-        result = compare(args.sample, args.baseline, {"url": args.url_results, "body": args.body_results}, args.explained)
+        result = compare(args.sample, args.baseline, results, args.explained, args.allow_unknown_completeness)
     except InputError as e:
         print(f"session_search_baseline_compare: {e}", file=stderr)
         return EXIT_BAD_INPUT

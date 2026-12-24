@@ -1885,9 +1885,9 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
   server's search finds for the same pull requests.
   - **Command.** `scripts/session_search_baseline_compare.py`, with
     `--sample <tsv>`, `--baseline <dir>`, `--url-results <dir>` and
-    `--body-results <dir>`, and optionally `--explained <tsv>`, `--json` and
-    `--require-accepted`. It reads files only, calls no server and writes
-    nothing.
+    `--body-results <dir>`, and optionally `--explained <tsv>`, `--json`,
+    `--require-accepted` and `--allow-unknown-completeness`. It reads files
+    only, calls no server and writes nothing.
   - **Inputs.** A pull request's _stem_ is `<owner>-<repo>-<number>`, from
     its URL in the sample.
     - The sample has the columns `source state url created closed`. Only
@@ -1899,10 +1899,15 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
       `ah search --sessions` at `--limit 100` ([CLI/search.md](CLI/search.md),
       "Session search output"): in the first directory for the pull
       request's URL, in the second for a sentence of its body.
-  - **Reruns are ignored.** A `<stem>.<host>.tsv` beside `<stem>.tsv` is the
-    output of a rerun for a host that did not answer the first time. Its rows
-    are already in `<stem>.tsv`, under the host's short name, so it is not
-    read: reading both would count a session under two hosts.
+  - **Reruns are checked, not counted.** A `<stem>.<host>.tsv` beside
+    `<stem>.tsv` is the output of a rerun for a host that did not answer the
+    first time. Its rows must already be in `<stem>.tsv`, where the host may
+    have a shorter name. Every rerun is read, and the input is refused when
+    one holds a session that `<stem>.tsv` lacks, or gives a session a rank it
+    does not have there: the comparison would otherwise never look for that
+    session and could call the pull request complete. The comparison does not
+    merge the rows itself, because that would hide a broken baseline. A
+    rerun's rows add no session and no host to the result.
   - **Sessions, not rows.** A row's session is keyed by the agent's native
     session id, as an import registers it (§3): for `claude` the last
     component of `session` (`find` writes a sub-agent as
@@ -1932,19 +1937,25 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     `index_pending` above zero, `missing` when a session is missing and not
     explained, `explained` when every missing one is, `no-candidate` when the
     baseline has no session that must be found, else `found`. The comparison
-    is accepted when none is `not-searched`, `incomplete` or `missing`.
+    is accepted when none is `not-searched`, `incomplete` or `missing`, and
+    the index is known to have been complete (next item).
   - **Incomplete searches.** A server that does not send `index_pending`
     leaves unknown whether its index was complete: the comparison prints a
-    warning with the number of such results files. Where a search may have
+    warning with the number of such results files, and is not accepted.
+    `--allow-unknown-completeness` accepts it all the same. Whenever that
+    flag is given the output says so, in the table and in `--json`
+    (`unknown_completeness_allowed`). It does not excuse an `index_pending`
+    above zero. Where a search may have
     missed a session for another reason (it was `truncated`, it names
     `unserved` parts, or its hits reach its `limit`), the pull request is
-    marked `incomplete-search`. Neither changes the verdict.
+    marked `incomplete-search`. Neither changes a pull request's verdict.
   - **Strict input.** These are refused, with the reason on stderr, nothing on
     stdout and exit status `2`: a file whose header or columns are not as
     above, an unknown rank, a URL that is no GitHub pull request, two
     sample rows with one stem, a sampled pull request without a baseline
     file, a `.tsv` in the baseline that belongs to no sampled pull request, a
-    results file that is malformed, is an error document or whose
+    rerun with a row that is not in `<stem>.tsv` (the message names the rerun
+    and the session's key), a results file that is malformed, is an error document or whose
     `schema_version` is not `1`, and one whose echoed query (`request.q`) is
     not the pull request's URL in the first directory, or contains it in the
     second.
