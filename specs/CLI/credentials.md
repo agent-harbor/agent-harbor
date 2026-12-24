@@ -1279,8 +1279,9 @@ OUTPUT
   ({at_ms, window (five_hour | weekly), five_hour_limit (present | absent |
   unknown), outcome (admitted | denied | unavailable), reason?,
   live_sessions, load?, threshold, budget?, projected?, weekly? {capacity,
-  remaining, reserve, time_left_ms, projected}}); budget is the headroom the
-  gate used, and load is left out when it is not finite. All three are
+  remaining, reserve, time_left_ms, projected}, window_resets_at_ms?});
+  window_resets_at_ms is the reset of the window that decided, left out when
+  it has none; budget is the headroom the gate used, and load is left out when it is not finite. All three are
   added by the command from this host's store (the proxy's health and
   admissions files and the registry), not served by the daemon; --watch
   --json does not carry them yet.

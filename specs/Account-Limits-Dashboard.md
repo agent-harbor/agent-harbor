@@ -4535,6 +4535,21 @@ account name beyond the account id it already holds. An older hub ignores the un
 proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
 (`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).
 
+**Admissions (EWS13).** The remote proxy's batch also carries, optionally, the latest decision its admission
+gate made on each account: `admissions: [{account_id, at_ms, window, five_hour_limit, outcome, reason?,
+live_sessions, load?, threshold, budget?, projected?, weekly?, window_resets_at_ms?}]`, omitted when empty.
+An element is the record of `account-admissions.json`
+([Credentials-Management.md § Weekly-window admission](Credentials-Management.md#mas-weekly-admission),
+Observation) with its account id, every value copied (`MAS-CON1`), whatever the outcome: `admitted`, `denied`
+or `unavailable`. The rules are those of Bindings above: accepted **only** from a proxy service token with
+`account-limits:write` (`403` otherwise), at most one element per account and at most 500 per batch
+(`ACCOUNT_LIMIT_ADMISSIONS_MAX_BATCH`; `400` otherwise), a refused batch storing nothing; the strictly newest
+`at_ms` wins, so a replay, an older or an equal record changes nothing; `at_ms` and `window_resets_at_ms` are the
+proxy host's clock, not corrected for skew; `accepted` names `admissions` once stored; the proxy sends what
+the hub has not acknowledged, and a restarted one sends every record once more. The hub keeps one row per
+account, the latest only. An older hub ignores the member and an older proxy sends none. Deploy order: hub,
+then proxy host, then WebUI.
+
 **What was missing before AL39.** § Batch payload said a batch element carries
 "window or credential-facts fields". As built by AL16 and AL17 a batch carried
 window observations only (`AccountLimitObservationsBatch.observations` and
@@ -5459,6 +5474,12 @@ this binding" and the reason next to the weekly reset and the unspent share, and
 absent. The contract is `crates/ah-rest-api-contract/src/account_limits.rs`; `public-repo/api/openapi.json`
 is regenerated from it.
 
+**`latest_admission` (EWS13).** The same two answers carry, optionally, `latest_admission`: the element of
+`admissions` the hub holds for the account ([Push](#push-every-collection-point-to-the-hub)), without its
+`account_id`. It is served whatever its outcome and age; which decisions are a problem worth showing is the
+display's choice ([The admission problem line](#the-admission-problem-line)). It is omitted, never `null`, by a
+hub that predates it and for an account no gate has decided on. The SSE stream gains no event for it.
+
 A fallback's row of `collectors[]` also carries its exercise (AL23, see
 [Collector health](#collector-health)): `last_exercise_outcome` (`agree`,
 `disagree`), `last_exercise_at_ms`, and `disagrees_with`, the primary
@@ -6314,6 +6335,35 @@ window, label, confirmed, stale, age, source}`, or `null` when there is no readi
 - **Sign-in notice.** A WebUI that has not signed in (`401
 data-auth-required`) shows the same notice that the history sidebar shows
   (naming `ah webui --open`), not an empty list.
+
+#### The admission problem line
+
+Serves: AL-AREQ1 ("Problems only"). Milestone EWS13.
+
+An account whose admission is a current problem has one line in its row of the table, visible without
+expanding the row. It names the gating window, the reason, when the gate refused, and until when at the
+latest, for example "Refused by the weekly limit 5m ago: expected use exceeds what is left; until Thu
+15:00 at the latest". The window, the reason and both times are those of `latest_admission`, never
+recomputed from the meters (`MAS-CON1`). "At the latest" because the window's reset bounds the wait: the gate
+may admit a session sooner.
+
+The line is shown exactly while all of these hold, evaluated at the render time so that it goes away with the
+clock and needs no new answer:
+
+- **The outcome is `denied`.** `admitted` is not a problem. `unavailable` is not a refusal: the gate could not
+  decide and only the shipped cap applies, which is the usual state of an account that has not served
+  for a while (its reading is older than the gate accepts). An outcome the client does not know shows nothing.
+- **The refusal has not lapsed.** It lapses at `window_resets_at_ms`: the quota it was refused on is
+  gone, so without a newer decision nothing says that the account is refused. A refusal without that time (a
+  continuously rolling window, or a record written by an older proxy) shows no "until" and lapses 10
+  minutes after `at_ms`, the time after which the gate itself reopens an account it has not refused again
+  (`CLOSED_RELEASE_AFTER_MS`).
+
+A newer decision replaces the record, so an account admitted later loses the line at the next snapshot. The
+gate decides on every eligible account at each opening of a session of its agent; between openings the line
+stands, and its "ago" tells its age.
+
+An account with no line gets nothing in its place: no "admitted" text and no empty element.
 
 #### Numeric usage coloured by severity (AL54, planned)
 

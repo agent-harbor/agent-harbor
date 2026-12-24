@@ -5441,15 +5441,20 @@ weekly one, and the same question is asked of it, with a horizon of days instead
   for the first slot of an opening (the gating window, the outcome, for a refusal its reason,
   `over_budget`, `no_budget` or for the 5-hour gate `closed`, the live sessions counted, the load
   and threshold, the headroom, the projected consumption and, for the weekly gate, `Ĉ_w`, the
-  remaining quota, the reserve and `T_r`). The headroom is the budget the gate tested against:
+  remaining quota, the reserve and `T_r`), and `window_resets_at_ms`, the reset instant of the
+  window that decided: the decision's own time plus the time left the decision states for its
+  binding window, absent when the gate could not decide or the window rolls continuously and has no
+  reset instant. That reset is the latest time at which the refused account is let in again, not a
+  forecast: the gate may admit a session earlier. The headroom is the budget the gate tested against:
   `Ĉ_w · r_f − R(T_r)` for the weekly gate and `(1 − μ) R_eff` of the binding window for the
   5-hour gate. Every number is copied from the gate's decision, so a status surface shows what the
   gate decided and evaluates nothing again (`MAS-CON1`); `ah credentials status` on that host reads
-  the file (`specs/CLI/credentials.md`). The WebUI shows the same record once it reaches the hub,
-  which no wire field carries yet. The wire is proposed, pending the operator, in the shape of
-  Option A of EWS10: an optional `admissions` member of the observations batch, accepted from a
-  proxy credential only, the newest `at_ms` per account winning, kept in a hub table (SQLite and
-  Postgres) and served as `latest_admission` on `AccountLimits` (milestone EWS13). The exporter's family is
+  the file (`specs/CLI/credentials.md`). The proxy host also uploads the record to the hub
+  (the optional `admissions` member of the observations batch), which keeps the newest per account and
+  serves it as `latest_admission`
+  ([Account-Limits-Dashboard.md § Push](Account-Limits-Dashboard.md#push-every-collection-point-to-the-hub),
+  milestone EWS13). The WebUI shows it only when it is a current refusal
+  ([The admission problem line](Account-Limits-Dashboard.md#the-admission-problem-line)). The exporter's family is
   `admission_decisions_total{agent,decision,cause,window}`, with `window="none"` for a decision
   about no one account's gate, and the interrupted sessions are
   `account_weekly_limit_interrupted_sessions_total` (`specs/Remote-LLM-Proxy.md` § Selection and

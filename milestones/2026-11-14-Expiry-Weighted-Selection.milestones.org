@@ -28,7 +28,7 @@
   | ews-a (closed 2026-11-15)      | EWS3, EWS4, EWS5   | the selection-code chain; its host, nixos-ci-bare-004, is now the landing gate's; EWS5's remainder is a fresh session after EWS8 |
   | (fresh session, Linux host)    | EWS9               | MAS-AREQ9, weekly-window admission; launched by the manager after EWS8 lands, on a host that `fleet-campaign capacity` says has room |
   | (not launched)                 | EWS9b              | the weekly gate's estimator inputs, split from EWS9 on 2026-11-26 (plan change by the manager); planned, after EWS9 |
-  | (not launched)                 | EWS13              | the WebUI's admission problem per account, only a problem (operator 2026-12-04), split from EWS9 on 2026-11-26 (the manager); proposed, a wire change for the operator |
+  | (not launched)                 | EWS13              | the WebUI's admission problem per account, only a problem (operator 2026-12-04), split from EWS9 on 2026-11-26 (the manager); window ews13@selection-and-accounts, launched 2026-12-24 |
   | (not launched)                 | EWS15              | optional renderings of the per-account detail EWS13's default view leaves out (2026-12-04); after EWS13's wire |
   | (fresh session, Linux host)    | EWS10              | the WebUI binding (Option A, operator 2026-11-21); launched by the manager as ews10@selection-and-accounts                           |
   | selmetrics@selection-and-accounts (nixos-ci-bare-003) | EWS11 | the OBS-AREQ17 proxy counters (operator 2026-11-21); launched by the manager 2026-11-22, branch =selmetrics= |
@@ -2417,7 +2417,7 @@
     - [X] Status surfaces: the gating window and the headroom used in =ah credentials status= and the
       exporter; admissions and refusals by =window="five_hour"|"weekly"=; interrupted sessions at a
       weekly limit (S7, Notes of 2026-11-26). The WebUI's part moved to EWS13 (the manager,
-      2026-11-26): it needs a wire field that the operator decides first.
+      2026-11-26): it needs a wire field.
     - [X] The simulator binds =absent= accounts through the weekly gate and =X15= is run (=SEL-T-131=; S8, Notes of 2026-11-26):
       fail-safe caps 25, 50, 100 and reserves 5%, 10%, 20%; the numbers of =MAS-AREQ9= and of
       =MAS-AREQ7= (a), (b), (d) go to the manager and, through the manager, to the operator, who
@@ -2852,8 +2852,8 @@
       SQLite and Postgres migrations and an =AccountLimits= field, the shape EWS10 needed an operator
       decision for (Option A, 2026-11-21). Proposed: the same Option A shape, =admissions= in the batch
       (proxy credential only, newest =at_ms= wins) and =latest_admission= on =AccountLimits=, served from
-      the same record. The manager moved the WebUI part to EWS13 (2026-11-26), proposed in that shape and
-      not approved; the deliverable is ticked for =ah credentials status= and the exporter. *Tests* (red
+      the same record. The manager moved the WebUI part to EWS13 (2026-11-26), in that shape
+      (accepted 2026-12-24, EWS13); the deliverable is ticked for =ah credentials status= and the exporter. *Tests* (red
       under their mutations, green with the change): SEL-T-137 =test_admission_decisions_by_gating_window=
       and =test_weekly_gated_openings_end_to_end= (a real =serve-remote= at cap 25; its first run was red
       because the fixture's cap of 2 turned two openings into =cap_override=), SEL-T-138 (EWS11's
@@ -3542,7 +3542,7 @@
 
 ** EWS13: The WebUI shows an account's admission problem, and only a problem
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: EWS9
    :complexity: medium
    :requires: os.linux
@@ -3557,37 +3557,137 @@
    The full decision for every account (gating window, outcome, headroom) is an optional rendering,
    EWS15, not this milestone.
 
-   Still a wire change, and the operator decides a wire change before it is built, as for EWS10
-   (Option A, 2026-11-21); the manager brings the wire shape to the operator. Until then this
-   milestone is spec text only: planned, nothing built (the milestone vocabulary has no "proposed"
-   status). The WebUI's only per-account source is the hub's =GET /account-limits=, and the hub
-   learns of a proxy's decisions only through the observations batch, so the record the proxy host
-   keeps (=account-admissions.json=, Credentials-Management.md § Weekly-window admission, the
-   Observation bullet) does not reach it today.
+   The wire (decided by the manager on 2026-12-24, Notes) repeats EWS10's: the WebUI's only per-account
+   source is the hub's =GET /account-limits=, and the hub learns of a proxy's decisions only through
+   the observations batch, so the record the proxy host keeps (=account-admissions.json=,
+   Credentials-Management.md § Weekly-window admission, the Observation bullet) travels in it. The
+   behavior is specified in [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] (Push, "Admissions"; REST API,
+   "=latest_admission="; "The admission problem line") and [[file:../specs/REST-Service/API.md][API.md]] (Account Limits).
 
 *** Deliverables
-    - [ ] Proposed, Option A shape (as EWS10), awaiting the operator: an optional =admissions=
-      member of the observations batch, accepted from a proxy credential only, the newest =at_ms=
-      per account winning; a hub table for it with its SQLite and Postgres migrations;
-      =latest_admission= on =AccountLimits=, served from the same record, optional on the wire so
-      older clients and hubs are unaffected. The wire carries every outcome (EWS15 renders the
-      admitted ones); the default view filters.
+    - [ ] Record: =LatestAdmission= gains the optional =window_resets_at_ms=, the reset of the window that
+      decided, from the decision's own binding window; a file without it still reads.
+    - [ ] Upload: the optional =admissions= member of the observations batch, accepted from a proxy
+      credential only, one element per account; the proxy host sends the records the hub has not
+      acknowledged, through the outbox that sends =bindings=.
+    - [ ] Hub: one stored row per account with its SQLite and Postgres migrations, the newest =at_ms=
+      winning; a write by another process is announced as a binding's is.
+    - [ ] Serve: the optional =latest_admission= on =AccountLimits= (list, single account, SSE snapshot),
+      omitted when absent. The wire carries every outcome (EWS15 renders the admitted ones).
     - [ ] The WebUI's account listing shows an admission line only for an account whose latest
-      admission refused or gated it: the gating window, the reason, and the time the window lets
-      the account in again, every value copied from the gate's decision (=MAS-CON1=). An admitted
-      account, or one with no admission record, shows no admission line.
+      admission is a current refusal: the gating window, the reason, when, and until when at the latest,
+      every value copied from the gate's decision (=MAS-CON1=). An admitted account, one the gate could
+      not decide on, a lapsed refusal, or no record shows no admission line.
+    - [ ] =public-repo/api/openapi.json= regenerated and =js-libs/rest-client/src/types.ts= mirrored.
+    - [ ] Deploy order in the Notes (hub, proxy, WebUI) and a screenshot of the real WebUI with one admitted
+      and one refused account, given to the manager (not committed).
 
 *** Verification
-    - Tests to be named when the operator has decided the wire; each with a falsifying mutation and a
-      vacuity guard as in EWS9. Fixed now: the view shows nothing for an admitted account (falsified
-      by a line rendered for every account), and a refused account's line carries the decision's
-      own window, reason and time (falsified by a line recomputed from the meters).
+    - test_name: test_the_record_carries_the_deciding_windows_reset
+      file: crates/ah-credentials/src/account_admissions.rs
+      description: Records made from real =admit= decisions carry the reset of the window that decided, for a 5-hour and for a weekly refusal, and none for a rolling window or an unavailable gate; a file written without the member reads.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the reset is read from the weekly terms only (the 5-hour refusal loses it), or a rolling window's length is recorded as a reset: red.
+      vacuity_guard: the 5-hour and the weekly refusal have different reset instants, and all four decisions are asserted to have the outcome they name.
+    - test_name: test_admission_fields_round_trip_and_an_old_payload_parses
+      file: crates/ah-rest-api-contract/tests/account_limits_admissions.rs
+      description: A batch with =admissions= and an answer with =latest_admission=, every optional member set and every one unset, round-trip; a batch and an answer written before the fields existed parse and re-encode unchanged.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: =#[serde(default)]= removed from =admissions=, or =skip_serializing_if= removed from =latest_admission=: red.
+      vacuity_guard: one old-shape and one new-shape fixture per type, each asserted to hold or lack the member.
+    - test_name: test_admissions_are_accepted_only_from_a_proxy_credential
+      file: crates/ah-rest-server/tests/account_limits_admissions.rs
+      description: A batch carrying =admissions= from a proxy service token with =account-limits:write= is stored; the same batch from a device credential, a session token or a proxy token without the scope is refused and stores nothing, its observations included; a batch naming an account twice or holding 501 elements is refused =400= and stores nothing.
+      status: pending
+      allowed_mocks: none (the real route and credential check)
+      falsifying_mutation: =admissions= is left out of the sender check, or out of the repeated-account check: red.
+      vacuity_guard: one accepted and at least three refused senders per run, the row count read after each.
+    - test_name: test_hub_keeps_one_admission_per_account_and_the_newest_wins
+      file: crates/ah-account-limits-hub/tests/latest_admission.rs
+      description: Uploads for several accounts through the real route, out of order and replayed, leave one row per account holding the newest record with every member as sent; no history table grows.
+      status: pending
+      allowed_mocks: none (the real store and migration)
+      falsifying_mutation: the last arrival wins, or an equal =at_ms= overwrites: red.
+      vacuity_guard: three accounts, three uploads each, an older record after a newer one, and an equal-=at_ms= record with other values.
+    - test_name: test_ews13_latest_admissions_keep_the_newest_on_both_backends
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: The same rule at the store on SQLite and on a real Postgres, out-of-order writes included; every member reads back equal, optional ones absent when unset, and another organization sees none.
+      status: pending
+      allowed_mocks: none (an ephemeral Postgres)
+      falsifying_mutation: the upsert's newest-wins condition is dropped: red on both backends.
+      vacuity_guard: both backends run in the same test, which fails when Postgres cannot start.
+    - test_name: test_ews13_latest_admissions_migration_applies_and_rolls_back_on_both_backends
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: The migration creates the table on a database at the previous version and its down migration removes it, on SQLite and Postgres.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the down migration is emptied: red.
+      vacuity_guard: the table is asserted absent before, present after, absent again.
+    - test_name: test_an_admission_written_by_another_process_is_announced
+      file: crates/ah-local-db/tests/account_limit_changes.rs
+      description: An admission stored through a second connection to the same database wakes the change watcher, as a binding does.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the admissions table is left out of the change fingerprint: red.
+      vacuity_guard: the watcher is asserted quiet before the write.
+    - test_name: test_answer_carries_latest_admission_only_for_a_decided_account
+      file: crates/ah-rest-server/tests/account_limits_admissions.rs
+      description: The list, the single-account answer and the SSE snapshot carry =latest_admission= as uploaded for an account with a row, whatever its outcome, and have no such key for an account without one.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the field is served as =null=, for the wrong account, or for refusals only: red.
+      vacuity_guard: an admitted, a refused and an undecided account in the same answer.
+    - test_name: test_admission_mixed_version_matrix_degrades_silently
+      file: crates/ah-account-limits-hub/tests/admission_version_matrix.rs
+      description: New proxy to old hub (the member ignored, the rest stored), old proxy to new hub (nothing stored), old client on a new answer (the field ignored).
+      status: pending
+      allowed_mocks: the old shapes are the committed pre-change types, not rebuilt from the new ones
+      falsifying_mutation: =deny_unknown_fields= on the old batch type: the first row is red.
+      vacuity_guard: every row runs and asserts the outcome it names.
+    - test_name: test_proxy_sends_the_unacknowledged_admissions
+      file: crates/llm-api-proxy/tests/remote_admission_upload.rs
+      description: The outbox sends the records written since the last acknowledgement, one per account and none already acknowledged, beside pending bindings; a hub that does not name =admissions= gets them again while its acknowledged bindings are not resent.
+      status: pending
+      allowed_mocks: a recording hub behind the poster seam, as EWS10's
+      falsifying_mutation: every record is resent on every batch, or the acknowledgement of =bindings= settles the admissions: red.
+      vacuity_guard: two accounts, one acknowledged round, one new record after it, and a round whose acknowledgement names only =bindings=.
+    - test_name: test_an_opening_the_gate_refuses_reaches_the_hub
+      file: crates/llm-api-proxy/tests/remote_admission_upload.rs
+      description: An opening of the real =serve-remote= selection that the gate refuses, so that no session is bound, uploads the refusal without waiting for an observation or a binding.
+      status: pending
+      allowed_mocks: the same recording hub
+      falsifying_mutation: the reporter is told of a new admission only when a binding is recorded: red.
+      vacuity_guard: the opening is asserted deferred and no batch carries a binding.
+    - test_name: test_webui_shows_an_admission_line_only_for_a_current_refusal
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: No line and no element for an admitted, an unavailable, an unknown-outcome and an undecided account; one line in the collapsed row for a refused one; the line goes at the window's reset, and 10 minutes after the decision when there is no reset.
+      status: pending
+      allowed_mocks: none (the real view model and component over contract-typed fixtures)
+      falsifying_mutation: a line for every account with the field; the lapse check removed: red.
+      vacuity_guard: the refused account is asserted to have its line in the same render as the others, and just before its lapse.
+    - test_name: test_webui_admission_line_carries_the_decisions_own_window_reason_and_time
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: The line's window, reason and times are the record's, for a 5-hour and a weekly refusal and each refusal reason, on an account whose meters state other resets and usage.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the time is taken from the weekly meter's reset, or the window from the fullest meter: red.
+      vacuity_guard: the meters' resets differ from the record's by hours, asserted in the fixture.
 
 *** Notes
     - 2026-11-26: created by the manager's plan change (EWS9 S7 option (1)); the proposal is EWS9's
       S7 Notes entry.
     - 2026-12-04: rewritten for the problem-only decision (AL-AREQ1 "Problems only"); the full
       per-account detail moved to EWS15 (selmetrics3@selection-and-accounts, on the manager's order).
+    - 2026-12-24: the wire is accepted by the manager (selection-and-accounts), as a manager's decision and not a
+      new operator answer: a routine design serving an approved requirement (AL-AREQ1), only optional fields,
+      the pattern the operator approved for EWS10; the owning manager reviews such designs under the
+      operator's rule of 2026-12-21.
+    - 2026-12-24, choices made in the spec with this plan (ews13@selection-and-accounts), for the manager's
+      review: (1) the record lacked a 5-hour refusal's reset, so =window_resets_at_ms= is added to it; (2) a
+      refusal lapses at that reset, or 10 minutes after the decision when there is none; (3) =unavailable= is
+      not shown, because an idle account is normally in that state.
 
 ** EWS15: Optional renderings of the per-account selection detail
    :PROPERTIES:
@@ -3599,7 +3699,7 @@
 
    Created 2026-12-04 with the EWS13 rewrite. The default account listing shows only problems
    (AL-AREQ1, "Problems only"); what it leaves out stays available as renderings the user turns on,
-   never shown by default. Spec text only until EWS13's wire is decided: these renderings read the
+   never shown by default. Not started: these renderings read the
    same =latest_admission= and =latest_binding= fields and add nothing to the wire.
 
 *** Deliverables

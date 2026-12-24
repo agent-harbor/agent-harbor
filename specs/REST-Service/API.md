@@ -11566,6 +11566,13 @@ naming one account twice is refused `400` and stores nothing) and at most 500 el
 the stored row (an equal `at_ms` changes nothing); the acknowledgement's `accepted` names `bindings` once they
 are stored. Both are omitted when empty, so older hubs and clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
 
+Two more optional members follow the same rules (EWS13): the account entry may carry `latest_admission: {at_ms,
+window, five_hour_limit, outcome, reason?, live_sessions, load?, threshold, budget?, projected?, weekly?
+{capacity, remaining, reserve, time_left_ms, projected}, window_resets_at_ms?}`, and the batch may carry
+`admissions`, the same object with its `account_id` (proxy service token only, else `403`; one element per account
+and at most 500, `ACCOUNT_LIMIT_ADMISSIONS_MAX_BATCH`, else `400`; the strictly newest `at_ms` wins; `accepted`
+names `admissions`).
+
 Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
 ([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
 the open server a device's `credentials.account-limits.sync-server` names is
