@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-12-24
   :observed_in: agent-harbor 1da0d161 plus the retained-volume follow-up (uncommitted tree), appliance boot test, machine =acmehub=; the unit is unchanged since before 7813656e
   :area: nix/nixos-modules/ah-fleet-hub.nix (=systemd.services.ah-hub-sqlite-backup=); crates/ah-logging (the default log file of =ah server=)
@@ -50,3 +50,15 @@
   - Make the boot test run the unit once, explicitly (=systemctl start
     ah-hub-sqlite-backup.service= on a SQLite hub, then check that a
     snapshot exists), so the result no longer depends on the clock.
+
+* Resolution
+
+  The first direction above. The unit sets =AH_LOG_FILE= to
+  =/run/ah-hub-sqlite-backup/backup-database.log=, in its own
+  =RuntimeDirectory= (mode 0700), which systemd creates writable for each
+  run inside the sandbox; nothing else in the sandbox changes. Errors
+  still reach the journal on stderr.
+
+  The appliance boot test now starts the unit once on every machine that
+  selected SQLite, and checks that its conditions held, that it succeeded
+  and that a snapshot exists, so the result no longer depends on the clock.

@@ -1757,15 +1757,28 @@ in
       # `AH_HOME` and `HOME` select the host configuration and the key's
       # storage, and the key file sits beside the database, in `dbDir`, which
       # the unit reads.
+      #
+      # `AH_LOG_FILE`: like every `ah server` command, `backup-database` opens a
+      # log file (and a lock beside it) before it does anything, by default
+      # under `$HOME/.local/share/agent-harbor`. The sandbox below lets the unit
+      # write only to the backups directory, so the default failed every run
+      # ("Read-only file system";
+      # issues/2026-12-24-the-hourly-sqlite-snapshot-fails-because-its-sandbox-cannot-write-the-log-lock.org).
+      # The log goes to the unit's own runtime directory instead, which
+      # systemd creates writable for each run; errors still reach the journal
+      # on stderr.
       environment = {
         AH_HOME = cfg.stateDir;
         HOME = cfg.stateDir;
+        AH_LOG_FILE = "/run/ah-hub-sqlite-backup/backup-database.log";
       }
       // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; };
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
         Group = cfg.group;
+        RuntimeDirectory = "ah-hub-sqlite-backup";
+        RuntimeDirectoryMode = "0700";
         ExecStart = sqliteBackupScript;
         UMask = "0077";
         NoNewPrivileges = true;

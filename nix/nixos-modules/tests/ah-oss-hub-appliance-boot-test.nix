@@ -1083,6 +1083,14 @@ pkgs.testers.runNixOSTest {
                   if state in ("active", "activating") or entered not in ("", "0"):
                       problems.append(f"[{machine.name}] {unit} started although SQLite was selected (state {state}, entered {entered})")
               expect(machine, "the SQLite snapshot timer is the selected database's", "systemctl is-active ah-hub-sqlite-backup.timer")
+              # The snapshot itself, run once here: its timer is hourly, so
+              # whether a machine of this test lives through the top of an
+              # hour is up to the clock (issues/2026-12-24-the-hourly-sqlite-
+              # snapshot-fails-because-its-sandbox-cannot-write-the-log-lock.org).
+              expect(machine, "the SQLite snapshot unit runs", "systemctl start ah-hub-sqlite-backup.service", timeout=180)
+              expect(machine, "the SQLite snapshot ran (its conditions held)", "test \"$(systemctl show -p ConditionResult --value ah-hub-sqlite-backup.service)\" = yes")
+              expect(machine, "the SQLite snapshot succeeded", "test \"$(systemctl show -p Result --value ah-hub-sqlite-backup.service)\" = success")
+              expect(machine, "a SQLite snapshot exists", f"ls {VOL}/db/backups/daemon-*.sqlite.zst")
           # What each TLS mode creates on the volume (spec section 2): the
           # internal CA its directory, `acme/` only ACME; custom creates neither.
           expect(machine, "no acme/ directory exists", f"test ! -e {VOL}/acme")
