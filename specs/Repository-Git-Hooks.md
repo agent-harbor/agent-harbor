@@ -128,9 +128,8 @@ facet composition's "What an installer does" says:
   moved into it.
 
 The canonical text is facet-dispatcher v1 revision 3, sha256
-`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`. ☐ It will be
-vendored as `scripts/hooks/facet-dispatcher-v1.sh` once the facet composition is
-accepted. The bridge (facet-bridge v1 revision 2) and the superseded stub are
+`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`. ✓ It is
+vendored as `scripts/hooks/facet-dispatcher-v1.sh`. The bridge (facet-bridge v1 revision 2) and the superseded stub are
 vendored beside it the same way, each checked against its listed sha256 before
 it is written.
 
@@ -161,8 +160,8 @@ Serves: RGH-REQ1.
   3. Outside the dev shell, it enters the shell through the recorded work
      tree's `scripts/nix-env.sh` (for a nested checkout, its superproject's).
      That is a file of the work tree, as every hook the configuration names is.
-     The facet passes no `--accept-flake-config` of its own. ☐ The flag that
-     `scripts/nix-env.sh` passes today is removed from its hook path.
+     The facet passes no `--accept-flake-config` of its own. ✓ Nor does
+     `scripts/nix-env.sh` on its hook path (`AH_GIT_HOOK_IN_DEV_SHELL=1`).
   4. It then runs prek's hook for the event with git's arguments and input.
 - **Body, where the hooks directory is run by more than one checkout.** ☐ It is
   Agent Harbor's pinned launcher, under the facet composition's rules for one. It
@@ -173,7 +172,7 @@ Serves: RGH-REQ1.
   fail closed on the first missing tool with the message "enter the repository's
   dev shell and run the commit again".
 
-  ☐ Until the launcher is listed, how the installer treats such a directory is
+  ✓ Until the launcher is listed, how the installer treats such a directory is
   pending the developer's decision. Meanwhile it changes nothing there: a
   `50-agent-harbor` an earlier run left (the single-checkout body or the
   bridge) stays as it is, nothing new is written, and the report names the
@@ -267,15 +266,15 @@ naming the holder. Its earlier private lock is no longer taken.
 Serves: RGH-REQ1.
 
 ☐ Not implemented. The dispatcher skips nothing, whatever registration a
-config holds in any scope. The installer registers nothing on any git version.
-On every run it removes a registration of its own if an earlier run left one,
-which it reads names-only.
+config holds in any scope. ✓ The installer registers nothing on any git
+version. On every run it removes a registration of its own if an earlier run
+left one, which it reads names-only; the report names it instead.
 
 ### Entering the dev shell
 
 Serves: RGH-REQ1.
 
-☐ Entering the dev shell runs the installer in report mode. It names what an
+✓ Entering the dev shell runs the installer in report mode. It names what an
 install would write, migrate, refuse or leave to another owner, and it writes
 nothing. The report covers every installed event, not only `pre-commit`. A
 state another owner's installer must change is named with that owner, not with
@@ -296,7 +295,7 @@ explicitly, and a refusal or failure fails the job.
 
 ## Implementation
 
-☐ Planned:
+✓ Implemented:
 - `scripts/install-git-hooks.sh`;
 - the vendored `scripts/hooks/facet-dispatcher-v1.sh`, the bridge and the stub;
 - `scripts/hook_test_env.py`;
@@ -310,7 +309,8 @@ explicitly, and a refusal or failure fails the job.
 
 ## Key Integration Tests
 
-☐ Planned, in `scripts/test_install_git_hooks.py` and
+✓ Implemented, in `scripts/test_install_git_hooks.py`; its classes that need
+the real prek or python pre-commit also run in
 `nix/git-hook-install-checks.nix`:
 
 - **The layouts.** From each layout the facet composition's tests list, Agent

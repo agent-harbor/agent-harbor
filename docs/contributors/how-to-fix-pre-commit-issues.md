@@ -5,108 +5,106 @@ This guide explains how to address common pre-commit hook failures, specifically
 ## How the git hooks are installed
 
 The hooks are [prek](https://github.com/j178/prek) hooks configured in
-`.pre-commit-config.yaml`, installed for the `pre-commit` and `pre-push`
-stages. Entering the dev shell installs them (`nix/devshell.nix`), and
-`just reinstall-pre-commit-hooks` reinstalls them; both run
-`scripts/install-git-hooks.sh`.
+`.pre-commit-config.yaml`, installed for the events in its
+`default_install_hook_types` (`pre-commit` and `pre-push`). Install them with
+`just reinstall-pre-commit-hooks`, which runs `scripts/install-git-hooks.sh`.
+Entering the dev shell only **reports** on them (`scripts/install-git-hooks.sh
+--report`, from `nix/devshell.nix`): it says what an install would change and
+writes nothing, so a fresh clone runs no hooks until you install them once.
+`specs/Repository-Git-Hooks.md` specifies all of this.
+
+Several tools install hooks into the same `.git/hooks` (Reprobuild's workspace
+hooks are the main other one), so each writes only its own **facet**:
+
+- `.git/hooks/<event>` is the shared, owner-neutral facet-dispatcher
+  (vendored as `scripts/hooks/facet-dispatcher-v1.sh` and checked against its
+  listed sha256). It runs every `.git/hooks/<event>.d/NN-<owner>` in name
+  order; a `pre-*` event stops at the first failure.
+- `.git/hooks/<event>.d/50-agent-harbor` is Agent Harbor's facet: prek's hook
+  for the event. Its header names the configuration it runs and the work tree
+  it was installed for.
+- A hook of your own that was in the slot is moved, unchanged, to
+  `<event>.d/80-local` (`81-local` and so on for the next; `.disabled-80-local`
+  if its execute bit was clear, which nothing runs) and keeps running.
 
 Every hook is `language: system`: its tools (`python3`, `cargo`, `just`, ...)
-come from the dev shell's PATH. A hook run outside the dev shell -- a terminal
-without direnv, an IDE's git integration -- used to fail on the first missing
-tool with prek's bare `No such file or directory (os error 2)`. The installer
-therefore wraps each prek shim: outside the dev shell (`IN_NIX_SHELL` unset)
-the hook re-executes itself once through `scripts/nix-env.sh`, marking the
-re-entered run with `AH_GIT_HOOK_IN_DEV_SHELL=1` so it cannot recurse; inside
-the dev shell it runs prek directly, as before. The first commit or push from
-outside the shell pays for evaluating it (`nix develop`), and its banner is
-printed with the hook output.
+come from the dev shell's PATH. Outside the dev shell (`IN_NIX_SHELL` unset;
+a terminal without direnv, an IDE's git integration) the facet re-executes
+itself once through the work tree's `scripts/nix-env.sh`, marking the re-entered
+run with `AH_GIT_HOOK_IN_DEV_SHELL=1` so it cannot recurse; inside the dev shell
+it runs prek directly. On that path `scripts/nix-env.sh` passes no
+`--accept-flake-config`, so nix skips the flake's own settings that you do not
+trust (it prints a warning). If the shell cannot be entered, the hook fails with
+`could not enter the Agent Harbor dev shell` and the status of
+`scripts/nix-env.sh`; fix `nix develop` in that checkout, or commit from inside
+the shell. Do not bypass the hook with `--no-verify`.
+
+What the installer and the report print, and what to do:
+
+- **`refused: core.hooksPath is set in the global ... configuration`** (or
+  `system`, `worktree`, `command`): git runs that directory's hooks for this
+  repository and none of its own. Nothing is written, and the recipe no longer
+  unsets the setting for you. Remove it as the message says (for example
+  `git config --global --unset-all core.hooksPath`, or at its home-manager or
+  NixOS source when the file is generated), then install again. A
+  `core.hooksPath` in the repository's own config is honoured only when it
+  names a directory inside the git directory; one inside the work tree
+  (tracked content) or elsewhere is refused.
+- **`left as it is: the hooks directory is shared by several checkouts`**: the
+  repository has linked worktrees (or this is one), and their hooks directory
+  is shared. A facet records one work tree, so none is written there, and a
+  facet an earlier install left is kept: a commit in another worktree is then
+  refused by that facet, naming both work trees. How shared hooks directories
+  are served is still being decided (see the spec); meanwhile commit from the
+  checkout the facet names, or remove `.git/hooks/<event>.d/50-agent-harbor`
+  to run no checks at all.
+- **`left as it is: Reprobuild's earlier dispatcher (K1) holds the slot`**:
+  Reprobuild's installer converts that slot (`repro hooks ensure`), after which
+  the next install writes the facet and turns the wrapper Agent Harbor left at
+  `<event>.repro-local` into a stub, so the checks still run once.
+- **`left as it is: prek's generated shim holds the slot ...`** (or python
+  pre-commit's): a bare `prek install` (or `pre-commit install`) took the slot.
+  When the dispatcher sits at `<event>.legacy` behind it, every check runs
+  twice; move `.git/hooks/<event>.legacy` back over `.git/hooks/<event>` to end
+  that. Converting another framework's shim is held for a decision, so the
+  installer does not do it for you.
+- **`WARNING: the slot carried the facet-dispatcher's marker but no listed
+  sha256`**: the slot was moved to `<event>.d/.unlisted-dispatcher` (never run)
+  and the canonical dispatcher written. The report fails until you look at that
+  file and delete it.
+- **`FAIL: ... .agent-harbor-v0 does not match K5`**: an earlier migration kept
+  Agent Harbor's old wrapper there behind a bridge, and it has changed since.
+  Restore it, or remove it together with `<event>.d/50-agent-harbor`.
+
+The installer removes nothing but its own: its facet for an event the
+configuration no longer installs, its earlier wrapper once its facet runs
+instead, and leftovers of earlier installers (`<hook>.ah-wrap.*` temporaries
+over an hour old, `.ah-install.<pid>.*` scratch directories, the old
+`ah-install-git-hooks.lock` and `.lock.d`). It never writes, renames or removes
+another owner's facet or file. Installs take turns on the shared lock
+`.git/hooks/.facets.lock`; one that waits more than 60 s
+(`AH_GIT_HOOKS_LOCK_TIMEOUT`) fails and names the holder, and a lock left by a
+process that no longer runs is taken over after 10 minutes.
+
+The `platform` submodule has its own `.pre-commit-config.yaml` and its own
+hooks directory; the installer (and the report) runs there too, and its facet
+enters the parent checkout's dev shell.
 
 The installer does not set `submodule.recurse` or `push.recurseSubmodules`.
 `submodule.recurse=true` is an opt-in, described with its costs under
 "Opting in to `submodule.recurse`" below.
 
-The hooks need git 2.31 or later. The installer and the pre-push clippy gate
-(`scripts/hooks/clippy-push-gate.py`) find the repository's shared git
-directory with `git rev-parse --path-format=absolute --git-common-dir`, and
-`--path-format` first appeared in git 2.31; the `submodule.recurse` opt-in
-below uses it too. On Linux and macOS the dev shell puts a recent git first on
-PATH, so this matters for a git used outside it (the opt-in commands, typed in
-any terminal) and on native Windows, where the hooks run with Git for Windows.
-Check with `git --version`.
+The pre-push clippy gate (`scripts/hooks/clippy-push-gate.py`) finds the
+repository's shared git directory with
+`git rev-parse --path-format=absolute --git-common-dir`, and `--path-format`
+first appeared in git 2.31; the `submodule.recurse` opt-in below uses it too. On
+Linux and macOS the dev shell puts a recent git first on PATH, so this matters
+for a git used outside it and on native Windows, where the hooks run prek
+directly with Git for Windows. Check with `git --version`.
 
-If the dev shell cannot be entered, the hook fails with
-`could not enter the Agent Harbor dev shell` and the status of
-`scripts/nix-env.sh`; fix `nix develop` in that checkout, or commit from inside
-the shell. Do not bypass the hook with `--no-verify`.
-
-On native Windows the hooks run prek directly on the PATH of the Reprobuild
-environment, and when Reprobuild's hook dispatcher owns `pre-commit` the
-installer only prepares prek's hook environments, as long as prek is chained
-behind the dispatcher (`<hook>.repro-local`) for every hook type in
-`default_install_hook_types`. When one is missing (a checkout with
-`pre-commit.repro-local` but no `pre-push.repro-local` runs none of the
-pre-push checks), it installs and chains each of them. A bare `prek install` replaces
-the wrappers with prek's plain shims; the next dev-shell entry wraps them
-again. `scripts/test_install_git_hooks.py` (`just test-git-hook-install`)
-specifies the wrapper's behaviour.
-
-If another hook manager has displaced the dispatcher (python `pre-commit
-install` moves it to `pre-commit.legacy`), the installer puts it back on the
-next dev-shell entry, prints `restored the Reprobuild dispatcher` or `kept the
-Reprobuild dispatcher`, and chains prek as `pre-commit.repro-local`. Without
-that, prek's own install would overwrite `.legacy` and every commit would fail
-with pre-commit's "migration mode" error. When the installer instead prints
-`kept .git/hooks/<hook>` or `kept .git/hooks/<hook>.repro-local`, it found a
-hook that is not an unchanged pre-commit/prek shim and left it alone; run
-`repro hooks ensure --vcs`. `nix build .#checks.<system>.git-hook-install-real-tools`
-drives this with the real pre-commit and prek. python pre-commit's own
-generated shim, found in a slot, is replaced by the wrapper rather than moved to
-`.legacy`; a hand-written hook is never deleted or overwritten, even one that
-resembles that shim or kept pre-commit's or prek's `# File generated by`
-header line. Only the dev-shell wrapper and prek's and python pre-commit's
-current templates, line for line, count as generated. The wrapper counts only
-byte for byte as the installer renders it (in its current template or an
-earlier one, so an unmodified old wrapper is still upgraded); a copy you edited
-keeps its `Agent Harbor dev-shell hook wrapper` marker line but is your hook. A
-shim from an older pre-commit template is moved aside to `.legacy` like any
-other hook and kept there.
-
-The installer deletes nothing else, `-f` included: what it cannot match is kept
-or moved aside, and it prints a line naming where. A hook that would land on a
-`.legacy` already holding a hook of yours goes to `<hook>.legacy.<n>` instead,
-which prek does not run; so does a hook carrying prek's `ID:` line that is not
-prek's unchanged shim (an edited wrapper among them), and, with `-f`, a
-hand-written hook in the slot or at `.legacy`. An edited wrapper in a slot the
-install does not cover is left where it is. A Reprobuild dispatcher the
-installer could not put back, or a second one found at `.legacy` beside the
-dispatcher in the slot (even an identical copy), is kept as
-`<hook>.repro-dispatcher.saved`: run `repro hooks ensure --vcs` (or move the
-copy back into place), then delete the copy. Neither `.legacy.<n>` nor
-`.repro-dispatcher.saved` is run by git, prek or `repro hooks ensure --vcs`,
-and a later install sets nothing aside a second time.
-
-If entering the dev shell prints `THIS REPOSITORY'S GIT HOOKS ARE BYPASSED`,
-`core.hooksPath` is set outside the repository (usually in your global git
-config), so git runs that directory's hooks for every repository and none of
-ours. The installer then installs nothing, also when a Reprobuild dispatcher
-owns the hooks; the shell still opens. The message names the setting and first
-offers this repository its own hooks directory, which needs no sudo and leaves
-the setting for every other repository:
-`git config --local core.hooksPath '<this repository's .git/hooks>'`. Then it
-gives the command that removes the setting, for example
-`git config --global --unset-all core.hooksPath`. In CI (`GITHUB_ACTIONS` set)
-the same setting fails the install, and a failed install fails the dev-shell
-entry. For a developer, a failed install is reported and the shell still opens.
-
-Installs from several worktrees at once take turns on a lock in the git
-common directory (`ah-install-git-hooks.lock` with flock(1) and
-`ah-install-git-hooks.lock.d`; the installer takes both). One that waits more
-than 30 s (`AH_GIT_HOOKS_LOCK_TIMEOUT`) fails and names the process holding the
-lock. A `<hook>.ah-wrap.<pid>.XXXXXX` file is a wrap temporary that a killed
-install left behind. A later install removes it once it is over an hour old and
-the process with that pid is gone or started after the file was written (start
-times are read in UTC). When that process's start time cannot be read, the file
-is kept.
+`scripts/test_install_git_hooks.py` (`just test-git-hook-install`) tests the
+installer, and `nix build .#checks.<system>.git-hook-install-real-tools` runs
+its real-prek and real-pre-commit classes.
 
 ## Clippy: what each stage lints
 
