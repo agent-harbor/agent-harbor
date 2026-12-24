@@ -1,0 +1,31 @@
+#+TITLE: No test runs an executor session's sandboxed hooks over the real uplink to the session listener
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 73c4d10d1c
+  :area: =crates/ah-cli/tests/sds3_keying_end_to_end.rs=, =crates/ah-cli/tests/sds3_sandboxed_daemon_routes.rs=
+  :kind: missing-test
+  :severity: low
+  :source: SDS3 evidence check (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=)
+  :END:
+
+* Observed
+
+  A session the daemon's executor launches gets a session token, and its
+  sandboxed hook and monitor can reach the daemon's session-queue route over
+  the sandbox's network uplink to the host's loopback.
+
+  The two suites that cover the route do not cross that uplink. Both run the
+  readers as processes marked sandboxed, outside a sandbox. The real sandbox
+  in =sds3_keying_end_to_end= holds a direct launch, which has no daemon
+  route. A break in the uplink, or in how an executor launch hands the route
+  to its workload, would not be caught.
+
+* Expected
+
+  A test launches a session through the daemon's executor in the real Linux
+  sandbox, with a stand-in agent. Its =ah agent notification-hook= and its
+  =ah agent monitor= each deliver a queued event through the session-queue
+  route, and neither opens the daemon database.

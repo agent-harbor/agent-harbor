@@ -1,0 +1,33 @@
+#+TITLE: No test claims a =tui-inject= message from inside a real sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 73c4d10d1c
+  :area: =crates/ah-cli/tests/notification_drain_endpoint.rs=, =crates/ah-notification-routing/src/session_reader.rs=
+  :kind: missing-test
+  :severity: low
+  :source: SDS3 evidence check (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=)
+  :END:
+
+* Observed
+
+  A sandboxed recorder claims its messages only through its launch's
+  =tui-inject= drain endpoint; the daemon route serves that reader's wait
+  alone. =test_a_tui_inject_endpoint_claims_for_its_own_reader= claims
+  through the endpoint from the test process, outside any sandbox.
+
+  The other two-phase reader has the missing case:
+  =test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint=
+  runs =proxy-inject= in a static sandbox, with a control that shows the
+  database is out of reach there.
+
+  The idle backstop's missing endpoint form is a separate defect:
+  =issues/2026-12-11-the-idle-backstop-cannot-claim-through-the-tui-inject-drain-endpoint-so-a-sandboxed-recorder-without-the-database-never-types-it.org=.
+
+* Expected
+
+  A recorder in a static sandbox that =ah sandbox --session-id= hosts types a
+  queued message through the endpoint and claims it once. The control
+  declares no session, so nothing is typed and the message stays queued.
