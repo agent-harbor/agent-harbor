@@ -190,7 +190,7 @@ fs_setup:
   - label: ah-data
     filesystem: ext4
     device: /dev/disk/azure/scsi1/lun0
-    partition: none
+    partition: any
 '''
 
 resource publicIp 'Microsoft.Network/publicIPAddresses@2023-11-01' = {

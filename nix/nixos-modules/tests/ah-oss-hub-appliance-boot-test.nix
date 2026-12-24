@@ -48,10 +48,11 @@
 #   shipped rules are present.
 # * `retained`: the AWS document with a disk that already carries an `ah-data`
 #   file system and a sentinel file, as a retained volume re-attached to a new
-#   instance does. It must be mounted as it is: same UUID, sentinel intact (the
-#   volume is formatted only when blank). It then also covers decision L
-#   (approved 2026-11-26): a different launch's root-owned handoff on the
-#   volume keeps the volume's staged state and still installs its creator key.
+#   instance does. It must be mounted as it is: same UUID, sentinel intact, and
+#   cloud-init must not even try to format it (the volume is formatted only
+#   when blank). It then also covers decision L (approved 2026-11-26): a
+#   different launch's root-owned handoff on the volume keeps the volume's
+#   staged state and still installs its creator key.
 #
 # Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
 # TLS Mode and Database, § 8 scenarios internal-ca/sqlite and the refusals that
@@ -1492,6 +1493,13 @@ pkgs.testers.runNixOSTest {
       check_volume(retained)
       expect(retained, "the retained volume keeps its UUID (not reformatted)", f"test \"$(blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1))\" = {RETAINED_UUID}")
       expect(retained, "the retained volume keeps its content", f"grep -qx retained-from-an-earlier-instance {VOL}/sentinel")
+      # fs_setup must leave a file system it finds alone (spec § First-boot
+      # UserData), whether or not the image has mounted the volume yet. With
+      # `partition: none` cloud-init ran `mkfs.ext4 -F` on this volume and only
+      # the earlier mount refused it, so the check reads cloud-init's attempt,
+      # not only the surviving UUID.
+      expect(retained, "cloud-init did not try to format the retained volume", "! journalctl -b -u cloud-config --no-pager | grep -qi 'creating file system ah-data'")
+      expect(retained, "cloud-init found the retained file system and skipped formatting", "journalctl -b -u cloud-config --no-pager | grep -q 'Found filesystem match, skipping formatting'")
       check_bootstrap_consumed(retained)
       check_polish(retained)
       check_selection(retained)

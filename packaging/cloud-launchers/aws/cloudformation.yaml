@@ -229,7 +229,7 @@ Resources:
                 - label: ah-data
                   filesystem: ext4
                   device: /dev/sdf
-                  partition: none
+                  partition: any
             - TlsSans:
                 Fn::If:
                   - HasExtraSans
