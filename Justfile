@@ -970,6 +970,10 @@ check-workspace-dep-alignment:
 check-cache-substitution report publisher="unknown" summary="" outputs="":
     python3 "{{root-dir}}/scripts/check_cache_substitution.py" "{{report}}" --publisher="{{publisher}}" --summary="{{summary}}" --outputs="{{outputs}}"
 
+# The fleet backfill reconciliation's tests (Fleet-Session-Archive.md §3, "The backfill's reconciliation").
+test-session-import-reconcile:
+    cd "{{root-dir}}" && python3 -m unittest scripts/test_session_import_reconcile.py
+
 # The cache-substitution verdict's tests, three real build reports included.
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
