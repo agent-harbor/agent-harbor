@@ -177,6 +177,20 @@ in
     # `ah-data` label starts as soon as it has formatted the volume. Started any
     # earlier, this unit finds the label too and mounts the volume a second
     # time on top of systemd's own mount (observed: two stacked mounts).
+    #
+    # There is one mounter here: the script never mounts the device when the
+    # image has a mount unit for the volume (it has, `fileSystems` above); it
+    # starts that unit, which waits for systemd's fsck of the label and joins a
+    # mount already under way, and it moves cloud-init's payload onto the
+    # volume only once the volume is mounted, reading the hidden root copy
+    # through a bind mount of `/`. Ordering this unit after the fsck or the
+    # mount is not needed and not possible statically (the label, and with it
+    # the fsck and mount jobs, may not exist until cloud-init or this script
+    # formats the volume). Two races it used to lose are gone with it: a
+    # staging mount of the device refused while the fsck held it ("Can't open
+    # blockdev"), and the payload hidden by systemd's mount between the
+    # script's check and its copy
+    # (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
     after = [
       "cloud-init.service"
       "cloud-config.service"

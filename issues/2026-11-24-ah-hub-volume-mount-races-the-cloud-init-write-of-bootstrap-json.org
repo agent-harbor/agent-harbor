@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-24
   :observed_in: appliance VM test (=nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix=), machine =custom=, once in one run on 2026-11-24; the =pgcustom= machine of an earlier run of the same day
   :area: =packaging/cloud-launchers/common/ah-hub-volume-mount.sh= (payload move), =nix/ah-oss-hub-appliance.nix= (=systemd.services.ah-hub-volume-mount=)
@@ -37,7 +37,40 @@
     payload may still be picked up from cloud-init's instance cache
     (=ah-bootstrap-from-carrier= in =nix/ah-oss-hub-appliance.nix=).
 
-* Cause (as far as verified)
+* Observed again, 2026-12-23: the staging mount loses to systemd's fsck
+
+  A second variant of the same race. Appliance boot test run
+  20261223T211513Z-2700804, machine =recoverold= (the AWS-style document on
+  a blank volume), =target/test-logs/nix-nixos-fleet-hub/20261223T211513Z-2700804/nix-build.log=,
+  lines 54589-54660 (guest uptime):
+
+  - 10.74 s: cloud-init's =disk_setup= creates the =ah-data= file system on
+    =/dev/sda=.
+  - 10.82 s: systemd =Found device Volume ah-data= and starts
+    =systemd-fsck@dev-disk-by\x2dlabel-ah\x2ddata.service=.
+  - 10.87 s: =ah-hub-volume-mount.service= starts, as soon as
+    =cloud-config.service= finishes.
+  - 10.91 s: the script logs =/dev/sda already holds a file system; keeping
+    it=, then its staging mount for the payload move fails:
+    =mount: /tmp/tmp.…: fsconfig() failed: /dev/sda: Can't open blockdev.=
+    The unit exits 32 and is =failed=.
+  - 11.25 s: the fsck finishes; systemd mounts =/var/lib/ah= (11.28 s) and
+    the boot goes on.
+
+  The fsck held the device open while the script tried to mount it, so the
+  mount was refused. This is the payload-move step again (the =mount= of
+  =$device= on the =mktemp -d= staging directory), losing to systemd's own
+  handling of the label instead of to its mount. The same proposed fix
+  covers it: the unit is ordered only after =cloud-init.service= and
+  =cloud-config.service=, not after systemd's fsck and mount of the
+  =ah-data= label, and the payload move does not tolerate either running
+  beside it. In the same run =pgsmall= hit the variant recorded above
+  (=install: cannot stat '/var/lib/ah/bootstrap.json'= right after systemd
+  mounted =/var/lib/ah=, lines 47505-47531). The boot test does not assert
+  the unit's result, so =pgsmall='s failure was not among the run's
+  problems; =recoverold='s was, through the test's check for failed units.
+
+* Cause, as first analysed (2026-11-24)
 
   - Verified from the log: the script and systemd's own mount of the
     =ah-data= label run concurrently, and the failing =install= comes after
@@ -58,7 +91,58 @@
     onto the volume (or is left to =ah-bootstrap-from-carrier=, which reads
     it from the cloud-init cache) whichever of the two mounters wins.
 
-* Proposed fix (not made here)
+* Cause
+
+  Two mounters of one volume. On the NixOS appliance systemd mounts the
+  =ah-data= label itself (the =fileSystems= entry of
+  =nix/ah-oss-hub-appliance.nix=): as soon as the label appears it runs
+  =systemd-fsck@= on the device and then =var-lib-ah.mount=.
+  =ah-hub-volume-mount.service= is ordered only after cloud-init's config
+  stage, so its script ran beside those jobs, and its payload move
+  touched the device or the mount point while they ran:
+
+  - it tested =$MOUNTPOINT/bootstrap.json= on the root file system and
+    then copied it, and systemd's mount could land in between and hide
+    the file (the first observation, =install: cannot stat=);
+  - it mounted the device on a staging directory to copy the payload onto
+    the volume, and the fsck, which holds the device exclusively, made
+    that mount fail (the 2026-12-23 observation, =Can't open blockdev=).
+
+* Fix
+
+  =packaging/cloud-launchers/common/ah-hub-volume-mount.sh= now has one
+  mounter. Where the image has a mount unit for =/var/lib/ah= the script
+  never mounts the device: it starts that unit, which waits for the fsck
+  and joins a mount already under way, and it does nothing else with the
+  device while the fsck may hold it. Where there is no such unit (Ubuntu)
+  nothing else mounts the volume and the script mounts it directly. The
+  payload move runs only once the volume is mounted, whichever mounter
+  won, and reads the hidden root copy through a non-recursive bind mount
+  of =/= (as =dropStrayPayload= in =nix/ah-oss-hub-appliance.nix= already
+  did): it installs that copy onto the volume unless the volume already
+  holds one, and removes it from the root file system. There is no staging
+  mount and no check-then-copy on the mount point any more. The unit's
+  comment in =nix/ah-oss-hub-appliance.nix= explains the design; the
+  copies embedded in =packaging/cloud-launchers/hetzner/cloud-init.yaml=
+  and the Hetzner and DigitalOcean =user-data.yaml.tftpl= templates are
+  the same script.
+
+  The appliance boot test
+  (=nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix=) now
+  requires that =ah-hub-volume-mount.service= is not failed on every
+  machine that has it, refused boots included; before, only the machines
+  whose later checks happened to notice it failed (=recoverold=), and
+  =pgsmall='s failure in run 20261223T211513Z-2700804 was not reported.
+  Confirmed (milestone M7b): appliance boot test run
+  20261224T103531Z-1168100 passes as a whole, and
+  =ah-hub-volume-mount.service= succeeded on all thirteen machines that
+  have it (every machine but =acme=, the test's ACME server).
+  =recoverold= (named above) is a machine of the boot test's recovery
+  scenario, which arrives with milestone M8; run 20261223T220459Z-3399151,
+  on a working tree that held it, already showed the unit succeeding on
+  every machine with this fix.
+
+* Proposed fix (as recorded before the fix)
 
   - Make the payload move not depend on the mount state: order the unit
     after the systemd mount (=After==/=RequiresMountsFor=) where systemd has

@@ -1340,7 +1340,23 @@ pkgs.testers.runNixOSTest {
           if code != "308":
               problems.append(f"[{machine.name}] a POST to port 80 did not answer 308: {code!r}")
 
+      def check_volume_mount_unit(machine):
+          """ah-hub-volume-mount.service runs on every boot of every hub machine
+          here (each has a data volume), refused boots included, and must succeed
+          whichever of it and systemd's own fsck and mount of the label gets to
+          the volume first
+          (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
+          Checked on every machine: a failure that no later check happened to
+          notice went unreported before."""
+          expect(machine, "ah-hub-volume-mount.service finished", poll_cmd("test \"$(systemctl show -p ActiveState --value ah-hub-volume-mount.service)\" != activating", tries=150), timeout=320)
+          expect(machine, "ah-hub-volume-mount.service is not failed", "! systemctl is-failed --quiet ah-hub-volume-mount.service")
+          expect(machine, "ah-hub-volume-mount.service succeeded", "test \"$(systemctl show -p Result --value ah-hub-volume-mount.service)\" = success")
+          # A unit that never started is inactive with Result=success too; the
+          # oneshot unit has RemainAfterExit, so a run that succeeded leaves it active.
+          expect(machine, "ah-hub-volume-mount.service ran and stays active", "test \"$(systemctl show -p ActiveState --value ah-hub-volume-mount.service)\" = active")
+
       def finish(machine):
+          check_volume_mount_unit(machine)
           # Journal and cloud-init logs belong to the evidence of a failing run.
           if problems:
               for cmd in (
@@ -1523,6 +1539,7 @@ pkgs.testers.runNixOSTest {
       refused.succeed("printf 'AH_TLS_MODE internal-ca\\n' > /etc/ah/hub-launcher.env")
       refused.execute("systemctl restart ah-hub-selection.service", timeout=120)
       check_refused(refused, "line 1")
+      check_volume_mount_unit(refused)
       refused.shutdown()
 
       # ------------------------------------------------------------------- absent
@@ -1531,6 +1548,7 @@ pkgs.testers.runNixOSTest {
       expect(absent, "cloud-init wrote no hub-launcher.env", "test ! -e /etc/ah/hub-launcher.env")
       check_refused(absent, "/etc/ah/hub-launcher.env")
       check_status(absent, [r"not running", r"selection: refused", r"ah-hub-selection refused: /etc/ah/hub-launcher.env: .*"], forbidden=[r"tls: .*"], exit_code=1)
+      check_volume_mount_unit(absent)
       absent.shutdown()
 
       # ------------------------------------------------------------------- custom
