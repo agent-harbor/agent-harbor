@@ -855,6 +855,12 @@ the step when the hub starts, so the hub's own run changes nothing: its units an
 All provider templates live under `packaging/cloud-launchers/` and are tested in CI for schema
 validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payload rendering.
 
+Each Terraform module commits a `.terraform.lock.hcl` whose entries are `registry.opentofu.org`
+addresses, so OpenTofu runs are pinned (one exact version, checksums for Linux and macOS on `amd64`
+and `arm64`) and Terraform, GCP Infrastructure Manager and OCI Resource Manager runs are not; the
+user guide states this and shows how a Terraform user pins their own runs (_approved 2026-12-23 by
+ZK (q-20261223T084607-f92b49)_).
+
 ### Recovering a hub onto a retained data volume
 
 The data volume outlives its instance and the launcher's own state (a deleted stack, a lost

@@ -131,6 +131,44 @@ terraform init && terraform apply \
 
 OpenTofu works the same with `tofu` in place of `terraform`.
 
+### Provider versions and checksums
+
+Each module directory carries a committed `.terraform.lock.hcl` that pins one
+exact provider version, with the checksums of its release archives for Linux
+and macOS on `amd64` and `arm64`. Its entries are OpenTofu registry addresses
+(`registry.opentofu.org/...`), so which runs it pins depends on the tool:
+
+- **OpenTofu runs are pinned** on those four platforms. `tofu init` in a module
+  directory installs the locked version and checks its checksum. Add
+  `-lockfile=readonly` to make OpenTofu refuse, rather than record, anything
+  the lock does not already hold:
+
+  ```bash
+  tofu init -lockfile=readonly && tofu apply ...
+  ```
+
+- **Terraform runs are not pinned.** Terraform looks up providers under
+  `registry.terraform.io/...`, finds no entry for them in the committed lock,
+  and installs the newest release the module's `>=` version constraint allows.
+  The same holds for the services that run Terraform for you: Google Cloud
+  Infrastructure Manager and the Oracle Cloud Resource Manager stack.
+
+To pin your own Terraform runs, record a lock once, keep it with your copy of
+the module, and make every later `init` read it without changing it:
+
+```bash
+cd packaging/cloud-launchers/terraform/aws
+terraform providers lock \
+  -platform=linux_amd64 -platform=linux_arm64 \
+  -platform=darwin_amd64 -platform=darwin_arm64
+terraform init -lockfile=readonly && terraform apply ...
+```
+
+`terraform providers lock` records the newest version the constraint allows
+at the time you run it, which need not be the version in the OpenTofu entry
+of the same file. `-lockfile=readonly` then makes `terraform init` refuse any
+other version or a checksum that differs.
+
 ### Google Cloud with Infrastructure Manager
 
 > **Status: not run.** Nothing below was run against a Google Cloud project (no
