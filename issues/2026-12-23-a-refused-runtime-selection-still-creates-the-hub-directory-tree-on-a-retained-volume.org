@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: fixed (2026-12-24, milestone M7b; appliance boot test run 20261224T103531Z-1168100 passes as a whole)
   :recorded: 2026-12-23
   :observed_in: agent-harbor 68f915d97b; appliance boot test runs 20261223T203511Z-2053795 (=pgvolsqlite= and =sqlitevolpg=) and 20261223T211513Z-2700804 (=sqlitevolpg= only)
   :area: nix/nixos-modules/ah-fleet-hub.nix (=systemd.tmpfiles.rules= driven by the =layout= table); nix/nixos-modules/ah-enrollment-daemon.nix (=systemd.tmpfiles.rules=, the state-directory root); nix/ah-oss-hub-appliance.nix (=fileSystems= of the =ah-data= label)
@@ -117,27 +117,42 @@
   =pgvolsqlite= shows it needs no =enrollment-daemon/= directory on the
   volume.
 
-* Suggested direction
+* Fix
 
-  A fix is drafted and waits for the operator's decision on the spec
-  sentence it implements (§ 6: a refused selection leaves the volume
-  unchanged, apart from the empty =config/= and the launcher's
-  =bootstrap.json= handoff). It is the direction below: under runtime
-  selection the hub module's boot-time rules create only the root of
-  =/var/lib/ah=, and the enrollment daemon module gains an option that the
-  appliance uses to drop its boot-time rule (the first-boot consumer
-  already creates the directory after the selection).
+  The operator approved the spec sentence and this fix on 2026-12-24
+  (q-20261223T220758-2006bb).
+  [[file:../specs/One-Click-Cloud-Launchers.md::*Runtime Selection of TLS Mode and Database (Appliance Image)][One-Click-Cloud-Launchers.md § Runtime Selection]],
+  6. Failure behaviour, now says that a refused boot creates nothing else
+  on the data volume: apart from the empty =config/= directory and the
+  launcher's =bootstrap.json= handoff, the volume holds afterwards exactly
+  what it held before.
 
-  Leave the volume's tree out of the boot-time tmpfiles rules under runtime
-  selection. Keep the rule for the root of =/var/lib/ah= only, or condition
-  it on the volume not being mounted. Create the tree after a successful
-  selection instead: =layoutScript= already does this in the gated units,
-  as =ah-hub-postgres-dir= does for =postgresql/=. Move the enrollment
-  daemon's state-directory root the same way, into the consumer's
-  =ExecStartPre=, which already creates it. The cost: a unit that starts
-  independently of the hub, such as a backup job, could no longer rely on
-  the tree existing from boot. Under runtime selection every such unit is
-  gated on the selection already.
+  - =nix/nixos-modules/ah-fleet-hub.nix=: under runtime selection the
+    boot-time tmpfiles rules create only the root of =/var/lib/ah=. Every
+    unit that uses the tree is gated on the selection and creates what it
+    needs after the mount (=layoutScript= in the hub's units and the SQLite
+    backup, =ah-hub-postgres-dir= for =postgresql/=).
+  - =nix/nixos-modules/ah-enrollment-daemon.nix=: a new option,
+    =createStateDirAtBoot= (default true), drops the boot-time rule for the
+    state directory.
+  - =nix/ah-oss-hub-appliance.nix= turns it off; =ah-bootstrap-from-carrier=
+    creates the directory after the selection.
+
+  Residual, not observed: the boot-time rule for the root of =/var/lib/ah=
+  itself stays (=d= with mode 0700, owner =ah=). If it runs after a
+  retained volume is mounted, it would reset the volume root's mode or
+  owner to those values. The root already has them on every volume the
+  hub wrote, but the =ah= account has no fixed uid, so a volume from an
+  image that gave =ah= another uid would have its root chowned. The boot
+  test checks the root's mode and owner but cannot produce a uid change.
+
+  The cost: a unit that starts independently of the hub, such as a backup
+  job, can no longer rely on the tree existing from boot. Under runtime
+  selection every such unit is gated on the selection already.
+
+  Appliance boot test run 20261224T103531Z-1168100 passes as a whole: the
+  refused boots of =pgvolsqlite= and =sqlitevolpg= leave the retained
+  volume's tree as it was.
 
 * Reproduction
 
@@ -155,7 +170,7 @@
   - issues/2026-11-25-a-refused-selection-leaves-the-operator-no-way-to-log-in-as-admin.org
     (resolved, decision G): what a refused boot must still allow.
   - issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org
-    (open): another case where the label mount happens earlier than the
+    (fixed): another case where the label mount happens earlier than the
     units assume.
   - issues/2026-12-23-fixed-device-launcher-documents-let-cloud-init-run-mkfs-on-a-retained-data-volume.org:
     the same two machines' logs show the =mkfs= attempt that the label mount

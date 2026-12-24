@@ -655,7 +655,11 @@ and the problem, on the journal and the serial console (so a cloud console log s
 While the unit has failed: nothing listens on `80`, `443`, `9443` or the PostgreSQL socket; the hub,
 nginx, the ACME and certificate units, PostgreSQL and the enrolling bootstrap consumer do not start; no
 PostgreSQL cluster is initialised, no certificate or CA is created, no bootstrap token is generated
-and no record is written. sshd and cloud-init are unaffected, and the creator-key unit of §4 item 3
+and no record is written. Nor does the boot create anything else on the data volume: apart from the
+empty `config/` directory the selection unit prepares and the launcher's `bootstrap.json` handoff
+(§4), the volume holds afterwards exactly what it held before the boot, so a retained volume does not
+gain the hub's directory layout, and a volume holding one database's data does not gain the other's
+directories. sshd and cloud-init are unaffected, and the creator-key unit of §4 item 3
 has run, so the operator can log in as `admin` and read the message (`ah server status` also prints
 it); the bootstrap consumer's enrolling part does not start. There is no fallback to `internal-ca`,
 `sqlite` or any other weaker or different choice. The failure is repeated on every boot until the

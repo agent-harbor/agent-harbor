@@ -1412,10 +1412,22 @@ in
     # The hierarchy exists from boot, so units that start independently of the
     # hub (PostgreSQL, the backup job) find it; the hub re-asserts it on every
     # start (`layoutScript`).
+    #
+    # Not with runtime selection, where only the root is created at boot. The
+    # volume's fstab entry may carry `nofail` (the appliance's does), and then
+    # its mount is only wanted by local-fs.target, not ordered before it, so
+    # systemd-tmpfiles-setup.service can run after a retained volume (one that
+    # already carries the label) is mounted, and the rules would create the
+    # tree on the volume in a boot whose selection is then refused (spec
+    # § Runtime Selection, section 6: a refused selection leaves the volume
+    # unchanged). Every unit that uses the tree under runtime selection is
+    # gated on the selection and creates what it needs after the mount:
+    # `layoutScript` in the hub's units and the SQLite backup,
+    # `ah-hub-postgres-dir` for `postgresql/`.
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
     ]
-    ++ lib.optionals volume (
+    ++ lib.optionals (volume && !rt) (
       map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
       # Not with runtime selection: the rule runs before the mount and would
       # land on the root file system, and `postgresql/` must not exist on the

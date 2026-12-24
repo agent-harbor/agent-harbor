@@ -242,6 +242,11 @@ in
   services.agent-harbor.enrollment-daemon = {
     package = hub.package;
     stateDir = "/var/lib/ah/enrollment-daemon";
+    # Created by `ah-bootstrap-from-carrier` (below), after the selection: a
+    # boot-time rule could run after the retained volume is mounted (its
+    # `nofail` mount is not ordered before systemd-tmpfiles-setup.service) and
+    # put the directory on the volume in a boot whose selection is refused.
+    createStateDirAtBoot = false;
   };
 
   # `ah server bootstrap-from-carrier` ends by starting the enrollment daemon
