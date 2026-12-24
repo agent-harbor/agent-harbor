@@ -2877,7 +2877,10 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     `crates/ah-cli/tests/common/history_db.rs`: `history.sqlite` under the
     key derived from the device's master key file, with `daemon.sqlite`
     attached, and the sealed-column names rewritten to the frames'.
-- **What the live cutover still needs (open, 2026-11-17).** The daemon
+- **What the live cutover still needs (found 2026-11-17; resolved
+  since: decided 2026-11-17, steps 2 and 3 built 2026-11-18/19, the
+  coding-session index on FTS5 by the operator's decision of
+  2026-11-25; see the SDS3 milestone's Outstanding Tasks).** The daemon
   does not open `history.sqlite` yet, and the migration does not run on
   upgrade, for three reasons found while wiring it:
   1. The `/api/v1/chat-history/*` tree, the WebUI sidebar, `ah chat-history`,
