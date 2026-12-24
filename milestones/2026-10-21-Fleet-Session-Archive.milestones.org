@@ -5938,6 +5938,14 @@ the archived resume).
   precondition, hub hff17, is verified on the hub; resuming the import
   waits on hub-perf's OK and the operator's go, and session-search-mgr
   makes the switch.
+  — 2026-12-23 (status): the reconciliation itself is
+  =scripts/session_import_reconcile.py= (Fleet-Session-Archive.md §3 "The
+  backfill's reconciliation"). It joins the census with each host's
+  =--count= report offline and gives each host and agent a verdict
+  (=reconciled=, =pending= or =inconsistent=), with census origins that no
+  report names listed apart. Tests: =just test-session-import-reconcile=.
+  It runs once Build H gives the hub =ah server import-census= and the held
+  lookup that =--count= needs.
 
 *** Verification
 - test_name: ah session import --upload --all --dry-run
@@ -6131,6 +6139,46 @@ by agent, the store's table row counts):
 eli-pc, observed while running its census and not touched (read-only):
 about 25 =ah= processes have run since 2026-11-25, some with about 27,000
 CPU-seconds each. Reported to fsa-mgr.
+
+*2026-12-24, host-k: the reconciliation's dry run, every host
+pending.* =scripts/session_import_reconcile.py= was to be run over the
+client-side records already in this file (the fleet manager, relaying the operator: no
+new data is gathered). It takes one =ah.session-import-count.v1= report per
+host, five categories per agent, and the hub's =ah.server-import-census.v1=.
+This file holds neither. Its per-host records are FSA1's =ah session-file
+audit= totals (sessions, files, MiB, records, failures) and the =--upload
+--all --dry-run= outcome tables (=unchanged=, =would-upload=, =excluded=,
+=left out=). The held categories depend on the server's acknowledgement,
+which the dry run never asks for (it contacts no server). So rewriting those
+records as count reports would invent the five categories, and the script
+was not run. =--count= needs the held lookup, which answers =404= on the
+hub's 0.6.18 line, and the census needs =ah server import-census=. Both
+wait on Build H (2026-12-08 entry above). Every host is therefore =pending=,
+with its newest client-side record named. The census column is "not taken"
+throughout.
+
+| host              | client-side records in this file (host, date)                                      | count report | census    | verdict                                          |
+|-------------------+------------------------------------------------------------------------------------+--------------+-----------+--------------------------------------------------|
+| host-a            | FSA1 audit totals 2026-10-21; dry run 2026-12-08 (0.6.22)                          | none         | not taken | pending                                          |
+| host-b            | FSA2w audits 2026-10-21 and 2026-10-23; dry run 2026-12-08 (0.6.16)                | none         | not taken | pending                                          |
+| host-c            | none: census not taken, may stay offline (operator, 2026-12-05)                    | none         | not taken | pending (out of the reconciliation until online) |
+| host-d            | FSA1 audit totals 2026-10-21; dry run 2026-12-08 (0.6.22)                          | none         | not taken | pending                                          |
+| host-e            | FSA1 audit totals 2026-10-21; dry runs 2026-12-01 (0.6.17) and 2026-12-08 (0.6.22) | none         | not taken | pending                                          |
+| host-f            | FSA1 audit totals 2026-10-21 (earlier build); dry run 2026-12-08 (0.6.22)          | none         | not taken | pending                                          |
+| host-g            | dry run 2026-12-08 (0.6.22)                                                        | none         | not taken | pending                                          |
+| host-h            | dry run 2026-12-08 (0.6.17)                                                        | none         | not taken | pending                                          |
+| host-i            | dry run 2026-12-08 (0.6.20)                                                        | none         | not taken | pending                                          |
+| host-j            | dry runs 2026-12-05 (0.6.21) and 2026-12-08 (0.6.23)                               | none         | not taken | pending                                          |
+| host-k            | FSA1 audit totals 2026-10-21; dry run 2026-12-08 (0.6.22)                          | none         | not taken | pending                                          |
+| host-l            | FSA1 audit totals 2026-10-21; dry run 2026-12-08 (0.6.22)                          | none         | not taken | pending                                          |
+| host-m            | FSA1 audit totals 2026-10-21; dry run 2026-12-08 (0.6.22)                          | none         | not taken | pending                                          |
+| host-n            | FSA1 audit totals 2026-10-21; dry run 2026-12-08 (0.6.20)                          | none         | not taken | pending                                          |
+
+What remains once Build H is on the hub: =ah server import-census --json=
+on the hub, then =ah session import --count --format json= on each host.
+Then =scripts/session_import_reconcile.py --census <census> --count
+<report>...= fills this table's verdicts. None of the records above feeds
+it; they stay as the hosts' history.
 
 *2026-10-29, gpu-server-002: no session left =unconvertible=.* A dry run
 (=ah session import --upload --dry-run --all --server hms --json=) of the
