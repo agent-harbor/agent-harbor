@@ -10,7 +10,7 @@ last_updated: 2026-11-29
 
 > **Status:** Approved 2026-11-26 by operator, relayed by fm-mgr: the
 > operator accepted the recommendation of every open question, Q1 to Q12
-> ([§ Open Questions](#open)), and VAM-AREQ1 to VAM-AREQ9 are
+> ([§ Open Questions](#open)), and VAM-REQ1 to VAM-REQ9 are
 > `[status:approved]`. ◐ VAM-M1 (the counting engine, deduplication, file
 > types and the local `ah vcs-activity` report), VAM-M2 (OTLP export, the
 > series bound, the author label keys, the Grafana dashboard and recording
@@ -84,11 +84,11 @@ message-digest deduplication reused here),
 | VAM-4 | **Surface.** OTLP from the first export milestone, through the exporter the daemon already runs; a Prometheus scrape through Fleet-Observability's `[observability.metrics]` surface when FOBS-M8 lands (coordinated with it, not duplicated); a node-exporter textfile as a documented alternative. The operator asked whether the daemon already has metrics; the facts are in [§ Where the series are exported](#where-exported). | decided 2026-11-26 by operator, relayed by fm-mgr (Q11) |
 | VAM-5 | Everything else in this document: the counting rules, the series and labels, the file-type map, the registry design, the configuration keys and their defaults.                                                                                                                                                                                                                                                                      | approved 2026-11-26 by operator, relayed by fm-mgr      |
 
-<a id="areqs"></a>
+<a id="requirements"></a>
 
-## Authoritative Requirements
+## Requirements
 
-### VAM-AREQ1: Per-author commit and line statistics per repository and file type `[status:approved]`
+### VAM-REQ1: Per-author commit and line statistics per repository and file type `[status:approved]`
 
 From the operator's request of 2026-11-24. For each author and each
 repository, Agent Harbor exports the number of commits and the lines added,
@@ -99,7 +99,7 @@ authors committing Rust and Markdown to two local bare remotes yields the
 series of [§ Series](#series) with the values the fixture's own
 `git diff -U0` gives (`vam_counts_commits_and_lines_per_author_repo_and_file_type`).
 
-### VAM-AREQ2: Aggregation in Grafana is easy and cheap `[status:approved]`
+### VAM-REQ2: Aggregation in Grafana is easy and cheap `[status:approved]`
 
 From the operator's request ("designed so aggregation is very easy and cheap
 in Grafana"). Every value is a gauge that is additive over `repo`,
@@ -111,7 +111,7 @@ per-panel deduplication logic. _Observed by:_ the recording rules of
 [§ Grafana recipes](#grafana) pass `promtool test rules` against a fixture
 exposition of two machines (`vam_recording_rules_dedupe_two_machines`).
 
-### VAM-AREQ3: Rolling windows of authored dates `[status:approved]`
+### VAM-REQ3: Rolling windows of authored dates `[status:approved]`
 
 Restates VAM-1 (decided 2026-11-24 by operator). A commit counts in the
 windows `7d`, `30d` and `90d` that contain its author date. The values are
@@ -121,7 +121,7 @@ answers it at any instant without `increase()` over a counter that restarts
 with the daemon. _Observed by:_ advancing the test clock moves a commit out
 of `7d` and keeps it in `30d` (`vam_windows_slide_with_the_clock`).
 
-### VAM-AREQ4: Every fetched branch, each change counted once `[status:approved]`
+### VAM-REQ4: Every fetched branch, each change counted once `[status:approved]`
 
 Restates VAM-2 (decided 2026-11-24 by operator). The commits counted are
 those of every branch the repository state fetcher mirrors for the user's
@@ -133,7 +133,7 @@ reference. _Rationale:_ counting only the default branch misses work in
 progress; counting every branch without deduplication counts a rebased
 branch twice. _Observed by:_ `vam_rebased_and_cherry_picked_changes_count_once`.
 
-### VAM-AREQ5: Authors are recognized by their features `[status:approved]`
+### VAM-REQ5: Authors are recognized by their features `[status:approved]`
 
 Restates VAM-3 (decided 2026-11-24 by operator). An **author** is a person
 recognized by any of their **features**: commit email addresses, signing keys
@@ -145,7 +145,7 @@ authors makes per-person totals wrong. _Observed by:_
 `vam_registry_merges_an_authors_features` (VAM-M3) and
 `vam_forge_import_adds_login_and_keys` (VAM-M4).
 
-### VAM-AREQ6: Bounded cardinality, with visible drops `[status:approved]`
+### VAM-REQ6: Bounded cardinality, with visible drops `[status:approved]`
 
 The number of exported series is bounded by a configured limit. A series not
 exported because of the limit is counted, and the choice of what is dropped
@@ -155,7 +155,7 @@ bound keeps a machine with hundreds from flooding the user's Prometheus, and
 the drop count tells the user to adjust. _Observed by:_
 `vam_series_bound_drops_the_least_active_pairs_and_counts_them`.
 
-### VAM-AREQ7: Private by default, never public `[status:approved]`
+### VAM-REQ7: Private by default, never public `[status:approved]`
 
 Repository names and author emails are private data. Nothing of this spec
 leaves the machine unless the user enables export in a host-scope
@@ -166,21 +166,21 @@ repositories and named people; the badge's core invariant
 forbids counting non-Agent-Harbor activity there. _Observed by:_
 `vam_exports_nothing_by_default_and_never_feeds_the_badge_ledger`.
 
-### VAM-AREQ8: No load the user notices, and no new network access of its own `[status:approved]`
+### VAM-REQ8: No load the user notices, and no new network access of its own `[status:approved]`
 
 The counting runs in the daemon (and in a single-tenant server) as a
 consumer of the repository state fetcher: it fetches nothing itself, reads
 mirrors only through `MirrorReader`, is bounded per pass, and never runs on a
 multi-tenant server. The forge import (VAM-M4) is the one component that
 calls a network API, and only when the user turned it on. _Rationale:_
-RSF-AREQ2 (one shared producer) and RSF-AREQ8 (the fetcher queries no forge
+RSF-REQ2 (one shared producer) and RSF-REQ8 (the fetcher queries no forge
 API). _Observed by:_ `vam_runs_no_git_network_command_of_its_own`.
 
-### VAM-AREQ9: Existing surfaces only `[status:approved]`
+### VAM-REQ9: Existing surfaces only `[status:approved]`
 
 The series are exported through the daemon's existing OTLP exporter and,
 once FOBS-M8 lands, through the Prometheus surface it defines. No second
-listener or exporter is added. _Rationale:_ VAM-4; FOBS-AREQ3 already defines
+listener or exporter is added. _Rationale:_ VAM-4; FOBS-REQ3 already defines
 how a user picks surfaces. _Observed by:_ the same value through OTLP and
 `ah daemon metrics` (`vam_same_value_through_every_surface`, VAM-M5).
 
@@ -189,7 +189,7 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
 - Productivity scoring or ranking. The series are counts; what they mean is
   the reader's question.
 - Counting anything but commits in the mirrored history: no review comments,
-  issues, pull-request state or CI (RSF-AREQ8 keeps the fetcher out of forge
+  issues, pull-request state or CI (RSF-REQ8 keeps the fetcher out of forge
   APIs; the forge import reads identity data only).
 - Tags, notes and refs other than branches (the fetcher models branches
   only, [Repository-State-Fetcher.md](Repository-State-Fetcher.md) § "A
@@ -223,7 +223,7 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
 
 ## Counting rules
 
-`Serves: VAM-AREQ1, VAM-AREQ3, VAM-AREQ4`
+`Serves: VAM-REQ1, VAM-REQ3, VAM-REQ4`
 
 ### Which commits
 
@@ -252,7 +252,7 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
    commit replaced by a force-push, a branch deleted without being merged)
    stops being counted. _Why:_ it makes the value a function of the
    repository's current state, which two machines that mirror the same
-   remotes share (VAM-AREQ2); it stops the predecessors of every amended or
+   remotes share (VAM-REQ2); it stops the predecessors of every amended or
    force-pushed commit from being counted as extra work, which patch ids
    cannot catch because an amend changes the patch. The cost (work on a
    branch deleted unmerged disappears from the counts) is accepted
@@ -444,7 +444,7 @@ the repository's at that commit. `check-attr` is a read-only command that
 with `-c core.attributesFile=/dev/null` and `GIT_ATTR_NOSYSTEM=1`, and the
 mirror's `info/attributes` is empty, so only the commit's `.gitattributes`
 decide a path's class, and two machines classify alike
-(VAM-AREQ2) ☐ [VAM-M7](../milestones/2026-11-24-VCS-Activity-Metrics.milestones.org).
+(VAM-REQ2) ☐ [VAM-M7](../milestones/2026-11-24-VCS-Activity-Metrics.milestones.org).
 An attribute is set when
 `check-attr` prints `set` or `true`; `linguist-vendored=false` does not
 undo a vendored path component.
@@ -534,7 +534,7 @@ dashboard groups, not what a linguist distinguishes.
 
 ## Author identity
 
-`Serves: VAM-AREQ5`
+`Serves: VAM-REQ5`
 
 ### Features
 
@@ -805,7 +805,7 @@ source = 'forge'`), so a CLI link made meanwhile stands.
 
 ## Series
 
-`Serves: VAM-AREQ1, VAM-AREQ2, VAM-AREQ3, VAM-AREQ6`
+`Serves: VAM-REQ1, VAM-REQ2, VAM-REQ3, VAM-REQ6`
 
 Names follow <https://prometheus.io/docs/practices/naming/>
 ([Fleet-Observability.md](Fleet-Observability.md) §5). Each OTel instrument
@@ -835,7 +835,7 @@ which would name it `ah_vcs_activity_info_ratio`; an annotation adds no suffix.
 `repo`, `author`, `file_type`, `change` and `window`, not `ah.vcs.repo`: a
 Prometheus backend would turn a dotted attribute into `ah_vcs_repo`, and the
 FOBS-M8 scrape would print `repo`, so one PromQL query would not fit both
-(FOBS-AREQ3: "the same metric reads the same value through each enabled
+(FOBS-REQ3: "the same metric reads the same value through each enabled
 surface"). OpenTelemetry's VCS semantic conventions (`vcs.repository.*`)
 describe a repository event, not an aggregate; they are not used.
 
@@ -977,7 +977,7 @@ the gauges are not counters, so `rate()` and `increase()` do not apply.
 
 ## Computation and cost
 
-`Serves: VAM-AREQ6, VAM-AREQ8`
+`Serves: VAM-REQ6, VAM-REQ8`
 
 **Where.** A fetcher consumer in the daemon and in a single-tenant server
 (the same binary), started beside the badge merge detector, the pattern of
@@ -1054,7 +1054,7 @@ not count as daemon activity for idle shutdown.
 
 ## Where the series are exported
 
-`Serves: VAM-AREQ9`
+`Serves: VAM-REQ9`
 
 What exists (read on `origin/agents` at `1195c3434a`, 2026-11-24):
 
@@ -1112,7 +1112,7 @@ The surface (VAM-4, decided 2026-11-26 by operator, relayed by fm-mgr, as
 
 ## Privacy and export controls
 
-`Serves: VAM-AREQ7`
+`Serves: VAM-REQ7`
 
 - **Off by default.** `enabled = false` computes nothing; `export = []`
   exports nothing even when counting is on (the local `ah vcs-activity`
@@ -1126,7 +1126,7 @@ The surface (VAM-4, decided 2026-11-26 by operator, relayed by fm-mgr, as
   unregistered author under the default `unresolved-authors = "email"`; the
   user chooses `other` or `drop`, or registers the author under a key, to
   send no email.
-- **RSF-AREQ5** keeps repository state on the machine except what a
+- **RSF-REQ5** keeps repository state on the machine except what a
   consumer's spec lets leave. This spec lets the series above leave, to the
   collector the user's own `[telemetry.otel]` names, and only that.
 - **Narrowing:** `include-repos` and `exclude-repos` (canonical-form globs,
@@ -1149,7 +1149,7 @@ The surface (VAM-4, decided 2026-11-26 by operator, relayed by fm-mgr, as
 
 ## Configuration
 
-`Serves: VAM-AREQ6, VAM-AREQ7`
+`Serves: VAM-REQ6, VAM-REQ7`
 
 A new `[vcs-activity-metrics]` section, added to
 [Configuration.md](Configuration.md) in VAM-M1. Every key is **`host`
@@ -1157,7 +1157,7 @@ scope**, process input not admitted
 ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys),
 proposed): the daemon computes one set of series for the whole host, so no
 workspace or repository file may switch it on, widen what it exports or
-point it elsewhere (CKS-AREQ3). Until CKS-M1 lands, the keys are read the way
+point it elsewhere (CKS-REQ3). Until CKS-M1 lands, the keys are read the way
 `[repository-fetcher]` is (system, managed and user files only;
 `TrustedScopesOnly`).
 
@@ -1353,7 +1353,7 @@ as the record of what was weighed.
 > alternative counts every commit ever observed reachable (a ledger like the
 > badges'), which keeps that work but also counts every amended predecessor
 > and makes the value depend on when each machine happened to fetch (machines
-> stop agreeing, VAM-AREQ2). A middle option: keep commits observed on a
+> stop agreeing, VAM-REQ2). A middle option: keep commits observed on a
 > branch for at least 24 hours. Recommendation: reachable state; revisit after
 > use.
 >

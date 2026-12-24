@@ -97,7 +97,7 @@ Use the kit's classes and semantic HTML; write no colour, size or font.
   markup alone, and the WebUI strips a fragment's own script. Your plugin's
   code runs in the plugin host, as the frame protocol says. Reach for code of
   your own only when an interaction strongly improves the reader's decision
-  and markup cannot express it ([UIK-AREQ4](../../specs/Design-System/UI-Kit.md#uik-areq4)),
+  and markup cannot express it ([UIK-REQ4](../../specs/Design-System/UI-Kit.md#uik-req4)),
   and keep it in the plugin, never in the page.
 
 ## 4. Draw the TUI twin with `ah-tui-kit`

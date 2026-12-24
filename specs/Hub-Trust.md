@@ -27,20 +27,20 @@ blind relay, and security-authoritative bindings are signed by user devices and
 checked by clients, never taken from a server's assertion
 ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)).
 
-## Authoritative Requirements
+## Requirements
 
 <!-- provenance: developer -->
 
 Stated by the operator on 2026-11-09.
 
-### HTRUST-AREQ1: Each hub has a configured trust level
+### HTRUST-REQ1: Each hub has a configured trust level
 
 When a hub is configured, its trust level is configured with it. Self-hosted hubs
 are typically trusted. The commercial Agent Harbor hub is not. Rationale: the
 user decides whom they trust with their code, credentials and money. Observed:
 `ah config` shows each configured hub's trust level and where it was set.
 
-### HTRUST-AREQ2: For an untrusted hub, the local daemon verifies TEE attestations and authorizes the hub
+### HTRUST-REQ2: For an untrusted hub, the local daemon verifies TEE attestations and authorizes the hub
 
 When a hub is untrusted, the user's local daemon verifies the TEE attestation of
 an executor the hub offers, and signs statements that authorize the hub to carry

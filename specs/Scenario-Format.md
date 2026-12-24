@@ -1232,7 +1232,7 @@ other `enable-customization-kind-*` flags among them). No other flag is sent,
 so the server changes nothing else in what the agent does. Whether Agent
 Harbor sets the flag itself in a real Google session is an open design point
 of [Shared Agent Configuration](Shared-Agent-Configuration/README.md#open-design-points)
-(SAC-AREQ6).
+(SAC-REQ6).
 
 #### Tool Execution Details (`toolExecution`)
 
@@ -1866,7 +1866,7 @@ timeline:
 
 Session-state scenarios prove the session activity state of
 [Session-Activity-States.md](Session-Activity-States.md) at every step
-(NI-AREQ2). They are a separate file kind with their own schema, in
+(NI-REQ2). They are a separate file kind with their own schema, in
 `tests/scenarios/session-state/`, loaded by
 `ah_scenario_format::session_state::SessionStateScenario`. A file is:
 
@@ -1918,7 +1918,7 @@ error, as is a step with no `expect`.
 
 > **Status:** ✓ Approved by the operator, 2026-11-26. Not implemented yet:
 > FES-M1 of `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds
-> it. Design: it serves FES-AREQ9 and FES-AREQ10
+> it. Design: it serves FES-REQ9 and FES-REQ10
 > ([Session-Lifecycle.md](Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0))
 > by letting front-ends test those behaviors against the mock server.
 >

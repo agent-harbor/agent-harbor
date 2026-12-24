@@ -14,7 +14,7 @@ document for a software project.
 
 Generate a comprehensive specification document including:
 
-### 0. Authoritative Requirements (Tier 1, always emitted)
+### 0. Requirements (Tier 1, always emitted)
 
 Before the agent-decided content, capture the developer's **authoritative,
 certain intent** in `Authoritative-Requirements.md` at the project spec root.

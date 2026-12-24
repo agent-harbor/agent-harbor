@@ -32,7 +32,7 @@ controls, and two thin layers over it, the **Question Kit** and the
 the active theme's tokens ([Design-System.md](Design-System.md),
 [Themes.md](Themes.md)).
 
-## Authoritative requirements
+## Requirements
 
 Stated by the operator on 2026-12-16 16:26 EET, relayed by agy-cloud-mgr
 (operator-requests ledger R82). Namespace `UIK`. Only the operator changes
@@ -44,9 +44,9 @@ Operator, verbatim: "BTW, besides the kit of questions, agent harbor needs a kit
 for designing extension pages. Both kits have the same goal. They promote the use
 of consistent UI controls that support the existing agent harbor themability".
 
-<a id="uik-areq1"></a>
+<a id="uik-req1"></a>
 
-### UIK-AREQ1: Consistent controls are the short path for every author
+### UIK-REQ1: Consistent controls are the short path for every author
 
 An agent writing a question form and a developer writing an extension page get
 the same controls (buttons, fields, tabs, chips, tables, cards, callouts,
@@ -58,9 +58,9 @@ of styles that reproduce WebUI components. _Observed:_ a page built only from
 the kit's catalog matches the WebUI's controls in the visual catalog for every
 theme, and the first-party extension pages carry no colour literal.
 
-<a id="uik-areq2"></a>
+<a id="uik-req2"></a>
 
-### UIK-AREQ2: Kit content follows the active Agent Harbor theme, every theme, live
+### UIK-REQ2: Kit content follows the active Agent Harbor theme, every theme, live
 
 Content built with the kit takes the theme the viewer has chosen, built-in or
 added later, and changes with it when the viewer switches themes, without a
@@ -70,9 +70,9 @@ the screen it sits on. _Observed:_ switching the theme with a question form and
 an extension panel open changes both to the new theme's colours, for every
 theme in the registry.
 
-<a id="uik-areq3"></a>
+<a id="uik-req3"></a>
 
-### UIK-AREQ3: The Question Kit and the Extension Page Kit share one foundation
+### UIK-REQ3: The Question Kit and the Extension Page Kit share one foundation
 
 Both kits are layers over one shared definition of tokens and controls, so a
 control has one look and one name everywhere, and a fix or a new control reaches
@@ -81,9 +81,9 @@ diverge. _Observed:_ a control in the shared catalog renders identically, by
 pixel comparison, in a question form and in an extension panel under the same
 theme.
 
-<a id="uik-areq4"></a>
+<a id="uik-req4"></a>
 
-### UIK-AREQ4: The kit needs no script and keeps the trust boundaries as they are
+### UIK-REQ4: The kit needs no script and keeps the trust boundaries as they are
 
 The kit's controls, layout, data display and charts work from markup alone, so
 an author writes script only for interactivity the kit cannot express. The kit
@@ -108,9 +108,9 @@ with no script of its own; the WebUI's own screens render identically with
 and without the kit loaded; a question form with its own script still runs in
 its sandbox.
 
-<a id="uik-areq5"></a>
+<a id="uik-req5"></a>
 
-### UIK-AREQ5: Extension pages in the TUI speak the same visual language
+### UIK-REQ5: Extension pages in the TUI speak the same visual language
 
 An extension's TUI rendering uses the same vocabulary of tones and controls as
 its web rendering, and follows the TUI's theme and its colour and glyph
@@ -279,7 +279,7 @@ One source stylesheet, `assets/ui-kit/ah-ui-kit.css`, built twice:
   `@layer ah-kit`, every selector under `:where(.ah-kit)`, for the WebUI's DOM
   and Storybook. The layer makes any style of the WebUI or of the page win
   over the kit; `:where()` adds no specificity; and nothing outside an
-  `.ah-kit` element matches, so the WebUI's own screens are unchanged (UIK-AREQ4).
+  `.ah-kit` element matches, so the WebUI's own screens are unchanged (UIK-REQ4).
 
 The foundation follows the system's rules, so content built with it inherits
 them: the border rule (one boundary per separation; hairline cards; the
@@ -396,7 +396,7 @@ own styles. Nothing is injected per frame and nothing is fetched by the plugin.
     box with the shared chart module. The spec is parsed as JSON with a size
     cap and drawn with DOM calls, never by inserting plugin strings as markup.
     A chart that fails to parse is left as its `figcaption`.
-- **Script and the trust boundary** (UIK-AREQ4). Everything the kit offers
+- **Script and the trust boundary** (UIK-REQ4). Everything the kit offers
   works from markup and declarative bindings. The kit changes nothing about
   where an extension's script runs: its code runs in the plugin host, as the
   frame protocol says, and the stylesheets and the chart module are the
@@ -420,22 +420,22 @@ stripping, width-aware truncation):
 - **Tones** are the web kit's: the nine states plus `text`, `muted`, `heading`
   and `accent`, a superset of the slot widget's theme roles
   (`SlotForm.style`).
-- **Output** is the 16-colour SGR indices of TCT-AREQ2's role mapping
-  ([TUI-Color-Theme.md → TCT-AREQ2](../TUI-Color-Theme.md))
+- **Output** is the 16-colour SGR indices of TCT-REQ2's role mapping
+  ([TUI-Color-Theme.md → TCT-REQ2](../TUI-Color-Theme.md))
   plus bold, dim and reverse, never a colour of the plugin's choosing. A
   state the TUI has no colour role for takes the nearest role and an
   attribute:
 
-  | Tone                                   | SGR                       | TUI role (TCT-AREQ2) |
-  | -------------------------------------- | ------------------------- | -------------------- |
-  | `error`                                | 31                        | `error`              |
-  | `success`, `accent`                    | 32                        | `success`, `accent`  |
-  | `warning`                              | 33                        | `warning`            |
-  | `waiting`                              | 33, bold                  | `warning`            |
-  | `active`                               | 34                        | `primary`            |
-  | `queued`, `paused`, `skipped`, `muted` | 2 (dim)                   | `muted`              |
-  | `text`, `neutral`                      | none (default foreground) | `text`               |
-  | `heading`                              | 1 (bold)                  | `text`               |
+  | Tone                                   | SGR                       | TUI role (TCT-REQ2) |
+  | -------------------------------------- | ------------------------- | ------------------- |
+  | `error`                                | 31                        | `error`             |
+  | `success`, `accent`                    | 32                        | `success`, `accent` |
+  | `warning`                              | 33                        | `warning`           |
+  | `waiting`                              | 33, bold                  | `warning`           |
+  | `active`                               | 34                        | `primary`           |
+  | `queued`, `paused`, `skipped`, `muted` | 2 (dim)                   | `muted`             |
+  | `text`, `neutral`                      | none (default foreground) | `text`              |
+  | `heading`                              | 1 (bold)                  | `text`              |
 
 - **Helpers**: `seg(text, tone, attrs?)`, `line(segments, width)` (display-width
   aware by grapheme cluster, ellipsis), `columns(rows, widths)` (a width or
@@ -449,17 +449,17 @@ stripping, width-aware truncation):
 
 **Palette parity.** The TUI's compositor maps the 16 indices of a plugin's frame
 to its theme's roles, by the same table read the other way: under a
-`truecolor` or `256` rung (TCT-AREQ3) index 2 is drawn in the theme's success
+`truecolor` or `256` rung (TCT-REQ3) index 2 is drawn in the theme's success
 colour, under `16` the terminal's palette draws it, and under `none` the colour
-is dropped and the attributes stay (TCT-AREQ4). The TUI tells the plugin its
+is dropped and the attributes stay (TCT-REQ4). The TUI tells the plugin its
 rung and glyph set with the existing `theme` contribution event,
 `value: { base, depth, glyphs }`, so the kit picks ASCII glyphs when asked. A
 plugin that ignores the event still renders, in Unicode.
 
-The table is TCT-AREQ2's mapping read the other way, dark or light by the
+The table is TCT-REQ2's mapping read the other way, dark or light by the
 theme's base (an RGB theme whose page colour's luminance is above one half is
 light). A bright index (9-14) takes its normal one's role; the two indices
-TCT-AREQ2 gives no TUI role take the nearest status role:
+TCT-REQ2 gives no TUI role take the nearest status role:
 
 | Index              | Dark theme                                  | Light theme                                 |
 | ------------------ | ------------------------------------------- | ------------------------------------------- |
@@ -478,7 +478,7 @@ TCT-AREQ2 gives no TUI role take the nearest status role:
 At `256` each of these colours, and any RGB colour of the frame, is reduced to
 the nearest index of the xterm cube or grey ramp (16-255, never the 16 system
 colours, which the terminal may redefine). At `none` the box's background
-is dropped too. Until the fallback ladder of TCT-AREQ4 is detected in
+is dropped too. Until the fallback ladder of TCT-REQ4 is detected in
 `ah-tui`, the rung is `16` under a `terminal` theme and `truecolor` otherwise,
 and the glyph set is `unicode`; both are decided in one place
 (`crates/ah-tui/src/view/plugin_panel.rs`), where the ladder plugs in. The TUI
@@ -498,7 +498,7 @@ here. It discloses in steps:
    `ah-kpi-strip`, an `ah-table`; no style.
 3. State and interaction: sort, expand, tabs and filters as `data-ah-action`
    round trips; what the kit styles and what the plugin holds. Script only
-   for the rare interaction markup cannot express (UIK-AREQ4).
+   for the rare interaction markup cannot express (UIK-REQ4).
 4. The TUI twin with `ah-tui-kit`.
 5. Checking it: the plugin's story under every theme, and the guard below.
 
@@ -533,10 +533,10 @@ here. It discloses in steps:
   in the same change. A stored form that uses an old name still renders and
   submits; that element falls back to the kit's neutral colours.
 - Script stays allowed in question forms: rarely, only when the interactivity
-  strongly improves the operator's decision (UIK-AREQ4). Inline and
+  strongly improves the operator's decision (UIK-REQ4). Inline and
   content-directory script is inside the portable subset; a script from an
   external URL makes the form `portable: false`
-  ([Agent-Feedback.md AFB-AREQ6](../Agent-Feedback.md)).
+  ([Agent-Feedback.md AFB-REQ6](../Agent-Feedback.md)).
 - Existing extension pages keep working unchanged until they add `ah-kit`.
 - A host that sends no `ah.feedback.theme` leaves a form on the theme it opened
   with, as today.

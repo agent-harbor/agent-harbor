@@ -6402,7 +6402,7 @@ PostgreSQL, above the newest =20261106000100= on origin/agents; pinned in
   row with its =imported_sessions.recording_generation= (1 if missing);
 - =sessions.imported= and =imported_sessions.recording_generation= are kept
   and unused: dropping a column is not lineage-compatible
-  (docs/Database-Migrations.md rule 8; LU-AREQ7 rollback to the previous
+  (docs/Database-Migrations.md rule 8; LU-REQ7 rollback to the previous
   pin), so the drop waits for a flatten. Two compatibility triggers (one
   BEFORE trigger function on PostgreSQL) keep the marker and the property in
   step for a database the pre-FSA10 build writes again; the generation value
@@ -7440,7 +7440,7 @@ phase's questions:
   (=tsvector=/=tsquery= with GIN indexes) is the counterpart of SDS3's FTS5;
   plaintext search on the server is acceptable, the stronger privacy need
   being the local deployments'.
-- *Authoritative requirement: one PostgreSQL database per tenant*, not
+- *Requirement: one PostgreSQL database per tenant*, not
   shared tables with RLS, so that moving a tenant to an on-premise
   PostgreSQL stays simple and a tenant's database can be encrypted with keys
   the team cannot read (an AgentHarborOS confidential VM,

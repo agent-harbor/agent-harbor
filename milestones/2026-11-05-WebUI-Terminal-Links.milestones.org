@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 (TLINK-AREQ9, R32 handles) follows the hub's handle contract (specs/Session-Handles.md SH-AREQ5 to SH-AREQ7, on agents since 179b4ed2dc). webui-qa re-tests on the first pin carrying both. TDP-AREQ1 wires onWarmSession when its warm-item cache lands.
+  :next_steps: M5 (TLINK-REQ9, R32 handles) follows the hub's handle contract (specs/Session-Handles.md SH-REQ5 to SH-REQ7, on agents since 179b4ed2dc). webui-qa re-tests on the first pin carrying both. TDP-REQ1 wires onWarmSession when its warm-item cache lands.
   :last_updated: 2026-11-06
   :current_milestone: M5
   :END:
@@ -13,13 +13,13 @@
   :related_specs: [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]]
   :END:
 
-  Each milestone cites the TLINK-AREQn it delivers. Order of work per
+  Each milestone cites the TLINK-REQn it delivers. Order of work per
   milestone: failing tests, implementation, adversarial review, push to
   agents. Tests are named =tlink_areqN_*= so they can be found with grep.
 
   Ownership: the terminal bridge and sizing (TerminalPanel's socket,
   snapshot, input and resize paths) belong to webui-term; the page layout,
-  the sidebar and the warm-item cache (TDP-AREQ1) to webui-taskpage. This
+  the sidebar and the warm-item cache (TDP-REQ1) to webui-taskpage. This
   initiative changes only the panel's link-provider registration, adds the
   keyboard link list beside it, and calls the page's existing file opener
   and router.
@@ -33,7 +33,7 @@
    :END:
 
 *** Deliverables
-    - [x] TLINK-AREQ1 to TLINK-AREQ8 with design and checks in WebUI-Terminal-Links.md
+    - [x] TLINK-REQ1 to TLINK-REQ8 with design and checks in WebUI-Terminal-Links.md
     - [x] WebUI-PRD.md terminal panel "Smart links" bullet, with the operator's words
     - [x] Clickable-Identifiers.md amendment: the WebUI terminal is the one client that scans for paths
 
@@ -42,7 +42,7 @@
       description: Markdown, spelling and prose lint of the changed specs passes
       status: pending
 
-** M1: Matchers and session directory (TLINK-AREQ1, TLINK-AREQ2, TLINK-AREQ7)
+** M1: Matchers and session directory (TLINK-REQ1, TLINK-REQ2, TLINK-REQ7)
    :PROPERTIES:
    :status: completed
    :depends_on: M0
@@ -87,7 +87,7 @@
       status: passing
       file: webui/shared/src/lib/terminal-buffer-text.test.ts
 
-** M2: Resolution and the link provider (TLINK-AREQ2, TLINK-AREQ3, TLINK-AREQ7)
+** M2: Resolution and the link provider (TLINK-REQ2, TLINK-REQ3, TLINK-REQ7)
    :PROPERTIES:
    :status: completed
    :depends_on: M1
@@ -111,7 +111,7 @@
       status: passing
       file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
 
-** M3: Panel and page wiring (TLINK-AREQ3 to TLINK-AREQ6, TLINK-AREQ8)
+** M3: Panel and page wiring (TLINK-REQ3 to TLINK-REQ6, TLINK-REQ8)
    :PROPERTIES:
    :status: completed
    :depends_on: M2
@@ -120,7 +120,7 @@
 *** Deliverables
     - [x] TerminalPanel registers one provider (spans plus smart links) with hover tooltip; read-only and recording paths included
     - [x] TerminalLinksMenu: Links… button and Ctrl+Shift+L list; candidate menu for ambiguous paths
-    - [x] Route: app-level session directory store, file opener that shows the files sidebar, router navigation; the panel's onWarmSession is left for the TDP-AREQ1 warm-item cache (not built yet)
+    - [x] Route: app-level session directory store, file opener that shows the files sidebar, router navigation; the panel's onWarmSession is left for the TDP-REQ1 warm-item cache (not built yet)
 
 *** Verification
     - test_name: tlink_areq4_hover_names_the_action
@@ -140,7 +140,7 @@
       status: passing
       file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
 
-** M4: Browser test against a real daemon (TLINK-AREQ3, TLINK-AREQ7)
+** M4: Browser test against a real daemon (TLINK-REQ3, TLINK-REQ7)
    :PROPERTIES:
    :status: completed
    :depends_on: M3
@@ -160,7 +160,7 @@
     - The test follows changed files: an unchanged file cannot open read-only (issues/2026-11-05-session-file-content-refuses-unchanged-files.org).
     - webui-qa re-tests on the real hub after the push.
 
-** M5: Session handles (TLINK-AREQ9, operator request R32)
+** M5: Session handles (TLINK-REQ9, operator request R32)
    :PROPERTIES:
    :status: completed
    :depends_on: M4
@@ -175,11 +175,11 @@
    exactly.
 
 *** Deliverables
-    - [x] terminal-link-tokens.ts: session-handle tokens (shape and bounds of TLINK-AREQ9)
+    - [x] terminal-link-tokens.ts: session-handle tokens (shape and bounds of TLINK-REQ9)
     - [x] session-link-directory.ts: handle entries, resolveHandle (listed handle, host:description fallback, ask the hub only for a known host)
     - [x] terminal-smart-links.ts and terminal-link-rest.ts: handle resolution before names, hub lookup by handle with 404 and 409 as answers
     - [x] rest-client: Session.handle; the directory store reads it
-    - [x] Session-Handles.md alignment: names follow SH-AREQ2, a handle's name links as @name or bare name@manager (SH-AREQ7) ahead of a description, a superseded handle is not the session's (SH-AREQ5)
+    - [x] Session-Handles.md alignment: names follow SH-REQ2, a handle's name links as @name or bare name@manager (SH-REQ7) ahead of a description, a superseded handle is not the session's (SH-REQ5)
 
 *** Verification
     - test_name: tlink_areq9_fleet_output_handles_are_tokens
@@ -231,7 +231,7 @@
       status: passing
       file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
     - test_name: tlink_areq9_handle_names_follow_the_session_handles_grammar
-      description: A child handle (review-2.corner-cases) and a generated name are tokens; an uppercase name, a second @ or a leading _ is not (SH-AREQ2)
+      description: A child handle (review-2.corner-cases) and a generated name are tokens; an uppercase name, a second @ or a leading _ is not (SH-REQ2)
       status: passing
       file: webui/shared/src/lib/terminal-link-tokens.test.ts
     - test_name: tlink_areq9_a_handle_name_is_a_session_name
@@ -272,7 +272,7 @@
     - [x] A failure is held back 10 s, a request times out after 3 s, an answer naming nothing expires after 60 s
     - [x] A reply for a redrawn row is dropped; canResolvePaths reads the focused session's own data
     - [x] Indented diff headers, `_` before a URL, the chord on non-Latin layouts, Links… control off the grid
-    - [x] Spec amended (TLINK-AREQ1, 2, 4, 5, 6); at_snapshot gap recorded
+    - [x] Spec amended (TLINK-REQ1, 2, 4, 5, 6); at_snapshot gap recorded
 
 *** Verification
     - test_name: tlink_areq2_a_failed_resolve_path_falls_back_without_a_retry_storm

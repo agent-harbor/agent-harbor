@@ -6,7 +6,7 @@ last_updated: 2026-11-25
 # Inference Remedies
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
-> [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help).
+> [FBAL-REQ3](Fleet-Balance.md#fbal-req3-an-inference-deficit-can-be-remedied-with-automated-help).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,
 > autonomy and spend rules: [Remedies.md](Remedies.md).
 
@@ -49,7 +49,7 @@ Runs the probe of
 for each `unknown` account, cheapest collector first. It is the only inference
 action that may run at `execute` without a policy, because a probe spends no
 model quota or at most one minimal request
-([Account-Limits-Dashboard.md → AL-AREQ11](../Account-Limits-Dashboard.md#al-areq11-collecting-limits-spends-no-model-quota)).
+([Account-Limits-Dashboard.md → AL-REQ11](../Account-Limits-Dashboard.md#al-req11-collecting-limits-spends-no-model-quota)).
 
 ### 3. Re-enable
 
@@ -74,7 +74,7 @@ Options are drawn from the plan catalogue
 ([Subscription-Model.md](../Subscription-Model.md), keyed by provider family and
 tier). Each option's `effect_sessions` is the plan's capacity per window, from
 its measured worth or its prior
-([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)),
+([Account-Limits-Dashboard.md → AL-REQ12](../Account-Limits-Dashboard.md#al-req12-what-each-plan-is-worth-from-the-operators-own-traffic)),
 divided by the measured burn per session over the horizon. Options are sized
 by [Remedies.md → Sizing](Remedies.md#sizing). When prices are known, options that cover
 the same deficit are ordered by their expected cost per session-hour
@@ -100,7 +100,7 @@ person confirms they have read them before the purchase request opens.
 ## Acquisition open or capped
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "the operators can just obtain more subscriptions (unless they
 have set a hard budget/limit on that in their workspace policy I guess)".
 Since the objective is speed, quota held is not a fixed budget to ration:
@@ -139,7 +139,7 @@ acquisition = "open"     # | "capped": the workspace buys no more subscriptions
 ## The purchase request
 
 A **purchase request** is an
-[approval request](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)
+[approval request](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)
 for a subscription purchase: a durable inbox request, modelled on the
 `LoginRequest` and built on the same substrate
 ([Interactive-Login-Requests.md → The Login-as-Inbox-Task Model](../Interactive-Login-Requests.md#the-login-as-inbox-task-model)):
@@ -148,12 +148,12 @@ for a subscription purchase: a durable inbox request, modelled on the
    the request. The remedy parks in `waiting_on_person`.
 2. **Surface.** The inbox card embeds a live browser surface with navigation
    chrome, never a chromeless screencast
-   ([Credential-Automation.md → CRED-AREQ5](../Credential-Automation.md#cred-areq5-login-flow-coverage-and-navigation-chrome-escalation)).
+   ([Credential-Automation.md → CRED-REQ5](../Credential-Automation.md#cred-req5-login-flow-coverage-and-navigation-chrome-escalation)).
    It opens the provider's page for the chosen option: the account's billing or
    upgrade page in that account's browser profile for 5 and 6, and the plan's
    sign-up page in a fresh profile for 7. Agent Harbor navigates to the page and
    selects the plan where the page allows it. Unless the session holds the
-   payment capability (APR-AREQ5, which fills payment fields from the vault),
+   payment capability (APR-REQ5, which fills payment fields from the vault),
    it never types into payment, identity or address fields; the surface is not
    recorded.
 3. **Completion.** The request completes when the subscription probe

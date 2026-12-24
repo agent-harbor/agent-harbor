@@ -32,7 +32,7 @@ Browser automation must operate through an authenticated browser profile owned b
 the user. It must not scrape credentials, ignore provider rate limits or terms,
 or solve CAPTCHAs on its own; how far browser automation may go against bot
 defenses, and when a CAPTCHA may go to a solver service, is decided once in
-[Browser-Command.md BRW-AREQ3](Browser-Automation/Browser-Command.md#brw-areq3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved).
+[Browser-Command.md BRW-REQ3](Browser-Automation/Browser-Command.md#brw-req3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved).
 
 ## Goals
 
@@ -58,7 +58,7 @@ defenses, and when a CAPTCHA may go to a solver service, is decided once in
 - No CAPTCHA solving: the voice backend reports a bot challenge or CAPTCHA
   (`challenge`) and never answers or clicks it. Its browser is an ordinary
   end-user browser with the automation tells removed, as the browser
-  automation layer's BRW-AREQ3 and "The browser is an ordinary end-user
+  automation layer's BRW-REQ3 and "The browser is an ordinary end-user
   browser" below say; it has no bot-defence handling beyond that. No
   unattended bulk traffic generation.
 - No requirement that every provider expose all three layers. Some providers are
@@ -188,7 +188,7 @@ Their capability data (languages, streaming, voices, sample rates, the
 talker's context) comes from configuration. When the server publishes the
 inference node's manifest (`GET /v1/node`), discovery fills in only the fields
 that configuration leaves unset, and configuration wins on a conflict
-([Inference-Node.md](Inference-Node.md) IN-AREQ4 and IN-AREQ5). A server
+([Inference-Node.md](Inference-Node.md) IN-REQ4 and IN-REQ5). A server
 without that manifest is configured fully by hand. Their health is the
 server's `/health`.
 

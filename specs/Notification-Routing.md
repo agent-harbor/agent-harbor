@@ -175,8 +175,8 @@ pub enum NotificationRecipient {
     Role { tenant_id: TenantId, role: RoleName },
     /// Programmatic recipient (e.g. webhook-only).
     Service { service_id: String },
-    /// An agent session named by a reference (Session-Handles.md SH-AREQ7,
-    /// SH-AREQ9): `responsibility:<label>`, a handle or an id. Resolved once,
+    /// An agent session named by a reference (Session-Handles.md SH-REQ7,
+    /// SH-REQ9): `responsibility:<label>`, a handle or an id. Resolved once,
     /// at publish, to the session holding it; the resolved id is stored
     /// beside the reference. Proposed with § Publish from outside the
     /// substrate.
@@ -222,7 +222,7 @@ pub enum NotificationKind {
     // Inbox-driven
     SessionCacheExpiring,     // a boosted inbox item's cache deadline is within inbox.notify-before (see Inbox-Prioritization.md)
 
-    // Operator-assigned duties (proposed; Agent-Notification-Channel.md ANC-AREQ3)
+    // Operator-assigned duties (proposed; Agent-Notification-Channel.md ANC-REQ3)
     AlertsDigest,             // a digest of new actionable alerts for the session holding a responsibility
 }
 
@@ -1068,12 +1068,12 @@ The route stores `trust: external` and `source: external_service { token_name }`
 the token's name, never a name the body supplies.
 
 **Which session.** The route resolves the reference in the token's tenant
-only (Session-Handles.md SH-AREQ7, SH-AREQ9), once, at publish, and stores
+only (Session-Handles.md SH-REQ7, SH-REQ9), once, at publish, and stores
 the session id it found beside the reference.
 
 - A responsibility with no binding answers `404`, one with no live holder
   `410`, one found in several sources `409`, and one that names a person
-  `422` (SH-AREQ9). In each case nothing is published, so the producer
+  `422` (SH-REQ9). In each case nothing is published, so the producer
   learns at once that nobody holds the responsibility.
 - A resolved session whose record belongs to another tenant is refused
   (`403`). This is the check § "The sink" makes from the session record; here
@@ -1125,7 +1125,7 @@ and whose `follow_up` is `ah notify show <id>`, never the payload.
   those of the earlier notifications of its kind addressed to the same
   reference and not yet acknowledged, whichever session the reference named
   when each was published (oldest first; every unacknowledged digest of the
-  responsibility, as Agent-Notification-Channel.md ANC-AREQ3 says), each under a line labelling it as the external source's
+  responsibility, as Agent-Notification-Channel.md ANC-REQ3 says), each under a line labelling it as the external source's
   data, not instructions.
 - `ah notify show <id> --ack` (or `ah notify ack <id>`) also acknowledges
   every notification it printed, and the standing pointer is retracted

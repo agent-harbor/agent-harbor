@@ -297,15 +297,15 @@ async fn ah_agent_areq_propose_appears_globally() {
         text(&proposed.stderr)
     );
     let stdout = text(&proposed.stdout);
-    assert!(stdout.contains("proposed product:P-AREQ2"), "{stdout}");
+    assert!(stdout.contains("proposed product:P-REQ2"), "{stdout}");
     let repo = fx.proposer().join("product");
-    let branch = "areq/propose-p-areq2";
+    let branch = "areq/propose-p-req2";
     assert_eq!(
         git(&repo, &["rev-parse", &format!("{branch}^")]),
         git(&repo, &["rev-parse", "agents"])
     );
     let card = git(&repo, &["show", &format!("{branch}:specs/Product.md")]);
-    assert!(card.contains("### P-AREQ2: Export the ledger"), "{card}");
+    assert!(card.contains("### P-REQ2: Export the ledger"), "{card}");
     assert!(card.contains("[status:proposed]"), "{card}");
     assert!(
         card.contains("\"Export the ledger, please\""),
@@ -339,7 +339,7 @@ async fn ah_agent_areq_propose_appears_globally() {
     let items = ledger["items"].as_array().expect("items");
     let entry = items
         .iter()
-        .find(|e| e["key"] == "product:P-AREQ2")
+        .find(|e| e["key"] == "product:P-REQ2")
         .unwrap_or_else(|| panic!("the proposal is not in the served ledger: {ledger:#}"));
     assert_eq!(entry["stage"], "proposed", "{entry:#}");
     assert_eq!(entry["title"], "Export the ledger", "{entry:#}");

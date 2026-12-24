@@ -114,7 +114,7 @@ What agents may do without asking, and what they prepare for a person:
 ### Reading sellers' and providers' sites: reuse before you write
 
 Research reads dealers, marketplaces and hosting providers' pages. An agent
-takes the cheapest source that works, in this order (SITE-AREQ6 in
+takes the cheapest source that works, in this order (SITE-REQ6 in
 [Extensions.md](../../specs/Extensions.md)), and the document can narrow it:
 
 1. **An API, or what the seller emails.** A provider's API, a saved-search or

@@ -14,7 +14,7 @@ flags, environment, layered configuration, a selected
 `SandboxSpec` at the edge. Sandbox backends and the execution core consume only
 `SandboxSpec`. They never see configuration keys, layers, flags or profile names.
 
-Serves: SBP-AREQ4, SBP-AREQ5 ([Sandbox-Profiles.md § Authoritative Requirements](../Sandbox-Profiles.md#authoritative-requirements)).
+Serves: SBP-REQ4, SBP-REQ5 ([Sandbox-Profiles.md § Requirements](../Sandbox-Profiles.md#requirements)).
 
 ## The type
 
@@ -178,7 +178,7 @@ unknown host, which gets the bounded fallbacks).
 rendered by the CLI as exit code `2` and by REST as a typed 4xx body. Nothing is
 silently dropped or defaulted past this point.
 
-Serves: SBP-AREQ1, SBP-AREQ4, SBP-AREQ5.
+Serves: SBP-REQ1, SBP-REQ4, SBP-REQ5.
 
 ## Backend admission
 
@@ -334,7 +334,7 @@ serialized spec, and the child does not re-resolve it:
 
 ## Dependency boundary
 
-Serves: SBP-AREQ5.
+Serves: SBP-REQ5.
 
 - The sandbox crates (`sandbox-*`, `ah-sandbox*`, `sandbox-third-party-profile`)
   and `ah-domain-types` have **no transitive dependency** on `config-core` or

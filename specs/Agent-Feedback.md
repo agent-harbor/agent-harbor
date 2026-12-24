@@ -69,13 +69,13 @@ shown and what they decided. The feedback subsystem exists to support
 all of that with one shape, so the TaskOrchestrationSDK is small, the WebUI has one
 renderer, and the server has one set of endpoints.
 
-## Authoritative requirements
+## Requirements
 
 Stated by the operator on 2026-12-16, relayed by agy-cloud-mgr (operator-requests
 ledger R78 and R79). Namespace `AFB`. Only the operator changes these; the design
 below serves them.
 
-### AFB-AREQ1: A request carries the files it mentions, shown in a sidebar
+### AFB-REQ1: A request carries the files it mentions, shown in a sidebar
 
 Every file a feedback request's content mentions is packaged with the request as a
 snapshot, and every surface that shows the request lists those files in a sidebar
@@ -88,12 +88,12 @@ the page or finding the files by hand. _Observed:_ a request whose page cites fi
 files lists five snapshots in the sidebar, and clicking each mention opens its file at
 the cited lines.
 
-### AFB-AREQ2: Mentions are found by the workspace's file-name recognizer, in plain text too
+### AFB-REQ2: Mentions are found by the workspace's file-name recognizer, in plain text too
 
 A mention is any path-shaped token in the page's visible text, plain or quoted prose
 as well as code, recognized by the same whole-workspace file index that makes paths
 clickable in session output ([Clickable-Identifiers.md](Clickable-Identifiers.md)
-CLK-AREQ1, CLK-AREQ5, CLK-AREQ9). Text that names no file of the workspace is not a
+CLK-REQ1, CLK-REQ5, CLK-REQ9). Text that names no file of the workspace is not a
 mention. Operator, verbatim: "I think files are quite often just mentioned as plain
 text or quoted. We need some kind of generic file name recognizer to find them. agent
 harbor itself has a similar spec. It looks for filenames within the whole workspace".
@@ -102,7 +102,7 @@ form and the session viewers from disagreeing about what a path is. _Observed:_ 
 citing `link_resolver.rs`, `"specs/Agent-Feedback.md"` and `ask/tui.nim:10-20` in
 prose packages all three; English prose and names of missing files package nothing.
 
-### AFB-AREQ3: Requests work across hosts
+### AFB-REQ3: Requests work across hosts
 
 A request asked from any host of a deployment, whatever executor or machine the
 asking session runs on, reaches the surfaces that serve it with all its content and
@@ -112,19 +112,19 @@ across the fleet". _Why:_ the person answering works in one place while the aske
 run everywhere. _Observed:_ a request asked from a remote executor shows its
 snapshots in the WebUI, and its answer reaches the session there.
 
-### AFB-AREQ4: A comment reaches the asker without answering the request
+### AFB-REQ4: A comment reaches the asker without answering the request
 
 The comment field of every feedback surface can send a message to the session that
 asked, without answering: the request stays pending, and the comment is delivered to
 that session in real time on its notification channel
-([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ7). Operator,
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-REQ7). Operator,
 verbatim: "The 'Comment' strip at the bottom of each question should allow me to send
 a message to the agent that posted the question without answering it." _Why:_ a
 question that lacks something is cheaper to fix by asking the agent than by answering
 it badly. _Observed:_ a comment on a pending request shows on the session's
 `ah agent notifications` within seconds, and the request is still pending.
 
-### AFB-AREQ5: The asker revises a pending request in place, and every surface reloads it
+### AFB-REQ5: The asker revises a pending request in place, and every surface reloads it
 
 The session that asked can replace a pending request's question, options, content
 and referenced files in place; each replacement is a new revision of the same
@@ -136,11 +136,11 @@ comment thread and the person's draft, instead of arriving as a second request.
 _Observed:_ revising an open request reloads it in the WebUI and the terminal client
 within a second, with revision 2 shown and the draft in an unchanged field kept.
 
-### AFB-AREQ6: FastHTML supports `<video>` and allows author scripting
+### AFB-REQ6: FastHTML supports `<video>` and allows author scripting
 
-The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-AREQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
+The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-REQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
 
-### AFB-AREQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
+### AFB-REQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
 
 The portable subset (FastHTML) supports `<audio>` (and `<source>`, with `controls`, `preload`, `muted`, `loop`, `src`, `type`) so audio-review questions render without falling back to web-only, and admits a safe vector subset of SVG, inline `<svg>` and `<img>` whose source is an SVG file of the content directory or a `data:image/svg+xml` URL, rendered by an existing mature in-process SVG library. Audio, video and SVG are add-on modules of the FastHTML runtime: a client app compiles in only the ones it needs, and a client without one treats a form that uses it as it treats a non-portable form. Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to support audio. If it can support SVG with reasonable performance through existing mature libraries, this is on the table too" and "it can benefit from a modular implementation where audio, video and SVG are add-on modules that don't have to be compiled in all client apps". _Why:_ spoken notes, sound regressions and diagrams are often the shortest evidence for a decision, and a vector diagram stays sharp at every size and theme; keeping the media modular keeps small clients small. _Observed:_ `<audio>` and `<source>` with content-directory or `data:` sources, an inline `<svg>` diagram of the safe subset, and `<img src="diagram.svg">` pass `validatePortableForm`, while an external (`http:`, `https:`, `javascript:`) media source, `<script>`, `<foreignObject>`, animation elements, `<filter>`, an external `<image>` and any `on*` attribute inside `<svg>` each report a violation; the `notice-audio` and `inline-svg-diagram` fixtures validate as portable.
 
@@ -197,7 +197,7 @@ carries `options` or `questions`, not both.
       "question": "Where does the retry budget apply?",
       "options": [
         { "label": "Per run", "description": "No spec change; …" },
-        { "label": "Fleet-wide", "description": "Adds an FM-AREQ; …" }
+        { "label": "Fleet-wide", "description": "Adds an FM-REQ; …" }
       ]
     },
     {
@@ -241,11 +241,11 @@ Everything else happens behind that surface:
     ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
   - Each option's description (its implications) and its links show beside it. A
     workspace path opens in the files sidebar
-    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)). A description is not
+    ([WebUI-Terminal-Links.md → TLINK-REQ3](WebUI-Terminal-Links.md)). A description is not
     session activity, so the server sends no link spans for it: the WebUI resolves its paths
     with the terminal's resolver and draws them with the activity feed's link renderer. This is
     the one place the WebUI finds paths in text itself
-    ([Clickable-Identifiers.md → CLK-AREQ9](Clickable-Identifiers.md)).
+    ([Clickable-Identifiers.md → CLK-REQ9](Clickable-Identifiers.md)).
 - **The CLI, the TUI, chat channels and voice** ask the questions in order as numbered
   questions with lettered options. An option's requirement is read as part of its
   description, and a question with no option available is skipped. `ah feedback show`,
@@ -612,7 +612,7 @@ WebUI and the editor extensions handle annotated responses identically.
 
 ☐ Proposed (operator, 2026-11-19). The WebUI shows open requests as
 **questions** at the top of the session's central column
-([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+([WebUI-Task-Details-Page.md → TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 The point of the content directory is that "the agent working on a particular
 session can design something very custom when presenting the user with an
 input request. It can for example, plot some data, ask the user to choose
@@ -758,7 +758,7 @@ path or an inline string; the SDK uploads if needed.
 
 ## Referenced files
 
-_Serves: AFB-AREQ1, AFB-AREQ2, AFB-AREQ3._ ☐ Proposed, not built.
+_Serves: AFB-REQ1, AFB-REQ2, AFB-REQ3._ ☐ Proposed, not built.
 
 A request's content directory holds a snapshot of every file its page mentions, and
 the request lists them, so a surface can show them in a sidebar beside the form:
@@ -1061,7 +1061,7 @@ with the foundation's chart module.
   ([CSP applied to served content](#csp-applied-to-served-content)).
 - **Templates.** The kit ships template content directories, which are also
   the Storybook stand-ins' examples
-  ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)):
+  ([WebUI-Task-Details-Page.md → TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)):
   - a chart with a control;
   - three designs to compare;
   - a confirmation with a diff and a diagram;
@@ -1096,7 +1096,7 @@ own controls, so the form appears as fast as the rest of its screen and
 looks like the client.
 
 The subset is the feedback kit plus static content, `<video>` and `<audio>`
-media, the safe vector subset of SVG (AFB-AREQ7), and optional inline/content-directory `<script>` (per AFB-AREQ6 and UIK-AREQ4:
+media, the safe vector subset of SVG (AFB-REQ7), and optional inline/content-directory `<script>` (per AFB-REQ6 and UIK-REQ4:
 declarative markup and declarative charts stay the default; author script is
 allowed when interactivity strongly improves the operator's decision, and
 external script URLs remain disallowed):
@@ -1137,7 +1137,7 @@ external script URLs remain disallowed):
   child combinations. There are no `@import` rules, animations, transitions,
   fixed or absolute positioning, or pseudo-elements.
 
-- **Media & vector graphics (AFB-AREQ7).** `audio`, with `source`, whose
+- **Media & vector graphics (AFB-REQ7).** `audio`, with `source`, whose
   source is a file of the content directory or a `data:` URL (`controls`,
   `preload`, `muted`, `loop`, `src`, `type`). Inline `svg` limited to the
   safe vector subset: the elements `svg`, `g`, `rect`, `line`, `polyline`,
@@ -1186,12 +1186,12 @@ The WebUI keeps rendering every form in its sandboxed iframe, portable or
 not; nothing in this subsection changes how the WebUI renders a form.
 
 _Observed by:_ every kit template validates with its updated verdict under
-AFB-AREQ6 (`portable-decision`, `notice-video`, and scripted templates with
+AFB-REQ6 (`portable-decision`, `notice-video`, and scripted templates with
 allowed CSS/markup validate as portable; disallowed external script URLs,
 disallowed CSS properties or selectors, and unknown `ah-` classes report
 violations); a test form using each element, attribute and CSS property of the
 allowlist (including `<video>`/`<source>` and inline `<script>`) validates as
-portable. Under AFB-AREQ7 the `notice-audio` and `inline-svg-diagram` fixtures
+portable. Under AFB-REQ7 the `notice-audio` and `inline-svg-diagram` fixtures
 validate as portable, while an external `<audio>` source and an `<svg>` holding
 `foreignObject`, `script`, `filter`, an external `image` or an `on*` attribute
 each report a violation.
@@ -1298,7 +1298,7 @@ Error / timeout branches:
 
 ## Comments and in-place revisions
 
-_Serves: AFB-AREQ3, AFB-AREQ4, AFB-AREQ5._ ☐ Proposed, not built.
+_Serves: AFB-REQ3, AFB-REQ4, AFB-REQ5._ ☐ Proposed, not built.
 
 **A comment does not answer.** Every surface that shows a pending request has a
 comment strip below the form. Sending it records a comment on the request and leaves
@@ -1451,7 +1451,7 @@ server gives a Manager's reframed question (`reframes`, below) whose original qu
 answered another way, or disappeared, before the reframed one was answered: the operator
 answered it in the agent's session or through **Ask the agent's question instead**, or the
 agent moved on or its session ended
-([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
+([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-req55);
 approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
 
 (`responded` and `answered` are synonyms; the implementation uses
@@ -1816,7 +1816,7 @@ it names.
 ## Asynchronous questions from the LLM proxy
 
 With [`active-proxy.rewrite-sync-questions`](Active-Proxy.md#asynchronous-question-rewrite)
-on (AP-AREQ1), the LLM proxy rewrites an agent's blocking question tool call
+on (AP-REQ1), the LLM proxy rewrites an agent's blocking question tool call
 into a shell call of `<target-cmd> --tool <name>`, with the raw JSON arguments
 in `--payload-file <path> --unlink` (a `0600` file the target reads and
 removes) or on stdin (a here-document). `ah feedback create --from-tool` is the
@@ -1824,7 +1824,7 @@ native target. It reads the payload, maps the tool's question shape
 (`AskUserQuestion` `questions[]` with `options[]`, `request_user_input`,
 `ask_question`) onto a `question` or `options` request of the session it runs
 in (`AH_SESSION_ID`), packages referenced files as any request does
-(AFB-AREQ1, AFB-AREQ2), and prints the request id, its status and the
+(AFB-REQ1, AFB-REQ2), and prints the request id, its status and the
 `ah feedback show --task <tid> <fid> --with-request` command to stdout. It
 exits 0 once the request is created. A payload's optional `priority_boost` and
 `boost_reason` become the request's `priorityBoost` and `boostReason`. The fleet

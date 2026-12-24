@@ -109,7 +109,7 @@
    :END:
 
 *** Deliverables
-    - [x] Question 2 § 9.6 with D7 (a): a general =[setup]= in Extensions.md, citing ah-acq-gaps-mgr's five conditions (APR-AREQ2/6/7-10, SITE-AREQ2-4, SP4; reply of 2026-11-27); =[[voice_apps]]= and the =voice-app= category; applied 2026-11-27
+    - [x] Question 2 § 9.6 with D7 (a): a general =[setup]= in Extensions.md, citing ah-acq-gaps-mgr's five conditions (APR-REQ2/6/7-10, SITE-REQ2-4, SP4; reply of 2026-11-27); =[[voice_apps]]= and the =voice-app= category; applied 2026-11-27
 
 *** Verification
     - test_name: just lint-specs

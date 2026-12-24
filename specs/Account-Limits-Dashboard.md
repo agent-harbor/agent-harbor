@@ -116,7 +116,7 @@ dependency of a deployment.
 | Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
-| Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. CLD-M10 (AL-AREQ17) implemented: Claude's grants are read by the cloud launcher with the full login (`?cedar_ember=1`), and the banked-expiry row (`reset_credits_expiry`) is served as `banked_count` / `expires_at_ms` and shown as `<n> banked · expires <time>`; live confirmation pending. No collector or proxy request is added; no claim, list or reserve opt-in is ever sent from here. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                |
+| Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. CLD-M10 (AL-REQ17) implemented: Claude's grants are read by the cloud launcher with the full login (`?cedar_ember=1`), and the banked-expiry row (`reset_credits_expiry`) is served as `banked_count` / `expires_at_ms` and shown as `<n> banked · expires <time>`; live confirmation pending. No collector or proxy request is added; no claim, list or reserve opt-in is ever sent from here. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                 |
 | Dense table and the 5h underutilization sort            | ⚠     | AL28 (AL-WEBUI-SORT with AL-WEBUI-DENSE) implemented: `ah_account_limits::pacing` (the score, the ideal-burn marker, the nearest reset; shared vectors with the view model), `pacing` and `created_at_ms` on every REST account (OpenAPI regenerated), the WebUI sort control (default 5h underutilization; nearest reset, alphabetical, account age, availability, provider; kept in `localStorage`) and the dense one-row-per-account table with bars, markers, compact resets, the bankable column, liveness and a single-open accordion; its unit, component and REST tests pass. The `just` recipe leg and the visual check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. The addendum of 2026-11-02 makes the dense table the one adaptive layout of every data state ([One adaptive layout](#one-adaptive-layout-operator-principle-2026-11-02)). Open: the NEEDS-LIVE checks (the element the operator questioned is decided, Open Question 23, and changed by AL51)                                                                                                                                                                                                                                                                   |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -133,18 +133,18 @@ dependency of a deployment.
 | Usage JSON with only `limits[]`                         | ⚠     | AL50 (operator 2026-11-04) implemented: the Anthropic body variant `v2` and the page variant `claude_json_v2` read a body with neither `five_hour` nor `seven_day` through `limits[]`; an empty `limits[]` is "no subscription windows" (run `ok`, no row, the CLI says so), an unknown `kind` is skipped, and `anthropic_five_hour_verdict` reads absent only from the weekly window `seven_day` yielded. The breakage registry lists the two variant ids (appended with AL50). **U** until its live capture.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | A rolled-over window shows its reset time only          | ⚠     | AL51 (Open Question 23, Option B, operator 2026-11-04) implemented: "reset at HH:MM" with no share and no bar on the WebUI, the TUI, `ah account-limits` and `ah credentials status` (`dense::BarCell::RolledOver`, the view model's `kind: 'reset'` bar); the availability and the orders keep the presumed 0. Its tests, the browser e2e test included, pass; the live check has not run                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Selection reads an absent 5-hour limit (AL48-SEL)       | ⚠     | AL52 (operator 2026-11-04), implemented 2026-11-05: rule AL48-SEL in `ah-credentials` selection (`score_account`, `five_hour_risk`, the held-limit rule) and `ah accounts rotate` (`no 5h cap`); rows 2 and 3 of its decision table await the operator and are not built, and the entitlement leg waits for rule 0's code.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Refresh on view                                         | ☐      | AL53 (AL-AREQ14, operator 2026-11-04; spacing proposed for Open Question 26, which is open), planned: the WebUI and the TUI ask their device's daemon to refresh the no-data, rolled-over and stale rows once per page open (`POST /api/v1/account-limits/refresh:view`, trigger `view`, the stale turn's bounds, `view-refresh-after` 2 minutes), after the table is drawn. See [Refresh on view](#refresh-on-view-al53-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Numeric usage coloured by severity                      | ☐      | AL54 (AL-AREQ15, operator 2026-11-04; Open Questions 27 and 28 open), planned: the 5h and weekly cells print the share coloured by `usage_severity` (75 % amber, 90 % red) with the pace word beside it, and no bar on any surface; supersedes AL44's bars and its "no percentages". See [Numeric usage coloured by severity](#numeric-usage-coloured-by-severity-al54-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Dead accounts                                           | ☐      | AL55 (AL-AREQ16, operator 2026-11-04; device side only, scoped 2026-11-05; Open Questions 29 and 30 open), planned: the surfaces classify `retired` (local views only) and `expired` / `signed_out` for 7 days, and show them in a collapsed "Dead accounts (N)" group with a "Dead" filter and, on the CLI, a footer, `--dead` and `--all`. Accounts no device holds stay listed. See [Dead accounts](#dead-accounts-al55-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Refresh on view                                         | ☐      | AL53 (AL-REQ14, operator 2026-11-04; spacing proposed for Open Question 26, which is open), planned: the WebUI and the TUI ask their device's daemon to refresh the no-data, rolled-over and stale rows once per page open (`POST /api/v1/account-limits/refresh:view`, trigger `view`, the stale turn's bounds, `view-refresh-after` 2 minutes), after the table is drawn. See [Refresh on view](#refresh-on-view-al53-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Numeric usage coloured by severity                      | ☐      | AL54 (AL-REQ15, operator 2026-11-04; Open Questions 27 and 28 open), planned: the 5h and weekly cells print the share coloured by `usage_severity` (75 % amber, 90 % red) with the pace word beside it, and no bar on any surface; supersedes AL44's bars and its "no percentages". See [Numeric usage coloured by severity](#numeric-usage-coloured-by-severity-al54-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Dead accounts                                           | ☐      | AL55 (AL-REQ16, operator 2026-11-04; device side only, scoped 2026-11-05; Open Questions 29 and 30 open), planned: the surfaces classify `retired` (local views only) and `expired` / `signed_out` for 7 days, and show them in a collapsed "Dead accounts (N)" group with a "Dead" filter and, on the CLI, a footer, `--dead` and `--all`. Accounts no device holds stay listed. See [Dead accounts](#dead-accounts-al55-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Accounts without a usable credential                    | ☐      | AL55-hub (Proposed, not approved; owner hub-auth; reworked 2026-11-21 to the operator's steer; code waits on spec approval): each vault account's credential health (`usable`, `renewable`, `no_usable_credential`) on the hub's reads, a level-triggered inbox alert while an account has no usable credential, and the listing taken from the vault. See [AL55-hub](#al55-hub-accounts-without-a-usable-credential)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ## Goals `[status:proposed]`
 
 These are the operator's goals as stated on 2026-10-21, condensed by the
-planning agent. They become authoritative requirements once the developer
+planning agent. They become requirements once the developer
 confirms them.
 
-### AL-AREQ1: Every account's limit state and reset time in one view
+### AL-REQ1: Every account's limit state and reset time in one view
 
 For every account in the credential registry, across all providers and
 several accounts per provider, the operator sees the current usage-limit
@@ -167,7 +167,7 @@ optional rendering the user turns on (EWS15 of
 never the default. Every number a problem line shows is copied from the record
 that decided it (`MAS-CON1`), never recomputed by the display.
 
-### AL-AREQ2: Every account's credential expiry in the same view
+### AL-REQ2: Every account's credential expiry in the same view
 
 For every account the operator sees when its credentials expire: soft
 credentials (session cookies, OAuth access and refresh tokens, long-lived
@@ -177,7 +177,7 @@ makes the limit state irrelevant, and expiry is planned for in the same
 glance. Observed: the dashboard shows each known expiry with a severity,
 and "unknown" where the expiry cannot be known.
 
-### AL-AREQ3: Kept current by Agent Harbor without operator action
+### AL-REQ3: Kept current by Agent Harbor without operator action
 
 Once enabled, Agent Harbor refreshes the data periodically by itself,
 through whatever means work for each provider (recorded headers, provider
@@ -186,7 +186,7 @@ it. Rationale: stale limit data is worse than none, because it misleads
 selection and the operator. Observed: with refresh enabled and no operator
 action, the observed time of each window advances while the daemon runs.
 
-### AL-AREQ4: Queryable through REST, the CLI, the TUI, the WebUI and the Electron app
+### AL-REQ4: Queryable through REST, the CLI, the TUI, the WebUI and the Electron app
 
 The same data is available through the REST API, the `ah` CLI, the `ah tui`
 dashboard, the WebUI and the Electron app. Rationale: agents and scripts
@@ -200,7 +200,7 @@ Amended 2026-10-30 (operator decision; see
 the surfaces, and "the same values at the same moment" now holds across
 devices, not only on one device.
 
-### AL-AREQ5: Observations from every device reach one place
+### AL-REQ5: Observations from every device reach one place
 
 Usage observed at any collection point of the operator (each device daemon,
 each fleet executor, the remote LLM proxy) is pushed to the operator's
@@ -219,17 +219,17 @@ merged state it last pulled, and its own last known state offline. The
 operator accepted the cost of the new wording: there is no purely offline
 fleet view, and a display read costs a round trip to the hub.
 
-### AL-AREQ6: No secret on any surface
+### AL-REQ6: No secret on any surface
 
 No token, cookie, password, factor seed or code ever appears in a
 dashboard surface, its API responses, its logs or its synchronization
 traffic. Rationale: the dashboard is a read path
-([SDS-AREQ7](Sensitive-Data-Sources.md#sds-areq7-credentials-are-masked-in-responses-on-every-surface),
-[SDS-AREQ12](Sensitive-Data-Sources.md#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted)).
+([SDS-REQ7](Sensitive-Data-Sources.md#sds-req7-credentials-are-masked-in-responses-on-every-surface),
+[SDS-REQ12](Sensitive-Data-Sources.md#sds-req12-whatever-the-ui-displays-is-assumed-to-be-extracted)).
 Observed: tests scan every response and synchronization payload for seeded
 secret byte strings and find none.
 
-### AL-AREQ7: Refreshing never logs in and never prompts
+### AL-REQ7: Refreshing never logs in and never prompts
 
 A refresh never starts a login, never prompts the operator and never opens a
 visible window. An account that is signed out, or whose credential is
@@ -240,7 +240,7 @@ re-authentication remains the job of
 fixture that answers with a login page or a 401, the account is shown as
 signed out and no login flow runs.
 
-### AL-AREQ8: Non-goal: changing the selection policy or spending resets
+### AL-REQ8: Non-goal: changing the selection policy or spending resets
 
 This initiative does not change the scoring policy of
 `SelectionStrategy::Auto`, and it does not spend usage-limit resets. It
@@ -273,25 +273,25 @@ decides when a reset is spent, so it still requires counts.
 🚧 Proposed, not part of this initiative: a model-aware reserve planner would read per-model
 windows, plan tiers and usage bodies from this store
 ([Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning),
-`MAS-AREQ1`..`MAS-AREQ5`); the 5-hour admission stage would read the account-wide `rolling_5h`
+`MAS-REQ1`..`MAS-REQ5`); the 5-hour admission stage would read the account-wide `rolling_5h`
 window and its age, and the horizon terms the `weekly` window. Its open questions for this campaign
 (per-session burn labels, window-open semantics, denied attempts, announced resets, planned-work
 and backlog inputs) are listed there under "Data contract questions for account-limits".
 
-🚧 Proposed, not part of this initiative: entitlement gating (`MAS-AREQ6`,
+🚧 Proposed, not part of this initiative: entitlement gating (`MAS-REQ6`,
 [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)) asks this
 store to keep, per account, the plan label with its `as_of_ms`, `read_at_ms` and `source`, to re-read
 it on every token refresh and on a schedule (also for accounts that are never selected), and to show
 the exclusion reason in `ah credentials status` and the WebUI. It extends the `plan_tier` below and
 changes no existing field; questions 33 to 47 of the data contract list what it needs. Selection
-behavior stays outside AL-AREQ8.
+behavior stays outside AL-REQ8.
 
 🚧 Proposed, not part of this initiative, pending operator: banked reset credits of Codex
 ([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)) ask this
 store to keep, per Codex account, the `available_count` that the usage body already carries (defect D2: the
 parsers never read it) and, after an operator decision, the list read with per-credit status and expiry,
 each with its own `as_of_ms`; to read them as a passive reader (no reserve header, no consume call; the
-claim is the planner's action, outside this campaign, `AL-AREQ8` stands); and, as a **proposed extension of
+claim is the planner's action, outside this campaign, `AL-REQ8` stands); and, as a **proposed extension of
 the display**, to show "N banked resets (next expires in 3 d, as of 20 min ago)" next to the account's
 limit state in `ah credentials status` and the WebUI. It extends the `available_resets` and
 `reset_expiries` fields below and changes no existing one; questions 48 to 57 of the data contract list
@@ -300,15 +300,15 @@ what it needs.
 The read and display part is milestone AL27 ([Banked resets](#banked-resets)), for Codex and, from
 the Claude Code bundle (unconfirmed), for Claude: the count and its `as_of_ms` are stored per
 account and shown; the list read (OD-33), the claim and the reserve opt-in stay out of this store,
-and the selection snapshot keeps `available_resets` at 0, so AL-AREQ8 stands. Claude's resets are
-claimed by the cloud launcher under CLD-AREQ17 (milestone CLD-M11), from a reading it makes at claim
-time; this store only shows their expiry (AL-AREQ17).
+and the selection snapshot keeps `available_resets` at 0, so AL-REQ8 stands. Claude's resets are
+claimed by the cloud launcher under CLD-REQ17 (milestone CLD-M11), from a reading it makes at claim
+time; this store only shows their expiry (AL-REQ17).
 
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the
 first visible limits (AL1-AL12).
 
-### AL-AREQ9: A provider change is detected early and never produces a guessed reading
+### AL-REQ9: A provider change is detected early and never produces a guessed reading
 
 Every collection path recognises the shapes it knows, and fails visibly on
 any other. A fallback path that is rarely needed is still checked often
@@ -320,7 +320,7 @@ of an unknown variant yields "collector needs update" and no window; with
 the exercise ratio at 1, a broken fallback is reported while the primary
 path still succeeds.
 
-### AL-AREQ10: Breakage reaches the maintainers when the operator opts in
+### AL-REQ10: Breakage reaches the maintainers when the operator opts in
 
 When the operator has opted in, a collector's breakage (on the proxy's
 header and body parsers, the provider API collectors, and the browser and
@@ -329,11 +329,11 @@ the field and shape deltas and the variant that matched, and never a body,
 a screen, a value or an identifier. Rationale: a provider change breaks
 every installation at once, and one operator filing it by hand is slow.
 The privacy rules are those of the
-[Breakage Ingestion API](Breakage-Ingestion-API.md) (BI-AREQ2, BI-AREQ3).
+[Breakage Ingestion API](Breakage-Ingestion-API.md) (BI-REQ2, BI-REQ3).
 Observed: with reporting on, a drifted fixture on each path yields one
 validated report; with it off, nothing leaves the device.
 
-### AL-AREQ11: Collecting limits spends no model quota
+### AL-REQ11: Collecting limits spends no model quota
 
 No collector sends an inference request: reading a limit never consumes
 the limit it reads. Rationale: an operator near a limit reads the
@@ -356,19 +356,19 @@ for an account the operator opted out, at most once per account per
 `probe.min-interval`, unattended only where `probe.enabled` resolves true
 (off by default on a production device) and at most `probe.max-per-day`
 unattended probes per device. A repository's configuration cannot raise any
-of these. Every other collector keeps AL-AREQ11 as stated, and every test
+of these. Every other collector keeps AL-REQ11 as stated, and every test
 that names it still counts zero inference calls for them.
 
-**The second exception: the organization-refusal re-check (RLP-AREQ7,
+**The second exception: the organization-refusal re-check (RLP-REQ7,
 operator decision of 2026-11-08).** The remote proxy re-checks an account
 its provider refuses with one minimal inference request per interval
 ([Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its resolution](Remote-LLM-Proxy-Account-Selection.md#tracking-a-refusal-to-its-resolution)).
 It is not a collector and reads no limit; it spends quota only on the one
 check that finds the access restored.
 
-<a id="al-areq12"></a>
+<a id="al-req12"></a>
 
-### AL-AREQ12: What each plan is worth, from the operator's own traffic
+### AL-REQ12: What each plan is worth, from the operator's own traffic
 
 (Operator, 2026-11-04; scope and surfaces decided by the operator on
 2026-11-23.) For every subscription plan among the operator's accounts, Agent
@@ -393,13 +393,13 @@ each priced series with its estimate, and the estimate of a series with fresh
 traffic moves from its prior toward the measurement. Plan worth is published
 outside the self-hosted WebUI, which has no plans view.
 
-<a id="al-areq13"></a>
+<a id="al-req13"></a>
 
-### AL-AREQ13: Runway to rotation from the fleet's burn rate
+### AL-REQ13: Runway to rotation from the fleet's burn rate
 
 (Operator, 2026-11-04.) For each account and window the dashboard and the
 session viewer
-([Session-Viewer-Status-Bar.md § SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7))
+([Session-Viewer-Status-Bar.md § SVSB-REQ7](Session-Viewer-Status-Bar.md#svsb-req7))
 state how long until the account needs rotating, at the rate the whole fleet
 is using it now. Rationale: the operator anticipates rotations and rotates
 early when it suits them. Observed: the runway shortens when another device's
@@ -407,10 +407,10 @@ session starts on the same account.
 
 The operator added the next three goals on 2026-11-04. Milestones AL53,
 AL54 and AL55 plan them, and AL55-hub (Proposed, owner hub-auth; code
-waits on spec approval; reworked 2026-11-21, see its conflict with AL-AREQ16) plans the hub side of AL-AREQ16; each is ☐ planned, and the
+waits on spec approval; reworked 2026-11-21, see its conflict with AL-REQ16) plans the hub side of AL-REQ16; each is ☐ planned, and the
 design sections they point to say what is built today and what changes.
 
-### AL-AREQ14: Opening the dashboard refreshes what is stale, without waiting for it
+### AL-REQ14: Opening the dashboard refreshes what is stale, without waiting for it
 
 When the WebUI page or the TUI limits page opens, Agent Harbor refreshes the
 accounts that show no current reading: accounts with no reading yet, and
@@ -428,7 +428,7 @@ account's row turns from "no data yet" through "Refreshing…" to its reading
 without a reload; two open pages cost one refresh per account. Design:
 [Refresh on view](#refresh-on-view-al53-planned).
 
-### AL-AREQ15: Usage is shown as a number coloured by severity
+### AL-REQ15: Usage is shown as a number coloured by severity
 
 The 5-hour and weekly cells show the share consumed as a number ("42%")
 coloured by severity: green, then amber, then red as it crosses fixed
@@ -449,7 +449,7 @@ and weekly cells, in the severity colour of the shared thresholds, with no
 bar; the same reading has the same colour on every surface. Design:
 [Numeric usage coloured by severity](#numeric-usage-coloured-by-severity-al54-planned).
 
-### AL-AREQ16: Dead accounts do not clutter the listing
+### AL-REQ16: Dead accounts do not clutter the listing
 
 By default the dashboard separates **dead** accounts from the real listing:
 accounts that are retired, or whose credential has been expired or signed
@@ -472,13 +472,13 @@ holder stopped pushing weeks ago is in the group too, and forgetting it
 removes it from the hub's listing until a device names it again. Design:
 [Dead accounts](#dead-accounts-al55-planned).
 
-### AL-AREQ17: Banked resets with expiry
+### AL-REQ17: Banked resets with expiry
 
 For every Claude account with a full login, the dashboard shows the resets
 it has banked, what they clear, whether one is usable now, and when the
 soonest expires. Rationale: the expiry drives the cloud launcher's draining
 and claiming ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)
-CLD-AREQ10 and CLD-AREQ17). Observed: `ah account-limits` shows
+CLD-REQ10 and CLD-REQ17). Observed: `ah account-limits` shows
 `<n> banked · expires <time>` under RESETS, never `—`, for an account with a
 full login that has been read. Design: [Banked resets](#banked-resets),
 milestone CLD-M10.
@@ -629,7 +629,7 @@ What exists today, verified on `agents` @ `c7326da697`:
 
 ### Data model
 
-Serves: AL-AREQ1, AL-AREQ2, AL-AREQ5, AL-AREQ6.
+Serves: AL-REQ1, AL-REQ2, AL-REQ5, AL-REQ6.
 
 All tables live in the daemon database (`crates/ah-local-db`). Each table
 gets a SQLite migration and a matching Postgres migration, named
@@ -718,9 +718,9 @@ surface renders them as windows.
 
 #### Banked resets
 
-Serves: AL-AREQ1, AL-AREQ6, AL-AREQ11, AL-AREQ17; milestones AL27 (AL-RESET-CREDITS) and CLD-M10.
-This store reads and displays the resets; it never spends one (AL-AREQ8). A Claude reset is
-claimed by the cloud launcher under CLD-AREQ17, through credentials
+Serves: AL-REQ1, AL-REQ6, AL-REQ11, AL-REQ17; milestones AL27 (AL-RESET-CREDITS) and CLD-M10.
+This store reads and displays the resets; it never spends one (AL-REQ8). A Claude reset is
+claimed by the cloud launcher under CLD-REQ17, through credentials
 ([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)),
 and a Codex reset by account selection.
 
@@ -760,7 +760,7 @@ grant, and this spec does not read it as one.
   `proxy_body` or `provider_api` (or `browser_page` for the ChatGPT page, which reads the same
   JSON), `source_detail` the endpoint path.
 
-**The banked-expiry row** (milestone CLD-M10, AL-AREQ17). Beside it, a Claude `cedar_ember`
+**The banked-expiry row** (milestone CLD-M10, AL-REQ17). Beside it, a Claude `cedar_ember`
 body gives a second `credits` row, scope `reset_credits_expiry`
 (`ah_account_limits::RESET_CREDITS_EXPIRY_SCOPE`):
 
@@ -827,7 +827,7 @@ In particular:
   headers carry it), never call Codex's list (`GET …/rate-limit-reset-credits`, CRED-SEL OD-33:
   only after probe P4) or claim (`POST …/rate-limit-reset-credits/consume`), and never call
   Claude's claim (`POST /api/organizations/{orgId}/reset_rate_limits`), which only the login's
-  holder sends, under CLD-AREQ17;
+  holder sends, under CLD-REQ17;
 - the proxy adds no header and no request; an agent's own opt-in header passes unchanged (the
   agent is then the client that applies the reserve);
 - the agent-screen collector's collection-mode allow-lists hold no claim or list path. Its Codex
@@ -1053,7 +1053,7 @@ it with `source = credential_metadata`:
 - **Verifying a Claude setup token (AL-INVALID-FIX).** A setup token
   (`CLAUDE_CODE_OAUTH_TOKEN`) is granted only `user:inference`, so
   `ah credentials verify` never sends it: it can make no metadata call, and
-  an inference call would spend quota (AL-AREQ11). Verify checks it
+  an inference call would spend quota (AL-REQ11). Verify checks it
   structurally and by the `expires_at` the stored payload states: a past
   expiry is `expired`, otherwise `success` with `api_verified` null (no
   provider request). Before this rule the payload fell through to "missing
@@ -1398,10 +1398,10 @@ The dense table shows it under each bar ([WebUI dashboard](#webui-dashboard)).
 [Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
 the 5-hour admission stage of `MAS-INV1` / `MAS-INV2` and the reserve planner's 5-hour inputs.
 CRED-SEL / MAS should read `ah_account_limits::pacing` rather than define a second one. This
-milestone changes no selection behavior ([AL-AREQ8](#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)):
+milestone changes no selection behavior ([AL-REQ8](#al-req8-non-goal-changing-the-selection-policy-or-spending-resets)):
 the score orders the dashboard only.
 
-**Runway (AL-AREQ13)**. The ETA above extends the burn since the window
+**Runway (AL-REQ13)**. The ETA above extends the burn since the window
 opened; the runway uses the burn of the last 30 minutes, so it follows a change of pace at once.
 Per account and window, from `account_limit_observations` merged across every device (the hub's
 fleet view, [Hub as the source of truth](#hub-as-the-source-of-truth)):
@@ -1430,7 +1430,7 @@ the CLI's account view and the TUI limits page show it next to the ETA. The ETA 
 dashboard's measure of pace over the whole window; the runway is the near-term figure the session
 viewer shows.
 
-**Plan worth (AL-AREQ12)**. Each account carries `plan_price_usd_month`, set
+**Plan worth (AL-REQ12)**. Each account carries `plan_price_usd_month`, set
 in its account configuration; when unset it defaults to the price of the matching row of
 `crates/ah-llm-cost/data/plan-capacity-priors.toml`, and an account with neither has no plan cost.
 A plan's worth per month for a model class and mode is its weekly $K$ × 4.35 (or, for a plan
@@ -1454,7 +1454,7 @@ the self-hosted WebUI; the self-hosted WebUI shows no plans view.
 
 #### Accounts with no 5-hour limit (AL48, operator 2026-11-03)
 
-Milestone AL48. Serves: AL-AREQ1, AL-AREQ9. **Source:** the Anthropic @claudeai announcement of
+Milestone AL48. Serves: AL-REQ1, AL-REQ9. **Source:** the Anthropic @claudeai announcement of
 2026-10-30 and secondary reports, relayed by the operator on 2026-11-03. Every fact in this
 subsection comes from that announcement. None has been verified live yet (**NEEDS-LIVE**, AL48's
 manual steps).
@@ -1785,7 +1785,7 @@ detail says "5-hour limit: signals disagree".
 
 A verified Ultra account binds only on its weekly limit, so it has more burst capacity than an
 account capped every five hours. It is the better choice for heavy or parallel sessions, as long
-as its weekly share allows. The account-limits dashboard only shows this (AL-AREQ8): it changes no
+as its weekly share allows. The account-limits dashboard only shows this (AL-REQ8): it changes no
 selection behavior. Two selection paths read the account-wide `rolling_5h` window and should
 treat an absent limit correctly:
 
@@ -1824,7 +1824,7 @@ This campaign changes none of that campaign's code.
 
 #### What happens to the `accounts.toml` snapshot
 
-Serves: AL-AREQ1; compatibility with
+Serves: AL-REQ1; compatibility with
 [Credentials-Management.md](Credentials-Management.md).
 
 - **One-time import (AL1).** On the first daemon start after the migration,
@@ -1891,7 +1891,7 @@ Serves: AL-AREQ1; compatibility with
 
 ### Collectors
 
-Serves: AL-AREQ1, AL-AREQ3, AL-AREQ7.
+Serves: AL-REQ1, AL-REQ3, AL-REQ7.
 
 Collectors are ranked by cost. A more expensive collector runs only when no
 cheaper one has produced a fresh observation for that account.
@@ -2250,7 +2250,7 @@ the fixed and the account-bound headers alike (`api_collectors::CODEX_LUNA_RESER
 
 #### Rank 3: agent output
 
-Serves: AL-AREQ1, AL-AREQ3, AL-AREQ6, AL-AREQ9, AL-AREQ10, AL-AREQ11.
+Serves: AL-REQ1, AL-REQ3, AL-REQ6, AL-REQ9, AL-REQ10, AL-REQ11.
 
 Agents print limit messages that include a reset time. The patterns
 (`ah_account_limits::text`, AL19b), each a declared variant of its agent's
@@ -2351,7 +2351,7 @@ surface, the pattern, the field class and the pattern's own path segment.
 
 #### Rank 3, active: the agents' own usage screens
 
-Serves: AL-AREQ1, AL-AREQ3, AL-AREQ7, AL-AREQ9, AL-AREQ11.
+Serves: AL-REQ1, AL-REQ3, AL-REQ7, AL-REQ9, AL-REQ11.
 
 Each subscription agent has a screen that shows the account's limits:
 Claude Code's `/usage`, Codex's `/status` and Gemini CLI's `/stats`. The
@@ -2700,7 +2700,7 @@ identifiers.
 | `deepseek`                                                            | none                                                                                                                                                                                                              | `GET https://api.deepseek.com/user/balance` (**C**, DeepSeek docs: `balance_infos[]` per currency, `CNY` or `USD`, amounts as strings; `is_available`); AL20 `deepseek.balance`, an OpenCode `deepseek` key                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | none                                                                                                                                                                                                                                                                                                                                | `credits` per currency (`cny`, `usd`); `limited` when `is_available` is false or the balance is spent                                                                                                         |
 | `moonshot` (Kimi)                                                     | none                                                                                                                                                                                                              | `GET https://api.moonshot.ai/v1/users/me/balance` (**C**, Kimi platform docs: `data.available_balance`, cash plus vouchers, in USD; inference refused at or below 0); AL20 `moonshot.balance`, an OpenCode `moonshotai` key (not `moonshotai-cn`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | none                                                                                                                                                                                                                                                                                                                                | `credits` in `usd`; `limited` at or below 0                                                                                                                                                                   |
 | `zai` (GLM coding plan)                                               | none known                                                                                                                                                                                                        | `GET https://api.z.ai/api/monitor/usage/quota/limit` (**U** endpoint, body and `Authorization: Bearer`: the community CodexBar `zai.js`, `data.limits[]` of `{type, unit, number, usage, currentValue, remaining, percentage, nextResetTime}`, `unit` 1 day, 3 hour, 5 minute, 6 week; **C** that the plan uses 5-hour and weekly windows, docs.z.ai); AL20 `zai.quota_limit`, an OpenCode `zai-coding-plan` (or `zai`) key; a `nextResetTime` more than one window length (and a minute) ahead, or an answer with no `TOKENS_LIMIT`/`CREDIT_LIMIT` window, is drift and records nothing (AL20 review)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                | `rolling_5h`, `weekly` (`TOKENS_LIMIT`/`CREDIT_LIMIT` by `unit` × `number`), `other/mcp` (`TIME_LIMIT`)                                                                                                       |
-| `minimax` (Token Plan)                                                | none                                                                                                                                                                                                              | `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains` (**U** endpoint, body and `Authorization: Bearer`: the community scripts (cc-switch's extractor, the OpenClaw `minimax-usage` skills), `model_remains[]` of `{model_name, start_time, end_time, remains_time, current_interval_total_count, current_interval_usage_count}` and `base_resp.status_code`; **C** that the Token Plan meters model requests in five-hour and daily intervals, platform.minimax.io). The sources **disagree** on whether `current_interval_usage_count` is used or remaining, so the used share is not stored until the live step settles it (AL-AREQ9); none sends the `GroupId`. AL29 `minimax.remains`, an OpenCode `minimax` key (not `minimax-cn`, `www.minimaxi.com`)                                                                                                                                                                                                                                                                                                                                                                                                                                         | none                                                                                                                                                                                                                                                                                                                                | one window per metered model, scoped by model name: `rolling_5h` (five-hour interval), `daily`, else `other`; total and reset (`end_time`) in `requests`, used share and status `unknown`                     |
+| `minimax` (Token Plan)                                                | none                                                                                                                                                                                                              | `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains` (**U** endpoint, body and `Authorization: Bearer`: the community scripts (cc-switch's extractor, the OpenClaw `minimax-usage` skills), `model_remains[]` of `{model_name, start_time, end_time, remains_time, current_interval_total_count, current_interval_usage_count}` and `base_resp.status_code`; **C** that the Token Plan meters model requests in five-hour and daily intervals, platform.minimax.io). The sources **disagree** on whether `current_interval_usage_count` is used or remaining, so the used share is not stored until the live step settles it (AL-REQ9); none sends the `GroupId`. AL29 `minimax.remains`, an OpenCode `minimax` key (not `minimax-cn`, `www.minimaxi.com`)                                                                                                                                                                                                                                                                                                                                                                                                                                          | none                                                                                                                                                                                                                                                                                                                                | one window per metered model, scoped by model name: `rolling_5h` (five-hour interval), `daily`, else `other`; total and reset (`end_time`) in `requests`, used share and status `unknown`                     |
 | `openai-api` (Codex or OpenCode with an API key)                      | `x-ratelimit-*` (**C**, OpenAI docs; `third-party/continue/core/llm/utils/retry.ts`)                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
 | `qwen` (Qwen OAuth)                                                   | none; only a 429 "free allocated quota exceeded" (**U**)                                                                                                                                                          | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `daily` from faults only                                                                                                                                                                                      |
 | Amp; cloud agents (`CloudCodex`, `CloudCopilot`, `CloudCursor`)       | unknown                                                                                                                                                                                                           | unknown                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | unknown                                                                                                                                                                                                                                                                                                                             | not collected in this initiative; listed as "no limit source"                                                                                                                                                 |
@@ -2729,7 +2729,7 @@ variant `claude_json_v2`, for the claude.ai in-page JSON:
   (`limits[].percent` missing, not a number or outside 0-100;
   `limits[].resets_at` neither a string nor `null`), and so is a second
   account-wide `session` or `weekly` entry: two values for one window would
-  be a guessed reading (AL-AREQ9);
+  be a guessed reading (AL-REQ9);
 - the 5-hour verdict follows signal (a) as stated
   ([Accounts with no 5-hour limit](#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)):
   present with a `session` entry, else none.
@@ -2763,7 +2763,7 @@ rate regardless.
 
 #### Coverage
 
-Serves: AL-AREQ1, AL-AREQ3.
+Serves: AL-REQ1, AL-REQ3.
 
 `ah_account_limits::coverage` (AL14) holds this table in code. Every agent
 (`AgentSoftware`), with every stored-credential shape and kind, resolves
@@ -2906,7 +2906,7 @@ whether `no_limit_source` should follow the coverage table.
 
 ### Refresh scheduler
 
-Serves: AL-AREQ3, AL-AREQ7.
+Serves: AL-REQ3, AL-REQ7.
 
 `AccountLimitsScheduler` lives in `crates/ah-rest-server/src/account_limits/scheduler.rs`.
 It runs **only in a device daemon** (a workstation or an executor), never
@@ -3075,7 +3075,7 @@ finishing), and from its own `refresh_started` once it starts, so a long
 
 #### Staleness-triggered refresh and the setup-token probe
 
-Serves: AL-AREQ3, AL-AREQ7, AL-AREQ11 (and its one exception). Milestone
+Serves: AL-REQ3, AL-REQ7, AL-REQ11 (and its one exception). Milestone
 AL25 (AL-AUTO-REFRESH), the operator's request of 2026-10-25
 (`issues/2026-10-25-stale-account-limits-are-only-annotated-never-refreshed-and-setup-token-accounts-have-no-active-path.org`).
 
@@ -3189,7 +3189,7 @@ development machine, AL23):
 | `exclude-accounts` | `[]`               | `[]`                | every probe (`claude:<name>` or the bare name)     | `GrowIsTightening`: a repository may only add        |
 
 - **Why off in production.** A probe spends quota from the very window it
-  reads, which AL-AREQ11 exists to prevent; an operator near a limit should
+  reads, which AL-REQ11 exists to prevent; an operator near a limit should
   not lose a request to the dashboard by default. A production operator can
   still read a setup-token account on demand (`--refresh`), and can turn
   unattended probes on with one trusted key. Development devices, where the
@@ -3314,7 +3314,7 @@ only the limit headers through the capture's own parser, never a body.
 
 #### The fallback chain of an active refresh
 
-Serves: AL-AREQ3, AL-AREQ4, AL-AREQ9, AL-AREQ10. Milestone AL26
+Serves: AL-REQ3, AL-REQ4, AL-REQ9, AL-REQ10. Milestone AL26
 (AL-FALLBACK-TELEMETRY), the operator's request of 2026-10-26
 (`issues/2026-10-26-an-active-refresh-stops-at-a-failing-primary-path-and-the-webui-never-sees-a-refresh-begin-or-end.org`).
 
@@ -3329,7 +3329,7 @@ walks the account's active paths (`active_paths`) in this order:
 3. `agent_screen`: the agent's own usage screen (rank 3, source
    `agent_output`, `agent-screen-enabled`);
 4. the setup-token probe (`anthropic.unified_probe`, rank 5). It spends one
-   minimal request of quota, so it comes last (AL-AREQ11 and its one
+   minimal request of quota, so it comes last (AL-REQ11 and its one
    exception, AL25).
 
 The browser page comes before the agent screen here because the
@@ -3452,13 +3452,13 @@ into unattended calls outside AL25's bounds. Viewing the page therefore
 costs nothing, and the Refresh button stays the explicit way to ask.
 
 ☐ **Superseded when AL53 lands** ([Refresh on view](#refresh-on-view-al53-planned),
-AL-AREQ14): opening the page asks for a refresh of its stale and no-data
+AL-REQ14): opening the page asks for a refresh of its stale and no-data
 rows. It does not do so with a manual-refresh POST, for the reasons above:
 it uses a separate trigger, `view`, that keeps the unattended bounds.
 
 #### Refresh on view (AL53, planned)
 
-☐ Planned. Serves: AL-AREQ14, AL-AREQ3, AL-AREQ7, AL-AREQ11. Milestone
+☐ Planned. Serves: AL-REQ14, AL-REQ3, AL-REQ7, AL-REQ11. Milestone
 AL53 (operator, 2026-11-04).
 
 **Why the stale turn is not enough.** AL25's stale turn already refreshes
@@ -3657,7 +3657,7 @@ say which is which.
 
 ### Collector health
 
-Serves: AL-AREQ9, AL-AREQ10, AL-AREQ11.
+Serves: AL-REQ9, AL-REQ10, AL-REQ11.
 
 Providers change their pages, screens and response bodies without notice,
 and they run A/B tests and canaries, so two accounts can see different
@@ -3817,7 +3817,7 @@ consecutive disagreements the dashboard shows "disagrees with
 a disagreement, so disagreements are not reported to the maintainers until
 one is added ([Open Question 8](#open-questions)).
 
-**Cost.** An exercise spends no model quota (AL-AREQ11). It does add
+**Cost.** An exercise spends no model quota (AL-REQ11). It does add
 traffic: an agent-screen exercise makes one usage call through the agent,
 and a browser exercise loads a page, which counts toward the provider's
 anti-abuse budget for the profile. That is why the production default is 0.
@@ -3964,7 +3964,7 @@ BreakageOutboxCoordinates`, whose `Debug` never prints the token), and
   the offending value.
 
 Privacy rules, which restate the Breakage Ingestion API's non-negotiable
-constraint (BI-AREQ2) in this subsystem's terms:
+constraint (BI-REQ2) in this subsystem's terms:
 
 1. A drift detail is built by the parser at the point it fails, from its
    own static knowledge (`FieldPath::push_key` takes a `&'static str`).
@@ -3991,7 +3991,7 @@ constraint (BI-AREQ2) in this subsystem's terms:
 
 ### Multi-device synchronization
 
-Serves: AL-AREQ5.
+Serves: AL-REQ5.
 
 This section describes the push from every collection point to the server,
 which [Hub as the source of truth](#hub-as-the-source-of-truth) calls the
@@ -4193,7 +4193,7 @@ device status travel as the batch's own optional members, not as elements
 
 **Clock skew.** Every merge, on the server and on every device, compares
 times on the server's clock, so that all of them pick the same latest row
-(AL-AREQ4, AL-AREQ5).
+(AL-REQ4, AL-REQ5).
 
 - **The server estimates.** For each batch, the server computes
   `skew = received_at - sent_at_ms`. It keeps an exponentially smoothed
@@ -4436,7 +4436,7 @@ records passively.
 > (AL49)](#as-implemented-al49)). The `just` recipe legs and the live checks
 > of AL39-AL43 and AL49 have not run yet.
 
-Serves: AL-AREQ4, AL-AREQ5, AL-AREQ6.
+Serves: AL-REQ4, AL-REQ5, AL-REQ6.
 
 Up to AL32 every collection point pushes its observations to the server,
 and every display surface reads **its own device daemon**: the daemon's
@@ -4822,7 +4822,7 @@ with the rows the AL16 pull last brought from the hub.
   Tuesday 13:02; showing this device's own readings only (the fleet copy
   is older than 24 h)"; the WebUI, which does not read the bound, names the
   copy's time instead ([As implemented (AL41)](#as-implemented-al41)). Other
-  devices' readings that old would mislead more than they inform (AL-AREQ3).
+  devices' readings that old would mislead more than they inform (AL-REQ3).
 - **What it lacks.** The copy holds other devices' windows only (the AL16
   pull carries windows), so in the fallback other devices' credential
   facts, collector state and refreshes are absent; this device's are
@@ -5108,7 +5108,7 @@ left a choice open, it was made so:
 
 #### Dead accounts (AL55, planned)
 
-☐ Planned. Serves: AL-AREQ16, AL-AREQ1, AL-AREQ5. Milestone AL55 (operator,
+☐ Planned. Serves: AL-REQ16, AL-REQ1, AL-REQ5. Milestone AL55 (operator,
 2026-11-04). On 2026-11-05 the operator scoped AL55 to the **device side**:
 the dashboard hides retired, expired and signed-out accounts by default,
 in a collapsed group with a filter, and entries that no device holds stay
@@ -5244,7 +5244,7 @@ the display.
 
 ☐ Proposed: an agent's draft, not approved; it awaits the operator's
 approval. Owner: hub-auth (assigned by the operator 2026-11-08). Serves:
-AL-AREQ16, read with the operator's steer of 2026-11-21 below. No hub code
+AL-REQ16, read with the operator's steer of 2026-11-21 below. No hub code
 is written until this spec is approved. Its open questions are 33 to 37;
 the forget and tombstone design this section held until 2026-11-21, and
 with it Open Questions 31 and 32, is withdrawn.
@@ -5262,7 +5262,7 @@ level-triggered notification support in the inbox."
 **Terms.**
 
 - **Account.** An entry of the vault registry (`acct/<name>/<agent>`,
-  [VAR-AREQ1](Credentials-Management.md#var-areq1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault)).
+  [VAR-REQ1](Credentials-Management.md#var-req1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault)).
   The vault is the only source of which accounts exist. An account exists
   until the operator removes it from the vault (`ah credentials remove`,
   from any enrolled device). Nothing else ends it: not losing every
@@ -5276,7 +5276,7 @@ level-triggered notification support in the inbox."
   _reusable_ (an API key or a setup token, several devices at once) or
   _rotatable_ (a rotating token family with one holder; the members of the
   account's pool,
-  [VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible)).
+  [VAR-REQ3](Credentials-Management.md#var-req3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible)).
 - **Usable credential.** A credential that can authenticate a request now:
   not retired, not signed out or invalid, its re-login expiry (AL6's rule)
   not passed, and, for a rotatable one, its holder able to use it (Open
@@ -5331,7 +5331,7 @@ credential health. An account that is `no_usable_credential` stays in the
 main table with its state shown, because it is what the operator must act
 on. Retired accounts are the only ones separated from the main table, in
 the collapsed group that AL55 designs. An entry that a device's roster
-names and the vault does not list is not an account (VAR-AREQ1's
+names and the vault does not list is not an account (VAR-REQ1's
 constraint), and the listing leaves it out (Open Question 33).
 
 **Served.** The hub's account list, single account read and SSE `snapshot`
@@ -5350,7 +5350,7 @@ additive.
 | `accounts_forgotten` event, `forgotten_by` audit (Open Questions 31, 32) | The vault's own audit of remove and retire                                                |
 | `holder-gone-after` setting                                              | Open Question 35: when a rotatable credential's holder makes it unusable                  |
 
-**The conflict with AL-AREQ16, for the operator.** AL-AREQ16 quotes the
+**The conflict with AL-REQ16, for the operator.** AL-REQ16 quotes the
 operator (2026-11-04): "by default HIDE or clearly separate dead accounts
 (expired/signed-out/no-holder/retired) … add a filter or a purge path."
 Under the 2026-11-21 steer, two of those four kinds conflict with it:
@@ -5358,8 +5358,8 @@ Under the 2026-11-21 steer, two of those four kinds conflict with it:
 remove the knowledge of an account; and an "expired/signed-out" account is
 the alertable state, which the steer wants in front of the operator, not
 hidden. "Retired" is compatible. The "purge path" is the vault's `remove`.
-The test entries that prompted AL-AREQ16 are left out as roster entries
-the vault does not list, if they are that (Open Question 33). AL-AREQ16 is
+The test entries that prompted AL-REQ16 are left out as roster entries
+the vault does not list, if they are that (Open Question 33). AL-REQ16 is
 the operator's text, so this spec does not change it; it needs the
 operator's revision. AL55's device-side design (§ Dead accounts above,
 owned by account-limits, not implemented) hides expired and signed-out
@@ -5391,7 +5391,7 @@ accounts after `dead-after` and conflicts the same way.
 
 #### Security
 
-AL-AREQ6 holds on every new path:
+AL-REQ6 holds on every new path:
 
 - The hub credential stays in the processes that resolved it (the daemon,
   the CLI, the TUI). It is never sent to a renderer, never in `view` (which
@@ -5426,7 +5426,7 @@ should be renamed is Open Question 21.
 
 ### REST API
 
-Serves: AL-AREQ4, AL-AREQ6.
+Serves: AL-REQ4, AL-REQ6.
 
 The routes are mounted on `ah-rest-server` under `/api/v1/account-limits`,
 in their own `account_limits_routes()` group, in the style of
@@ -5762,7 +5762,7 @@ today.
 
 ### CLI
 
-Serves: AL-AREQ4.
+Serves: AL-REQ4.
 
 The command is **`ah credentials status`**. It fits the existing
 `ah credentials` group, where the domain spec places account and telemetry
@@ -6122,7 +6122,7 @@ Question 22, decided by the operator on 2026-11-04 as built). Where the text abo
 
 ### WebUI dashboard
 
-Serves: AL-AREQ1, AL-AREQ2, AL-AREQ4.
+Serves: AL-REQ1, AL-REQ2, AL-REQ4.
 
 The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`
 (the page View and ViewModel in `webui/app/src/pages/account-limits/`),
@@ -6317,7 +6317,7 @@ data-auth-required`) shows the same notice that the history sidebar shows
 
 #### Numeric usage coloured by severity (AL54, planned)
 
-☐ Planned. Serves: AL-AREQ15, AL-AREQ1, AL-AREQ4. Milestone AL54 (operator,
+☐ Planned. Serves: AL-REQ15, AL-REQ1, AL-REQ4. Milestone AL54 (operator,
 2026-11-04).
 
 **What it replaces.** Today the 5-hour and weekly cells draw the used share
@@ -6355,7 +6355,7 @@ asserted against both, as `pacing/vectors.json` is today:
 | `near`    | `used_percent >= 90`                                                  | red    | "near limit"                     |
 | `high`    | `used_percent >= 75`, or the provider's `status` is `warning`         | amber  | "high"                           |
 | `ok`      | `used_percent < 75`                                                   | green  | "ok"                             |
-| `unknown` | no share (MiniMax's Token Plan, AL-AREQ9) and not limited             | none   | "?"                              |
+| `unknown` | no share (MiniMax's Token Plan, AL-REQ9) and not limited              | none   | "?"                              |
 
 The thresholds are the scheduler's own: `HIGH_USAGE_PERCENT` (75) and
 `NEAR_LIMIT_PERCENT` (90) in `crates/ah-account-limits/src/schedule.rs`.
@@ -6632,7 +6632,7 @@ picks at most one, most urgent first:
    ([Account-Onboarding.md](Account-Onboarding.md)).
 2. **Update Agent Harbor** (`update`, warning tone): a collector's last outcome is `drift`. The note
    says the provider changed how it reports usage and that the readings shown are the last ones
-   this version understood (AL-AREQ9).
+   this version understood (AL-REQ9).
 3. **No usage limits** (`no_source`, info tone): the limit provider is `unknown`, so the row
    explains instead of showing a bare id. A known provider without a source (a Gemini API key)
    gets no note.
@@ -6643,7 +6643,7 @@ same account shows again, and the page works without storage. A known-good accou
 
 ### Electron app
 
-Serves: AL-AREQ4.
+Serves: AL-REQ4.
 
 The Electron app loads the WebUI from its `ah webui` subprocess
 (`electron-app/src/main/ah-webui-subprocess.ts`, `index.ts`). It therefore
@@ -6787,7 +6787,7 @@ request; the operator decided on 2026-11-04 that it stays in this campaign.
 
 ⚠ Implemented (AL43, operator decision of 2026-10-30); the side-by-side
 check against the WebUI on the operator's terminal is pending. Serves:
-AL-AREQ1, AL-AREQ4, AL-AREQ5.
+AL-REQ1, AL-REQ4, AL-REQ5.
 
 The `ah tui` dashboard ([TUI-PRD.md](TUI-PRD.md)) has a native page for
 the account limits, with live data from the hub. It is a page of
@@ -6920,7 +6920,7 @@ account. Where the text above left a choice open, it was made so:
 
 ### Tests and fixtures
 
-Serves: AL-AREQ1 to AL-AREQ7.
+Serves: AL-REQ1 to AL-REQ7.
 
 Provider endpoints are replaced by **fixture providers** in
 `crates/ah-cred-test-server`, which is the M0 mock of
@@ -6943,7 +6943,7 @@ Provider endpoints are replaced by **fixture providers** in
   (AL24);
 - inference endpoints that return the Anthropic unified and Codex header
   families on 200 responses, for the proxy tests. They count their calls,
-  and every agent-screen test asserts that count is zero (AL-AREQ11). AL25's
+  and every agent-screen test asserts that count is zero (AL-REQ11). AL25's
   probe tests assert the opposite bound against the same endpoint: exactly
   the probes the bounds allow, each recorded with its `max_tokens` and
   message count (never its content), so a probe that grew is caught.
@@ -7180,7 +7180,7 @@ credentials status --refresh` says so for each such account. Whether the
    - Option B: an opt-in, per-account probe that sends one minimal
      inference request (the smallest model, one output token) and reads
      the unified limit headers of its response. It spends a little model
-     quota, so it is an explicit exception to AL-AREQ11 that the operator
+     quota, so it is an explicit exception to AL-REQ11 that the operator
      enables per account.
    - Option C: the operator also signs the account in with `/login`, and
      the usage collectors use that credential while agents keep the setup
@@ -7204,7 +7204,7 @@ credentials status --refresh` says so for each such account. Whether the
    device, always allowed on an explicit refresh, with a per-account opt-out
    (`probe.exclude-accounts`). Option D (a non-inference call carrying the
    headers) stays open: if a live check finds one, it replaces the probe's
-   request and the exception to AL-AREQ11 goes away.
+   request and the exception to AL-REQ11 goes away.
 
 8. **Decision Needed (owner of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md)):
    reporting a fallback disagreement.** Report contract v1 has no error
@@ -7328,7 +7328,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
       Claude Code's own `at_wall` calls); the collector's request is unchanged; the NEEDS-LIVE
       step of AL27 confirms the mapping.
     - Option B: the collector adds `at_wall=1&skip_spend=1` to its request. That is a new request
-      shape, gated like any new read by AL-AREQ11 and CRED-SEL OD-1, and is not taken before the
+      shape, gated like any new read by AL-REQ11 and CRED-SEL OD-1, and is not taken before the
       live step shows it spends nothing and changes nothing.
 
     **Decided (cloud-mgr under the operator's decision, 2026-12-10): Option B.** The
@@ -7645,11 +7645,11 @@ taken; these are the parts it left open.
     Neither was decided.
 
 33. **Open (AL55-hub, 2026-11-21): roster entries the vault does not
-    list.** The test entries that prompted AL-AREQ16 are accounts that a
+    list.** The test entries that prompted AL-REQ16 are accounts that a
     device's roster names on the hub. Are they also in the operator's vault?
     - Option A (proposed): the listing takes its accounts from the vault
       and leaves out every roster entry the vault does not list, as
-      VAR-AREQ1's constraint requires of a host registry. If the test
+      VAR-REQ1's constraint requires of a host registry. If the test
       entries are not in the vault, they disappear with no purge; if they
       are, the operator removes them with `ah credentials remove`.
     - Option B: keep listing roster-only entries, marked "not in the vault".
@@ -7659,7 +7659,7 @@ taken; these are the parts it left open.
     has.
 
 34. **Open (AL55-hub, 2026-11-21): does a reusable credential keep an
-    account `usable`?** VAR-AREQ3 forbids a transparent fallback to a
+    account `usable`?** VAR-REQ3 forbids a transparent fallback to a
     reusable credential: an API key serves only a scope it uniquely
     provides.
     - Option A (proposed): any usable credential counts, reusable or
@@ -7670,7 +7670,7 @@ taken; these are the parts it left open.
 
     **Open.** Option A is proposed. Implication: under A, an account whose
     pool is empty but which has an API key raises no alert, although
-    VAR-AREQ3 keeps it unavailable for ordinary work.
+    VAR-REQ3 keeps it unavailable for ordinary work.
 
 35. **Open (AL55-hub, 2026-11-21): when a rotatable credential's holder
     makes it unusable.** A rotating credential's secret is on its holder
@@ -7788,18 +7788,18 @@ the collectors follow:
     [Credentials-Management.md](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52),
     with its decision table proposed for the operator. Implemented (2026-11-05) except rows 2
     and 3 of that table, which await the operator; the NEEDS-LIVE check remains.
-14. **Refresh on view (AL53, AL-AREQ14, operator 2026-11-04).** ☐ Opening the WebUI page or
+14. **Refresh on view (AL53, AL-REQ14, operator 2026-11-04).** ☐ Opening the WebUI page or
     the TUI limits page refreshes its no-data, rolled-over and stale rows through the trigger
     `view`, after the table is drawn, each row updating on its own
     ([Refresh on view](#refresh-on-view-al53-planned)); Open Question 26, open
     (2 minutes, on by default).
-15. **Numeric usage coloured by severity (AL54, AL-AREQ15, operator 2026-11-04).** ☐ The 5h and
+15. **Numeric usage coloured by severity (AL54, AL-REQ15, operator 2026-11-04).** ☐ The 5h and
     weekly cells print the share, coloured green, amber and red by the shared thresholds, on the
     WebUI, the TUI, `ah account-limits` and `ah credentials status`, with the pace word beside it
     and no bar on any surface; superseding AL44's bars and its removal of the percentage
     ([Numeric usage coloured by severity](#numeric-usage-coloured-by-severity-al54-planned));
     Open Questions 27 and 28, open.
-16. **Dead accounts (AL55, AL-AREQ16, operator 2026-11-04; device side, 2026-11-05).** ☐ Retired
+16. **Dead accounts (AL55, AL-REQ16, operator 2026-11-04; device side, 2026-11-05).** ☐ Retired
     accounts and logins expired or signed out for 7 days, classified by each surface, in a
     collapsed "Dead accounts (N)" group with a "Dead" filter, and on the CLI a footer, `--dead`
     and `--all`; entries no device holds stay listed
@@ -7808,7 +7808,7 @@ the collectors follow:
     credential health on the hub's reads, a level-triggered inbox alert while an account has
     no usable credential, and the hub's listing taken from the vault. Owner hub-auth
     (assigned 2026-11-08); reworked 2026-11-21 to the operator's steer; spec Proposed, not
-    approved; Open Questions 33 to 37 open, and the conflict with AL-AREQ16 awaits the
+    approved; Open Questions 33 to 37 open, and the conflict with AL-REQ16 awaits the
     operator; code waiting on spec approval
     ([AL55-hub](#al55-hub-accounts-without-a-usable-credential)).
 
@@ -7873,7 +7873,7 @@ MiniMax as a limit provider (milestone AL29; [Account-Onboarding.md](Account-Onb
   backends (SQLite rebuilds the two tables, every row copied); the surface is appended to the
   breakage registry with `v1`. The collector reports each metered model's window, total and reset,
   and leaves the used share and status **unknown**: the community sources disagree on whether
-  `current_interval_usage_count` counts used or remaining requests, and AL-AREQ9 forbids a guessed
+  `current_interval_usage_count` counts used or remaining requests, and AL-REQ9 forbids a guessed
   reading. NEEDS-LIVE (operator workstation): one `ah credentials status --refresh --provider
 minimax` against the console's usage bar settles the member's meaning (then the share is
   computed), the origin (`www.minimax.io` or `api.minimax.io`), whether the endpoint needs the

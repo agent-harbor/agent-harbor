@@ -771,7 +771,7 @@ snapshot.
 
   **Which instance is the stale one (substrate birth identity).** _Operator
   decision 2026-12-09; this text is pending the operator's review of this
-  edit._ This is an authoritative requirement for every substrate STONITH:
+  edit._ This is a requirement for every substrate STONITH:
   - **Outcome.** The stale instance is the one under the lease's recorded id
     that carries the stale lease's own R3 owning-lease tag (`ah-lease-id`).
     The terminate acts only on that instance, and the confirmation that the

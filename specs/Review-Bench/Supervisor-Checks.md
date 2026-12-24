@@ -3,8 +3,8 @@
 # Review-Bench: Supervisor Checks
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ3](Requirements.md#rvb-areq3-the-supervisors-decisions-are-checked-for-bias-automatically),
-[RVB-AREQ19](Requirements.md#rvb-areq19-measurement-runs-autonomously-end-to-end).
+Serves: [RVB-REQ3](Requirements.md#rvb-req3-the-supervisors-decisions-are-checked-for-bias-automatically),
+[RVB-REQ19](Requirements.md#rvb-req19-measurement-runs-autonomously-end-to-end).
 
 The review supervisor's decisions are the adjudication
 ([Adjudication](Adjudication.md)). Everything on this page **checks or
@@ -58,7 +58,7 @@ Each rate is published per supervisor configuration, and per contestant. A rate
 above its floor marks the configuration **erratic**, and the snapshots that
 count its decisions `degraded`. An accepted-without-evidence rate above a
 higher, withholding floor withholds those snapshots, with the reason recorded
-([RVB-AREQ19](Requirements.md#rvb-areq19-measurement-runs-autonomously-end-to-end)),
+([RVB-REQ19](Requirements.md#rvb-req19-measurement-runs-autonomously-end-to-end)),
 until the configuration's rate in a later window falls below it. The mechanical result never overrides the
 decision. A test can be right and still not demonstrate the claim, which only
 the supervisor judges.

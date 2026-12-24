@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1-AQ5, AQ8 and AQ9 completed (AQ9 verified and landed by its review agent on 2026-11-16). Its AQ9 QUESTION (hosted person credential) is open for the manager. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration). AQ11 (capability policy, APR-AREQ7-APR-AREQ11) completed on home-pc 2026-11-24.
+:next_steps: AQ1-AQ5, AQ8 and AQ9 completed (AQ9 verified and landed by its review agent on 2026-11-16). Its AQ9 QUESTION (hosted person credential) is open for the manager. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration). AQ11 (capability policy, APR-REQ7-APR-REQ11) completed on home-pc 2026-11-24.
 :last_updated: 2026-11-24
 :current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
@@ -12,7 +12,7 @@
 * Introduction
 :PROPERTIES:
 :initiative_goals: An agent can find compute for sale, write to sellers and hosting providers from the organization's mailbox, keep every thread going until it ends, browse real marketplaces with the person stepping in only for challenges, and prepare orders and payments that a person approves and completes. First use: a pilot with dealers and one hosting provider, from approved templates to approved counterparties.
-:related_specs: specs/Communication-Channels.md (EML-AREQ1-EML-AREQ3), specs/Interactive-Login-Requests.md (APR-AREQ1-APR-AREQ4), specs/Scheduled-Tasks.md (the at trigger), specs/External-Conversation-Routing.md, specs/Browser-Automation/Browser-Command.md (BRW-AREQ1-BRW-AREQ3), specs/Computer-Use/Computer-Use.md (DMI-AREQ1), specs/Fleet-Balance/Compute-Remedies.md (FBAL-AREQ9, once the spec branch lands), specs/Organizational-Context.md, specs/Inbox-Prioritization.md
+:related_specs: specs/Communication-Channels.md (EML-REQ1-EML-REQ3), specs/Interactive-Login-Requests.md (APR-REQ1-APR-REQ4), specs/Scheduled-Tasks.md (the at trigger), specs/External-Conversation-Routing.md, specs/Browser-Automation/Browser-Command.md (BRW-REQ1-BRW-REQ3), specs/Computer-Use/Computer-Use.md (DMI-REQ1), specs/Fleet-Balance/Compute-Remedies.md (FBAL-REQ9, once the spec branch lands), specs/Organizational-Context.md, specs/Inbox-Prioritization.md
 :END:
 
 The requirements live in the specs above; this file only plans the work and
@@ -51,7 +51,7 @@ or wait and pull again.
 :complexity: large
 :END:
 
-Serves EML-AREQ1.
+Serves EML-REQ1.
 
 *** Deliverables
 - [X] The production email dispatcher gets its inner dispatcher and
@@ -99,7 +99,7 @@ Serves EML-AREQ1.
 
 *** Notes
 - A reply to a thread a session owns is delivered to that session itself
-  (EML-AREQ1 as clarified 2026-11-13): pushed to it when it runs, after a
+  (EML-REQ1 as clarified 2026-11-13): pushed to it when it runs, after a
   resume when it has stopped, through the durable session delivery of the REST
   prompt endpoint, keyed by the reply's =Message-ID= so a redelivery reaches
   the session once. Only when the session cannot receive it (gone, another
@@ -123,7 +123,7 @@ Serves EML-AREQ1.
 :complexity: large
 :END:
 
-Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
+Serves APR-REQ1, APR-REQ2 and APR-REQ4.
 
 *** Deliverables
 - [x] An approval request kind on the durable request substrate of
@@ -135,7 +135,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
   reject with a reason.
 - [x] Only a person holding the named grant can approve; an agent's attempt
   is refused and audited.
-- [x] Session capabilities (APR-AREQ4): the capability list; grants with
+- [x] Session capabilities (APR-REQ4): the capability list; grants with
   limits (caps per step and period, counterparties or payees, sites,
   templates, expiry); workspace policy as ceiling and defaults, per-session
   narrowing or raising up to it, capability profiles, an organization cap;
@@ -175,7 +175,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
   description: With a 10-minute window, a granted step is announced in the inbox and runs only after the window; cancelling in the window stops it. With a window of 0 it runs at once and no inbox item appears, but the audit has it.
   file: crates/ah-rest-server/tests/approval_requests.rs
   status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
-- test_name: APR-AREQ2: approval request inbox card host
+- test_name: APR-REQ2: approval request inbox card host
   description: The real useApprovalRequests hook and ApprovalRequestCard, against an in-memory stand-in for the approval routes that applies the routes' validation, auto-mount for a pending request and show its content, evidence, expiry and category; Approve, Edit and approve (the edited text is what the server records as approved, edited) and Reject with a reason (the reason is recorded) each reach the decision route with the right body and remove the card; a granted step can only be cancelled (withdraw); requests of other tasks or sessions are not shown. The view model and card tests cover the empty edit, the missing reason, a server refusal that keeps the card and the typed text, and a double submit.
   file: webui/app/src/hooks/__tests__/useApprovalRequests.test.tsx
   status: passing 2026-11-13; node .yarn/releases/yarn-4.13.0.cjs vitest run in webui/app (useApprovalRequests.test.tsx, ApprovalRequestCard.test.tsx): 15 passed, 0 failed; in webui/shared (approval-request-vm.test.ts): 11 passed, 0 failed; mutation shown: with the view model sending a plain approval in place of the edited text, the edit-and-approve test fails; restored, it passes
@@ -200,7 +200,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 - An agent is told from a person by the credential the server validated (an
   SDK token or a JWT with the =agent= role is an agent's). A local server with
   REST authentication off sees no credential and takes the caller for the
-  developer; AQ9 closed that gap with the person credential (APR-AREQ6).
+  developer; AQ9 closed that gap with the person credential (APR-REQ6).
 - The WebUI card for the approval item is the task-details
   =ApprovalRequestCard= (=webui/shared/.../cards/ApprovalRequestCard.tsx=,
   driven by =ApprovalRequestVM= and polled by =useApprovalRequests=). The
@@ -215,7 +215,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
   the card, which stays. The electron notification and the CLI label for the
   item kind already existed.
 - Not built here: the prepared live surface and vault payment method of
-  APR-AREQ3 and APR-AREQ5 (AQ4).
+  APR-REQ3 and APR-REQ5 (AQ4).
 - The cancel window runs on the server's clock: a read of the request settles
   a due step at once, and the 30-second sweep settles the rest.
 
@@ -226,7 +226,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 :complexity: medium
 :END:
 
-Serves EML-AREQ2.
+Serves EML-REQ2.
 
 *** Deliverables
 - [X] An agent tool and REST call to send a first message from an agent
@@ -351,7 +351,7 @@ Also run and passing 2026-11-13 (not named above):
 :complexity: medium
 :END:
 
-Serves APR-AREQ3 and APR-AREQ5.
+Serves APR-REQ3 and APR-REQ5.
 
 *** Deliverables
 - [x] An approval request may carry a live surface prepared up to the
@@ -436,7 +436,7 @@ Serves APR-AREQ3 and APR-AREQ5.
 :complexity: large
 :END:
 
-Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
+Serves EML-REQ3 and the =at= trigger in Scheduled-Tasks.md.
 
 *** Deliverables
 - [X] A thread record per external thread (counterparty, what was asked,
@@ -500,7 +500,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
   capped; a reminder is raised under the server's own agent identity, so it
   cannot approve itself; a reminder approved before a reply is refused at send
   time, and one still waiting is withdrawn by the reply.
-- Scope of the inbox view: EML-AREQ3 asks for a record the person can read in
+- Scope of the inbox view: EML-REQ3 asks for a record the person can read in
   the inbox, and the plan for "an inbox view"; that is =ah inbox threads= and
   =GET /api/v1/email/threads?needsAttention=true=. A thread is not an item of the
   session-ranked =GET /inbox= (Inbox-Prioritization.md § Inbox Items lists what a
@@ -520,7 +520,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 :requires: os.macos desktop.automation
 :END:
 
-Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
+Serves BRW-REQ1, BRW-REQ2 and BRW-REQ3.
 
 *** Deliverables
 - [X] A real-site suite (scheduled, opt-in, never in CI) of read-only flows on
@@ -878,10 +878,10 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
     whatever it asked for (=executor_session_must_narrow_browser_network=).
 - Decided (2026-11-14, manager; resolves the two QUESTIONs follow-up 4
   raised):
-  - BRW-AREQ2: a session without the network gets no use of its sandbox's
+  - BRW-REQ2: a session without the network gets no use of its sandbox's
     model-endpoint allowance for its browser; that allowance covers only the
     agent's own model traffic. Such a session drives no browser (=403=).
-  - BRW-AREQ3: local and intranet sites are allowed only through the
+  - BRW-REQ3: local and intranet sites are allowed only through the
     operator-set =siteModes= list in the profile's =metadata.json=, which no
     session can write; whole-site entries are the granularity (a named site
     on any port but the always-refused ones).
@@ -942,13 +942,13 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 
 - Decided (2026-11-15, coordinator default; confirmed by the manager
   2026-11-16; resolves the three QUESTIONs part 3 raised):
-  - APR-AREQ4: a captcha solve cannot wait out a cancel window, so a
+  - APR-REQ4: a captcha solve cannot wait out a cancel window, so a
     =solve_captcha= grant covers a solve only with =cancelWindowSeconds: 0=;
     a grant with a window hands the captcha to the person (=cancel_window=).
-  - APR-AREQ4: a grant with amount caps does not cover a solve (a captcha
+  - APR-REQ4: a grant with amount caps does not cover a solve (a captcha
     states no amount before the provider answers); the provider's monthly
     cap bounds the spend.
-  - BRW-AREQ3: a =read-only= site gets no solver, as an =operator-only= one
+  - BRW-REQ3: a =read-only= site gets no solver, as an =operator-only= one
     (a solve is an outward step taken to act on the site).
 
 - Part 4 (2026-11-16): the live real-site suite, =ah browser real-sites=
@@ -1013,7 +1013,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   and =test_bootstrap_index_links_but_does_not_read_other_readmes=
   (issues/2026-11-17-two-bootstrap-index-tests-fail-on-macos-filesystems.org).
 - Part 4b (2026-11-17): the suite now opens a listing, captures it and
-  reads its price and availability (BRW-AREQ1), and can run on a schedule.
+  reads its price and availability (BRW-REQ1), and can run on a schedule.
   A result page is a listing when the site's =listing_selector= matches,
   when it carries schema.org =Product=/=Offer=/=AggregateOffer= markup
   (JSON-LD or microdata), or when it was reached through a link matching
@@ -1195,8 +1195,8 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
     records the earlier failure under load. The shared cargo target that
     overwrote =debug/ah= mid-run:
     =issues/2026-11-17-a-checkout-entered-from-another-checkouts-dev-shell-builds-into-that-checkouts-cargo-target-so-each-overwrites-the-others-debug-ah-mid-test.org=.
-- Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION, narrowed by parts 4b
-  and 4c to the console): BRW-AREQ1 also names "a hosting provider's
+- Open (2026-11-17, AQ6 review; BRW-REQ1 QUESTION, narrowed by parts 4b
+  and 4c to the console): BRW-REQ1 also names "a hosting provider's
   console". Search, opening a listing, capturing it and reading its price
   and availability are done for the other classes, the schedule is
   installable, and the console path is built and proven hermetically
@@ -1381,7 +1381,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   worktree of origin/agents at b35f6468a0 with a target directory of its
   own (CARGO_INCREMENTAL=0): failing 2026-11-18, no failure on the changed path: 348 targets, 3914 run, 3760 passed, 154 failed, 9 skipped (the #[ignore]d tests of mock_server, session_prompt_rejection_tests and sse_event_filtering_tests); batch exit codes 100, 100, 0, 100, 100, 100, 100, 100, 100. The changed path's tests passed (notification_session_handoff, notification_person_answer, the lib's handoff_hosts, handoff_view_proxy and data_auth tests). 17 failures were prerequisites the focused recipe does not build (just test-rust-package does) and passed when rerun on the same tree after yarn install --immutable, just build-loop-driver and building ah, mock-agent and ah-reprobuild-materializer: complete_rest_m19_sdk 1, the plugin_* targets 8, rest_session_releases_git_workspace_after_restart 5, wa2b_feed_sweep_e2e 1, gw_builder 1, and session_prompt_delivery concurrent_exact_feedback_response_reports_the_in_flight_operation 1 (a transport timeout; passed in its binary's rerun). The other 137 predate b35f6468a0: hosted_boot_pg 31 and hosted_rls_boot 35 PlatformMigration (issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org); 64 stack-overflow aborts, 19 already in issues/ and 45 that abort the same at b35f6468a0^ (5f0641f387), recorded in issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org; gw_operations e2e_gw_operation_contract_and_idempotency (a TypeScript-driver timeout, then a stack overflow on rerun; issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org); lib server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop and branch_maintenance_worker_is_owned_and_aborted_with_server (the same at 5f0641f387; issues/2026-11-18-server-dependency-task-name-tests-miss-the-areq-ledger-refresher.org); onboard_api_test vault_sync 2 (the same at 5f0641f387; issues/2026-11-18-onboard-vault-sync-tests-seed-a-linux-chrome-profile-path-and-fail-on-macos.org); acp_models acp_session_new_includes_model_catalog (issues/2026-11-07-acp-session-new-current-model-is-not-in-its-model-catalog.org); evaluation_scheduler_rest e2e_scheduler_holds_the_item_while_the_operator_has_it_open (issues/2026-11-14-the-evaluation-schedulers-hold-test-fails-under-load-because-it-waits-a-fixed-750-ms-for-the-scheduler-to-see-a-hold.org)
 
-** AQ7: macOS desktop control from tmux (DMI-AREQ1)
+** AQ7: macOS desktop control from tmux (DMI-REQ1)
 :PROPERTIES:
 :status: in_progress
 :depends_on:
@@ -1389,7 +1389,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 :external_prereqs: milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org GA7
 :END:
 
-DMI-AREQ1 and decision D6 were approved on 2026-11-12: the CLI never
+DMI-REQ1 and decision D6 were approved on 2026-11-12: the CLI never
 cold-starts the daemon on macOS; it is always started through launchd, and a
 daemon running as a CLI child is handed over first, so no "not eligible" state
 reaches the user. The work is GuiAssert GA7 (hermetic parts built); this
@@ -2081,7 +2081,7 @@ Review (2026-11-23):
     macOS the daemon always starts through launchd, and where the signed
     bundle is installed, the bundle wins, fleet Macs included. The pin
     reaches a fleet Mac as the bundle: its deploy installs the CI-signed
-    full app and activates it (=specs/Packaging.md= PKG-AREQ8, BPP-M4).
+    full app and activates it (=specs/Packaging.md= PKG-REQ8, BPP-M4).
     Recorded beside D6 in =specs/Computer-Use/Computer-Use.md= and in
     =specs/Daemon-Hot-Upgrades.md= § In-place hand-over (macOS).
     =specs/Live-Upgrades.md= was aligned by its owner (=f31ee6a1d5= on
@@ -2272,7 +2272,7 @@ The two whole-binary failures, fixed (2026-11-24):
   prek with every hook again afterwards: exit 0.
 
 Behaviour 6, settled (the manager's answer of 2026-11-24 to the AQ7
-QUESTION, option (a), from DBISO-AREQ1 and Phase 1 of
+QUESTION, option (a), from DBISO-REQ1 and Phase 1 of
 =specs/Daemon-Hot-Upgrades.md=): the image started as the new build opens
 its databases without migrating them, runs its start against the schema
 the previous build left, keeps the REST server and the accept loops shut,
@@ -2392,7 +2392,7 @@ Runs on the merged tree (m3):
 :complexity: medium
 :END:
 
-Serves FBAL-AREQ9 (the Fleet Balance specs are on =agents= since agent-harbor#690, merge ba78580ef).
+Serves FBAL-REQ9 (the Fleet Balance specs are on =agents= since agent-harbor#690, merge ba78580ef).
 
 *** Deliverables
 - [x] An acquisition review's recommendation becomes a prepared order: vendor,
@@ -2663,7 +2663,7 @@ Also run and passing 2026-11-15 (not named above):
 :complexity: large
 :END:
 
-Serves APR-AREQ6 (operator, 2026-11-14). Closes
+Serves APR-REQ6 (operator, 2026-11-14). Closes
 =issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org=
 and
 =issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=.
@@ -2680,7 +2680,7 @@ Must land before any session is granted the payment capability.
   =--remote-debugging-pipe=; no debugging port, no =DevToolsActivePort= file
   readable by the agent's user.
 - [X] Granting the payment capability is refused on a deployment that does
-  not meet APR-AREQ6, with a message naming it.
+  not meet APR-REQ6, with a message naming it.
 
 *** Verification
 - test_name: approval_decision_refused_without_person_credential_on_local_server
@@ -2701,16 +2701,16 @@ Must land before any session is granted the payment capability.
   status: passing 2026-11-16; same runs (real headless Chromium 147 on a pipe); mutations shown 2026-11-16: with =--remote-debugging-address=127.0.0.1= added after the pipe flag in surface_browser_args it fails at approval_surfaces.rs:1443 ("no debugging port"); with =--remote-debugging-port=0= added there it failed earlier, at World::new attaching to the browser (approval_surfaces.rs:637, "did not answer in time"), on a host at load 50, so that run does not show which of the two caused it; re-run by the AQ9 review agent 2026-11-16 (load 45-130, with the attach fix below) with =--remote-debugging-port=0= added after the pipe flag: it fails at the port assertion, approval_surfaces.rs:1445 ("no debugging port", the command line shows the flag), after attaching; restored, it passes
   falsifying_mutation: Adding --remote-debugging-port=0 to the surface command line in ah_approval_surface::browser::surface_browser_args makes this test fail.
 - test_name: payment_capability_refused_without_aprareq6
-  description: Granting the payment capability on a deployment without the person credential is refused with a message naming APR-AREQ6.
+  description: Granting the payment capability on a deployment without the person credential is refused with a message naming APR-REQ6.
   file: crates/ah-rest-server/tests/approval_person_credential.rs
-  status: passing 2026-11-16; same runs; mutation shown 2026-11-16: with the APR-AREQ6 check in create_capability_grants disabled (=if false &&=) it fails at approval_person_credential.rs:917 (200 instead of 403); restored, it passes
-  negative_control: A captcha grant on the same deployment succeeds, and the payment grant succeeds where the OS confirms the person. Extended by the AQ9 review agent (2026-11-16): where APR-AREQ6 holds, a payment grant or a paying workspace default without a UI credential is refused naming APR-AREQ6 with no prompt; with the UI credential and a declined prompt it is refused; confirmed, it succeeds, and each grant prompts again. It also checks that, on any deployment, a grant of another capability or a policy change without a UI credential is refused naming APR-AREQ6. Mutations shown 2026-11-16: with the require_person_for_payment check in create_capability_grants made never to match it fails at approval_person_credential.rs:1030 (200 instead of 403 for a payment grant whose prompt was declined); with require_person_ui_credential made always to pass it fails at approval_person_credential.rs:985 (200 instead of 403 for a captcha grant without a UI credential); restored, it passes.
-  falsifying_mutation: Removing the APR-AREQ6 check from create_capability_grants makes this test fail.
+  status: passing 2026-11-16; same runs; mutation shown 2026-11-16: with the APR-REQ6 check in create_capability_grants disabled (=if false &&=) it fails at approval_person_credential.rs:917 (200 instead of 403); restored, it passes
+  negative_control: A captcha grant on the same deployment succeeds, and the payment grant succeeds where the OS confirms the person. Extended by the AQ9 review agent (2026-11-16): where APR-REQ6 holds, a payment grant or a paying workspace default without a UI credential is refused naming APR-REQ6 with no prompt; with the UI credential and a declined prompt it is refused; confirmed, it succeeds, and each grant prompts again. It also checks that, on any deployment, a grant of another capability or a policy change without a UI credential is refused naming APR-REQ6. Mutations shown 2026-11-16: with the require_person_for_payment check in create_capability_grants made never to match it fails at approval_person_credential.rs:1030 (200 instead of 403 for a payment grant whose prompt was declined); with require_person_ui_credential made always to pass it fails at approval_person_credential.rs:985 (200 instead of 403 for a captcha grant without a UI credential); restored, it passes.
+  falsifying_mutation: Removing the APR-REQ6 check from create_capability_grants makes this test fail.
 
 - test_name: a_covered_payment_is_not_filled_once_aprareq6_is_no_longer_met
-  description: A payment covered while the deployment met APR-AREQ6 is not filled from the vault once the host can no longer confirm the person; the refusal names APR-AREQ6 and is audited, and the page's payment fields stay empty.
+  description: A payment covered while the deployment met APR-REQ6 is not filled from the vault once the host can no longer confirm the person; the refusal names APR-REQ6 and is audited, and the page's payment fields stay empty.
   file: crates/ah-rest-server/tests/approval_surfaces.rs
-  status: passing 2026-11-16 (added by the AQ9 review: the review's fill_payment re-check had no test) in the targeted run and in the just test-rust-package ah-rest-server run; mutation shown 2026-11-16: with the APR-AREQ6 check in fill_payment made never to match it fails at approval_surfaces.rs:1592 (the fill succeeds and fills the card); restored, it passes
+  status: passing 2026-11-16 (added by the AQ9 review: the review's fill_payment re-check had no test) in the targeted run and in the just test-rust-package ah-rest-server run; mutation shown 2026-11-16: with the APR-REQ6 check in fill_payment made never to match it fails at approval_surfaces.rs:1592 (the fill succeeds and fills the card); restored, it passes
   falsifying_mutation: Removing the apr_areq6_status check from fill_payment makes this test fail.
 - test_name: availability_answers_from_async_code_even_while_a_prompt_is_open
   description: polkit's availability is asked from an async handler on a current-thread runtime while a prompt is open; it answers (no nested-runtime panic, no wait behind the prompt) and is reused rather than asked again.
@@ -2752,7 +2752,7 @@ Must land before any session is granted the payment capability.
   =crates/ah-rest-server/tests/common/person_presence.rs= and is injected into
   the server state by the tests; no configuration selects it.
 - A refused decision or handle is audited on the request (=Refused=, naming
-  APR-AREQ6); a refused heartbeat or noVNC connection goes to the =ah_audit=
+  APR-REQ6); a refused heartbeat or noVNC connection goes to the =ah_audit=
   log only, so a retrying viewer cannot grow the record.
 - The surface browser: =ah_approval_surface::browser= builds its command line
   (=--remote-debugging-pipe=, any debugging-port switch refused) and places
@@ -2806,21 +2806,21 @@ Must land before any session is granted the payment capability.
 - Payment capability: =apr_areq6_status= (single-user deployment and an
   available OS confirmation) gates =POST /capability-grants=, workspace
   defaults and profiles that pay (refused and audited, message naming
-  APR-AREQ6), default materialization, and =reserve_cover= (an earlier
+  APR-REQ6), default materialization, and =reserve_cover= (an earlier
   payment grant covers nothing). A ceiling may still name it. Review added the same check to
   =fill_payment= (a request covered before the deployment stopped meeting
-  APR-AREQ6 is not filled) and a test of the earlier-grant and profile paths
+  APR-REQ6 is not filled) and a test of the earlier-grant and profile paths
   (=an_earlier_payment_grant_covers_nothing_where_aprareq6_is_not_met=).
 - AQ9 QUESTION: a multi-tenant (hosted) deployment has no UI credential and no
   OS of the person's for the server to ask. There the decision still tells a
   person from an agent by the validated credential (AQ2), and the deployment
-  does not meet APR-AREQ6, so no payment capability. Whether the hosted person
+  does not meet APR-REQ6, so no payment capability. Whether the hosted person
   credential should be a WebAuthn assertion with user verification (a passkey
   confirmed by the person's own OS) is open. Raised to the operator; it does
   not block AQ9, whose deliverables are the local server's person credential
-  and the refusal of the payment capability where APR-AREQ6 is not met, which
-  is what APR-AREQ6 asks of such a deployment ("Until a deployment meets this
-  requirement, the payment capability (APR-AREQ5) cannot be granted there").
+  and the refusal of the payment capability where APR-REQ6 is not met, which
+  is what APR-REQ6 asks of such a deployment ("Until a deployment meets this
+  requirement, the payment capability (APR-REQ5) cannot be granted there").
 - Not exercised on this Linux host: the macOS LocalAuthentication and Windows
   Hello prompts (existing code, unchanged), a successful polkit prompt (the
   action is not installed here; the D-Bus path was exercised against the real
@@ -2903,7 +2903,7 @@ Must land before any session is granted the payment capability.
   failed in one run of the six binaries after the fix. Re-did the
   debugging-port mutation cleanly and spot-checked the noVNC proxy one (see
   the test statuses). Defect found and fixed: on a deployment meeting
-  APR-AREQ6, =POST /capability-grants= granted the payment capability (and
+  APR-REQ6, =POST /capability-grants= granted the payment capability (and
   =PUT /capability-policy/workspace= made it a default) for any caller the
   server takes for the person, which on a local daemon with REST
   authentication off is every process of the user on the loopback port, with
@@ -2937,7 +2937,7 @@ Must land before any session is granted the payment capability.
 :complexity: medium
 :END:
 
-Serves APR-AREQ6 (hosted passkey, operator 2026-11-17) and closes
+Serves APR-REQ6 (hosted passkey, operator 2026-11-17) and closes
 =issues/2026-11-16-an-unsandboxed-process-of-the-user-can-open-the-approval-surface-browsers-debugging-pipe-through-proc.org=.
 
 The live OS-prompt checks (a real polkit prompt with the action installed, the
@@ -3152,8 +3152,8 @@ grant, not of this milestone.
 :complexity: large
 :END:
 
-Serves APR-AREQ7-APR-AREQ11 of specs/Interactive-Login-Requests.md and the
-amended APR-AREQ1 and APR-AREQ4, approved by the operator on 2026-11-24 (after
+Serves APR-REQ7-APR-REQ11 of specs/Interactive-Login-Requests.md and the
+amended APR-REQ1 and APR-REQ4, approved by the operator on 2026-11-24 (after
 the directive of 2026-11-23: every step a granular capability, configurable
 from everything requiring approval to everything fully unattended, for every
 SaaS connector). The operator's answers are requirements there: default preset
@@ -3161,13 +3161,13 @@ SaaS connector). The operator's answers are requirements there: default preset
 =local=, 600 s otherwise; a loosening is not retroactive, plus the WebUI's
 "settle the N pending requests" action recorded as the admin's own approvals;
 the policy per workspace with the tenant's as fallback; a read-only CLI; the
-APR-AREQ6 confirmation only for =spend= and =binding=; workspace =defaults=
+APR-REQ6 confirmation only for =spend= and =binding=; workspace =defaults=
 kept and shown in the policy table; site-pack trust gates reserved for a
 person; an unattended =spend= capability only with per-step and period caps;
 no provider-scoped limits. Department SaaS Connectors builds the connector
 registry entries, the gateway's use of the effective policy and the connector
 triggers on top of this milestone; this one builds the generic layer, with the
-seven step capabilities of APR-AREQ4 as its first users. It also fixes three
+seven step capabilities of APR-REQ4 as its first users. It also fixes three
 defects of the AQ2 policy routes found on 2026-11-24: the first three items of
 the deliverables.
 
@@ -3181,14 +3181,14 @@ the deliverables.
   The workspace policy is keyed by the workspace; a workspace without one falls
   back to the tenant's record, which existing records become; ceilings,
   defaults, templates and settlement read the step's workspace; =org.change= is
-  checked against that workspace's org configuration (APR-AREQ11).
+  checked against that workspace's org configuration (APR-REQ11).
 - [X] Defect: =PUT /api/v1/capability-policy/{scope}= writes all four fields
   from the body (=set_field= of =ceiling=, =defaults=, =profiles=, =templates=),
   and =CapabilityPolicyBody= defaults an absent field to empty, so a client
   that predates a field erases it. =PUT= keeps every field the body leaves out
   (the server tells an absent field from an empty one); =PATCH= takes a JSON
   merge patch; both accept =If-Match= with the policy revision and answer =409=
-  on a stale one (APR-AREQ11).
+  on a stale one (APR-REQ11).
 - [X] Defect: =GET /api/v1/capability-policy= refuses every agent credential
   (=require_person=), so no gateway can read the policy it must apply. A new
   =GET /api/v1/sessions/{id}/capability-policy= serves the session's effective
@@ -3196,20 +3196,20 @@ the deliverables.
   per capability and tier of the session's connector tools), with no limits'
   remaining budget, no other session's grants and no audit entries; the full
   policy stays person-only; every server answer to the gateway carries the
-  current policy revision (APR-AREQ11).
+  current policy revision (APR-REQ11).
 - [X] The registry: family, class, bundle, refines, default cancel window and
-  the limit fields that apply, per capability, with the classes of APR-AREQ7 for the seven step capabilities;
+  the limit fields that apply, per capability, with the classes of APR-REQ7 for the seven step capabilities;
   =GET /api/v1/capabilities= (with =?workspace== the effective effect per
   context and its source).
 - [X] The policy: =preset=, =effects= (keys, effects, contexts, limits, cancel
   windows) and =revision= on the workspace record, =cap= on the organization
   record and from =[org.capability_policy.cap]= of the org configuration's
-  trusted layers; the keys of APR-AREQ7 including =tier:<tier>= (ranked with
+  trusted layers; the keys of APR-REQ7 including =tier:<tier>= (ranked with
   the other shorthands, below the capability's own entry; the tier values are
   Department SaaS Connectors'); a pure =resolve_effect(registry, policy, cap,
   operation, context)=, where =operation= is the capability plus its optional
   attributes (today only a connector tool's =tier=; none for a step
-  capability), implementing the precedence of APR-AREQ7, shared by the server
+  capability), implementing the precedence of APR-REQ7, shared by the server
   and the gateway's snapshot; =standard= as =tier:read_only = unattended= and
   =tier:write_gated = approval=; limits refused (=400=) where no matched
   capability can take them, and on read and local capabilities; a step in
@@ -3218,15 +3218,15 @@ the deliverables.
   cap is refused (=400=); the six presets and
   =GET /api/v1/capability-policy/presets=; workspace and repository files may
   only tighten.
-- [X] Composition and settlement (APR-AREQ9): refusal under =denied= (=403=
+- [X] Composition and settlement (APR-REQ9): refusal under =denied= (=403=
   =capability-denied=); a step under =unattended= within its entry's limits is
   settled by the policy with =decision.kind = policy= and the entry recorded,
   its use counted on the entry, announced and held for its cancel window, and
   re-resolved when the window ends; a session =deny= spec makes an unattended
   capability =approval= for that session; payments still need the vault and
-  APR-AREQ6.
-- [X] Authority and audit (APR-AREQ10): =org.change= and the person UI
-  credential for every change; the APR-AREQ6 confirmation for a change that
+  APR-REQ6.
+- [X] Authority and audit (APR-REQ10): =org.change= and the person UI
+  credential for every change; the APR-REQ6 confirmation for a change that
   makes a =spend= or =binding= capability =unattended=; =policy_changed= audit
   entries with revisions, entries old and new and the effective changes;
   tightening applies to held steps, loosening does not settle pending ones; the
@@ -3237,7 +3237,7 @@ the deliverables.
 - [X] WebUI Settings → Capability policy (preset picker, table with the
   workspace defaults shown in it and
   =Session= and =Trigger= columns and sources, entry editing, review of every
-  effective change before the save, the APR-AREQ6 confirmation, audit trail);
+  effective change before the save, the APR-REQ6 confirmation, audit trail);
   request cards show "Settled by policy" or "Settled by grant" with the cancel
   countdown and Cancel.
 - [X] =openapi.json= updated for the new and changed routes, under the
@@ -3303,17 +3303,17 @@ the deliverables.
   status: passing 2026-11-24
   falsifying_mutation: Running a settled step at the end of its window without resolving the effect again makes this test fail.
 - test_name: only_a_person_loosens_and_spend_needs_the_os_confirmation
-  description: An agent credential cannot change a policy; a person without org.change cannot; a person with the UI credential can make message_new unattended, but making pay or sign unattended (by the capability, class:spend, bundle:spend.approve or *) needs the APR-AREQ6 confirmation and is refused where APR-AREQ6 is not met; a looser value in a workspace file is ignored with a warning; each accepted change appends a policy_changed entry with both revisions and the effective changes.
+  description: An agent credential cannot change a policy; a person without org.change cannot; a person with the UI credential can make message_new unattended, but making pay or sign unattended (by the capability, class:spend, bundle:spend.approve or *) needs the APR-REQ6 confirmation and is refused where APR-REQ6 is not met; a looser value in a workspace file is ignored with a warning; each accepted change appends a policy_changed entry with both revisions and the effective changes.
   file: crates/ah-rest-server/tests/approval_requests.rs
   status: passing 2026-11-24
-  falsifying_mutation: Checking the APR-AREQ6 confirmation only for an exact pay entry, not for a shorthand that resolves to it, makes this test fail.
+  falsifying_mutation: Checking the APR-REQ6 confirmation only for an exact pay entry, not for a shorthand that resolves to it, makes this test fail.
   note: making an outward capability (message_new) unattended needs only the UI credential (operator, 2026-11-24: only spend and binding need the confirmation).
 - test_name: Capability policy settings page
-  description: The WebUI page picks a preset, edits an entry, lists every capability whose effect would change before the save, asks for the APR-AREQ6 confirmation when a spend capability becomes unattended, and shows the audit trail; request cards show Settled by policy with the revision and key and a Cancel action in the window.
+  description: The WebUI page picks a preset, edits an entry, lists every capability whose effect would change before the save, asks for the APR-REQ6 confirmation when a spend capability becomes unattended, and shows the audit trail; request cards show Settled by policy with the revision and key and a Cancel action in the window.
   file: webui/app/src/routes/settings/__tests__/CapabilityPolicy.test.tsx
   status: passing 2026-11-24
 - test_name: approved_counterparty_is_one_a_person_approved
-  description: A message to an address a person approved a message to, or that a grant's or a policy entry's counterparties name, is message_approved; one the policy or a grant settled on its own stays message_new, and so does one an entry naming another address does not list (manager, 2026-11-24, from EML-AREQ2).
+  description: A message to an address a person approved a message to, or that a grant's or a policy entry's counterparties name, is message_approved; one the policy or a grant settled on its own stays message_new, and so does one an entry naming another address does not list (manager, 2026-11-24, from EML-REQ2).
   file: crates/ah-rest-server/tests/approval_requests.rs
   status: passing 2026-11-24
   falsifying_mutation: Counting a message any settlement approved, not only a person's, makes this test fail.
@@ -3346,18 +3346,18 @@ the deliverables.
   layer into the org configuration.
 - Two routes the requirement implies and does not list: =POST
   /api/v1/capability-policy/{scope}/preview= (the WebUI's review step: the
-  server lists every effective change and whether saving needs the APR-AREQ6
+  server lists every effective change and whether saving needs the APR-REQ6
   confirmation; the page never resolves an effect itself) and =GET|POST
   /api/v1/capability-policy/{scope}/pending-settlements= (the "settle the N
   pending requests" action; =POST= approves only the requests the caller
   selects, each through the ordinary decision route as the admin's own
   approval, with its per-request confirmation). Both refuse an agent
-  credential; added to APR-AREQ11's Surfaces (manager, 2026-11-24).
+  credential; added to APR-REQ11's Surfaces (manager, 2026-11-24).
 - A message step is =message_approved= when its counterparty is approved:
   a person approved a message to it, or a grant's or a policy entry's
   =counterparties= names it; =message_new= otherwise. A settlement by the
   policy or a grant alone approves nothing (manager, 2026-11-24, from
-  EML-AREQ2; written into APR-AREQ7).
+  EML-REQ2; written into APR-REQ7).
 - The limit fields of the step capabilities: =solve_captcha= sites;
   =message_approved= counterparties and templates; =message_new= templates;
   =accept_offer=, =accept_transfer_token= and =pay= amount, counterparties and
@@ -3373,7 +3373,7 @@ the deliverables.
   cap layer, so it can only tighten; a looser entry is ignored and listed in
   the session's effective policy =warnings=.
 - A policy-settled payment is filled from the vault like a grant-covered one
-  (=approval_surfaces.rs=), and only where APR-AREQ6 is met.
+  (=approval_surfaces.rs=), and only where APR-REQ6 is met.
 - The captcha solve path asks the policy before any grant: =denied= hands the
   captcha to the person with the reason; =unattended= with no cancel window
   within the entry's sites is settled by the policy and recorded on the entry.
@@ -3382,7 +3382,7 @@ the deliverables.
 - =openapi.json=: the published document holds the contract's schemas only;
   the new types are added to it. The server capability
   =capability-policy.effects= is named in the =capability-grants= tag;
-  =GET /api/v1/version= has no capability list yet (HCC-AREQ2 is not met), so
+  =GET /api/v1/version= has no capability list yet (HCC-REQ2 is not met), so
   nothing announces it there.
 - =hosted_assertion_refuses_each_failed_relying_party_check=
   (=approval_person_passkey.rs=) fails intermittently with "database is
@@ -3402,7 +3402,7 @@ the deliverables.
 :complexity: medium
 :END:
 
-Serves BRW-AREQ3 through specs/Browser-Automation/Browser-Command.md
+Serves BRW-REQ3 through specs/Browser-Automation/Browser-Command.md
 § "Solving a captcha" step 5 and specs/Configuration.md § =[captcha-solver]=.
 Operator decision of 2026-11-30: an organization and a user can each set a
 monthly cap, both enforced on the server in one transactional ledger, so a
@@ -3549,7 +3549,7 @@ a cost above the reservation without any further effect.
 :complexity: medium
 :END:
 
-Serves BRW-AREQ3 through specs/Browser-Automation/Browser-Command.md
+Serves BRW-REQ3 through specs/Browser-Automation/Browser-Command.md
 § "Solving a captcha" step 5, "Where the organization's ledger is". Manager
 decision of 2026-12-13: AQ12's ledger in a server's database stays the
 mechanism of the server that holds it, but daemons on separate machines,

@@ -9,8 +9,8 @@ last_updated: 2026-11-25
 > configuration defaults stay ("Keep the guesses"); the gaze reading estimate
 > is approved (Eye-Tracking.md, "Approve the amendment"). Nothing here is
 > implemented. Serves
-> [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)
-> and [FBAL-AREQ14](Fleet-Balance.md#fbal-areq14-the-capacity-metrics-are-ready-for-prometheus-and-grafana).
+> [FBAL-REQ12](Fleet-Balance.md#fbal-req12-operator-capacity-is-the-fourth-capacity)
+> and [FBAL-REQ14](Fleet-Balance.md#fbal-req14-the-capacity-metrics-are-ready-for-prometheus-and-grafana).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. How the measures enter
 > the balance: [Balance-Model.md → Operator supply](Balance-Model.md#operator-supply-o).
 > The metrics: [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics).
@@ -35,7 +35,7 @@ the operator's own data: collected only on their own machine by default, and
 shared beyond it only by their own choice ([§ Privacy](#privacy-and-consent)).
 
 The operator, 2026-11-24 (in full in
-[FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)):
+[FBAL-REQ12](Fleet-Balance.md#fbal-req12-operator-capacity-is-the-fourth-capacity)):
 
 <!-- cspell:disable -->
 
@@ -80,7 +80,7 @@ session whose [activity state](../Session-Activity-States.md#states) is
 `waiting_on_operator` (an open question, permission prompt, menu or login
 request, or a finished turn with no self-resuming work), a spec or plan
 awaiting approval, an approval request
-([Interactive-Login-Requests.md](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)),
+([Interactive-Login-Requests.md](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)),
 and a provisional issue awaiting a decision. These are the kinds the inbox
 and the balance already count as
 [waiting on the operator](Balance-Model.md#backlog-supply-b); as a metric
@@ -118,7 +118,7 @@ latency.
   wait no longer pays for itself, because its prompt cache has gone cold
   ([Inbox-Prioritization.md → Cache Warmth](../Inbox-Prioritization.md#cache-warmth)).
   The same measure drives the Manager's self-adjusting autonomy
-  ([FM-AREQ30](../Manager-Agent.md#fm-areq30-self-adjusting-manager-autonomy-driven-by-operator-response-time-and-concurrent-session-count)),
+  ([FM-REQ30](../Manager-Agent.md#fm-req30-self-adjusting-manager-autonomy-driven-by-operator-response-time-and-concurrent-session-count)),
   which reads the latencies defined here and does not keep its own.
 
 This is the "input wait" of

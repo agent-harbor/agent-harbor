@@ -45,7 +45,7 @@ stop concurrent reviewers duplicating each other's work.
 
 | Page                                                                 | Governs                                                                                        |
 | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| [Requirements](Review-Bench/Requirements.md)                         | The authoritative requirements RVB-AREQ1–10, 14, 15 and 17–20                                  |
+| [Requirements](Review-Bench/Requirements.md)                         | The requirements RVB-REQ1–10, 14, 15 and 17–20                                                 |
 | [Current state](Review-Bench/Current-State.md)                       | What exists in the tree today, verified at a named commit                                      |
 | [Data sources](Review-Bench/Data-Sources.md)                         | Production reviews as the only source, rotation, the fleet transition                          |
 | [Contestants](Review-Bench/Contestants.md)                           | Contestant identity, and several models in one production run                                  |
@@ -60,8 +60,8 @@ stop concurrent reviewers duplicating each other's work.
 | [Methodology write-up](Review-Bench/Methodology-Write-Up.md)         | The versioned document every board links to                                                    |
 | [Literature](Review-Bench/Literature.md)                             | How the published work on LLM judges shaped the design, its limits, and the references         |
 | [Security and privacy](Review-Bench/Security-and-Privacy.md)         | Isolation, eligibility and content rules                                                       |
-| [Review plans](Code-Review-Agents/Review-Plans.md)                   | Staged, conditional review configurations (RVB-AREQ16)                                         |
-| [Reviewer coordination](Code-Review-Agents/Reviewer-Coordination.md) | The transparent and hidden coordination models and their measurement (RVB-AREQ11–13)           |
+| [Review plans](Code-Review-Agents/Review-Plans.md)                   | Staged, conditional review configurations (RVB-REQ16)                                          |
+| [Reviewer coordination](Code-Review-Agents/Reviewer-Coordination.md) | The transparent and hidden coordination models and their measurement (RVB-REQ11–13)            |
 | [CLI: `ah review bench`](CLI/review-bench.md)                        | The commands and the flags this work adds to `ah review`                                       |
 
 ## Terminology
@@ -122,13 +122,13 @@ Each entry records the answer and the pages it changed.
    checks on the supervisor (item 11), which item 13 limits to checks that
    spend no tokens. Operator corrections are optional gold labels, never a
    gate. The process is fully autonomous
-   ([RVB-AREQ3](Review-Bench/Requirements.md#rvb-areq3-the-supervisors-decisions-are-checked-for-bias-automatically),
+   ([RVB-REQ3](Review-Bench/Requirements.md#rvb-req3-the-supervisors-decisions-are-checked-for-bias-automatically),
    [Supervisor checks](Review-Bench/Supervisor-Checks.md)).
 4. **Corpus.** **RESOLVED.** Production reviews from the operator's own
    product work are the data source. The spec records the criticism that
    results lack a formal benchmark, and the operator's reasons. The small
    optional corpus this item first kept was later rejected by item 13
-   ([RVB-AREQ6](Review-Bench/Requirements.md#rvb-areq6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
+   ([RVB-REQ6](Review-Bench/Requirements.md#rvb-req6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
    [Data sources](Review-Bench/Data-Sources.md)).
 5. **Demand.** **RESOLVED.** Demand forecasting is a separate subsystem,
    developed independently, and is removed from this spec. The contract
@@ -137,7 +137,7 @@ Each entry records the answer and the pages it changed.
 6. **Production judgments.** **RESOLVED.** Production reviews start recording
    judgments soon after the fleet moves to Agent Harbor, when launching
    agents through `ah <agent>` becomes the fleet's default. The spec plans for that transition
-   ([RVB-AREQ18](Review-Bench/Requirements.md#rvb-areq18-production-reviews-record-judgments-from-the-fleets-move-to-agent-harbor),
+   ([RVB-REQ18](Review-Bench/Requirements.md#rvb-req18-production-reviews-record-judgments-from-the-fleets-move-to-agent-harbor),
    [Data sources § The fleet transition](Review-Bench/Data-Sources.md#the-fleet-transition)).
 7. **Spec structure.** **RESOLVED.** Reviewer coordination has its own spec,
    and the single 1,562-line spec is split into the focused, interlinked pages
@@ -165,7 +165,7 @@ Each entry records the answer and the pages it changed.
     item 13 later rejected them for their tokens. A
     finding the supervisor never decides on is undecided: excluded from
     scoring, never imputed, with the exclusion itself checked
-    ([RVB-AREQ2](Review-Bench/Requirements.md#rvb-areq2-every-finding-is-adjudicated-by-the-review-supervisor-yielding-per-model-counts),
+    ([RVB-REQ2](Review-Bench/Requirements.md#rvb-req2-every-finding-is-adjudicated-by-the-review-supervisor-yielding-per-model-counts),
     [Adjudication § Undecided findings](Review-Bench/Adjudication.md#undecided-findings),
     [Supervisor checks](Review-Bench/Supervisor-Checks.md)).
 
@@ -182,7 +182,7 @@ Each entry records the answer and the pages it changed.
     the grades as a separate axis. Whether a supervisor favours its own
     family's code patterns is measured first, by randomizing the supervisor's
     model, and a correction is adopted only if the effect is found
-    ([RVB-AREQ20](Review-Bench/Requirements.md#rvb-areq20-competing-work-in-the-same-match-is-compared-rating-models-on-quality),
+    ([RVB-REQ20](Review-Bench/Requirements.md#rvb-req20-competing-work-in-the-same-match-is-compared-rating-models-on-quality),
     [Match ratings](Review-Bench/Match-Ratings.md),
     [Scoring § Recall](Review-Bench/Scoring.md#recall),
     [Supervisor checks § 3](Review-Bench/Supervisor-Checks.md#3-the-supervisors-family-effect-measured-by-randomization)).
@@ -199,19 +199,19 @@ Each entry records the answer and the pages it changed.
     calibration-corrected precision, ground-truth recall and the global
     board's canonical ranking they supported. Several models review one
     subject only in production runs the operator configures that way for the
-    review's own sake, which is how RVB-AREQ1 is now met, a reading the
+    review's own sake, which is how RVB-REQ1 is now met, a reading the
     operator approved on 2026-10-25
     ([Rejected for now](Review-Bench/Rejected-For-Now.md),
-    [RVB-AREQ1](Review-Bench/Requirements.md#rvb-areq1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly),
+    [RVB-REQ1](Review-Bench/Requirements.md#rvb-req1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly),
     [Supervisor checks](Review-Bench/Supervisor-Checks.md)).
 
 Six requirements are labelled as non-negotiable constraints from the
-operator: RVB-AREQ1 (built on `ah review`, with no second review engine),
-RVB-AREQ2 (the supervisor as judge, and its definitions of valid and invalid),
-RVB-AREQ11 (the fix-first loop in isolated writable workspaces), RVB-AREQ13
-(exactly the two coordination models), RVB-AREQ15 (attested TEE instances as
-the global board's only source) and RVB-AREQ16 (no second configuration
-system). The operator stated RVB-AREQ2's explicitly, in item 11. The planning
+operator: RVB-REQ1 (built on `ah review`, with no second review engine),
+RVB-REQ2 (the supervisor as judge, and its definitions of valid and invalid),
+RVB-REQ11 (the fix-first loop in isolated writable workspaces), RVB-REQ13
+(exactly the two coordination models), RVB-REQ15 (attested TEE instances as
+the global board's only source) and RVB-REQ16 (no second configuration
+system). The operator stated RVB-REQ2's explicitly, in item 11. The planning
 agent applied the other labels from the operator's brief, and they await the
 developer's confirmation in final approval.
 

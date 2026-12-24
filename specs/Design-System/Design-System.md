@@ -112,7 +112,7 @@ close to each other, but not aligned".
    chevron in `--text-secondary` (a theme token, ≥ 4.5:1 on every surface),
    never a fixed colour.
 7. **No left-edge accent bars.** The operator (2026-11-24): "I don't quite
-   like the braket-like left border highlight on the Areqs cards in the
+   like the braket-like left border highlight on the Requirements cards in the
    right sidebar. This is very commonly used design techniques by agents
    which is turning into a cliche. Can we avoid it?" (earlier the feature
    catalog's left-edge brackets were removed too,
@@ -161,7 +161,7 @@ else (its fill contrast) identifies it.
 | `--border-active`      | `border-bdr-active`      | Focus ring colour (its width is `--focus-ring-width`, [Focus States](#focus-states))   | ≥ 3:1                     |
 
 The shared card surface (`SESSION_CARD_SURFACE`, `border-bdr
-bg-surface-elevated`) is the one card look: session, AREQ, approval,
+bg-surface-elevated`) is the one card look: session, requirement, approval,
 settings, portal and admin cards all use it. `webui/app/src/__tests__/theme-contrast.test.ts`
 holds every theme to the bands above.
 
@@ -214,7 +214,7 @@ palette classes.
 
 - **Micro**: `text-[9px]` — timestamps (and the dashboard's footer shortcuts)
 - **Card Text**: `text-[11px] font-mono` — session card content
-- **Small UI**: `text-xs` (12px) — labels, badges, secondary info, and every status-bar shortcut hint of the home, Manager conversation and task-details pages ([TDP-AREQ21](../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+- **Small UI**: `text-xs` (12px) — labels, badges, secondary info, and every status-bar shortcut hint of the home, Manager conversation and task-details pages ([TDP-REQ21](../WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 - **Body**: `text-sm` (14px) — default body text, form inputs
 - **Subheading**: `text-lg` (18px) — section titles
 - **Heading**: `text-xl` / `text-2xl` — page titles
@@ -307,10 +307,10 @@ Activity composer, and the launcher window
 The keyboard focus ring is one token, the operator's decision of 2026-11-30
 (call-surfaces q5):
 
-| Token                | Value | Where                                                                                              |
-| -------------------- | ----- | -------------------------------------------------------------------------------------------------- |
-| `--focus-ring-width` | 3 px  | the whole WebUI (`:root`, `webui/app/src/app.css`)                                                 |
-| `--focus-ring-width` | 6 px  | large-screen mode (WCALL-AREQ10): under `[data-display="large"]` (`?display=large` or the setting) |
+| Token                | Value | Where                                                                                             |
+| -------------------- | ----- | ------------------------------------------------------------------------------------------------- |
+| `--focus-ring-width` | 3 px  | the whole WebUI (`:root`, `webui/app/src/app.css`)                                                |
+| `--focus-ring-width` | 6 px  | large-screen mode (WCALL-REQ10): under `[data-display="large"]` (`?display=large` or the setting) |
 
 Its colour is `--border-active` (≥ 3:1 on its surface, unchanged). It shows on
 `:focus-visible` only, so a mouse click on a button shows none (a text field
@@ -350,7 +350,7 @@ rule, point 5). Tailwind spacing tokens (`@theme` in `webui/app/src/app.css`):
 | Token         | Value | Utility examples                  | Used by                                                                                                                        |
 | ------------- | ----- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `inset-panel` | 8 px  | `p-inset-panel`, `px-inset-panel` | Both sidebars: the top row, the filter box, the tab bar, the lists and card grids; the workspace index's toolbar and card grid |
-| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (AREQ, approval, milestone, test cards) and the inner blocks they hold                                           |
+| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (requirement, approval, milestone, test cards) and the inner blocks they hold                                    |
 | `gutter-page` | 24 px | `px-gutter-page`                  | Full-page routes (settings, arena, leaderboard, portal): heading, tab bar and content                                          |
 | `gutter-grid` | 8 px  | `gap-gutter-grid`                 | Every card or chip grid, rows and columns alike; a chip grid uses the card grid's columns                                      |
 
@@ -449,7 +449,7 @@ speed I guess".
   ([Fleet-Summary.md → The dialog](../Fleet-Balance/Fleet-Summary.md#the-dialog));
   the tray popup does the same in its window
   ([Fleet-Popup.md → Window](../Fleet-Balance/Fleet-Popup.md#window)).
-- Idle pages still stop their loops after three cycles (PLB-AREQ9), and the
+- Idle pages still stop their loops after three cycles (PLB-REQ9), and the
   Terminal view stops them at once.
 - **Other surfaces.** The Desktop App's onboarding wizard and Health page are
   drawn on the WebUI's tokens and follow `ui.motion` and `ui.motionSpeed` the
@@ -473,7 +473,7 @@ speed I guess".
 
 ## Touch targets and safe areas
 
-For phones ([WebUI-PRD.md WUI-PHONE-AREQ1](../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)):
+For phones ([WebUI-PRD.md WUI-PHONE-REQ1](../WebUI-PRD.md#wui-phone-req1-the-shell-on-a-phone)):
 
 | Token                 | Value                                | Used by                                                                                               |
 | --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------- |

@@ -214,7 +214,7 @@
 
 *** Verification
     - test_name: shows three rows under "Questions 1–3 of 12"; ‹ › page by whole pages (was test_feedback_badge_tailwind_classes)
-      description: Superseded 2026-11-24: the header FeedbackBadge was removed; pending questions are rows at the top of the centre column (TDP-AREQ22), tested here.
+      description: Superseded 2026-11-24: the header FeedbackBadge was removed; pending questions are rows at the top of the centre column (TDP-REQ22), tested here.
       status: passing
       file: webui/app/src/pages/__tests__/task-details-questions.test.tsx
 

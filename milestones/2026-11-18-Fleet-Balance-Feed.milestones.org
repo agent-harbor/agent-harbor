@@ -208,7 +208,7 @@
      count the account as =unknown=; a presumed reset counts as 0% used; a fresh window with no
      reset time limits the whole horizon. agent-upgrades decided these on 2026-12-06, and
      Balance-Model.md records them.
-   - Both routes are =account-limits= data endpoints (SDS-AREQ5): an uncredentialed caller of a
+   - Both routes are =account-limits= data endpoints (SDS-REQ5): an uncredentialed caller of a
      single-user daemon gets 401, and the desktop app sends its GUI token to them.
    - Ready work comes from the workspace index; with no hosted checkout the backlog is
      =unknown=. The fleet popup and the WebUI fleet summary read a null backlog as "not known".

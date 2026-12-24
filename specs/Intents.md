@@ -9,7 +9,7 @@ last_updated: 2026-11-25
 > **Status:** ☑ Approved by the operator on 2026-11-25, from the draft of
 > 2026-11-24 that followed the operator's decisions of 2026-11-23. The
 > requirements below are authoritative
-> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 > Nothing here is implemented yet; the plan's M9c implements it. The choices
 > the operator made on review are in [Decisions](#decisions).
 
@@ -50,15 +50,15 @@ approved at install like its other capabilities.
 - **A status row widget's `command` action.** It stays as
   [Session-Viewer-Status-Bar.md § Contributed widgets](Session-Viewer-Status-Bar.md#contributed-widgets)
   specifies it and waits for Input Commands. The `intent` action
-  ([INT-AREQ7](#int-areq7)) is a separate action kind.
+  ([INT-REQ7](#int-req7)) is a separate action kind.
 
-## Authoritative requirements
+## Requirements
 
 All approved by the operator on 2026-11-25.
 
-<a id="int-areq1"></a>
+<a id="int-req1"></a>
 
-### INT-AREQ1: Every intent carries its origin, and the layer decides by origin
+### INT-REQ1: Every intent carries its origin, and the layer decides by origin
 
 ☑ Approved 2026-11-25. An intent's origin is one of: an **Agent Harbor surface**; an
 **Extension**, with its identity (the Extension's name, its publisher's
@@ -70,19 +70,19 @@ _Observed_: the same `agent-harbor://account/switch?...` link switches the
 account at once from a granted Extension, asks first from a browser, and is
 refused from an Extension without the grant.
 
-<a id="int-areq2"></a>
+<a id="int-req2"></a>
 
-### INT-AREQ2: Agent Harbor's own surfaces run every intent
+### INT-REQ2: Agent Harbor's own surfaces run every intent
 
 ☑ Approved 2026-11-25. An intent from an Agent Harbor surface runs. Where the surface
 already asks before an action, it keeps asking: Switch Account still shows its
-confirmation (SVSB-AREQ7). _Why_: Agent Harbor's own UI acts for the user who
+confirmation (SVSB-REQ7). _Why_: Agent Harbor's own UI acts for the user who
 operates it. _Observed_: a click on a session's popup link in the dashboard
 opens the popup with no extra prompt.
 
-<a id="int-areq3"></a>
+<a id="int-req3"></a>
 
-### INT-AREQ3: An Extension runs the forms it holds a grant for, and only those
+### INT-REQ3: An Extension runs the forms it holds a grant for, and only those
 
 ☑ Approved 2026-11-25. An intent from an Extension runs with no confirmation when the
 Extension holds a grant for that form, for the scope the intent needs. With
@@ -93,9 +93,9 @@ and the install-time approval is where the user decides. _Observed_: an
 Extension granted `intent.session.open-popup` opens a session's cost popup
 from its widget with one click; one without the grant opens nothing.
 
-<a id="int-areq4"></a>
+<a id="int-req4"></a>
 
-### INT-AREQ4: From the OS URL handler, only today's open-a-page forms run unconfirmed
+### INT-REQ4: From the OS URL handler, only today's open-a-page forms run unconfirmed
 
 ☑ Approved 2026-11-25. From the OS URL handler, the forms that only open a page and that
 the handler accepts today ([Open a page](#open-a-page)) run as they do today.
@@ -115,9 +115,9 @@ until the user confirms it there. A link to
 default configuration, and asks first with
 `intents.from-links.session-popup = "ask"`.
 
-<a id="int-areq5"></a>
+<a id="int-req5"></a>
 
-### INT-AREQ5: Intent forms are Extension capabilities
+### INT-REQ5: Intent forms are Extension capabilities
 
 ☑ Approved 2026-11-25. Each intent form an Extension may send is a capability in the
 Extension capability model
@@ -132,9 +132,9 @@ pending under `only-manual-update` and under
 `auto-update-only-with-the-same-capabilities` until a user approves the new
 capability.
 
-<a id="int-areq6"></a>
+<a id="int-req6"></a>
 
-### INT-AREQ6: An intent can prepare an input command
+### INT-REQ6: An intent can prepare an input command
 
 ☑ Approved 2026-11-25. One intent form opens an input box (the launcher or the command
 palette) with an input command and its argument already typed, for example
@@ -144,13 +144,13 @@ running it for them. _Observed_: the form with `text=/search migration retry`
 opens the launcher showing that text and its first results; Escape closes it
 and nothing happened.
 
-<a id="int-areq7"></a>
+<a id="int-req7"></a>
 
-### INT-AREQ7: A status row widget's click can run an intent
+### INT-REQ7: A status row widget's click can run an intent
 
 ☑ Approved 2026-11-25. A contributed status row widget may declare the action
 `{ "kind": "intent", "url": "agent-harbor://..." }`. A click on it sends the
-intent with the widget's Extension as the origin, so INT-AREQ3 decides it.
+intent with the widget's Extension as the origin, so INT-REQ3 decides it.
 _Why_: the operator wants widget actions beyond a panel, a link and an input
 command, on one general mechanism. _Observed_: a widget whose action is
 `agent-harbor://session/<id>/popup/cost` opens the cost popup when its
@@ -202,7 +202,7 @@ in the relay notice's place for 10 seconds, and opens nothing.
   With no surface to show it in (no viewer, no app), `ah open` asks on its own
   terminal under the same rules, and `ah-url-handler`, which has none, refuses
   with a notification (operator 2026-12-04,
-  [Handling-AH-URL-Scheme.md AUL-AREQ5](Handling-AH-URL-Scheme.md#aul-areq5-a-confirmation-with-no-surface-to-show-it-in-asks-on-ah-opens-terminal-or-refuses)).
+  [Handling-AH-URL-Scheme.md AUL-REQ5](Handling-AH-URL-Scheme.md#aul-req5-a-confirmation-with-no-surface-to-show-it-in-asks-on-ah-opens-terminal-or-refuses)).
 - **Refusing.** A refused intent runs nothing. The sender is told why when it
   can be told (an Extension gets a result code), and the refusal is logged
   with the origin, the form and the reason. A user-visible refusal from `os`
@@ -318,7 +318,7 @@ session id as Handling-AH-URL-Scheme.md validates it.
 - **URLs.** The forms the URL handler accepts today that only show something:
   `agent-harbor://task/<id>`, `task/<id>?feedback=<feedback_id>`,
   `account-limits`, `shared/<session_id>?st=<token>[&host=<origin>]`, and
-  `portal/<page>` once AUL-AREQ1 is approved.
+  `portal/<page>` once AUL-REQ1 is approved.
 - **Does.** What Handling-AH-URL-Scheme.md says each does.
 - **Capability.** `intent.open-page`, scope `targets`: a subset of `task`,
   `account-limits`, `shared`, `portal`.
@@ -375,7 +375,7 @@ must ask first.
   ([Session-Viewer-Status-Bar.md § Popups](Session-Viewer-Status-Bar.md#popups))
   in the session viewer that shows the session; with none, opens the session's
   task page in the app with the matching panel of the WebUI parity design
-  (WPAR-AREQ1 to WPAR-AREQ4). The task page's `?panel=` parameter names
+  (WPAR-REQ1 to WPAR-REQ4). The task page's `?panel=` parameter names
   `cost`, `context` or `account`. The WebUI has no `version` popup, so a
   `version` link with no live viewer opens the task page with no popup: that
   is this link's defined fallback, and no popup is added for it.
@@ -387,17 +387,17 @@ switch-account <id> [--to <account>]` for Switch Account): the viewer most
   it is installed, else in the browser on a running WebUI, else nowhere, with a
   notification naming `ah tui` and `ah webui`; no WebUI is started for a link
   (operator 2026-12-04,
-  [Handling-AH-URL-Scheme.md AUL-AREQ4](Handling-AH-URL-Scheme.md#aul-areq4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one)). The live
+  [Handling-AH-URL-Scheme.md AUL-REQ4](Handling-AH-URL-Scheme.md#aul-req4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one)). The live
   viewers are `ah session view` (which registers, and shows the popup or the
   Switch Account confirmation with the account preselected; a viewer in a
   sandbox registers only when its sandbox profile allows it,
-  [Sandbox-Profiles.md SBP-AREQ7](Sandbox-Profiles.md#sbp-areq7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile)). The replay
+  [Sandbox-Profiles.md SBP-REQ7](Sandbox-Profiles.md#sbp-req7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile)). The replay
   viewer is to register under the recording's session id; until it does, a
   popup for a replayed session falls back to the task page. `ah session attach`
   does not register: it is a terminal passthrough with no popup, so an intent
   for it always falls back to the task page. A `version` intent goes to a
   viewer like the other popups: the TUI viewers have the version popup
-  (SVSB-AREQ12). Only the WebUI has none, so a `version` link with no live
+  (SVSB-REQ12). Only the WebUI has none, so a `version` link with no live
   viewer opens the task page with no popup, as above.
 - **Native confirmation.** In the desktop app, the confirmation from `os` is a
   native dialog whose Cancel is the default. The dialog cannot disable its
@@ -412,7 +412,7 @@ switch-account <id> [--to <account>]` for Switch Account): the viewer most
 - **From `os`.** Runs with no confirmation by default, as the operator
   decided on 2026-11-25 ([D3](#decisions)): the popup only shows the
   session's data. The configuration key below turns the confirmation on.
-  This is INT-AREQ4's one named exception.
+  This is INT-REQ4's one named exception.
 - **Its configuration key.** `intents.from-links.session-popup`, a string,
   `"open"` (the default) or `"ask"`:
 
@@ -451,7 +451,7 @@ switch-account <id> [--to <account>]` for Switch Account): the viewer most
 - **Capability.** `intent.account.switch`, scope `sessions`: `viewed` or
   `any`.
 - **From `surface`.** Opens Switch Account's confirmation with `to`
-  preselected (SVSB-AREQ7); the switch runs when the user confirms.
+  preselected (SVSB-REQ7); the switch runs when the user confirms.
 - **From `extension` with the grant.** Switches at once, no confirmation.
 - **From `os`.** Opens the same Switch Account confirmation in Agent Harbor's
   UI, naming the link as its origin.
@@ -462,7 +462,7 @@ switch-account <id> [--to <account>]` for Switch Account): the viewer most
   `<text>` percent-encoded UTF-8 of at most 512 bytes after decoding, starting
   with `/` and an input command's id, with no control characters.
 - **Does.** Opens that surface's input box showing `<text>`
-  ([INT-AREQ6](#int-areq6)). `palette` is the command palette of the session
+  ([INT-REQ6](#int-req6)). `palette` is the command palette of the session
   viewer that has focus, else of the dashboard.
 - **Capability.** `intent.input-command.prepare`, scope `commands`: the command
   ids the Extension may prepare.
@@ -484,13 +484,13 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   [first intent forms](#the-first-intent-forms) and is at most 2048 bytes;
   otherwise the widget has no action, as for a link of another scheme.
 - A click sends the intent to the layer with the widget's Extension as the
-  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides. The
+  origin ([INT-REQ7](#int-req7)); the layer, not the viewer, decides. The
   viewer posts `{ contributionId, viewer, url }` to
   `POST /api/v1/plugin/intent`, authorized and tenant-stamped as its
   `contribution/open` is; the core decides it as it decides the plugin's own
   `intent/run`, with the plugin of `contributionId` as the origin and the
   viewer named, and answers with the `intent/result` params. A `not-granted`
-  answer shows the notice of INT-AREQ7 in the relay notice's place for 10
+  answer shows the notice of INT-REQ7 in the relay notice's place for 10
   seconds; any other refusal is logged.
 - On the wire it is `slot/upsert`'s `action` with a new `kind` and `url`, an
   additive minor of the Plugin Protocol when it is implemented.
@@ -564,7 +564,7 @@ is open.
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | D1  | Which origin does `ah open <url>` have?                                                                                                           | `os`: an agent or a script can run it as easily as the user.                                                                                                                                                                                         |
 | D2  | Should a confirmation from `os` offer "allow this form from links for an hour"?                                                                   | No. `create?spec=` keeps the per-site trust rule it has.                                                                                                                                                                                             |
-| D3  | Opening a session popup from `os` only shows something. Run it unconfirmed like today's forms?                                                    | Yes, by default: a configuration key, `intents.from-links.session-popup`, turns a confirmation on ([Open a session popup](#open-a-session-popup)). It is INT-AREQ4's one named exception.                                                            |
+| D3  | Opening a session popup from `os` only shows something. Run it unconfirmed like today's forms?                                                    | Yes, by default: a configuration key, `intents.from-links.session-popup`, turns a confirmation on ([Open a session popup](#open-a-session-popup)). It is INT-REQ4's one named exception.                                                             |
 | D4  | `shared/<id>` with a `drive` grant joins a session to steer it, yet runs unconfirmed today. Ask for it?                                           | Yes, from `os`, in this layer: the joiner asks in Agent Harbor's UI, naming the session and the grant, before it joins to drive ([Joining a shared session to drive it](#joining-a-shared-session-to-drive-it)). `view` and `suggest` are unchanged. |
 | D5  | The plugin's request: a new `intent/run` and `intent/result` pair (an additive protocol minor), or `ctx.intents.run` only through a widget click? | The request pair, so a panel can run intents too; the widget action uses the same path.                                                                                                                                                              |
 | D6  | Place this in Handling-AH-URL-Scheme.md instead?                                                                                                  | A separate spec: intents also come from Extensions and surfaces, which the URL handler never sees.                                                                                                                                                   |

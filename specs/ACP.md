@@ -14,13 +14,13 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 ### Provider sessions as ACP agents
 
-Agent Harbor wraps each provider's cloud or web session as an ACP agent ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) CLD-AREQ20): `session/new` prepares a provider session, `session/prompt` sends a user message, the provider's events stream back as `session/update`, and a pending provider approval becomes `session/request_permission`. Every ACP client (Agent Harbor's sessions, TUI and WebUI, `ah acp client`, an access point's `--acp-agent-cmd`, editors, scripts) then drives a cloud session as it drives a local agent.
+Agent Harbor wraps each provider's cloud or web session as an ACP agent ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) CLD-REQ20): `session/new` prepares a provider session, `session/prompt` sends a user message, the provider's events stream back as `session/update`, and a pending provider approval becomes `session/request_permission`. Every ACP client (Agent Harbor's sessions, TUI and WebUI, `ah acp client`, an access point's `--acp-agent-cmd`, editors, scripts) then drives a cloud session as it drives a local agent.
 
 - **The adapters** are `ah acp agent claude-web` (Claude Code for web through the cloud-session API, [§ Design: cloud sessions as an ACP agent (CLD-M13)](3rd-Party-Agents/Claude-Code-Web.md#design-cloud-sessions-as-an-acp-agent-cld-m13)) and `ah acp agent chat --service <service>` (the WebUI chat providers of `ah ask`, [§ Design: WebUI chat providers as ACP agents (CLD-M14)](3rd-Party-Agents/Claude-Code-Web.md#design-webui-chat-providers-as-acp-agents-cld-m14)). Their stdout is JSON-RPC only and they log to files, as `ah acp client` does.
 - **Parameters** a client may pass are under `_meta["agent.harbor"]` ([ACP.extensions.md § Provider sessions](ACP.extensions.md#provider-sessions-_metaagentharborcloud)); state and usage-limit changes arrive as `session_info_update`s with `_meta["agent.harbor"]`.
-- **Credentials.** An adapter is Agent Harbor's own program, not a third-party agent: it starts no agent process and holds no login of its own. The provider account is chosen by the provider's own policy when the session is prepared (for Claude Code web, the account depletion policy and preflight gate of CLD-AREQ5 and CLD-AREQ10 at `session/new`), so [§ Credentials](#credentials)'s rule that selection precedes the work holds: nothing reaches the provider on an account that selection did not choose. An ACP client or access point that starts the adapter selects no account for it, as for any adapter that names no agent Agent Harbor knows.
+- **Credentials.** An adapter is Agent Harbor's own program, not a third-party agent: it starts no agent process and holds no login of its own. The provider account is chosen by the provider's own policy when the session is prepared (for Claude Code web, the account depletion policy and preflight gate of CLD-REQ5 and CLD-REQ10 at `session/new`), so [§ Credentials](#credentials)'s rule that selection precedes the work holds: nothing reaches the provider on an account that selection did not choose. An ACP client or access point that starts the adapter selects no account for it, as for any adapter that names no agent Agent Harbor knows.
 - **Lifetime.** An access point pools and retires an adapter as any other ([§ Adapter Process Lifetime](#adapter-process-lifetime)); the provider session outlives the adapter and is attached to again with `session/load` where the provider supports it.
-- **Live event capture & attach across all cloud and web providers:** [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-AREQ1..6`) specifies how cloud coding sessions and `ah ask` web-chat sessions support both `session/new` and `session/load` attach/replay while normalizing events into `events.ahr` and WebUI SSE.
+- **Live event capture & attach across all cloud and web providers:** [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-REQ1..6`) specifies how cloud coding sessions and `ah ask` web-chat sessions support both `session/new` and `session/load` attach/replay while normalizing events into `events.ahr` and WebUI SSE.
 
 > **Daemon lifecycle (spawn / idle shutdown / discovery)** is shared with the
 > rest of the CLI under [Auto-Daemonization](Auto-Daemonization.md). The ACP
@@ -577,7 +577,7 @@ Requirements:
   holds other runtime state) or `$AH_HOME` (which holds the agents' writable
   managed homes and which the sandbox refuses to carry), and the macOS
   sandbox admits that socket by its exact path
-  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10). Under an
+  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-REQ10). Under an
   `AH_HOME` too deep for that path to fit `sun_path`, the daemon serves the
   transition path alone, and that is the socket handed. Before
   2026-11-25 the socket was `$AH_HOME/task-manager.sock`, and a sandboxed
@@ -668,11 +668,11 @@ the v1 mapping is a thin adapter over it.
 | `session/prompt`                                   | An operator turn, routed by the [turn router](Manager-Agent.md#the-turn-router). The serving session's events stream back as the conversation's `session/update`, and the turn ends with `end_turn` when that session's reply ends. The client never chooses or sees the fork, except as lineage in `_meta`. |
 | `session/cancel`                                   | Cancels the serving session's current reply. The conversation stays open.                                                                                                                                                                                                                                    |
 | `session/request_permission`, `elicitation/create` | A serving session's request, sent with the conversation's `sessionId`. A distillation session's request carries its child id when the client advertised `subagents`, and otherwise the conversation's id.                                                                                                    |
-| `session/close`                                    | Settles the conversation (FM-AREQ46). It is refused, naming them, while a proposed AREQ or an open feedback request belongs to it.                                                                                                                                                                           |
+| `session/close`                                    | Settles the conversation (FM-REQ46). It is refused, naming them, while a proposed requirement or an open feedback request belongs to it.                                                                                                                                                                     |
 | `session/set_title`                                | Renames the conversation.                                                                                                                                                                                                                                                                                    |
-| Models                                             | `manager.model` is the only model offered, and `session/set_model` is refused. A conversation runs on the Manager's launch configuration and account (FM-AREQ51, FM-AREQ52).                                                                                                                                 |
+| Models                                             | `manager.model` is the only model offered, and `session/set_model` is refused. A conversation runs on the Manager's launch configuration and account (FM-REQ51, FM-REQ52).                                                                                                                                   |
 
-**Distillation.** For a client with `subagents`, the FM-AREQ28 distillation
+**Distillation.** For a client with `subagents`, the FM-REQ28 distillation
 session of each operator turn is a `subagent_update` child of the conversation.
 It offers `cancel` and nothing else. For any other client, its events are
 omitted from the conversation's updates.
@@ -680,7 +680,7 @@ omitted from the conversation's updates.
 **The main conversation.** The Manager's
 [main conversation](Manager-Agent.md#the-main-conversation) is listed first and
 is never closed. It is the client's "Manager" thread, the same one the external
-channels reach. When the Manager starts a conversation (FM-AREQ45), the main
+channels reach. When the Manager starts a conversation (FM-REQ45), the main
 conversation announces it in two ways:
 
 - to a client with `subagents`: as a `subagent_update` child, with `title`,

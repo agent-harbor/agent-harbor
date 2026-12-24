@@ -5,7 +5,7 @@ last_updated: 2026-11-15
 
 # The Spec Index Agent — which specs matter for a task
 
-> **Status:** ◐ Partially implemented. Under [`FM-AREQ22`](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal),
+> **Status:** ◐ Partially implemented. Under [`FM-REQ22`](Manager-Agent.md#fm-req22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal),
 > the Spec Index artifact is unified into the **[Workspace Index](#workspace-index)
 > (`.ah/workspace-index.md`)**, which Managers read directly in their
 > [cached prefix](Manager-Agent.md#the-managers-three-part-context-the-seed-and-the-zero-compaction-rolling-restart),

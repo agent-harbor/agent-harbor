@@ -18,7 +18,7 @@ Agent Harbor orchestrates autonomous multi-agent builds spanning dozens to hundr
 
 This specification defines Agent Harbor's **Combined Infinite-Canvas Multi-Session Replay Tool**, serving three primary use cases from a single shared data format and rendering engine:
 
-1. **Flagship Launch Video Production (GRIP Single-Prompt Autonomous Build):** Render deterministic, jitter-free **4K 60 fps** videos of real 40–250+ session autonomous fleet builds — opening at constellation altitude as dozens of terminals pop into existence, accelerating through parallel compilation surges at `100×–300×`, smoothly easing down to `1×` as the camera glides into a single terminal during an Anti-Halting deadlock recovery or F*/Pulse verification turning green, and pulling back out as milestones land.
+1. **Flagship Launch Video Production (GRIP Single-Prompt Autonomous Build):** Render deterministic, jitter-free **4K 60 fps** videos of real 40–250+ session autonomous fleet builds — opening at constellation altitude as dozens of terminals pop into existence, accelerating through parallel compilation surges at `100×–300×`, smoothly easing down to `1×` as the camera glides into a single terminal during an Anti-Halting deadlock recovery or F\*/Pulse verification turning green, and pulling back out as milestones land.
 2. **Live Interactive Show HN & Public Web Replay Embed:** Ship a zero-backend static web bundle playable directly from `docs.agent-harbor.com` or a Show HN launch page over plain static object storage / CDN (using HTTP `Range` or chunked static fetches). Any viewer can pause at any second, pan across 200+ real terminals, zoom into a single glyph, scrub across hours of autonomous execution in `< 16 ms`, copy real terminal output, and verify provenance down to the exact session ID, git commit SHA, and raw `.ahr` recording.
 3. **Post-Mortem & Fleet Observability Replay (WebUI + CLI):** Provide an interactive multi-session replay route inside Agent Harbor WebUI (`/replay/canvas`) and a standalone CLI (`ah replay canvas`) so operators and teams can inspect fleet failures, Anti-Halting interventions, Inbox bottlenecks, and cross-host concurrency patterns after a campaign finishes.
 
@@ -34,9 +34,9 @@ Instead, this tool **reuses** `ah-recorder`'s existing `AHRC`/`AHRE` block reade
 
 ---
 
-## 2. Authoritative Requirements
+## 2. Requirements
 
-### ICSR-AREQ1: Multi-session replay manifest and `.ahrc` bundle format
+### ICSR-REQ1: Multi-session replay manifest and `.ahrc` bundle format
 
 A multi-session replay is defined by a versioned `replay-manifest.json` (schema version `1`) and its referenced binary session frame chunks, packaged either as an unpacked static directory (for CDN / static web hosting) or as a single portable `.ahrc` ("Agent Harbor Replay Canvas") container file carrying magic `b"AHCR"` v1 (distinct from the per-block `AHRC` `0x43524841` magic inside individual `.ahr` recordings) with an appended range-addressable Table of Contents (TOC).
 
@@ -52,7 +52,7 @@ Every session entry in `replay-manifest.json` MUST record:
 
 _Observed by:_ unit and integration tests in `crates/ah-canvas-replay` verifying directory and `.ahrc` bundle round-trips, clock-skew normalization across multi-host fixtures, split `recording.ahr`+`events.ahr` vs combined `.ahr` ingestion, and `AHRE` unsealing.
 
-### ICSR-AREQ2: Pre-indexed headless VT cell-grid keyframes and deltas for `< 16 ms` O(1) scrubbing
+### ICSR-REQ2: Pre-indexed headless VT cell-grid keyframes and deltas for `< 16 ms` O(1) scrubbing
 
 A Rust indexer (`crates/ah-canvas-replay`, built on `ah-recorder`'s `AhrReader` and workspace `vt100` parser) MUST decode every session's `RecData` and `RecResize` stream once through a headless VT100/ANSI emulator to emit compact binary frame chunks (`AHCF` v1) containing:
 
@@ -64,7 +64,7 @@ Seeking to **any** global timestamp `t_replay_ms` across `200+` concurrent sessi
 
 _Observed by:_ unit tests proving bit-exact cell-grid equivalence between indexed seek at arbitrary timestamps and fresh `vt100::Parser` replay from byte 0, plus a 200-session random-scrub benchmark asserting p95 seek latency `< 16 ms`.
 
-### ICSR-AREQ3: Deterministic redaction, dead-air compression, and curation without falsifying bytes
+### ICSR-REQ3: Deterministic redaction, dead-air compression, and curation without falsifying bytes
 
 Before writing public or shareable replay bundles, the indexer MUST support a deterministic, reproducible curation pass controlled by a `curation.toml` / CLI flags:
 
@@ -74,7 +74,7 @@ Before writing public or shareable replay bundles, the indexer MUST support a de
 
 _Observed by:_ unit tests verifying identical SHA-256 bundle outputs across repeated runs on the same inputs + curation rules, zero secret leakage for all `ah-credentials` canary patterns, and preserved byte/timestamp fidelity when dead-air compression is toggled off.
 
-### ICSR-AREQ4: Infinite zoomable 2D canvas sustaining `60 fps` with `200+` simultaneous panes
+### ICSR-REQ4: Infinite zoomable 2D canvas sustaining `60 fps` with `200+` simultaneous panes
 
 The interactive canvas engine (`@agent-harbor/canvas-replay`) MUST provide a smooth 2D world-space pan and continuous zoom camera spanning `0.05×` (full fleet constellation altitude) to `4.0×` (single-terminal close-up inspection), with zoom-to-pointer anchoring, damped inertia, and viewport frustum culling backed by a spatial index.
 
@@ -82,7 +82,7 @@ With `200+` simultaneously active, streaming terminal panes visible in the viewp
 
 _Observed by:_ headless Chromium performance benchmark (`bench_canvas_200_panes_60fps`) measuring p95 frame time over a 10-second pan/zoom + active streaming pass across 200+ synthetic sessions.
 
-### ICSR-AREQ5: Three-tier Level of Detail (LOD) terminal renderer with hysteresis
+### ICSR-REQ5: Three-tier Level of Detail (LOD) terminal renderer with hysteresis
 
 Each visible terminal pane MUST dynamically select its rendering tier from its projected screen width `w_px = pane_world_width * camera_zoom * device_pixel_ratio` (with an `8%` hysteresis deadband around tier boundaries to prevent zoom flicker):
 
@@ -97,7 +97,7 @@ Each visible terminal pane MUST dynamically select its rendering tier from its p
 
 _Observed by:_ Playwright visual-regression golden snapshot tests capturing identical synthetic multi-session scenes at Close (`zoom = 1.5`), Medium (`zoom = 0.25`), and Far (`zoom = 0.06`) LODs, plus unit tests verifying hysteresis band transitions and status-rim color state mapping.
 
-### ICSR-AREQ6: Dynamic session pop-in/fade-out lifecycle and deterministic spatial layouts
+### ICSR-REQ6: Dynamic session pop-in/fade-out lifecycle and deterministic spatial layouts
 
 The layout engine MUST provide four deterministic, non-overlapping 2D spatial layout algorithms selectable at runtime or via choreography:
 
@@ -116,7 +116,7 @@ All layout coordinates MUST be pure functions of `(manifest, layout_mode, layout
 
 _Observed by:_ unit tests verifying zero bounding-box overlap across all 4 layouts on a 250-session fixture, determinism across repeated invocations, and exact lifecycle alpha/scale curves at boundary timestamps.
 
-### ICSR-AREQ7: Unified global timeline clock, variable time-warp, and keyboard/pointer controls
+### ICSR-REQ7: Unified global timeline clock, variable time-warp, and keyboard/pointer controls
 
 A single authoritative timeline controller drives all sessions on the global replay clock `t_replay_ms ∈ [manifest.start_ms, manifest.end_ms]`:
 
@@ -135,7 +135,7 @@ A single authoritative timeline controller drives all sessions on the global rep
 
 _Observed by:_ Vitest unit tests on the timeline clock and keymap dispatcher, plus Playwright E2E tests driving keyboard shortcuts, scrubbing, and click-to-follow lock/release.
 
-### ICSR-AREQ8: Declarative camera and time-warp choreography DSL
+### ICSR-REQ8: Declarative camera and time-warp choreography DSL
 
 The replay engine MUST execute declarative choreography files (`choreography.json` or `choreography.yaml`, schema version `1`) that map presentation time `video_t_s` monotonically to replay world time `t_replay_ms` and camera/UI state:
 
@@ -145,7 +145,7 @@ The replay engine MUST execute declarative choreography files (`choreography.jso
 
 _Observed by:_ unit tests verifying strict monotonicity of `video_t_s -> t_replay_ms`, analytical integral accuracy, invalid choreography rejection with line/field diagnostics, and identical `FrameDirectives` evaluation in random vs sequential order.
 
-### ICSR-AREQ9: Verifiable provenance inspector drawer
+### ICSR-REQ9: Verifiable provenance inspector drawer
 
 Clicking any terminal pane (or pressing `i` while locked onto a pane) MUST open a non-destructive **Provenance Inspector** side drawer displaying:
 
@@ -157,7 +157,7 @@ Clicking any terminal pane (or pressing `i` while locked onto a pane) MUST open 
 
 _Observed by:_ Vitest component tests and Playwright E2E test verifying click-to-inspect populates exact metadata, event jump seeks the clock, and "Copy terminal text" matches the indexed screen buffer.
 
-### ICSR-AREQ10: Zero-backend static web embed and Agent Harbor WebUI integration
+### ICSR-REQ10: Zero-backend static web embed and Agent Harbor WebUI integration
 
 The replay UI (`@agent-harbor/canvas-replay`) MUST ship as a dual-target frontend library:
 
@@ -166,7 +166,7 @@ The replay UI (`@agent-harbor/canvas-replay`) MUST ship as a dual-target fronten
 
 _Observed by:_ static-build smoke test serving a built bundle over a plain static file server with zero API backend (verifying HTTP `Range` / chunk lazy loading and deep-link hydration), plus a WebUI route integration test in `webui/app`.
 
-### ICSR-AREQ11: Deterministic offline 4K60 video exporter and `ah replay canvas` CLI
+### ICSR-REQ11: Deterministic offline 4K60 video exporter and `ah replay canvas` CLI
 
 Agent Harbor CLI MUST expose `ah replay canvas` with subcommands:
 
@@ -234,13 +234,13 @@ _Observed by:_ CLI integration tests (`ah replay canvas build/validate/export`) 
 
 ### Workspace Placement & Crate / Package Ownership
 
-| Component | Location | Responsibility |
-| --- | --- | --- |
-| Rust indexer, binary codec, redactor, bundle builder | `crates/ah-canvas-replay/` | Ingest `.ahr` streams via `ah-recorder`, run `vt100` keyframe/delta indexing, redaction, clock-skew normalization, `.ahrc` packing, and choreography schema validation. |
-| CLI subcommands & exporter driver | `crates/ah-cli/src/replay_canvas.rs` (wired under `ah replay canvas`) | `build`, `serve`, `validate`, `export` subcommands; headless Chromium stepping coordinator + `ffmpeg` pipe. |
-| REST API for WebUI replay bundles | `crates/ah-rest-server/src/handlers/canvas_replay.rs` | `GET /api/v1/replay/canvas/{bundle_id}/manifest`, chunk/range serving, and on-demand campaign bundle indexing. |
-| Shared TS canvas engine & static embed | `webui/canvas-replay/` (`@agent-harbor/canvas-replay`) | Zero-backend engine: binary `AHCF` decoder, spatial layouts, WebGL2 + Canvas2D multi-LOD renderer, choreography evaluator, SolidJS UI & `<ah-canvas-replay>` custom element, standalone Vite static build. |
-| WebUI integrated route | `webui/app/src/routes/(app)/replay/canvas.tsx` | Authenticated Agent Harbor WebUI page mounting `@agent-harbor/canvas-replay` against daemon endpoints with deep links to `/tasks/{session_id}`. |
+| Component                                            | Location                                                              | Responsibility                                                                                                                                                                                             |
+| ---------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rust indexer, binary codec, redactor, bundle builder | `crates/ah-canvas-replay/`                                            | Ingest `.ahr` streams via `ah-recorder`, run `vt100` keyframe/delta indexing, redaction, clock-skew normalization, `.ahrc` packing, and choreography schema validation.                                    |
+| CLI subcommands & exporter driver                    | `crates/ah-cli/src/replay_canvas.rs` (wired under `ah replay canvas`) | `build`, `serve`, `validate`, `export` subcommands; headless Chromium stepping coordinator + `ffmpeg` pipe.                                                                                                |
+| REST API for WebUI replay bundles                    | `crates/ah-rest-server/src/handlers/canvas_replay.rs`                 | `GET /api/v1/replay/canvas/{bundle_id}/manifest`, chunk/range serving, and on-demand campaign bundle indexing.                                                                                             |
+| Shared TS canvas engine & static embed               | `webui/canvas-replay/` (`@agent-harbor/canvas-replay`)                | Zero-backend engine: binary `AHCF` decoder, spatial layouts, WebGL2 + Canvas2D multi-LOD renderer, choreography evaluator, SolidJS UI & `<ah-canvas-replay>` custom element, standalone Vite static build. |
+| WebUI integrated route                               | `webui/app/src/routes/(app)/replay/canvas.tsx`                        | Authenticated Agent Harbor WebUI page mounting `@agent-harbor/canvas-replay` against daemon endpoints with deep links to `/tasks/{session_id}`.                                                            |
 
 ---
 
@@ -495,12 +495,12 @@ Every session `s` has deterministic lifecycle parameters at `(t_replay_ms, rende
 
 All four layouts take `(sessions, milestones, hosts, options)` and output `Map<SessionId, { x, y, w, h, cluster_id, parent_edge? }>` with guaranteed `0` pairwise bounding-box intersections (verified by sweep-line overlap assertion in tests):
 
-| Layout Mode | Packing Strategy | Visual Overlays |
-| --- | --- | --- |
-| `milestone_cluster` | Partitions sessions by `milestone`, packs each cluster's panes via deterministic shelf/skyline bin packing sorted by `(started_at_ms, session_id)`, then arranges milestone bounding boxes on a balanced meta-grid with `180`-unit inter-cluster margins. | Translucent rounded cluster halo tinted with `milestone.color`, floating milestone title + completion progress bar. |
-| `host_grid` | Assigns each `host` a horizontal swimlane (or 2D grid cell when `hosts > 8`) and packs sessions left-to-right in chronological `started_at_ms` order into non-overlapping tracks. | Host header rail showing machine name, active concurrency count, and aggregate byte rate. |
-| `hierarchy_tree` | Builds forest from `parent_session_id` (roots ordered by `started_at_ms`); computes bottom-up subtree bounding widths (Reingold-Tilford style adapted for variable-sized pane rectangles) with non-overlapping sibling spacing. | Curved cubic Bézier spawn edges from parent bottom-center to child top-center, animated pulse along edge when child pops in. |
-| `timeline_spiral` | Sorts all sessions by `(started_at_ms, session_id)` and places each pane at the closest unoccupied position along an Archimedean spiral from `(0, 0)` using spatial hash collision checks (`40`-unit gutter). | Subtle radial time-ring contours marking elapsed hours. |
+| Layout Mode         | Packing Strategy                                                                                                                                                                                                                                          | Visual Overlays                                                                                                              |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `milestone_cluster` | Partitions sessions by `milestone`, packs each cluster's panes via deterministic shelf/skyline bin packing sorted by `(started_at_ms, session_id)`, then arranges milestone bounding boxes on a balanced meta-grid with `180`-unit inter-cluster margins. | Translucent rounded cluster halo tinted with `milestone.color`, floating milestone title + completion progress bar.          |
+| `host_grid`         | Assigns each `host` a horizontal swimlane (or 2D grid cell when `hosts > 8`) and packs sessions left-to-right in chronological `started_at_ms` order into non-overlapping tracks.                                                                         | Host header rail showing machine name, active concurrency count, and aggregate byte rate.                                    |
+| `hierarchy_tree`    | Builds forest from `parent_session_id` (roots ordered by `started_at_ms`); computes bottom-up subtree bounding widths (Reingold-Tilford style adapted for variable-sized pane rectangles) with non-overlapping sibling spacing.                           | Curved cubic Bézier spawn edges from parent bottom-center to child top-center, animated pulse along edge when child pops in. |
+| `timeline_spiral`   | Sorts all sessions by `(started_at_ms, session_id)` and places each pane at the closest unoccupied position along an Archimedean spiral from `(0, 0)` using spatial hash collision checks (`40`-unit gutter).                                             | Subtle radial time-ring contours marking elapsed hours.                                                                      |
 
 ### 5.4 Three-Tier Multi-LOD WebGL2 Rendering Pipeline
 
@@ -524,6 +524,7 @@ The WebGL2 renderer executes four instanced passes per frame, minimizing state c
 #### LOD Hysteresis
 
 To prevent jitter when hovering near a threshold:
+
 - `Far → Medium` triggers at `w_px >= 64 px`; `Medium → Far` triggers at `w_px <= 56 px`.
 - `Medium → Close` triggers at `w_px >= 256 px`; `Close → Medium` triggers at `w_px <= 224 px`.
 
@@ -548,7 +549,7 @@ Choreography scripts separate **presentation time** (`video_t_s`, wall-clock sec
 
 ```yaml
 schema_version: 1
-title: "GRIP Autonomous Build — 90s Launch Cut"
+title: 'GRIP Autonomous Build — 90s Launch Cut'
 duration_s: 90.0
 fps: 60
 initial_layout: milestone_cluster
@@ -569,13 +570,13 @@ time_warp:
     ease: linear
   - at_s: 31.0
     speed: 1.0
-    ease: ease_in_out_expo      # smooth deceleration into Anti-Halting recovery
+    ease: ease_in_out_expo # smooth deceleration into Anti-Halting recovery
   - at_s: 43.0
     speed: 1.0
     ease: linear
   - at_s: 46.0
     speed: 200.0
-    ease: ease_in_out_expo      # rocket back out through parallel build surge
+    ease: ease_in_out_expo # rocket back out through parallel build surge
   - at_s: 90.0
     speed: 100.0
     ease: ease_in_out_cubic
@@ -584,18 +585,18 @@ time_warp:
 # [prev_anchor, anchor] so a dramatic moment lands on an exact video second.
 time_anchors:
   - at_s: 34.0
-    replay_ms: 1797304123450    # exact timestamp of Anti-Halting deadlock recovery
+    replay_ms: 1797304123450 # exact timestamp of Anti-Halting deadlock recovery
 
 camera:
   - at_s: 0.0
     target: { kind: fit_all, padding: 120 }
     ease: ease_in_out_cubic
   - at_s: 12.0
-    target: { kind: fit_milestone, milestone: "M1", padding: 80 }
+    target: { kind: fit_milestone, milestone: 'M1', padding: 80 }
     ease: ease_in_out_cubic
   - at_s: 30.5
-    target: { kind: focus_session, session_id: "sess-impl-042", zoom: 1.45 }
-    spotlight_dim: 0.25         # dim background panes during close-up
+    target: { kind: focus_session, session_id: 'sess-impl-042', zoom: 1.45 }
+    spotlight_dim: 0.25 # dim background panes during close-up
     ease: ease_in_out_cubic
   - at_s: 44.0
     target: { kind: fit_active, padding: 140 }
@@ -605,20 +606,20 @@ camera:
 captions:
   - start_s: 1.0
     end_s: 9.0
-    badge: "M0 · BOOTSTRAP"
-    title: "One Prompt → 184 Autonomous Sessions"
-    subtitle: "Fleet hosts spinning up parallel Rust + F*/Pulse workers"
+    badge: 'M0 · BOOTSTRAP'
+    title: 'One Prompt → 184 Autonomous Sessions'
+    subtitle: 'Fleet hosts spinning up parallel Rust + F*/Pulse workers'
   - start_s: 31.5
     end_s: 42.5
-    badge: "ANTI-HALTING"
-    title: "Deadlock Caught & Recovered Automatically"
-    subtitle: "sess-impl-042 · builder-eu-2 · 1× real-time"
+    badge: 'ANTI-HALTING'
+    title: 'Deadlock Caught & Recovered Automatically'
+    subtitle: 'sess-impl-042 · builder-eu-2 · 1× real-time'
 
 hud:
   show_clock: true
   show_speed_badge: true
   show_fleet_counters: true
-  show_scrubber: false          # hidden in cinematic export mode by default
+  show_scrubber: false # hidden in cinematic export mode by default
 ```
 
 #### Exact Monotonic Time-Warp Math
@@ -633,12 +634,12 @@ For each segment `[t_k, t_{k+1}]` with start speed `s_0 > 0`, end speed `s_1 > 0
 
 When an operator or Show HN reader clicks any pane (or presses `i` on a locked pane), a slide-over drawer opens on the right edge without unmounting the canvas:
 
-| Section | Fields & Interactions |
-| --- | --- |
-| **Session Identity** | `session_id`, `role` badge, `agent`, `host`, `milestone`, `repo`, `exit_status`, clickable `parent_session_id` and child session pills (clicking flies camera to that pane). |
-| **Synchronized Timing** | Normalized `started_at_ms` → `ended_at_ms`, duration, and raw timestamp + `clock_skew_ms` disclosure tooltip. |
-| **Commits Landed** | List of `commits[]` (`short_sha`, message, `ts_ms`; clicking seeks to commit time; copy full SHA; external commit link if `repo` URL configured). |
-| **Correlated Events** | Chronological list of `events[]` (Inbox decisions, Anti-Halting recoveries, test passes/failures, snapshots, errors); clicking any row seeks `t_replay_ms` directly to that event. |
+| Section                          | Fields & Interactions                                                                                                                                                                                                                                                                                      |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Session Identity**             | `session_id`, `role` badge, `agent`, `host`, `milestone`, `repo`, `exit_status`, clickable `parent_session_id` and child session pills (clicking flies camera to that pane).                                                                                                                               |
+| **Synchronized Timing**          | Normalized `started_at_ms` → `ended_at_ms`, duration, and raw timestamp + `clock_skew_ms` disclosure tooltip.                                                                                                                                                                                              |
+| **Commits Landed**               | List of `commits[]` (`short_sha`, message, `ts_ms`; clicking seeks to commit time; copy full SHA; external commit link if `repo` URL configured).                                                                                                                                                          |
+| **Correlated Events**            | Chronological list of `events[]` (Inbox decisions, Anti-Halting recoveries, test passes/failures, snapshots, errors); clicking any row seeks `t_replay_ms` directly to that event.                                                                                                                         |
 | **Terminal Text & Verification** | One-click **Copy visible terminal text** (extracted directly from the decoded cell grid at `t_replay_ms`), `source_ahr.sha256` badge, redaction audit summary (`redaction.counts`), and **Download raw `.ahr`** (if hosted) or **Open in Task Details** (`/tasks/{session_id}` inside Agent Harbor WebUI). |
 
 ---

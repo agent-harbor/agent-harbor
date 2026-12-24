@@ -14,7 +14,7 @@ The operator's requirement (2026-12-03), verbatim: "The browser should be able t
 prompt or dialog displayed by the terminal agent and we should be able to reliably submit the
 choice made in the browser. THis needs to be true for all third-party agent harnesses"
 
-It is [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4). This page measures how far the tree
+It is [AQA-REQ4](Agent-Question-Automation.md#aqa-req4). This page measures how far the tree
 is from it: one row per supported agent, one column per kind of prompt, and for each cell five
 questions answered from the code and the fixtures. The REST shape that carries every kind is
 [REST-Service/API.md § The held prompt](REST-Service/API.md#the-held-prompt); the card that
@@ -41,7 +41,7 @@ lists: Muse, Zcode, MinimaxCode, AntiGravity and the two GUI launchers joined si
 | S    | Is it carried to the server as a structured event with all its options? | The `agent_question` has the prompt and every option in the agent's order and wording, with descriptions, previews and the guarded command. |
 | W    | Is it drawn faithfully in the WebUI?                                    | The card shows what S carries, and offers every option.                                                                                     |
 | D    | Is the browser's answer delivered?                                      | The person's choice reaches the agent (keystrokes through the recorder, ACP or a hook), and a real-agent test saw the agent take it.        |
-| C    | Is delivery confirmed?                                                  | The answer route says taken, or refused with a reason ([AQA-AREQ2](Agent-Question-Automation.md#aqa-areq2)).                                |
+| C    | Is delivery confirmed?                                                  | The answer route says taken, or refused with a reason ([AQA-REQ2](Agent-Question-Automation.md#aqa-req2)).                                  |
 
 ✓ built; ◐ partly built (the evidence says what is missing); ✗ nothing; — the agent has no such
 prompt (not counted).
@@ -95,7 +95,7 @@ What the matrix says, in short:
 - **Confirmation** is half built everywhere: the route answers `accepted: true` once the
   recorder's socket took the frame, and a refusal the recorder meets is only logged (E6, E7).
 - An answer given at the terminal first does close the browser's copy, for every agent the
-  pipe recognizes (E9). That part of AQA-AREQ4 holds today.
+  pipe recognizes (E9). That part of AQA-REQ4 holds today.
 
 ## Evidence
 
@@ -212,7 +212,7 @@ What the matrix says, in short:
 
 ## What the terminal shows that no option carries yet
 
-The captures show choices outside the option list, which AQA-AREQ4 covers too:
+The captures show choices outside the option list, which AQA-REQ4 covers too:
 
 - the footer keys: Claude Code's "Esc to cancel · Tab to amend", ZCode's "s skips … Esc
   declines", MiniMax Code's "Esc cancel", Codex's "tab to add notes";
@@ -260,7 +260,7 @@ story `FixtureGaps` lists each with its reason. Where a recognizer exists, the r
 
 ## Related
 
-- [Agent-Question-Automation.md](Agent-Question-Automation.md): AQA-AREQ1 – AQA-AREQ4, the TUI
+- [Agent-Question-Automation.md](Agent-Question-Automation.md): AQA-REQ1 – AQA-REQ4, the TUI
   question model, the milestones M12 – M14.
 - [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md): the safety prompt and its gate.
 - [REST-Service/API.md § Answer a held question](REST-Service/API.md#answer-a-held-question).

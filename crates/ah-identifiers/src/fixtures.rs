@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Deterministic synthetic registries and realistic agent-output screens, for
-//! the benchmarks of CLK-AREQ5 (`benches/`) and for measurements in other
+//! the benchmarks of CLK-REQ5 (`benches/`) and for measurements in other
 //! crates. Enabled by the `fixtures` feature; production code never uses it.
 //!
 //! The screens imitate what an agent's TUI shows: tool-call rows under agent
 //! glyphs, prose citing paths, requirement, milestone and issue ids, commits
 //! and sessions, `cargo` diagnostics, a diff, URLs, code fragments, and
-//! near-misses of every kind (`deadbeef`, `M99`, `CLK-AREQ99`, missing
+//! near-misses of every kind (`deadbeef`, `M99`, `CLK-REQ99`, missing
 //! paths). Every identifier a screen cites is in [`ScreenIdentifiers`], which
 //! [`build_registry`] inserts into a registry of any size. Filler entries are
 //! chosen so they never change what a screen token names (no filler file
@@ -206,7 +206,7 @@ fn screen_identifiers(rng: &mut Rng) -> (ScreenIdentifiers, Vec<String>) {
     let docs: [(Kind, &str, &str); 8] = [
         (
             Kind::Requirement,
-            "CLK-AREQ5",
+            "CLK-REQ5",
             "specs/Clickable-Identifiers.md",
         ),
         (
@@ -216,7 +216,7 @@ fn screen_identifiers(rng: &mut Rng) -> (ScreenIdentifiers, Vec<String>) {
         ),
         (
             Kind::Requirement,
-            "TLINK-AREQ7",
+            "TLINK-REQ7",
             "specs/WebUI-Terminal-Links.md",
         ),
         (
@@ -257,9 +257,9 @@ fn screen_identifiers(rng: &mut Rng) -> (ScreenIdentifiers, Vec<String>) {
     }
     phrases.extend(
         [
-            "CLK-AREQ5",
+            "CLK-REQ5",
             "(CLK-AREQ9)",
-            "TLINK-AREQ7,",
+            "TLINK-REQ7,",
             "CLK1:",
             "M6",
             "2026-09-26-review-run-hangs-when-a-reviewer-agent-exits-nonzero",
@@ -397,7 +397,7 @@ const NEAR_MISSES: &[&str] = &[
     "cafe1234",
     "0123456789abcdef",
     "M99",
-    "CLK-AREQ99",
+    "CLK-REQ99",
     "src/missing/file.rs",
     "missing.rs:12",
     "--verbose",

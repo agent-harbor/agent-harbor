@@ -3,7 +3,7 @@
 # Task Details: the page as a whole (brief)
 
 Requirement prefix: **TDP** (numbered `TDP-1`, `TDP-2`, …; not to be confused
-with the spec's `TDP-AREQnn`). Inherits
+with the spec's `TDP-REQnn`). Inherits
 [WebUI-Design-Brief.md](../WebUI-Design-Brief.md) and the format of
 [README.md](README.md). This brief owns the **page-level** requirements of
 the 44 `Pages/TaskDetails` stories (and the 6 `Pages/TaskDetails/Questions`
@@ -11,7 +11,7 @@ stories as pages): how the three columns, the top bar, the feed, the card and
 the status bar share space, alignment, rhythm, type and colour, and the
 page's loading and failure states. It owns the review groups **`shell`** and
 **`themes`**. The TUI's manager window mirrors this page
-([TUI-PRD.md → TWK-AREQ4, TWK-AREQ5](../../TUI-PRD.md#twk-areq5)); this brief
+([TUI-PRD.md → TWK-REQ4, TWK-REQ5](../../TUI-PRD.md#twk-req5)); this brief
 does not judge it. The surfaces themselves are judged by their own briefs:
 
 | Region                                  | Brief                                        |
@@ -27,10 +27,10 @@ does not judge it. The surfaces themselves are judged by their own briefs:
 | Model dialog, other modals              | [modals-and-popups.md](modals-and-popups.md) |
 
 Spec: [WebUI-Task-Details-Page.md](../../WebUI-Task-Details-Page.md)
-(header model, TDP-AREQ1–25),
+(header model, TDP-REQ1–25),
 [WebUI-Task-Page-Load-Budget.md](../../WebUI-Task-Page-Load-Budget.md)
-(PLB-AREQ1–10), [WebUI-PRD.md → WHOME-AREQ3](../../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)
-and [WHOME-AREQ7](../../WebUI-PRD.md#whome-areq7-the-home-page-is-the-task-details-pages-shell-views-and-viewmodels-with-one-definition).
+(PLB-REQ1–10), [WebUI-PRD.md → WHOME-REQ3](../../WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)
+and [WHOME-REQ7](../../WebUI-PRD.md#whome-req7-the-home-page-is-the-task-details-pages-shell-views-and-viewmodels-with-one-definition).
 Code: `pages/task-details/TaskDetailsPageView.tsx`,
 `components/task-details/TaskDetailsShell.tsx`, `components/layout/AppFrame`.
 Stories: `src/stories/pages/TaskDetails.stories.tsx`,
@@ -46,10 +46,10 @@ frequency:
 2. **Steer**: type an instruction in the card, switch model, look at spend
    and context.
 3. **Answer** the session's questions at the top of the centre column.
-4. **Review** what changed: AREQs to approve, spec changes, tests, code diff,
+4. **Review** what changed: requirements to approve, spec changes, tests, code diff,
    in the right sidebar, maximized when reviewing code.
 5. **Move on**: Next in inbox (`Alt+]`) to the next item, instantly
-   ([TDP-AREQ1](../../WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap));
+   ([TDP-REQ1](../../WebUI-Task-Details-Page.md#tdp-req1-next-is-a-visibility-swap));
    or another session from the tree.
 6. **Survey** the branches by maximizing the left sidebar into cards.
 
@@ -78,47 +78,47 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 - **TDP-1** Three columns under one top bar and above one status bar; the
   top bar and status bar span the full width and never scroll; each column
   scrolls on its own
-  ([Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)).
+  ([Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9)).
 - **TDP-2** The centre column, top to bottom: question strip (when any) →
   the view (GUI feed, TUI terminal or LLM) → Instructions Card (full in
   GUI, its bottom row only under TUI,
-  [TDP-AREQ4](../../WebUI-Task-Details-Page.md#tdp-areq4-under-the-terminal-the-instructions-card-is-only-its-bottom-row)).
+  [TDP-REQ4](../../WebUI-Task-Details-Page.md#tdp-req4-under-the-terminal-the-instructions-card-is-only-its-bottom-row)).
   Switching the view changes only that middle region
-  ([TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone)):
+  ([TDP-REQ16](../../WebUI-Task-Details-Page.md#tdp-req16-switching-the-center-view-leaves-the-sidebars-alone)):
   in a capture pair GUI/TUI, the sidebars, strip and status bar are
   pixel-identical.
 - **TDP-3** The home, Manager conversation and task pages render this shell
-  with identical geometry for the shared parts (WHOME-AREQ7; `shell` group).
+  with identical geometry for the shared parts (WHOME-REQ7; `shell` group).
 
 ### 2.2 Page-level states
 
 - **TDP-4 Loading** (shell first,
-  [PLB-AREQ2](../../WebUI-Task-Page-Load-Budget.md#plb-areq2-shell-first-then-the-terminal-then-the-sidebars-nothing-waits-on-the-slowest-request)):
+  [PLB-REQ2](../../WebUI-Task-Page-Load-Budget.md#plb-req2-shell-first-then-the-terminal-then-the-sidebars-nothing-waits-on-the-slowest-request)):
   the top bar, the column frames and the status bar paint at once; each
   region shows its own skeleton at its real geometry (rows of the real
   height), never a full-page spinner and never a layout jump when data
   arrives (no column changes width; content does not shift by more than
   the skeleton's own rows). No story today.
 - **TDP-5 A region fails, the page stays**
-  ([PLB-AREQ7](../../WebUI-Task-Page-Load-Budget.md#plb-areq7-origin-relayed-panels-never-hold-the-page-and-fail-fast)):
+  ([PLB-REQ7](../../WebUI-Task-Page-Load-Budget.md#plb-req7-origin-relayed-panels-never-hold-the-page-and-fail-fast)):
   a relayed panel that does not answer says, in its own region, "The machine
   running this session is not answering." with a visible **Retry** button
   (the spec lists the button as outstanding); the other regions are
   unaffected. No story today.
 - **TDP-6 Stale sessions list**
-  ([TDP-AREQ12](../../WebUI-Task-Details-Page.md#tdp-areq12-the-sessions-sidebar-never-silently-empties)):
+  ([TDP-REQ12](../../WebUI-Task-Details-Page.md#tdp-req12-the-sessions-sidebar-never-silently-empties)):
   the last good list stays with a one-line stale notice and Retry. No story.
-- **TDP-7 Page error** (TDP-AREQ1 failure isolation): "This page could not be
+- **TDP-7 Page error** (TDP-REQ1 failure isolation): "This page could not be
   shown" with **Try again**, inside the shell (top bar and status bar stay);
   a centred empty-state composition, not a raw stack. No story.
 - **TDP-8 Session not found / no access**: an empty state inside the shell
   with a way back (the tree, Next in inbox). No story.
 - **TDP-9 Streaming** (`streaming-feed`): new rows append without moving
   the other regions; the feed follows only at the bottom
-  ([TDP-AREQ25](../../WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom)).
+  ([TDP-REQ25](../../WebUI-Task-Details-Page.md#tdp-req25-the-feed-follows-new-content-only-while-it-is-at-the-bottom)).
 - **TDP-10 Next in inbox**: the next item replaces the shown one within one
   frame; column widths, sidebar open/closed states and the right sidebar's
-  tab are unchanged (TDP-AREQ1, TDP-AREQ16).
+  tab are unchanged (TDP-REQ1, TDP-REQ16).
 
 ### 2.3 Sidebar layout states
 
@@ -130,10 +130,10 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
   `review-tests-wide`): the maximized sidebar fills the width beside the other
   toggle; the centre is hidden, not squeezed to a sliver; the toggle shows
   the maximized state; the URL does not change
-  ([WHOME-AREQ3](../../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)).
+  ([WHOME-REQ3](../../WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)).
 - **TDP-13** A terminal in the centre is never covered or clipped when a
   sidebar opens
-  ([TDP-AREQ10](../../WebUI-Task-Details-Page.md#tdp-areq10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it)):
+  ([TDP-REQ10](../../WebUI-Task-Details-Page.md#tdp-req10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it)):
   the terminal's box lies inside the centre column in every capture.
 
 ### 2.4 Header-driven states that change the page
@@ -141,12 +141,12 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 - **TDP-14** Agents: `one-agent`, `two-agents`, `three-agents`,
   `many-agents` (4), `six-agents`: the top bar's agent group grows without
   moving the title's left edge or the search box; nothing else on the page
-  changes ([TDP-AREQ9](../../WebUI-Task-Details-Page.md#tdp-areq9-header-controls-never-overlap)).
+  changes ([TDP-REQ9](../../WebUI-Task-Details-Page.md#tdp-req9-header-controls-never-overlap)).
 - **TDP-15** Popups opened from the page (`pie-popup`,
   `pie-popup-clipboard-refuses`, `model-dialog`,
   `model-dialog-agent-switch`, `model-switch-fails`, `multi-model-spend`):
   each stands out from the page
-  ([WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)),
+  ([WUI-REQ2](../../WebUI-PRD.md#wui-req2-popups-stand-out-from-the-page)),
   is anchored to its trigger, and dims or leaves the page as the
   `popups` group decides; the page behind does not reflow.
 - **TDP-16** `model-not-listed`: the model shows as plain text in the card's
@@ -158,7 +158,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 
 | Width | Default (L / C / R)                                                                                                                                                                              |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1920  | L 288; C and R an even split ([RS-AREQ19](../../Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it), ≈ 812 each). Prose in C capped at 75 ch.    |
+| 1920  | L 288; C and R an even split ([RS-REQ19](../../Task-Details-Review-Sidebar.md#rs-req19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it), ≈ 812 each). Prose in C capped at 75 ch.      |
 | 1600  | L 288; C and R an even split (≈ 652 each).                                                                                                                                                       |
 | 1280  | L 264–288; C and R an even split (≈ 492 each); the card's indicator group shows at that width (CARD-10 in [instruction-card.md](instruction-card.md)).                                           |
 | 900   | L 288; the right sidebar opens collapsed (toggle visible). Opened, it takes what the centre leaves above its 360 px minimum (≈ 244), down to its own minimum; below that it overlays the centre. |
@@ -167,7 +167,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 The two gutters take 4 px each (TDP-24).
 
 - **TDP-17** The defaults of the table hold: at each size the right
-  sidebar's tab bar is one row (RS-AREQ19) and the search placeholder is
+  sidebar's tab bar is one row (RS-REQ19) and the search placeholder is
   not clipped.
 - **TDP-18** No region is narrower than its own minimum: left 240 px, centre
   360 px, right 220 px; below that a region collapses to its toggle (the
@@ -182,7 +182,7 @@ The two gutters take 4 px each (TDP-24).
 - **TDP-20** The three columns start exactly at the top bar's bottom edge and
   end exactly at the status bar's top edge (no 1–2 px seams or overlaps).
 - **TDP-21** The two sidebars' filter boxes share their top edge and height
-  ([WHOME-AREQ9](../../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help);
+  ([WHOME-REQ9](../../WebUI-PRD.md#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help);
   current: left y = 106 h = 34, right y = 105 h = 36 — fails by 1–2 px).
 - **TDP-22** Content insets: the two sidebars share one horizontal inset
   (8 px today, holds); the centre's strip, feed rows and card share one inset
@@ -220,7 +220,7 @@ The two gutters take 4 px each (TDP-24).
 - **TDP-29** No text below 11 px anywhere on the page (current: the card's
   bottom row is 10 px, the composer placeholder 11 px mono, the question
   chip 10 px — the 10 px ones fail).
-- **TDP-30** Prose roles (feed messages, AREQ text, question text) are 14–16
+- **TDP-30** Prose roles (feed messages, requirement text, question text) are 14–16
   px with line height ≥ 1.45 and a 45–75 ch measure; UI labels 12–13 px;
   metadata 11–12 px; code 12–13 px mono.
 - **TDP-31** Mono is for code, paths, identifiers and the terminal only; the
@@ -231,7 +231,7 @@ The two gutters take 4 px each (TDP-24).
 ## 5. Colour and contrast (across regions)
 
 - **TDP-32** One calm background for the four regions
-  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)),
+  ([TDP-REQ23](../../WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background)),
   separated by one 1 px border token that is visible (≥ 1.15:1) but quiet
   (≤ 1.6:1); tonal separation of a whole region is allowed only if the
   master brief adopts it for every page.
@@ -247,7 +247,7 @@ The two gutters take 4 px each (TDP-24).
   the page — the master brief's token fix is checked here on the whole
   page).
 - **TDP-35** Quiet scrollbars: every scroll area of the page uses the shared
-  style; no visible thumb while the pointer is outside the area (TDP-AREQ23).
+  style; no visible thumb while the pointer is outside the area (TDP-REQ23).
 
 ## 6. Interaction states (page level)
 
@@ -262,12 +262,12 @@ The two gutters take 4 px each (TDP-24).
 - **TDP-38** Page shortcuts (priority keys, `Ctrl+K`) do not fire while
   typing in an input or the terminal. Next and Prev in the inbox
   (`Alt+]`, `Alt+[`) are the exception: they work from a focused input or
-  text area (STAT-36 in [status-bar.md](status-bar.md), TDP-AREQ21).
+  text area (STAT-36 in [status-bar.md](status-bar.md), TDP-REQ21).
 - **TDP-39** Sidebar toggle, maximize and restore animate width ≤ 150 ms
-  (WHOME-AREQ3), instantly with motion off (Design-System.md § Motion); no infinite
+  (WHOME-REQ3), instantly with motion off (Design-System.md § Motion); no infinite
   animation on an idle page or under the terminal
-  ([PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page),
-  [TDP-AREQ15](../../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown)).
+  ([PLB-REQ9](../../WebUI-Task-Page-Load-Budget.md#plb-req9-no-infinite-animation-runs-on-an-idle-page),
+  [TDP-REQ15](../../WebUI-Task-Details-Page.md#tdp-req15-no-infinite-animation-runs-while-the-terminal-is-shown)).
 - **TDP-40** Resize handles: `col-resize` cursor, a visible line on hover and
   while dragging, keyboard-resizable when focused (←/→ by 16 px).
 
@@ -370,7 +370,7 @@ All in dark and light.
 | `narrow`                          | phone width: one column, title visible (TDP-17 last row)            | 390   |
 | `code-wide`                       | right sidebar maximized on Code with the pinned file list           | A     |
 | `code-wide-diff-only`             | maximized Code without the list                                     | B     |
-| `review-areqs`                    | right sidebar on AREQs                                              | B     |
+| `review-areqs`                    | right sidebar on requirements                                       | B     |
 | `review-spec-changes`             | right sidebar on Specs                                              | B     |
 | `review-tests`                    | right sidebar on Tests                                              | B     |
 | `review-implementation-details`   | right sidebar on Implementation Details                             | B     |
@@ -413,9 +413,9 @@ The lead's older names map to current ids: `default-left-maximized` →
 - `pages-taskdetails--default-top` — the feed scrolled to its top, the
   STARTED event first (header model's starting-point event).
 - `pages-taskdetails--loading` — every read pending: shell and skeletons
-  (TDP-4, PLB-AREQ2).
+  (TDP-4, PLB-REQ2).
 - `pages-taskdetails--sidebars-loading` — the centre loaded, both sidebars
-  pending (PLB-AREQ2 stage 3).
+  pending (PLB-REQ2 stage 3).
 - `pages-taskdetails--relayed-panel-fails` — the Code tab's read answers 503
   `origin_no_answer` (TDP-5).
 - `pages-taskdetails--sessions-stale` — the tree's read refused after a good
@@ -426,7 +426,7 @@ The lead's older names map to current ids: `default-left-maximized` →
 - `pages-taskdetails--resizing` — a column gutter hovered and dragged
   (TDP-24, 40).
 - `pages-taskdetails--manager-conversation` — the task page serving a
-  Manager conversation (TDP-AREQ17), to put beside `pages-home--conversation`.
+  Manager conversation (TDP-REQ17), to put beside `pages-home--conversation`.
 
 **Target:** ≥ 8/10 for `shell` and `themes`, and for `states-task-details`
 (the 9.4 states once their stories exist). **Stop criteria:** TDP-17–24 and

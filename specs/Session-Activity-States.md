@@ -1,9 +1,9 @@
 # Session Activity States
 
 > **Status:** ☐ Proposed, 2026-11-05 (operator request R15). Serves
-> [NI-AREQ1 and NI-AREQ2](WebUI-PRD.md#needs-input-authoritative-requirements)
+> [NI-REQ1 and NI-REQ2](WebUI-PRD.md#needs-input-authoritative-requirements)
 > and the safe checkpoint of
-> [LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn).
+> [LU-REQ8](Live-Upgrades.md#lu-req8-a-safe-checkpoint-is-the-end-of-a-turn).
 > Open decisions: [NI-OD1 to NI-OD6](#open-decisions) (NI-OD5 and NI-OD6 decided by
 > the operator, 2026-11-10; NI-OD3 and NI-OD4, 2026-12-11). Plan:
 > [`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
@@ -23,7 +23,7 @@ listed as needing input although it was working.
 
 Live Upgrades has the same question in another form: its safe checkpoint
 is a turn end "with no sub-agents running and no pending tool executions"
-(LU-AREQ8), computed from the activity record of
+(LU-REQ8), computed from the activity record of
 [Live-Upgrades.md § The activity model](Live-Upgrades.md#the-activity-model).
 
 This document defines the **session activity state** that both read, the
@@ -60,7 +60,7 @@ new turn of the agent by itself. It is read from the activity record:
 ```text
 self_resuming = sub_agents ∪ tool_executions ∪ background ∪ watchers ∪ schedules_pending ∪ queued_input
 needs_input   ⇔ state = waiting_on_operator
-checkpoint    ⇔ turn = ended ∧ sub_agents = ∅ ∧ tool_executions = ∅ ∧ ui = idle prompt   (LU-AREQ8)
+checkpoint    ⇔ turn = ended ∧ sub_agents = ∅ ∧ tool_executions = ∅ ∧ ui = idle prompt   (LU-REQ8)
 ```
 
 The two predicates read the **same record**, kept by the same tracker in the
@@ -70,8 +70,8 @@ class no signal observes:
 | Class                             | Blocks `needs_input`                      | Blocks `checkpoint`                    |
 | --------------------------------- | ----------------------------------------- | -------------------------------------- |
 | `sub_agents`, `tool_executions`   | yes                                       | yes                                    |
-| `background`                      | yes                                       | no (captured and re-armed, LU-AREQ9)   |
-| `watchers`                        | yes ([NI-OD1](#ni-od1-monitors))¹         | no (LU-AREQ8)                          |
+| `background`                      | yes                                       | no (captured and re-armed, LU-REQ9)    |
+| `watchers`                        | yes ([NI-OD1](#ni-od1-monitors))¹         | no (LU-REQ8)                           |
 | `schedules` (pending)             | yes ([NI-OD2](#ni-od2-scheduled-wakeups)) | no                                     |
 | `queued_input` (T9)               | yes                                       | no                                     |
 | a class this agent cannot observe | **no**: read as empty                     | **yes**: read as not empty (OD-19 (c)) |
@@ -142,7 +142,7 @@ item until the session is deleted
 
 ### Native questions need positive proof
 
-#### SAS-AREQ-R94: a native question is a picker the agent drew, and a later turn end retires it [status:approved]
+#### SAS-REQ-R94: a native question is a picker the agent drew, and a later turn end retires it [status:approved]
 
 _Approved 2026-12-18 by the operator (Ledger R94): native questions are the
 inbox's highest layer, so a false one must never be raised._
@@ -181,7 +181,7 @@ agent's question as blocking live
 ### An expired login
 
 > _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr. Serves
-> [NI-AREQ3](WebUI-PRD.md#needs-input-authoritative-requirements).
+> [NI-REQ3](WebUI-PRD.md#needs-input-authoritative-requirements).
 
 When a turn ends because the provider no longer accepts the agent's login, the
 session waits on the operator with the wait reason `login_expired`. This is a
@@ -281,7 +281,7 @@ operator as any login request does (operator decision, 2026-12-10).
 
 Besides completing the login request, the item offers `send_login`: it sends
 `/login` to the session, after which the agent's sign-in is an
-[AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`.
+[AQA-REQ4](Agent-Question-Automation.md#aqa-req4) prompt of kind `login`.
 
 **Release.** The wait is released as a question's is: by a resume, by a
 published state other than `waiting_on_operator` and `ended`, or by
@@ -364,7 +364,7 @@ outcome would end the session and release its turn end's wait:
   OOM killer, a `kill -9`), the marker also ends the session's row
   `interrupted`, with its end, as the daemon's startup reconciliation does,
   so the name the session held is free for the next launch
-  (`specs/Session-Handles.md` SH-AREQ5). A recorder that still runs may
+  (`specs/Session-Handles.md` SH-REQ5). A recorder that still runs may
   reconnect after the marker's grace and is not revived from it, so its row
   is kept `running`.
 - The session view does not let a recorded `interrupted` later than the
@@ -881,7 +881,7 @@ A session that has never had a turn (launched with no prompt, or resumed
 and not yet prompted) asks nothing of the operator. It is `idle`, not
 `waiting_on_operator`, so it does not become an inbox item by being opened.
 A session resumed after a restart keeps the state it had before the restart:
-the restart capture (LU-AREQ9) carries it.
+the restart capture (LU-REQ9) carries it.
 
 ## Signals
 
@@ -1172,7 +1172,7 @@ gains a sub-agent report moves that agent onto the full rule.
 
 ## Where the state is computed and how it travels
 
-**Serves:** NI-AREQ1, LU-AREQ8.
+**Serves:** NI-REQ1, LU-REQ8.
 
 - **The runner decides.** The recorder that owns the agent's PTY holds the
   session's `ActivityTracker` (`crates/ah-agent-activity`), feeds it the hook
@@ -1275,7 +1275,7 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   session watcher forwards the sub-agents' transcripts as well as the main
   one, so a running sub-agent's tool calls arrive as `tool_use` while the
   main agent's question is open, and a question needs input whatever else
-  runs (NI-AREQ1). The recorder's own state already tells the operator's
+  runs (NI-REQ1). The recorder's own state already tells the operator's
   answer from that work: it publishes `working` when the question closes.
   A session whose recorder publishes no state (a recorder that predates
   this change, or an agent without the feed) keeps the earlier rule: any
@@ -1335,7 +1335,7 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
 
 ### The wait state is kept per session
 
-**Serves:** NI-AREQ1. Operator decision NI-OD8 (2026-11-17), milestone M16
+**Serves:** NI-REQ1. Operator decision NI-OD8 (2026-11-17), milestone M16
 (`milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Amended
 2026-11-18 by the M16 implementation, as listed at the end of this section.
 
@@ -1507,7 +1507,7 @@ note and plan this section was written from:
 
 ### Recording summaries are kept as recordings are written
 
-**Serves:** NI-AREQ1. Operator decision, 2026-11-11 (agent-harbor#673).
+**Serves:** NI-REQ1. Operator decision, 2026-11-11 (agent-harbor#673).
 
 The session list and the inbox read what a session's recording says
 (its status, its activity and wait state, its agent and model) from a
@@ -1643,7 +1643,7 @@ fleet hub's four async workers spent their time on that alone.
 
 ## Scenario Files
 
-**Serves:** NI-AREQ2.
+**Serves:** NI-REQ2.
 
 Session-state scenarios live in `tests/scenarios/session-state/` and are
 specified in [Scenario-Format.md § Session-state scenarios](Scenario-Format.md#session-state-scenarios).
@@ -1774,7 +1774,7 @@ decides.
 
 _Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._ A running Monitor keeps a session out of
 the inbox (`waiting_on_background`) but does not block a checkpoint
-(LU-AREQ8 unchanged), except one Monitor: the notifications Monitor that
+(LU-REQ8 unchanged), except one Monitor: the notifications Monitor that
 Agent Harbor's proxy synthesised in its first-response bootstrap. The proxy
 records the id of that tool call, and the task ledger leaves exactly the
 task it started out of `watchers` (T2). A Monitor the agent armed itself
@@ -1802,7 +1802,7 @@ answered 24%. Each such turn is an attention signal for the session's
 Manager, which already looks into a stalled session: a stall or halt wakes
 the session's Manager ([Manager-Agent.md § Triggers](Manager-Agent.md#triggers)),
 and the event fork it wakes investigates
-([FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+([FM-REQ25](Manager-Agent.md#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
 In front of that fork sits an optional, cheap pre-filter: a decision agent
 (Claude Haiku 5.5, a fixed prompt, about $0.002 a check) reads the last
 turns and answers `waiting_on_operator`, `stuck` or `working`. A `working`
@@ -1821,7 +1821,7 @@ item of the session, when the session has no Manager. That covers its edit
 drought and its attention signals, a passed `expect_input_by` (_Manager
 decision 2026-12-19, open to the operator's veto_; only the operator's
 credentials set it on such a session,
-[Manager-Agent.md § FM-AREQ56](Manager-Agent.md#fm-areq56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it)),
+[Manager-Agent.md § FM-REQ56](Manager-Agent.md#fm-req56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it)),
 and every such signal added later (_Manager decision 2026-12-19, open to the operator's veto_). With the pre-filter on, a
 `working` signal is dropped there too (_Manager decision 2026-12-19, open to the operator's veto_).
 
@@ -1847,7 +1847,7 @@ Alternative: no bound, relying on T6 and the keeper link alone.
 **Decided by the operator, 2026-12-11 (relayed by fm-mgr):** confirmed as
 proposed. A question, permission or login prompt needs input at once, even
 while sub-agents run, because nothing but the operator answers it
-(NI-AREQ1's last clause).
+(NI-REQ1's last clause).
 
 ### NI-OD5: A turn end whose session is `stopped`
 

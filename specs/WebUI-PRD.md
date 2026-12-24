@@ -22,12 +22,12 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
-- Showing API list prices as what a session costs. Money is shown in subscription-equivalent dollars, with API-rate equivalents only as labelled detail ([WUI-AREQ1](#wui-areq1)).
+- Showing API list prices as what a session costs. Money is shown in subscription-equivalent dollars, with API-rate equivalents only as labelled detail ([WUI-REQ1](#wui-req1)).
 
-<a id="wui-areq1"></a>
-<a id="wui-areq1-no-dollar-costs-in-the-ui"></a>
+<a id="wui-req1"></a>
+<a id="wui-req1-no-dollar-costs-in-the-ui"></a>
 
-### WUI-AREQ1: Money in subscription-equivalent dollars
+### WUI-REQ1: Money in subscription-equivalent dollars
 
 **Amended (operator, 2026-11-25).** The requirement was "No dollar costs in
 the UI" until 2026-11-25. The operator corrected it as a misunderstanding of
@@ -52,7 +52,7 @@ Token burn details):
 
 <!-- cspell:disable -->
 
-> The WUI-AREQ1 seems to be a misunderstanding of my words. I've requested
+> The WUI-REQ1 seems to be a misunderstanding of my words. I've requested
 > money figures to be converted to subscription-equivalent dollars in various
 > places (this is relevant for example where you want to know how much a
 > particular sessions costs - but even these indicators in the session viewer
@@ -74,9 +74,9 @@ The requirement:
    ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
    A request served by an API key costs what it was charged at API rates. A
    session's cost is the sum over its requests
-   ([LLM-Request-Capture.md § LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)).
+   ([LLM-Request-Capture.md § LRC-REQ2](LLM-Request-Capture.md#lrc-req2)).
    This is the **real cost** that the session cost chips show by default
-   ([SVSB-AREQ6](Session-Viewer-Status-Bar.md#svsb-areq6)). It is an
+   ([SVSB-REQ6](Session-Viewer-Status-Bar.md#svsb-req6)). It is an
    estimate, marked `~` and shown with its basis wherever it is broken down.
    An account with no estimate (no prior and no measurement, or no plan
    price) has no subscription-equivalent cost, and the surface says so
@@ -107,9 +107,9 @@ they actually pay. API list prices are not what a subscriber pays, so a bare
 API-price figure would mislead.
 _Observed by:_ the task details page's cost chips and popup, and each task
 card's and session list row's compact cost chip
-([WPAR-AREQ1](#wpar-areq1)); the API-equivalent cost-if-cold that the account
+([WPAR-REQ1](#wpar-req1)); the API-equivalent cost-if-cold that the account
 switch confirmation states, labelled as such
-([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and the fleet
+([SVSB-REQ7](Session-Viewer-Status-Bar.md#svsb-req7)); and the fleet
 summary's Token burn details: the API-rate equivalent per model and in total,
 the savings, and the subscription spend where there is room
 ([Fleet-Summary.md → The tree of details](Fleet-Balance/Fleet-Summary.md#the-tree-of-details));
@@ -151,13 +151,13 @@ Operator decision of 2026-11-05: every page is a View driven by a page
 ViewModel; a route only wires services into the ViewModel; Storybook page
 stories render the same View and ViewModel with mocked services, and never a
 story-local layout. The operator's words: "StoryBook is supposed to mock only
-services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
-`WTA-AREQ9`), the enforcement check and the parity test are in
+services used by the ViewModels." The numbered requirements (`WTA-REQ3` to
+`WTA-REQ9`), the enforcement check and the parity test are in
 [WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels).
 The Storybook page designs are the target design of the dashboard and the task
 details page.
 
-### WUI-PHONE-AREQ1: The shell on a phone
+### WUI-PHONE-REQ1: The shell on a phone
 
 _Approved 2026-12-02 by ZK (Phone-PWA PHN-M1, "a narrow-screen layout of the
 shell's navigation"; revised after ux-home's review, together with the
@@ -178,7 +178,7 @@ areas).
 - **Safe areas.** The installed app runs edge to edge
   (`<meta name="viewport" content="…, viewport-fit=cover">`), so the top bar
   keeps clear of the notch and the status bar by `env(safe-area-inset-top)`.
-  The bottom band (TDP-AREQ21: call bar, running-items line, status bar) pads
+  The bottom band (TDP-REQ21: call bar, running-items line, status bar) pads
   its last row by `env(safe-area-inset-bottom)`, once for the band; toasts
   placed bottom-right (POP-27) sit above the band; the install banner and a
   full-screen overlay's last row pad their own bottom the same way. Held
@@ -188,7 +188,7 @@ areas).
   are zero and nothing changes.
 - **Touch targets.** On a touch screen (`pointer: coarse`) every control in the
   top bar, the bottom band, a sidebar overlay, a dialog or popup (POP), and the
-  question and feedback forms (TDP-AREQ22, TDP-AREQ26) has a hit area of at
+  question and feedback forms (TDP-REQ22, TDP-REQ26) has a hit area of at
   least 44 × 44 px (the `--touch-target` token), as Apple's Human Interface
   Guidelines and WCAG 2.5.5 ask; the drawn icon keeps its size and only the hit
   area grows. Hit areas never overlap: where the controls do not fit at 44 px,
@@ -201,14 +201,14 @@ areas).
   up, the bottom band (the status bar and its rows) hides, so the field being
   typed into keeps the room. A live call's bar is the exception: it stays on
   the keyboard's top edge in its compact form
-  ([WCALL-AREQ4](#wcall-areq4-the-call-panel-and-the-call-bar-that-follows-the-user-statusproposed)),
+  ([WCALL-REQ4](#wcall-req4-the-call-panel-and-the-call-bar-that-follows-the-user-statusproposed)),
   its controls 44 px tall like the other touch targets, and fits at 320 px
   wide.
 - **No sideways scrolling.** At 320 px wide (WCAG 2.2 1.4.10 Reflow; also a
   360 px phone with larger text) the page never scrolls sideways; only content
   that is wide by nature (a diff, a terminal) scrolls inside its own panel.
 - **Touch only.** No action depends on hover, a drag or a double tap; anything
-  shown on hover is also reachable by a tap (as WCALL-AREQ10). The focus ring
+  shown on hover is also reachable by a tap (as WCALL-REQ10). The focus ring
   is the shared token (3 px), not restyled for touch.
 - _Observed by:_ Playwright on the Pixel 7 and iPhone 13 profiles of the phone
   suite:
@@ -237,7 +237,7 @@ areas).
 Decided (operator, 2026-11-18; the layout as agreed with the ux-home session,
 2026-11-19). The operator's words: "The UI I imagine is
 mostly a chat window with the sidebar being cleverly managed by the system to
-show me AREQs I need to approve, other changes I can review and feedback
+show me requirements I need to approve, other changes I can review and feedback
 requests I must act on. [...] the initially shown page when you open the agent
 harbor app should be the new conversation page (with the
 conversations/initiatives/sessions sidebar on the left). The sidebar should have
@@ -252,26 +252,26 @@ sent to the new conversation input box are first router through the simple
 cheap model that decides whether this is a manager conversation or a web chat".
 
 This section owns the page's layout. What it shows is owned elsewhere: the tree
-by `FM-AREQ20` ([CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)),
+by `FM-REQ20` ([CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)),
 the conversations by [Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations),
 the changes sidebar by [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md),
 and the router by [External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router).
 The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).
 
-### WHOME-AREQ1: The app opens on the new-conversation page; the dashboard is a page of its own
+### WHOME-REQ1: The app opens on the new-conversation page; the dashboard is a page of its own
 
 Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
 at `/` (the GUI's window loads the WebUI's root):
 the left tree sidebar, an empty activity-feed column headed **"What should your
 fleet work on?"** with the normal composer (`InstructionsCard`) focused, and
-the live **Fleet** sidebar on the right (WHOME-AREQ6). Sending the first message
+the live **Fleet** sidebar on the right (WHOME-REQ6). Sending the first message
 turns the page into that conversation's page (`/c/<id>`, its task-details page
 in the GUI view;
-[WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)),
+[WebUI-Task-Details-Page.md → TDP-REQ17](WebUI-Task-Details-Page.md#tdp-req17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)),
 where the right sidebar switches back to **Changes**;
 a session's page stays `/tasks/<id>`. The home, the conversation page and the
 task-details page are one shell: the same top bar, status bar and sidebars
-(WHOME-AREQ7).
+(WHOME-REQ7).
 
 The **dashboard** of [Dashboard Layout](#dashboard-layout) is a page of its
 own at `/dashboard`, reached from the hamburger menu, and evolves separately
@@ -285,17 +285,17 @@ page now the default screen of the WebUI and the Electron app?"), and `/home`
 redirects to `/`, its query kept.
 
 Operator decision (2026-11-21, Q7): "`/dashboard` uses the new one-line status
-bar (TDP-AREQ21: New Conversation left, contextual shortcuts middle, inbox
+bar (TDP-REQ21: New Conversation left, contextual shortcuts middle, inbox
 group right), replacing its old app footer. Reuse the component the home/task
 pages use." The dashboard renders the home and task pages' page status bar,
 so the app frame's footer is the same one row there: the inbox's bell and
 Next in inbox with New conversation and All shortcuts, then the focused
 element's hints
-([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+([WebUI-Task-Details-Page.md → TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
 
-<a id="whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives"></a>
+<a id="whome-req2-the-left-sidebar-is-a-tree-conversations-then-initiatives"></a>
 
-### WHOME-AREQ2: The left sidebar is a tree: conversations, then Active Branches
+### WHOME-REQ2: The left sidebar is a tree: conversations, then Active Branches
 
 ☐ Amended (operator, 2026-11-18). The initiatives group is named for what it
 holds: "I guess we can also call it what it is - "Active Branches"?" (approved:
@@ -306,10 +306,10 @@ as a separate category". Feedback requests are not in the sidebar (they are
 Questions rows at the top of the central column): "The feedback requests
 should not appear in the sidebar. They are typically rendered in the central
 column when I switch between the inbox items"
-([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+([TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 "There is only one sidebar, both pages should get the same."
 
-The left sidebar is the tree of live work (`FM-AREQ20`, the
+The left sidebar is the tree of live work (`FM-REQ20`, the
 [Active tree](#task-details-page) of the task-details page made the default),
 in this order (ux-home design, agreed with the operator, 2026-11-19):
 
@@ -317,30 +317,30 @@ in this order (ux-home design, agreed with the operator, 2026-11-19):
    (operator, 2026-11-18: "New Conversation should be capitalized"), heads the
    group; the active conversations follow, newest activity first, then the
    settled ones, dimmed, until hidden
-   ([Manager-Agent.md → FM-AREQ46](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide)).
+   ([Manager-Agent.md → FM-REQ46](Manager-Agent.md#fm-req46-conversations-can-be-settled-and-settled-ones-sink-and-hide)).
 2. **Active Branches**: one top-level row per active branch
    ([Glossary → Active branch](Glossary.md)), labelled with the branch name (for
    example `ux-home`; with its repository when two repositories have a branch of
    that name). Every live session is listed under the branch it works in; there
    is no separate "Other sessions" group. A branch's progress over its
-   milestones campaigns is its row's pie (WHOME-AREQ8) and the progress popup
+   milestones campaigns is its row's pie (WHOME-REQ8) and the progress popup
    the pie opens
-   ([TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name));
+   ([TDP-REQ19](WebUI-Task-Details-Page.md#tdp-req19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name));
    the row shows no numbers for it.
 3. Expanding a branch row shows its sessions; a session, its sub-sessions,
-   forks and observed sub-agents, down to the leaves `FM-AREQ20` names, as an
+   forks and observed sub-agents, down to the leaves `FM-REQ20` names, as an
    indented tree.
 
 A row shows only a pie (its state), the title and the sub-session count
-(WHOME-AREQ8); clicking the count collapses or expands the subtree. Rows carry
+(WHOME-REQ8); clicking the count collapses or expands the subtree. Rows carry
 no numeric progress, badge, tag or unread marker. Branches are ordered by inbox
 rank, recomputed at most once a minute, and a hovered or focused row never
 moves (below). Past sessions and chats sit under a collapsed **History** group
-at the bottom, searched by the sidebar's filter box (WHOME-AREQ9), which speaks
+at the bottom, searched by the sidebar's filter box (WHOME-REQ9), which speaks
 the shared filter language and whose placeholder ends "Type ? for help"
 (decided 2026-11-19; ☐ Open: what History rows show, and whether History is the
 final placement). Clicking a row opens its page. The tree is computed from
-records with no LLM call (`FM-AREQ11`).
+records with no LLM call (`FM-REQ11`).
 
 **Branch order changes slowly.** The operator (2026-11-18): "I think the
 reordering of branch rows should be slow. I don't want constant fights between
@@ -416,9 +416,9 @@ per new session), and 41 of each with the feed down.
   `LiveLifecycle` story and a View test where a session appears, changes
   status and ends from the stand-in feed's frames.
 
-<a id="whome-areq3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
+<a id="whome-req3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
 
-### WHOME-AREQ3: Widening a sidebar reflows it; a double click on its toggle maximizes it
+### WHOME-REQ3: Widening a sidebar reflows it; a double click on its toggle maximizes it
 
 ☐ Amended (operator, 2026-11-18), replacing the full-screen button that opened
 the dashboard. The operator: "I imagined that the sidebar should be reactive
@@ -440,7 +440,7 @@ one of the sidebars is in full screen, toggling the other should also break the
 full screen and bring back the first one to a normal expanded state."
 
 - **Reflow by width.** The left sidebar lays its rows out by its own width,
-  with breakpoints: narrow, it is the list of WHOME-AREQ2; past a breakpoint
+  with breakpoints: narrow, it is the list of WHOME-REQ2; past a breakpoint
   (default 480 px; operator may revise) the branches and conversations reflow
   into a grid of cards like the dashboard's task cards (an auto-fill grid with a
   320 px minimum column, as [Dashboard Layout](#dashboard-layout)), gaining
@@ -468,9 +468,9 @@ full screen and bring back the first one to a normal expanded state."
   hamburger menu, and evolves on its own ("most likely it's going to diverge
   from being a simple session list viewer"). It also shows the undelivered
   inventory beside the active branches, as
-  [Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
+  [Manager-Agent.md → FM-REQ44](Manager-Agent.md#fm-req44-the-undelivered-inventory)
   specifies. The maximized sidebar is what full screen means; it is not the
-  dashboard (WHOME-AREQ1).
+  dashboard (WHOME-REQ1).
 - _Observed by:_ a unit test of the toggle state machine (every state, click
   and double click, and the other sidebar's toggle while one is maximized); a
   component test that the sidebar renders the list below the breakpoint and the
@@ -478,7 +478,7 @@ full screen and bring back the first one to a normal expanded state."
   sidebar within the animation time, shows cards and leaves `location.href`
   unchanged.
 
-### WHOME-AREQ4: The input names no model or repository; settings open the Advanced Launch Task dialog
+### WHOME-REQ4: The input names no model or repository; settings open the Advanced Launch Task dialog
 
 The new-conversation input box shows no model, agent, repository or branch
 selector by default. A **settings icon** beside the send button opens the
@@ -494,12 +494,12 @@ next message and is shown as a chip above the input box until cleared.
 Built for **Coding task** (branch `ux-gaps`, 2026-11-24; the operator: "You should build
 the gaps that were identified."): the dialog offers the task's Agent (the agent catalog),
 Repository ("No repository" and `GET /repos`) and Branch, then the Account row of that agent
-(WPAR-AREQ4), Fleet and Scheduling (POP-29); the next message is sent as
+(WPAR-REQ4), Fleet and Scheduling (POP-29); the next message is sent as
 `POST /api/v1/tasks` and opens the task, or, with Scheduling on, as `POST
 /api/v1/scheduled-tasks` and opens the scheduled task. Web chat from this page is still not
 wired (the input says so and keeps the text).
 
-### WHOME-AREQ5: Messages go through the router unless a mode is forced
+### WHOME-REQ5: Messages go through the router unless a mode is forced
 
 With **Send to: Auto**, every message sent from the new-conversation input
 first goes through the conversation-kind router, which picks a Manager
@@ -509,7 +509,7 @@ The page shows which way the message went and a one-click **Send to … instead*
 that re-sends it the other way (decided 2026-11-19). A message typed in an existing conversation goes
 to that conversation; the router runs only for new conversations.
 
-### WHOME-AREQ6: The right sidebar shows live Fleet state on a new conversation, and Changes inside a conversation
+### WHOME-REQ6: The right sidebar shows live Fleet state on a new conversation, and Changes inside a conversation
 
 ✓ Amended (operator, 2026-12-17). On the **new-conversation page** (`/`), instead
 of an empty Changes placeholder, the right column displays the live **Fleet**
@@ -521,19 +521,19 @@ per-machine activity), and live subscription/account-pool headroom
 (`GET /api/v1/account-limits` + SSE stream, degrading gracefully when
 unavailable). It contains only live operational metrics (no feature-ad or
 marketing copy) and uses the same top-bar right toggle ("Toggle the fleet
-sidebar"), resize handle, and double-click maximize controls of WHOME-AREQ3.
+sidebar"), resize handle, and double-click maximize controls of WHOME-REQ3.
 
 Once inside an existing conversation (`/c/<id>`) or session (`/tasks/<id>`),
 the right column switches back to the **Changes** sidebar
-([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)):
+([Task-Details-Review-Sidebar.md → RS-REQ9..RS-REQ14](Task-Details-Review-Sidebar.md#rs-req9-requirements-are-a-tab-of-their-own-and-come-first)):
 in a Manager conversation it shows the requirements to approve and the changes
 of the branches the Manager created; in a branch session it shows that branch.
 Feedback requests are Questions rows at the top of the centre column, not in
-the sidebar (RS-AREQ12; ☐ amended, operator 2026-11-18,
-[TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
-It opens on what needs the operator and follows the toggle of WHOME-AREQ3.
+the sidebar (RS-REQ12; ☐ amended, operator 2026-11-18,
+[TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+It opens on what needs the operator and follows the toggle of WHOME-REQ3.
 
-### WHOME-AREQ7: The home page is the task-details page's shell, Views and ViewModels, with one definition
+### WHOME-REQ7: The home page is the task-details page's shell, Views and ViewModels, with one definition
 
 ☐ Proposed (operator, 2026-11-18). The operator: "It should have reused more of
 the existing view models and views from the task details page. I think we should
@@ -546,30 +546,30 @@ for collapsing the sidebars are there, etc."
 
 - The home page and the Manager conversation page are built from the
   task-details page's Views and ViewModels wherever they fit: the three-column
-  shell, the sidebar tree (WHOME-AREQ2), the chat and terminal views, the
+  shell, the sidebar tree (WHOME-REQ2), the chat and terminal views, the
   changes sidebar with its diff viewer
-  ([RS-AREQ20](Task-Details-Review-Sidebar.md#rs-areq20-code-is-the-task-details-pages-diff-viewer)),
+  ([RS-REQ20](Task-Details-Review-Sidebar.md#rs-req20-code-is-the-task-details-pages-diff-viewer)),
   the Instructions Card and the Advanced Launch Task dialog. No parallel
   component exists for any of them.
 - The three pages share one shell: the same top bar
-  ([TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)),
+  ([TDP-REQ18](WebUI-Task-Details-Page.md#tdp-req18-the-top-bar-is-one-decluttered-row-shared-by-every-page)),
   status bar
-  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)),
-  left and right sidebars, resize handles and toggles (WHOME-AREQ3).
+  ([TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)),
+  left and right sidebars, resize handles and toggles (WHOME-REQ3).
 - There is one definition of each page: the route and its Storybook story
   render the same View and ViewModel and differ only in the injected services
   ([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md#page-views-and-viewmodels)
-  WTA-AREQ3 to WTA-AREQ7, WTA-AREQ10), so the demo and the story look the
+  WTA-REQ3 to WTA-REQ7, WTA-REQ10), so the demo and the story look the
   same for the same data.
 - The page is iterated on in Storybook: there is a story for the page and for
   each of its parts in each of its states (the tree, the conversation view,
   the changes sidebar, the empty and the loading states), and every
-  interaction works in them (WTA-AREQ11).
-- _Observed by:_ the WTA-AREQ6 enforcement check and a WTA-AREQ7 parity test
+  interaction works in them (WTA-REQ11).
+- _Observed by:_ the WTA-REQ6 enforcement check and a WTA-REQ7 parity test
   for the home page (the route and the story render the same ordered list of
   shell `data-testid` slots).
 
-### WHOME-AREQ8: A sidebar row is a pie, a title and a sub-session count
+### WHOME-REQ8: A sidebar row is a pie, a title and a sub-session count
 
 ✓ Implemented (`ProgressDot`, the home tree and the top bar; deliverable
 counting and both ratios since 2026-11-24, 47451327df). Operator requests of
@@ -595,7 +595,7 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   clicking the title opens the row's page.
 - **The pie.** One component is the progress and activity indicator everywhere
   (sidebar rows, the top bar,
-  [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
+  [TDP-REQ18](WebUI-Task-Details-Page.md#tdp-req18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
   a ring drawn as a colored outline with an empty center. Its color is the
   state's status token (Design-System.md § Status, through the one map
   `status-tone.ts`): running `--status-active` blue, starting violet, waiting
@@ -617,10 +617,10 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   indicators still haven't been made a bit smaller as I requested"; default:
   10 px in rows; operator may revise). Clicking a pie opens the progress popup
   of
-  [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
+  [TDP-REQ19](WebUI-Task-Details-Page.md#tdp-req19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
   for that row.
   - _Both ratios._ The pie's tooltip and accessible name, the top bar pie's
-    (TOP-12), the progress popup's overall progress (TDP-AREQ19), the
+    (TOP-12), the progress popup's overall progress (TDP-REQ19), the
     milestones viewer and a session card's progress row print the
     deliverables first, then the milestones:
     "9 of 19 deliverables · 0 of 3 milestones".
@@ -659,7 +659,7 @@ Operator decisions (2026-11-21):
   backs it, so the task page's header and its Files view title read
   `<title> · <fork name>` when the title does not already contain the name.
 
-### WHOME-AREQ9: The sidebar filter box speaks the filter language and says how to get help
+### WHOME-REQ9: The sidebar filter box speaks the filter language and says how to get help
 
 ☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator approved the
 filter language with sigils and the `?` key menu ("OK, I approve your filter
@@ -680,18 +680,18 @@ interface. I guess the search box should use the same background."
 - Its placeholder ends with "Type ? for help" (for example "Filter branches…
   Type ? for help"). So does every filter box of the WebUI that speaks the
   language (the right sidebar's,
-  [RS-AREQ19](Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)).
+  [RS-REQ19](Task-Details-Review-Sidebar.md#rs-req19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)).
 - The filter boxes of both sidebars and the top bar's search box share one
   background, a shade close to the interface's blue page background (one
   shared token; default: the page background lightened slightly; operator may
   revise) instead of a contrasting fill.
 - The filter boxes of the two sidebars are at the same vertical position
-  (RS-AREQ19).
+  (RS-REQ19).
 - _Observed by:_ the filter-language tests of the amendment above; a
   component test of the placeholder; a Playwright test that the two filter
   boxes' top edges are equal.
 
-### WHOME-AREQ10: Ctrl+Enter sends from the new-conversation page and stays there
+### WHOME-REQ10: Ctrl+Enter sends from the new-conversation page and stays there
 
 ☐ Proposed (operator, 2026-11-24): "On the new task page, there should be a
 keyboard shortcut (e.g. Ctrl+Enter) that sends the tasks for executin while
@@ -703,7 +703,7 @@ conversations/tasks".
 - **Ctrl+Enter** (**⌘+Enter** on macOS) sends the message, keeps the page, and
   clears the input at once with the focus left in it, ready for the next
   message. Several messages may be in flight at once: the input is not locked
-  while one is being sent. The Send to choice (WHOME-AREQ4) applies to each
+  while one is being sent. The Send to choice (WHOME-REQ4) applies to each
   and stays for the next: with **Coding task** each message creates a task
   with the dialog's agent, repository, branch, account, server and schedule
   (`POST /api/v1/tasks`, or `POST /api/v1/scheduled-tasks`); otherwise it
@@ -731,15 +731,14 @@ conversations/tasks".
   silently.
 - In an open conversation (and on the task page) Ctrl+Enter sends as Enter
   does: there is no page to leave.
-- With a completion menu open (WAC-AREQ4), Enter takes the highlighted
+- With a completion menu open (WAC-REQ4), Enter takes the highlighted
   completion; Ctrl+Enter still sends and stays.
 - `InstructionsCard` stays the normal composer with no extra inline "Send &
   stay" button. Instead, the right side of the status bar displays the
   contextual shortcut (`Ctrl+Enter` / `⌘Enter` **"Send in background"**) on
   the new-conversation page only, and the All shortcuts panel lists it under
   Composer ([Task Launch Keyboard Shortcuts](#task-launch-keyboard-shortcuts)).
-  It conflicts with no other shortcut: the other Ctrl+Enter bindings (saving an
-  AREQ card's edit, the comment and suggestion composers, the arena prompt)
+  It conflicts with no other shortcut: the other Ctrl+Enter bindings (saving a requirement card's edit, the comment and suggestion composers, the arena prompt)
   act only in their own fields.
 - _Observed by:_ `webui/app/src/pages/home/__tests__/home-page.test.tsx`
   ("rapid fire"): Ctrl+Enter starts conversations without navigating, clears
@@ -752,13 +751,13 @@ conversations/tasks".
 Amended (operator, 2026-11-18; 2026-11-19): this dashboard is a page of its own at
 `/dashboard`, reached from the hamburger menu; the app opens on the conversation page,
 and maximizing the left sidebar reflows it into cards without opening the dashboard
-([Home: the Conversation Page](#home-the-conversation-page), WHOME-AREQ1, WHOME-AREQ3).
+([Home: the Conversation Page](#home-the-conversation-page), WHOME-REQ1, WHOME-REQ3).
 
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
 a simple, task-focused design with two main areas:
 
 - **Header**: Navigation controls, centered search/breadcrumbs, input required indicator, and account menu.
-  - **Input Required Indicator** (the dashboard's header bar; on the home, Manager conversation and task-details pages the bell is at the left end of the status bar, followed by **Next in inbox**, [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
+  - **Input Required Indicator** (the dashboard's header bar; on the home, Manager conversation and task-details pages the bell is at the left end of the status bar, followed by **Next in inbox**, [TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
     - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
     - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
     - ✓ Implemented (Inbox Prioritization M5, 2026-11-05): the Input Required Modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
@@ -804,7 +803,7 @@ a simple, task-focused design with two main areas:
   - **Feedback requested (agent still working)**: Card shows a subtle feedback badge (existing "Needs Follow-up" badge) with the question preview. Clicking opens the Input Required Modal.
   - **No input needed**: Standard card appearance.
 
-  ##### Needs Input: Authoritative Requirements
+  ##### Needs Input: Requirements
 
   "Needs your input", the Input-Required inbox and its Prev / Next buttons
   ([Inbox-Prioritization.md § Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell))
@@ -812,7 +811,7 @@ a simple, task-focused design with two main areas:
   signals each agent gives and the detector are designed in
   [Session-Activity-States.md](Session-Activity-States.md).
 
-  ###### NI-AREQ1: A session whose sub-agents run does not need input
+  ###### NI-REQ1: A session whose sub-agents run does not need input
 
   ☐ Planned (operator request R15, 2026-11-05).
 
@@ -833,11 +832,11 @@ a simple, task-focused design with two main areas:
     Claude Code sessions, about nine in ten of the turn ends the classifier
     reported as needing input went on by themselves
     ([Session-Activity-States.md § Evidence](Session-Activity-States.md#evidence)).
-  - _Observed by:_ the scenario tests of NI-AREQ2, and the read-only sample
+  - _Observed by:_ the scenario tests of NI-REQ2, and the read-only sample
     of the real hub in
     [the milestone file](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
 
-  ###### NI-AREQ2: Scenario files that exercise sub-agents prove the classification at every step
+  ###### NI-REQ2: Scenario files that exercise sub-agents prove the classification at every step
 
   ☐ Planned (operator request R15, 2026-11-05).
 
@@ -846,7 +845,7 @@ a simple, task-focused design with two main areas:
   the real recorder, daemon and REST server and asserts that the reported
   state, "needs input" and the inbox match the expectation **after every
   step**, not only at the end. Each scenario whose sessions wait on
-  background work fails on the classifier that predates NI-AREQ1; the
+  background work fails on the classifier that predates NI-REQ1; the
   others are controls that it already gets right.
   - _Rationale:_ the operator: "We can surely get this right by designing
     scenario files that exercise sub-agents and making sure our detector
@@ -854,7 +853,7 @@ a simple, task-focused design with two main areas:
   - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
     play them (milestones NI-M1 and NI-M3).
 
-  ###### NI-AREQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
+  ###### NI-REQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
 
   _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr.
 
@@ -877,16 +876,16 @@ a simple, task-focused design with two main areas:
     It differs from `login_request`, a login Agent Harbor itself needs
     ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), and from
     a sign-in dialog the agent shows on its screen, which is an
-    [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`
+    [AQA-REQ4](Agent-Question-Automation.md#aqa-req4) prompt of kind `login`
     (`promptKind: login`). Credential rotation can raise a `login_request`, and
     `/login` can make the agent show its `login` prompt. Each is then its own
     wait, and the `login_expired` wait stays open until the session is resumed.
-  - _Observed by:_ a scenario of NI-AREQ2 that plays Claude Code's
+  - _Observed by:_ a scenario of NI-REQ2 that plays Claude Code's
     expired-login transcript line and a proxy-passed `401`, and expects
     `waiting_on_operator` / `login_expired` after the turn end and `working`
     after the resume.
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
-    ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
+    ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-REQ20](WebUI-Task-Details-Page.md#tdp-req20-the-search-box-completes-in-a-dropdown-below-it)).
     The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
     - **Specs and milestones**: Specification documents and milestone progress
     - **Task titles**: All task/session titles (current and historical)
@@ -1049,7 +1048,7 @@ session has no data for (a milestone, a summary) is not shown rather than invent
 
 #### Sessions beside tasks
 
-### WDASH-AREQ1: The dashboard lists every session the server knows `[status:delivered]`
+### WDASH-REQ1: The dashboard lists every session the server knows `[status:delivered]`
 
 Operator request R1 (2026-11-05): every `ah <agent>` session the hub knows is
 listed on the dashboard and opens its task-details page, from
@@ -1102,12 +1101,12 @@ host's daemon, and sessions started from the CLI.
   described above. The design is at
   [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams).
 
-### WINBOX-AREQ1: "Show all" in the bell's list opens the inbox page, every item as a long list of cards `[status:proposed]`
+### WINBOX-REQ1: "Show all" in the bell's list opens the inbox page, every item as a long list of cards `[status:proposed]`
 
 Operator request, 2026-12-03, verbatim: "the popup displayed when clicking
 the inbox bell icon should offer a way to take the user to a dedicated page
 where all inbox items are displayed as a long scrollable list (the same type
-of display we use to list all issues or AREQs). Focusing a card or clicking
+of display we use to list all issues or requirements). Focusing a card or clicking
 links inside it would still use the right column to load relevant content.
 The list should be sorted by the regular inbox priority and auto updated from
 time to time (not constantly as this may be too noisy)." (operator,
@@ -1115,7 +1114,7 @@ time to time (not constantly as this may be too noisy)." (operator,
 [Design-System/WebUI/inbox-page.md](Design-System/WebUI/inbox-page.md).
 
 - **The link.** The bell's list
-  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+  ([TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
   has **Show all** beside its heading, "Waiting for you": a link to the
   inbox page in the scope the current page was opened in (`org_id`,
   `project_id`). Following it closes the list. It is there whatever the list
@@ -1123,16 +1122,16 @@ time to time (not constantly as this may be too noisy)." (operator,
 - **The route.** `/inbox`; `?item=<session id>` names the focused item, so a
   focus survives a reload and can be linked. The page has the workspace
   index's shell
-  ([WSIX-AREQ4](Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)):
+  ([WSIX-REQ4](Workspace-Index.md#wsix-req4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)):
   the shared top bar (the title "Inbox", the global search), the left sidebar
   of running sessions, the centre column, the right sidebar, the shared status
   bar with the bell.
 - **The list.** The centre column is the browse page's card list, the one the
-  workspace index lists issues and AREQs with (`CardList`), in its column
+  workspace index lists issues and requirements with (`CardList`), in its column
   layout: one column of full-width cards (at least 600 px wide when the centre
   is, so the related-options matrix fits), a listbox whose cards are its
   options. There is no second list implementation. A card is the item's
-  answerable surface (WINBOX-AREQ2); collapsed, it shows what a row of the
+  answerable surface (WINBOX-REQ2); collapsed, it shows what a row of the
   bell's list shows (one component draws both). The page lists the whole inbox
   (`GET /api/v1/inbox` does not page; the inbox is the items waiting on one
   operator, tens, not thousands).
@@ -1146,11 +1145,11 @@ time to time (not constantly as this may be too noisy)." (operator,
   descendant) focus a card and show its context in the right sidebar: the
   item's header and **Open session** above the session's changes (the changes
   sidebar in the session's branch scope, as on the task page,
-  [RS-AREQ9](Task-Details-Review-Sidebar.md): its changes and AREQs). A click on
+  [RS-REQ9](Task-Details-Review-Sidebar.md): its changes and requirements). A click on
   the session's name in a card does the same: it does not leave the page (a
   middle click or "open in new tab" opens the task page, the link's address).
   The right sidebar holds no form: decisions are made in the cards
-  (WINBOX-AREQ2). Only **Open session** goes to the item's task page, as a
+  (WINBOX-REQ2). Only **Open session** goes to the item's task page, as a
   click in the bell's list does (the app's inbox then has it on screen, so Next
   and Prev walk on from it).
 - **The refresh rule.** The page reads the inbox when it opens, then once
@@ -1180,7 +1179,7 @@ time to time (not constantly as this may be too noisy)." (operator,
 - **Keyboard.** The list is one Tab stop with the `focus-ring`. When not
   typing: `j` / ArrowDown and `k` / ArrowUp move one card, Enter moves into the
   focused card's form (its first control), `p` or Space opens its peek
-  (WINBOX-AREQ3), Escape leaves a form back to the list and, from the list,
+  (WINBOX-REQ3), Escape leaves a form back to the list and, from the list,
   clears the focus; Alt+[ and Alt+] still walk the inbox. Keys typed into a
   field, a composer or a terminal are the field's. The controls in a card and
   in the right sidebar are Tab stops with the `focus-ring`.
@@ -1190,7 +1189,7 @@ time to time (not constantly as this may be too noisy)." (operator,
   view is instant; the skeletons pulse only while motion is on. Nothing
   animates when a read arrives.
 
-### WINBOX-AREQ2: The cards are where the work happens, each kind answered in place `[status:proposed]`
+### WINBOX-REQ2: The cards are where the work happens, each kind answered in place `[status:proposed]`
 
 Operator requests, 2026-12-03, verbatim: "So, what goes into the inbox as data
 now? My expectation was that it will show the questions/feedback-requests forms
@@ -1210,14 +1209,14 @@ question or an approval, worked top to bottom in the cards.
   changes sidebar) uses for it, mounted as is, submitting through the same
   call: a blocked question or permission gate the question form; a Manager's
   reframed question the reframed form with its related-options matrix and the
-  agent's original under "Ask the agent's question instead" (TDP-AREQ26), not
+  agent's original under "Ask the agent's question instead" (TDP-REQ26), not
   the raw agent question; an async feedback request the feedback form; an
   ended turn the agent's last message (bounded, **more** expands it) and the
   reply composer that sends the session's next turn; an approval request, a
   budget pause and a login request their task-page cards; a security approval
-  (sudo or egress) the task page's gate card; an AREQ approval the changes
-  sidebar's AREQ card (Approve / Reject / Comment); an interactive command its
-  terminal ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+  (sudo or egress) the task page's gate card; a requirement approval the changes
+  sidebar's requirement card (Approve / Reject / Comment); an interactive command its
+  terminal ([Agent-Anti-Halting.md → AAH-REQ5](Agent-Anti-Halting.md#aah-req5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
   Approvals show the decision first (what will happen, Approve / Reject), the
   evidence under **more**. An item the Manager acted on shows its one-line note.
 - **Expanded by default, collapsible.** A toolbar toggle, **Expand all** /
@@ -1228,15 +1227,15 @@ question or an approval, worked top to bottom in the cards.
   to the next card's first control.
 - **A read never takes a form away.** A card whose form has unsent input or
   the focus keeps what it shows; its fresh copy is held behind the refresh
-  control like a new order (WINBOX-AREQ1, "The refresh rule").
-- **New kinds.** Security approvals, AREQ approvals and interactive commands
+  control like a new order (WINBOX-REQ1, "The refresh rule").
+- **New kinds.** Security approvals, requirement approvals and interactive commands
   are inbox items
   ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items),
   [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)). Gap (2026-12-03):
   the server does not produce them yet; the WebUI renders them from the
   stand-in.
 
-### WINBOX-AREQ3: Every card can peek into its session's activity `[status:proposed]`
+### WINBOX-REQ3: Every card can peek into its session's activity `[status:proposed]`
 
 Operator request, 2026-12-03, verbatim: "Typically each card should allow me to
 somehow quickly peek into the activity feed of its originating session
@@ -1244,17 +1243,17 @@ somehow" (operator, 2026-12-03). Design brief: INBP-13.
 
 - **Peek** on every card (and `p` or Space when not typing) opens the session's
   latest activity under the card: the task page's activity feed in its embedded
-  size (as TDP-AREQ26's embedded session view), read-only, scrolled to the end,
+  size (as TDP-REQ26's embedded session view), read-only, scrolled to the end,
   `max(320px, 40vh)` high, one Tab stop; Escape closes it.
 - One peek is open at a time. It reads the session's events only when opened;
   a closed card reads nothing. It follows `ui.motion`.
 - **Open session** still opens the task page.
 
-<a id="wnotes-areq1-the-notes-page-lists-the-rough-notes"></a>
+<a id="wnotes-req1-the-notes-page-lists-the-rough-notes"></a>
 
-### WNOTES-AREQ1: The Notes page lists the rough notes `[status:proposed]`
+### WNOTES-REQ1: The Notes page lists the rough notes `[status:proposed]`
 
-_Approved 2026-12-04 by ZK (mobile-pwa, WNOTES-AREQ1)._ It details the
+_Approved 2026-12-04 by ZK (mobile-pwa, WNOTES-REQ1)._ It details the
 Notes page that [Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes)
 names (approved 2026-11-27), over the notes routes of
 [API.md](REST-Service/API.md) (`GET /api/v1/voice/notes`, its audio and
@@ -1277,10 +1276,10 @@ names (approved 2026-11-27), over the notes routes of
   "No notes"), and "Record a note".
 - **Distil** is not on this page until the Manager's distil step exists
   ([Manager-Agent.md → Distilling voice notes](Manager-Agent.md#distilling-voice-notes)).
-- On a phone it follows [WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone).
+- On a phone it follows [WUI-PHONE-REQ1](#wui-phone-req1-the-shell-on-a-phone).
 - **A browse page.** _Approved 2026-12-05 by ZK (mobile-pwa, the Notes page
   amendment after ux-home's review)._ `/notes` is drawn in the shell that the inbox page
-  and the workspace index share (WINBOX-AREQ1, WSIX-AREQ4): the task page's
+  and the workspace index share (WINBOX-REQ1, WSIX-REQ4): the task page's
   top bar with the sidebars' toggles and the search box, the left sidebar,
   and the status bar. The notes are that shell's card list in the centre
   column, below the status choice and "Record a note": one Tab stop; `j` and
@@ -1529,12 +1528,12 @@ pairing. See [ArenaMode.md](ArenaMode.md) for the full specification.
 
 Accessed via an Options button, the Advanced Options Modal provides:
 
-- ☐ **Send to** (the operator, 2026-11-18, asked to choose "whether I'm sending a prompt to a manager or not, under what model"): Auto (the router), Manager conversation, Web chat, or Coding task (decided 2026-11-19); opened from the home input's settings icon as the **Advanced Launch Task dialog** ([WHOME-AREQ4](#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
+- ☐ **Send to** (the operator, 2026-11-18, asked to choose "whether I'm sending a prompt to a manager or not, under what model"): Auto (the router), Manager conversation, Web chat, or Coding task (decided 2026-11-19); opened from the home input's settings icon as the **Advanced Launch Task dialog** ([WHOME-REQ4](#whome-req4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
 - **Execution strategy**: Auto (default), One-off, Planning, Research, Custom
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
 - **Timeout settings**: Session duration limits
-- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry. The launch request carries one `agents[]` entry per agent of the draft (with `count` when the draft has several instances of it), so each row's choice lands on its own entry.
+- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-REQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-REQ2). The default is the `balanced` Auto entry. The launch request carries one `agents[]` entry per agent of the draft (with `count` when the draft has several instances of it), so each row's choice lands on its own entry.
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
 - **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.
@@ -1624,19 +1623,19 @@ The completion is computed by the server
 ([API.md → Composer Autocomplete](REST-Service/API.md#composer-autocomplete));
 the WebUI tokenizes, shows and edits.
 
-###### WAC-AREQ1: One autocomplete in every composer
+###### WAC-REQ1: One autocomplete in every composer
 
 ☐ Proposed. The new-conversation page, a conversation's reply input, the task
 page's follow-up, the Manager popup and the dashboard's draft card all use
 one field (`ComposerField`), one ViewModel (`AutocompleteVM`,
 `webui/shared/src/viewmodel/autocomplete-vm.ts`) and one menu
 (`AutocompleteMenu`). A composer differs only by its **mode** and its context
-(WAC-AREQ2); no composer has a completion of its own.
+(WAC-REQ2); no composer has a completion of its own.
 
 - _Observed by:_ `webui/shared/src/viewmodel/__tests__/autocomplete-vm.test.ts`;
   the stories `task-details-instructionscard--autocomplete-*`.
 
-###### WAC-AREQ2: The mode decides what is offered and what it completes against
+###### WAC-REQ2: The mode decides what is offered and what it completes against
 
 ☐ Proposed. A composer is in **new-task** mode when what it sends starts
 something (the new-conversation page, the dashboard's draft card) and in
@@ -1644,18 +1643,18 @@ something (the new-conversation page, the dashboard's draft card) and in
 the Manager popup, an open Manager conversation, which goes to the fork that
 serves it).
 
-|                                | New task                                                                                                                                                                            | Running session                                                                                                            |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Completes against              | the repository the task names, at its branch (the draft's chips); with none named (the new-conversation page, WHOME-AREQ4), the workspace's, else the most recently used repository | the session's own workspace, so the files the agent added or changed are offered (`session_id`)                            |
-| `@` files                      | the repository's tracked files                                                                                                                                                      | the session workspace's files, the agent's additions marked "added in this session"                                        |
-| `/`                            | the repository's workflows (`.agents/workflows/`)                                                                                                                                   | the agent's commands (the harness's own slash commands, such as `/compact`), then the workflows                            |
-| `` ` `` shell commands         | offered (the dashboard's command palette)                                                                                                                                           | not offered: the agent is not a shell ([CLI/completion.md](CLI/completion.md#ah-autocomplete): "a dashboard-only surface") |
-| Workspace terms (a plain word) | when the deployment turns them on (`workspace-suggestions`, default off as in the TUI)                                                                                              | the same, from the session's workspace                                                                                     |
-| `/` and `~` filesystem paths   | not offered: they complete the operator's own machine, which the browser does not have; the TUI keeps them                                                                          | not offered                                                                                                                |
-| ↑ history (empty input)        | the operator's earlier task prompts in this context                                                                                                                                 | the operator's earlier messages to this session                                                                            |
-| Menu header                    | "Workflows", "Files"… "for the new task"                                                                                                                                            | "Agent commands and workflows", "Files"… "in this session"                                                                 |
+|                                | New task                                                                                                                                                                           | Running session                                                                                                            |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Completes against              | the repository the task names, at its branch (the draft's chips); with none named (the new-conversation page, WHOME-REQ4), the workspace's, else the most recently used repository | the session's own workspace, so the files the agent added or changed are offered (`session_id`)                            |
+| `@` files                      | the repository's tracked files                                                                                                                                                     | the session workspace's files, the agent's additions marked "added in this session"                                        |
+| `/`                            | the repository's workflows (`.agents/workflows/`)                                                                                                                                  | the agent's commands (the harness's own slash commands, such as `/compact`), then the workflows                            |
+| `` ` `` shell commands         | offered (the dashboard's command palette)                                                                                                                                          | not offered: the agent is not a shell ([CLI/completion.md](CLI/completion.md#ah-autocomplete): "a dashboard-only surface") |
+| Workspace terms (a plain word) | when the deployment turns them on (`workspace-suggestions`, default off as in the TUI)                                                                                             | the same, from the session's workspace                                                                                     |
+| `/` and `~` filesystem paths   | not offered: they complete the operator's own machine, which the browser does not have; the TUI keeps them                                                                         | not offered                                                                                                                |
+| ↑ history (empty input)        | the operator's earlier task prompts in this context                                                                                                                                | the operator's earlier messages to this session                                                                            |
+| Menu header                    | "Workflows", "Files"… "for the new task"                                                                                                                                           | "Agent commands and workflows", "Files"… "in this session"                                                                 |
 
-###### WAC-AREQ3: Token rules
+###### WAC-REQ3: Token rules
 
 ☐ Proposed. A trigger counts only at a token start: the line's start, or after
 whitespace, `"` or `'`; `src/lib.rs` and `user@example.com` open nothing. The
@@ -1666,7 +1665,7 @@ click) re-evaluates the token under the caret. A completion replaces the whole
 token, trigger included, followed by a space; a directory ends with `/` and
 keeps the menu open to descend.
 
-###### WAC-AREQ4: Keys
+###### WAC-REQ4: Keys
 
 ☐ Proposed. While the menu shows candidates:
 
@@ -1677,7 +1676,7 @@ keeps the menu open to descend.
 | Enter                             | insert the highlighted row, else the first                                                                                                                       |
 | Escape                            | close the menu; it stays closed until the text changes                                                                                                           |
 | Pointer                           | hovering highlights, a click inserts; the field keeps the focus and caret                                                                                        |
-| Ctrl+Enter / ⌘+Enter, Shift+Enter | unchanged: send (and stay, WHOME-AREQ10), new line                                                                                                               |
+| Ctrl+Enter / ⌘+Enter, Shift+Enter | unchanged: send (and stay, WHOME-REQ10), new line                                                                                                                |
 
 With no menu, ↑ in an empty input recalls the previous prompt of the history
 and ↓ the next (Task-Entry-TUI-PRD §3.1 `keys:history-prev`); a recalled
@@ -1685,14 +1684,14 @@ prompt that is edited leaves the history. The TUI's Right-arrow quick select
 is not taken: the TUI's own code does not implement it (its arrows move the
 caret).
 
-###### WAC-AREQ5: Ghost text
+###### WAC-REQ5: Ghost text
 
 ☐ Proposed. At a line's end the field shows, after the caret, the shared
 continuation of every candidate (the lighter dim) then the rest of the
 shortest one (brighter); with a row highlighted, the rest of that row. Nothing
 is drawn over typed text.
 
-###### WAC-AREQ6: The server completes
+###### WAC-REQ6: The server completes
 
 ☐ Proposed. The composer asks `GET /api/v1/autocomplete` with the trigger, the
 needle, the mode and the context (`repository_id` and `branch`, `session_id`,
@@ -1704,7 +1703,7 @@ the context names (a session: its `vcs.repo_url` matched to an indexed
 repository), which offers neither the session's workspace nor the agent's
 commands. The history is `GET /api/v1/prompt-history`.
 
-###### WAC-AREQ7: Every state is visible
+###### WAC-REQ7: Every state is visible
 
 ☐ Proposed. The menu says "Searching…" while the first answer is awaited (a
 repeated needle opens at once from the cache, then refreshes), "Nothing
@@ -1712,11 +1711,11 @@ matches “…”." when there is nothing, and "Completion is unavailable." with
 the reason when it cannot ask (no indexed repository, the server lacks the
 route, the request failed). It never fails silently.
 
-###### WAC-AREQ8: Accessibility
+###### WAC-REQ8: Accessibility
 
 ☐ Proposed. The field carries `aria-autocomplete="list"`, `aria-controls` the
 listbox and `aria-activedescendant` the highlighted option; each row is an
-`option` with `aria-selected`; the states of WAC-AREQ7 are `role="status"`.
+`option` with `aria-selected`; the states of WAC-REQ7 are `role="status"`.
 Each row shows its kind as a word and an icon, never by colour alone.
 
 ##### Task Launch Keyboard Shortcuts
@@ -1724,17 +1723,17 @@ Each row shows its kind as a word and an icon, never by colour alone.
 In the composer (every page; the status bar shows those of the focused field,
 and the All shortcuts panel lists them under Composer):
 
-| Action                      | Shortcut                                                                                |
-| --------------------------- | --------------------------------------------------------------------------------------- |
-| Send / launch task          | Enter (in the text area; Go)                                                            |
-| Send in background          | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-AREQ10; elsewhere it sends as Enter) |
-| New line                    | Shift+Enter                                                                             |
-| Completion: choose / insert | ↑ ↓ / Tab, Enter (WAC-AREQ4)                                                            |
-| Dismiss the completion menu | Escape                                                                                  |
-| Previous / next prompt      | ↑ / ↓ in an empty text area                                                             |
-| Open options                | Ctrl+Shift+O / Cmd+Shift+O                                                              |
-| Next field                  | Tab                                                                                     |
-| Previous field              | Shift+Tab                                                                               |
+| Action                      | Shortcut                                                                               |
+| --------------------------- | -------------------------------------------------------------------------------------- |
+| Send / launch task          | Enter (in the text area; Go)                                                           |
+| Send in background          | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-REQ10; elsewhere it sends as Enter) |
+| New line                    | Shift+Enter                                                                            |
+| Completion: choose / insert | ↑ ↓ / Tab, Enter (WAC-REQ4)                                                            |
+| Dismiss the completion menu | Escape                                                                                 |
+| Previous / next prompt      | ↑ / ↓ in an empty text area                                                            |
+| Open options                | Ctrl+Shift+O / Cmd+Shift+O                                                             |
+| Next field                  | Tab                                                                                    |
+| Previous field              | Shift+Tab                                                                              |
 
 #### Task Details Page
 
@@ -1742,35 +1741,35 @@ Clicking on any task card navigates to a task-specific details page (route-linke
 
 ##### Operator Design Decisions (2026-11-05)
 
-After using the page on the real fleet the operator called it "very user-unfriendly" and made the eight decisions below, and later reported that the Storybook top bar's status chips overlap the breadcrumb text (a ninth requirement, no overlap at any width), and two more: opening a sidebar resizes the terminal and hides none of it, and Activity and Terminal switch by visibility only. Each is a numbered requirement (`TDP-AREQ1` to `TDP-AREQ15`) with its design and observable check in [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md), tracked by the [milestone ledger](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org). They are operator decisions: the quoted text is verbatim, and where a bullet elsewhere in this section contradicts one of them, the decision wins and the other bullet is corrected when it is next touched. The Storybook task-details design of April 2026 (`Pages.stories.tsx` `TaskDetailsPage` as of commit `c82ebc612f1`, with `SessionBreadcrumbs`, `HeroCard`, `InstructionsCard` and `SessionTimelineScrubber`) is the **reference design** for the page and the live route follows it (see the departures table below).
+After using the page on the real fleet the operator called it "very user-unfriendly" and made the eight decisions below, and later reported that the Storybook top bar's status chips overlap the breadcrumb text (a ninth requirement, no overlap at any width), and two more: opening a sidebar resizes the terminal and hides none of it, and Activity and Terminal switch by visibility only. Each is a numbered requirement (`TDP-REQ1` to `TDP-REQ15`) with its design and observable check in [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md), tracked by the [milestone ledger](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org). They are operator decisions: the quoted text is verbatim, and where a bullet elsewhere in this section contradicts one of them, the decision wins and the other bullet is corrected when it is next touched. The Storybook task-details design of April 2026 (`Pages.stories.tsx` `TaskDetailsPage` as of commit `c82ebc612f1`, with `SessionBreadcrumbs`, `HeroCard`, `InstructionsCard` and `SessionTimelineScrubber`) is the **reference design** for the page and the live route follows it (see the departures table below).
 
 1. **Instant "Next" through pre-loading and off-screen rendering.** _"The UI should perform some pre-loading and off-screen rendering, so when I click the Next button, this is an immediate change (just something in the DOM gets hidden and another thing gets unhidden)."_
    - The page keeps the **next inbox item** (the one the [next-item selector](Inbox-Prioritization.md#next-item-selector) would pick) mounted off-screen: its page content, its terminal attachment and its latest snapshot are loaded and rendered, hidden with `hidden`, `inert` and `aria-hidden`, so activating Next swaps visibility and nothing else. No fetch, route load, WebSocket handshake or xterm.js mount happens on the click path.
    - A warm item is **read-only until shown**: its terminal attaches as a watch-only follower (no keystrokes are forwarded, whatever the input focus), its question form cannot be submitted and it records no "seen" marks. Showing it upgrades it to interactive; the item that was shown stays warm for Prev.
    - The warm set is bounded (shown, next and previous). An item leaves the set when the selector stops proposing it or the set overflows, and its terminal attachment is closed then. A hidden terminal obeys Terminal size & column layout below: attaching it never changes the PTY size.
    - If the selector re-ranks while an item warms, the stale warm item is dropped and the new answer warms. Next shows the item that is warm for the current selector answer and falls back to a normal load only when none is ready (the first click after a cold start).
-   - Ownership: the selector and its navigation (the status bar's bell and Next in inbox, and Alt+[ back, TDP-AREQ21) belong to the inbox work; this section specifies only the warm-cache contract that navigation relies on.
+   - Ownership: the selector and its navigation (the status bar's bell and Next in inbox, and Alt+[ back, TDP-REQ21) belong to the inbox work; this section specifies only the warm-cache contract that navigation relies on.
 2. **One top bar, no redundant breadcrumbs.** _"The top-bar design doesn't match the spec IMO. It has two redundant breadcrumbs."_
-   - The page has exactly **one** header row, the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9) of 2026-11-18/19: left sidebar toggle, hamburger menu (decision 8), workspace selector, title (title first, TOP-63), pie, priority chevrons (decision 5), active-agent icons, then the Share and Open in IDE icons, search and the right sidebar toggle; the inbox is in the status bar (TDP-AREQ21). The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb; its first item is the workspace selector (amended 2026-11-18, TDP-AREQ2), shown once; the hamburger menu's Dashboard entry is the way back.
+   - The page has exactly **one** header row, the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9) of 2026-11-18/19: left sidebar toggle, hamburger menu (decision 8), workspace selector, title (title first, TOP-63), pie, priority chevrons (decision 5), active-agent icons, then the Share and Open in IDE icons, search and the right sidebar toggle; the inbox is in the status bar (TDP-REQ21). The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb; its first item is the workspace selector (amended 2026-11-18, TDP-REQ2), shown once; the hamburger menu's Dashboard entry is the way back.
 3. **The earlier Storybook design is the reference.** _"In the past I've worked on the design of the task details page in StoryBook ... see if the design I had created back then is still there."_ It is; see the departures table below.
 4. **No Instructions Card while the terminal is shown.** _"When the terminal is displayed, the agent instructions card at the bottom of the screen doesn't need to be displayed because the native TUI of the third party agent has its own input box."_
-   - In the TUI and LLM views the bottom Instructions Card collapses to its bottom row (the view switch, the indicator group and, in TUI, **Watch only**; [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)) and the terminal takes the rest of the space. The GUI view keeps the whole card. For an ended or watch-only terminal the composer stays hidden too; instructions to such a session are sent from the GUI view.
+   - In the TUI and LLM views the bottom Instructions Card collapses to its bottom row (the view switch, the indicator group and, in TUI, **Watch only**; [TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)) and the terminal takes the rest of the space. The GUI view keeps the whole card. For an ended or watch-only terminal the composer stays hidden too; instructions to such a session are sent from the GUI view.
 5. **Priority is a light indicator in the top bar.** _"The row that is used to specify the priority is not needed. The priority can be visualized as some kind of light indicator (with multiple upward pointing chevrons) to indicate the priority. Clicking on it brings a menu to set the priority. This can be just in front of the task name in the top bar."_
    - The priority part of the inbox strip row is removed. A **priority light** sits between the pie and the task title: upward chevrons laid side by side, with a glow in the existing priority tones (three chevrons are always drawn; `urgent` lights three, `high` two, `normal` one, `low` none). It has an accessible name ("Priority: high") and a tooltip. Clicking opens a menu with one entry per level, the current one checked; choosing calls the same priority API the row used.
    - Warmth and the selector's explanation line are not priority: they stay with the inbox strip.
 6. **Portal and Account limits leave the top bar.** _"The Portal and Account limits links should not take space in the top bar."_ They live in the hamburger menu (decision 8).
 7. **The session timeline is a discreet strip on the top bar.** _"I think the timeline is interesting, but I think we can make it much more discreet by drawing it as the bottom layer of the top bar. The primary value for me is the fact that it can quickly show the moments this task was idle. Placing the mouse over the timeline can show a tooltip-like popup with the nearest event (where events are things like started sessions, compactions, commits, etc). These events can have clickable information that allows you to examine the respective item of interest."_ (This replaces the earlier request to make the control self-explanatory with a legend.)
-   - The scrubber becomes a thin strip along the top edge of the viewport, above the header row (amended 2026-11-18, TDP-AREQ7), in subtle low-contrast tones. Its main encoding is active versus idle time (idle spans drawn distinct, using the idle model of Session-Analytics.md). Hovering shows a popup with the nearest event (session started or ended, compaction, commit, question, sub-agent, turn end, recorded moment) whose links open the item: the commit's diff, the moment's screen (click-to-seek), the compaction summary, the session. Fork here (the "Create Branch" of before, renamed by the operator on 2026-11-18) stays reachable from the popup on a snapshot moment. Details and checks: TDP-AREQ7. Two further requirements come from the operator's report that the sessions sidebar empties after rapid Next and does not follow the focused session: it keeps the last good list and says when it is stale (TDP-AREQ12), and its highlight is the route's session (TDP-AREQ13).
+   - The scrubber becomes a thin strip along the top edge of the viewport, above the header row (amended 2026-11-18, TDP-REQ7), in subtle low-contrast tones. Its main encoding is active versus idle time (idle spans drawn distinct, using the idle model of Session-Analytics.md). Hovering shows a popup with the nearest event (session started or ended, compaction, commit, question, sub-agent, turn end, recorded moment) whose links open the item: the commit's diff, the moment's screen (click-to-seek), the compaction summary, the session. Fork here (the "Create Branch" of before, renamed by the operator on 2026-11-18) stays reachable from the popup on a snapshot moment. Details and checks: TDP-REQ7. Two further requirements come from the operator's report that the sessions sidebar empties after rapid Next and does not follow the focused session: it keeps the last good list and says when it is stale (TDP-REQ12), and its highlight is the route's session (TDP-REQ13).
 8. **The brand label becomes a hamburger menu.** _"The 'Agent Harbor' label in the top bar can just be hamburger menu where everything is discoverable."_
    - The logo and label are replaced by a hamburger button opening a menu with **every navigation destination**: Dashboard, Portal (every portal page the deployment shows), Account limits, Analytics, Org & Heartbeat, Settings and any other destination the navbar carries. Only task-relevant controls remain in the top bar. The menu is built from the nav registry, so a new destination is added there, not in the bar. It is keyboard operable (Enter/Space opens, arrows move, Escape closes and returns focus) and every entry is a real link.
 
 **Operator decisions of 2026-11-18 and 2026-11-19.** The operator's later
 decisions about the shared page shell (one top-bar row, the status bar, the
 timeline at the top edge, the Instructions Card's bottom row, the cardless
-feed, the feedback rows) are TDP-AREQ18 to TDP-AREQ25 in
+feed, the feedback rows) are TDP-REQ18 to TDP-REQ25 in
 [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md); the left sidebar,
-the sidebar toggles and the home page are WHOME-AREQ2, WHOME-AREQ3 and
-WHOME-AREQ7 to WHOME-AREQ9 above; the right sidebar is RS-AREQ9 to RS-AREQ20 in
+the sidebar toggles and the home page are WHOME-REQ2, WHOME-REQ3 and
+WHOME-REQ7 to WHOME-REQ9 above; the right sidebar is RS-REQ9 to RS-REQ20 in
 [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md). Where a bullet
 in this section differs from them, they win.
 
@@ -1797,18 +1796,18 @@ in this section differs from them, they win.
         - **Merging**: A session can have multiple parents (e.g., supervisor merges implementation + review outputs)
         - **Compaction continuations**: When an agent's context is compacted, the continuation session is the same logical session in a new context window. Compaction is visually indicated (not hidden) so users can inspect the starting prompt after compaction and understand where context boundaries fell.
         - **Parallel roots**: Multiple agents starting independently on the same task create multiple root sessions
-      - **Breadcrumb Bar**: the workspace selector, then the pie, the priority chevrons, the title and the active-agent icons (the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)); until 2026-11-18 it was "workspace → task description → fork name [progress bar]"
-        - ☐ Amended (operator, 2026-11-18/19): the breadcrumb is the workspace selector, then the pie, the priority chevrons, the title (plain text, longer maximum width, not a dropdown) and the active-agent icons; there is no progress bar, no "N/M" count and no copy button. The pie opens the anchored Task Progress Viewer, whose top row holds the branch name with its copy button. Where the bullets below differ, [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page) and [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name) win.
-        - **Workspace selector**: the first item; the workspace name with a dropdown of the workspaces ([Workspace Navigation](#workspace-navigation), TDP-AREQ2). The hamburger menu's Dashboard entry leads to the dashboard.
-        - **Pie and priority**: the progress-and-activity ring (WHOME-AREQ8), which opens the **Task Progress Viewer** anchored below it (TDP-AREQ19), then the priority chevrons, laid side by side (TDP-AREQ5).
-        - **Task description**: Human-readable task title, plain text with the full title in a tooltip (maximum width at least 40 rem, truncates first with ellipsis). There is no copy button beside it; the branch name and its copy button head the Task Progress Viewer (TDP-AREQ19).
+      - **Breadcrumb Bar**: the workspace selector, then the pie, the priority chevrons, the title and the active-agent icons (the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9)); until 2026-11-18 it was "workspace → task description → fork name [progress bar]"
+        - ☐ Amended (operator, 2026-11-18/19): the breadcrumb is the workspace selector, then the pie, the priority chevrons, the title (plain text, longer maximum width, not a dropdown) and the active-agent icons; there is no progress bar, no "N/M" count and no copy button. The pie opens the anchored Task Progress Viewer, whose top row holds the branch name with its copy button. Where the bullets below differ, [TDP-REQ18](WebUI-Task-Details-Page.md#tdp-req18-the-top-bar-is-one-decluttered-row-shared-by-every-page) and [TDP-REQ19](WebUI-Task-Details-Page.md#tdp-req19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name) win.
+        - **Workspace selector**: the first item; the workspace name with a dropdown of the workspaces ([Workspace Navigation](#workspace-navigation), TDP-REQ2). The hamburger menu's Dashboard entry leads to the dashboard.
+        - **Pie and priority**: the progress-and-activity ring (WHOME-REQ8), which opens the **Task Progress Viewer** anchored below it (TDP-REQ19), then the priority chevrons, laid side by side (TDP-REQ5).
+        - **Task description**: Human-readable task title, plain text with the full title in a tooltip (maximum width at least 40 rem, truncates first with ellipsis). There is no copy button beside it; the branch name and its copy button head the Task Progress Viewer (TDP-REQ19).
         - **Fork name**: not in the row, which has no slot for it (Header model, 2026-11-18). As specified before: the currently viewed execution fork. Default name matches the selected agent name (e.g., "Claude Opus 4.6"). When the user explicitly forks the timeline, Agent Harbor assigns a descriptive fork name. No dropdown chevron — the fork name is plain text.
-        - **No progress bar** and no "N/M" count (TDP-AREQ18). The **Task Progress Viewer** the pie opens is an anchored popup, never full screen, whose top row holds the branch name with its copy button and the **[Milestones | Sessions]** switch.
+        - **No progress bar** and no "N/M" count (TDP-REQ18). The **Task Progress Viewer** the pie opens is an anchored popup, never full screen, whose top row holds the branch name with its copy button and the **[Milestones | Sessions]** switch.
       - **Compaction Inspection**: When viewing a compaction continuation session:
         - The activity timeline shows a **compaction boundary card** at the top: "Context compacted — continued from [session]" with a clickable link to the prior segment
         - An expandable section shows the **starting prompt after compaction** — the summary/context that was injected to bootstrap the continuation session
         - The breadcrumb shows the segment number: "Implementation (2/3)" indicating part 2 of 3 compaction segments
-      - **Session Navigator** (☐ amended 2026-11-18: the title no longer opens a dropdown; the sessions are the progress popup's Sessions view, TDP-AREQ18, a default the operator may revise): the **Sessions** view of the Task Progress Viewer, which the pie opens, is a grouped navigator showing all sessions for the current task:
+      - **Session Navigator** (☐ amended 2026-11-18: the title no longer opens a dropdown; the sessions are the progress popup's Sessions view, TDP-REQ18, a default the operator may revise): the **Sessions** view of the Task Progress Viewer, which the pie opens, is a grouped navigator showing all sessions for the current task:
         - **Grouped by role**: Manager, Implementation, Reviews, Coordination, Research
         - **Status indicators**: Colored dots (`--status-success` completed, pulsing `--status-active` running, `--status-error` failed, `--status-queued` queued)
         - **Compaction display**: Continuations shown as a chain within the session entry. Each compaction segment is individually clickable. A compaction icon (⟳ or chain-link) visually distinguishes compaction transitions from true forks. Clicking a segment navigates to that session and shows the compaction boundary card with starting prompt. Segment count displayed, e.g., "Implementation (part 2 of 3)".
@@ -1845,10 +1844,10 @@ in this section differs from them, they win.
 
       Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** after the title, the pie and the priority chevrons, before the separator that precedes the Share and Open in IDE icons:
       - **Live count**: an `{N} live` label at the leading edge of the pill (e.g., `4 live`).
-      - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
+      - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-REQ18).
       - **Leaf avatars**: one icon per non-Manager active session, no larger than the header's other icons (default 16 px). Each is a plain glyph in the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning): a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`), without a ring or a pulsing status dot. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator, but one click away.
       - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
-      - ☐ **The Manager paired with an asker** (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): when the shown item is a Manager's reframed question, the Manager's event fork's glyph is drawn directly before the session it asks for, the two on one shared tinted fill with no border of their own, and either glyph, a toggle button, switches the transcript ([WebUI-Task-Details-Page.md → TDP-AREQ26](WebUI-Task-Details-Page.md#tdp-areq26-next-shows-the-questions-form-first-and-the-top-bar-pairs-the-manager-with-the-agent-it-asks-for)).
+      - ☐ **The Manager paired with an asker** (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): when the shown item is a Manager's reframed question, the Manager's event fork's glyph is drawn directly before the session it asks for, the two on one shared tinted fill with no border of their own, and either glyph, a toggle button, switches the transcript ([WebUI-Task-Details-Page.md → TDP-REQ26](WebUI-Task-Details-Page.md#tdp-req26-next-shows-the-questions-form-first-and-the-top-bar-pairs-the-manager-with-the-agent-it-asks-for)).
 
       The popup is anchored to the chevron and:
       - Has a purple-tinted strap with the Manager avatar, the label `Manager — {session label}`, and a right-aligned hint `⇧ Appends to .ah/instructions.md`. A close button (×) dismisses it.
@@ -1887,20 +1886,20 @@ in this section differs from them, they win.
       | `created_at`         | string   | ISO timestamp                                                                      |
 
   - **Left Column** (collapsible, ~280px): Unified Session & Task list sidebar
-    - **Top row: fleet pulse strip and + New** (operator, 2026-11-24, [FBAL-AREQ11](Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)): at the top of the sidebar, the **fleet pulse strip** shows the working sessions and the sessions waiting for input as two lines with the operator response latency, the token burn rate against a target line, and "N/M executors" over the fleet CPU profile (one bar per executor, sorted, offline machines as empty slots); clicking it opens the fleet dialog (vital signs, balance, remedies, per-factor drill-downs). At its right, **+ New** (the New Conversation button, renamed from "New Task" on 2026-11-18) opens a fresh center column with InstructionsCard for a new conversation (WHOME-AREQ2). Contract: [Fleet-Balance/Fleet-Summary.md](Fleet-Balance/Fleet-Summary.md)
-    - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), the shortcuts of the shared filter language (the sigils, `-` negation, `?` opening the menu of keys; [WHOME-AREQ9](#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)), a placeholder ending "Type ? for help", with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
+    - **Top row: fleet pulse strip and + New** (operator, 2026-11-24, [FBAL-REQ11](Fleet-Balance/Fleet-Balance.md#fbal-req11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)): at the top of the sidebar, the **fleet pulse strip** shows the working sessions and the sessions waiting for input as two lines with the operator response latency, the token burn rate against a target line, and "N/M executors" over the fleet CPU profile (one bar per executor, sorted, offline machines as empty slots); clicking it opens the fleet dialog (vital signs, balance, remedies, per-factor drill-downs). At its right, **+ New** (the New Conversation button, renamed from "New Task" on 2026-11-18) opens a fresh center column with InstructionsCard for a new conversation (WHOME-REQ2). Contract: [Fleet-Balance/Fleet-Summary.md](Fleet-Balance/Fleet-Summary.md)
+    - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), the shortcuts of the shared filter language (the sigils, `-` negation, `?` opening the menu of keys; [WHOME-REQ9](#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)), a placeholder ending "Type ? for help", with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
-    - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its pie (state and progress), its title and, with more than one active session under it, their count, and no badge ([WHOME-AREQ8](#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)); clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches) and is no longer a toggle over the list above, which survives as the tree's **History** group.
+    - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its pie (state and progress), its title and, with more than one active session under it, their count, and no badge ([WHOME-REQ8](#whome-req8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)); clicking opens its task-details page. The tree is ordered as [WHOME-REQ2](#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **The GUI view's feed** is the activity feed of [activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) (2026-11-24: the former chat-style prototype, the one feed in the product): its rows, the GUI styles (Executive, Compact, Detailed, Full; the `[[E] GUI]` control in the view switch), group titles, times, avatars and the cards it keeps (questions, plans, sub-agents, delegations).
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view. The turns are drawn by the agent activity feed of a coding session, not by a viewer of their own (amended 2026-11-26, the operator: one agent activity interface): the user's turns are the feed's own bubbles, the assistant's its agent prose with the turn's model mark and citation chips, a system turn its system divider (`chatHistoryTurns` → `ConversationFeed` → `ActivityFeed`; [activity-feed.md → FEED-41](Design-System/WebUI/activity-feed.md)). An empty chat shows the feed's empty state.
-    - **View switch (GUI ⇄ TUI ⇄ LLM, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); GUI was "Activity", TUI was "Terminal"): For coding sessions, the center panel has three switchable views — **TUI**, the live terminal panel showing the session's native TUI; **GUI**, the structured activity timeline; and **LLM**, the session's LLM traffic ([LLM Request Viewer](#llm-request-viewer)). The switch at the left of the Instructions Card's bottom row flips between them; in TUI and LLM the card collapses to that row. The GUI and TUI views mirror the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
+    - **View switch (GUI ⇄ TUI ⇄ LLM, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and LLM at the bottom of the Instructions Card, [TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); GUI was "Activity", TUI was "Terminal"): For coding sessions, the center panel has three switchable views — **TUI**, the live terminal panel showing the session's native TUI; **GUI**, the structured activity timeline; and **LLM**, the session's LLM traffic ([LLM Request Viewer](#llm-request-viewer)). The switch at the left of the Instructions Card's bottom row flips between them; in TUI and LLM the card collapses to that row. The GUI and TUI views mirror the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
       - **Default** (amended 2026-11-04, terminal bridge): the **TUI** view is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The GUI view is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to GUI when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
       - **The knob is remembered.** A click on the switch is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows GUI. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
     - **Live Terminal panel (xterm.js)**: A browser terminal (xterm.js) attached to the session's raw PTY stream.
       - **Output**: Renders the raw terminal bytes — backlog then live — from the session's PTY stream, reusing the mechanisms that already exist. The read-only stream is the existing `GET /api/v1/sessions/{id}/pty` (SSE emitting base64 `PtyData` / `PtyResize` frames); the terminal decodes and writes them to xterm.js. For finished/recorded sessions there is nothing new to build: the **AHR file already precisely recreates the native TUI** (its `RecData`/`RecResize` records replayed through the vt100 model), so the panel replays the recording read-only via the same path as `ah agent replay`.
-      - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel scrolls horizontally at its fixed font, and when the column is larger than the grid it draws the grid top left and leaves the rest empty (operator decision 2026-11-05: fonts are never scaled; [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ1). Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
+      - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel scrolls horizontally at its fixed font, and when the column is larger than the grid it draws the grid top left and leaves the rest empty (operator decision 2026-11-05: fonts are never scaled; [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-REQ1). Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
       - **Interaction**: For live sessions the panel is interactive like attaching to a tmux pane — keystrokes are sent back to the running agent's TTY. Because SSE is output-only, interaction uses a **bidirectional WebSocket** `WS /api/v1/sessions/{id}/terminal` (contract in [REST-Service/API.md](REST-Service/API.md)) that carries `PtyData`/`PtyResize` out and keystrokes in, bridging the server's session PTY fan-out (`TaskSocketHub`) outbound and the input-injection path (`InjectInput`) inbound — the same session-socket follower mechanism the terminal SessionViewer and `ah show-sandbox-execution` use (see [`Command-Execution-Tracing.md`](Command-Execution-Tracing.md), [`ACP.md`](ACP.md) §Command Execution & Terminals). Size is negotiated as tmux does: each viewer reports the grid its panel holds at its fixed font and whether it is active, and the PTY takes the smallest grid of the active viewers ([WebUI-Terminal-Size.md](WebUI-Terminal-Size.md), operator decision 2026-11-05, superseding the earlier "never automatic" rule).
       - **Multiple viewers**: Multiple browser terminals (and native followers) may attach to the same session simultaneously; each receives backlog + live output and any of them can type — consistent with the multi-follower model.
       - **Security**: Interactive input to a live agent's TTY is privileged; the WebSocket is gated by session ownership/authorization, and read-only viewers (no input capability) are supported for shared/observer access.
@@ -1910,24 +1909,24 @@ in this section differs from them, they win.
         - **Snapshot on attach**: the first frames are the server's `hello`, the agent's grid (`resize`) and a **screen snapshot** — the visible screen, up to 500 lines of scrollback above it, the cursor position and visibility, the alternate screen, and the input modes (application cursor and keypad, bracketed paste, mouse reporting, focus reporting) — built from the serving side's terminal model, not a tail of raw bytes. A browser that attaches an hour into a session paints what a terminal attached from the start shows, and keys and pastes are encoded the way the agent asked for; live output follows with no gap and no duplicate, also while a reconnecting recorder resends output. The terminal model is the server's own for the sessions it relays from its terminal hub (local and direct sessions). A session placed on an enrolled executor is painted from its recorder's session socket, whose snapshot is Live-Upgrades LU-M3's, and until then from its byte backlog; so is a connected server's session in the local WebUI, which the daemon relays over that server's binary framing. Not restored by a snapshot: the main screen behind an active alternate screen, a scroll region, origin mode, the window title and the cursor style. The snapshot frame carries the PTY offset it stands at, so link spans (`anchor_byte`) keep mapping onto the grid after it.
         - **Input mode**: the browser asks for `mode=auto`: read-write when the viewer holds `executor.attach_terminal` for the session (its owner and operators), read-only otherwise. The `hello` frame names the granted mode and, when read-only, the reason, which the panel shows above the terminal. "Watch only" asks for `mode=observer` explicitly. Read-only stays enforced on the serving side.
         - **Keys, paste and focus**: every keystroke xterm.js produces is sent as one `input` frame, including control keys; a paste arrives as one `input` frame, wrapped in bracketed-paste markers exactly when the agent enabled that mode. The terminal takes keyboard focus when the Terminal view opens on a read-write attachment and on click; with focus reporting on, focus changes reach the agent as `CSI I` / `CSI O`. Browser shortcuts that are not terminal input (e.g. Ctrl+T, Cmd+C with a selection) keep their browser meaning.
-        - **Resize** (operator decision 2026-11-05, R2, superseding "never automatic" and **Fit agent to window**): the PTY is sized to the smallest grid of the active viewers, tmux's rule; fonts are fixed, a viewer's grid is its panel's size divided by its cell size, a hidden or idle viewer stops counting and the PTY grows back, a flicker does not resize it, and the agent gets `SIGWINCH` only when the effective grid changes. Requirements TSIZE-AREQ1 to TSIZE-AREQ8: [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md).
+        - **Resize** (operator decision 2026-11-05, R2, superseding "never automatic" and **Fit agent to window**): the PTY is sized to the smallest grid of the active viewers, tmux's rule; fonts are fixed, a viewer's grid is its panel's size divided by its cell size, a hidden or idle viewer stops counting and the PTY grows back, a flicker does not resize it, and the agent gets `SIGWINCH` only when the effective grid changes. Requirements TSIZE-REQ1 to TSIZE-REQ8: [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md).
         - **Reconnection**: a dropped socket reconnects with capped exponential backoff (1 s doubling to 30 s), and every reconnect starts with a fresh snapshot, which replaces the screen (it begins with a terminal reset), so nothing is painted twice. A browser attached to a session the server relays from its own hub is repainted from a new snapshot when it falls behind the live stream or when the recorder's stream moves (a reconnect's resend, or skipped bytes), instead of drawing a gap or a duplicate; on the other paths a follower that falls behind still skips frames. An `exit` frame ends the attachment; the panel then shows the recording.
         - **Electron**: the Agent Harbor GUI loads the daemon's WebUI ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)), so the same component, defaults and transport apply unchanged; nothing in the panel is browser-specific beyond `WebSocket` and `localStorage`.
         - **Tests**: the snapshot model round-trips (feeding its snapshot to a fresh terminal reproduces screen, cursor and modes); the hub keeps it across recorder reconnects (resent bytes skipped, a gap rebuilt from `recording.ahr`); the WebSocket serves `hello` + snapshot to a follower that attaches after the start of the stream has left the in-memory backlog, and `mode=auto` grants read-only to a role without `executor.attach_terminal`; unit tests for the panel (hello, focus, default view and its memory); and a headless-browser test against a real daemon and a real session that renders a screen painted before the backlog's horizon, types into it, and pastes with bracketed paste.
       - **Click-to-open in the terminal**: Identifiers (file paths, commits, milestone, issue and requirement ids, sessions, URLs) in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Clickable-Identifiers.md`](Clickable-Identifiers.md)).
-      - **Smart links** (operator decision 2026-11-05, R24: _"Smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions."_): beyond the executor spans above, the panel recognizes session ids (UUIDs and short ids of 8 or more characters), session names the hub knows (`description`, `@<label>`, `<host>:<label>`), session handles (the tmux `host:window` slug the hub reports as `handle`, operator decision 2026-11-06, R32: they are "exactly the strings agents quote in their output"), file paths with `:line[:col]`, and `http(s)` URLs in its own buffer through an xterm.js link provider, never by rewriting the byte stream. A token links only once it resolves: sessions against the hub's session list, paths through the executor span, then `resolve-path`, then a file-metadata check. A file opens in the files sidebar at its line, a session switches the page by a client-side route change (warmed on hover, TDP-AREQ1 and TDP-AREQ14), a URL opens in a new tab. Links are underlined with a tooltip naming the action, reachable from the keyboard (Ctrl+Shift+L, **Links…**), followed by read-only viewers too, and correct across wrapped rows and the alternate screen. Requirements TLINK-AREQ1 to TLINK-AREQ9: [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md).
-      - **Predictive local echo (planned)**: Over a slow link, printable keystrokes are drawn dim at once and reconciled with the server's echo. Adaptive by measured round trip, on by default, toggleable per viewer, and off in read-only views. See [Live Terminal: Predictive Local Echo](#live-terminal-predictive-local-echo-planned) (LECHO-AREQ1..7).
+      - **Smart links** (operator decision 2026-11-05, R24: _"Smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions."_): beyond the executor spans above, the panel recognizes session ids (UUIDs and short ids of 8 or more characters), session names the hub knows (`description`, `@<label>`, `<host>:<label>`), session handles (the tmux `host:window` slug the hub reports as `handle`, operator decision 2026-11-06, R32: they are "exactly the strings agents quote in their output"), file paths with `:line[:col]`, and `http(s)` URLs in its own buffer through an xterm.js link provider, never by rewriting the byte stream. A token links only once it resolves: sessions against the hub's session list, paths through the executor span, then `resolve-path`, then a file-metadata check. A file opens in the files sidebar at its line, a session switches the page by a client-side route change (warmed on hover, TDP-REQ1 and TDP-REQ14), a URL opens in a new tab. Links are underlined with a tooltip naming the action, reachable from the keyboard (Ctrl+Shift+L, **Links…**), followed by read-only viewers too, and correct across wrapped rows and the alternate screen. Requirements TLINK-REQ1 to TLINK-REQ9: [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md).
+      - **Predictive local echo (planned)**: Over a slow link, printable keystrokes are drawn dim at once and reconciled with the server's echo. Adaptive by measured round trip, on by default, toggleable per viewer, and off in read-only views. See [Live Terminal: Predictive Local Echo](#live-terminal-predictive-local-echo-planned) (LECHO-REQ1..7).
     - **Event Timeline**: Scrollable, time-travel-enabled activity stream
       - **Event Types**: Thinking events, tool usage, file edits, status updates
-      - **Fidelity (authoritative requirements AFID-AREQ1–7, `[status:proposed]`, operator request R19, 2026-11-05)**: the timeline preserves every fact the third-party agent's native TUI shows for each state (header, user prompt, thinking, status line, tool calls with full arguments, full tool output behind an expand, edits with their diff hunks, sub-agents as attributed cards with their nested events and a working drill-down, questions with option descriptions/previews/recommended flag, permission prompts, errors, compaction, plan mode, todos, cost/context, idle) in at least the native detail, in native order, with true attribution, no silent truncation, and truthful indicators. Plan, todo, error and status events produce cards. Tests assert a per-state checklist derived from the native screen, not the last accepted output. Full text: [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
+      - **Fidelity (requirements AFID-REQ1–7, `[status:proposed]`, operator request R19, 2026-11-05)**: the timeline preserves every fact the third-party agent's native TUI shows for each state (header, user prompt, thinking, status line, tool calls with full arguments, full tool output behind an expand, edits with their diff hunks, sub-agents as attributed cards with their nested events and a working drill-down, questions with option descriptions/previews/recommended flag, permission prompts, errors, compaction, plan mode, todos, cost/context, idle) in at least the native detail, in native order, with true attribution, no silent truncation, and truthful indicators. Plan, todo, error and status events produce cards. Tests assert a per-state checklist derived from the native screen, not the last accepted output. Full text: [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
       - **Live Updates**: SSE-powered real-time streaming of agent activity
-      - **Auto-scroll**: Automatically scrolls to show latest activity (can be paused for time-travel), only while the feed is scrolled to the bottom: a user scroll up stops it and reaching the bottom resumes it ([TDP-AREQ25](WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom), operator 2026-11-19)
+      - **Auto-scroll**: Automatically scrolls to show latest activity (can be paused for time-travel), only while the feed is scrolled to the bottom: a user scroll up stops it and reaching the bottom resumes it ([TDP-REQ25](WebUI-Task-Details-Page.md#tdp-req25-the-feed-follows-new-content-only-while-it-is-at-the-bottom), operator 2026-11-19)
       - **Event Details**: Expandable details for complex events (tool outputs, file changes)
       - **Hover Indicators**: Mouse hover between cards shows a horizontal line with "Branch here" label and branch icon
       - **Click-to-Branch**: Clicking the branch indicator moves the InstructionsCard inline into the timeline at that position (with fork mode styling — yellow accent border and "Fork Point" label). The bottom InstructionsCard is hidden. Entering a new prompt starts a sub-session from that moment.
       - **Edit-to-Branch**: Previously sent instructions/prompts feature an edit button turning them into the standard chat box, allowing the prompt to be edited and resent. This is another way to start a sub-session.
       - **Scroll Shadows**: Gradient overlays at top/bottom of the scrollable timeline area, fading in/out based on scroll position to indicate more content above/below
-      - **Activity Card Types**: Cards use the cardless activity-feed layout: an avatar only where the author or the model changes, at the entry's top-right with the text wrapping around it, and no leading sender name ([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-36, FST-B-40); an agent's avatar is the mark of its model's family, with the model's full name and size in a tooltip ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)). No visible borders between entries and no alternating tints: the feed is on the shell's one background, and spacing gives the rhythm. Controls (copy, expand, timestamp) appear on hover.
+      - **Activity Card Types**: Cards use the cardless activity-feed layout: an avatar only where the author or the model changes, at the entry's top-right with the text wrapping around it, and no leading sender name ([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-36, FST-B-40); an agent's avatar is the mark of its model's family, with the model's full name and size in a tooltip ([TDP-REQ23](WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background)). No visible borders between entries and no alternating tints: the feed is on the shell's one background, and spacing gives the rhythm. Controls (copy, expand, timestamp) appear on hover.
         - **THOUGHT Card**: Agent thinking, markdown-rendered, neutral style
         - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
           - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
@@ -1964,7 +1963,7 @@ in this section differs from them, they win.
         - **Expand button** (▼): Toggle expanded/collapsed view
         - **Timestamp**: HH:MM format, dimmed
         - **Elapsed time** (hero card only): MM:SS format, shown alongside timestamp on hover
-      - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card (built as the inline fork composer, [TDP-AREQ7](WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar): Fork here moves the card into the feed at the point; scrolled away, it sticks to the feed's top or bottom edge with a "Fork Instructions · from HH:MM ↑/↓" label)
+      - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card (built as the inline fork composer, [TDP-REQ7](WebUI-Task-Details-Page.md#tdp-req7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar): Fork here moves the card into the feed at the point; scrolled away, it sticks to the feed's top or bottom edge with a "Fork Instructions · from HH:MM ↑/↓" label)
         - **Fork tooltip**: "Click here to fork" appears on hover between cards
         - **Dimmed events**: Events after fork point are rendered dimmed
         - **Branch creation**: Submitting instructions from a fork point creates a new session branch
@@ -1973,24 +1972,24 @@ in this section differs from them, they win.
         - **UI**: Search input replaces footer temporarily
         - **Navigation**: Ctrl+G next, Ctrl+Shift+G previous
         - **Highlighting**: Matching cards/text highlighted
-      - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom, the status bar's right-aligned contextual hints ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+      - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom, the status bar's right-aligned contextual hints ([TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
         - **Timeline focused**: "↑↓ Navigate • Enter Expand • Ctrl+↑↓ Move Fork • Ctrl+F Search • Ctrl+M Message manager"
         - **Input focused**: "Enter Send • Shift+Enter New Line • Esc Cancel"
         - **Search active**: "Enter Next • Shift+Enter Prev • Esc Cancel"
         - The Ctrl+M / ⌘M hint is shown only on task-details routes; it uses the same kbd styling as every other footer shortcut (no special color).
       - **Instructions Card (User Input)**: A persistent input area for providing instructions to the active agent
         - **Position**: Below the Hero Card, or movable for forking
-        - **Components**: Text area for instructions, and the bottom row of [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons): the view switch (GUI, TUI, LLM), the centered indicator group (`[ model | spend rate context-pie ]`, `[ N halts prevented ]`, `[ N changes recorded · S ]`; the model chip opens the model selection dialog, which switches the model or the agent software), and the composer buttons (attach, voice, launch options) before **Go**
+        - **Components**: Text area for instructions, and the bottom row of [TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons): the view switch (GUI, TUI, LLM), the centered indicator group (`[ model | spend rate context-pie ]`, `[ N halts prevented ]`, `[ N changes recorded · S ]`; the model chip opens the model selection dialog, which switches the model or the agent software), and the composer buttons (attach, voice, launch options) before **Go**
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
         - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
-          - ☐ Amended (operator, 2026-11-19): the indicator is a small pie in the card's centered indicator group, its figure only in a tooltip; a click opens the context breakdown popup ([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
-          - **Visual Progress**: Circular progress indicator showing percentage used: the session's context occupancy as [LLM-Request-Capture.md § LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3) defines it, the figure the session viewer's status bar shows
+          - ☐ Amended (operator, 2026-11-19): the indicator is a small pie in the card's centered indicator group, its figure only in a tooltip; a click opens the context breakdown popup ([TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+          - **Visual Progress**: Circular progress indicator showing percentage used: the session's context occupancy as [LLM-Request-Capture.md § LRC-REQ3](LLM-Request-Capture.md#lrc-req3) defines it, the figure the session viewer's status bar shows
           - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
           - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
-          - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4) and the session cost of [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)
+          - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-REQ4](LLM-Request-Capture.md#lrc-req4) and the session cost of [LRC-REQ2](LLM-Request-Capture.md#lrc-req2)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
-          - ☐ Superseded: the context pie in the card's indicator group (TDP-AREQ24, above) replaced this indicator; its component was removed (2026-11-24)
+          - ☐ Superseded: the context pie in the card's indicator group (TDP-REQ24, above) replaced this indicator; its component was removed (2026-11-24)
           - **Visual Indicator**: Circular progress indicator with percentage display
           - **Color Coding**: Green (0-60%), Yellow (60-80%), Red (80-100%)
           - **Detailed Tooltip**: Hover shows breakdown (input/output tokens, remaining capacity, cost estimates)
@@ -2028,7 +2027,7 @@ in this section differs from them, they win.
         - **Message Composer** (lower right corner): Advanced message input with rich features
           - **Multi-line Editor**: Auto-expanding text area with syntax highlighting
             - **Code Blocks**: Syntax highlighting for code snippets
-            - **Auto-complete**: the composer's one completion, in session mode ([Autocomplete System](#autocomplete-system), WAC-AREQ1..WAC-AREQ8): `@` the session workspace's files, `/` the agent's commands and the workflows
+            - **Auto-complete**: the composer's one completion, in session mode ([Autocomplete System](#autocomplete-system), WAC-REQ1..WAC-REQ8): `@` the session workspace's files, `/` the agent's commands and the workflows
               - Escape hides the menu until another character is entered in the composer
               - The menu is the shared popup surface (rounded, the overlay surface of the theme), opening upward over the field
               - Caret movement re-evaluates completions using only the text from the trigger character to the caret on the same line. If no trigger is found, no match exists, or the only match equals the typed token, the menu stays hidden
@@ -2042,7 +2041,7 @@ in this section differs from them, they win.
             - **Screenshot Tool**: Built-in screenshot capture for visual context
           - **Send Controls**: Advanced message submission options
             - **Send Button**: Primary send action with loading states
-            - **Keyboard Shortcuts**: Enter (send), Shift+Enter (new line), Ctrl+Enter / ⌘+Enter (send; on the new-conversation page, send and stay, WHOME-AREQ10)
+            - **Keyboard Shortcuts**: Enter (send), Shift+Enter (new line), Ctrl+Enter / ⌘+Enter (send; on the new-conversation page, send and stay, WHOME-REQ10)
             - **Draft Mode**: Anything typed in the chat box is auto-saved for later completion
         - **Real-time Features**: Streaming and interactive response handling
           - **Streaming Responses**: Real-time token-by-token response display
@@ -2051,7 +2050,7 @@ in this section differs from them, they win.
           - **Response Branching**: Create alternative responses from any point
         - **Search & Navigation**: Advanced chat exploration tools
           - **Message Search**: Full-text search across chat history
-            - ☐ Superseded: the feed's timeline search and the top bar's search completion (TDP-AREQ20); the standalone conversation search was removed (2026-11-24)
+            - ☐ Superseded: the feed's timeline search and the top bar's search completion (TDP-REQ20); the standalone conversation search was removed (2026-11-24)
           - **Thread Navigation**: Jump between conversation threads
           - **Export Options**: Export conversations as markdown/PDF
             - ☐ Superseded: the Share popup's Download section (Markdown, HTML, PDF); the separate export dialog was removed (2026-11-24)
@@ -2090,7 +2089,7 @@ in this section differs from them, they win.
       - **Lazy Loading**: Diff sections load as they come into view
       - **Memory Management**: Large file diffs are loaded on-demand
 
-- **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open in IDE (an icon button of the header row, after the separator, beside Share; TDP-AREQ18)
+- **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open in IDE (an icon button of the header row, after the separator, beside Share; TDP-REQ18)
 
 <a id="review-sidebar"></a>
 
@@ -2099,17 +2098,17 @@ in this section differs from them, they win.
 The right column of the task-details page is the review sidebar, which the
 operator calls the changes sidebar. Its categories (Requirements, Specs,
 Implementation Details, Tests, Code, as renamed on 2026-11-18/19), their order,
-the scope per page, the AREQ approval, inline editing, comment and undo actions,
+the scope per page, the requirement approval, inline editing, comment and undo actions,
 its filter box and default width (there is no "Needs you" strip: feedback
-requests are in the central column, TDP-AREQ22), and the
+requests are in the central column, TDP-REQ22), and the
 `GET /api/v1/tasks/{id}/review-record` route are owned by
 [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
-(`RS-AREQ1`..`RS-AREQ17`; since 2026-11-18,
+(`RS-REQ1`..`RS-REQ17`; since 2026-11-18,
 [The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar)), from
-`FM-AREQ10`, `FM-AREQ11` and `FM-AREQ29`. This page only places it: a
+`FM-REQ10`, `FM-REQ11` and `FM-REQ29`. This page only places it: a
 collapsible right column, opened by the right sidebar toggle of the header
 ([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md)), and resized without
-hiding the terminal (TDP-AREQ10). The tabs are views of the milestones files and
+hiding the terminal (TDP-REQ10). The tabs are views of the milestones files and
 the diff; nothing in them is written for the view
 ([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
 
@@ -2148,9 +2147,9 @@ Task: "Implement user authentication with JWT"
 ##### Task Details Header
 
 The task header is the single row of the
-[Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9);
+[Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9);
 the session-health chips are in the Instructions Card's bottom row
-([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)):
+([TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)):
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -2164,10 +2163,10 @@ the session-health chips are in the Instructions Card's bottom row
 
 ☐ Amended (operator, 2026-11-18/19): the halts-prevented count and the
 recorded-changes chip are in the Instructions Card's centered indicator group
-(TDP-AREQ24), the recorded-changes chip only while snapshots are enabled
-(SVSB-AREQ1); neither is in the header or the status bar. The task's sessions,
+(TDP-REQ24), the recorded-changes chip only while snapshots are enabled
+(SVSB-REQ1); neither is in the header or the status bar. The task's sessions,
 which this section's earlier drawing listed in the header, are the Sessions
-view of the progress popup the pie opens (TDP-AREQ19).
+view of the progress popup the pie opens (TDP-REQ19).
 
 The indicator group carries two session-health chips:
 
@@ -2196,17 +2195,17 @@ similar interaction. ☐ Amended (operator, 2026-11-18/19): the cost, spending
 rate and context are now the Instructions Card's centered indicator group, the
 context drawn as a small pie, and the choice of agents is in the model
 selection dialog the group's model chip opens
-([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons));
+([TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons));
 the info row they were in until 2026-11-18 is gone.
 They are chips of that group, in the order model · spend (cost, then spending
 rate) · context · halts prevented · changes recorded, the order of the TUI's
 status row; the runway has no chip of its own and is reached from the spend
 popup (default; operator may revise;
-[Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)).
+[Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9)).
 A chip opens a popup anchored to it, which closes on `Esc` or a click outside
 and is operable from the keyboard; the chips never wrap or overlap: as the card
 narrows, changes recorded and then halts prevented are dropped, then the whole
-group (TDP-AREQ24). The group is laid out by container queries on the card (the
+group (TDP-REQ24). The group is laid out by container queries on the card (the
 card's width is the container's, not the window's); the thresholds, measured
 from `InstructionsCard.tsx` and `StatusRowChips.tsx`, are:
 
@@ -2223,17 +2222,17 @@ shown and defines no figure: labels, the `~` mark, thresholds and colors,
 "shown when" conditions and every popup's content are the status row's, and a
 key or hit zone those name has a click, `Enter` or `Space` on the chip as its
 WebUI counterpart. The figures for a session equal the TUI's for the same
-usage records ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)); the WebUI does
+usage records ([LRC-REQ1](LLM-Request-Capture.md#lrc-req1)); the WebUI does
 not carry its own price table or ledger rules: the server computes them
 ([Where the figures come from](#webui-parity-data)).
 
-<a id="wpar-areq1"></a>
+<a id="wpar-req1"></a>
 
-###### WPAR-AREQ1: Cost and spending-rate chips, with the cost popup
+###### WPAR-REQ1: Cost and spending-rate chips, with the cost popup
 
 The indicator group shows the session's cost and spending rate, separately
-([SVSB-AREQ6, SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6);
-[LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)). A click opens the
+([SVSB-REQ6, SVSB-REQ10](Session-Viewer-Status-Bar.md#svsb-req6);
+[LRC-REQ2](LLM-Request-Capture.md#lrc-req2)). A click opens the
 [cost popup](Session-Viewer-Status-Bar.md#cost-popup): the **Show real cost**
 checkbox chooses which figure the chips show, the other figure (the alternative
 value) is always shown in the popup, and the popup carries the rate, the
@@ -2246,38 +2245,38 @@ wants the same view of cost in the browser as in the terminal, and to see which
 sessions are costly without opening them. _Observed_: toggling the checkbox
 changes both chips and survives a reload, the popup shows both figures, and the
 cards show the compact chip in the same figure and nothing else about money.
-The chips apply [WUI-AREQ1](#wui-areq1): the real cost is the subscription-equivalent
+The chips apply [WUI-REQ1](#wui-req1): the real cost is the subscription-equivalent
 figure, and the popup labels the API-equivalent one.
 The cost popup also names the account in use, its current limits and when they
 reset, in the two rows the status row's cost popup has
-([SVSB-AREQ17](Session-Viewer-Status-Bar.md#svsb-areq17), operator
+([SVSB-REQ17](Session-Viewer-Status-Bar.md#svsb-req17), operator
 2026-12-02: the runway's purpose was mainly to show which account is in use),
-and a click on its `Account` row opens the account popup (WPAR-AREQ3).
+and a click on its `Account` row opens the account popup (WPAR-REQ3).
 
-<a id="wpar-areq2"></a>
+<a id="wpar-req2"></a>
 
-###### WPAR-AREQ2: The context chip, with the context-breakdown popup
+###### WPAR-REQ2: The context chip, with the context-breakdown popup
 
 The indicator group shows the context as a small pie, its `N% ctx` figure in
 the pie's tooltip
-([SVSB-AREQ3](Session-Viewer-Status-Bar.md#svsb-areq3);
-[LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3)). A click opens the
+([SVSB-REQ3](Session-Viewer-Status-Bar.md#svsb-req3);
+[LRC-REQ3](LLM-Request-Capture.md#lrc-req3)). A click opens the
 [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown)
-([LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4)): the usage rows at once, then
+([LRC-REQ4](LLM-Request-Capture.md#lrc-req4)): the usage rows at once, then
 **the files still in the context with their line ranges first**, from
 `GET /api/v1/sessions/{id}/context-breakdown`, with the loading, stale (`r` or a
 Refresh button asks again), estimated (`~`) and error states that section
 defines. _Observed_: for a Claude Code session that read `src/foo.rs` lines
 1-200, the popup lists `src/foo.rs 1-200` first, below the usage rows.
 
-<a id="wpar-areq3"></a>
+<a id="wpar-req3"></a>
 
-###### WPAR-AREQ3: The runway, with the account popup and Switch Account
+###### WPAR-REQ3: The runway, with the account popup and Switch Account
 
 The spend popup shows the runway (it has no chip since 2026-11-18; Header
 model, a default the operator may revise)
-([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7);
-[AL-AREQ13](Account-Limits-Dashboard.md#al-areq13)). A click opens the
+([SVSB-REQ7](Session-Viewer-Status-Bar.md#svsb-req7);
+[AL-REQ13](Account-Limits-Dashboard.md#al-req13)). A click opens the
 [account popup](Session-Viewer-Status-Bar.md#account-popup), whose **Switch
 Account** button opens the [account picker](#webui-account-picker) with the
 confirm step, and the confirmation states the target and the cost as that
@@ -2310,27 +2309,27 @@ comes from is an open question
 
 <a id="webui-account-picker"></a>
 
-###### WPAR-AREQ4: The account picker, in Switch Account and at task launch
+###### WPAR-REQ4: The account picker, in Switch Account and at task launch
 
 The WebUI's account picker is the web counterpart of the TUI's
 ([Credentials-Management.md § Account picker](Credentials-Management.md#account-picker),
-ACCP-AREQ1): a dialog with the same items in the same order (one **Auto** entry
+ACCP-REQ1): a dialog with the same items in the same order (one **Auto** entry
 per strategy, `balanced` (the default) first, then `highest-limit` and
 `round-robin`, then every account with its plan, headroom and
 reset), read from
 [`GET /api/v1/account-picker`](REST-Service/API.md#account-picker-items). It
 behaves as the [picker dialog](TUI-PRD.md#picker-dialog) specifies, with the
 browser's keys and mouse: the filter box is focused on opening and matches as
-TPK-AREQ2 says, the arrows, `Enter`, `Esc` and a click work as in TPK-AREQ3,
+TPK-REQ2 says, the arrows, `Enter`, `Esc` and a click work as in TPK-REQ3,
 limited accounts and accounts the session's policy does not permit are shown
-disabled with the reason (TPK-AREQ4; `aria-disabled`, with the reason readable
-by a screen reader), and the confirm step is TPK-AREQ5.
+disabled with the reason (TPK-REQ4; `aria-disabled`, with the reason readable
+by a screen reader), and the confirm step is TPK-REQ5.
 
-It is invoked from the account popup's **Switch Account** (WPAR-AREQ3, with the
+It is invoked from the account popup's **Switch Account** (WPAR-REQ3, with the
 confirm step) and from the task entry card's
 [Advanced Options modal](#advanced-options-modal) (**Account**, one row per
 agent, no confirm step), where choosing an account pins the launch and choosing
-an Auto entry picks a strategy, as ACCP-AREQ2 specifies; the launch carries it
+an Auto entry picks a strategy, as ACCP-REQ2 specifies; the launch carries it
 in `agents[].settings`
 ([REST API](REST-Service/API.md#create-task--session-the-account-of-a-launch)).
 
@@ -2338,14 +2337,14 @@ in `agents[].settings`
 
 ###### Where the figures come from, where the choice lives, which pages
 
-Approved by the operator on 2026-11-14. It settles how WPAR-AREQ1 and
-WPAR-AREQ2 are delivered and adds no behaviour to them beyond the compact cost
+Approved by the operator on 2026-11-14. It settles how WPAR-REQ1 and
+WPAR-REQ2 are delivered and adds no behaviour to them beyond the compact cost
 chip of item 3.
 
 1. **The figures are computed by the server, in Rust, and pushed.** The ledger,
    the price table and the occupancy rules live in `ah-llm-cost`; the WebUI
    holds none of them and parses no usage record. The server folds the session's
-   usage records ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)) into a
+   usage records ([LRC-REQ1](LLM-Request-Capture.md#lrc-req1)) into a
    `UsageLedger` and serves the TUI's figures for the same records as a
    [`SessionUsageSummary`](REST-Service/API.md#session-usage-summary): once at
    `GET /api/v1/sessions/{id}/usage-summary`, and as it changes over a
@@ -2363,34 +2362,34 @@ chip of item 3.
    (`GET` and `PUT /api/v1/user/preferences`, the store the WebUI's other
    per-user settings use). The summary carries both figures, so toggling the
    checkbox changes the chips at once and writes the field; the field is read
-   when the page loads. Unset, it is `true`, the TUI's default (SVSB-AREQ6).
+   when the page loads. Unset, it is `true`, the TUI's default (SVSB-REQ6).
    The TUI's `tui.status-bar.cost` setting is the TUI's own and is not shared
    with it. In multi-tenant mode the store keeps one document per organization
    and authenticated user, so each user of an organization has a Show real cost
    choice of their own.
 3. **Two places show cost.** The Instructions Card's indicator group shows the
    chips and the popup
-   ([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons);
+   ([TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons);
    the task details page's info row until 2026-11-18). Each task card and session list row of the dashboard and its
    lists shows the compact cost chip alone, with the card's other badges: the
    figure the Show real cost choice selects from the session's `cost`
    (`realMicroUsd` when `show_real_cost` is `true`, else
    `apiEquivalentMicroUsd`), with the `~` mark when the real figure is shown and
    `realApproximate` is true. The API-equivalent figure is labelled wherever it
-   is shown ([WUI-AREQ1](#wui-areq1)): `$0.61 API`, with the API-rate tooltip
+   is shown ([WUI-REQ1](#wui-req1)): `$0.61 API`, with the API-rate tooltip
    and "(API-rate equivalent)" in its accessible name, on the card's chip and
    the task page's cost and rate chips alike; and no chip when the item has no `cost` (no usage
    source, or the caller may not read the usage records). A task card shows the
    chip of the session whose status it shows. The card's other lines and an
    inbox item show no money: the chip is the card's one cost figure (operator,
    2026-11-14), in the subscription-equivalent dollars of
-   [WUI-AREQ1](#wui-areq1).
+   [WUI-REQ1](#wui-req1).
 
    The card chip's data source and freshness: the figure is
    the `cost` field of each item of
    [`GET /api/v1/sessions`](REST-Service/API.md#list-sessions), built by the same
    Rust ledger as the summary, and the chip is as fresh as the session list the
-   dashboard already refreshes (WDASH-AREQ1, "Live activity") on HTTP/1.1. Over HTTP/2
+   dashboard already refreshes (WDASH-REQ1, "Live activity") on HTTP/1.1. Over HTTP/2
    the figure between reloads comes from the `card` level of the card's per-session watch
    stream, [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams),
    which a card opens while it is on screen (approved 2026-11-17). The operator rejected a
@@ -2418,7 +2417,7 @@ clicking a row opens its form as an overlay that does not move the content
 below, agent-written HTML is rendered as [Agent-Feedback.md](Agent-Feedback.md)
 specifies, every attachment and a `custom_form` open full screen, and no badge,
 sidebar entry or status-bar indicator shows them
-([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+([TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 
 On the dashboard, when an agent requests feedback, a notification badge appears
 and a feedback panel slides in. The panel and queue below are the dashboard's.
@@ -2499,10 +2498,10 @@ When multiple feedback requests are pending:
 - **Badge**: Bell icon with the count of waiting items: in the dashboard's top
   navigation, and at the left end of the status bar on the home, Manager
   conversation and task-details pages, followed by **Next in inbox**
-  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+  ([TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 - **Dropdown**: Quick access to all pending requests, and **Show all**, the
   inbox page with every item as a card
-  ([WINBOX-AREQ1](#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed))
+  ([WINBOX-REQ1](#winbox-req1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed))
 
 ##### Feedback Submission Flow
 
@@ -2528,13 +2527,13 @@ allowing users to see and change the active workspace context.
   - The default workspace is sorted first, remaining sorted alphabetically
   - A "Create Workspace" option appears at the bottom of the list
   - ☐ Each entry also shows two counters, the workspace's live issues and its
-    outstanding AREQs (operator, 2026-11-23: "In the workspace selector popup,
+    outstanding requirements (operator, 2026-11-23: "In the workspace selector popup,
     there should be counters showing the number of issues per workspace and the
     number of outstanding/unimplemented AReqs. If I click these counters, I
     should be taken to a page where I can browse them."). Clicking one opens
     `/workspaces/:id/issues` or `/workspaces/:id/areqs`. What is counted, the
     page and the endpoints: [Workspace-Index.md](Workspace-Index.md)
-    (WSIX-AREQ1 to WSIX-AREQ7)
+    (WSIX-REQ1 to WSIX-REQ7)
 - Selecting a workspace switches the active context (task feed, sessions, etc.)
 - Single-workspace deployments show the workspace name without dropdown behavior
 
@@ -2563,7 +2562,7 @@ allowing users to see and change the active workspace context.
 > that it stays in the account-limits campaign; the rules below hold whoever
 > owns them.
 
-The new-conversation page (`/`, WHOME-AREQ1) is the app's home screen, in the browser (a WebUI
+The new-conversation page (`/`, WHOME-REQ1) is the app's home screen, in the browser (a WebUI
 served by `ah webui`, a daemon or a hub) and in the desktop app
 ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Window Management). Its top bar
 **must** reach every portal page (`/portal/*`) that the current deployment
@@ -2715,7 +2714,7 @@ printable keystrokes at once, dim, and then reconciles them with the server's ou
 "I've been using mosh with the agent's TUIs and it's mostly fine. Let's adopt the VS Code
 solution. We can make it a toggle in the configuration (on by default)."
 
-##### LECHO-AREQ1 — Typed characters appear before the server echoes them
+##### LECHO-REQ1 — Typed characters appear before the server echoes them
 
 - **Outcome:** on a high-latency link, a viewer sees each printable character they type
   appear in the live terminal without waiting for the agent's echo.
@@ -2724,7 +2723,7 @@ solution. We can make it a toggle in the configuration (on by default)."
 - **Observed:** with injected echo latency, the glyph is written at keystroke time, and the
   server's echo later confirms it (milestone M1, `predicts-at-keystroke-time`).
 
-##### LECHO-AREQ2 — On by default, configurable, and toggleable per viewer
+##### LECHO-REQ2 — On by default, configurable, and toggleable per viewer
 
 - **Outcome:** local echo is on by default for every viewer. Each viewer can turn it off in
   the terminal panel; that choice is stored in that browser only and changes nothing for other
@@ -2736,7 +2735,7 @@ solution. We can make it a toggle in the configuration (on by default)."
 - **Observed:** with no stored choice, a live writable panel predicts; a toggled-off panel
   writes no prediction (milestone M2, `config-default-on`, `viewer-toggle-off`).
 
-##### LECHO-AREQ3 — Predictions appear only when the link is slow
+##### LECHO-REQ3 — Predictions appear only when the link is slow
 
 - **Outcome:** predictions are shown only while the measured round trip (keystroke to its
   echo) is at or above the threshold. Below it, the viewer sees the server's output alone.
@@ -2744,7 +2743,7 @@ solution. We can make it a toggle in the configuration (on by default)."
 - **Observed:** with an echo under the threshold, nothing is predicted; over it, predictions
   are shown (milestone M1, `no-prediction-under-threshold`, `enables-over-threshold`).
 
-##### LECHO-AREQ4 — The server's output is the record
+##### LECHO-REQ4 — The server's output is the record
 
 - **Outcome:** after any server output, the grid the viewer sees equals what it would show
   without predictions. A wrong prediction is removed at the first server output that
@@ -2753,13 +2752,13 @@ solution. We can make it a toggle in the configuration (on by default)."
   every latency, and a mispredicted character is rolled back (milestone M1,
   `rolls-back-on-mismatch`, `grid-equals-echo`).
 
-##### LECHO-AREQ5 — Predicted text is drawn dim
+##### LECHO-REQ5 — Predicted text is drawn dim
 
 - **Outcome:** a predicted character is drawn in a faint style (SGR 2), so the viewer can tell
   it from confirmed output.
 - **Observed:** a prediction is written as `ESC[2m` + text + `ESC[22m` (milestone M1, `dim-style`).
 
-##### LECHO-AREQ6 — It never predicts where the echo cannot be trusted
+##### LECHO-REQ6 — It never predicts where the echo cannot be trusted
 
 - **Outcome:**
   - no prediction in a read-only or observer view, a recorded replay, or an ended session;
@@ -2769,7 +2768,7 @@ solution. We can make it a toggle in the configuration (on by default)."
     are wrong.
 - **Observed:** each case has a unit test; the real-agent fixtures are milestone M3.
 
-##### LECHO-AREQ7 — The borrowed design is credited
+##### LECHO-REQ7 — The borrowed design is credited
 
 - **Outcome:** the implementation derives from VS Code's MIT-licensed typeahead. Its
   copyright and licence notice stay in the source. No code from mosh (GPL-3.0) is copied.
@@ -2780,7 +2779,7 @@ solution. We can make it a toggle in the configuration (on by default)."
 ##### Decisions (operator, 2026-11-17)
 
 1. **Default and toggle.** On by default for every viewer, with the per-viewer toggle in the
-   panel (LECHO-AREQ2). The served `terminal-local-echo` setting is deferred.
+   panel (LECHO-REQ2). The served `terminal-local-echo` setting is deferred.
 2. **Thresholds.** Keep VS Code's values: 30 ms on, 15 ms off, with more than five samples and
    accuracy above 0.3 before predictions turn on. Mosh's 30/20 ms is not adopted.
 
@@ -2878,7 +2877,7 @@ Filters and branch suggestion endpoints (restored technical details):
 ### Sign-in Gate and Unauthenticated Behavior
 
 > **Status:** ☐ Proposed (2026-10-30). Requirements:
-> [PLCS-AREQ1 and PLCS-AREQ2](Platform-Login-and-Credential-Sync.md#authoritative-requirements-statusproposed).
+> [PLCS-REQ1 and PLCS-REQ2](Platform-Login-and-Credential-Sync.md#requirements-statusproposed).
 > Design, gate matrix and tests:
 > [WebUI Door Gate and App-Brokered Access](Platform-Login-and-Credential-Sync.md#webui-door-gate-and-app-brokered-access).
 > Today a local WebUI renders internal pages without a credential
@@ -2931,7 +2930,7 @@ What a user sees:
 > the form is reached by its address. Its copy says how to set a password
 > (`ah server set-password`) when the hub has none.
 
-### WSIGN-AREQ1: Any page, signed out, leads to sign-in and back `[status:proposed]`
+### WSIGN-REQ1: Any page, signed out, leads to sign-in and back `[status:proposed]`
 
 Operator decision, 2026-11-05 (R3), verbatim: "Hitting any page on the hub
 when I'm not authenticated should take me to a login screen (including the
@@ -2954,7 +2953,7 @@ webui-term on 2026-11-06). Design:
   and its target is the password form, or the passkey page in `passkey` mode.
   With `required: false` (a workstation daemon reached through its one-time
   link) a `401` still does not redirect, as before. The WebUI then asks
-  `GET /api/v1/auth/webui/session` (WSIGN-AREQ3); a `401` there redirects at
+  `GET /api/v1/auth/webui/session` (WSIGN-REQ3); a `401` there redirects at
   once, before any page's own reads, so a signed-out visit never draws a
   page and then replaces it.
 - A `401` that reaches the error boundary while the redirect is on renders
@@ -2989,7 +2988,7 @@ never an empty page. The page shows no internal data, so it needs no session.
 This does not decide the proposed sign-in gate above: a `401` on an internal
 page still does not redirect.
 
-### WSIGN-AREQ2: The sign-in pages look like Agent Harbor, and offer "Keep me signed in" `[status:proposed]`
+### WSIGN-REQ2: The sign-in pages look like Agent Harbor, and offer "Keep me signed in" `[status:proposed]`
 
 Operator decision, 2026-11-06 (ledger R31): the login page is designed to
 match the rest of Agent Harbor, and it offers a "Keep me signed in" option.
@@ -2998,7 +2997,7 @@ to match the style of the rest of agent harbor." This requirement, the flow,
 the session and its lifetime are owned by the webui-signin session (moved from
 webui-term and agreed with the page owner, webui-taskpage, on 2026-11-06;
 webui-taskpage reviews the screenshots). The session and its lifetime are
-WSIGN-AREQ3 and WSIGN-AREQ4 below and
+WSIGN-REQ3 and WSIGN-REQ4 below and
 [Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional).
 Today the OSS pages (`/auth/password`, `/auth/passkey`) are unstyled forms
 (a bare `<main>` with browser-default controls), so a signed-out visitor sees
@@ -3009,7 +3008,7 @@ the one page that looks nothing like the product.
   import it), used by every sign-in page of the WebUI (`/auth/password`, `/auth/passkey`, and the device page; the hosted
   platform's `/auth/login` page adopts it when its owner chooses, it is a
   different repo). It is a page with no navigation, no page title or
-  placeholder of the page asked for (WSIGN-AREQ1, PLCS-AREQ1), so it carries
+  placeholder of the page asked for (WSIGN-REQ1, PLCS-REQ1), so it carries
   nothing from the app shell except the look:
   - the page background and a centred card on the app's surface tokens
     (`bg-surface-page`, card `bg-surface-card`, `border-bdr`, the same radius and
@@ -3031,7 +3030,7 @@ the one page that looks nothing like the product.
     `passkey-sign-in` produce them: this requirement changes the look, not
     what is said or revealed (neither answer names any state of the hub),
     with the two additions below;
-  - _no password set_ (SETPW-AREQ3, `401 password_not_set`): a notice, not
+  - _no password set_ (SETPW-REQ3, `401 password_not_set`): a notice, not
     an error, that names the exact command the hub sent (`command`, for
     example `ah server set-password` or
     `AH_HOME=/var/lib/agent-harbor ah server set-password`) in a code block
@@ -3061,7 +3060,7 @@ the one page that looks nothing like the product.
   labelled "Keep me signed in on this device" with the hint "Not for shared
   computers" and **unchecked by default**. Checked, the request carries
   `keepSignedIn: true`; the hub then issues the longer-lived session (the
-  lifetimes and how they slide are WSIGN-AREQ4: the page states no number).
+  lifetimes and how they slide are WSIGN-REQ4: the page states no number).
   When both factors are required the choice is made on the password step and the
   ticket carries it to the passkey step, so it is asked once. The page stores
   nothing about the choice (no `localStorage`, no cookie of its own): the next
@@ -3079,12 +3078,12 @@ the one page that looks nothing like the product.
   unchanged, which is how this proves it changed no behaviour. A Playwright
   test against a real hub signs in with the box checked and asserts the
   request body; whether the session outlives the browser and a restart is
-  WSIGN-AREQ3's and WSIGN-AREQ4's test.
+  WSIGN-REQ3's and WSIGN-REQ4's test.
 - _Not in scope:_ the hosted platform's `LoginPage` (the platform repo; it can adopt `SignInShell`);
   a "Forgot password" flow (the hub sets passwords with `ah server set-password`,
   and the page's copy says so when the hub has none).
 
-### WSIGN-AREQ3: A sign-in survives a hub restart, and can be revoked `[status:proposed]`
+### WSIGN-REQ3: A sign-in survives a hub restart, and can be revoked `[status:proposed]`
 
 Operator decision, 2026-11-06, relayed by the manager session (agent-upgrades):
 a WebUI session is lost at every hub restart or pin upgrade, because the
@@ -3096,7 +3095,7 @@ webui-signin. Design:
 
 - _What is persisted._ A **web session**, the cookie session of a browser: one
   minted by a password sign-in, a passkey sign-in or a redeemed one-time link
-  (SETPW-AREQ4). A login code (two minutes, single use) and the Electron GUI's
+  (SETPW-REQ4). A login code (two minutes, single use) and the Electron GUI's
   token (bound to its control-socket connection) stay in memory only, as today.
 - _Table._ `webui_sessions` in the server's own database (the SQLite
   `daemon.sqlite` of a hub or workstation; the PostgreSQL migration set has
@@ -3108,7 +3107,7 @@ webui-signin. Design:
   keeps web sessions in memory, as today.
 - _Minting._ The row is written before the cookie is sent. If the write
   fails, the sign-in answers `503` with no cookie, and the failure is logged
-  (WSIGN-AREQ6). Live web sessions are bounded by `MAX_OUTSTANDING_UI_SECRETS`,
+  (WSIGN-REQ6). Live web sessions are bounded by `MAX_OUTSTANDING_UI_SECRETS`,
   as the in-memory UI secrets are; a sign-in beyond it answers `503`.
 - _Checking._ At start the server loads every row that is neither revoked nor
   expired, and answers each request from memory, with no database read per
@@ -3122,14 +3121,14 @@ webui-signin. Design:
   the credential and mints only if no "revoke every session" ran since, so a
   sign-in that proved the old password cannot outlive the change.
 - _Sliding._ Each authenticated request moves the session's expiry forward
-  (WSIGN-AREQ4) in memory. The new `last_used_at` and `expires_at` are written
+  (WSIGN-REQ4) in memory. The new `last_used_at` and `expires_at` are written
   at most once a minute per session, so a restart costs a session at most a
   minute of its sliding.
 - _Revocation._ `POST /api/v1/auth/webui/sign-out` (cookie, same-origin, as
   every state-changing cookie request) marks the cookie's session revoked,
   writes that before it answers `204`, and clears the cookie (`Max-Age=0`).
   The WebUI's account menu offers "Sign out". Setting the password through the
-  admin API (SETPW-AREQ2) revokes every web session, since a changed password
+  admin API (SETPW-REQ2) revokes every web session, since a changed password
   means the old one may be known. Setting it with the local file write
   (`ah server set-password` on the hub) cannot reach the running hub's memory,
   so it ends no session, and the command says so and names `--server` for
@@ -3137,8 +3136,8 @@ webui-signin. Design:
 - _Reading one's session._ `GET /api/v1/auth/webui/session` answers `200
 {"method", "keepSignedIn", "expiresAt"}` for the cookie's live web session,
   and `401` otherwise. For a "keep me signed in" session it also re-sends the
-  cookie with a fresh `Max-Age` (WSIGN-AREQ4). The WebUI calls it once per
-  page load (WSIGN-AREQ1).
+  cookie with a fresh `Max-Age` (WSIGN-REQ4). The WebUI calls it once per
+  page load (WSIGN-REQ1).
 - Checks (`crates/ah-rest-server/tests/webui_sessions.rs`, each on a real
   SQLite file shared by two server instances started one after the other):
   `webui_session_survives_a_restart`, `webui_sign_out_revokes_across_a_restart`,
@@ -3147,7 +3146,7 @@ webui-signin. Design:
   contain the secret), and `webui_session_mint_fails_closed` (a database that
   refuses the write yields `503` and no cookie).
 
-### WSIGN-AREQ4: "Keep me signed in" chooses a browser-length or a long session `[status:proposed]`
+### WSIGN-REQ4: "Keep me signed in" chooses a browser-length or a long session `[status:proposed]`
 
 Operator decision, 2026-11-06, verbatim: "I think there should be an option
 'Keep me signed in' on the login page." Relayed with it: unchecked, a short
@@ -3184,7 +3183,7 @@ sliding on use; both lifetimes configurable. Owner: webui-signin. Design:
   (`webui_passkey_sign_in.rs`), and `webui_session_lifetimes_from_configuration`
   (`webui_sign_in.rs` unit tests).
 
-### WSIGN-AREQ5: Behind TLS the cookie is `Secure`, and the client is the real one `[status:proposed]`
+### WSIGN-REQ5: Behind TLS the cookie is `Secure`, and the client is the real one `[status:proposed]`
 
 Operator decision, 2026-11-06, relayed by the manager session: add `Secure`
 when the request came over HTTPS; nginx on 443 is coming
@@ -3206,7 +3205,7 @@ when the request came over HTTPS; nginx on 443 is coming
 - _The cookie._ Every `Set-Cookie` for `ah_ui_session` (sign-in, refresh,
   sign-out) adds `Secure` when the request's scheme is `https`.
 - _The client address._ The password throttle and the sign-in log
-  (WSIGN-AREQ6) key on that client address, so browsers behind one proxy do
+  (WSIGN-REQ6) key on that client address, so browsers behind one proxy do
   not share a throttle bucket, and a client cannot choose its bucket.
 - The proxy configuration this expects is nginx's
   `proxy_set_header X-Forwarded-Proto $scheme;` and
@@ -3216,7 +3215,7 @@ when the request came over HTTPS; nginx on 443 is coming
   (a forged `X-Forwarded-Proto: https` from an untrusted peer gets no
   `Secure`) and `webui_throttle_keys_on_the_forwarded_client`.
 
-### WSIGN-AREQ6: Every sign-in outcome is logged and counted `[status:proposed]`
+### WSIGN-REQ6: Every sign-in outcome is logged and counted `[status:proposed]`
 
 Operator report, 2026-11-06, relayed by the manager session: the hub logs
 nothing about sign-in. The operator's correction the same day shows why it
@@ -3228,7 +3227,7 @@ Design:
 
 - _One line per outcome_, at `info` on the `ah_audit` target, event
   `webui_sign_in`, with `method` (`password`, `passkey`, `login-link` or
-  `sign-out`), `outcome` and `client` (WSIGN-AREQ5's address, or `unknown`).
+  `sign-out`), `outcome` and `client` (WSIGN-REQ5's address, or `unknown`).
   The time is the log line's own. The outcomes are `signed_in`,
   `passkey_pending`, `wrong_password`, `password_not_set`, `throttled` (with
   `retry_after_s`), `wrong_passkey`, `cross_site`, `not_offered`,
@@ -3246,14 +3245,14 @@ Design:
   events of each outcome and asserts the fields and the absence of the
   password) and `sign_in_stats_count_each_outcome` (`webui_sessions.rs`).
 
-### WSID-AREQ1: A session shows its handle, the name agents quote `[status:implemented in part]`
+### WSID-REQ1: A session shows its handle, the name agents quote `[status:implemented in part]`
 
 Operator decision, 2026-11-06 (ledger R32): the WebUI shows a session's handle,
 the same string agents quote in terminal output. The handle itself (grammar,
 uniqueness, resolution) belongs to [Session-Handles.md](Session-Handles.md)
-(SH-AREQ1 to 7); this requirement is only how the WebUI shows it.
+(SH-REQ1 to 7); this requirement is only how the WebUI shows it.
 Amended 2026-11-07 from the proposed `host:name` string to the shape the hub
-now sends (SH-AREQ6): the first draft assumed `handle` was a string and the
+now sends (SH-REQ6): the first draft assumed `handle` was a string and the
 scope always a host.
 
 - _Source:_ the page never builds a handle. The server sends
@@ -3279,7 +3278,7 @@ scope always a host.
   session's name, so it titles nothing. It is shown struck through as before.
   This replaces the 2026-11-19 rules below that kept the description as the
   title and put the handle only in a tooltip or the meta line.
-- _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
+- _Full or short:_ SH-REQ6 has the full form shown when the viewer can see
   sessions of more than one scope, and a short form otherwise. The page shows
   the full `display` on the wide surfaces above and the name part in the
   sidebar, by the operator's rule of 2026-11-30.
@@ -3305,7 +3304,7 @@ scope always a host.
   publishes a rename as a `session_status_changed` frame with the status
   unchanged and the new `handle` (`specs/REST-Service/API.md` § Session
   Lifecycle Feed; `PATCH /api/v1/sessions/{id}` and the hub following a
-  daemon's rename, SH-AREQ8), and the row takes the frame's handle, in place
+  daemon's rename, SH-REQ8), and the row takes the frame's handle, in place
   and without reading the session again. A frame without a handle keeps the
   row's (agent-upgrades and ux-home, 2026-12-03). Test:
   `sh_areq8_renames_a_row_from_the_frame_without_a_read` in
@@ -3325,7 +3324,7 @@ scope always a host.
   `NamedSession` and `SupersededHandle` stories of `Pages/TaskDetails`. End
   to end against a real hub: open a session whose `GET /sessions/{id}`
   carries `handle` and read the header and the chip.
-- _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
+- _Depends on:_ SH-REQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
 
@@ -3333,7 +3332,7 @@ scope always a host.
 `ah health` and offers a fix button per issue. It is deliberately **not** a
 WebUI route: it must render when the daemon that serves the WebUI is stopped or
 is another build, and a daemon-served page would be stopped at the door gate
-([PLCS-AREQ1](Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page))
+([PLCS-REQ1](Platform-Login-and-Credential-Sync.md#plcs-req1-an-unauthenticated-webui-session-sees-no-internal-page))
 when it is not signed in. The WebUI has no Health route and links to none.
 Design, data source and states:
 [Agent-Harbor-GUI.md § Health Page](Agent-Harbor-GUI.md#health-page-proposed).
@@ -3539,13 +3538,13 @@ The WebUI follows a clean, modern design with light/dark theming only:
 
 - **Cards**: Clean rounded borders, subtle shadows, proper padding
 - **Buttons**: Modern button styles with hover/focus states
-- **Popups**: Lightweight combo-box popups with backdrop and smooth animations, with the visible boundary of WUI-AREQ2
+- **Popups**: Lightweight combo-box popups with backdrop and smooth animations, with the visible boundary of WUI-REQ2
 - **Status indicators**: Color-coded badges and icons matching task states
 - **Form controls**: Clean inputs with validation states and helper text
 
-<a id="wui-areq2-popups-stand-out-from-the-page"></a>
+<a id="wui-req2-popups-stand-out-from-the-page"></a>
 
-#### WUI-AREQ2: Popups stand out from the page
+#### WUI-REQ2: Popups stand out from the page
 
 ☐ Proposed (operator, 2026-11-19): "The popup menus everywhere needs a bit more
 distinctive borders or they should use a different background. Right now, it's
@@ -3593,7 +3592,7 @@ Direction for the campaign's briefs (operator, 2026-11-19):
   screenshots of comparable products.
 - **One background is a preference, not a hard rule.** The single background
   with subtle borders
-  ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background))
+  ([TDP-REQ23](WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background))
   stays the direction: "I like the new design
   better than the previous one, as it makes the whole screen much calmer and
   the content pops out of the surrounding scaffolding, but perhaps it's going
@@ -3629,7 +3628,7 @@ Direction for the campaign's briefs (operator, 2026-11-19):
 
 #### Keyboard Shortcuts Footer
 
-Single-line footer (like Lazygit) showing keyboard shortcuts as hints. On the home, Manager conversation and task-details pages it is the status bar of [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox) (☐ amended, operator, 2026-11-18/19):
+Single-line footer (like Lazygit) showing keyboard shortcuts as hints. On the home, Manager conversation and task-details pages it is the status bar of [TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox) (☐ amended, operator, 2026-11-18/19):
 
 - Left (global): the inbox's bell with its count, `⌥] Next in inbox`, `⌘N New conversation` (renamed from "New Task") and `⌘? All shortcuts` (Ctrl and Alt on Windows and Linux). Alt+[ goes back to the previous inbox item and has no hint.
 - Right-aligned (contextual): the context-sensitive hints listed below.
@@ -3642,7 +3641,7 @@ On the dashboard, as before:
   - **New task text area focused**: "Enter Launch Agent(s) • Shift+Enter New Line • Tab Next Field"
   - **Task details route (in addition to context-specific hints)**: "Ctrl+M Message manager" — opens the Manager popup anchored to the Manager avatar's chevron in the breadcrumb. Suppressed while focus is inside an `<input>`, `<textarea>`, or contentEditable region so it never hijacks ordinary typing. Rendered with the same kbd styling as every other shortcut.
   - **Modal/dialog open**: "Esc Cancel • Tab Next • Shift+Tab Previous"
-- ☐ Amended (operator, 2026-11-18/19): on the home, Manager conversation and task-details pages the footer is the status bar of [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox), first in three groups (left the **New Conversation** button, renamed from "New Task", middle the context-sensitive shortcuts, right the inbox group `⌥[ ‹ Prev 🔔 Next › ⌥]`), and since the later 2026-11-19 amendment as described at the top of this section.
+- ☐ Amended (operator, 2026-11-18/19): on the home, Manager conversation and task-details pages the footer is the status bar of [TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox), first in three groups (left the **New Conversation** button, renamed from "New Task", middle the context-sensitive shortcuts, right the inbox group `⌥[ ‹ Prev 🔔 Next › ⌥]`), and since the later 2026-11-19 amendment as described at the top of this section.
 - Right side: Clickable "New Task" button styled prominently with integrated keyboard shortcut display (Ctrl+N on Windows/Linux, Cmd+N on macOS)
   - Button has hover cursor (pointer) to indicate it's clickable
   - Keyboard shortcut Ctrl+N / Cmd+N works globally to create new drafts
@@ -3675,7 +3674,7 @@ the operator took real calls; the product components replace that page's
 components. _Approved 2026-11-27 by ZK (call-demo question 10,
 decision 1; the text: call-surfaces question 1)._
 
-### WCALL-AREQ1: A call rings as a toast on every page `[status:proposed]`
+### WCALL-REQ1: A call rings as a toast on every page `[status:proposed]`
 
 While a call request or an urgent call rings, every page of every open WebUI
 tab of the user shows it as a **ring toast**, top-right below the top bar
@@ -3693,7 +3692,7 @@ deferred or turned into text, anywhere, or when its ring times out.
   same menu) and **Decline**.
 - Both say "Nothing is captured until you answer." Nothing is captured while
   the toast rings.
-- **Sound.** One tab per browser plays a ring tone (WCALL-AREQ2). Settings →
+- **Sound.** One tab per browser plays a ring tone (WCALL-REQ2). Settings →
   Calls → **Ring sound** turns it off. Browsers expose no do-not-disturb state;
   quiet hours are applied before the ring
   ([Voice-Channel.md → How the call reaches the user](Voice-Channel.md#how-the-call-reaches-the-user)).
@@ -3729,7 +3728,7 @@ deferred or turned into text, anywhere, or when its ring times out.
   urgent call rings without sound, offering **Hang up and answer**, **Later**,
   **Decline** and **Text me instead**.
 
-### WCALL-AREQ2: One ring per user: the first answer stops it everywhere `[status:proposed]`
+### WCALL-REQ2: One ring per user: the first answer stops it everywhere `[status:proposed]`
 
 The hub holds the ring. Every tab, of every browser and the Agent Harbor app,
 on every device of the user, subscribes to the hub's ring stream and shows the
@@ -3745,12 +3744,12 @@ rings that are still ringing, and never shows a ring that has ended.
 Within one browser, the tabs agree over a `BroadcastChannel`
 ([MDN](https://developer.mozilla.org/docs/Web/API/Broadcast_Channel_API)) that
 exactly one of them, the one focused last, plays the ring tone and shows the
-system notification (WCALL-AREQ3). ✓ When that tab closes or stops answering
+system notification (WCALL-REQ3). ✓ When that tab closes or stops answering
 the others, another takes over within 15 seconds. The product never shows how many tabs are
 open: the labs page's "open in N tabs" notice is not carried over.
 _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4)._
 
-### WCALL-AREQ3: The microphone is asked on Answer; notifications from the settings `[status:proposed]`
+### WCALL-REQ3: The microphone is asked on Answer; notifications from the settings `[status:proposed]`
 
 - **The microphone** is asked for (`getUserMedia`) on the first Answer or
   Accept, from that click or key, and never when a page loads.
@@ -3770,7 +3769,7 @@ _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4).
   hidden also raises one system notification. Clicking it focuses the tab with
   the ring.
 - **Answer from a notification** (the app's, or an installed web app's push)
-  opens `/calls/{id}?answer=1` (WCALL-AREQ7). That page counts as the Answer:
+  opens `/calls/{id}?answer=1` (WCALL-REQ7). That page counts as the Answer:
   - the notification click is the user's action, so it asks for the microphone
     at once;
   - it answers the ring only once the microphone is granted, so a denied
@@ -3780,14 +3779,14 @@ _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4).
   Decline, Later and Text me instead act from the notification itself, with no
   window.
 
-### WCALL-AREQ4: The call panel, and the call bar that follows the user `[status:proposed]`
+### WCALL-REQ4: The call panel, and the call bar that follows the user `[status:proposed]`
 
 Answering opens the **call panel**. It takes the right sidebar's place on
 pages that show one (the sidebar's contents stay loaded, and return when the
 panel closes or collapses into the call bar), and is an overlay at the right on
 pages that don't, including a page whose right sidebar the user hid: opening
 the panel does not change the user's sidebar choice. Below the narrow
-breakpoint it is `/calls/{id}`'s full-size layout (WCALL-AREQ7). It shows:
+breakpoint it is `/calls/{id}`'s full-size layout (WCALL-REQ7). It shows:
 
 - the call state, in Voice-Channel.md's states (connecting, listening, you're
   speaking, thinking, speaking, interrupted, reconnecting, ended, error), and
@@ -3809,7 +3808,7 @@ The call belongs to the app shell, not to the page. Moving to another page of
 the app keeps it: the panel collapses into the **call bar**, a row of the app
 shell's bottom band (above the status bar; above the session's running-items
 line where a page shows one,
-[TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+[TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 with the call's title, its state, the microphone state, the time
 since the answer, **Hang up** and a control that reopens the panel. On a touch
 device, while a call is live, the call bar stays above the on-screen keyboard
@@ -3818,17 +3817,17 @@ microphone state as a mute toggle ("Mic on" or "Muted"), the control that
 reopens the panel, and **Hang up** last, apart from the toggle so a missed tap
 cannot end the call. It sits on the keyboard's top edge and the page scrolls
 the field being typed into clear of it
-([WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone)). The status bar
+([WUI-PHONE-REQ1](#wui-phone-req1-the-shell-on-a-phone)). The status bar
 stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
 row. A reload or a closed tab ends the call (`client_closed`); its
 record and its verdict are still written.
 
-_WCALL-AREQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
+_WCALL-REQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
 (call-surfaces q6)._
-_WCALL-AREQ4's compact call bar above the on-screen keyboard, its microphone state a mute
+_WCALL-REQ4's compact call bar above the on-screen keyboard, its microphone state a mute
 toggle: approved 2026-12-03 by ZK (call-surfaces q7)._
 
-### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
+### WCALL-REQ5: After the call, the verdict is reviewed `[status:proposed]`
 
 When a call ends, the panel shows "Writing the verdict…", then the verdict
 ([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call), "How
@@ -3846,27 +3845,27 @@ assistant's confidence with the turns it cites. A low confidence is shown first.
   _Approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
-confirm", and is listed under its call in the call history (WCALL-AREQ7).
+confirm", and is listed under its call in the call history (WCALL-REQ7).
 Confirming it twice relays it once.
 
-### WCALL-AREQ6: "Inbox by voice" turns the inbox voice mode on and off `[status:proposed]`
+### WCALL-REQ6: "Inbox by voice" turns the inbox voice mode on and off `[status:proposed]`
 
 **Inbox by voice** is a toggle in the header of the bell's dropdown and in the
 status bar beside the bell
-([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+([TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
 It is disabled when nothing waits, but only for turning the mode on: while the mode is on it stays
 enabled, so it can always end the mode, even after the last item is answered. While on, both
 toggles show as pressed (`aria-pressed="true"`), in the on style of the status bar's other
 toggles, labelled or titled "Inbox by voice: on", and the bell dropdown's toggle mirrors the
 status bar's (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._). Turning it on is the answer: the microphone
-is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
+is asked for then (WCALL-REQ3), and the call opens at "Item 1 of N" with the
 item's title
 ([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
 The toggle, an end phrase or **Hang up** in the call bar ends the mode at once,
 mid-item included. Afterwards, the panel lists each item's verdict to confirm,
-all at once or one by one (WCALL-AREQ5).
+all at once or one by one (WCALL-REQ5).
 
-### WCALL-AREQ7: The call history, and a page per call `[status:proposed]`
+### WCALL-REQ7: The call history, and a page per call `[status:proposed]`
 
 `/calls`, reached from the hamburger menu, lists the user's calls, newest
 first: urgent calls apart from call requests, each with its time, its reason or
@@ -3888,13 +3887,13 @@ A push notification, a channel's "Open the call" link and the app's
 notification all open this page. Opened on another device than the one in the
 call, it shows the call's state and offers no audio.
 
-### WCALL-AREQ8: Calls settings `[status:proposed]`
+### WCALL-REQ8: Calls settings `[status:proposed]`
 
 Settings → **Calls**, a tab of its own
 ([SET-50](Design-System/WebUI/settings.md)), holds: Ring sound; Notify me of calls when this tab is in
-the background (WCALL-AREQ3); This device's name and its surface (WCALL-AREQ2;
+the background (WCALL-REQ3); This device's name and its surface (WCALL-REQ2;
 [Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities));
-Large-screen mode (WCALL-AREQ9); the inbox voice mode's navigation, its three settings under
+Large-screen mode (WCALL-REQ9); the inbox voice mode's navigation, its three settings under
 one heading: who moves between items, when verdicts are reviewed, and when they are read back
 ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items),
 `[voice.inbox_mode]`); the activation mode; the TTS engine and voice
@@ -3902,7 +3901,7 @@ one heading: who moves between items, when verdicts are reviewed, and when they 
 Show call timings; and the call settings of `[voice.call]` the user may change
 (`accept_call_requests`, `urgent_calls`).
 
-### WCALL-AREQ9: A large-screen mode, readable across the room `[status:proposed]`
+### WCALL-REQ9: A large-screen mode, readable across the room `[status:proposed]`
 
 **Large-screen mode** lays the call out for a screen seen from across a room: a TV, or a monitor.
 It is turned on in Settings → Calls → **Large-screen mode** on that device, or by opening a call
@@ -3910,7 +3909,7 @@ page with `?display=large`. A surface in it declares `screen = "large"`
 ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
 
 - **The call alone.** Large-screen mode shows the call alone: no top bar, no sidebars and no
-  bottom band (the status bar, the running-items line and the call bar; TDP-AREQ21). Back from
+  bottom band (the status bar, the running-items line and the call bar; TDP-REQ21). Back from
   the call leaves the mode, unless the device opened the page with `?display=large`.
 - **Rings and toasts.** A ring or a toast in large-screen mode is a banner across the top of the
   safe area, in large-screen type. It never covers the decision or the verdict buttons, and it
@@ -3964,7 +3963,7 @@ page with `?display=large`. A surface in it declares `screen = "large"`
     read when **Show on…** opens. Online is as the hub reports it
     ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
     _Approved 2026-12-12 by ZK (online surfaces)._
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
+  - That surface opens `/calls/{id}?display=large` (WCALL-REQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
     _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
@@ -3997,11 +3996,11 @@ page with `?display=large`. A surface in it declares `screen = "large"`
     so the components the page shares do not use Solid stores.
   - ☐ **Keys:** the arrows, OK, and the platform's Back key (webOS `keyCode` 461; Tizen 10009,
     [Samsung → Remote control](https://developer.samsung.com/smarttv/develop/guides/user-interaction/remote-control.html)),
-    as WCALL-AREQ10 sets out.
+    as WCALL-REQ10 sets out.
   - _Approved 2026-12-17 by ZK (old-TV display page): the operator chose the same URL,
     polling, and the webOS 3–4 / Tizen 3 era (Chromium 47) as the first target._
 
-### WCALL-AREQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
+### WCALL-REQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
 
 Everything on the call surfaces works from a keyboard or a TV remote's D-pad alone: the ring, the
 call panel and bar, the verdict review and card, the inbox voice mode and the calls settings, in
@@ -4037,9 +4036,9 @@ them, on hover, on a drag or on a double click.
     (for example webOS; LG, Magic Remote).
 - **Where focus starts.**
   - On a verdict card it starts on **Confirm**, so OK confirms, with Undo for 10 s.
-  - ☐ On a large-screen call it starts on **Mute**, never on **Hang up** (WCALL-AREQ9).
+  - ☐ On a large-screen call it starts on **Mute**, never on **Hang up** (WCALL-REQ9).
     _Approved 2026-12-17 by ZK (large-screen Mute and Hang up)._
-  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1). A
+  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-REQ1). A
     key press that began before the focus moved, or within 500 ms of the move, does not
     activate Answer.
 - **The pointer.** A remote's pointer moves the focus to what it points at, and a click is OK on
@@ -4047,7 +4046,7 @@ them, on hover, on a drag or on a double click.
   and shows it again on a gesture (for example webOS's 5-way mode and `cursorStateChange`), the
   page keeps a focused control in either mode.
 
-_WCALL-AREQ9, WCALL-AREQ10 and WCALL-AREQ8's additions: approved 2026-11-30 by ZK
+_WCALL-REQ9, WCALL-REQ10 and WCALL-REQ8's additions: approved 2026-11-30 by ZK
 (call-surfaces q4); ux-home@agent-upgrades agreed 2026-11-30, with changes. ux-home's changes:
 approved 2026-11-30 by ZK (call-surfaces q5)._
 
@@ -4190,7 +4189,7 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 
 - WCAG AA color contrast; keyboard navigation; ARIA landmarks.
 - Strings externalized for localization and layouts right-to-left ready, as
-  [Localization.md](Localization.md) specifies (L10N-AREQ1; runtime in
+  [Localization.md](Localization.md) specifies (L10N-REQ1; runtime in
   [§ WebUI](Localization.md#webui), right to left in
   [§ Right-to-left layouts](Localization.md#right-to-left-layouts)).
 - **Keyboard navigation**: Full keyboard control of timeline and dialogs
@@ -4252,12 +4251,12 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 | `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
 | `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
 | `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                        |
-| `/api/v1/voice/rings/events`                | GET    | ☐ SSE: a ring starts or ends (WCALL-AREQ2)                                                              |
+| `/api/v1/voice/rings/events`                | GET    | ☐ SSE: a ring starts or ends (WCALL-REQ2)                                                               |
 | `/api/v1/voice/calls/{id}/events`           | GET    | ☐ SSE: the call's state, transcript, assistant activity, read-backs, decisions and verdicts             |
-| `/api/v1/voice/calls/{id}/media`            | GET    | ☐ WebSocket: the call's audio (WCALL-AREQ4)                                                             |
-| `/api/v1/voice/calls/{id}/verdicts/{n}`     | POST   | ☐ Confirm or discard a verdict (WCALL-AREQ5)                                                            |
-| `/api/v1/voice/inbox-mode`                  | POST   | ☐ Start the inbox voice mode; `DELETE` ends it (WCALL-AREQ6)                                            |
-| `/api/v1/voice/call-records`                | GET    | ☐ The call history and each call's page, `/calls/{id}` (WCALL-AREQ7)                                    |
+| `/api/v1/voice/calls/{id}/media`            | GET    | ☐ WebSocket: the call's audio (WCALL-REQ4)                                                              |
+| `/api/v1/voice/calls/{id}/verdicts/{n}`     | POST   | ☐ Confirm or discard a verdict (WCALL-REQ5)                                                             |
+| `/api/v1/voice/inbox-mode`                  | POST   | ☐ Start the inbox voice mode; `DELETE` ends it (WCALL-REQ6)                                             |
+| `/api/v1/voice/call-records`                | GET    | ☐ The call history and each call's page, `/calls/{id}` (WCALL-REQ7)                                     |
 
 #### SSE Events
 

@@ -82,29 +82,29 @@ mechanism, one composition mechanism, and a short catalog of extension points.
   That was an unrelated build/provisioning subsystem that formerly held the
   "Extras" name; see [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
-## Authoritative requirements
+## Requirements
 
 Operator decisions of 2026-11-11, approved 2026-11-11 in the operator's review
 of the promotion monitor's full-width table
 ([2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org),
-PMON-P1 "Operator review, round 2") (PF-AREQ1 to PF-AREQ3), and the operator's
-decisions of 2026-11-22 on how a plugin reads the session list (PF-AREQ4,
+PMON-P1 "Operator review, round 2") (PF-REQ1 to PF-REQ3), and the operator's
+decisions of 2026-11-22 on how a plugin reads the session list (PF-REQ4,
 approved 2026-11-22 by the operator, relayed by the promotions manager; same
-file, PMON-M3) and how it reads GitHub (PF-AREQ5, approved the same way; same
+file, PMON-M3) and how it reads GitHub (PF-REQ5, approved the same way; same
 file, PMON-M4), and the operator's decision of 2026-12-16 on where a plugin
-keeps its data (PF-AREQ6 and PF-AREQ7, approved 2026-12-16 by ZK in the
+keeps its data (PF-REQ6 and PF-REQ7, approved 2026-12-16 by ZK in the
 cloud-fit monitor's planning,
 [2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org](../milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org),
-CFM-M1). PF-AREQ8 records the operator's requirement of 2026-12-17 that the
+CFM-M1). PF-REQ8 records the operator's requirement of 2026-12-17 that the
 promotions page be reachable from every machine logged in to the central hub,
 quoted from the session in which the operator stated it; the design that serves it
 ([Deployment: a packaged server runs plugins](#deployment-a-packaged-server-runs-plugins))
 is proposed, not yet approved. The contracts specified before 2026-11-11 carry
-no areq ids.
+no requirement ids.
 
-<a id="pf-areq1"></a>
+<a id="pf-req1"></a>
 
-### PF-AREQ1: A panel can ask for the whole row
+### PF-REQ1: A panel can ask for the whole row
 
 A `panel` contribution can declare that it needs the whole width of the
 container it is placed in, and the WebUI Analytics screen then gives it the
@@ -117,9 +117,9 @@ _Observed_: on the Analytics screen at 1280 px and wider, a panel declaring
 `span: "row"` is as wide as the grid, and a panel without it is one column
 wide. Design: [Panel placement hint](#panel-placement-hint-span).
 
-<a id="pf-areq2"></a>
+<a id="pf-req2"></a>
 
-### PF-AREQ2: The host passes a plugin its settings
+### PF-REQ2: The host passes a plugin its settings
 
 A plugin's settings (for example how often it refreshes, or which sessions own
 which repositories) are configured per scope by an operator and reach the
@@ -130,9 +130,9 @@ needs a new build for every campaign. _Observed_: setting
 which the running promotion monitor refreshes, with no plugin change and no
 host restart. Design: [Plugin options](#plugin-options).
 
-<a id="pf-areq3"></a>
+<a id="pf-req3"></a>
 
-### PF-AREQ3: A TUI plugin renders for its real box
+### PF-REQ3: A TUI plugin renders for its real box
 
 The host tells a plugin the real size of its TUI box (columns × rows) when the
 box is first laid out and whenever it changes, and the plugin renders for that
@@ -143,9 +143,9 @@ Analytics band's content size (118 × 6 today) once its panel is first laid out,
 never the terminal's size, and its next frame fills that box; after the
 terminal is resized to 80 columns it receives 78 × 6 and its next frame fits. Design: [Box size](#box-size).
 
-<a id="pf-areq4"></a>
+<a id="pf-req4"></a>
 
-### PF-AREQ4: A plugin sees its tenant's sessions only when granted
+### PF-REQ4: A plugin sees its tenant's sessions only when granted
 
 A plugin can read which sessions its tenant has, and whether each awaits
 input, only through a capability of its own that its manifest declares and
@@ -162,9 +162,9 @@ input; a plugin that declares only `data.read` asking the same is refused with
 `not-granted`, and a plugin enabled for tenant A never receives a session of
 tenant B. Design: [Sessions read](#sessions-read).
 
-<a id="pf-areq5"></a>
+<a id="pf-req5"></a>
 
-### PF-AREQ5: A plugin reads GitHub without holding a credential
+### PF-REQ5: A plugin reads GitHub without holding a credential
 
 A plugin that needs a forge's branches, comparisons and pull request checks
 gets them through the `forge.provider` service, and on a server configured
@@ -181,9 +181,9 @@ neither the plugin host's environment nor any line between the server and the
 host. Design: [Core providers](#core-providers),
 [Forge & CI Provider Contracts](Forge-CI-Provider-Contracts.md#refs-comparisons-and-pull-request-checks-11).
 
-<a id="pf-areq6"></a>
+<a id="pf-req6"></a>
 
-### PF-AREQ6: A plugin keeps time series without a database of its own
+### PF-REQ6: A plugin keeps time series without a database of its own
 
 A plugin granted `timeseries` appends points to series it names, and reads
 them back by time range and labels, including the newest points of each label
@@ -200,9 +200,9 @@ declare `"timeseries": true` is refused with `not-granted`, and tenant B's
 worker of the same plugin reads none of tenant A's points. Design:
 [Time series](#time-series).
 
-<a id="pf-areq7"></a>
+<a id="pf-req7"></a>
 
-### PF-AREQ7: A plugin can be given a private directory
+### PF-REQ7: A plugin can be given a private directory
 
 A plugin granted `storage` gets a directory of its own on the server's disk,
 per tenant, that persists across restarts. It can build any storage it needs
@@ -216,9 +216,9 @@ directory. Two tenants get two directories, and a plugin without the
 declaration is refused with `not-granted`. Design:
 [Plugin storage](#plugin-storage).
 
-<a id="pf-areq8"></a>
+<a id="pf-req8"></a>
 
-### PF-AREQ8: The promotions page is reachable from every machine logged in to the central hub
+### PF-REQ8: The promotions page is reachable from every machine logged in to the central hub
 
 The operator opens the up-to-date promotions page from any of their computers
 that is logged in to the central hub.
@@ -1059,7 +1059,7 @@ surfaces each extension's targets and tier so install-time expectations are legi
 ### Per-viewer slot content
 
 Specified 2026-11-23 (operator decision); serves
-[Session-Viewer-Status-Bar.md SVSB-AREQ9](Session-Viewer-Status-Bar.md#svsb-areq9).
+[Session-Viewer-Status-Bar.md SVSB-REQ9](Session-Viewer-Status-Bar.md#svsb-req9).
 Protocol `1.4`. Several session viewers of one tenant can show the same
 `session-viewer.status-bar` widget while each views a different session, so
 the plugin is told what each viewer shows and may send each its own content.
@@ -1140,7 +1140,7 @@ viewer with an open widget in the tenant; otherwise the requester's
 ### Panel placement hint (`span`)
 
 ✓ Implemented 2026-11-12 (specified 2026-11-11, operator decision; serves
-[PF-AREQ1](#pf-areq1)). A `panel` declaration, in `contributes.panels[]` and
+[PF-REQ1](#pf-req1)). A `panel` declaration, in `contributes.panels[]` and
 in `registerPanel(panel)` alike, takes an optional `span` beside `minSize`:
 
 | `span`          | WebUI Analytics screen                                                | TUI Analytics band |
@@ -1236,7 +1236,7 @@ from one representation.
 ### Box size
 
 ✓ Implemented 2026-11-18 (PMON-M2; specified 2026-11-11, operator decision;
-serves [PF-AREQ3](#pf-areq3)). Code: `ah-tui`'s
+serves [PF-REQ3](#pf-req3)). Code: `ah-tui`'s
 `LivePluginPanels::take_box_reports` (`crates/ah-tui/src/view/plugin_panel.rs`),
 called by the dashboard loop after each frame; the server's kept boxes and
 replay (`PluginFrameHub::last_boxes`, `plugin_host_supervisor.rs`); the host's
@@ -1311,7 +1311,7 @@ enforced at the boundary.
 
 ✓ Implemented 2026-11-22 (PMON-M4; specified 2026-11-22, the operator's
 decision (2), approved 2026-11-22 by the operator, relayed by the promotions
-manager; serves [PF-AREQ5](#pf-areq5)). A **core provider** is a service
+manager; serves [PF-REQ5](#pf-req5)). A **core provider** is a service
 interface the server implements for consumer plugins, so that the server
 makes the calls with its own credential and no plugin, and no plugin host,
 receives it. Today there is one: `core:github`, the server's
@@ -1371,7 +1371,7 @@ granted at install; "trusted-ish" still means _scoped_.
 | `network`                                                                                                                       | Egress to an allow-listed host set                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Host egress proxy                                                                                                                                      |
 | `webhook`                                                                                                                       | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                                                                                                                                                                                                                                                                                                                                                                                           | `ah-rest-server`                                                                                                                                       |
 | `poll`                                                                                                                          | A managed poll scheduler with durable cursors (watermark resume)                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Host scheduler                                                                                                                                         |
-| `storage` (◐ CFM-M1, [PF-AREQ7](#pf-areq7))                                                                                     | A private directory per `(tenant, plugin)` on the server's disk, persisting across restarts ([Plugin storage](#plugin-storage))                                                                                                                                                                                                                                                                                                                                                                                    | The plugin host's state root                                                                                                                           |
+| `storage` (◐ CFM-M1, [PF-REQ7](#pf-req7))                                                                                       | A private directory per `(tenant, plugin)` on the server's disk, persisting across restarts ([Plugin storage](#plugin-storage))                                                                                                                                                                                                                                                                                                                                                                                    | The plugin host's state root                                                                                                                           |
 | `sessions.read`                                                                                                                 | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content                                                                                                                                                                                                                                                                                                                                                                     | `ah-rest-server` session store                                                                                                                         |
 | `repositories.read` (◐ implemented, protocol 1.7, RSF-M3; _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._) | Read-only, tenant-scoped Git-visible facts of repositories the tenant's model holds (branches, tips, default branch, freshness, ahead/behind, containment), and interest registration by forge URL for the repositories the plugin's own options name in fields marked `format: repository-url`, at most 200 per plugin per tenant (_Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ _Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._) | `ah-repository-fetcher` model ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3)) |
 
@@ -1383,7 +1383,7 @@ collection, storage, retention, or rollup.
 
 ✓ Implemented 2026-11-22 (PMON-M3; specified 2026-11-22, operator decision,
 approved 2026-11-22 by the operator, relayed by the promotions manager; serves
-[PF-AREQ4](#pf-areq4)). The `sessions.read` capability gives a plugin a
+[PF-REQ4](#pf-req4)). The `sessions.read` capability gives a plugin a
 read-only view of the sessions of the tenant it runs for.
 
 - **Grant.** A plugin declares `"capabilities": { "sessions": ["read"] }` in its
@@ -1534,7 +1534,7 @@ the repositories its own options name.
 ### Time series
 
 ◐ Implemented in the JavaScript plugin host (CFM-M1; serves
-[PF-AREQ6](#pf-areq6); approved 2026-12-16 by ZK). A plugin granted
+[PF-REQ6](#pf-req6); approved 2026-12-16 by ZK). A plugin granted
 `timeseries` (`"capabilities": { "timeseries": true }`) gets
 `ctx.timeseries`:
 
@@ -1585,7 +1585,7 @@ the repositories its own options name.
 ### Plugin storage
 
 ◐ Implemented in the JavaScript plugin host (CFM-M1; serves
-[PF-AREQ7](#pf-areq7); approved 2026-12-16 by ZK). A plugin that declares
+[PF-REQ7](#pf-req7); approved 2026-12-16 by ZK). A plugin that declares
 `"capabilities": { "storage": ["dir"] }` gets
 `ctx.storage.dir()`, which resolves to the absolute path of its private
 directory and creates it (mode `0700`) on first use.
@@ -1615,7 +1615,7 @@ directory and creates it (mode `0700`) on first use.
 ## Plugin Options
 
 ✓ Implemented 2026-11-17 (PMON-M2; specified 2026-11-11, operator decision;
-serves [PF-AREQ2](#pf-areq2)), except the two parts marked ☐ below. A
+serves [PF-REQ2](#pf-req2)), except the two parts marked ☐ below. A
 plugin's settings are **options** in the sense of
 [Extensions → Options & Schema-Driven Dialogs](Extensions.md#options--schema-driven-dialogs):
 declared with a schema, set per scope in configuration, validated, and passed
@@ -1977,7 +1977,7 @@ Core → Host
 
 ✓ Protocol `1.2` is in effect with `span` (2026-11-16) and with options and
 `plugin/options` (2026-11-17). The 2026-11-11 additions
-([PF-AREQ1](#pf-areq1) to [PF-AREQ3](#pf-areq3)) are one **additive minor** of
+([PF-REQ1](#pf-req1) to [PF-REQ3](#pf-req3)) are one **additive minor** of
 the frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): the
 optional `span` on `panels[]` and `panel/web/frame`, the optional `options` in
 the manifest and in the enablement projection, and the new `plugin/options`
@@ -1990,7 +1990,7 @@ or core of an older minor ignores `span` (one grid cell), passes no options
 `plugin/options` as an unknown method.
 
 ✓ Protocol `1.3` is in effect with `sessions.read` (2026-11-22; operator
-decision of 2026-11-22, [PF-AREQ4](#pf-areq4)). It is one **additive minor**:
+decision of 2026-11-22, [PF-REQ4](#pf-req4)). It is one **additive minor**:
 the optional `sessions` key in the manifest's free-form `capabilities`, and
 the new `sessions/query` request with its `sessions/result` reply, which
 echoes the query's `requestId` and `plugin`; exactly one of `sessions` and
@@ -2037,7 +2037,7 @@ so its viewer shows such a widget with no action.
 
 ✓ Protocol `1.6` is in effect with the [core providers](#core-providers)
 (2026-11-22; the operator's decision (2) of 2026-11-22,
-[PF-AREQ5](#pf-areq5); built as `1.4`, and renumbered `1.5` and then `1.6`
+[PF-REQ5](#pf-req5); built as `1.4`, and renumbered `1.5` and then `1.6`
 because the per-viewer slot content and then the intents layer landed first
 as `1.4` and `1.5`). It is one **additive minor**: `service/invoke`, until
 now a message between the broker and a provider worker inside the host, also
@@ -2212,7 +2212,7 @@ The goal is thorough golden coverage **without ballooning the git repo**.
 
 > **Status:** ☐ Proposed 2026-12-17 (PMON-M7 to PMON-M9 in
 > [2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org)).
-> Serves [PF-AREQ8](#pf-areq8). Until it is built, the supervisor starts the
+> Serves [PF-REQ8](#pf-req8). Until it is built, the supervisor starts the
 > JavaScript host only from a source checkout (`tsx` and `serve.ts`, found
 > upward from the working directory or named in the environment), and no Nix
 > output ships the host or a plugin.
@@ -2223,7 +2223,7 @@ with nothing else on the machine.
 
 ### The packaged plugin host
 
-Serves [PF-AREQ8](#pf-areq8).
+Serves [PF-REQ8](#pf-req8).
 
 - **One Nix output,** `agent-harbor-plugin-host`
   (`nix/plugin-host.nix`, to be added by PMON-M7). It holds:
@@ -2281,7 +2281,7 @@ Serves [PF-AREQ8](#pf-areq8).
 
 ### The fleet hub
 
-Serves [PF-AREQ8](#pf-areq8).
+Serves [PF-REQ8](#pf-req8).
 
 On the fleet hub the plugin host runs as **its own systemd service, as a
 different user from the hub**, and the hub never runs plugin code itself.
@@ -2389,7 +2389,7 @@ role as the [options write](#publishing-options-to-a-server).
   into the hub's `0700` runtime directory as a `0600` file, as it already
   does for the API keys. It then sets `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE` to
   the copy. The server makes the GitHub calls for `core:github` with it
-  ([PF-AREQ5](#pf-areq5)).
+  ([PF-REQ5](#pf-req5)).
 - **Which tenants may use it:** `plugins.githubTokenTenants`, a non-empty
   list, passed as `AH_PLUGIN_FORGE_GITHUB_TENANTS`. The server offers
   `core:github` only to plugins enabled for one of these tenants. Any other
@@ -2459,7 +2459,7 @@ repository.
 
 ### Publishing options to a server
 
-Serves [PF-AREQ8](#pf-areq8) and [PF-AREQ2](#pf-areq2).
+Serves [PF-REQ8](#pf-req8) and [PF-REQ2](#pf-req2).
 
 The promotion monitor's campaign map changes whenever the promotions manager
 starts or ends a campaign. It is a plugin option (`campaigns`,

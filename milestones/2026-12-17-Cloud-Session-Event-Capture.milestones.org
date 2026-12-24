@@ -12,7 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Stream live structured activity events from every cloud coding and web-chat session into AHR events.ahr and WebUI SSE, with both start-new and attach-to-existing support (operator request R90).
-  :related_specs: [[file:../specs/Cloud-Session-Event-Capture.md][Cloud-Session-Event-Capture.md]] (CACP-AREQ1..6, approved 2026-12-18), [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-AREQ1..6), [[file:../specs/Session-Events.md][Session-Events.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/ACP.md][ACP.md]] (CLD-AREQ20), [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]]
+  :related_specs: [[file:../specs/Cloud-Session-Event-Capture.md][Cloud-Session-Event-Capture.md]] (CACP-REQ1..6, approved 2026-12-18), [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-REQ1..6), [[file:../specs/Session-Events.md][Session-Events.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/ACP.md][ACP.md]] (CLD-REQ20), [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]]
   :END:
 
   Requirements live in [[file:../specs/Cloud-Session-Event-Capture.md][Cloud-Session-Event-Capture.md]]; this file only plans and verifies them.
@@ -35,7 +35,7 @@
    :depends_on:
    :END:
 
-   Operator approves CACP-AREQ1..6 and CACP-D1..D4 in
+   Operator approves CACP-REQ1..6 and CACP-D1..D4 in
    [[file:../specs/Cloud-Session-Event-Capture.md][Cloud-Session-Event-Capture.md]];
    merge spec and milestones to =origin/agents=; probe live wire endpoints for
    Cursor/Grok (`api.cursor.com` conversation/steps vs `cursor.com/agents/<id>`
@@ -43,18 +43,18 @@
    Antigravity remote stream so M3 and M4 build against verified payloads.
 
 *** Deliverables
-    - [X] Operator approves `CACP-AREQ1..6` and `CACP-D1..D4` via `fleet-ask`; update `[status:proposed]` -> `[status:approved]` and merge `origin/cacp-spec-wip` onto `origin/agents` (approved 2026-12-18, `q-20261217T213650-75a65d`).
+    - [X] Operator approves `CACP-REQ1..6` and `CACP-D1..D4` via `fleet-ask`; update `[status:proposed]` -> `[status:approved]` and merge `origin/cacp-spec-wip` onto `origin/agents` (approved 2026-12-18, `q-20261217T213650-75a65d`).
     - [ ] Probe Cursor/Grok (`bc-*` agent): verify whether `api.cursor.com` exposes a conversation/step endpoint or whether `cursor.com/agents/<id>` streams JSON/SSE/WS frames, and record sanitized redacted fixture schema in `specs/3rd-Party-Agents/Cursor-Cloud.md`.
     - [ ] Probe Copilot & Antigravity: record exact step/log payload shapes (Actions job log API + `agy --remote-agent` / web session stream) in `GitHub-Copilot-Coding-Agent.md` and `AntiGravity-Cloud.md`.
 
 *** Verification
     #+begin_src yaml
     - test_name: cacp_m0_spec_and_milestone_lint
-      description: `ah milestone check milestones/2026-12-17-Cloud-Session-Event-Capture.milestones.org` passes and every CACP-AREQ1..6 in specs/Cloud-Session-Event-Capture.md is marked `[status:approved]` with verbatim operator rationale and recorded approval date.
-      status: passing 2026-12-18 (ah milestone check clean; all 6 AREQs CACP-AREQ1..6 marked [status:approved])
-      vacuity_guard: assert all 6 AREQ headings CACP-AREQ1..CACP-AREQ6 exist and contain `[status:approved]`.
-      negative_control: changing any AREQ back to `[status:proposed]` fails the check.
-      falsifying_mutation: omitting CACP-AREQ6 from the spec fails the count assertion.
+      description: `ah milestone check milestones/2026-12-17-Cloud-Session-Event-Capture.milestones.org` passes and every CACP-REQ1..6 in specs/Cloud-Session-Event-Capture.md is marked `[status:approved]` with verbatim operator rationale and recorded approval date.
+      status: passing 2026-12-18 (ah milestone check clean; all 6 requirements CACP-REQ1..6 marked [status:approved])
+      vacuity_guard: assert all 6 requirement headings CACP-REQ1..CACP-REQ6 exist and contain `[status:approved]`.
+      negative_control: changing any requirement back to `[status:proposed]` fails the check.
+      falsifying_mutation: omitting CACP-REQ6 from the spec fails the count assertion.
     #+end_src
 
 ** CACP-M1: Core capture pipeline, AHR/SSE bridge & `ah ask` `session/load` attach
@@ -64,8 +64,8 @@
    :END:
 
    Implements the shared `CloudEventCapture` / `CloudEventNormalizer` /
-   `CloudCaptureRegistry` pipeline (CACP-AREQ1, CACP-AREQ2, CACP-AREQ4,
-   CACP-AREQ5, CACP-AREQ6), persists normalized `SessionEvent` records via
+   `CloudCaptureRegistry` pipeline (CACP-REQ1, CACP-REQ2, CACP-REQ4,
+   CACP-REQ5, CACP-REQ6), persists normalized `SessionEvent` records via
    `AhrEventWriterRegistry` into `events.ahr` for live `GET /api/v1/sessions/{id}/events`
    SSE delivery, and adds `attachSession` / `observeSessionEvents` / `detachSession`
    to `electron-app/src/main/automation-rpc.ts` plus `session/load` and
@@ -173,7 +173,7 @@
    (Claude `events_since` stream-json; Codex gRPC `ThreadService/ReadThread` +
    `ListTurns` + `ListItems`), wired into `CloudCaptureRegistry` for both
    `session/new` and `session/load` (`ah cloud attach`), plus bidirectional
-   `send_input` / `answer` routing (CACP-AREQ1, CACP-AREQ2, CACP-AREQ3, CACP-AREQ6).
+   `send_input` / `answer` routing (CACP-REQ1, CACP-REQ2, CACP-REQ3, CACP-REQ6).
 
 *** Deliverables
     - [ ] `crates/ah-claude-cloud`: implement `CloudEventStream` directly over paginated `events_since(id, after)` stream-json, emitting `Thought`, `ToolUse`, `ToolResult`, `FileRead`, `FileEdit`, `Diff`, `Plan`, `ApprovalRequired`, `SessionWaitingForRateLimitReset`, `TurnComplete`, and `SessionPullRequestAttributed` into `CloudCaptureRegistry` with `transport_tier = native_api`.
@@ -204,7 +204,7 @@
 
    Implements live event capture and attach-by-ID/URL (`bc-...` or
    `https://cursor.com/agents/<id>`) for Cursor and Grok Build cloud sessions
-   (CACP-AREQ1..6): uses the verified `api.cursor.com` conversation/step endpoint
+   (CACP-REQ1..6): uses the verified `api.cursor.com` conversation/step endpoint
    when available and the Electron/CDP `cursor-cloud` site adapter (network-frame
    interception first, DOM fallback) via `automation-rpc.ts` for rich live
    tool/diff/thought streaming.
@@ -240,7 +240,7 @@
    Agent (Actions/task step & log streaming + Electron/CDP fallback) and
    Antigravity Remote Agents (remote stream / structured PTY diff + Electron/CDP
    observer that avoids holding the `agy` CLI `flock` during read-only viewing)
-   (CACP-AREQ1..6).
+   (CACP-REQ1..6).
 
 *** Deliverables
     - [ ] `crates/ah-cloud-sessions/src/copilot/`: implement `CloudEventStream` parsing agent-task step logs + PR/commit metadata (`native_api`), with Electron/CDP fallback adapter for Copilot web session view when Actions log streaming lags or lacks step output.

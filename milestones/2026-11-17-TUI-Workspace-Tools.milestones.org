@@ -12,7 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: A task's window holds only the session TUI; a terminal, the configured VCS changes viewer and the configured editor in the task's workspace are one leader chord away (t, g, e), listed in the status row, and run through `ah session run` in the session's runtime with the user's own rights
-  :related_specs: milestones/Executor-Enrollment.milestones.org (external prereq of M5); milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (owns the status-row layout); specs/TUI-PRD.md (Task Window and Workspace Tools, TWT-AREQ1..3); specs/Session-Viewer-Status-Bar.md (SVSB-AREQ13, Leader mode); specs/ah-agent-record.md (§6.0.5 LRK-AREQ2, LRK-AREQ9); specs/TUI-Keyboard-Shortcuts.md; specs/CLI/session.md (ah session run); specs/Configuration.md ([workspace-tools]); specs/Clickable-Identifiers.md (Split routine, CLK-AREQ8); specs/Terminal-Multiplexers/
+  :related_specs: milestones/Executor-Enrollment.milestones.org (external prereq of M5); milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (owns the status-row layout); specs/TUI-PRD.md (Task Window and Workspace Tools, TWT-REQ1..3); specs/Session-Viewer-Status-Bar.md (SVSB-REQ13, Leader mode); specs/ah-agent-record.md (§6.0.5 LRK-REQ2, LRK-REQ9); specs/TUI-Keyboard-Shortcuts.md; specs/CLI/session.md (ah session run); specs/Configuration.md ([workspace-tools]); specs/Clickable-Identifiers.md (Split routine, CLK-REQ8); specs/Terminal-Multiplexers/
   :END:
 
   The operator asked on 2026-10-23 for the task window to "always open just the agent
@@ -23,9 +23,9 @@
   the terminal; the switch to the AH TUI moves to leader `Tab` (leader `F4` keeps working).
 
   Today `ah task` already opens one agent pane per task window
-  (`SessionLauncher`, agent-only layout; `tui-user-shell` is only logged), so TWT-AREQ1
+  (`SessionLauncher`, agent-only layout; `tui-user-shell` is only logged), so TWT-REQ1
   needed a regression test and one missing stamp (`@ah_attach_session` on the task pane,
-  added in M0). Nothing of TWT-AREQ2/3 exists: no `ah session
+  added in M0). Nothing of TWT-REQ2/3 exists: no `ah session
   run`, no `[workspace-tools]` configuration, no workspace-tool followers, no `tools`
   widget.
 
@@ -54,16 +54,16 @@
 *** Spec Changes
     - spec: specs/TUI-PRD.md
       sections: Task Window and Workspace Tools
-      summary: A task window runs only the session TUI (TWT-AREQ1); a terminal, a changes viewer and an editor open from leader t, g, e (TWT-AREQ2) and are listed in the status row (TWT-AREQ3); placement new-window or split through the one split routine.
+      summary: A task window runs only the session TUI (TWT-REQ1); a terminal, a changes viewer and an editor open from leader t, g, e (TWT-REQ2) and are listed in the status row (TWT-REQ3); placement new-window or split through the one split routine.
       commits: 517fd20090
       approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
     - spec: specs/ah-agent-record.md
-      sections: 6.0.5 Leader Key; LRK-AREQ2; LRK-AREQ3; LRK-AREQ4; LRK-AREQ9
+      sections: 6.0.5 Leader Key; LRK-REQ2; LRK-REQ3; LRK-REQ4; LRK-REQ9
       summary: Followers t, g, e open the workspace tools; the switch to the AH TUI moves from leader t to leader Tab; the replay viewer discards the new followers.
       commits: 517fd20090
       approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
     - spec: specs/Session-Viewer-Status-Bar.md
-      sections: SVSB-AREQ13; Segments; Default templates; Leader mode
+      sections: SVSB-REQ13; Segments; Default templates; Leader mode
       summary: A `tools` widget lists the configured tools with their followers (click-only in the post-record and replay viewers); the leader-mode row lists Tab for the switch and the tool followers.
       commits: 517fd20090
       approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
@@ -90,11 +90,11 @@
 
 *** Implementation Details
     - The test drives the real `ah task create` (local task manager, no remote server) with an isolated AH_HOME, its own daemon and a private tmux server selected through the production `TMUX_TEST_SOCKET` seam (`TMUX` unset). It runs twice: `tui-user-shell` unset, and set to `sh -i` in the user layer (`$AH_HOME/config.toml`). The fixture's Drop stops the daemon by its pid file and kills only its own tmux server.
-    - The pane count was already one (agent-only layout), but the task pane carried only `@ah_task_id` and `@ah_session_id`, not the `@ah_attach_session` marker TWT-AREQ1, tmux.md § Creating a Task Window and CLI/session.md require. `SessionLauncher`'s pane stamp (`best_effort_tag_tmux_task_pane`) now also sets `@ah_attach_session=<session id>` on every tmux task pane (dedicated window, split, shared window). No spec text changed.
+    - The pane count was already one (agent-only layout), but the task pane carried only `@ah_task_id` and `@ah_session_id`, not the `@ah_attach_session` marker TWT-REQ1, tmux.md § Creating a Task Window and CLI/session.md require. `SessionLauncher`'s pane stamp (`best_effort_tag_tmux_task_pane`) now also sets `@ah_attach_session=<session id>` on every tmux task pane (dedicated window, split, shared window). No spec text changed.
     - `tui-user-shell` is not read by any production caller today (`ah task`, the daemon and the TUI construct the launcher and task manager with `None`); the configured case therefore pins that configuring it in the user layer does not add a pane. Wiring it as the alias of `workspace-tools.terminal` is M2's.
 
 *** Key Source Files
-    - tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs - e2e_task_window_has_only_the_session_pane (TWT-AREQ1)
+    - tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs - e2e_task_window_has_only_the_session_pane (TWT-REQ1)
     - crates/ah-tui-multiplexer/src/session_launcher.rs - `best_effort_tag_tmux_task_pane` stamps the task pane with `@ah_attach_session`
     - tests/e2e-tests/launcher-commands/Cargo.toml - registers the launcher_task_window test target
 
@@ -115,7 +115,7 @@
     - [X] New operations `open-workspace-terminal` (`t`), `open-workspace-changes` (`g`), `open-workspace-editor` (`e`) in the live recorder's command table, keymap config and command palette; `open-new-workspace-terminal`, `-changes`, `-editor` in the palette with no default key
     - [X] The followers dispatch to a `WorkspaceTools` port (a trait) that M3 implements; a tool with no command configured reports "not configured" with the key to set
     - [X] The leader-mode row lists `Tab Switch to AH TUI`, then `t Shell`, `g Changes`, `e Editor` after `Views`, each only while its tool is configured
-    - [X] The `.ahr` replay viewer's leader discards Tab, t, g, e (LRK-AREQ9)
+    - [X] The `.ahr` replay viewer's leader discards Tab, t, g, e (LRK-REQ9)
     - [X] The help modal, the command palette and every status-row hint that names the switch show `Tab` (and `F4`), never `t`
 
 *** Verification
@@ -142,7 +142,7 @@
       status: passing
     - test_name: esc_and_other_keys_leave_leader_mode
       file: crates/ah-tui/tests/replay_viewer_leader.rs
-      description: The .ahr replay viewer's leader discards Tab, t, g and e (with h, ?, a, F4, F10, F6 and its own keys) without opening, scrolling or quitting (LRK-AREQ9)
+      description: The .ahr replay viewer's leader discards Tab, t, g and e (with h, ?, a, F4, F10, F6 and its own keys) without opening, scrolling or quitting (LRK-REQ9)
       status: passing
     - test_name: leader_followers_list_only_the_configured_tools
       file: crates/ah-tui/src/live_keys.rs
@@ -204,8 +204,8 @@
     presses them.
 
     **Decisions.** The palette lists a tool's commands whether or not it is configured
-    (LRK-AREQ4 lists every command; an unconfigured one reports the key to set,
-    TWT-AREQ2); only the leader-mode row filters by configuration. The not-configured
+    (LRK-REQ4 lists every command; an unconfigured one reports the key to set,
+    TWT-REQ2); only the leader-mode row filters by configuration. The not-configured
     wording (`Changes viewer not configured: set workspace-tools.changes`) is this
     milestone's choice: the specs require only "not configured" and the key.
 
@@ -248,7 +248,7 @@
     - crates/ah-tui/src/view/dialogs.rs - The help modal names the switch's leader `Tab` follower
     - crates/ah-tui/src/viewer.rs - The replay viewer's discard branch names the new followers
     - crates/ah-tui/tests/live_recorder_leader_key.rs - The milestone's tests, with the `RecordingTools` fake of the port
-    - crates/ah-tui/tests/replay_viewer_leader.rs - LRK-AREQ9 discard of Tab, t, g, e
+    - crates/ah-tui/tests/replay_viewer_leader.rs - LRK-REQ9 discard of Tab, t, g, e
     - crates/ah-cli/src/attach_chrome.rs - The attach palette's rows come from `attach_palette_entries` (switch `Ctrl+6 t`)
     - crates/ah-cli/tests/recorder_terminal_input_e2e.rs - The live recorder's palette expectation is `Ctrl+6 Tab`
     - crates/ah-cli/src/session_attach_terminal.rs - The attach key scanner reads `ATTACH_SWITCH_FOLLOWER`
@@ -258,7 +258,7 @@
     - crates/ah-tui/src/settings.rs — `KeyboardOperation`, the default `KeyboardOperationDefinition` list (`SwitchToAhTui` → "t"), `KeymapConfig`
     - crates/ah-tui/src/live_keys.rs — `LIVE_RECORDER_COMMANDS`, `LEADER_ROW`, `leader_followers()`, `palette_entries()`
     - crates/ah-tui/src/switchable.rs — `handle_live_key`, `handle_follower`, `live_command_for`, `run_live_command`
-    - crates/ah-tui/src/viewer.rs — replay viewer `handle_key` (its leader is LRK-AREQ9 work owned by its own plan; add only the discard of the new followers)
+    - crates/ah-tui/src/viewer.rs — replay viewer `handle_key` (its leader is LRK-REQ9 work owned by its own plan; add only the discard of the new followers)
 
 ** M2: `[workspace-tools]` and `ah session run` for local sessions
    :PROPERTIES:
@@ -719,11 +719,11 @@
     - [X] `split`: through the viewer's one split routine (the path click-to-open uses), direction `session-viewer.side-split-direction` (see Implementation Details); on zellij the routine focuses the planned pane before splitting it (specs/Clickable-Identifiers.md § Split routine, "zellij"), and on zellij, which keeps one visible name per pane, a tool's pane keeps the split routine's marker beside its own; under GNU screen, which cannot split a chosen pane, a split tool opens in the viewer's built-in split; on zellij 0.44.1 views from the fourth on halve the newest side pane (known limit, operator decision 2026-12-03, issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org)
     - [X] The opened pane is marked (`@ah_workspace_tool=<session>:<tool>` on tmux, the backend's `tag_pane` elsewhere); pressing the key again focuses it, also after the session TUI restarts; open-new opens a second one — marking, focusing and open-new are tested end to end; "after the session TUI restarts" is shown by a stand-in (a fresh viewer process with a new port), as the operator decided on 2026-12-01, not by a restart of the session TUI itself (issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org)
     - [X] Exit status 0 closes the pane or window; non-zero keeps it open with the status and "press any key to close"; ending the session does not close tools
-    - [X] The post-record viewer is given the `[workspace-tools]` port for the recorded session (`agent_session_loop::build_viewer_session`; manager decision 2026-12-01, settled by SVSB-AREQ13 and TWT-AREQ2): a click on its keyless chips opens the tool in the session's workspace after the session ended. The `.ahr` replay viewer is not in M3 (operator decision 2026-12-01): M4b
+    - [X] The post-record viewer is given the `[workspace-tools]` port for the recorded session (`agent_session_loop::build_viewer_session`; manager decision 2026-12-01, settled by SVSB-REQ13 and TWT-REQ2): a click on its keyless chips opens the tool in the session's workspace after the session ended. The `.ahr` replay viewer is not in M3 (operator decision 2026-12-01): M4b
 
 *** Spec Changes
     - spec: specs/Session-Viewer-Status-Bar.md
-      sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates example); Segments (the Tools row)
+      sections: Requirements (status line); SVSB-REQ13; SVSB-REQ14 (the not-live note and the default-templates example); Segments (the Tools row)
       summary: Status correction, no behaviour change: the `tools` widget is live in the live recorder and the post-record viewer, which are given the `[workspace-tools]` port for their session (its workspace staying the tools' working directory after the session ended); the `.ahr` replay viewer is given no configured port yet (M4b).
       commits: this commit
       approval: editorial
@@ -732,13 +732,13 @@
       summary: Status correction, no behaviour change: `ah session run` is implemented for local sessions (M2) and refuses remote, devcontainer and VM sessions; it was still described as not implemented.
       commits: this commit
       approval: editorial
-    The two spec texts that go with the operator's decisions of 2026-12-03, the zellij minimum of 0.44 (specs/Terminal-Multiplexers/Zellij.md) and the TWT-AREQ2 sentence that an unmarked tool's pane is said in the status row (specs/TUI-PRD.md), are not changed by this milestone: they land in the coordinator's specs commit 379f5cb1ee, merged into this branch.
+    The two spec texts that go with the operator's decisions of 2026-12-03, the zellij minimum of 0.44 (specs/Terminal-Multiplexers/Zellij.md) and the TWT-REQ2 sentence that an unmarked tool's pane is said in the status row (specs/TUI-PRD.md), are not changed by this milestone: they land in the coordinator's specs commit 379f5cb1ee, merged into this branch.
 
 *** Deviations
     Changes to this plan (not to a spec), each with its ruling or approval:
-    - M3 Verification (e2e_workspace_tool_split_uses_the_split_routine): plan fix that agrees with specs/Clickable-Identifiers.md § Split routine and CLK-AREQ8, no spec change. The test's description said the multiplexer's pane count stays unchanged; it now states the routine's specified outcome (one pane marked `ah_side_split=<anchor>` in the side split, the anchor keeping its half, later tools subdividing the side split). The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the spec settles this, relayed by the coordinator.
+    - M3 Verification (e2e_workspace_tool_split_uses_the_split_routine): plan fix that agrees with specs/Clickable-Identifiers.md § Split routine and CLK-REQ8, no spec change. The test's description said the multiplexer's pane count stays unchanged; it now states the routine's specified outcome (one pane marked `ah_side_split=<anchor>` in the side split, the anchor keeping its half, later tools subdividing the side split). The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the spec settles this, relayed by the coordinator.
     - M3 Verification (e2e_workspace_tool_found_after_tui_restart); M3 Follow-up Tasks: plan change. The restart test is a stand-in (a fresh viewer process with a new port focuses the pane marked earlier), because no session TUI that carries the tools can restart while its session runs; a real restart test is the issue issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org. Approved 2026-12-01 by operator (relayed by the coordinator).
-    - M3 Deliverables (the post-record viewer); M3 Verification (e2e_workspace_tool_post_record_chip_opens_in_workspace): plan fix that agrees with specs/Session-Viewer-Status-Bar.md SVSB-AREQ13 and specs/TUI-PRD.md TWT-AREQ2 ("their working directory remains the session's workspace until branch cleanup removes it"), no spec change: M3 gives the post-record viewer the `[workspace-tools]` port, which no milestone had assigned. The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the specs settle this, relayed by the coordinator.
+    - M3 Deliverables (the post-record viewer); M3 Verification (e2e_workspace_tool_post_record_chip_opens_in_workspace): plan fix that agrees with specs/Session-Viewer-Status-Bar.md SVSB-REQ13 and specs/TUI-PRD.md TWT-REQ2 ("their working directory remains the session's workspace until branch cleanup removes it"), no spec change: M3 gives the post-record viewer the `[workspace-tools]` port, which no milestone had assigned. The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the specs settle this, relayed by the coordinator.
     - M4b (new); M4 Follow-up Tasks: plan change. The `.ahr` replay viewer's port, and what its chips say once the session's workspace is gone, move out of M3 into a new milestone M4b, which also carries the specs/CLI/session.md sentence for that case. Approved 2026-12-01 by operator (relayed by the coordinator).
     - M3 Implementation Details (GNU screen counts as "cannot split"): plan fix that agrees with specs/Clickable-Identifiers.md § Split routine, no spec change. Under GNU screen, which can neither target nor focus a region, a split tool opens in the viewer's built-in split. The manager (ah-fleet-mgmt) ruled on 2026-12-02 that the spec settles this, relayed by the coordinator.
     - M3 Verification (zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers); M3 Implementation Details; M3 Follow-up Tasks: plan change. On zellij 0.44.1 views from the fourth on halve the newest side pane rather than the planner's largest (`zellij run` does not follow `focus-pane-id`); accepted as a known limit, the test asserts the anchor split once, both markers and the first three views, and the issue tracks the upstream report and restoring the fourth view's assertion. Approved 2026-12-03 by operator (relayed by the coordinator).
@@ -958,14 +958,14 @@
 
     **zellij below 0.44 counts as "cannot split"** (operator decision 2026-12-03, relayed by the coordinator; the Zellij.md minimum of 0.44 lands in the coordinator's specs commit 379f5cb1ee, merged into this branch; see Spec Changes). An older zellij has no `zellij action list-panes`, so the pane a split opened cannot be found, marked or focused, and `split_pane` fails there (above). `ZellijMultiplexer::can_split_a_chosen_pane` (`crates/ah-mux/src/zellij.rs`) now answers from the version the adapter already reads (`Multiplexer::version`, `zellij --version`) through `zellij_version_can_split_a_chosen_pane`: true from `ZELLIJ_SPLIT_MIN_VERSION` (0.44) on, false below it and when the version is missing or unparsable (the conservative answer). So under such a zellij the routine's backend selection (`outer_multiplexer_can_split`) and the port (`SessionWorkspaceTools::open`) take the in-viewer path exactly as for GNU screen: a `placement = split` tool is hosted in the viewer's side split, and `new-window` still opens a zellij window. The version is read on each `can_split_a_chosen_pane` call (one `zellij --version` per tool opening), not cached, as the adapter is a unit struct. The other version parser in the tree, `ah-cli`'s health guidance (`crates/ah-cli/src/health/formatters/guidance/zellij.rs`), lives in a crate `ah-mux` cannot depend on, so the adapter has its own `major.minor` parse.
 
-    **A tool's pane that could not be marked is said in the status row** (operator decision 2026-12-03, relayed by the coordinator; its TWT-AREQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch; see Spec Changes). `WorkspaceToolPlacement::Opened` gains `marking_failed`: true when the backend has markers but `tag_pane` returned an error other than `NotAvailable` (the warning `open_or_focus_workspace_tool` logs, unchanged). The port answers such an opening with the new `ToolOpened::PlacedUnmarked`, and both viewers that open tools (`SwitchableSession::open_workspace_tool` in the live recorder and post-record viewer, `viewer.rs` in the replay viewer) say `unmarked_tool_notice` (`<Tool> opened, but cannot be refocused: its pane could not be marked`) in the status row's notice place, through the template-notice mechanism (`announce_widget`) the not-configured and did-not-open reports use, for the notice's time. A backend without markers (`NotAvailable`), a window kept by its title (GNU screen) and the split routine's own `ah_side_split` marker are unchanged: none of them is reported, as before (the last does not affect finding the tool again).
+    **A tool's pane that could not be marked is said in the status row** (operator decision 2026-12-03, relayed by the coordinator; its TWT-REQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch; see Spec Changes). `WorkspaceToolPlacement::Opened` gains `marking_failed`: true when the backend has markers but `tag_pane` returned an error other than `NotAvailable` (the warning `open_or_focus_workspace_tool` logs, unchanged). The port answers such an opening with the new `ToolOpened::PlacedUnmarked`, and both viewers that open tools (`SwitchableSession::open_workspace_tool` in the live recorder and post-record viewer, `viewer.rs` in the replay viewer) say `unmarked_tool_notice` (`<Tool> opened, but cannot be refocused: its pane could not be marked`) in the status row's notice place, through the template-notice mechanism (`announce_widget`) the not-configured and did-not-open reports use, for the notice's time. A backend without markers (`NotAvailable`), a window kept by its title (GNU screen) and the split routine's own `ah_side_split` marker are unchanged: none of them is reported, as before (the last does not affect finding the tool again).
 
     **The post-record viewer** (manager decision 2026-12-01). `AgentSessionDependencies` gains `workspace_tools_session_id`; `record.rs` sets it to the recorded session (`--session-id`) for its post-record viewer, whose workspace is `workspace_root` (`recorded_session_workspace`, as for the live recorder: the `--repo` path, else the working directory); `run_session_viewer` passes it to `build_viewer_session`, which gives the session the same port the live recorder has (`workspace_tools_for_this_terminal`). Every other viewer built there (`ah session view`, `ah session join`, the ACP and mock paths) sets none. The post-record loop already pumps hosted panes, so a tool the viewer must host itself (no external multiplexer) runs there too. `ah claude` never shows a post-record viewer (it records without `--agent-activity-ui`); `ah agent record --agent-activity-ui` does, which is how the e2e test reaches it.
 
     Spec text changed only in two status notes (see Spec Changes); no specified behaviour changed here. The spec texts for the two operator decisions of 2026-12-03 land in the coordinator's specs commit 379f5cb1ee, merged into this branch.
 
 *** Follow-up Tasks
-    - Decided by the operator on 2026-12-03 (relayed by the coordinator): a tool whose pane opened but could not be marked stays open and is not a failure; the viewer says briefly in the status row that it opened but cannot be refocused, and the warning stays in the log (done in M3, see Implementation Details; the TWT-AREQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch).
+    - Decided by the operator on 2026-12-03 (relayed by the coordinator): a tool whose pane opened but could not be marked stays open and is not a failure; the viewer says briefly in the status row that it opened but cannot be refocused, and the warning stays in the log (done in M3, see Implementation Details; the TWT-REQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch).
     - The window-title lookup is exact only on GNU screen, kitty and WezTerm (`Multiplexer::list_windows_titled`). iTerm2, Ghostty, Tilix, Windows Terminal and the editor backends keep their substring lookup, so on them the key of session `s-1` can still focus the window of `s-10`; each needs its own exact lookup, tested on that backend.
     - Decided by the operator on 2026-12-03 (relayed by the coordinator): the minimum zellij is 0.44 (specs/Terminal-Multiplexers/Zellij.md, in the coordinator's specs commit 379f5cb1ee, merged into this branch), and below 0.44, or when its version cannot be read, the split routine treats zellij as unable to split a chosen pane and takes the in-viewer path, as for GNU screen (done in M3, see Implementation Details). `ah health`'s zellij guidance (`crates/ah-cli/src/health/formatters/guidance/zellij.rs`) still recommends "0.43.1 or older" and flags newer releases as possibly incompatible; it needs to follow the new minimum: issues/2026-12-04-ah-health-recommends-zellij-0-43-1-or-older-though-the-minimum-is-now-0-44.org.
     - `crates/ah-tui/src/record.rs` is 1,047,951 bytes after M3 met origin/agents 219ec8c4cd, 625 bytes under the 1 MiB large-file hook. The merge already moved `recorded_session_workspace` and its test out to `workspace_tools.rs` (5e557c71c9) to get under it. The next change to record.rs will likely exceed it, so the recorder's loop or its tests need to be split into modules first.
@@ -1017,12 +1017,12 @@
 
 *** Deliverables
     - [X] Content for the reserved `WidgetKind::Tools` (`{tools}`, already in the parser, the three default templates, the compact form and the drop order, from the status-row plan's 7f2627d9bd): one chip per configured workspace tool
-    - [X] Chips `t Shell  g Changes  e Editor` in the live recorder's views (the leader named once by the caption, SVSB-AREQ14), compact form from the status-row layout; `Shell  Changes  Editor` with no keys in the post-record and replay viewers; only configured tools are shown
+    - [X] Chips `t Shell  g Changes  e Editor` in the live recorder's views (the leader named once by the caption, SVSB-REQ14), compact form from the status-row layout; `Shell  Changes  Editor` with no keys in the post-record and replay viewers; only configured tools are shown
     - [X] Each chip registers a hit zone; a click does what the follower does
 
 *** Spec Changes
     - spec: specs/Session-Viewer-Status-Bar.md
-      sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates note); Segments (the Tools row); Configuration (the widget table's `tools` row)
+      sections: Requirements (status line); SVSB-REQ13; SVSB-REQ14 (the not-live note and the default-templates note); Segments (the Tools row); Configuration (the widget table's `tools` row)
       summary: Status correction, and a record of the built behaviour on one point the spec was silent on; no specified behaviour changes. The `tools` widget is now said to be built but not yet live: the viewers draw it and take its clicks from their WorkspaceTools port, and no production viewer is given a port that configures a tool until the `[workspace-tools]` implementation lands (M3). The Tools row's compact column records, as built, that keyless chips (post-record and replay viewers) have no compact form: the spec was silent, and whether they should is an open question for the operator, so the cell states the current behaviour, not a decision. Its click column says a chip does what its `keys:open-workspace-*` key does.
       commits: af8f01cc40
       approval: editorial
@@ -1054,7 +1054,7 @@
       allowed_mocks: `RecordingTools` (as above)
     - test_name: the_tools_chips_carry_no_keys_and_a_click_opens_the_tool
       file: crates/ah-tui/tests/replay_viewer_leader.rs
-      description: The `.ahr` replay viewer over a real recording shows keyless chips `Shell  Editor` before its caption; leader `e` still opens nothing (LRK-AREQ9); clicks between the chips ask for nothing and a click on `Editor` asks the port for (Editor, OpenOrFocus) and opens no popup
+      description: The `.ahr` replay viewer over a real recording shows keyless chips `Shell  Editor` before its caption; leader `e` still opens nothing (LRK-REQ9); clicks between the chips ask for nothing and a click on `Editor` asks the port for (Editor, OpenOrFocus) and opens no popup
       status: passing
       vacuity_guard: The ordinary row with its caption is asserted before and after the leader; the recorded calls are asserted after each step
       negative_control: Before a port is set the row has no chip
@@ -1088,9 +1088,9 @@
     - Live recorder (`SwitchableSession::for_live_recording`): `refresh_live_status` sets `live_tool_chips(keymap, configured)` on both views, each chip's key the tool's follower as the leader-mode row names it (`command_key_label` of `keys:open-workspace-*`, after the leader).
     - Post-record viewer (`SwitchableSession::new`, `agent_session_loop::build_viewer_session`): the same function's non-live branch sets `keyless_tool_chips(configured)` on both views, replacing only the chips.
     - `.ahr` replay viewer: `ReplayViewer` gains a port (`set_workspace_tools`, default `UnconfiguredWorkspaceTools`), and its `render` adds `keyless_tool_chips` to `replay_status_shortcuts`.
-    M2's `[workspace-tools]` resolution (`WorkspaceToolsKeys::resolve`) is not read by any viewer: the port is the one source of configured-ness, because a chip must open through the port, and a chip a viewer could not open would contradict TWT-AREQ2. In production every viewer still has `UnconfiguredWorkspaceTools` (the live recorder's injection in `record.rs` is untouched; the post-record and replay viewers set none), so no chip appears until M3's implementation is injected.
+    M2's `[workspace-tools]` resolution (`WorkspaceToolsKeys::resolve`) is not read by any viewer: the port is the one source of configured-ness, because a chip must open through the port, and a chip a viewer could not open would contradict TWT-REQ2. In production every viewer still has `UnconfiguredWorkspaceTools` (the live recorder's injection in `record.rs` is untouched; the post-record and replay viewers set none), so no chip appears until M3's implementation is injected.
 
-    **The click reuses the follower's path.** `workspace_tools::open_workspace_tool(port, tool, opening)` is the one opening routine: it calls `open` only for a configured tool and otherwise returns `NotConfigured`. `SwitchableSession::open_workspace_tool`, which the followers and the palette reach through `run_live_command`, now calls it, and a chip click in either view calls `SwitchableSession::open_workspace_tool(tool, ToolOpening::OpenOrFocus)`, the follower's opening; the click is `Composited`, so the recorder forwards nothing to the agent. The replay viewer's `handle_mouse` calls the same routine and says an error in the relay notice's place (`announce_widget`), as the live recorder does. The replay viewer's leader still discards `t`, `g`, `e` (LRK-AREQ9): the chips are its only way to a tool, as SVSB-AREQ13 says.
+    **The click reuses the follower's path.** `workspace_tools::open_workspace_tool(port, tool, opening)` is the one opening routine: it calls `open` only for a configured tool and otherwise returns `NotConfigured`. `SwitchableSession::open_workspace_tool`, which the followers and the palette reach through `run_live_command`, now calls it, and a chip click in either view calls `SwitchableSession::open_workspace_tool(tool, ToolOpening::OpenOrFocus)`, the follower's opening; the click is `Composited`, so the recorder forwards nothing to the agent. The replay viewer's `handle_mouse` calls the same routine and says an error in the relay notice's place (`announce_widget`), as the live recorder does. The replay viewer's leader still discards `t`, `g`, `e` (LRK-REQ9): the chips are its only way to a tool, as SVSB-REQ13 says.
 
 *** Follow-up Tasks
     - The `.ahr` replay viewer's chips are built (above) but incomplete: no production port configures a tool there, so its row shows no chip until M4b gives it the `[workspace-tools]` port (operator decision 2026-12-01). The live recorder's chips are live since M3, and the post-record viewer's since M3's port injection (manager decision 2026-12-01).
@@ -1105,7 +1105,7 @@
     - crates/ah-tui/src/view/session_viewer.rs, crates/ah-tui/src/view/agent_session_view.rs - the chips' hit type
     - crates/ah-tui/tests/status_row_layout.rs - the milestone's three tests, with the `RecordingTools` fake
     - crates/ah-tui/tests/replay_viewer_leader.rs - the replay viewer's chips
-    - specs/Session-Viewer-Status-Bar.md - status of SVSB-AREQ13 (built, not yet live), keyless chips' compact form
+    - specs/Session-Viewer-Status-Bar.md - status of SVSB-REQ13 (built, not yet live), keyless chips' compact form
 
 *** Modules to Study & Entry Points
     - crates/ah-tui/src/view/status_bar.rs — `WidgetKind::from_name`, default templates, `DEFAULT_DROP_ORDER`

@@ -14,7 +14,7 @@
   :related_issues: [[file:../issues/2026-11-05-webui-terminal-grid-ignores-the-session-size.org][grid ignores the session size]], [[file:../issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org][keystroke-to-echo latency]]
   :END:
 
-  Each milestone cites the requirement it delivers (TSIZE-AREQn in
+  Each milestone cites the requirement it delivers (TSIZE-REQn in
   specs/WebUI-Terminal-Size.md). Order of work per milestone: failing test,
   change, separate review, push to agents.
 
@@ -27,7 +27,7 @@
    :END:
 
 *** Deliverables
-    - [X] The operator's decisions, quoted, and TSIZE-AREQ1 to TSIZE-AREQ8 in WebUI-Terminal-Size.md
+    - [X] The operator's decisions, quoted, and TSIZE-REQ1 to TSIZE-REQ8 in WebUI-Terminal-Size.md
     - [X] WebUI-PRD's fit-scaling, "never automatic" and Fit agent to window bullets superseded
 
 *** Verification
@@ -35,7 +35,7 @@
       description: Markdown, spelling and prose lint of the specs passes
       status: pending
 
-** M1: The grid on attach (TSIZE-AREQ7)
+** M1: The grid on attach (TSIZE-REQ7)
    :PROPERTIES:
    :status: completed
    :depends_on: M0
@@ -55,7 +55,7 @@
       status: passed
       file: crates/ah-rest-server/src/terminal_snapshot.rs
 
-** M2: The effective-grid rule (TSIZE-AREQ4, TSIZE-AREQ5)
+** M2: The effective-grid rule (TSIZE-REQ4, TSIZE-REQ5)
    :PROPERTIES:
    :status: completed
    :depends_on: M0
@@ -86,7 +86,7 @@
       status: passed
       file: crates/ah-recorder/src/viewer_grid.rs
 
-** M3: Viewer reports, sized per server (TSIZE-AREQ2, TSIZE-AREQ6 first step)
+** M3: Viewer reports, sized per server (TSIZE-REQ2, TSIZE-REQ6 first step)
    :PROPERTIES:
    :status: completed
    :depends_on: M2
@@ -109,7 +109,7 @@
       status: passed
       file: crates/ah-rest-server/src/handlers/sessions.rs
 
-** M3b: The recorder decides; terminal clients report (TSIZE-AREQ6)
+** M3b: The recorder decides; terminal clients report (TSIZE-REQ6)
    :PROPERTIES:
    :status: planned
    :depends_on: M3
@@ -125,7 +125,7 @@
       status: pending
       file: crates/ah-tui/src/recorder_control_link.rs
 
-** M4: The panel at a fixed font (TSIZE-AREQ1, TSIZE-AREQ3)
+** M4: The panel at a fixed font (TSIZE-REQ1, TSIZE-REQ3)
    :PROPERTIES:
    :status: completed
    :depends_on: M3
@@ -150,7 +150,7 @@
       status: passed
       file: webui/e2e-tests/webui-term/test_webui_terminal_sizes_to_the_smallest_active_viewer.spec.ts
 
-** M5: Keystroke latency (TSIZE-AREQ8)
+** M5: Keystroke latency (TSIZE-REQ8)
    :PROPERTIES:
    :status: in_progress
    :depends_on: M0

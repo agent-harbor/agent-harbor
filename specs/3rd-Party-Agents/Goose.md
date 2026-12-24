@@ -184,7 +184,7 @@ logins, and the device's Goose runs on a placeholder `tokens.json` (decision Q57
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.config/goose/chatgpt_codex/tokens.json` (the `chatgpt_codex` provider's ChatGPT login, `crates/goose/src/providers/chatgpt_codex.rs`); first-run state `config.yaml` `GOOSE_PROVIDER: chatgpt_codex`, as `goose configure` writes it. **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`. **Sessions:** `goose run --no-session -t` and `goose session` (its usage-data question declined).
 

@@ -44,8 +44,8 @@ to be known before work is steered to it.
 - Acting on the signals. This spec only signals. Comparing the three resources,
   the remedies that add accounts, rent, buy or enroll executors and grow the
   backlog, and the economics of buying, renting and retiring capacity are the
-  [Fleet Balance](Fleet-Balance/Fleet-Balance.md) suite (FBAL-AREQ1 to
-  FBAL-AREQ6, operator, 2026-11-09).
+  [Fleet Balance](Fleet-Balance/Fleet-Balance.md) suite (FBAL-REQ1 to
+  FBAL-REQ6, operator, 2026-11-09).
 - Measuring the operator. The fourth capacity the balance compares, operator
   capacity (proposed 2026-11-24), has its signals and verdict in
   [Operator-Capacity.md](Fleet-Balance/Operator-Capacity.md), not here: this

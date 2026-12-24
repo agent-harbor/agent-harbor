@@ -3,7 +3,7 @@
 # hetzner-server-auction — bundled site pack
 
 Hetzner's public [server auction](https://www.hetzner.com/sb/) as a
-[site pack](../../../specs/Extensions.md#site-packs-site-areq1site-areq6),
+[site pack](../../../specs/Extensions.md#site-packs-site-req1site-req6),
 bundled with Agent Harbor and **disabled until a person enables it**
 (`ah extensions enable hetzner-server-auction`).
 
@@ -40,7 +40,7 @@ that is not a safe request. The operator can change the mode per profile.
 ## Health check
 
 `list-lots` on `https://www.hetzner.com/sb/`, run by the real-site suite on its
-schedule once the pack is enabled (SITE-AREQ5). It reports `broken` with a
+schedule once the pack is enabled (SITE-REQ5). It reports `broken` with a
 reason (`auction_data_changed`, `auction_lot_changed`,
 `auction_data_http_<status>`, `auction_data_not_json`) when the data no longer
 has the shape it reads.

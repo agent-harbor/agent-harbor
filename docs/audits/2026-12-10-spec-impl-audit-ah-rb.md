@@ -16,7 +16,7 @@ Also in scope: the index `specs/Adversarial-Review-Measurement.md` and the termi
 `specs/CLI/review-bench.md`, plus the existing specs and code that the Review-Bench pages describe
 as current (`ah review`, the `ah implement` review loop, the review harness,
 Credentials-Management, ArenaMode, Sensitive-Store-Key-Custody). `specs/Code-Review-Agents/Review-Plans.md`
-and `Reviewer-Coordination.md` (RVB-AREQ11–13, 16) belong to the ah-cra area. They were read only
+and `Reviewer-Coordination.md` (RVB-REQ11–13, 16) belong to the ah-cra area. They were read only
 for cross-checks.
 
 Classifications: IMPLEMENTED, DIFFERS, MISSING, UNSPECIFIED, CONTRADICTS.
@@ -64,7 +64,7 @@ Counts:
 | Security-and-Privacy.md                   | done   | 0 / 0 / planned / 1 / 0                                                        | none                                                       |
 | Rejected-For-Now.md                       | done   | consistent with every page                                                     | none                                                       |
 | Literature.md                             | done   | 23 references and manifest consistent / 0 / 0 / 0 / 1                          | 1                                                          |
-| Requirements.md                           | done   | AREQ numbering unique; Observed clauses checked / 0 / 0 / 1 / 3                | 3 (shared)                                                 |
+| Requirements.md                           | done   | requirement numbering unique; Observed clauses checked / 0 / 0 / 1 / 3         | 3 (shared)                                                 |
 | CLI/review-bench.md                       | done   | commands and keys match the domain pages / 0 / planned / 0 / 2                 | 2 (+1 dup)                                                 |
 
 ## Findings filed
@@ -78,7 +78,7 @@ Counts:
 | DIFFERS            | Current-State.md:50-51, Data-Sources.md:29-31                                         | ah-lib/loops/review-isolation.ts:202-218; invocation.rs:589-593                              | `issues/2026-12-10-review-bench-says-in-place-review-is-sequential-and-isolated-review-is-capped-by-jobs-but-in-place-jobs-runs-concurrently-and-isolated-defaults-to-the-launcher-cap.org` |
 | DIFFERS            | Data-Sources.md:76-82 (`keepWorkspaces` keeps branches until checks run)              | review-fan-out.ts:378-422; cleanup.rs:466-507                                                | `issues/2026-12-10-review-bench-keeps-reviewer-branches-for-later-checks-through-keepworkspaces-which-cannot-keep-them-until-checks-run-and-cleanup-orphans-deletes-them.org`               |
 | DIFFERS (stale)    | Current-State.md:7-9, :16-20; Contestants.md:49-51 (`select_assignments`)             | invocation.rs:343-350, :485-500 (since de2aff8122)                                           | `issues/2026-12-10-review-bench-current-state-says-review-slots-get-accounts-from-select-assignments-but-since-2026-11-26-they-get-hints-only-under-balanced-with-two-accounts.org`         |
-| CONTRADICTS        | CLI/review-bench.md:20-24, :90-94 (keys from any scope)                               | Configuration.md:596-604, :883-894 (CKS-AREQ2/3)                                             | `issues/2026-12-10-review-bench-config-keys-declare-no-scope-so-a-reviewed-repository-could-define-the-named-plan-or-turn-on-supervisor-sessions-and-check-runs.org`                        |
+| CONTRADICTS        | CLI/review-bench.md:20-24, :90-94 (keys from any scope)                               | Configuration.md:596-604, :883-894 (CKS-REQ2/3)                                              | `issues/2026-12-10-review-bench-config-keys-declare-no-scope-so-a-reviewed-repository-could-define-the-named-plan-or-turn-on-supervisor-sessions-and-check-runs.org`                        |
 | CONTRADICTS        | CLI/review-bench.md:75-78 (exit 1 = refused)                                          | CLI/review.md:363-368, :658-660 (exit 1 = review failed)                                     | `issues/2026-12-10-review-bench-gives-a-refused-contestant-or-plan-exit-code-1-which-ah-review-changes-already-uses-for-a-failed-review.org`                                                |
 | MISSING (unmarked) | Adjudication.md:15-21, :34; Supervisor-Checks.md:40-44 (`test_ref`, re-run)           | Shared-Review-Harness.md:18-36, :75-99; review-gates.ts:47-52                                | `issues/2026-12-10-review-bench-re-runs-each-findings-demonstrating-test-but-the-review-harness-records-no-test-and-blocking-issues-have-no-commit.org`                                     |
 | CONTRADICTS        | Adjudication.md:63-65 (judge = hidden-coordination supervisor)                        | Supervisor-Checks.md:28-33; Reviewer-Coordination.md:133-152                                 | `issues/2026-12-10-review-bench-blinds-the-supervisor-to-contestants-but-makes-it-the-hidden-coordination-supervisor-that-reads-their-labelled-session-streams-and-steers-them.org`         |
@@ -121,7 +121,7 @@ Counts:
   - branch, report and prompt names in review-fan-out.ts:1047-1086;
   - `launcher_flags` from the one `--agent` in dispatch.rs:231-240.
 
-  Current-State.md:16-20 ("the lower layer already accepts more") understates the RVB-AREQ1 work.
+  Current-State.md:16-20 ("the lower layer already accepts more") understates the RVB-REQ1 work.
   `--reviewers idioms,idioms` yields one reviewer. Prompts embed the reviewer's report path, which
   bears on AREQ1's "byte-identical recorded prompt digests".
 

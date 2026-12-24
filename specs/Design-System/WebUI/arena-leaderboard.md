@@ -18,7 +18,7 @@ Surfaces (code checked 2026-11-21):
 | Arena options in the models dropdown | `ModelsDropdown`                                                                                                                          | `Common/ModelsDropdown` (`arena-mode`, `compact-arena`) |
 
 Both pages render under the global `Navbar` (SET-1). Each page is a View
-driven by a page ViewModel over its services (WTA-AREQ3):
+driven by a page ViewModel over its services (WTA-REQ3):
 `pages/arena/ArenaPageView.tsx` with `createArenaPageVM`, and
 `pages/leaderboard/LeaderboardPageView.tsx` with `createLeaderboardPageVM`.
 The routes supply the live services (`pages/*/services-context.tsx`; the
@@ -166,7 +166,7 @@ Spec: [ArenaMode.md → arena options in the model picker](../../ArenaMode.md#ar
 [behaviour](../../ArenaMode.md#behavior).
 
 - **ARENA-40** The section sits at the top of the models dropdown, inside the
-  shared popup surface (WUI-AREQ2), with a section label "Arena modes" (11–12
+  shared popup surface (WUI-REQ2), with a section label "Arena modes" (11–12
   px, 600, uppercase or small caps, `--text-secondary`: not `--text-muted`)
   and a divider before the individual models.
 - **ARENA-41** Each option: a 16 px line icon (SVG, one family with the app's

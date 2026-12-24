@@ -3,10 +3,10 @@
 # Review-Bench: Literature
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ3](Requirements.md#rvb-areq3-the-supervisors-decisions-are-checked-for-bias-automatically),
-[RVB-AREQ4](Requirements.md#rvb-areq4-each-model-receives-a-score-with-stated-uncertainty),
-[RVB-AREQ14](Requirements.md#rvb-areq14-two-leaderboards-rank-models-by-the-quality-of-their-reviews-the-operators-own-and-a-global-one),
-[RVB-AREQ17](Requirements.md#rvb-areq17-every-published-board-links-to-a-dedicated-write-up-of-its-methodology).
+Serves: [RVB-REQ3](Requirements.md#rvb-req3-the-supervisors-decisions-are-checked-for-bias-automatically),
+[RVB-REQ4](Requirements.md#rvb-req4-each-model-receives-a-score-with-stated-uncertainty),
+[RVB-REQ14](Requirements.md#rvb-req14-two-leaderboards-rank-models-by-the-quality-of-their-reviews-the-operators-own-and-a-global-one),
+[RVB-REQ17](Requirements.md#rvb-req17-every-published-board-links-to-a-dedicated-write-up-of-its-methodology).
 
 The judging and scoring design follows published work on LLM and agent judges,
 surveyed on 2026-10-23. Each work is cited where it shaped a decision, and

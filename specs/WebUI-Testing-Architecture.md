@@ -138,7 +138,7 @@ The WebUI follows the same pattern:
 ```
 
 The ViewModel reaches the world only through services it is given, sync or
-async; the four places that give them are fixed by WTA-AREQ10 below.
+async; the four places that give them are fixed by WTA-REQ10 below.
 
 ### WebUI ViewModel Guidelines
 
@@ -268,7 +268,7 @@ The `viewmodel/` directory already contains pure ViewModels following this patte
 
 | ViewModel               | File                                    | Purpose                                          |
 | ----------------------- | --------------------------------------- | ------------------------------------------------ |
-| `AutocompleteVM`        | `viewmodel/autocomplete-vm.ts`          | The composer's completion by mode (WAC-AREQ1..8) |
+| `AutocompleteVM`        | `viewmodel/autocomplete-vm.ts`          | The composer's completion by mode (WAC-REQ1..8)  |
 | `FileContextSelectorVM` | `viewmodel/file-context-selector-vm.ts` | File attachment selection state                  |
 | `ToolConfigurationVM`   | `viewmodel/tool-configuration-vm.ts`    | Tool panel configuration state                   |
 | `DraftCardVM`           | `viewmodel/draft-card-vm.ts`            | Draft save status enum, validation, prompt state |
@@ -365,7 +365,7 @@ story)." And: "In general, the StoryBook pages should always aim to support
 every possible user interaction by developing sufficiently advanced stand-in
 services."
 
-#### WTA-AREQ10: A ViewModel gets its services by injection, and only Storybook's setup and stand-in services are Storybook-specific
+#### WTA-REQ10: A ViewModel gets its services by injection, and only Storybook's setup and stand-in services are Storybook-specific
 
 ☐ Proposed (operator, 2026-11-18).
 
@@ -391,13 +391,13 @@ ViewModel object, a layout or a variant of a component.
 
 - _Rationale:_ the operator's clarification above. A story that supplies its
   own ViewModel state or layout is a second implementation of the UI, the drift
-  WTA-AREQ3 to WTA-AREQ7 exist to prevent.
+  WTA-REQ3 to WTA-REQ7 exist to prevent.
 - _Design:_ the stand-ins live in one place, `webui/app/src/stand-ins/`, one
   module per service domain (the task details page, the dashboard, the home
   API, the sidebar, the changes sidebar, the workspace index, workspaces,
   inbox, search, the LLM traffic scenarios, the platform capabilities); its
   `index.ts` names them and `standInServices` puts a page's bundle under the
-  selected network profile (WTA-AREQ12). A page story frames its page with
+  selected network profile (WTA-REQ12). A page story frames its page with
   `stories/app-page-frame.tsx` (`AppPageFrame`): the shell's View,
   `AppShellView` (`components/layout/AppShell.tsx`), over the stand-in
   workspace switcher, search, inbox, sidebar and executor summary (the one
@@ -407,7 +407,7 @@ ViewModel object, a layout or a variant of a component.
   (`stories/__tests__/page-stories-smoke.test.tsx`) fails a page story that
   makes any request (fetch, EventSource or WebSocket), frame included. The bar stories (`Shell/Top bar`) are the task details and
   home pages in one state of their bars, not bars assembled by the story. For a page, the stand-in is the
-  page's module (WTA-AREQ3, WTA-AREQ5; `stand-ins/task-details.ts`,
+  page's module (WTA-REQ3, WTA-REQ5; `stand-ins/task-details.ts`,
   `stand-ins/dashboard.ts`), its parameters the page fixture. Recorded and
   synthetic data stay in `webui/app/src/stories/fixtures/`. No route or entry
   reaches a stand-in (`webui/app/src/architecture/stand-in-imports.test.ts`). For a component with a ViewModel, the story builds the production
@@ -415,8 +415,8 @@ ViewModel object, a layout or a variant of a component.
   pass a ViewModel literal as `args.vm` (§ Writing Storybook Stories) predate
   this requirement and migrate to it.
 - _Observed:_ for pages, `webui/app/src/architecture/page-architecture.test.ts`
-  (WTA-AREQ6 rule 3: a page story renders the production page View and defines
-  no component of its own) and the parity tests of WTA-AREQ7. Component
+  (WTA-REQ6 rule 3: a page story renders the production page View and defines
+  no component of its own) and the parity tests of WTA-REQ7. Component
   stories: the same test's rule 6 (`checkComponentStory` in
   `page-architecture-rules.ts`) flags a story file that hand-writes a
   ViewModel (an object literal typed, cast or `satisfies` as a `*VM` /
@@ -433,7 +433,7 @@ ViewModel object, a layout or a variant of a component.
   viewer's story became the `Pages/TaskDetails` stories Pie Popup and Pie
   Popup Sessions).
 
-#### WTA-AREQ11: Every interaction on a story works as it does in the product
+#### WTA-REQ11: Every interaction on a story works as it does in the product
 
 ☐ Proposed (operator, 2026-11-18).
 
@@ -456,7 +456,7 @@ reads return), so a click or an edit behaves as it would in the product.
   developed, so StoryBook can simulate every single interaction the user can
   perform with the interface without ever injecting hard-coded content into the
   production views or viewmodels." Production Views and ViewModels contain no
-  demo or sample content (no fixture text, no sample AREQs, no placeholder
+  demo or sample content (no fixture text, no sample requirements, no placeholder
   branch names); everything a story shows comes from its stand-ins. The
   interactions this covers on the home and task-details pages include, at
   least: search completion, sub-tree collapse in the sidebar, the progress
@@ -464,11 +464,11 @@ reads return), so a click or an edit behaves as it would in the product.
   failure), paging many questions, the full-screen view, the model dialog,
   the halts and changes counts, the filters of each section, the inbox's Next
   in inbox and Alt+[, every status-bar hint as a button,
-  a comment on a selection and an inline AREQ edit
+  a comment on a selection and an inline requirement edit
   ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page),
-  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) TDP-AREQ18 to
-  TDP-AREQ25, [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
-  RS-AREQ18 to RS-AREQ20).
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) TDP-REQ18 to
+  TDP-REQ25, [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
+  RS-REQ18 to RS-REQ20).
 
 - _Observed:_ today only on load:
   `webui/app/src/stand-ins/__tests__/task-details.test.tsx`
@@ -476,7 +476,7 @@ reads return), so a click or an edit behaves as it would in the product.
   fails when the page's first render reaches an unprovided call. Not yet
   checked for interactions.
 
-#### WTA-AREQ12: Stand-in services simulate network conditions, and pages are measured for how quickly they populate
+#### WTA-REQ12: Stand-in services simulate network conditions, and pages are measured for how quickly they populate
 
 ☐ Proposed (operator, 2026-11-18).
 
@@ -497,7 +497,7 @@ Perceived performance is designed and measured while the UI is prototyped,
 not after the production protocol exists. Four parts make that possible:
 
 1. _Network conditions on the preview surface._ The stand-in services of
-   WTA-AREQ10 run under a selectable network profile: a latency, a bandwidth
+   WTA-REQ10 run under a selectable network profile: a latency, a bandwidth
    and, optionally, a jitter and a failure rate. The profile is chosen
    globally in Storybook (the toolbar's "Network" item; the default, Instant,
    adds no delay). A story, or its meta, may declare a default profile
@@ -557,13 +557,13 @@ ViewModel and measured before the server side exists.
 - _Observed:_ unit tests of the wrapper and of the marks. No page records
   marks yet, so the harness reports none.
 
-#### WTA-AREQ13: The stand-ins of the GUI, TUI and LLM views replay real recordings
+#### WTA-REQ13: The stand-ins of the GUI, TUI and LLM views replay real recordings
 
 ☐ Proposed (operator, 2026-11-19).
 
 The stand-in services behind the task-details page's three center views (GUI,
 TUI and LLM,
-[WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+[WebUI-Task-Details-Page.md → TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
 serve real recorded data, not hand-written fixtures: an AHR recording of a
 session ([ah-agent-record.md](ah-agent-record.md)) for the GUI feed and the
 TUI terminal, and the LLM proxy's traffic capture of the same run
@@ -574,8 +574,8 @@ from the scenario files and cached locally (the later amendment below), and
 regenerating it is one recipe (`just record-webui-fixtures <name>`), so a
 change to the recorder or the capture format is followed by regenerating, not
 by editing fixtures by hand. Every story of a page with the three views serves
-a recording in all three. The stand-ins stay parametric (WTA-AREQ10): a story chooses
-which recording to replay, and the network profile of WTA-AREQ12 applies to
+a recording in all three. The stand-ins stay parametric (WTA-REQ10): a story chooses
+which recording to replay, and the network profile of WTA-REQ12 applies to
 the replay.
 
 - _Rationale:_ hand-written feed, terminal and traffic fixtures drift from
@@ -620,9 +620,9 @@ the replay.
   - _Observed:_ a test that a second resolution of the same scenario runs
     nothing, and that editing the scenario changes the cache key.
 
-<a id="wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts"></a>
+<a id="wta-req15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts"></a>
 
-#### WTA-AREQ15: The TUI's own views are captured into Storybook from recorded sessions by key scripts
+#### WTA-REQ15: The TUI's own views are captured into Storybook from recorded sessions by key scripts
 
 ☐ Proposed (operator, 2026-12-05): "Is it possible to bring our Terminal
 designs in StoryBook? One way for this to work is the same way we used to
@@ -634,7 +634,7 @@ well suited for this. We can add a theme selector for the terminal pallete
 as well." The operator chose recorded key scripts over a live terminal, and
 both kinds of theme (our TUI themes and the terminal's palette).
 
-- **Source.** A TUI story names a scenario, as the WTA-AREQ13 stories do. Its
+- **Source.** A TUI story names a scenario, as the WTA-REQ13 stories do. Its
   session is the scenario's recording: the same run of the real agent
   against the scenario's mock LLM, through the proxy and `ah agent record`.
   The recording's `.ahr` file is kept in its cache directory, so capturing
@@ -642,7 +642,7 @@ both kinds of theme (our TUI themes and the terminal's palette).
 - **Capture.** The real `ah` replays the `.ahr` in its viewer, in a PTY of a
   fixed size (120×36 by default, a story may set its own), in the Agent
   Activity UI, with the theme the capture names
-  ([TUI-Color-Theme.md → TCT-AREQ1](TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+  ([TUI-Color-Theme.md → TCT-REQ1](TUI-Color-Theme.md#tct-req1-themes-are-chosen-by-name-or-by-file)).
   The replay opens at the recording's end, with a fixed clock (the
   recording's end time) and with animations frozen, so a capture is
   deterministic.
@@ -661,9 +661,9 @@ both kinds of theme (our TUI themes and the terminal's palette).
   `keys` and `expect` for that recording.
 - **What is kept.** Each step's screen as ANSI text (one row per line, SGR
   colours and attributes, no cursor motion) and as plain text. The cache key
-  adds to WTA-AREQ13's the `ah` binary, the key script and the theme files,
+  adds to WTA-REQ13's the `ah` binary, the key script and the theme files,
   so a TUI change, a script change or a theme change captures again; as in
-  WTA-AREQ13, nothing falls back to stale data.
+  WTA-REQ13, nothing falls back to stale data.
 - **Stories.** `TUI/Agent Activity` renders each step's ANSI screen in
   xterm.js at the capture's size. Two toolbar pickers:
   - **TUI theme**: catppuccin-mocha, solarized-dark, solarized-light,
@@ -674,10 +674,10 @@ both kinds of theme (our TUI themes and the terminal's palette).
     It changes only what the TUI paints with ANSI colours: the `terminal`
     captures as a whole, and nothing of an RGB theme. The same picker
     applies to the third-party agent terminals of the TUI view
-    (WTA-AREQ13).
+    (WTA-REQ13).
 - **Scenarios.** The default is the session-format parity scenarios that
   show every event type (`claude_code_all_events`, `codex_all_events`), with
-  the scenario picker of WTA-AREQ13 for the others.
+  the scenario picker of WTA-REQ13 for the others.
 - **Where it runs.** Capturing needs an `ah` that contains the TUI under
   review: the installed one, or the one `AH` names (a worktree's build). The
   capture never builds `ah` itself.
@@ -707,9 +707,9 @@ capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
   print on their screens, so the TUI stories' recordings are made in a
   scratch that names no user (`/run/user/<uid>/…`, not a home directory).
 - **Parity.** The session column has one style
-  ([Agent-Activity-TUI-PRD.md → AAT-AREQ7, AAT-AREQ8](Agent-Activity-TUI-PRD.md#aat-areq7)),
+  ([Agent-Activity-TUI-PRD.md → AAT-REQ7, AAT-REQ8](Agent-Activity-TUI-PRD.md#aat-req7)),
   so captures carry no card style.
-  `--parity <report.json>` runs the information-parity proof of AAT-AREQ4 on the
+  `--parity <report.json>` runs the information-parity proof of AAT-REQ4 on the
   recording and writes its per-fact report (`facts`: kind, text, `native`,
   `ours`, `omitted`; and the counts), which the stories show beside the
   captures.
@@ -719,7 +719,7 @@ capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
   capture naming the step; and a story smoke test that renders every step of
   the default script in each TUI theme.
 
-#### WTA-AREQ16: Terminal sessions play back over time, one story per scenario, with a UI picker
+#### WTA-REQ16: Terminal sessions play back over time, one story per scenario, with a UI picker
 
 ☐ Proposed (operator, 2026-12-07): "I would prefer something that also
 shows me how the session evolves over time. An asciinema recording would be
@@ -732,7 +732,7 @@ what is being displayed in the agent harbor TUI when instantiated to drive
 the different third-party agents."
 
 - **Stories.** `TUI/Sessions/<agent>/<scenario>`: one story per recordable
-  scenario file (WTA-AREQ13's list), for every third-party agent the
+  scenario file (WTA-REQ13's list), for every third-party agent the
   recorder can drive through the LLM proxy. A scenario that is not recorded
   yet still has its story, which names the recipe that records it.
 - **UI picker** (toolbar, `tuiUi`):
@@ -743,9 +743,9 @@ the different third-party agents."
     scenario with the agent launched non-interactively;
   - `ah-activity` and `ah-native` — the Agent Harbor TUI replaying the
     recording in real time (`ah agent replay --viewer --ui activity|native`
-    in a PTY, WTA-AREQ15's capture without `--frozen`), with the key
+    in a PTY, WTA-REQ15's capture without `--frozen`), with the key
     script's keys sent at their times, written as an asciicast v2.
-    The TUI theme and terminal palette pickers of WTA-AREQ15 apply
+    The TUI theme and terminal palette pickers of WTA-REQ15 apply
     to the Agent Harbor casts; the palette also to the native ones.
 - **Native casts.** The `native` cast of an agent is its own TUI recorded
   in real time at 120x40: `scripts/record-native-casts.sh` runs the
@@ -781,7 +781,7 @@ the different third-party agents."
   frame.
 - **Parity across agents.** For every agent and scenario, the information-
   parity proof of
-  [Agent-Activity-TUI-PRD.md → AAT-AREQ4](Agent-Activity-TUI-PRD.md)
+  [Agent-Activity-TUI-PRD.md → AAT-REQ4](Agent-Activity-TUI-PRD.md)
   runs in both directions (facts from the session events found on both
   screens; every significant line the native TUI drew found in the Agent
   Harbor TUI), and its report is shown beside the story: coverage per
@@ -806,7 +806,7 @@ snapshot tests.
 Each Storybook story:
 
 1. Builds the production ViewModel over stand-in services, tuned by the
-   story's parameters (WTA-AREQ10)
+   story's parameters (WTA-REQ10)
 2. Renders the View component in isolation
 3. Produces a deterministic visual output that can be snapshot-tested
 
@@ -828,7 +828,7 @@ Two story files exist as reference implementations:
 
 Stories should be written for the **View** layer, not the Connected wrapper.
 The example below, a ViewModel literal passed as props, is the older form;
-WTA-AREQ10 supersedes it, and a new story builds the production ViewModel over
+WTA-REQ10 supersedes it, and a new story builds the production ViewModel over
 stand-in services instead:
 
 ```typescript
@@ -919,7 +919,7 @@ The migration path:
 1. Extract the ViewModel logic into a dedicated ViewModel class/module with reactive stores
 2. Create a View component that binds to the ViewModel's reactive state
 3. Write Storybook stories that instantiate the ViewModel over stand-in services
-   parameterized by the story (WTA-AREQ10)
+   parameterized by the story (WTA-REQ10)
 4. In tests, the ViewModel can be tested with fake time for async operations
 5. E2E tests exercise the full stack with real services
 
@@ -934,7 +934,7 @@ runs on a developer's workstation cannot be reviewed from the operator's Mac,
 and a story that renders but draws overlapping text passes the existing
 render-and-no-console-error check. This section adds two requirements.
 
-#### WTA-AREQ1: The operator can open the current Storybook from their Mac
+#### WTA-REQ1: The operator can open the current Storybook from their Mac
 
 A static build of the Storybook of the `agents` tip is served, read-only,
 at an address the operator's Mac reaches without a VPN or a login (the home
@@ -961,7 +961,7 @@ Design:
 - The server is a convenience for review, not part of the product: it holds
   no secrets and reads no session data, because stories use fixtures only.
 
-#### WTA-AREQ2: A story whose text-bearing elements overlap fails its render test
+#### WTA-REQ2: A story whose text-bearing elements overlap fails its render test
 
 The Storybook test runner (`app/.storybook/test-runner.ts`) gains a
 `postVisit` check. After a story has rendered and settled, it collects the
@@ -971,7 +971,7 @@ more than 2 px in both axes, naming both elements and their text. A story
 opts out with the tag `allow-overlap` and a comment giving the reason (for
 example a deliberate tooltip). Observed: the Pages task details story fails
 today, because the top bar's status chips overlap the breadcrumb text, and
-passes once the header is fixed (TDP-AREQ9 in WebUI-Task-Details-Page.md owns
+passes once the header is fixed (TDP-REQ9 in WebUI-Task-Details-Page.md owns
 the page change; this requirement owns the generic check that finds it).
 
 Design: the check runs in the page through `page.evaluate`, so it needs no
@@ -1002,7 +1002,7 @@ build a different layout and call `apiClient`, stores and SSE directly. The
 two drifted apart, and the story, which the operator reviews, is the better
 design. These requirements make that drift impossible.
 
-#### WTA-AREQ3: A page is a View driven by a page ViewModel
+#### WTA-REQ3: A page is a View driven by a page ViewModel
 
 ☐ Planned.
 
@@ -1024,9 +1024,9 @@ the page's state and actions and reaches the world only through its services.
   over fixtures, with an injectable clock). A page ViewModel composes the
   existing component ViewModels and may own sub-ViewModels (header, sidebar,
   center, files) so that no single file grows past what a reviewer can read.
-- _Observed:_ the checks of WTA-AREQ6 and the parity test of WTA-AREQ7.
+- _Observed:_ the checks of WTA-REQ6 and the parity test of WTA-REQ7.
 
-#### WTA-AREQ4: A route only wires services into the ViewModel
+#### WTA-REQ4: A route only wires services into the ViewModel
 
 ☐ Planned.
 
@@ -1042,9 +1042,9 @@ the page ViewModel and renders the page View. Nothing else.
   route component or View in the provider. The route module does not import
   `apiClient`, `lib/api`, `state/*`, `fetch` or any component other than the
   page View.
-- _Observed:_ the route check of WTA-AREQ6.
+- _Observed:_ the route check of WTA-REQ6.
 
-#### WTA-AREQ5: A page story renders the production View and ViewModel with mocked services
+#### WTA-REQ5: A page story renders the production View and ViewModel with mocked services
 
 ☐ Planned.
 
@@ -1059,14 +1059,14 @@ Storybook mocks only the services the ViewModel uses.
   mock services and the ViewModel, never a different arrangement of
   components. The existing page stories are migrated by moving their layout
   into the View and keeping only the fixtures in the story.
-- _Observed:_ the story check of WTA-AREQ6 and the parity test of WTA-AREQ7.
+- _Observed:_ the story check of WTA-REQ6 and the parity test of WTA-REQ7.
 
-#### WTA-AREQ6: An enforcement check fails on a route or a story that diverges
+#### WTA-REQ6: An enforcement check fails on a route or a story that diverges
 
 ✓ Implemented (`webui/app/src/architecture/page-architecture.test.ts`, with
 its rules in `page-architecture-rules.ts` and the allowlist in
 `page-architecture-allowlist.json`; a fourth rule checks page ViewModels, and
-`stand-in-imports.test.ts` checks that no route reaches a stand-in, WTA-AREQ10).
+`stand-in-imports.test.ts` checks that no route reaches a stand-in, WTA-REQ10).
 
 A check in the unit-test suite fails when a route builds layout or reaches
 services, when a page View reaches services, or when a page story defines its
@@ -1099,7 +1099,7 @@ own page or layout components.
   each rule can fail.
 - _Observed:_ the test itself, including one failing fixture per rule.
 
-#### WTA-AREQ7: A parity test renders the same View from the route and from the story
+#### WTA-REQ7: A parity test renders the same View from the route and from the story
 
 ☐ Planned.
 
@@ -1119,7 +1119,7 @@ mock services and asserts that their DOM structure is equal.
 - _Observed:_ the test, and a negative control that mutates one region and is
   expected to differ.
 
-#### WTA-AREQ8: The task details page is extracted as a View and a ViewModel, adopting the story design
+#### WTA-REQ8: The task details page is extracted as a View and a ViewModel, adopting the story design
 
 ☐ Planned.
 
@@ -1146,16 +1146,16 @@ stories use them; the story-local task details layouts are deleted.
   `terminal` service.
 - _Observed:_ the parity test for the page, the existing route tests running
   against the ViewModel, and the removal of the page's entries from the
-  WTA-AREQ6 allowlist.
+  WTA-REQ6 allowlist.
 
-#### WTA-AREQ9: The dashboard is extracted the same way
+#### WTA-REQ9: The dashboard is extracted the same way
 
 ☐ Planned.
 
 `DashboardPageView` and `DashboardPageVM` exist and are shared by the route and
 the stories.
 
-- _Design:_ as WTA-AREQ8, from the `Pages.stories.tsx` `DashboardPage`
+- _Design:_ as WTA-REQ8, from the `Pages.stories.tsx` `DashboardPage`
   composition; the dashboard's session data (the sessions endpoint and its
   view model) stays with the terminal work and enters through the `sessions`
   service. What the code looks like today, which the design starts from:
@@ -1219,7 +1219,7 @@ the stories.
       asked to remove. They are restyled to the story's compact look.
 - _Observed:_ the parity test for the dashboard and the allowlist shrinking.
 
-#### WTA-AREQ14: A component no production screen reaches is deleted
+#### WTA-REQ14: A component no production screen reaches is deleted
 
 ☐ Planned, not built yet (operator, 2026-11-24, verbatim: "It's time to also
 reduce code duplication and alternative implementations in StoryBook and end
@@ -1233,12 +1233,12 @@ promoted into a production screen; Storybook shows no component the product
 does not draw.
 
 - _Rationale:_ alternative implementations kept alive by their stories are
-  how the stories drifted from the product (WTA-AREQ5, FST-B-56).
+  how the stories drifted from the product (WTA-REQ5, FST-B-56).
 - _Design:_ a check beside `stand-in-imports.test.ts` walks the imports of
   every route the same way, lists the component modules (`*.tsx` exporting a
   component) reached only from `*.stories.tsx` or tests, and fails when the
   list grows or names a file that is now reached (an allowlist that only
-  shrinks, as WTA-AREQ6's).
+  shrinks, as WTA-REQ6's).
 - _Observed:_ the check itself, with a fixture of a story-only component that
   it must flag.
 

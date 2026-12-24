@@ -13,7 +13,7 @@ last_updated: 2026-12-05
 # Lifecycle hooks
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> SAC-AREQ2 and SAC-AREQ3. Security-critical ([README § Security](README.md#security)).
+> SAC-REQ2 and SAC-REQ3. Security-critical ([README § Security](README.md#security)).
 
 A **hook** runs a command when something happens in the agent's session: a
 session starts, the user submits a prompt, a tool is about to run or has run,
@@ -155,7 +155,7 @@ reported with the facet's reason and not registered.
 
 ### Session-private registration
 
-Serves: SAC-AREQ3, under [README § Security](README.md#security).
+Serves: SAC-REQ3, under [README § Security](README.md#security).
 
 A registration that is a launch argument (Claude Code, Codex CLI, Muse Code)
 holds for the agent's process alone. A file registration (Gemini CLI, Qwen
@@ -212,7 +212,7 @@ the matcher does not match is answered `allow` without running the command.
 
 ### Gemini CLI and folder trust
 
-Serves: SAC-AREQ3, under [README § Security](README.md#security).
+Serves: SAC-REQ3, under [README § Security](README.md#security).
 
 Gemini CLI's trusted-folder gate is not scoped to one value, so Agent Harbor
 does not use it to deliver a hook. Read in source at `v0.68.0`
@@ -257,7 +257,7 @@ it.
 
 ## Shim translation
 
-Serves: SAC-AREQ3.
+Serves: SAC-REQ3.
 
 Accepting Claude Code's registration shape does not make an agent's payload
 Claude Code's. The shim's native-to-neutral mapping is therefore defined
@@ -296,7 +296,7 @@ The differences measured there:
 
 ## Timeouts
 
-Serves: SAC-AREQ3.
+Serves: SAC-REQ3.
 
 Some agents cap a hook's timeout below what `timeout-secs` asks for. Codex
 CLI caps `SessionEnd` at 3 seconds (`SESSION_END_MAX_TIMEOUT_SEC` in

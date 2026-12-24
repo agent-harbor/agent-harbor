@@ -36,7 +36,7 @@ form, through the same translator that already delivers
 [Extensions](../Extensions.md) (skills, MCP servers, plugins, credentials).
 Whatever an agent cannot host is reported, never silently dropped.
 
-## Authoritative Requirements
+## Requirements
 
 Stated by the operator on 2026-12-04: "most third party agents in agent harbor
 support /slash commands, including user-defined slash commands that enter
@@ -44,7 +44,7 @@ prompt templates. Please conduct a survey to find some other shared
 configuration concepts. For each such configuration concept, design and add
 configuration values in agent harbor."
 
-### SAC-AREQ1: User-defined slash commands are declared once and work in every agent that has them
+### SAC-REQ1: User-defined slash commands are declared once and work in every agent that has them
 
 ☐ Proposed. A user-defined slash command, a name that enters a prompt template
 with the user's arguments, is declared once in Agent Harbor's configuration
@@ -55,17 +55,17 @@ configuration; in a session of each supporting agent launched by Agent Harbor,
 typing `/review src/lib.rs` (or the agent's namespaced form of it, named in the
 launch report) submits the template with `src/lib.rs` substituted.
 
-### SAC-AREQ2: Every configuration concept that third-party agents share has Agent Harbor configuration values
+### SAC-REQ2: Every configuration concept that third-party agents share has Agent Harbor configuration values
 
 ☐ Proposed. For every configuration concept that several supported agents
 share, Agent Harbor has agent-neutral configuration values. The concepts are
 those the survey of 2026-12-04 found (the [concept index](#concept-index)).
-Why: the same reason as SAC-AREQ1, for the rest of the agents' configuration.
+Why: the same reason as SAC-REQ1, for the rest of the agents' configuration.
 Observed: each concept in the index has keys documented in this spec and in
 [Configuration.md](../Configuration.md), and `ah config set` validates them
 against the configuration schema.
 
-### SAC-AREQ3: The values take effect in the agents Agent Harbor launches
+### SAC-REQ3: The values take effect in the agents Agent Harbor launches
 
 ☐ Proposed (the manager's reading of the request, carried as the operator's
 because configuration values that change no agent would not be what was
@@ -76,9 +76,9 @@ the value and the reason. Observed: the launch report of a session lists each
 value as delivered or unsupported, and a value reported delivered is in
 effect in the agent (checked per concept by the tests the milestones name).
 
-### SAC-AREQ4: Agent-specific configuration concepts have Agent Harbor configuration values too
+### SAC-REQ4: Agent-specific configuration concepts have Agent Harbor configuration values too
 
-_Approved 2026-12-04 by ZK (SAC-AREQ4 and its design)._ Stated by the operator on 2026-12-04, reviewing SAC-M1: "My
+_Approved 2026-12-04 by ZK (SAC-REQ4 and its design)._ Stated by the operator on 2026-12-04, reviewing SAC-M1: "My
 expectation was that the study will identify both the shared and the
 agent-specific concepts and will offer ways to configure both". The survey
 lists, for each supported agent, the configuration concepts only that agent
@@ -93,9 +93,9 @@ table has a key documented in [Agent-Specific.md](Agent-Specific.md) that `ah
 config set` validates; a value set there is in effect in a session of that
 agent launched by Agent Harbor and is listed in its launch report.
 
-### SAC-AREQ5: Which configuration values work in which agent version is recorded in the Agent Capability Model
+### SAC-REQ5: Which configuration values work in which agent version is recorded in the Agent Capability Model
 
-_Approved 2026-12-04 by ZK (SAC-AREQ5 and the configuration facet)._ Stated by the operator on 2026-12-04: "the information which
+_Approved 2026-12-04 by ZK (SAC-REQ5 and the configuration facet)._ Stated by the operator on 2026-12-04: "the information which
 settings works on which third-party agent version belongs in our agent
 capability model that we maintain (it carries this sort of per-version
 information)". Why: the capability model already tracks per-version agent
@@ -107,7 +107,7 @@ unverified, with the native form it is delivered as; the translator and the
 launch report read support from that facet and from nothing else; a new agent
 release gets a facet-diff line from the upkeep check.
 
-### SAC-AREQ6: Every launched agent loads AGENTS.md, and Agent Harbor normalizes the agents' behaviour
+### SAC-REQ6: Every launched agent loads AGENTS.md, and Agent Harbor normalizes the agents' behaviour
 
 _Approved 2026-12-13 by sac-mgr on the operator's decision of 2026-12-13._
 Stated by the operator on 2026-12-13 (relayed by sac-mgr): "Agent harbor
@@ -144,7 +144,7 @@ there through its proxy or shims is an [open design point](#open-design-points).
 | Single-agent concepts and the native pass-through                                                                                                              | `agent-config.agents.<agent>.<concept>`, `….native`                                                                                                                                                                           | [Agent-Specific.md](Agent-Specific.md)                                |
 
 A concept that exactly one supported agent has is set under that agent
-([Agent-Specific.md](Agent-Specific.md), SAC-AREQ4), and every other native
+([Agent-Specific.md](Agent-Specific.md), SAC-REQ4), and every other native
 setting through the agent's native pass-through. A concept stays out of
 `agent-config` only where Agent Harbor owns it, and then that key configures
 it ([Agent-Specific.md § Concepts Agent Harbor owns](Agent-Specific.md#concepts-agent-harbor-owns)):
@@ -319,7 +319,7 @@ the same way.
 
 ## Delivery: where translated artifacts go
 
-Serves: SAC-AREQ3.
+Serves: SAC-REQ3.
 
 A translated artifact is delivered through the first of these an agent offers,
 in order:
@@ -375,7 +375,7 @@ The per-agent choice of delivery is a property of the launcher
 
 ## Capability facets and the launch report
 
-Serves: SAC-AREQ3, SAC-AREQ5.
+Serves: SAC-REQ3, SAC-REQ5.
 
 Which value works in which agent version is the **configuration facet** of the
 [Agent Capability Model](../Agent-Capability-Model.md#configuration-facet),
@@ -428,7 +428,7 @@ the report.
 
 ## Security
 
-Serves: SAC-AREQ3, while keeping
+Serves: SAC-REQ3, while keeping
 [Configuration.md § Security-critical keys](../Configuration.md#security-critical-keys-and-the-monotonic-policy-floor).
 
 These keys are **security-critical**:
@@ -563,7 +563,7 @@ command = ["just", "fmt-changed"]
 
 ## Open design points
 
-1. Antigravity CLI's rules on a Google sign-in (SAC-AREQ6) [status:open].
+1. Antigravity CLI's rules on a Google sign-in (SAC-REQ6) [status:open].
    Antigravity CLI loads its rules and instruction files (`AGENTS.md`, its
    rule directories) only when its `listExperiments` answer turns
    `enable-customization-kind-rule` on (measured on agy 1.5.18, 2026-12-12;
@@ -606,7 +606,7 @@ implemented:
   yet. Each later concept
   adds its own module and replaces its `pending` entry in `EMITTERS`;
 - `crates/ah-scenario-format/src/agent_question/config_facet.rs`: the
-  configuration facet (SAC-AREQ5) and its `commands` records, the only source
+  configuration facet (SAC-REQ5) and its `commands` records, the only source
   of support, native form and dialect the translator, the launch report and
   `ah agent-config preview` read;
 - `crates/ah-cli/src/agent_config_launch.rs`: planning with the consent
@@ -665,7 +665,7 @@ approval:
   `PermissionRules` native form (`PermissionRuleFile`) and rule features, in
   `PERMISSION_RECORDS` beside `SUBAGENT_RECORDS`.
 
-SAC-M10 (the configuration facet, SAC-AREQ5) is implemented, awaiting
+SAC-M10 (the configuration facet, SAC-REQ5) is implemented, awaiting
 approval: `crates/ah-scenario-format/src/agent_question/config_facet.rs` and
 `config_facet_records.rs` beside it hold an entry for every launcher agent and
 every key of the schema (`CONFIG_KEYS`), the upkeep check
@@ -849,7 +849,7 @@ its connect shim loads into (a statically linked agent, which the shim cannot
 load into, reaches the stand-in only through its base-URL variables), and the
 checks read the requests the agent sent from that capture's request log, which
 keeps each request whole because the launch asks for request fixtures
-([LLM-Request-Capture.md](../LLM-Request-Capture.md) LRC-AREQ8), and from its
+([LLM-Request-Capture.md](../LLM-Request-Capture.md) LRC-REQ8), and from its
 per-request `plaintext/` files, which a launch with request fixtures keeps,
 for the requests the log does not record (Amp's thread socket, Cursor CLI's
 Connect RPC turns). An agent that

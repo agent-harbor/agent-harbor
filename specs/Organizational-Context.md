@@ -195,7 +195,7 @@ Manager Agent's consent machinery
 | `session.complete`    | Mark an ended session complete (stopping it first if it still runs) or undo the mark |
 | `feedback.answer`     | Answer an agent's open feedback request on the developer's behalf                    |
 | `product.decision`    | Decide open product questions (changes `[status:proposed]` items)                    |
-| `requirements.change` | Modify authoritative requirements / `:origin: developer` content                     |
+| `requirements.change` | Modify requirements / `:origin: developer` content                                   |
 | `publication.approve` | Approve outward-facing actions (posts, releases, emails, PRs to public repos)        |
 | `spend.approve`       | Approve agent-initiated spending, within the person's envelope                       |
 | `legal.approve`       | Approve legal sign-off actions: contracts, MSAs/DPAs and compliance filings          |
@@ -249,7 +249,7 @@ it carries no spend-envelope gate.
 > Department-SaaS-Connectors.md § Capabilities and Grant Bundles for
 > Connector Tool Calls (2026-11-16, at the operator's
 > direction of 2026-11-15 for Department SaaS Connectors decisions P and O,
-> relayed by fm-mgr; revised 2026-11-24 to APR-AREQ7 to APR-AREQ11 of
+> relayed by fm-mgr; revised 2026-11-24 to APR-REQ7 to APR-REQ11 of
 > Interactive-Login-Requests.md, which own the policy layer; revised
 > 2026-11-27 to the operator's answers of that day, relayed by fm-mgr, which
 > add capability sets, grants to people and envelopes per capability; revised
@@ -266,7 +266,7 @@ it carries no spend-envelope gate.
 A **capability** is a named kind of step outside Agent Harbor, such as
 `cms.draft.create`, `cms.publish.public` or `contracts.send`. The vocabulary is
 the session-capability list of
-[Interactive-Login-Requests.md APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved),
+[Interactive-Login-Requests.md APR-REQ4](Interactive-Login-Requests.md#apr-req4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved),
 extended with the connector capabilities. Agent Harbor owns it and keeps it
 closed. Each capability belongs to exactly one **built-in grant bundle**, one of
 the three approval categories `spend.approve`, `publication.approve` and
@@ -346,9 +346,9 @@ the one check behind the
 following:
 
 - deciding a connector proposal (Department-SaaS-Connectors.md);
-- granting a session a capability (APR-AREQ4, which today checks the
+- granting a session a capability (APR-REQ4, which today checks the
   capability's category); and
-- deciding an approval request, whose step needs one capability (APR-AREQ2,
+- deciding an approval request, whose step needs one capability (APR-REQ2,
   which today checks the category).
 
 **Escalation.** `[org.escalation]` may also be keyed by a capability. The chain

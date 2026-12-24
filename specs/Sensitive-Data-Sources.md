@@ -49,11 +49,11 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 | History conversation model, `ah history`, `ah mcp history`        | ⚠     | SDS8: per-source `/api/v1/history/*`, FTS5 search, sync cursors, the CLI, the MCP server and the live chat tools, verified on Linux through the real sandbox; macOS and Windows not run ([as implemented](#history-conversation-model-and-delivery-as-implemented-sds8))       |
 | History adapters (Slack, e-mail, GitHub, exports, Apple Messages) | ⚠     | SDS9: the `messages`, `email` and `forums` sources, one partition per account, run by the daemon with vault credentials; verified on Linux against platform doubles (no live account); several platforms outstanding ([as implemented](#history-adapters-as-implemented-sds9)) |
 
-## Authoritative Requirements
+## Requirements
 
 Stated by the developer on 2026-10-16.
 
-### SDS-AREQ1: Defend against same-user malware harvesting the store, with balance
+### SDS-REQ1: Defend against same-user malware harvesting the store, with balance
 
 The threat to address is trojan-horse software running as the user that treats
 Agent Harbor's data as a store of captured secrets and private context, either by
@@ -64,14 +64,14 @@ running as the user that is not an Agent Harbor binary, and holds no grant,
 cannot read conversation content from the files or bulk-download it from the
 API without a user-visible confirmation.
 
-### SDS-AREQ2: Data sources are resources a session either has or doesn't
+### SDS-REQ2: Data sources are resources a session either has or doesn't
 
 Chat history, coding-session history, and the user's e-mail and messaging
 history (Slack, Telegram and similar) are each a resource that is either
 available in an agent session or not. Observed: a session launched without a
 grant for a source gets no content from it on any path.
 
-### SDS-AREQ3: Sources can be restricted to providers, accounts, or self-hosted models
+### SDS-REQ3: Sources can be restricted to providers, accounts, or self-hosted models
 
 The user can restrict each source to specific LLM providers, specific accounts,
 or self-hosted models. A self-hosted model is a custom provider: an LLM API URL.
@@ -79,7 +79,7 @@ Observed: a session whose LLM account is outside a source's allowed set cannot
 read the source, and a session that has read it cannot later move to such an
 account.
 
-### SDS-AREQ4: Sandbox profiles and these settings act in concert
+### SDS-REQ4: Sandbox profiles and these settings act in concert
 
 Sandbox profiles, launch grants and per-source LLM restrictions compose into one
 effective policy. No one of them can widen what another narrows. Observed: a
@@ -87,13 +87,13 @@ granted source stays unreachable when the session's sandbox profile hides it,
 and a sandbox that allows the network still gives no path to a
 source it was not granted.
 
-### SDS-AREQ5: The daemon grants agents scoped credentials
+### SDS-REQ5: The daemon grants agents scoped credentials
 
 The daemon issues each session it spawns a credential that names the sources
 granted to it. Data endpoints refuse callers that present neither such a
 credential nor an authenticated human UI session, including on loopback.
 
-### SDS-AREQ6: Read budgets prevent a full dump; step-up raises them
+### SDS-REQ6: Read budgets prevent a full dump; step-up raises them
 
 The daemon limits how much content any one principal can read in a time
 window. Exceeding the limit requires a step-up confirmation (2FA-like:
@@ -117,20 +117,20 @@ continuous navigation. Over that ceiling a first-party read is paced
 principals keep this requirement as written: exceeding their budget requires a
 step-up, and agent sessions and REST credentials never step up. The design, its
 alternatives and what it gives up are in
-[§ First-party navigation](#first-party-navigation-proposed-sds-areq6-amendment).
+[§ First-party navigation](#first-party-navigation-proposed-sds-req6-amendment).
 
-### SDS-AREQ7: Credentials are masked in responses, on every surface
+### SDS-REQ7: Credentials are masked in responses, on every surface
 
 Responses mask secrets (API keys, tokens, passwords) found in content. A step-up
 grant lifts the masking. The UIs show the masked form, so driving a UI and
 scraping the screen yields no more than the API.
 
-### SDS-AREQ8: Optional password for every history access path
+### SDS-REQ8: Optional password for every history access path
 
 The user can configure every human access path to history to require a password
 or equivalent step-up, not only the bulk paths.
 
-### SDS-AREQ9: Agents get search and clean transcripts, not extraction work
+### SDS-REQ9: Agents get search and clean transcripts, not extraction work
 
 Agent Harbor reads the history of popular communication tools through its own
 adapters. These adapters reuse the abstractions that already govern live chats,
@@ -144,7 +144,7 @@ Slack thread, an e-mail thread and a web LLM conversation with one search
 command and gets normalized transcripts, without touching any platform API or
 local store.
 
-### SDS-AREQ10: Other sensitive resources are modelled as directories
+### SDS-REQ10: Other sensitive resources are modelled as directories
 
 Resources other than communication history are modelled as directories for
 now, for example a notes vault, a finance folder, or exported documents. A
@@ -155,7 +155,7 @@ Observed: a session
 without the grant cannot list or read a directory source, and a
 granted one sees it at its usual path, read-only unless granted write access.
 
-### SDS-AREQ11: Authenticated endpoints: the harness holds the credential, the agent sends the queries
+### SDS-REQ11: Authenticated endpoints: the harness holds the credential, the agent sends the queries
 
 A session can be handed a port to a database or an RPC service. The harness
 authenticates to the service and the agent only issues queries or calls over
@@ -164,7 +164,7 @@ ever holding the credential. Observed: a granted session queries a database
 through a local port, while the credential appears nowhere in the session's
 environment, files or traffic.
 
-### SDS-AREQ12: Whatever the UI displays is assumed to be extracted
+### SDS-REQ12: Whatever the UI displays is assumed to be extracted
 
 `[status:proposed]`
 
@@ -184,9 +184,9 @@ first-party navigation ceiling instead: it is still charged per page view,
 still gets masked secrets, and is still audited, but it reaches the ceiling
 without a step-up prompt. The same-user threat is therefore bounded by that
 ceiling and the audit alert, not by the prompt, for a process that uses an
-app launch path. See [§ First-party navigation](#first-party-navigation-proposed-sds-areq6-amendment).
+app launch path. See [§ First-party navigation](#first-party-navigation-proposed-sds-req6-amendment).
 
-### SDS-AREQ16: A sandboxed macOS workload cannot read the user's Keychains
+### SDS-REQ16: A sandboxed macOS workload cannot read the user's Keychains
 
 _Approved 2026-12-01 by ZK (measure the Keychain reach against a throwaway -dev item)._
 
@@ -302,8 +302,8 @@ that open it are held. The holders:
   history bundle sealed to the vault
   ([Encrypted-Chat-History-Database.md § Moving history between devices](Encrypted-Chat-History-Database.md#-moving-history-between-devices-ah-chat-history-export--import),
   "Recipient: the vault, not a device").
-- **The hub, as a device of the vault** (HSS-AREQ10,
-  [Hub-Synced-Session-Search.md](Hub-Synced-Session-Search.md#hss-areq10-the-hub-joins-the-history-vault-as-a-device)).
+- **The hub, as a device of the vault** (HSS-REQ10,
+  [Hub-Synced-Session-Search.md](Hub-Synced-Session-Search.md#hss-req10-the-hub-joins-the-history-vault-as-a-device)).
   A hub that indexes synced chats holds the vault's identity keys, opens the
   sealed bundles it is sent and indexes their chats in plaintext, so it can
   read every chat synced to it. It refuses a bundle of another vault, and
@@ -316,7 +316,7 @@ that open it are held. The holders:
 
 Each database key, the hub's included, needs an escrow outside its
 database's directory before any at-rest conversion runs
-([SDS-AREQ15](Encrypted-Chat-History-Database.md#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+([SDS-REQ15](Encrypted-Chat-History-Database.md#sds-req15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
 
 ### History adapters on the conversation model
 
@@ -509,7 +509,7 @@ api = "openai-compatible"
   referenced as `custom:<id>` and defined under `[llm-providers.<id>]`.
 - **`human-access`**: `open` means an authenticated UI session reads within the
   budget. `step-up` means every content read needs a live step-up grant
-  (SDS-AREQ8). `locked` means the source key is wrapped by the user's
+  (SDS-REQ8). `locked` means the source key is wrapped by the user's
   passphrase and is unavailable until unlocked (see
   [Encrypted-Chat-History-Database.md § Lockable history key](Encrypted-Chat-History-Database.md#lockable-history-key)).
 - These keys are security-critical (`policy_floor.rs`). Repository and
@@ -540,7 +540,7 @@ and an explicit allowlist. A grant to a session with wider egress is refused,
 naming the source and the profile, unless the grant carries
 `accept-open-egress = true`. That flag is shown at the grant and audited with
 it, and it says that the session can send the source's content outside its
-allowed LLMs. This is how SDS-AREQ4's "no one of them can widen what another
+allowed LLMs. This is how SDS-REQ4's "no one of them can widen what another
 narrows" holds for egress: the sandbox profile cannot widen, through the
 network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
 [milestones](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org)).
@@ -576,7 +576,7 @@ network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
   longer holds. A sandboxed workload is handed only the task-manager socket,
   and an `AH_HOME` daemon binds that socket in its own
   `$AH_HOME/run/task-manager/` leaf, which the launch carries
-  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10); the root still
+  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-REQ10); the root still
   holds the transition path `task-manager.sock` for older clients, which is
   left visible on macOS. A workload that could connect to a visible
   `daemon.sock` (an `AH_HOME` such as `~/.agent-harbor`, which no hidden
@@ -659,7 +659,7 @@ session's capability token. On Linux this is the existing per-port exception.
 On macOS the Seatbelt network rule gains a loopback-port carve-out, and
 profiles without network get only the daemon's Unix socket. A profile cannot
 un-hide the `sensitive-data` set. That is the "act in concert" rule of
-SDS-AREQ4: grants decide what the daemon serves, and the sandbox guarantees the
+SDS-REQ4: grants decide what the daemon serves, and the sandbox guarantees the
 daemon is the only way in.
 
 ### Daemon authentication
@@ -677,7 +677,7 @@ loopback daemon. Principals:
 
 A same-user process that is not an Agent Harbor binary can still get in by
 completing a step-up. That requires the user, which is the visible friction
-SDS-AREQ1 asks for.
+SDS-REQ1 asks for.
 
 #### Daemon authentication as implemented (SDS5)
 
@@ -963,7 +963,7 @@ for interactive browsing. Over budget, content requests return
 a step-up: its budget is what its grant says. Budgets are separate from the
 request-rate limiter, which counts requests, not content.
 
-### First-party navigation (proposed SDS-AREQ6 amendment)
+### First-party navigation (proposed SDS-REQ6 amendment)
 
 **Status: proposed, not approved.** Nothing in this section is implemented.
 Approval is by the operator; the approver is named here when it is given. The
@@ -1026,7 +1026,7 @@ lower it, as for the other read-budget keys, and `policy_floor` enforces that.
 
 **Explicit user settings are kept.** A source whose `human-access` is `step-up`
 or `locked` still requires a grant and still prompts. The user chose that
-configuration (SDS-AREQ8), and the operator's decision concerns the default.
+configuration (SDS-REQ8), and the operator's decision concerns the default.
 
 **Unmasking is unchanged.** Lifting masking still needs a step-up grant
 ([§ Display is disclosure](#display-is-disclosure)). The operator's decision
@@ -1052,7 +1052,7 @@ step-up was the control against same-user software.
   REST credential and agent sessions keep their budgets and never step up. A
   third-party UI credential keeps the step-up. Masking and audit apply to
   every kind. Lifting masking keeps its step-up.
-- _OCR._ Nothing here changes [SDS-AREQ12](#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted):
+- _OCR._ Nothing here changes [SDS-REQ12](#sds-req12-whatever-the-ui-displays-is-assumed-to-be-extracted):
   anything the app displays can be read from the screen. The first-party
   ceiling is what bounds a full extraction through the app, and it is slower
   and more visible than an unbounded loop, but it is not zero.
@@ -1081,7 +1081,7 @@ masked content.
 
 ### Display is disclosure
 
-The UIs are a read path like any other (SDS-AREQ12):
+The UIs are a read path like any other (SDS-REQ12):
 
 - **Display is charged like a fetch.** Showing a conversation, a message, a
   search result preview or a list row with content snippets is charged to the
@@ -1112,7 +1112,7 @@ The UIs are a read path like any other (SDS-AREQ12):
 - **The screen activity archive does not launder content.** It excludes Agent
   Harbor windows by default, or, when the user opts in, stores their entries at
   the sensitivity of the source they show
-  ([Screen-Activity-Archive.md § SAA-AREQ9](Screen-Activity-Archive.md#saa-areq9-the-archive-cannot-launder-agent-harbor-content-past-its-controls)).
+  ([Screen-Activity-Archive.md § SAA-REQ9](Screen-Activity-Archive.md#saa-req9-the-archive-cannot-launder-agent-harbor-content-past-its-controls)).
 
 ### Audit
 
@@ -1306,7 +1306,7 @@ operator decided that a step-up lifts masking for the whole grant — the entire
 conversation, for the grant's lifetime — not one value at a time. This is the
 SDS6 behaviour as shipped, and the Key Integration Tests line "After a step-up
 it succeeds, unmasked" stands as written. The earlier per-item unmasking of
-§ "Step-up" and § "Display is disclosure" (SDS-AREQ12, SDS27) is not adopted;
+§ "Step-up" and § "Display is disclosure" (SDS-REQ12, SDS27) is not adopted;
 those sections now state the grant-wide rule. `ContentRead::masks` in
 `crate::data_access` remains the one place the decision is made, and SDS27
 implements the grant-wide rule there.
@@ -2455,7 +2455,7 @@ Milestones: [milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../mil
 ## Open Questions
 
 - **Custom provider identity.** The routing model's provider vocabulary is a
-  closed enum without self-hosted endpoints. SDS-AREQ3 needs `custom:<id>`
+  closed enum without self-hosted endpoints. SDS-REQ3 needs `custom:<id>`
   providers there too. The routing campaign (RAR4–RAR6) must decide whether to
   add it there or here. Settled by SDS7: here, as `[llm-providers.<id>]` named
   `custom:<id>` next to the closed enum

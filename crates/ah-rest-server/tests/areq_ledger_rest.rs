@@ -207,7 +207,7 @@ async fn ledger_lists_filters_and_approves_over_rest() {
     // `areq/propose-<id>` branch, then a refresh: it is in the ledger at
     // once, before it lands.
     let key = propose(ws.path(), "Ledger in the TUI", "conv_x");
-    assert_eq!(key, "product:P-AREQ2");
+    assert_eq!(key, "product:P-REQ2");
     let proposed = get(&client, format!("{base}/areqs?stage=proposed&refresh=true")).await;
     assert_eq!(proposed["items"].as_array().unwrap().len(), 1);
     assert_eq!(proposed["items"][0]["key"], key.as_str());
@@ -265,7 +265,7 @@ async fn ledger_lists_filters_and_approves_over_rest() {
     assert_eq!(approved["approval"]["landing"]["via"], "land_queue");
     assert_eq!(
         approved["approval"]["landing"]["branch"],
-        "areq/approve-p-areq2"
+        "areq/approve-p-req2"
     );
     // The approval left a journal entry for the Manager's next fork
     // (Manager-Agent.md § Approving: "Each action appends a journal entry").
@@ -274,8 +274,8 @@ async fn ledger_lists_filters_and_approves_over_rest() {
         .map(|p| std::fs::read_to_string(p).unwrap())
         .collect();
     assert!(
-        journal.iter().any(|e| e.starts_with("* AREQ approve: product:P-AREQ2")
-            && e.contains("branch:areq/approve-p-areq2")),
+        journal.iter().any(|e| e.starts_with("* AREQ approve: product:P-REQ2")
+            && e.contains("branch:areq/approve-p-req2")),
         "{journal:?}"
     );
     let again = client.post(format!("{base}/areqs/{key}/approve")).send().await.unwrap();

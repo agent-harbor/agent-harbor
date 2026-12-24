@@ -1166,7 +1166,7 @@ above is silent or names state that does not exist yet._
   warning with an empty meter and the sentence that it is not a safe state, never
   as zero spend; trigger heartbeats say their run state is not available.
 - **Spend is shown as a share, not as money.** The ledger's figures are
-  API-equivalent US dollars, while [WebUI-PRD WUI-AREQ1](WebUI-PRD.md#wui-areq1)
+  API-equivalent US dollars, while [WebUI-PRD WUI-REQ1](WebUI-PRD.md#wui-req1)
   shows money as subscription-equivalent dollars and the currency rule of
   Spend Circuit-Breakers (G1-6) is pending. So the gauge shows each measured
   window as the share of its ceiling used ("16.5% of the $2,500 ceiling

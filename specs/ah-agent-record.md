@@ -86,13 +86,13 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 #### `--viewer` with `--ui`, `--theme` and `--frozen` `[status:proposed]`
 
 For the Storybook captures of the TUI
-([WebUI-Testing-Architecture.md → WTA-AREQ15](WebUI-Testing-Architecture.md#wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts)),
+([WebUI-Testing-Architecture.md → WTA-REQ15](WebUI-Testing-Architecture.md#wta-req15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts)),
 proposed 2026-12-05:
 
 - `--ui native|activity` (with `--viewer`): the view the viewer opens in;
   default `native`. The runtime switch between them still works.
 - `--theme <NAME|FILE>`: the theme for this run, overriding the `[tui]`
-  `theme` setting ([TUI-Color-Theme.md → TCT-AREQ1](TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+  `theme` setting ([TUI-Color-Theme.md → TCT-REQ1](TUI-Color-Theme.md#tct-req1-themes-are-chosen-by-name-or-by-file)).
 - `--frozen` (with `--viewer`): the viewer opens with the whole recording
   applied, its clock stopped at the recording's last record (relative times
   and durations read from it), animations shown at their first frame, and no
@@ -170,7 +170,7 @@ Replay Pipeline:
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
 - **Live updates:** The viewer renders directly from TerminalState; storage is not consulted during live recording.
-- **Pipeline capture:** The command-trace shim records every shell pipeline (`cmd1 | cmd2 | …`) by emitting `REC_PIPELINE_*` records that describe the pipeline id, each step’s command/argv, PID, start/end timestamps, and byte offsets into the parent execution. Each child process’ stdout/stderr range is tagged so higher-level tools can stream an individual step without replaying the whole execution. This metadata feeds both the REST/ACP APIs and the SessionViewer pipeline explorer. ☐ Not built (checked 2026-11-24): no `REC_PIPELINE_*` record exists in the code, and the shim does not identify pipes or count reads. The per-stage counts are specified as [Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](Command-Execution-Tracing.md#pipeline-byte-counts).
+- **Pipeline capture:** The command-trace shim records every shell pipeline (`cmd1 | cmd2 | …`) by emitting `REC_PIPELINE_*` records that describe the pipeline id, each step’s command/argv, PID, start/end timestamps, and byte offsets into the parent execution. Each child process’ stdout/stderr range is tagged so higher-level tools can stream an individual step without replaying the whole execution. This metadata feeds both the REST/ACP APIs and the SessionViewer pipeline explorer. ☐ Not built (checked 2026-11-24): no `REC_PIPELINE_*` record exists in the code, and the shim does not identify pipes or count reads. The per-stage counts are specified as [Command-Execution-Tracing.md CET-REQ2 – CET-REQ7](Command-Execution-Tracing.md#pipeline-byte-counts).
 - **Session/follower sockets:** `ah agent record --passthrough` keeps two sockets alive: `--parent-recorder-socket` (used by the session recorder to persist `.ahr`) and `--session-socket` (allows multiple followers to attach, receive backlog output, stream live bytes, and inject input back into the PTY).
 - **Write to local database & encrypted archive:** Storage consists of the Brotli-compressed `.ahr` recording blob (sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`) plus an encrypted full-text summary/turn entry in `chat_sessions` + `chat_blind_index` (`session_kind = 'coding'`).
 - On shutdown (child exit, SIGINT), we flush/finish the last Brotli block, seal/persist the `.ahr` archive and unified encrypted search index entry, and then fsync.
@@ -224,11 +224,11 @@ relay in the other direction, and nothing either side was given is dropped:
   then drops the rest, so nothing is painted after the terminal is restored.
 - **The PTY reader waits for events.** It blocks until the PTY has output, the
   agent exits, or the recorder is shut down, and never sleeps while output is
-  waiting to be read (PTYE-AREQ1).
+  waiting to be read (PTYE-REQ1).
 
-#### PTYE-AREQ1: An idle recorder wakes only when something happens
+#### PTYE-REQ1: An idle recorder wakes only when something happens
 
-_Authoritative requirement (operator, 2026-11-06; PTYE = PTY Event-driven)._
+_Requirement (operator, 2026-11-06; PTYE = PTY Event-driven)._
 While the recorded child runs and is silent, the recorder's PTY capture thread
 does not wake up: it does not poll the child's state, the PTY, or the child's
 process group on a timer. It wakes only for output on the PTY, the child's exit,
@@ -248,17 +248,17 @@ child exits (for output still in flight) and the grace periods when terminating
 the process group. On targets without a kernel exit notification the reader may
 use a timed wait.
 
-_Design (serves PTYE-AREQ1):_ on macOS the capture thread blocks in one `kqueue`
+_Design (serves PTYE-REQ1):_ on macOS the capture thread blocks in one `kqueue`
 watching the PTY master (`EVFILT_READ`), the child (`EVFILT_PROC`/`NOTE_EXIT`)
 and a shutdown wake-up (`EVFILT_USER`); on Linux it blocks in `poll(2)` on the
 master, the child's `pidfd` and a wake-up descriptor. The process group is
 refreshed once, when the child exit is reported and before the leader is reaped
 (a zombie leader still pins the group), not on a timer.
 
-#### PTYE-AREQ2: The Linux event-driven path is verified on Linux
+#### PTYE-REQ2: The Linux event-driven path is verified on Linux
 
-_Authoritative requirement (operator, 2026-11-18)._ The Linux half of
-PTYE-AREQ1 (`poll(2)` on the master, a `pidfd`, an `eventfd`) is built, run and
+_Requirement (operator, 2026-11-18)._ The Linux half of
+PTYE-REQ1 (`poll(2)` on the master, a `pidfd`, an `eventfd`) is built, run and
 measured on Linux, and each Linux-specific hazard below is pinned by a Linux
 test in `ah-recorder`:
 
@@ -624,8 +624,8 @@ shows while it records (and so every `ah <agent>` launch that records the same
 way, e.g. `ah claude`) co-owns both views exactly like the post-record viewer,
 through the same switchable session and compositor (§6.0.4): it starts on the
 native view, whose status bar names the leader that reaches the toggle
-(§6.0.5 LRK-AREQ5) and offers no switch affordance
-([SVSB-AREQ4](Session-Viewer-Status-Bar.md#svsb-areq4)),
+(§6.0.5 LRK-REQ5) and offers no switch affordance
+([SVSB-REQ4](Session-Viewer-Status-Bar.md#svsb-req4)),
 and its Agent Activity view names the recorded agent from `--agent-software`
 in its switch affordance. The Agent Activity model is built when the
 recording starts and is fed every structured `SessionEvent` the recorder emits
@@ -640,7 +640,7 @@ its dismiss (`Esc`) and `keys:focus-dashboard` return to the native view rather
 than leaving the recorder, and `keys:close-session-to-dashboard` still closes
 the session from either view. The live Activity view has no task-entry
 composer: input to the agent is typed in its own TUI. The live recorder keeps the primary screen and
-mirrors the agent's mouse-tracking modes onto its terminal (§6.0.5 LRK-AREQ8),
+mirrors the agent's mouse-tracking modes onto its terminal (§6.0.5 LRK-REQ8),
 in **both** views, so a switch changes no terminal mode. The headless overlay (`--no-viewer` with the overlay key) is a
 separate, read-only native view and does not offer the switch.
 
@@ -767,22 +767,22 @@ was written to the agent, but `SessionViewerViewModel::handle_key_event` also
 opened the shortcut help on it, which then swallowed the agent's next key). The requirements below are the
 operator's decisions of 2026-11-01 (LRK = Live Recorder Keys). They apply to
 the live recorder's **native view** (the agent's terminal). The `.ahr` replay
-viewer has the leader too, beside its bare keys (LRK-AREQ9). The native
+viewer has the leader too, beside its bare keys (LRK-REQ9). The native
 post-record viewer has no agent to type to, keeps its bare keys and has no
 leader, and the headless overlay (`--no-viewer` with the overlay key) is
 unchanged.
 
-#### LRK-AREQ1: Every key reaches the agent unless it follows the leader
+#### LRK-REQ1: Every key reaches the agent unless it follows the leader
 
 In the native view every key is written to the agent's PTY, with these
 exceptions only:
 
 - the **leader key** `keys:ah-leader` and the one key that follows it
-  (LRK-AREQ3);
+  (LRK-REQ3);
 - `keys:inbox-next` and `keys:inbox-prev` while inbox navigation is available
-  (LRK-AREQ7);
+  (LRK-REQ7);
 - keys while one of Agent Harbor's own overlays has the focus: the command
-  palette (LRK-AREQ4), the instruction overlay, an incremental search, the
+  palette (LRK-REQ4), the instruction overlay, an incremental search, the
   recorded-changes modal; they take every key, and `Esc` closes them;
 - `Esc` after the agent has exited, which closes the recorder (§ "Keys in the
   live recorder").
@@ -796,7 +796,7 @@ While the Agent Activity view is shown keys are Agent Harbor's, as before
 (§6.0.2): there a bare `keys:toggle-agent-activity-ui` still returns to the
 native view, and the leader followed by it does too.
 
-#### LRK-AREQ2: The leader key is 0x1E (`Ctrl+6`), typed without Shift, and configurable
+#### LRK-REQ2: The leader key is 0x1E (`Ctrl+6`), typed without Shift, and configurable
 
 Approved by the operator 2026-11-11.
 
@@ -845,13 +845,13 @@ spelling a terminal sends for it and the status bar names the one that works:
   multiplexer, which sets `TERM_PROGRAM` to its own name, they name `Ctrl+6`.
 
 A program the agent runs in its own terminal may bind 0x1E (Vim's alternate
-file); the leader pressed twice writes one leader to the agent (LRK-AREQ3).
+file); the leader pressed twice writes one leader to the agent (LRK-REQ3).
 
 **The followers are mnemonic.** After the leader:
 
 | Follower | Binding                        | Action                                                                                                                                                                 |
 | -------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `h`      | `keys:open-command-palette`    | opens the command palette (LRK-AREQ4); `?` (`keys:show-help`) does too                                                                                                 |
+| `h`      | `keys:open-command-palette`    | opens the command palette (LRK-REQ4); `?` (`keys:show-help`) does too                                                                                                  |
 | `c`      | `keys:show-context-breakdown`  | opens the [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown) popup                                                                                    |
 | `$`      | `keys:show-cost-breakdown`     | opens the [cost popup](Session-Viewer-Status-Bar.md#cost-popup)                                                                                                        |
 | `a`      | `keys:show-account-popup`      | opens the [account popup](Session-Viewer-Status-Bar.md#account-popup)                                                                                                  |
@@ -871,26 +871,26 @@ context breakdown's follower is `c` only: `keys:toggle-context-sidebar` (`F2`)
 is a bare key of the Agent Activity view, where it toggles the context sidebar,
 and is not a follower in the native view or a key of the post-record and
 replay viewers. Every other Agent Harbor command keeps its own key as its
-follower (LRK-AREQ3: leader `F4`, leader `F10`, leader `PgUp`).
+follower (LRK-REQ3: leader `F4`, leader `F10`, leader `PgUp`).
 
 The no-Shift rule is the leader's: it is pressed with every command, so it
 must be reachable without a chord on every layout. A follower may need Shift:
 `$` does on most layouts, and a follower matches with or without Shift.
 
-#### LRK-AREQ3: After the leader
+#### LRK-REQ3: After the leader
 
 The leader is not written to the agent. It puts the viewer in **leader mode**
 until the next key press, which is resolved against the session viewer's
 keymap (the same `keys:*` bindings, with user overrides):
 
-- a mnemonic follower (LRK-AREQ2) runs its command: `c`, `$`, `a` and `v`
+- a mnemonic follower (LRK-REQ2) runs its command: `c`, `$`, `a` and `v`
   open their popups, `Tab` switches to the AH TUI, `t`, `g` and `e` open the
   workspace tools;
 - a key bound to an Agent Harbor command runs that command, exactly as the
-  bare key did before LRK-AREQ1 (e.g. leader `F4` switches views, leader `F10`
+  bare key did before LRK-REQ1 (e.g. leader `F4` switches views, leader `F10`
   closes the session, leader `PgUp` scrolls Agent Harbor's scrollback);
 - `keys:open-command-palette` (`h`) and `keys:show-help` (`?`) open the
-  command palette (LRK-AREQ4);
+  command palette (LRK-REQ4);
 - the leader again writes one leader to the agent;
 - `Esc` leaves leader mode;
 - any other key leaves leader mode and is discarded: it was meant for Agent
@@ -904,7 +904,7 @@ leader changes nothing: the key after it acts as the bare key does there
 sidebar), except that `h` and `?` open the command palette, the mnemonic
 followers act as in the native view, and the leader twice writes nothing.
 
-#### LRK-AREQ4: Leader then `h` opens the command palette
+#### LRK-REQ4: Leader then `h` opens the command palette
 
 The command palette is an overlay listing **every** Agent Harbor command the
 live recorder offers, one row per command: its name (the operation's
@@ -928,12 +928,12 @@ search field. While the palette is open:
 - `Esc` closes it, and a click outside it closes it;
 - no key reaches the agent.
 
-#### LRK-AREQ5: The status bar names the leader
+#### LRK-REQ5: The status bar names the leader
 
 The native view's status bar always names the resolved leader in its
 leftmost item (operator, 2026-12-02), `Ctrl+6 then` (compact `Ctrl+6 …`: the
 `{leader}` widget and the template's text after it, Session-Viewer-Status-Bar.md
-SVSB-AREQ20),
+SVSB-REQ20),
 the post-leader keys following it, and clicking that
 caption enters leader mode. Each command in the row shows only its
 post-leader key before its label (`n New conversation`, `? All shortcuts`,
@@ -945,24 +945,24 @@ TUI`, `F10 Close session`) are not shown: their keys are followers now. The
 caption is shown while any leader command is shown and drops after all of
 them; by default shortcuts drop before the session indicators, by the
 priorities the template gives them
-([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14),
-[SVSB-AREQ15](Session-Viewer-Status-Bar.md#svsb-areq15)). The caption's forms,
+([SVSB-REQ14](Session-Viewer-Status-Bar.md#svsb-req14),
+[SVSB-REQ15](Session-Viewer-Status-Bar.md#svsb-req15)). The caption's forms,
 its place, the leader-mode row and the drop order are in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#leader-mode).
 
-#### LRK-AREQ6: The native ⇄ Agent Activity switch is a follower
+#### LRK-REQ6: The native ⇄ Agent Activity switch is a follower
 
 `keys:toggle-agent-activity-ui` (`F4`) is reached through the leader in the
 native view (leader `F4`); a bare `F4` is the agent's. The native view shows
 no switch affordance
-([SVSB-AREQ4](Session-Viewer-Status-Bar.md#svsb-areq4)); the command palette
+([SVSB-REQ4](Session-Viewer-Status-Bar.md#svsb-req4)); the command palette
 offers the switch, and the Agent Activity view's affordance flips back.
 Everything else in §6.0.2 holds.
 
-#### LRK-AREQ7: Inbox next/prev need no leader; Next is a status-bar button
+#### LRK-REQ7: Inbox next/prev need no leader; Next is a status-bar button
 
 `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`) are the one
-exception to LRK-AREQ1: while inbox navigation is available to the viewer
+exception to LRK-REQ1: while inbox navigation is available to the viewer
 (an inbox source is attached: the server's inbox order of
 [Inbox-Prioritization.md](Inbox-Prioritization.md)), they act without the
 leader, and the status bar's left group shows the bell with its count
@@ -970,7 +970,7 @@ leader, and the status bar's left group shows the bell with its count
 [Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line);
 a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
 (placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
-SVSB-AREQ14). While
+SVSB-REQ14). While
 no inbox source is attached the two widgets are absent and `Alt+]`/`Alt+[` are
 the agent's like any other key. They are listed in the palette while available.
 
@@ -983,9 +983,9 @@ So today every session behaves as one with no inbox source. The server's
 inbox exists (`GET /api/v1/inbox`, read by `ah inbox list`); planned is an
 inbox source adapter over it through the daemon, attached by the live
 recorder and the session viewers
-([Session-Viewer-Status-Bar.md → SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)).
+([Session-Viewer-Status-Bar.md → SVSB-REQ14](Session-Viewer-Status-Bar.md#svsb-req14)).
 
-#### LRK-AREQ8: The mouse follows the agent's mouse tracking
+#### LRK-REQ8: The mouse follows the agent's mouse tracking
 
 tmux (with `mouse on`) and most terminal emulators deliver mouse events to the
 program in a pane only while that program has enabled mouse tracking;
@@ -1026,7 +1026,7 @@ terminal**:
 A runtime switch (§6.0.2) changes no terminal mode, because the mirrored modes
 follow the agent, not the view.
 
-#### LRK-AREQ9: The `.ahr` replay viewer has the leader
+#### LRK-REQ9: The `.ahr` replay viewer has the leader
 
 Approved by the operator 2026-11-17: the `.ahr` replay viewer
 (`ah agent replay --viewer`, which the dashboard opens for a finished
@@ -1036,7 +1036,7 @@ in a replay (`c`, `$` and `v`); its status row shows the leader caption; its
 bare keys stay bare beside the leader.
 
 - **The leader.** `keys:ah-leader`, with the user's `[tui.keymap]` overrides,
-  in every spelling LRK-AREQ2 lists. The replay viewer reads its keys as
+  in every spelling LRK-REQ2 lists. The replay viewer reads its keys as
   crossterm events through the same vendored parser as the recorder, so the
   raw byte 0x1E, `Char('6')` or `Char('^')` with Control (with or without
   Shift), the CSI-u forms and the modifyOtherKeys forms all arrive as the
@@ -1062,16 +1062,16 @@ bare keys stay bare beside the leader.
     (`F4`, `F10`, `F6`), and the viewer's own bare keys (leader `q` does not
     quit).
 
-  The replay viewer has no command palette (LRK-AREQ4); its leader opens only
+  The replay viewer has no command palette (LRK-REQ4); its leader opens only
   the three popups.
 
 - **Focus.** While the instruction overlay, an incremental search or a
   status-row popup has the focus, it takes the leader like any other key.
-- **The status row.** The row names the leader with the caption of LRK-AREQ5,
+- **The status row.** The row names the leader with the caption of LRK-REQ5,
   in the same forms and place, and a click on it enters leader mode. While
   leader mode is active the row is the replay viewer's leader-mode row
   ([Session-Viewer-Status-Bar.md § Leader mode](Session-Viewer-Status-Bar.md#leader-mode)).
-- **The mouse.** LRK-AREQ8 does not apply: the replay viewer keeps the mouse
+- **The mouse.** LRK-REQ8 does not apply: the replay viewer keeps the mouse
   for itself, as before. Its wheel scrolls its view, and its row's segments
   open their popups on a click.
 
@@ -1087,10 +1087,10 @@ from Claude Code's input line; the reproduction and the cause are in
 The requirements below (CUR = cursor) hold for the live recorder and
 `ah session view`. The `.ahr` replay viewer and the headless recorder's
 overlay draw the session viewer without the switchable session: they place a
-shown cursor as CUR-AREQ2 to CUR-AREQ4 say, but neither move a hidden cursor
+shown cursor as CUR-REQ2 to CUR-REQ4 say, but neither move a hidden cursor
 to its cell nor mirror the shape.
 
-#### CUR-AREQ1: A cursor per nested terminal
+#### CUR-REQ1: A cursor per nested terminal
 
 The viewer keeps, for every nested terminal it shows (today the agent's
 terminal; each pane of a future in-house multiplexer the same way), the
@@ -1100,10 +1100,10 @@ grid, whether it is shown (DECTCEM, `CSI ? 25 h/l`) and its shape (DECSCUSR,
 DECSTR `CSI ! p`, restores the default shape). The building block is
 `ah_mux_ah::cursor` (`PaneCursor`, `PaneViewport`, `FrameCursor`).
 
-#### CUR-AREQ2: The focused terminal's cursor is the hardware cursor
+#### CUR-REQ2: The focused terminal's cursor is the hardware cursor
 
 When the nested terminal has the focus and no overlay of the viewer's own has
-it (CUR-AREQ3), every frame shows the hardware cursor at that terminal's
+it (CUR-REQ3), every frame shows the hardware cursor at that terminal's
 cursor cell, translated to the screen: offset by the region the terminal is
 drawn in and by the viewer's scroll position, and placed on the row that
 shows the cursor's grid row (the instructions box of §6.0.1 is drawn below
@@ -1119,10 +1119,10 @@ line is drawn in the column the program wrote it to, so the cursor stays
 next to the text it follows: a wide character (CJK, most emoji) covers its
 two columns and nothing is drawn for its second one.
 
-#### CUR-AREQ3: A focused overlay owns the cursor, and gives it back
+#### CUR-REQ3: A focused overlay owns the cursor, and gives it back
 
 While one of Agent Harbor's own overlays takes the keys, the cursor is that
-overlay's: the command palette (LRK-AREQ4) and the incremental search (drawn
+overlay's: the command palette (LRK-REQ4) and the incremental search (drawn
 over the status row) show it after the typed text, the instruction entry in
 its text area, and a live pane hosted beside the agent's terminal that has
 the focus (an editor, §6.0.3) shows its own program's cursor; overlays
@@ -1130,17 +1130,17 @@ without a text input (the recorded-changes modal, the `?` shortcut help, a
 popup menu) hide it. Agent Harbor's own inputs use the terminal's default
 shape (`CSI 0 SP q`, the user's configured cursor). When the overlay closes,
 the next frame shows the nested terminal's cursor again, with its visibility
-and shape. Leader mode (LRK-AREQ3) does not move the cursor. The Agent
+and shape. Leader mode (LRK-REQ3) does not move the cursor. The Agent
 Activity view (§6.0.2) has no text input in the live recorder and hides the
 cursor; switching back to the native view restores the agent's.
 
-#### CUR-AREQ4: A cursor scrolled off screen is hidden
+#### CUR-REQ4: A cursor scrolled off screen is hidden
 
 When the user scrolls Agent Harbor's scrollback (leader `PgUp`) so that the
 row holding the agent's cursor is not on screen, the hardware cursor is
 hidden; scrolling back to it shows it again.
 
-#### CUR-AREQ5: The cursor is part of the frame
+#### CUR-REQ5: The cursor is part of the frame
 
 The cursor's position, visibility and shape are written with the frame they
 belong to, after its cells, in one write to the terminal (the live recorder's
@@ -1228,7 +1228,7 @@ application-cursor mode), and a paste is written as one piece, wrapped in
   2026-10-30: "Esc goes to the agent, and ah never takes Esc while the
   agent's TUI is in the foreground; the dashboard needs its own key chord".)
 - **`keys:close-session-to-dashboard`** (default `F10`), reached as the
-  leader followed by it (LRK-AREQ1, §6.0.5), closes the recorder: it stops
+  leader followed by it (LRK-REQ1, §6.0.5), closes the recorder: it stops
   the agent and returns focus to the dashboard, what a double `Esc` did
   before. The leader-mode status row and the command palette name it
   ("F10 Close session"). `keys:focus-dashboard` (`F1`, also behind the leader)
@@ -1240,9 +1240,9 @@ application-cursor mode), and a paste is written as one piece, wrapped in
   (snapshot navigation), the instruction overlay key, `?` (the command
   palette), and the view-switcher, follower and Activity-UI toggles. Bare,
   each of them is the agent's. The mouse wheel reaches the agent when it
-  tracks the mouse and is the outer terminal's otherwise (LRK-AREQ8). Only
+  tracks the mouse and is the outer terminal's otherwise (LRK-REQ8). Only
   `keys:inbox-next`/`keys:inbox-prev` act without the leader, while inbox
-  navigation is available (LRK-AREQ7). Click-to-open's
+  navigation is available (LRK-REQ7). Click-to-open's
   keyboard activation (`keys:activate-current-item`, `Enter`) applies only in
   the post-record viewer; in the live recorder `Enter` is the agent's.
 
@@ -1630,11 +1630,11 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 
 > **Memory bound.** The scrollback cap is one of the bounds that keep a
 > recorder's memory from growing with the output it reads
-> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1,
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-REQ1,
 > operator 2026-11-23); the terminal parser also limits the payload it
 > keeps for one OSC sequence. Should a recorder still exceed its memory cap,
 > its memory guard stops it cleanly through the `SIGTERM` path, which stops
-> the agent and keeps the recording (PMB-AREQ2, PMB-AREQ3).
+> the agent and keeps the recording (PMB-REQ2, PMB-REQ3).
 
 `TerminalState` keeps a bounded scrollback above the screen (10,000 lines in
 the live recorder, `LIVE_SCROLLBACK_LINES`). Once it is full, every new line

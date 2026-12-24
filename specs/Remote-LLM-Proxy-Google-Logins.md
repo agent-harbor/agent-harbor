@@ -152,7 +152,7 @@ credentials reauth`). The rejection is remembered for that refresh token,
   session too, so a launch fails before agy starts. A login with no
   recorded OAuth client has the code of a rejection but its own message, and
   sends no grant (§ Where the OAuth client comes from, Q51).
-- **Scopes** (RLP-AREQ9). agy's cloud Remote Agents need the OAuth scope
+- **Scopes** (RLP-REQ9). agy's cloud Remote Agents need the OAuth scope
   `https://www.googleapis.com/auth/aicode`, which agy asks for at sign-in
   (1.5.18) and an older login was not granted. Google names the granted
   scopes in every refresh answer; the proxy keeps them with the access
@@ -170,11 +170,11 @@ credentials reauth`). The rejection is remembered for that refresh token,
   (`cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`,
   `businessaicode.googleapis.com`), to agy's cloud Remote Agents host
   `aicode.googleapis.com`
-  ([RLP-AREQ9](Remote-LLM-Proxy.md#rlp-areq9-agys-cloud-remote-agents-aicodegoogleapiscom-and-remote-control-rpcs-are-served-by-the-remote-proxy);
+  ([RLP-REQ9](Remote-LLM-Proxy.md#rlp-req9-agys-cloud-remote-agents-aicodegoogleapiscom-and-remote-control-rpcs-are-served-by-the-remote-proxy);
   `agy --remote-agent`'s HTTP/2 gRPC calls, the paths in
   [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)
   "Path allowlist"; like the Cloud Code hosts it is relayed for every
-  session, and it is an optional CA host: a CA generated before RLP-AREQ9
+  session, and it is an optional CA host: a CA generated before RLP-REQ9
   refuses it with `remote_proxy_ca_rotation_required` and keeps serving the
   rest until `serve-remote rotate-ca`), and to agy's **identity host**
   `www.googleapis.com` for its user-info lookup only: `GET

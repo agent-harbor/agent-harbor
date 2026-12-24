@@ -11,7 +11,7 @@ last_updated: 2026-12-09
 # Commands (user-defined slash commands)
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> [SAC-AREQ1](README.md#sac-areq1-user-defined-slash-commands-are-declared-once-and-work-in-every-agent-that-has-them).
+> [SAC-REQ1](README.md#sac-req1-user-defined-slash-commands-are-declared-once-and-work-in-every-agent-that-has-them).
 
 A **command** is a name the user types after `/` in an agent's prompt, with
 optional arguments, that enters a prompt template with the arguments
@@ -224,4 +224,4 @@ The test for an agent launches it through Agent Harbor with a configured
 command, types `/<native name> <args>` into its prompt (through the scenario
 harness or a recorded session), and asserts that the submitted user turn the
 agent sends to its model contains the expanded template. Asserting only that
-the native file was written does not satisfy SAC-AREQ1.
+the native file was written does not satisfy SAC-REQ1.

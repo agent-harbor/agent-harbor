@@ -286,7 +286,7 @@
    :END:
 
 *** Deliverables
-    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and a requirement's section.
 
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
@@ -351,7 +351,7 @@
    :END:
 
 *** Deliverables
-    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-REQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
     - [ ] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
 
 *** Verification

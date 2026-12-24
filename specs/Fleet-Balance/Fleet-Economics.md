@@ -6,7 +6,7 @@ last_updated: 2026-11-25
 # Fleet Economics
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
-> [FBAL-AREQ6](Fleet-Balance.md#fbal-areq6-agent-harbor-helps-decide-how-to-grow-or-shrink-the-fleet).
+> [FBAL-REQ6](Fleet-Balance.md#fbal-req6-agent-harbor-helps-decide-how-to-grow-or-shrink-the-fleet).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 
 ## Summary
@@ -33,7 +33,7 @@ document and recommends what to do, following the document's agentic and human
 procedures. Agent Harbor prepares decisions. People order, sign and cancel.
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "the operators can just obtain more subscriptions (unless they
 have set a hard budget/limit on that in their workspace policy I guess). If
 there are more subscriptions, we need more hardware to utilize them, then we
@@ -61,12 +61,12 @@ backlog could not keep busy (the next resource binds,
 
 ## Cost inputs
 
-| Resource         | Inputs                                                                                                                                                                                                                             | Source                                                                                                                                                                 |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Owned executor   | Purchase price and date, service life (default 36 months), residual value (default 0), average power draw, electricity tariff, fixed monthly upkeep (hosting, network share), optional operator hours per month at an hourly value | Entered by the operator per executor. Power draw can instead come from a meter                                                                                         |
-| Managed executor | Actual charges per executor                                                                                                                                                                                                        | The platform's usage ledger                                                                                                                                            |
-| Cloud executor   | Charges reported by the adapter, or the adapter's hourly rate × running hours                                                                                                                                                      | The cloud VM adapter ([Cloud-VM-Adapters.md](../Cloud-VM-Adapters.md))                                                                                                 |
-| Subscription     | Plan price per month (`plan_price_usd_month`) plus extra-usage charges                                                                                                                                                             | The account configuration ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)) |
+| Resource         | Inputs                                                                                                                                                                                                                             | Source                                                                                                                                                               |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Owned executor   | Purchase price and date, service life (default 36 months), residual value (default 0), average power draw, electricity tariff, fixed monthly upkeep (hosting, network share), optional operator hours per month at an hourly value | Entered by the operator per executor. Power draw can instead come from a meter                                                                                       |
+| Managed executor | Actual charges per executor                                                                                                                                                                                                        | The platform's usage ledger                                                                                                                                          |
+| Cloud executor   | Charges reported by the adapter, or the adapter's hourly rate × running hours                                                                                                                                                      | The cloud VM adapter ([Cloud-VM-Adapters.md](../Cloud-VM-Adapters.md))                                                                                               |
+| Subscription     | Plan price per month (`plan_price_usd_month`) plus extra-usage charges                                                                                                                                                             | The account configuration ([Account-Limits-Dashboard.md → AL-REQ12](../Account-Limits-Dashboard.md#al-req12-what-each-plan-is-worth-from-the-operators-own-traffic)) |
 
 - **Power.** A host that can read its own draw reports it with its heartbeat,
   from a CPU energy counter (RAPL on Linux, the SMC on Apple silicon) or from a
@@ -154,7 +154,7 @@ offered as a remedy ([Remedies.md](Remedies.md)).
   contract or lease are done by a person, unless the operator granted the
   session the payment capability and, for a contract or lease, the signing
   capability, within their limits
-  ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5));
+  ([Interactive-Login-Requests.md APR-REQ4, APR-REQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5));
   retiring a machine is never done by an agent.
 - **Without a document.** The review reports the measurements, recommends only
   free remedies, and asks the developer to write the document, citing the guide.
@@ -181,7 +181,7 @@ offered as a remedy ([Remedies.md](Remedies.md)).
   Others see utilization and session-hours. The popup, notifications and session
   views never show these amounts; their own money is the subscription-equivalent
   and saving figures of
-  [WUI-AREQ1](../WebUI-PRD.md#wui-areq1).
+  [WUI-REQ1](../WebUI-PRD.md#wui-req1).
 - **Prices paid.** Every amount on these surfaces comes from prices and charges
   the operator actually pays, never from token prices.
 

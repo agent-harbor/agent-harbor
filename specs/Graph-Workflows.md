@@ -52,13 +52,13 @@ Code anchors: [program driver](../ah-lib/loops/program/implement.ts),
 
 ### Loop modes and shipped graphs
 
-| Mode      | Control flow and visualization                                                                                                    |
-| --------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                             |
-| `smart`   | Shipped graph with explicit Manager decision/heartbeat nodes that **fork the canonical Manager session to decide** (`FM-AREQ25`). |
-| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                                |
-| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes.    |
-| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.             |
+| Mode      | Control flow and visualization                                                                                                   |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                            |
+| `smart`   | Shipped graph with explicit Manager decision/heartbeat nodes that **fork the canonical Manager session to decide** (`FM-REQ25`). |
+| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                               |
+| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes.   |
+| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.            |
 
 Represent existing rigid/smart phase order, default review strategy, consent,
 completion gates, and isolation behavior as versioned shipped graph templates.

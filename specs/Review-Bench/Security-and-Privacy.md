@@ -1,8 +1,8 @@
 # Review-Bench: Security and Privacy
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code-under-review-and-never-leaks),
-[RVB-AREQ14](Requirements.md#rvb-areq14-two-leaderboards-rank-models-by-the-quality-of-their-reviews-the-operators-own-and-a-global-one).
+Serves: [RVB-REQ9](Requirements.md#rvb-req9-measurement-never-changes-the-code-under-review-and-never-leaks),
+[RVB-REQ14](Requirements.md#rvb-req14-two-leaderboards-rank-models-by-the-quality-of-their-reviews-the-operators-own-and-a-global-one).
 
 - **Reviewer isolation is unchanged.** Reviewer sessions keep the launch
   envelope and credential isolation that `ah review` already applies. Each sees

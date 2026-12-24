@@ -1132,7 +1132,7 @@ not older than `DEFAULT_MAX_RECORD_AGE`) as veto-live's.
 
 ### A person's answer from the browser
 
-☐ Proposed (2026-12-03, [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4)). A parked safety
+☐ Proposed (2026-12-03, [AQA-REQ4](Agent-Question-Automation.md#aqa-req4)). A parked safety
 prompt reaches the browser whole (the reason as the danger, the command, the agent's `Yes` and
 `No`), and a person can give either answer there, as at the terminal. The gate above decides only
 when Agent Harbor answers by itself; a person's `Yes` is that person's decision and is delivered

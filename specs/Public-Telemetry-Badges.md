@@ -159,7 +159,7 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `lines_removed`: `u64` (`git diff-tree --numstat` deletions excluding binary files)
      - `doc_lines_delta`: `i64` (net line delta in documentation paths: `*.md`, `*.org`, `*.rst`, `docs/**`, `specs/**`; SSZ carries it as the two's-complement bits of a `u64`, since SSZ has no signed integer)
      - `timestamp`: Unix seconds at which the commit was observed (every `SessionEvent` carries one)
-   - `SessionGitCommitPatchId`, emitted right after the `SessionGitCommitAttributed` it refines, for a commit that has a patch of its own (not for a merge or an empty commit). It is a separate event, not a field of the commit event, because runners send events to the daemon as SSZ and the commit event keeps the layout earlier builds decode ([Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7); a build that predates it drops it and still counts the commit:
+   - `SessionGitCommitPatchId`, emitted right after the `SessionGitCommitAttributed` it refines, for a commit that has a patch of its own (not for a merge or an empty commit). It is a separate event, not a field of the commit event, because runners send events to the daemon as SSZ and the commit event keeps the layout earlier builds decode ([Live-Upgrades.md](Live-Upgrades.md) LU-REQ7); a build that predates it drops it and still counts the commit:
      - `session_id`, `repo_fingerprint`, `commit_sha`: those of the commit event it refines
      - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. The patch reaches `git patch-id` byte for byte, with no text conversion, so a patch of non-UTF-8 text has the id Git gives it; ids of non-UTF-8 patches recorded before 2026-11-14 were computed from a lossy UTF-8 conversion, so such a change recorded before that date and rebased or cherry-picked after it may count twice, once. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
      - `timestamp`: the commit event's
@@ -201,7 +201,7 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      operator decision 2026-11-19), and only then. It is a separate event, not a field of the
      request event, for the reason `SessionGitCommitPatchId` is: the request event shipped in a
      fleet pin and runners send events to the daemon as SSZ, so its layout is frozen
-     ([Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7). A build that predates it drops it, and its
+     ([Live-Upgrades.md](Live-Upgrades.md) LU-REQ7). A build that predates it drops it, and its
      request's merge is then decided by the default branch, as before:
      - `session_id`, `repo_fingerprint`, `forge_kind`, `pr_number`: those of the request event it
        follows

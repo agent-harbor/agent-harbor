@@ -68,7 +68,7 @@ LEGACY-M9 carries forward the outstanding scope. Retain M12b/c/g/h GUI and laten
 
 Original path `milestones/Cloud-Automation.status.md`. [Archived record](Cloud-Automation.md). [Org successor](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org).
 
-LEGACY-M10 carries forward the outstanding scope. The record's current-status banner reports M0/M1, chat adapters and Maildir shipped despite older pending headings. Retain unverified live adapter coverage, synchronization/monitoring and advanced provider behavior. CLD-M13/M14 govern the ACP integration that supersedes per-provider submission and polling for the providers in CLD-AREQ20.
+LEGACY-M10 carries forward the outstanding scope. The record's current-status banner reports M0/M1, chat adapters and Maildir shipped despite older pending headings. Retain unverified live adapter coverage, synchronization/monitoring and advanced provider behavior. CLD-M13/M14 govern the ACP integration that supersedes per-provider submission and polling for the providers in CLD-REQ20.
 
 ## Cloud-Providers/Claude-Code-Web
 
@@ -82,13 +82,13 @@ Original path `milestones/Cloud-Providers/Codex.status.md`. [Archived record](Cl
 
 [CODEX-M1](../../../milestones/2026-12-14-Codex-Cloud-Environments.milestones.org) owns environment creation and modification. The migration keeps the manager-authored ID and verification states.
 
-[LEGACY-M12: Codex provider workflows legacy follow-ups](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) carries forward provider-specific gaps under CLD-AREQ20. The [CLI mismatch issue](../../../issues/2026-12-10-jules-cloud-and-codex-web-specs-name-agent-spellings-and-commands-the-cli-does-not-have.org) gives the release and command evidence.
+[LEGACY-M12: Codex provider workflows legacy follow-ups](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) carries forward provider-specific gaps under CLD-REQ20. The [CLI mismatch issue](../../../issues/2026-12-10-jules-cloud-and-codex-web-specs-name-agent-spellings-and-commands-the-cli-does-not-have.org) gives the release and command evidence.
 
 - **C.0**. GitHub connection setup remains unresolved. Retain the connection check, repository access selection and human authorization handoff.
 - **C.1**. Environment creation is covered by CODEX-M1. Selection and readiness of an existing environment still need verification beyond the CODEX-M1 create/edit cases.
-- **C.2**. The old cloud CLI and button-to-task-id interface are superseded by CLD-AREQ20 and the release gate. Retain Codex-specific submission and provider error handling behind the ACP session surface.
-- **C.3**. The separate follow-cloud-task path is superseded by CLD-AREQ20. Codex-specific event streaming and error/completion detection remain open; CLD-M14 does not claim delivery for every provider.
-- **C.4**. Diff and changed-file extraction, PR creation and resulting URL remain unresolved. Outward changes follow the existing approval policy in APR-AREQ1.
+- **C.2**. The old cloud CLI and button-to-task-id interface are superseded by CLD-REQ20 and the release gate. Retain Codex-specific submission and provider error handling behind the ACP session surface.
+- **C.3**. The separate follow-cloud-task path is superseded by CLD-REQ20. Codex-specific event streaming and error/completion detection remain open; CLD-M14 does not claim delivery for every provider.
+- **C.4**. Diff and changed-file extraction, PR creation and resulting URL remain unresolved. Outward changes follow the existing approval policy in APR-REQ1.
 - **C.5**. The embedded login path is superseded by the interactive login request and verified carry flow. Codex-specific login detection, expiry and MFA handoff remain unverified.
 - **Mock page**. Coverage remains open for Codex environment selection, task submission, streamed logs, result review and auth expiry. Historical mock commands are evidence of the original proposed verification.
 

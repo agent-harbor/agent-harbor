@@ -16,7 +16,7 @@ last_updated: 2026-10-26
 
 ## Store identity and classification
 
-Serves: DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ8, DBISO-AREQ13, DBISO-AREQ17.
+Serves: DBISO-REQ5, DBISO-REQ6, DBISO-REQ8, DBISO-REQ13, DBISO-REQ17.
 
 Each store created by a build that implements this spec carries a one-row
 table, `ah_store_identity`, written in the same transaction as its genesis
@@ -80,7 +80,7 @@ messages, the daemon's state report and `ah health` all print from.
 within a lineage are backward compatible: every promotion checks them against
 the statement allow-list and runs the rollback test against the newest
 releases ([Database-Promotion-Gates.md](Database-Promotion-Gates.md#rules)).
-For the dev channel it carries no guarantee (DBISO-AREQ13); refusing it would
+For the dev channel it carries no guarantee (DBISO-REQ13); refusing it would
 turn every rebuild of an older branch into an outage.
 
 A dev build does not reset an unstamped `retired` store that an override led
@@ -93,7 +93,7 @@ that run with the same message, and the reset is tried again on the next open.
 
 ## Unavailable stores
 
-Serves: DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ7.
+Serves: DBISO-REQ5, DBISO-REQ6, DBISO-REQ7.
 
 A store is **unavailable** to a process when its class is `unrecognized` or
 `unreadable`, when it is `retired` and the reset cannot run now, or when the

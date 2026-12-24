@@ -2189,7 +2189,7 @@
 
 *** Verification
     - test_name: shows cost, spending rate and context in the status row order, in the real figure (was test_model_performance_tps_calculation)
-      description: Superseded 2026-11-24: the ContextWindowIndicator's model-performance figures were replaced by the instructions card's spend-rate and context chips (TDP-AREQ24), tested here.
+      description: Superseded 2026-11-24: the ContextWindowIndicator's model-performance figures were replaced by the instructions card's spend-rate and context chips (TDP-REQ24), tested here.
       status: passing
       file: webui/app/src/viewmodel/__tests__/status-chips-vm.test.ts
 

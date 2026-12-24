@@ -5,12 +5,12 @@
 > record and the refresh are in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md).
 >
 > ☐ **Approved amendment** (2026-10-26, not yet implemented):
-> [Vault-Account-Registry.md](Vault-Account-Registry.md) (VAR-AREQ1, decisions
+> [Vault-Account-Registry.md](Vault-Account-Registry.md) (VAR-REQ1, decisions
 > Q67-Q79) turns the holder tombstone into a held entry that every device
 > lists, lets any device hold a login, moves the entry with the handover under
 > journals, lets any device retire or remove a held login, and defines adoption
 > on the custodian (implemented as Q80). ☐ Its revision, approved 2026-10-27,
-> [Vault-Account-Credentials.md](Vault-Account-Credentials.md) (VAR-AREQ2,
+> [Vault-Account-Credentials.md](Vault-Account-Credentials.md) (VAR-REQ2,
 > Q81-Q92) makes custody a property of each **credential** minted in an
 > account: one account can have a credential on the custodian and others on
 > workstations, each with its own holder and token family. This document
@@ -322,7 +322,7 @@ remains valid: it is a proxy store of its own device like any other.
 
 ### The store's passphrase
 
-Serves: CRED-AREQ13
+Serves: CRED-REQ13
 ([Credential-Automation.md § Stores run by a service account](Credential-Automation.md#stores-run-by-a-service-account)).
 
 The proxy's store belongs to the proxy's system user, not to the operator, and
@@ -350,7 +350,7 @@ vault device of the fleet:
   agent CLIs a `mint` runs (`claude`) on `PATH`.
 - **Not the operator's default file.** `ah` never reads
   `~/.local/share/agent-harbor/vault-passphrase` for this store, because
-  `AH_HOME` names it (CRED-AREQ13).
+  `AH_HOME` names it (CRED-REQ13).
 
 A file whose passphrase does not open the store is the ordinary unlock error:
 the vault stays locked and the command says why (`mint`, `add` and `import`

@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Codex keyframe letterbox letterboxes scrollback xterm ux-home Wireshark desktopsessionviewer lightbox llmrequestdetailmodal llmtraffic neighbours rawllmview taskdetails -->
+<!-- cspell:words requirement requirements Codex keyframe letterbox letterboxes scrollback xterm ux-home Wireshark desktopsessionviewer lightbox llmrequestdetailmodal llmtraffic neighbours rawllmview taskdetails -->
 
 # The centre views: TUI and LLM (and the desktop session viewer) — design brief
 
@@ -21,25 +21,25 @@ review group and the page-stories smoke test).
 **Implements:**
 
 - TUI:
-  [TDP-AREQ4](../../WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal)
+  [TDP-REQ4](../../WebUI-Task-Details-Page.md#tdp-req4-no-instructions-card-under-the-terminal)
   (only the card's bottom row; focus to the terminal),
-  [TDP-AREQ10](../../WebUI-Task-Details-Page.md#tdp-areq10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it),
-  [TDP-AREQ11](../../WebUI-Task-Details-Page.md#tdp-areq11-switching-gui-and-tui-is-a-visibility-swap),
-  [TDP-AREQ15](../../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown),
-  [TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone),
+  [TDP-REQ10](../../WebUI-Task-Details-Page.md#tdp-req10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it),
+  [TDP-REQ11](../../WebUI-Task-Details-Page.md#tdp-req11-switching-gui-and-tui-is-a-visibility-swap),
+  [TDP-REQ15](../../WebUI-Task-Details-Page.md#tdp-req15-no-infinite-animation-runs-while-the-terminal-is-shown),
+  [TDP-REQ16](../../WebUI-Task-Details-Page.md#tdp-req16-switching-the-center-view-leaves-the-sidebars-alone),
   [WebUI-Terminal-Size.md](../../WebUI-Terminal-Size.md)
-  ([TSIZE-AREQ1](../../WebUI-Terminal-Size.md#tsize-areq1-a-viewers-grid-comes-from-its-window-at-a-fixed-font-statusproposed)
+  ([TSIZE-REQ1](../../WebUI-Terminal-Size.md#tsize-req1-a-viewers-grid-comes-from-its-window-at-a-fixed-font-statusproposed)
   fixed 13 px font, letterbox or scroll;
-  [TSIZE-AREQ8](../../WebUI-Terminal-Size.md#tsize-areq8-keystroke-to-echo-within-15-ms-statusproposed)
+  [TSIZE-REQ8](../../WebUI-Terminal-Size.md#tsize-req8-keystroke-to-echo-within-15-ms-statusproposed)
   echo within 15 ms, no blinking cursor),
-  [WebUI-Terminal-Links.md](../../WebUI-Terminal-Links.md) (TLINK-AREQ1..9:
+  [WebUI-Terminal-Links.md](../../WebUI-Terminal-Links.md) (TLINK-REQ1..9:
   links as an overlay, hover tooltip, the Links… list, read-only viewers),
   the seek preview of
-  [TDP-AREQ7](../../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)
+  [TDP-REQ7](../../WebUI-Task-Details-Page.md#tdp-req7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)
   (the terminal at a moment, "Back to live").
 - LLM:
   [LLM-Traffic-Visualizer.md → WebUI redesign: the LLM view](../../LLM-Traffic-Visualizer.md#webui-redesign-the-llm-view-2026-11-19)
-  (LTV-AREQ1..9), [WebUI-PRD.md → LLM Request Viewer](../../WebUI-PRD.md#llm-request-viewer),
+  (LTV-REQ1..9), [WebUI-PRD.md → LLM Request Viewer](../../WebUI-PRD.md#llm-request-viewer),
   [LLM-Traffic-Sources.md](../../LLM-Traffic-Sources.md) (no traffic, why).
 - Desktop session viewer: retired (2026-11-24). The story-only component and
   its `computer-use-vm.ts` were removed; the [Computer-Use](../../Computer-Use/)
@@ -64,7 +64,7 @@ as unspecified (2026-11-24); see 2.3.
 at 900, 492 at 1280, 652 at 1600, 812 at 1920; the terminal pane fills it
 above the 43 px bottom row (a 492 × ~870 px pane at 1280 holds about 60 ×
 50 cells at 13 px). In LLM at 1280 the list is on top and the detail
-below (LTV-AREQ1 narrow layout); list rows are 24 px; the column headers
+below (LTV-REQ1 narrow layout); list rows are 24 px; the column headers
 and most labels are 10–11 px; the filter box is 32 px.
 
 ## 1. Purpose and top workflows
@@ -96,23 +96,23 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
 ### 2.1 TUI view
 
 - **VIEW-1** The terminal pane takes exactly the centre column's box above
-  the bottom row (TDP-AREQ10): its right and bottom edges never pass the
+  the bottom row (TDP-REQ10): its right and bottom edges never pass the
   column; the xterm screen's scroll width equals its client width when the
   grid fits.
-- **VIEW-2** Fixed font: 13 px JetBrains Mono (TSIZE-AREQ1), never scaled
+- **VIEW-2** Fixed font: 13 px JetBrains Mono (TSIZE-REQ1), never scaled
   with the window or the column; the line height is the terminal's
   (1.0–1.2), crisp at 1× and 2× device pixel ratio (no blurred glyphs from
   fractional offsets).
 - **VIEW-3** When the session's grid is smaller than the pane, the grid is
   drawn at the top-left and the rest of the pane is empty in the terminal's
-  background colour (letterbox, TSIZE-AREQ1), with no visible seam between
+  background colour (letterbox, TSIZE-REQ1), with no visible seam between
   the grid and the empty area. When the grid is larger than the pane, the
   pane scrolls in both directions with the shared quiet scrollbars, and a
   small muted note in a corner states "Session is 120 × 40; this view
   shows 61 × 38" (or similar) on hover or for 3 s after a resize.
 - **VIEW-4** The terminal background and the page background are one
   decision per theme: either the terminal uses the page background (the
-  one-background direction, TDP-AREQ23) or it is a deliberate, slightly
+  one-background direction, TDP-REQ23) or it is a deliberate, slightly
   recessed `--surface-inset` panel with the same token in both views of the
   shell. Today it is a hard-coded `#0b0f14` that differs from the page's
   `#05070d` by a visible step in dark and is a black slab in light
@@ -123,9 +123,9 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
   colour ≥ 4.5:1 on the terminal background except the "black/bright black"
   pair, which is ≥ 3:1; selection is visible (≥ 3:1 against the
   background) and does not hide the text.
-- **VIEW-6** Cursor: a steady block or bar (no blink, TSIZE-AREQ8), visible
+- **VIEW-6** Cursor: a steady block or bar (no blink, TSIZE-REQ8), visible
   ≥ 3:1; hidden when the terminal is read-only.
-- **VIEW-7** Focus: switching to TUI focuses the terminal (TDP-AREQ4); a
+- **VIEW-7** Focus: switching to TUI focuses the terminal (TDP-REQ4); a
   focused terminal shows a subtle focus cue at the pane's edge (a 1–2 px
   inset line ≥ 3:1) so the operator knows keys go to the agent; an
   unfocused one shows none.
@@ -136,17 +136,17 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
   where it applies, the action (Stop watching only, Branch). It uses the
   warning or neutral tokens (today `bg-amber-950/40 text-amber-200`), and
   it pushes the grid down rather than covering it.
-- **VIEW-9 Links** (TLINK-AREQ3..7): a resolved link is underlined while
+- **VIEW-9 Links** (TLINK-REQ3..7): a resolved link is underlined while
   hovered with a pointer cursor; its tooltip (on the shared popup surface,
   12 px, ≤ 320 px wide) names the action ("Open `src/lib.rs:12` in the
   sidebar"); a path with several candidates opens a small menu at the
   pointer on the shared popup surface. Text that is not a link changes
   nothing on hover.
-- **VIEW-10 Links… list** (TLINK-AREQ5): the Tab-reachable **Links…**
+- **VIEW-10 Links… list** (TLINK-REQ5): the Tab-reachable **Links…**
   control appears only while focused, in a corner, never over the grid
   otherwise; Ctrl+Shift+L opens the list on the shared popup surface,
   arrows and Enter work, Escape returns focus to the terminal.
-- **VIEW-11 Seek preview** (TDP-AREQ7): the terminal at a moment is shown
+- **VIEW-11 Seek preview** (TDP-REQ7): the terminal at a moment is shown
   read-only over the live one with a pill naming the moment ("At 03:36:01")
   and **Back to live** as a button (≥ 28 px); the pill does not cover the
   grid's first row (it sits in the pane's top margin or the read-only
@@ -157,29 +157,29 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
   Ended with no recording: a centred message saying so and offering GUI and
   LLM.
 - **VIEW-13** No infinite animation on the page while the TUI is shown
-  (TDP-AREQ15); the local-echo toggle and any terminal chrome are static.
+  (TDP-REQ15); the local-echo toggle and any terminal chrome are static.
 - **VIEW-14** Under the terminal the card is only its bottom row, with
   Watch only in the composer slot (CARD-25); nothing else of the page
   overlaps the pane.
 
 ### 2.2 LLM view
 
-- **VIEW-20 Layout by container width** (LTV-AREQ1): under ~900 px of
+- **VIEW-20 Layout by container width** (LTV-REQ1): under ~900 px of
   column (every size with both sidebars open) the list is on top and the
   detail below, with a visible, draggable splitter (≥ 6 px hit area, a
   ≥ 3:1 grip on hover); wide, side by side with a vertical splitter. `z`
   maximizes the detail with a `◀ #7 of 23 ▶` strip.
-- **VIEW-21 Toolbar** (LTV-AREQ3): one filter box in the sidebars' filter
+- **VIEW-21 Toolbar** (LTV-REQ3): one filter box in the sidebars' filter
   language, visually identical to the left and right sidebars' filter boxes
   (height, radius, placeholder style, `?` help), two quick chips `!error`
   and `kind:other` in the shared chip style with a visible on state, and an
   overflow `⋮` menu (Export HAR/JSONL, Columns) on the shared popup
-  surface. No native selects or checkboxes (LTV-AREQ9). The chip bar and
+  surface. No native selects or checkboxes (LTV-REQ9). The chip bar and
   the filter row take the centre column's 12 px gutter, so the filter box's
   left edge is the composer's view switch's (no 4 px drift); the filter row
   has no rule under it (the table's header row follows, and a rule 8 px
   under the box doubled its edge).
-- **VIEW-22 List** (LTV-AREQ2): one line per exchange, 24 px rows; the lane
+- **VIEW-22 List** (LTV-REQ2): one line per exchange, 24 px rows; the lane
   gutter (rails ≥ 3:1, a dot per exchange, fork/join connectors with the
   thread's colour), `#`, relative time, thread chip (only when it changes
   or is not `main`), model (friendly name, with the model mark of FEED-11
@@ -196,7 +196,7 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
   miss, retried) as small labelled chips with tooltips.
 - **VIEW-24 Footer**: sticky totals of the visible rows (`20 of 20 · 2.0k
 prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
-- **VIEW-25 Detail header** (LTV-AREQ4): `◀ #20 ▶`, the thread, then one
+- **VIEW-25 Detail header** (LTV-REQ4): `◀ #20 ▶`, the thread, then one
   line of model · status · duration (first byte) · prompt (cached share, Δ)
   · output · cost, and the buttons **GUI**, **TUI**, **Copy ▾** and maximize
   as buttons (not bare text), ≥ 24 px, in the shared icon/text-button style.
@@ -230,11 +230,11 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 - **VIEW-31 Diff tab**: a structural diff over messages with the diff
   tokens of the right sidebar's diff viewer (added/removed tints, word
   highlights).
-- **VIEW-32 Large bodies** (LTV-AREQ5,
+- **VIEW-32 Large bodies** (LTV-REQ5,
   `components-llmtraffic-rawllmview--large-body-500-kb`): the view stays
   responsive; a clamped string ends with "… +N KB (show all)"; past 5 MB a
   "Download / Open raw" panel replaces the viewer.
-- **VIEW-33 States** (LTV-AREQ8): first load as skeleton rows in the list
+- **VIEW-33 States** (LTV-REQ8): first load as skeleton rows in the list
   grammar; a loading detail keeps the previous one dimmed under a thin
   progress line; nothing captured (`--nothing-captured`) explains why and
   shows the config line as a copyable chip; an empty filter result names
@@ -254,9 +254,9 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 ## 3. Layout and density
 
 - **VIEW-45** The three centre views share the column box exactly: their
-  top edges sit under the question rows (TDP-AREQ22) and their bottom edges
+  top edges sit under the question rows (TDP-REQ22) and their bottom edges
   on the bottom row's top border; switching views moves nothing else
-  (TDP-AREQ16, CARD-9).
+  (TDP-REQ16, CARD-9).
 - **VIEW-46** LLM at 1280 (492 px) shows at least 12 list rows and a
   detail of at least 300 px height by default; the splitter position
   persists per user.
@@ -291,10 +291,10 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 
 ## 6. Interaction states
 
-- **VIEW-54** LLM keyboard (LTV-AREQ6): `j`/`k`, `J`/`K`, `n`/`N`,
+- **VIEW-54** LLM keyboard (LTV-REQ6): `j`/`k`, `J`/`K`, `n`/`N`,
   Enter/Esc, `1`–`6`, `/`, `e`/`a`/`t`, `f`, `g`/`T`, `c`, `z`, listed in
   All shortcuts and as contextual hints in the status bar while the view
-  is shown (TDP-AREQ21); a focused list row is visibly focused (the focus
+  is shown (TDP-REQ21); a focused list row is visibly focused (the focus
   ring, 3 px `--focus-ring-width`, 6 px in large-screen mode), distinct
   from selected.
 - **VIEW-55** Terminal keys go to the agent except the page's reserved

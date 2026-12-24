@@ -391,7 +391,7 @@ _(feasibility to confirm in M3; depends on the cipher's on-disk format)_.
 Refresh carry-forward, re-projection on an account switch and the single
 holder of a rotating login follow
 [Credentials-Management.md § AH-Managed Agent Homes and Subscription Token Refresh](../Credentials-Management.md#ah-managed-agent-homes-and-subscription-token-refresh)
-and [CRED-AREQ6](../Credential-Automation.md#cred-areq6-multi-executor-lineage-and-device-binding-safety),
+and [CRED-REQ6](../Credential-Automation.md#cred-req6-multi-executor-lineage-and-device-binding-safety),
 as for every agent.
 
 ### Credential switching

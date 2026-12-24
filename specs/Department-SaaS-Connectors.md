@@ -1188,7 +1188,7 @@ thread of a Google Docs document.
 - **Time of check.** The walk runs at execution, immediately before the
   write, so a document moved after the proposal was filed or approved is
   refused: its chain no longer equals the approved arguments, and the server
-  re-selects on those same arguments (APR-AREQ10). Drive offers no
+  re-selects on those same arguments (APR-REQ10). Drive offers no
   precondition on a file's parents for `replies.create`, so a move between
   the last read and the write is not detected. The window is the
   milliseconds between two requests, and no tool of the connector moves a
@@ -3566,7 +3566,7 @@ task operations). _(Amended in M3: decision A.)_
 > whole, with the four rulings of that day folded in. Most of it is not
 > built yet: this note records what slices 1 to 5 built and what remains.
 > Revised 2026-11-24 against
-> [Interactive-Login-Requests.md APR-AREQ7 to APR-AREQ11](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)
+> [Interactive-Login-Requests.md APR-REQ7 to APR-REQ11](Interactive-Login-Requests.md#apr-req7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)
 > (approved 2026-11-24 by operator, relayed by fm-mgr), which replace the
 > 2026-11-16 text written for decisions P and O. The operator's directive of
 > 2026-11-23 governs both: "We need to model everything as granular
@@ -3575,7 +3575,7 @@ task operations). _(Amended in M3: decision A.)_
 > approval, to everything running fully unattended. This applies to any SaaS
 > connector, not just QuickBooks."
 >
-> APR-AREQ7 to APR-AREQ11 own the generic layer: effects, contexts, keys,
+> APR-REQ7 to APR-REQ11 own the generic layer: effects, contexts, keys,
 > precedence, presets, the organization cap, limits, settlement, the cancel
 > window, who changes the policy, its audit trail, the policy routes and the
 > Settings page. This section restates none of it. It defines what those
@@ -3650,7 +3650,7 @@ task operations). _(Amended in M3: decision A.)_
 >
 > - **Before a person's approval takes effect.** When the effect is now
 >   `denied`, the approval does not take effect. The proposal is rejected
->   with the note "denied by policy, revision N" (APR-AREQ10), recorded with
+>   with the note "denied by policy, revision N" (APR-REQ10), recorded with
 >   no person and the subject `policy:<policy id>@<revision>`, or
 >   `policy:default@<revision>` when the workspace has no policy record.
 >   That `default` spelling is the implementer's choice and awaits
@@ -3664,7 +3664,7 @@ task operations). _(Amended in M3: decision A.)_
 >   reach the policy, so the check is in the server. When the effect is now
 >   `denied`, nothing is sent and the decider gets `403`
 >   `capability-denied`. A call no earlier attempt may have sent is a step
->   not yet run (APR-AREQ10), so the approved proposal is rejected with the
+>   not yet run (APR-REQ10), so the approved proposal is rejected with the
 >   same note and subject as above, its execution `not_started`, and a later
 >   loosening does not run it. A call an earlier attempt may have sent is
 >   not a step not yet run. That is any earlier claim in the proposal's
@@ -3694,7 +3694,7 @@ task operations). _(Amended in M3: decision A.)_
 > `connector_approved_call_rejected_by_policy`, and the would-be approver
 > and credential on `connector_proposal_rejected_by_policy` for a pending
 > proposal). Not built:
-> the policy's decision record of APR-AREQ9 (`decision.kind = policy` and
+> the policy's decision record of APR-REQ9 (`decision.kind = policy` and
 > `decision.policy`, which a rejection by the policy records only through its
 > subject and note), holding a read (`POST /api/v1/proposals` still answers `422` for a
 > read-tier tool), policy settlement of `write_gated` calls
@@ -3747,7 +3747,7 @@ task operations). _(Amended in M3: decision A.)_
 > marked approved there:
 >
 > - [Organizational Context → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles);
-> - the 2026-11-16 paragraph of [APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved);
+> - the 2026-11-16 paragraph of [APR-REQ4](Interactive-Login-Requests.md#apr-req4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved);
 > - [Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants);
 > - [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls);
 > - [CLI: Proposals](CLI/proposals.md).
@@ -3774,13 +3774,13 @@ what the directive makes the admin's choice, for reads as much as for writes.
 
 | Concept                      | What it is for connectors                                                                                                                | Defined in                                                                         |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-AREQ7 (the term); this section (the connector operations)                      |
-| **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-AREQ7 (the registry); this section (the connector entries)                     |
+| **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-REQ7 (the term); this section (the connector operations)                       |
+| **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-REQ7 (the registry); this section (the connector entries)                      |
 | **Capability set**           | A top-level or connector capability, whose members are derived from the connectors installed (§ Capability sets)                         | this section                                                                       |
-| **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-AREQ7 (the attribute); this section (the values)                               |
-| **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-AREQ7 to APR-AREQ9                                                             |
+| **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-REQ7 (the attribute); this section (the values)                                |
+| **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-REQ7 to APR-REQ9                                                               |
 | **Grant bundle**             | A named set of capabilities a role grants in one line. The three request categories are the built-in bundles; an organization adds more  | [Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles) |
-| **Session capability grant** | What one session may do without a person beyond its workspace's effect, with limits, an expiry and a cancel window                       | APR-AREQ4, APR-AREQ9 item 4                                                        |
+| **Session capability grant** | What one session may do without a person beyond its workspace's effect, with limits, an expiry and a cancel window                       | APR-REQ4, APR-REQ9 item 4                                                          |
 | **Proposal**                 | A held connector call, settled by a person, a grant or the policy, and run once by the server                                            | [Approval Proposals](#approval-proposals), unchanged as the record of what runs    |
 
 Two other things in the specs are called capabilities, and neither changes. The
@@ -3792,8 +3792,8 @@ field of an execution profile**
 integration-bridge operations a run may use. Neither grants a connector
 capability.
 
-**Relation to approval requests.** An approval request (APR-AREQ1 to
-APR-AREQ3) parks the session until a person decides a step that the agent or
+**Relation to approval requests.** An approval request (APR-REQ1 to
+APR-REQ3) parks the session until a person decides a step that the agent or
 the person then performs. A proposal does not park the session, and the server
 performs the call. They stay two stores, because they record different
 executions. They share one registry, one policy, one check of who holds a
@@ -3804,7 +3804,7 @@ a shared authority model.
 
 ### The tier attribute
 
-APR-AREQ7 lets an operation carry a **tier**, and leaves the values to this
+APR-REQ7 lets an operation carry a **tier**, and leaves the values to this
 document. They are the two tool tiers that can run:
 
 | Tier          | The operations                                                                             | Where the call runs, and with which credential                                                                                                           |
@@ -3814,10 +3814,10 @@ document. They are the two tool tiers that can run:
 
 - **A poll** takes the tier of the tool it names. The QuickBooks poll is
   `write_gated`, and a Mercury/Brex poll is `read_only`.
-- **A webhook dispatch** is `read_only` (APR-AREQ8), because the dispatch
+- **A webhook dispatch** is `read_only` (APR-REQ8), because the dispatch
   sends nothing to the provider.
 - **A forbidden or unclassified tool** has no tier and no capability. It is
-  refused before any policy is consulted (APR-AREQ9 item 1). No admin setting
+  refused before any policy is consulted (APR-REQ9 item 1). No admin setting
   overrides it, because no handler implements it, so an `unattended` effect
   would only turn a clear refusal into an `execution_failed`. Making such a
   tool configurable is a connector change (a write function, an executor
@@ -3829,7 +3829,7 @@ execution" ([Read-Only Default](#read-only-default-vs-write-gated-tool-policies)
 item 2) stays a hard rule: a write-gated call never runs in the session,
 whatever its effect.
 
-**The invariant the presets rely on** (APR-AREQ8). Every `read_only` operation
+**The invariant the presets rely on** (APR-REQ8). Every `read_only` operation
 has a capability of class `read` or `local`, and every trigger operation has a
 capability of class `read`. `ah-extensions` refuses a manifest that breaks it
 (§ The manifest rule), and a registry test checks it over every built-in
@@ -3838,13 +3838,13 @@ webhook dispatches, polls of read-tier tools) is inside `unattended-reads`'.
 
 ### The connector entries of the registry
 
-Agent Harbor's registry (APR-AREQ7) gains the entries below. Each keeps the
+Agent Harbor's registry (APR-REQ7) gains the entries below. Each keeps the
 naming rule of 2026-11-16: two to four dot-separated segments of lowercase
 ASCII letters, digits and `_`, never equal to a request category, with no
 segment `approve`. The first segment is the **family**. The default cancel
-window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
+window is APR-REQ9's: `0` seconds for `read` and `local`, `600` otherwise.
 
-**Limit fields** (APR-AREQ9 item 5). Each connector entry lists which fields of
+**Limit fields** (APR-REQ9 item 5). Each connector entry lists which fields of
 `CapabilityLimits` can apply to it:
 
 - **The amount fields** (`maxPerStepMinor`, `periodCap`, `currency`) apply to a
@@ -3852,7 +3852,7 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
   field is a JSON number in USD ([Approval Proposals](#approval-proposals)),
   so the server gives the policy the step's amount as `currency = "USD"`, in
   cents. An entry whose limits are in another currency does not cover the step,
-  which then goes to a person (APR-AREQ9: not converted). _(A rule may instead
+  which then goes to a person (APR-REQ9: not converted). _(A rule may instead
   state its amount in a vendor's minor units and currency; see
   [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies),
   approved 2026-12-01 by ZK (drop-in package).)_
@@ -3860,7 +3860,7 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
   capability, because no rule identifies a counterparty, a site or a template
   the server could check.
 - **A capability of class `read` or `local`** takes no limit fields
-  (APR-AREQ9).
+  (APR-REQ9).
 
 A policy entry that names a field its capability cannot take is refused (`400`)
 by the generic layer.
@@ -3868,7 +3868,7 @@ by the generic layer.
 **Entries no installed connector runs.** Every top-level capability
 (§ Capability sets), each write capability and each family capability, is
 registered whichever connectors are installed, because the registry is
-closed and Agent Harbor's (APR-AREQ7), so such a policy key means the same
+closed and Agent Harbor's (APR-REQ7), so such a policy key means the same
 before and after a connector is installed. The connector and tool
 capabilities beneath a top-level capability exist only while their connector
 is installed (§ Capability sets). An entry's tiers are the tiers the installed
@@ -3942,7 +3942,7 @@ are one connector capability, `cms.read.cms_social_publisher`, and the two
 `cms.read.cms_social_publisher` spans both by itself (Webflow's read is
 `read_only`, WordPress.com's is `write_gated`), and so does
 `contracts.read.docusign_pandadoc_legal` (the PandaDoc reads are
-`read_only`, DocuSign's is `write_gated`) (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.) This is the case APR-AREQ7
+`read_only`, DocuSign's is `write_gated`) (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.) This is the case APR-REQ7
 names for the tier attribute: under `standard`, the Xero, Webflow and
 PandaDoc reads run alone and the QuickBooks, WordPress.com and DocuSign
 reads are held.
@@ -3986,7 +3986,7 @@ capabilities are derived as for a read (§ Capability sets), so
 | `contracts.send`            | `legal.approve`       | `binding` |                | none         | `pandadoc.documents.send`, `docusign.envelopes.send` (decision O)                                                                                |
 | `knowledge.write`           | `publication.approve` | `record`  |                | none         | `notion.pages.update`, `notion.databases.create_row` (decision O)                                                                                |
 
-"amount" means the amount fields above. APR-AREQ9 makes a `spend` capability
+"amount" means the amount fields above. APR-REQ9 makes a `spend` capability
 `unattended` only with a per-step cap and a period cap, so every `spend`
 capability needs an amount (operator, 2026-11-27 (relayed by fm-mgr), open
 question 9, option (a)):
@@ -4017,7 +4017,7 @@ tell. `record` would make an edit `unattended` from `unattended-internal`
 on, looser than a suggestion on the same document. `docs.edit` refines
 nothing. Refining `docs.suggest` would not make an edit at least as strict
 as a suggestion: refinement compares the same operation under the
-capability refined (APR-AREQ7), and `docs.suggest` has no member for
+capability refined (APR-REQ7), and `docs.suggest` has no member for
 `gdocs.documents.edit`. The family is `docs`, so `family:docs` covers
 `docs.read`, `docs.suggest` and `docs.edit`, each at every level. The
 tool capabilities are
@@ -4097,7 +4097,7 @@ capabilities".
 - The **tool segment** is the tool's name with each `.` replaced by `_`.
 
 A **capability set** is a top-level or connector capability. The step
-capabilities of APR-AREQ4 have no levels.
+capabilities of APR-REQ4 have no levels.
 
 The naming rule of the registry (2026-11-16, this section's own rule) gives a
 top-level capability two to four segments of lowercase ASCII letters, digits
@@ -4110,7 +4110,7 @@ its top-level capability, so at most six. The tool capabilities of
 names equal (§ The manifest rule), so two connectors, or two tools of one
 connector, never share a capability. A connector named `legal` with a rule
 of `docs.suggest` would derive `docs.suggest.legal`, a registered name, and
-is refused. The first segment of every level is the family of APR-AREQ7, so
+is refused. The first segment of every level is the family of APR-REQ7, so
 `family:ledger` matches all three.
 
 A top-level capability is the **set** of its connector capabilities, and a
@@ -4149,7 +4149,7 @@ capability's tool capability for the rule's tool. A proposal's `capability`
 is that tool capability, and its bundle is its top-level capability's. The
 server resolves the operation `(capability, tier)` with that capability,
 finding its entry as below. The gateway's copy of the effective policy
-(APR-AREQ11) is keyed by tool capability and tier.
+(APR-REQ11) is keyed by tool capability and tier.
 
 **How the sets are derived.** The server derives every connector and tool
 capability, and the members of every set, from the connectors its Extension
@@ -4178,7 +4178,7 @@ for a top-level capability, tool capabilities for a connector capability.
 ```
 
 An entry may carry `exclude` without an effect. The workspace admin writes an
-exclusion as every other entry field, within APR-AREQ10 and APR-AREQ11: a
+exclusion as every other entry field, within APR-REQ10 and APR-REQ11: a
 person who holds `org.change` in the workspace's org configuration and
 presents the person credential, through `PUT` or `PATCH
 /api/v1/capability-policy/workspace`, shown first by its `preview`, from
@@ -4197,7 +4197,7 @@ excluded, that a person has accepted for the entry. When an entry
 is created by a write that does not name `admitted`, the server fills it with
 the set's operations' capabilities at that moment, which the review step has
 shown. A later write changes it only when it names it, as with every field
-(APR-AREQ11). A write that names a capability the set does not have is refused
+(APR-REQ11). A write that names a capability the set does not have is refused
 with `400`. The WebUI shows, on the set's row, the members not admitted, with
 an "Admit" action that writes `admitted`.
 
@@ -4216,7 +4216,7 @@ after the fill is not admitted, as for any entry. The organization cap takes
 no `admitted`, so the fill does not touch it.
 
 **How a set's entry applies.** For an operation whose capability is L, in
-context X, APR-AREQ7's rule 1 takes its entry from L and the sets that contain
+context X, APR-REQ7's rule 1 takes its entry from L and the sets that contain
 L, innermost first:
 
 1. the entry keyed by L, if it sets X;
@@ -4227,7 +4227,7 @@ L, innermost first:
    entry of a set above it applies to L;
 3. an entry that step 2 finds and whose `admitted` lacks L does not decide
    alone: L takes the stricter of that entry's effect and the effect L would
-   have without it (the walk continued above it, then APR-AREQ7's rules 2 to
+   have without it (the walk continued above it, then APR-REQ7's rules 2 to
    5). When the effects tie, the stricter of the two entries decides, with
    its limits and cancel window: an entry is at least as strict as another
    when each of its limits is within the other's (an absent limit is
@@ -4246,9 +4246,9 @@ L, innermost first:
    is treated as step 2 finds it: unless its `admitted` lists L, step 3
    applies, so a connector version that adds a webhook does not run it under
    an entry written before the webhook existed;
-4. when steps 1 and 2 find nothing, APR-AREQ7's rules 2 to 5 apply to L: the
+4. when steps 1 and 2 find nothing, APR-REQ7's rules 2 to 5 apply to L: the
    shorthands, `*`, the preset and `approval`. When L refines another member
-   (below), APR-AREQ7's refinement rule applies as well, since L then has no
+   (below), APR-REQ7's refinement rule applies as well, since L then has no
    entry: L takes the stricter of what rules 2 to 5 give it and the effect of
    the same operation under the member it refines.
 
@@ -4267,27 +4267,27 @@ named.
 
 **How this composes with the generic layer.**
 
-- **Precedence.** A set's entry takes the place of APR-AREQ7's rule 1 entry,
+- **Precedence.** A set's entry takes the place of APR-REQ7's rule 1 entry,
   so it wins over every shorthand, `tier:` included, as an entry for the
   capability does. `"ledger.read" = "unattended"` therefore settles the
   QuickBooks reads, which are `write_gated`, as well as the Xero reads.
 - **`refines`.** Membership is not refinement. A member's own entry may be
   looser or stricter than its set's, and a member without one takes the set's
   entry as its own (step 2), not the stricter of the two, except a member not
-  admitted (step 3). `refines` keeps APR-AREQ7's meaning among top-level
+  admitted (step 3). `refines` keeps APR-REQ7's meaning among top-level
   capabilities, and carries down to their members: a member of a capability
   that refines P refines P's member with the same connector segment (at the
   connector level), or with the same connector and tool segments (at the
   tool level). So
   `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply` refines
-  `docs.suggest.google_workspace_docs.gdocs_comments_reply`. APR-AREQ7's
+  `docs.suggest.google_workspace_docs.gdocs_comments_reply`. APR-REQ7's
   refinement rule applies to a member when steps 1 and 2 find no entry for
   it, an excluded member included (step 4). So `"docs.suggest" =
 "unattended"` still leaves every `docs.suggest.legal` member at `approval`
   under `standard`. No read or local capability refines another, so a read
   rule takes no `escalate`.
 - **Limits.** The limits of the entry that decides a member apply to it
-  (APR-AREQ9 item 5). APR-AREQ9 has a period cap count the uses recorded on
+  (APR-REQ9 item 5). APR-REQ9 has a period cap count the uses recorded on
   its entry, so the period cap of an entry keyed by a set counts the uses of
   every member that entry decides, together, as one period. Splitting a
   capability into members therefore never raises a cap the admin wrote. A
@@ -4303,19 +4303,19 @@ named.
   2026-11-28 (relayed by fm-mgr), option (ii)). The server keeps a counter
   for each organization cap entry that has a period bound (`periodCap`). It
   counts the uses of every operation the cap entry caps, for a set every
-  member, whichever workspace entry decides it, per period, as APR-AREQ9
+  member, whichever workspace entry decides it, per period, as APR-REQ9
   item 5 counts the uses recorded on a workspace entry. A use is recorded on
   the cap entry as on the workspace entry, and a cancellation gives it back
   to both. A step that would take the counter over the bound is outside the
-  cap's limits: it is `approval` and is routed to a person (APR-AREQ9 item
+  cap's limits: it is `approval` and is routed to a person (APR-REQ9 item
   5). Like a workspace entry's period cap, it counts across all the
   workspace's sessions, per workspace. A cap keyed by a single capability counts
   the same way, since it is the same mechanism. So members with entries of
   their own share one period bound, and splitting a set into entries never
   multiplies it.
-- **The presets.** A preset's entries are shorthands and `*` (APR-AREQ8),
+- **The presets.** A preset's entries are shorthands and `*` (APR-REQ8),
   never a set, so a member resolves under its preset as any capability does.
-- **Grants.** A session grant (APR-AREQ4) of a set covers the operations'
+- **Grants.** A session grant (APR-REQ4) of a set covers the operations'
   capabilities the set had when it was granted, which the grant records, so a
   connector installed during the grant is not covered. A role grant of a set
   (§ Who may decide) covers the members the set has at decision time, as a
@@ -4354,7 +4354,7 @@ tool entry governs a tool, not the data it returns: `stripe.events.list`
 returns every Stripe object type, so a `denied` on `stripe.invoices.list`
 keeps no invoice out. The connector and tool levels let an admin set one
 provider or one tool apart without a provider field in limits, which
-APR-AREQ9 does not have: QuickBooks' reads apart from Xero's, or a
+APR-REQ9 does not have: QuickBooks' reads apart from Xero's, or a
 WordPress.com publication apart from a Webflow one, for example.
 
 ### The manifest rule
@@ -4412,7 +4412,7 @@ stricter capability when the call targets an object the operator listed:
   hosted deployment.
 - `capability` must refine the rule's `capability`, directly or through a chain
   of `refines`. A refinement inherits the stricter effect of the capability it
-  refines only when it has no admin entry of its own (APR-AREQ7), and an
+  refines only when it has no admin entry of its own (APR-REQ7), and an
   organization cap on a capability names that capability and its members
   alone. So an admin
   can make a refinement looser than the rule's capability, and a condition
@@ -4464,7 +4464,7 @@ and `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`:
   routes to `legal.approve`, the condition's bundle;
 - with an entry `"docs.suggest" = "unattended"`, the `docs.suggest.legal`
   candidate still resolves to `approval` (a refinement with no entry takes
-  the stricter effect, APR-AREQ7; § Capability sets, `refines`), so the
+  the stricter effect, APR-REQ7; § Capability sets, `refines`), so the
   reply routes to `legal.approve`;
 - with an entry `"docs.suggest.legal" = "unattended"` and no other, the
   rule's candidate alone is `approval`, so the reply routes to
@@ -4540,7 +4540,7 @@ The agent can neither choose nor dodge the selection:
      under `docs.suggest.legal`.
 
 3. **The server re-selects** before a decision, and again before a settled call
-   runs (APR-AREQ10). A different result re-routes the proposal to the new
+   runs (APR-REQ10). A different result re-routes the proposal to the new
    capability's chain, recorded as an escalation with reason
    `capability_reselected`. A decider who does not hold the new capability
    gets `403`.
@@ -4549,11 +4549,11 @@ The agent can neither choose nor dodge the selection:
 
 Every connector call is resolved as the operation
 `(capability, tier)` in the `session` context, or in the `trigger` context for
-a trigger operation, with `resolve_effect` of APR-AREQ7. For a tool call, the
+a trigger operation, with `resolve_effect` of APR-REQ7. For a tool call, the
 capability is a tool capability, and its entry is found as § Capability sets
 says. The server's
 resolution decides every call it holds; the gateway's copy decides only reads
-that run inside the session (APR-AREQ11).
+that run inside the session (APR-REQ11).
 
 **A `read_only` call** (a read or local tool of a connector with a session
 credential):
@@ -4578,9 +4578,9 @@ DocuSign reads (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (Doc
 its own Extension store, selects the capability and resolves the effect:
 
 - `unattended`, within the entry's limits: the server settles the proposal in
-  the same transaction that holds it (`decision.kind = policy`, the APR-AREQ9
+  the same transaction that holds it (`decision.kind = policy`, the APR-REQ9
   record). When the cancel window ends, it re-selects the capability and
-  re-resolves the effect (APR-AREQ10), then runs the call through the
+  re-resolves the effect (APR-REQ10), then runs the call through the
   approved-call executor exactly as an approved proposal runs:
   - a fresh sandbox;
   - a broker binding only `[[executor_credentials]]`;
@@ -4590,7 +4590,7 @@ its own Extension store, selects the capability and resolves the effect:
   and 2 (WordPress.com) lose nothing.
 
 - `approval`: held for a person, or settled by a session grant that covers it
-  (APR-AREQ9 item 4), as today.
+  (APR-REQ9 item 4), as today.
 - `denied`: refused with `403` `capability-denied`, and no proposal is held.
   The gateway already refuses it from its copy; this is the server's own
   check. The gateway judges only the tool capability, for the call's tool,
@@ -4622,10 +4622,10 @@ An older client gets `proposal_queued`, and the call is settled all the same.
 **How the gateway learns the effects.**
 
 - At start, it reads its session's effective policy
-  (`GET /api/v1/sessions/{id}/capability-policy`, APR-AREQ11), per capability
+  (`GET /api/v1/sessions/{id}/capability-policy`, APR-REQ11), per capability
   and tier of its connectors' tools, with a revision.
 - It reads it again when any server answer carries a newer revision
-  (APR-AREQ11), and at most 30 seconds after its last read.
+  (APR-REQ11), and at most 30 seconds after its last read.
 - A gateway always has a session, because it does not start without one
   (§ Every connector call has a session).
 - A read that fails leaves the gateway with no copy: a copy it held is
@@ -4664,7 +4664,7 @@ its writes, too:
 Withholding per credential rather than per connector would need a map of
 tools to credentials that the manifest does not have. It is not specified.
 
-**Where a read run inside the session is recorded** (APR-AREQ9: "Department-SaaS-Connectors.md
+**Where a read run inside the session is recorded** (APR-REQ9: "Department-SaaS-Connectors.md
 says where"). The gateway appends one record per forwarded call to its **call
 log**. A record holds:
 
@@ -4697,7 +4697,7 @@ fm-mgr), open question 7, option (b)):
   upload carried, with the session's other records.
 
 So a long session's reads are visible before it ends. A read still needs no
-call to the server of its own, as APR-AREQ9 requires. The uploads change
+call to the server of its own, as APR-REQ9 requires. The uploads change
 nothing about the limit § Credential withholding records: the agent's uid
 writes the log, so a hostile agent can alter a record before it is
 uploaded.
@@ -4728,7 +4728,7 @@ state its amount in the vendor's form instead:
    arguments differ, each surface's map entry gives only the path of its
    amount and currency (§ Drop-In Gated Executors).
 2. **The step's amount.** The server turns the amount into an integer number
-   of the currency's minor units, as APR-AREQ4's `maxPerStepMinor` is stated:
+   of the currency's minor units, as APR-REQ4's `maxPerStepMinor` is stated:
    a `major` amount is multiplied by ten to the currency's ISO 4217 exponent
    (USD 2, JPY 0, KWD 3) and must then be a whole number; a `minor` amount
    must be a JSON integer, or a string of ASCII digits in a form body. The
@@ -4741,7 +4741,7 @@ state its amount in the vendor's form instead:
    it on the rule, `minor_exponent = { HUF = 2 }`, and the server converts the
    vendor's minor units to the standard's before anything compares them.
    Without the entry, the standard's exponent applies.
-4. **No conversion between currencies by default** (APR-AREQ9; item 6 for the setting that changes it). `maxPerStepMinor`,
+4. **No conversion between currencies by default** (APR-REQ9; item 6 for the setting that changes it). `maxPerStepMinor`,
    `periodCap` and `currency` of a workspace entry, a session grant and the
    organization cap apply to a step only when their currency is the step's.
    A step in another currency is outside them, so that entry or grant does not
@@ -4782,7 +4782,7 @@ The situation each choice leaves:
 - **The agent** sees no difference.
 - Converting at a market rate by default would let a limit settle an amount that
   nobody priced when the limit was written, and would put a rate source in the
-  executor's trust base; APR-AREQ9 refuses it, which is why conversion is a setting
+  executor's trust base; APR-REQ9 refuses it, which is why conversion is a setting
   an administrator switches on and names the source of (item 6).
 
 ### Approval per scope
@@ -4799,7 +4799,7 @@ existing entry keeps that meaning. A workspace entry whose effect is
   the scope](#the-approver-chooses-the-scope)).
 - **`"grant"`**: a person may answer a held call, or an access request of the
   agent (Drop-In Gated Executors (a section approved 2026-12-01), the session
-  grant), with a **session capability grant** (APR-AREQ4, APR-AREQ9 item 4)
+  grant), with a **session capability grant** (APR-REQ4, APR-REQ9 item 4)
   instead of a decision on the one call. The grant names the entry's
   capability, or a member of it, with limits, an expiry no later than the
   session's end and a cancel window. Calls the grant covers are then settled
@@ -4877,7 +4877,7 @@ the widest answer the approver may choose.
   entries of the grant, with the cancel window of the grant. The audit trail
   records the answer and the ceiling it was chosen under.
 - The approver of **Approve during session** holds every capability the grant
-  reaches (APR-AREQ4), as DI7 already says.
+  reaches (APR-REQ4), as DI7 already says.
 
 **Always stores a standing approval.** It is **Approve during session** for every
 later session that the profile or the policy covers: a record of the capability,
@@ -4922,8 +4922,8 @@ question 13 (operator, 2026-11-27
 connector should always be aware of which session is requesting something".
 A connector never runs without a session.
 
-**Why.** APR-AREQ7 decides an agent's call in the `session` context, from the
-policy of the session's workspace (APR-AREQ11). The only other context is
+**Why.** APR-REQ7 decides an agent's call in the `session` context, from the
+policy of the session's workspace (APR-REQ11). The only other context is
 `trigger`, for an operation the server performs with no agent. A connector
 call an agent makes with no session is in neither context, so no policy can
 decide it.
@@ -4949,7 +4949,7 @@ id unless it is given `--session-id` or `AH_SESSION_ID`, or a sub-session
 report supplies one. Such a launch asks the daemon for a session. The
 daemon registers a full server session in the launch's workspace: a session
 row the server holds, with its workspace, whose effective policy the
-gateway fetches (APR-AREQ11). A direct launch without a connector
+gateway fetches (APR-REQ11). A direct launch without a connector
 registers only its recording ([Account Limits
 Dashboard](Account-Limits-Dashboard.md)); one with a connector registers the
 full session. The launch asks before anything is translated or written, and
@@ -4990,7 +4990,7 @@ open question "which workspace's policy the registered session reads",
 option (b); _Approved 2026-12-04 by ZK (slice 8: the registered session's
 workspace)._). The daemon records the launch's directory as the session's
 workspace path. A session's policy is the policy of its catalog workspace
-(`ws_<ULID>`), or the tenant default when it has none (APR-AREQ11). So the
+(`ws_<ULID>`), or the tenant default when it has none (APR-REQ11). So the
 daemon matches the launch's directory to the catalog workspace that has
 enrolled the repository the directory is a checkout of, and registers the
 session in that workspace. A directory that matches no workspace registers
@@ -5080,11 +5080,11 @@ the dispatch:
 
 **A session a trigger starts** makes its own calls in the `session` context,
 under its workspace's policy and its grants, which its execution profile can
-narrow with a capability profile (APR-AREQ4).
+narrow with a capability profile (APR-REQ4).
 
 ### The `standard` preset, and today's behaviour
 
-`standard` (APR-AREQ8) is `tier:read_only = unattended` and
+`standard` (APR-REQ8) is `tier:read_only = unattended` and
 `tier:write_gated = approval`. With the tiers above, every connector operation
 does under it what it does today:
 
@@ -5125,7 +5125,7 @@ contains C when it lists C or a capability set that contains C, so the
 built-in bundle is its top-level capability's.
 
 Approving a proposal with an amount still needs the person's own spend
-envelope for C to cover it (APR-AREQ9 item 6; below). The
+envelope for C to cover it (APR-REQ9 item 6; below). The
 [local owner](#approval-proposals) (with the approver credential), a solo
 workspace, and the WebUI credentials of decision Q keep their present
 meaning: they hold every capability.
@@ -5180,7 +5180,7 @@ grants = ["contracts.draft", "ledger.read.xero_accounting"]
 as by a category. C's chain is the first of: the entry keyed by C, the entry
 keyed by a capability set that contains C (its connector capability, then its
 top-level capability), the entry keyed by C's bundle category, then `default`
-(APR-AREQ9 item 7). An org bundle cannot be a key, because one capability can
+(APR-REQ9 item 7). An org bundle cannot be a key, because one capability can
 be in several. Today's configurations key only categories, so their proposals
 route as before.
 
@@ -5226,7 +5226,7 @@ vocabulary does not change.
 
 ### Connector records and surfaces
 
-The generic routes, CLI and Settings page are APR-AREQ11's. The connector side
+The generic routes, CLI and Settings page are APR-REQ11's. The connector side
 adds:
 
 - **Manifest** (§ The manifest rule), in `crates/ah-extensions/src/schema.rs`.
@@ -5242,7 +5242,7 @@ adds:
   - `tier`, `context`, `origin` (`{ kind: "session", session_id }` or
     `{ kind: "trigger", binding, adapter, occurrence }`) and `operation`
     (`tool_call` or `trigger_dispatch`);
-  - `decision.kind` and `decision.policy` (APR-AREQ9), `runs_at` and
+  - `decision.kind` and `decision.policy` (APR-REQ9), `runs_at` and
     `cancelled`;
   - `routing.chain_key` names the escalation key that applied, and
     `routing.outcome` gains `policy_settled`.
@@ -5255,10 +5255,10 @@ adds:
 
 - **`POST /api/v1/proposals`:** accepts a read-tier tool whose effect is
   `approval`, and answers as § What each effect does says, under the server
-  capability `proposals.policy-settlement` (HCC-AREQ2).
+  capability `proposals.policy-settlement` (HCC-REQ2).
 - **`GET /api/v1/proposals`:** gains `?capability=`, `?context=` and
   `?settled_by=`.
-- **`GET /api/v1/capabilities`** (APR-AREQ11): a connector entry also lists its
+- **`GET /api/v1/capabilities`** (APR-REQ11): a connector entry also lists its
   `tools` (`{ extension, tool, tier }`) and `adapters`. It also gives its
   `level` (`top`, `connector` or `tool`), the set it is a member of
   (`memberOf`) and, for a set, its `members`. _(Spelling amended
@@ -5269,7 +5269,7 @@ adds:
   the members it has not admitted.
 - **Workspace policy entries** keyed by a capability set (a top-level or
   connector capability) take `exclude` and `admitted` (§ Capability sets),
-  through APR-AREQ11's `PUT`, `PATCH` and `preview`.
+  through APR-REQ11's `PUT`, `PATCH` and `preview`.
 - **`POST /api/v1/sessions/{id}/connector-calls`:** the gateway's batched
   upload of its call log, at most once a minute, with the session's agent
   credential (§ What each effect does).
@@ -5278,9 +5278,9 @@ adds:
   `--capability`, `--context` and `--settled-by`.
 - **The artifact** gains the rows "Capability", "Selected by", "Context",
   "Origin" and "Settled by". `## Decision` states a policy settlement as
-  APR-AREQ9 words it. The first-line marker stays `ah-proposal v1`, because
+  APR-REQ9 words it. The first-line marker stays `ah-proposal v1`, because
   every addition is a row.
-- **WebUI.** The capability policy table (APR-AREQ11) nests each top-level
+- **WebUI.** The capability policy table (APR-REQ11) nests each top-level
   capability's connector capabilities, and each connector capability's tool
   capabilities, beneath it, with each set's exclusions and the members it has
   not admitted. It gives a connector
@@ -5295,7 +5295,7 @@ adds:
 
 | Earlier rule (where)                                                                                                               | Under this section                                                                                                                                       |
 | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Only a `draft` connector capability can be granted to a session, and every other class always needs a person (2026-11-16)          | Removed, as APR-AREQ9 item 4 says. The organization cap and the workspace ceiling decide                                                                 |
+| Only a `draft` connector capability can be granted to a session, and every other class always needs a person (2026-11-16)          | Removed, as APR-REQ9 item 4 says. The organization cap and the workspace ceiling decide                                                                  |
 | `read_only_tools` "run without human interruption" (Read-Only Default, item 1)                                                     | The content of `standard`'s `tier:read_only = unattended`; the tier itself fixes only the route                                                          |
 | `write_gated_tools` are "structurally blocked from direct execution" (item 2)                                                      | **Stays a hard rule**                                                                                                                                    |
 | Item 2's "Intercepted → Approval Proposal", decided by a person                                                                    | Every write-gated call is still held as a proposal; the policy decides who settles it                                                                    |
@@ -5388,9 +5388,9 @@ by fm-mgr).)_" beside it:
 
 It also applied these edits to approved sentences of other documents:
 
-- **[Interactive-Login-Requests.md APR-AREQ7](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)**
+- **[Interactive-Login-Requests.md APR-REQ7](Interactive-Login-Requests.md#apr-req7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)**
   (open questions 1 and 15). Applied:
-  - "The registry holds the step capabilities of APR-AREQ4 and the connector
+  - "The registry holds the step capabilities of APR-REQ4 and the connector
     capabilities of […], which that document lists, with their tools and
     trigger operations." became "…, which that document lists or derives
     from the manifests of the connectors the server serves, with their tools
@@ -5404,7 +5404,7 @@ It also applied these edits to approved sentences of other documents:
     says;".
   - "It may also carry `limits` […] and a `cancelWindowSeconds`." gained "An
     entry keyed by a capability set may also carry `exclude` and `admitted`."
-- **[Interactive-Login-Requests.md APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)**.
+- **[Interactive-Login-Requests.md APR-REQ9](Interactive-Login-Requests.md#apr-req9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)**.
   Applied:
   - Item 7 (open questions 1 and 15). "the chain for the capability, then its
     bundle category's, then `default`" became "the chain for the capability,
@@ -5606,8 +5606,8 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
 The operator's answers of 2026-11-24 settled the default preset, the
 contexts, the cancel windows, held proposals after a loosening, the
 per-workspace record, the gateway's freshness, the read-only CLI, which
-loosening changes need the APR-AREQ6 confirmation, provider-scoped limits, and
-webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
+loosening changes need the APR-REQ6 confirmation, provider-scoped limits, and
+webhooks under `approve-all` (APR-REQ8 holds their dispatch).
 
 **Answered 2026-11-27 and 2026-11-28** (operator, 2026-11-27 (relayed by
 fm-mgr), for 1 to 14; operator, 2026-11-28 (relayed by fm-mgr), for 15 to
@@ -6784,7 +6784,7 @@ grants now. A request inside an `allow` entry is settled as
 - **A write keeps its cancel window.** It is recorded as a proposal settled by policy,
   announced, and answered with `428` and `runs_at` (the _scheduled_ row of the table
   above; the body says the call is scheduled by policy and needs no decision, so an agent
-  does not wait for a person) for the capability's window (APR-AREQ9: `0` for `read` and `local`, `600`
+  does not wait for a person) for the capability's window (APR-REQ9: `0` for `read` and `local`, `600`
   seconds otherwise); the identical re-send after `runs_at` collects the result. It runs
   with the connector's `[[executor_credentials]]`, never in the session. A window of
   zero runs it at once and the answer is the vendor's response (`proposal_executed`).
@@ -6825,11 +6825,11 @@ organization layer (a workspace layer cannot set a value the organization pinned
 `400`). They are agent-proposed within the operator's instruction of 2026-12-01 and
 approved with the package.
 
-| Key                               | Values              | Default | Meaning                                                                                                                                                                                                                                                                                                                                                                                                   |
-| --------------------------------- | ------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connectors.cancel_windows`       | `on`, `off`         | `on`    | `on`: a write the policy settles waits its capability's cancel window and is announced. `off`: every window is treated as zero on the gate and the MCP surface, and a settled write runs at once. The policy check, the limits and the audit are unchanged by it, and a minimum cancel window the organization cap states (APR-AREQ9) still applies. It governs every surface (gate, MCP, shims, Path B). |
-| `connectors.currency_conversion`  | `off`, `on`         | `off`   | `off`: no conversion between currencies (APR-AREQ9). `on`: a step in another currency is converted for the comparison with limits, grants, caps and spend envelopes ([Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies)). Requires the rate source below.                                                                                                        |
-| `connectors.currency_rate_source` | a named rate source | none    | The organization's declared source of exchange rates (a configured provider or a table the organization maintains), with `max_age_seconds`; settable only in the organization layer, never by a workspace. It is part of the trust base, so an Extension and an agent cannot name or supply one. An unavailable or stale rate leaves the step unconverted, so it goes to a person.                        |
+| Key                               | Values              | Default | Meaning                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------------------------- | ------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connectors.cancel_windows`       | `on`, `off`         | `on`    | `on`: a write the policy settles waits its capability's cancel window and is announced. `off`: every window is treated as zero on the gate and the MCP surface, and a settled write runs at once. The policy check, the limits and the audit are unchanged by it, and a minimum cancel window the organization cap states (APR-REQ9) still applies. It governs every surface (gate, MCP, shims, Path B). |
+| `connectors.currency_conversion`  | `off`, `on`         | `off`   | `off`: no conversion between currencies (APR-REQ9). `on`: a step in another currency is converted for the comparison with limits, grants, caps and spend envelopes ([Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies)). Requires the rate source below.                                                                                                        |
+| `connectors.currency_rate_source` | a named rate source | none    | The organization's declared source of exchange rates (a configured provider or a table the organization maintains), with `max_age_seconds`; settable only in the organization layer, never by a workspace. It is part of the trust base, so an Extension and an agent cannot name or supply one. An unavailable or stale rate leaves the step unconverted, so it goes to a person.                       |
 
 ### Decisions (drop-in)
 

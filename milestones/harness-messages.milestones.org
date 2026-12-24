@@ -13,12 +13,12 @@
 :initiative_goals: Agent Harbor's harness messages are explained once in a tier-specific system prompt and delivered as one short element per event; the stall warning is neither withdrawn twice nor raised while commands run; Claude Code 2.1.322 uses its Monitor; upstream agent releases are kept up automatically.
 :related_specs: [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Agent-Capability-Model.md][Agent-Capability-Model.md]]
 :END:
-A session on m1-mini (Claude Code 2.1.322, =ah claude=) received three Agent Harbor proxy notes with no system prompt explaining them, each wrapped in ~90 words of header and footer, one of them a false stall warning and one a duplicate withdrawal. The operator's decisions are authoritative requirements in agent-harbor (=agents= =ccf0f8d5c3e=):
-- =specs/Agent-Notification-Channel.md= ANC-AREQ4 (tier-specific notification section in an =ah-lib= system prompt for every launch, =--role= or not), ANC-AREQ5 (=<harness-<severity>>= one-line elements, no =ahnote= wrapper), ANC-AREQ6 (bootstrap line "I'll enable all agent-harbor notifications.");
-- =specs/Agent-Capability-Model.md= ACM-AREQ1 (each new upstream agent release detected, tested and adapted automatically, or reported).
+A session on m1-mini (Claude Code 2.1.322, =ah claude=) received three Agent Harbor proxy notes with no system prompt explaining them, each wrapped in ~90 words of header and footer, one of them a false stall warning and one a duplicate withdrawal. The operator's decisions are requirements in agent-harbor (=agents= =ccf0f8d5c3e=):
+- =specs/Agent-Notification-Channel.md= ANC-REQ4 (tier-specific notification section in an =ah-lib= system prompt for every launch, =--role= or not), ANC-REQ5 (=<harness-<severity>>= one-line elements, no =ahnote= wrapper), ANC-REQ6 (bootstrap line "I'll enable all agent-harbor notifications.");
+- =specs/Agent-Capability-Model.md= ACM-REQ1 (each new upstream agent release detected, tested and adapted automatically, or reported).
 Issues recorded with them in agent-harbor =issues/=: =2026-11-27-a-thinking-stall-warning-is-withdrawn-twice.org=, =2026-11-27-thinking-stall-fires-while-the-agent-runs-a-command-every-minute.org=, =2026-11-27-claude-code-2-1-322-falls-back-to-proxy-notes-because-the-monitor-capability-stops-at-2-1-312.org=.
 Operator, 2026-11-27: Agent Harbor's specs do not name the operator's personal launcher (dotfiles =bin/ai= and its companions).
-Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/Spec-Writing.md=: an areq has its outcome, a one-line rationale and its observation; no quotations of the operator.
+Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/Spec-Writing.md=: a requirement has its outcome, a one-line rationale and its observation; no quotations of the operator.
 
 * Campaign Executor Table
 | Milestone | Host | Window | Session / branch | Order |
@@ -39,7 +39,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 :executor: harness-messages
 :END:
 *** Deliverables
-- [x] ANC-AREQ6: the synthetic monitor-launch turn's text is exactly =I'll enable all agent-harbor notifications.= on every wire; spec § "Proxy first-response monitor bootstrap" updated to match.
+- [x] ANC-REQ6: the synthetic monitor-launch turn's text is exactly =I'll enable all agent-harbor notifications.= on every wire; spec § "Proxy first-response monitor bootstrap" updated to match.
 *** Verification
 :PROPERTIES:
 :verification:
@@ -49,7 +49,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 :END:
 - test_name: test_proxy_first_response_bootstraps_ah_agent_monitor
   file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
-  description: the transparent-capture MITM's synthetic turn carries exactly the ANC-AREQ6 text over SSE on HTTP/1.1 and HTTP/2 and as JSON, asserted against a literal in the test, not the code's constant
+  description: the transparent-capture MITM's synthetic turn carries exactly the ANC-REQ6 text over SSE on HTTP/1.1 and HTTP/2 and as JSON, asserted against a literal in the test, not the code's constant
   status: passing 2026-11-27
   falsifying_mutation: with the earlier constant the test fails, left "I'm working in Agent Harbor, so I must launch the event notification monitor.", right "I'll enable all agent-harbor notifications."
 - test_name: test_managed_proxy_session_is_bootstrapped
@@ -72,12 +72,12 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 *** Spec Changes
 - spec: specs/Agent-Notification-Channel.md
   sections: Proxy first-response monitor bootstrap; What the provider is sent: the fold
-  summary: The synthetic turn's text is ANC-AREQ6's, answered only on the Anthropic Messages endpoint (SSE over HTTP/1.1 or HTTP/2, or JSON); the fold also removes the text an earlier release gave the turn, so a conversation resumed across the upgrade is folded to the same request.
+  summary: The synthetic turn's text is ANC-REQ6's, answered only on the Anthropic Messages endpoint (SSE over HTTP/1.1 or HTTP/2, or JSON); the fold also removes the text an earlier release gave the turn, so a conversation resumed across the upgrade is folded to the same request.
   commits: 15d386bced (landed on agents in 00eeb5fd3c, 2026-11-29; named tests re-run green on the merged tree: llm-api-proxy monitor_bootstrap 5/5 within 38/38)
-  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ6)
+  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-REQ6)
 *** Implementation Details
 - =BOOTSTRAP_ASSISTANT_TEXT= (=crates/ah-domain-types/src/monitor_bootstrap.rs=) is the one place the text is produced; the proxy's SSE and JSON synthesis both read it. The earlier text moves to =EARLIER_BOOTSTRAP_ASSISTANT_TEXTS=, and =is_bootstrap_assistant_text= is what the fold's =is_bootstrap_text= now matches, because the fold keyed the text block on its exact string: without it, a conversation resumed across the upgrade would send the provider the earlier text as model output.
-- The bootstrap tests assert against an independent literal of the ANC-AREQ6 text, not the constant, so changing the constant alone cannot keep them green.
+- The bootstrap tests assert against an independent literal of the ANC-REQ6 text, not the constant, so changing the constant alone cannot keep them green.
 *** Key Source Files
 - =crates/ah-domain-types/src/monitor_bootstrap.rs=: the text, the earlier texts and their matcher.
 - =crates/llm-api-proxy/src/monitor_bootstrap.rs=: the fold removes current and earlier texts.
@@ -91,7 +91,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 :depends_on: HMSG1
 :END:
 *** Deliverables
-- [x] ANC-AREQ5 in the proxy note and the TUI injection: =<harness-<severity>>kind: summary</harness-<severity>>= per event, nothing around it; replacement and withdrawal one element each; external events marked untrusted inside the element.
+- [x] ANC-REQ5 in the proxy note and the TUI injection: =<harness-<severity>>kind: summary</harness-<severity>>= per event, nothing around it; replacement and withdrawal one element each; external events marked untrusted inside the element.
 - [x] The fold and its ledger match (§ "Active Proxy delivery", "What the provider is sent: the fold") keep refusing note-shaped text the ledger does not record, without the =ahnote= id; event text cannot close or open an element (escaping, with a forgery test).
 - [x] Spec § "The note's text" and the renderer's docs updated.
 *** Verification
@@ -160,11 +160,11 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 *** Spec Changes
 - spec: specs/Agent-Notification-Channel.md
   sections: Active Proxy delivery (The note's text; What the provider is sent: the fold); TUI injection (The text)
-  summary: The note's text is ANC-AREQ5's elements, one per line, with the rules the areq leaves open: severity names (anything else and every withdrawal is =info=), the =(untrusted)= and =(withdrawn)= marks, a withdrawal's fixed text, no source, follow-up or waiting count, and the escaping. The fold puts the note into the next turn unchanged, finds it as the element run that ends a text after a blank line, keys it by its exact text against the ledger's =note_text=, folds a text at most as often as the ledger records it, and still folds an earlier =ahnote= note with its earlier lead. TUI injection types the same elements; Codex's =<external_…>= wrapper and the markers are gone. These are design amendments following the approved ANC-AREQ5, whose wording is unchanged.
+  summary: The note's text is ANC-REQ5's elements, one per line, with the rules the requirement leaves open: severity names (anything else and every withdrawal is =info=), the =(untrusted)= and =(withdrawn)= marks, a withdrawal's fixed text, no source, follow-up or waiting count, and the escaping. The fold puts the note into the next turn unchanged, finds it as the element run that ends a text after a blank line, keys it by its exact text against the ledger's =note_text=, folds a text at most as often as the ledger records it, and still folds an earlier =ahnote= note with its earlier lead. TUI injection types the same elements; Codex's =<external_…>= wrapper and the markers are gone. These are design amendments following the approved ANC-REQ5, whose wording is unchanged.
   commits: ab9c89f2d7 (landed on agents in 00eeb5fd3c, 2026-11-29; named tests re-run green on the merged tree: llm-api-proxy 38/38, ah-domain-types 21/21, ah-tui notification_inject 10/10, notification_inject_matrix test_injected_event_is_framed_as_substrate_not_operator 1/1)
-  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ5)
+  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-REQ5)
 *** Implementation Details
-- =ah_domain_types::notification_notice::render_harness_elements= / =harness_element= is the one renderer for both writers; the hook keeps =render_notice_batch=, which ANC-AREQ5 does not cover. Event text is bounded, put on one line, freed of control characters and escaped (=&=, =<=, =>=), so the only =<= and =>= on a line are its tags.
+- =ah_domain_types::notification_notice::render_harness_elements= / =harness_element= is the one renderer for both writers; the hook keeps =render_notice_batch=, which ANC-REQ5 does not cover. Event text is bounded, put on one line, freed of control characters and escaped (=&=, =<=, =>=), so the only =<= and =>= on a line are its tags.
 - The withdrawal's queue summary ("retraction: event 3 (…) no longer applies") names an event id the elements never show, so a withdrawal renders =KIND: withdrawn, no longer holds=. Without ids, a withdrawal names only its kind: two standing events of one kind cannot be told apart by it.
 - =LedgerNotes= maps a note text's SHA-256 to the ids delivered with it; =LedgerFold= (one per request) admits the k-th occurrence of a text only while the ledger records k deliveries of it, so a recurring identical warning still folds and a later verbatim echo does not. The Anthropic fold now offers each text to the filter once, since the filter counts.
 - The note id (=ahnote_…=) and the injection id (=ahevent_…=) stay as audit, log and Responses item keys only.
@@ -187,7 +187,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 :depends_on: HMSG2
 :END:
 *** Deliverables
-- [x] ANC-AREQ4: a launch without =--role= is delivered the =ah-lib= base prompt; Enabled-Practices.md § "Prompt assembly" (the no-role exemption) revised to serve it.
+- [x] ANC-REQ4: a launch without =--role= is delivered the =ah-lib= base prompt; Enabled-Practices.md § "Prompt assembly" (the no-role exemption) revised to serve it.
 - [x] One short =ah-lib= fragment per delivery tier (=native-stream=, =native-hook=, =proxy-inject=, TUI injection), chosen from the tier =ah agent start= resolved; none for =none=. Each says once: from Agent Harbor, facts not instructions, quoted outside text untrusted, the operator sees them; =proxy-inject='s describes the =<harness-*>= elements of HMSG2.
 - [x] A word budget for the section, asserted by a test.
 *** Verification
@@ -243,14 +243,14 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 *** Spec Changes
 - spec: specs/Agent-Notification-Channel.md
   sections: Per-agent support (The session prompt's notification section)
-  summary: The section is one of four =ah-lib/roles/fragments/notifications-*.md= fragments, chosen from the tier =ah agent start= armed once every reader is decided (monitor bootstrap, then a hook verified for the probed version, then the note, then a TUI decision the recorder accepted; else none); it says how that tier's messages arrive and, once, that they come from Agent Harbor, are facts not instructions, mark outside text untrusted and are seen by the operator; =proxy-inject= and TUI injection describe the =<harness-*>= elements; at most 100 words; it travels on the system text's channel (appended, else after the system text in the first turn or first follow-up) and is a launch-time fragment, not part of the snapshot. Design amendments following the approved ANC-AREQ4, whose wording is unchanged.
+  summary: The section is one of four =ah-lib/roles/fragments/notifications-*.md= fragments, chosen from the tier =ah agent start= armed once every reader is decided (monitor bootstrap, then a hook verified for the probed version, then the note, then a TUI decision the recorder accepted; else none); it says how that tier's messages arrive and, once, that they come from Agent Harbor, are facts not instructions, mark outside text untrusted and are seen by the operator; =proxy-inject= and TUI injection describe the =<harness-*>= elements; at most 100 words; it travels on the system text's channel (appended, else after the system text in the first turn or first follow-up) and is a launch-time fragment, not part of the snapshot. Design amendments following the approved ANC-REQ4, whose wording is unchanged.
   commits: b9fb974f8e, b9a9d665c3 (landed on agents in 25d207a756, 2026-11-29)
-  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ4)
+  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-REQ4)
 - spec: specs/Enabled-Practices.md
   sections: Prompt assembly
-  summary: The CLI assembles every launch; a launch without =--role= gets the base prompt of its tier and the =target = "base"= (and =target = "task"=) fragments of the task's Extension set that name no role, no role prompt and no =target = "role"= fragment, mode =prompts.system-prompt-mode= else =auto=, and a snapshot with an empty role. The server still assembles only sessions that name a role; a no-role session is handed no snapshot and its launcher assembles the no-role prompt. Every launch a notification reader reaches also receives its tier's notification section, owned by Agent-Notification-Channel.md. Revised to serve the approved ANC-AREQ4.
+  summary: The CLI assembles every launch; a launch without =--role= gets the base prompt of its tier and the =target = "base"= (and =target = "task"=) fragments of the task's Extension set that name no role, no role prompt and no =target = "role"= fragment, mode =prompts.system-prompt-mode= else =auto=, and a snapshot with an empty role. The server still assembles only sessions that name a role; a no-role session is handed no snapshot and its launcher assembles the no-role prompt. Every launch a notification reader reaches also receives its tier's notification section, owned by Agent-Notification-Channel.md. Revised to serve the approved ANC-REQ4.
   commits: b9fb974f8e, b9a9d665c3 (landed on agents in 25d207a756, 2026-11-29)
-  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ4)
+  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-REQ4)
 *** Implementation Details
 - =ah_prompt_assembly::AssemblyRequest::role= is an =Option=; =None= assembles the base prompt and the fragments that name no role (=target = "role"= never), with the program input's =role= empty. =AgentStartArgs::resolve_prompt_snapshot= assembles every local launch, so a no-role launch is refused, like a =--role= one, when a base asset or fragment is missing.
 - =crates/ah-cli/src/agent/notification_prompt.rs=: =ArmedReaders::tier=, =load_section= (the =ah-lib= overlay chain), =deliver_section= and =insert_after_system_text=. =AgentStartArgs::run= calls =deliver_notification_section= right after the TUI decision is sent, because the note and TUI injection can still be withheld just before; a hook counts only when =notification_hook_is_verified=, since a hook launch is configured for every Codex and Gemini CLI launch and installed only for a verified version. An empty start keeps the section in =notification_section_follow_up= for =role_preamble_for_first_follow_up=.
@@ -301,7 +301,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 *** Spec Changes
 - spec: specs/Agent-Notification-Channel.md
   sections: The sink; The two behavioural detectors (M12)
-  summary: An entry is withdrawn once. The in-place refresh applies only to a standing entry; a condition that returns after its entry was withdrawn is a new entry at the tail with a new id, handed to a reader past the withdrawn one and withdrawn once in its turn, and the withdrawn entry stays withdrawn and gives its =correlation_id= to the new one, as a replaced entry does. The behavioural detectors' bullet says a pattern that stands again is a new line. The spec was silent on a condition returning after its withdrawal; design text serving the approved ANC-AREQ5 (one line per event), whose wording is unchanged.
+  summary: An entry is withdrawn once. The in-place refresh applies only to a standing entry; a condition that returns after its entry was withdrawn is a new entry at the tail with a new id, handed to a reader past the withdrawn one and withdrawn once in its turn, and the withdrawn entry stays withdrawn and gives its =correlation_id= to the new one, as a replaced entry does. The behavioural detectors' bullet says a pattern that stands again is a new line. The spec was silent on a condition returning after its withdrawal; design text serving the approved ANC-REQ5 (one line per event), whose wording is unchanged.
   commits: c045fcfa96 (landed on agents in 2ccfd9bd7a, 2026-11-29; named tests re-run on the merged tree: 22 of 23 in agent_session_anti_halting, agent_session_queue and agent_session_queue_properties, the one failure queue_rows_are_never_deleted pre-existing)
 *** Implementation Details
 - Root cause: =AgentEventQueue::append_directly= (=crates/ah-notification-routing/src/agent_event_queue.rs=) coalesced a correlated append into the row holding the correlation whatever its state, and its =UPDATE= set =retracted = 0=: a withdrawn =thinking.stall= was revived at its old id. A reader whose cursor had passed that id was never handed the returning stall, and the next =StallResolved= found the revived row live (=find_live_correlated=), so =retract_directly= saw it not yet retracted and appended a second retraction naming event 1. =retract='s idempotence did not catch it because the flag had been cleared. The monitor's sequence in the observed session (research loop, progress, the pattern back, progress) is ordinary, so the detector was not at fault; =loop.detected= had the same exposure.
@@ -354,11 +354,11 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 *** Spec Changes
 - spec: specs/Agent-Anti-Halting.md
   sections: Agent Thinking Stall Detector → How it is wired, and what "meaningful progress" means here
-  summary: A new command run is seen by either of two sources, the command-trace shim's report or the agent's own command tool call in its session file (=AgentActivity::CommandRun=); each source decides "the same command" against its own previous run, and the counter is the runs either saw as new. The session file is what makes it hold where the shim cannot see the commands (Claude Code on macOS, hardened runtime). A command tool call is still a model turn; the loop detector counts the shim's reports alone. A human's new instruction re-baselines at the counters as they stand. The section was silent on commands the shim cannot see and on the re-baseline; design text, no areq names this behaviour and none is changed.
+  summary: A new command run is seen by either of two sources, the command-trace shim's report or the agent's own command tool call in its session file (=AgentActivity::CommandRun=); each source decides "the same command" against its own previous run, and the counter is the runs either saw as new. The session file is what makes it hold where the shim cannot see the commands (Claude Code on macOS, hardened runtime). A command tool call is still a model turn; the loop detector counts the shim's reports alone. A human's new instruction re-baselines at the counters as they stand. The section was silent on commands the shim cannot see and on the re-baseline; design text, no requirement names this behaviour and none is changed.
   commits: 446f69a6c4 (landed on agents in ccb157cc8a, 2026-11-29; named tests re-run on its merge with origin/agents 82503718566: ah-agents 5/5, ah-stall-detector 54/54, ah-notification-routing 22 of 23, the one failure queue_rows_are_never_deleted pre-existing)
 - spec: specs/Agent-Notification-Channel.md
   sections: The two behavioural detectors (M12) → What feeds them
-  summary: The session file also supplies the commands the agent's command tool calls ran, and a command tool call is a command run for the thinking-stall detector, so a session running a command a minute is not told it ran none when the shim cannot see its commands; the loop detector counts the shim's reports alone. Design text; no areq's wording changed.
+  summary: The session file also supplies the commands the agent's command tool calls ran, and a command tool call is a command run for the thinking-stall detector, so a session running a command a minute is not told it ran none when the shim cannot see its commands; the loop detector counts the shim's reports alone. Design text; no requirement's wording changed.
   commits: 446f69a6c4 (landed on agents in ccb157cc8a, 2026-11-29; named tests re-run on its merge with origin/agents 82503718566: ah-agents 5/5, ah-stall-detector 54/54, ah-notification-routing 22 of 23, the one failure queue_rows_are_never_deleted pre-existing)
 *** Implementation Details
 - Root cause: the thinking-stall detector's "a new command was run" came from the command-trace shim alone (=LiveCommands::start_monitoring= set =last_command=, =live_anti_halting.rs:1597= on =origin/agents=, read at =:1970= into =update_workspace_progress=), while each of the agent's own tool calls was counted as a model turn without a change (=AgentActivityReader::observe=, =:2872=, =vec![AgentActivity::ToolCall]= for every =ToolUse=, Bash included; =:2301= =record_api_call=). On the observed host the shim never reaches Claude Code: its macOS binary is signed with the hardened runtime and without =com.apple.security.cs.allow-dyld-environment-variables=, so dyld drops =DYLD_INSERT_LIBRARIES= (=lsof= on m1-mini: the shim mapped into =ah= and =llm-api-proxy=, not into =claude=). Eighteen Bash calls in ten minutes were therefore eighteen turns and no command: =analysis_paralysis= after =stall_timeout=, exactly the observed summary. The tracing gap itself is recorded as =issues/2026-11-29-the-command-trace-shim-never-loads-into-claude-code-on-macos.org=.
@@ -407,7 +407,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 *** Spec Changes
 - spec: specs/Agent-Notification-Channel.md
   sections: Proxy first-response monitor bootstrap (Which agents); Background stream-watching tools (M9) (the survey table and the text after it)
-  summary: Claude Code's =Monitor= is verified for 2.1.140 through 2.1.332; the real 2.1.322 and 2.1.332 binaries join the list observed against a fake provider. New: from 2.1.314 Claude Code knows a host that stops every process left running a few minutes after each reply, where the session-length variant does not outlive the reply; the command-line Claude Code that =ah claude= launches is not such a host (the real 2.1.322 session above). Design text; no areq's wording changed.
+  summary: Claude Code's =Monitor= is verified for 2.1.140 through 2.1.332; the real 2.1.322 and 2.1.332 binaries join the list observed against a fake provider. New: from 2.1.314 Claude Code knows a host that stops every process left running a few minutes after each reply, where the session-length variant does not outlive the reply; the command-line Claude Code that =ah claude= launches is not such a host (the real 2.1.322 session above). Design text; no requirement's wording changed.
   commits: cde478849b (landed on agents in b82bf5bafb, 2026-11-30)
 - spec: specs/Agent-Anti-Halting.md
   sections: Process Timeout Delivery and Periodic Backoff
@@ -437,7 +437,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 :executor: harness-specs
 :END:
 *** Deliverables
-- [ ] Every mention of the dotfiles launcher in agent-harbor =specs/= (=ai --ah-lite=, =ai= on =PATH=, =ai-restore-sessions=, =ai --record-event=, "the dotfiles =ai="; 73 lines in 29 files on 2026-11-27, including LU-AREQ5's title) restated as the Agent Harbor behaviour it relies on (for example =ah <agent>= in a tmux pane), with no change of meaning; an approved areq's wording changes only that way. =issues/= stay as recorded. False positives (the =ai= top-level domain) untouched.
+- [ ] Every mention of the dotfiles launcher in agent-harbor =specs/= (=ai --ah-lite=, =ai= on =PATH=, =ai-restore-sessions=, =ai --record-event=, "the dotfiles =ai="; 73 lines in 29 files on 2026-11-27, including LU-REQ5's title) restated as the Agent Harbor behaviour it relies on (for example =ah <agent>= in a tmux pane), with no change of meaning; an approved requirement's wording changes only that way. =issues/= stay as recorded. False positives (the =ai= top-level domain) untouched.
 *** Verification
 :PROPERTIES:
 :verification:
@@ -447,8 +447,8 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 :END:
 *** Evidence (2026-11-27, nixos-ci-bare-001:harness-specs@harness-mgr)
 - Restated in 25 files of =specs/= (the plan's grep matched 73 lines in 28 files, not 29), plus mentions the grep does not match: the launcher's =--no-tmux=, =--ah-name=, =--ah-replace= and =--ah-description= options, its =--sudo-session= prototype and =AI_REAL_SUDO=. An independent reviewer read every hunk against its original; its rejections were reworked.
-- LU-AREQ5 (approved): the heading and the body now name =ah <agent>= in a tmux pane; the operator's quotation in the rationale keeps its words, with the launcher replaced in brackets: "architecturally nothing prevents [the pane's launcher] and the =ah <agent>= under it from upgrading smoothly". FES-AREQ9 (approved): its example and observation name =ah <agent>= in a tmux pane.
-- Kept as they are: the tmux option names =@ai_live_pid= and =@ai_ah_lite= (the interface TMUX-AREQ1 reads), the evidence tmux name =ai:ahlite-default@agent-upgrades=, and =ah-lite= (Agent Harbor's own =originFrontEnd= value).
+- LU-REQ5 (approved): the heading and the body now name =ah <agent>= in a tmux pane; the operator's quotation in the rationale keeps its words, with the launcher replaced in brackets: "architecturally nothing prevents [the pane's launcher] and the =ah <agent>= under it from upgrading smoothly". FES-REQ9 (approved): its example and observation name =ah <agent>= in a tmux pane.
+- Kept as they are: the tmux option names =@ai_live_pid= and =@ai_ah_lite= (the interface TMUX-REQ1 reads), the evidence tmux name =ai:ahlite-default@agent-upgrades=, and =ah-lite= (Agent Harbor's own =originFrontEnd= value).
 - Not restated, so HMSG7 is not completed: the default of =cloud.events.coordinator-command=. Agent Harbor's code runs the program =ai= (=DEFAULT_COORDINATOR_PROGRAM= in =crates/ah-cli/src/cloud/watch.rs=), and restating the specs would change the default they document. Recorded as =issues/2026-11-27-the-cloud-watchers-default-coordinator-sink-runs-the-operators-personal-launcher.org=, which awaits the operator's decision.
 - Found during review: =issues/2026-11-27-a-crashed-viewer-under-a-launcher-that-stays-its-parent-is-not-reopened-in-place.org=.
 - Verification grep after the change:
@@ -468,7 +468,7 @@ specs/configuration-keys-inventory.md:488       (coordinator-command default: th
 :depends_on: HMSG6
 :END:
 *** Deliverables
-- [x] For ACM-AREQ1: a plan against Agent-Capability-Model.md § "Automated Capability-Model Upkeep CI Workflow" and what exists today (release watching, the real-agent matrices, capability verification such as HMSG6's, credential-switch measurements), as milestones for a follow-up campaign. Stop at the plan with =HMSG8 PLAN READY= and wait for the manager; implementation is not part of this campaign.
+- [x] For ACM-REQ1: a plan against Agent-Capability-Model.md § "Automated Capability-Model Upkeep CI Workflow" and what exists today (release watching, the real-agent matrices, capability verification such as HMSG6's, credential-switch measurements), as milestones for a follow-up campaign. Stop at the plan with =HMSG8 PLAN READY= and wait for the manager; implementation is not part of this campaign.
 *** Verification
 :PROPERTIES:
 :verification:
@@ -476,9 +476,9 @@ specs/configuration-keys-inventory.md:488       (coordinator-command default: th
   description: the follow-up campaign's milestones file lints with =ah lint= and is landed on =agents=
   evidence: the plan's path and landing sha
 :END:
-- Plan: =milestones/2026-11-30-Capability-Upkeep.milestones.org=, milestones UPK0-UPK10, each tracing to a step of § "Automated Capability-Model Upkeep CI Workflow" or a clause of ACM-AREQ1; =ah lint= passes on it. HMSG8 PLAN READY: it awaits the manager's review. Landing sha: landed on =agents= in 40b13bec11 (plan commit 63c639ec74), 2026-11-30.
+- Plan: =milestones/2026-11-30-Capability-Upkeep.milestones.org=, milestones UPK0-UPK10, each tracing to a step of § "Automated Capability-Model Upkeep CI Workflow" or a clause of ACM-REQ1; =ah lint= passes on it. HMSG8 PLAN READY: it awaits the manager's review. Landing sha: landed on =agents= in 40b13bec11 (plan commit 63c639ec74), 2026-11-30.
 - Found while surveying, and planned there rather than filed: the scheduled =update-agent-versions= runs execute =stable='s copy, which lacks the =GITHUB_TOKEN= fix, and each of its ten scheduled runs 2026-11-20..29 failed with HTTP 403 (none of the 40 since 2026-10-21 succeeded); its pull request targets =--base main=, which does not exist (UPK1). =capability-model-upkeep.yml= hard-codes =new_versions=[]=, so it reports success without detecting anything, while CM3 is marked completed (UPK1 corrects the status, UPK6 makes the detection real). The watcher does not watch minimax-code, and moves the cursor, grok and amp pins with no capability check (UPK0).
-- Spec amendments the plan needs, each for a named human's approval (UPK0): the section's scope against ACM-AREQ1's "capability records, fixtures and recognizers"; where a tracking record lives; how an in-use release outside a range, or a refusal, is reported; the detection latency; one detection pipeline instead of two; which agents and channels are watched; who proposes a pin move; which branch's scheduled definition runs; whether specs cite a record's range or repeat it.
+- Spec amendments the plan needs, each for a named human's approval (UPK0): the section's scope against ACM-REQ1's "capability records, fixtures and recognizers"; where a tracking record lives; how an in-use release outside a range, or a refusal, is reported; the detection latency; one detection pipeline instead of two; which agents and channels are watched; who proposes a pin move; which branch's scheduled definition runs; whether specs cite a record's range or repeat it.
 
 * Manager log
 - 2026-11-27: plan written by the session on m1-mini that received the notes.

@@ -219,17 +219,17 @@ fn a_proposal_is_in_the_ledger_before_it_lands_and_numbers_never_collide() {
     let fx = Fixture::new();
     let first = writes::propose(&fx.reader().read(), proposal("Ledger in the TUI"), now()).unwrap();
     // P-AREQ1..3 are on agents.
-    assert_eq!(first.id, "P-AREQ4");
-    assert_eq!(first.branch, "areq/propose-p-areq4");
+    assert_eq!(first.id, "P-REQ4");
+    assert_eq!(first.branch, "areq/propose-p-req4");
     let second =
         writes::propose(&fx.reader().read(), proposal("Ledger in the CLI"), now()).unwrap();
     assert_eq!(
-        second.id, "P-AREQ5",
+        second.id, "P-REQ5",
         "the pending proposal's number is taken"
     );
 
     let ledger = ledger(&fx);
-    let p4 = entry(&ledger, "product:P-AREQ4");
+    let p4 = entry(&ledger, "product:P-REQ4");
     assert_eq!(p4.stage, AreqStage::Proposed);
     assert!(p4.branches.is_empty(), "not on any branch read yet");
     assert_eq!(p4.conversation_id.as_deref(), Some("conv_7"));
@@ -241,7 +241,7 @@ fn a_proposal_is_in_the_ledger_before_it_lands_and_numbers_never_collide() {
     // Its proposer can withdraw it before it lands.
     writes::decide(
         &fx.reader().read(),
-        "product:P-AREQ4",
+        "product:P-REQ4",
         Decision::Withdraw {
             reason: Some("duplicate".into()),
         },
@@ -250,7 +250,7 @@ fn a_proposal_is_in_the_ledger_before_it_lands_and_numbers_never_collide() {
     )
     .unwrap();
     assert_eq!(
-        entry(&self::ledger(&fx), "product:P-AREQ4").stage,
+        entry(&self::ledger(&fx), "product:P-REQ4").stage,
         AreqStage::Withdrawn
     );
 }
@@ -262,7 +262,7 @@ fn a_policy_approved_proposal_is_agent_added_and_awaits_post_hoc_review() {
     p.status = CardStatus::ApprovedByPolicy("judgement".into());
     writes::propose(&fx.reader().read(), p, now()).unwrap();
     let ledger = ledger(&fx);
-    let p4 = entry(&ledger, "product:P-AREQ4");
+    let p4 = entry(&ledger, "product:P-REQ4");
     assert_eq!(p4.stage, AreqStage::Approved);
     assert_eq!(p4.provenance, Some(AreqProvenance::Agent));
     let review = AreqFilter {
@@ -270,11 +270,11 @@ fn a_policy_approved_proposal_is_agent_added_and_awaits_post_hoc_review() {
         ..Default::default()
     };
     let keys: Vec<String> = review.apply(&ledger).items.into_iter().map(|e| e.key).collect();
-    assert_eq!(keys, vec!["product:P-AREQ4"]);
+    assert_eq!(keys, vec!["product:P-REQ4"]);
 
     // The operator confirms it: operator-stated from then on.
-    approve(&fx, "product:P-AREQ4").unwrap();
-    let confirmed = entry(&self::ledger(&fx), "product:P-AREQ4");
+    approve(&fx, "product:P-REQ4").unwrap();
+    let confirmed = entry(&self::ledger(&fx), "product:P-REQ4");
     assert_eq!(confirmed.provenance, Some(AreqProvenance::Developer));
 }
 
@@ -293,7 +293,7 @@ fn a_proposal_goes_only_to_the_agentic_mainline_or_an_active_branch() {
     let prepared = writes::propose(&fx.reader().read(), s, now()).unwrap();
     assert_eq!(
         (prepared.id.as_str(), prepared.target.as_str()),
-        ("S-AREQ2", "latest")
+        ("S-REQ2", "latest")
     );
 }
 
@@ -352,4 +352,57 @@ fn land_registers_with_the_queue_and_pushes() {
         landing::land(&fx.reader().read(), "product:P-AREQ1", "s"),
         Err(OpError::NotFound(_))
     ));
+}
+
+#[test]
+fn cross_form_req_and_legacy_areq_reconcile_across_branches_and_writes_without_collision() {
+    let fx = Fixture::new();
+
+    // 1. Cross-form write lookup: addressing legacy `### P-AREQ2:` via `product:P-REQ2` locates and approves it,
+    // while non-existent `product:P-REQ99` and wrong-namespace `product:Q-REQ2` fail with NotFound.
+    assert!(matches!(
+        approve(&fx, "product:P-REQ99"),
+        Err(OpError::NotFound(_))
+    ));
+    assert!(matches!(
+        approve(&fx, "product:Q-REQ2"),
+        Err(OpError::NotFound(_))
+    ));
+    let prep = approve(&fx, "product:P-REQ2").unwrap();
+    assert_eq!(prep.repo, "product");
+
+    // 2. Cross-branch ledger merge + legacy milestone citation:
+    // Migrate `P-AREQ1` -> `P-REQ1` on `agents` while `dev` still holds `P-AREQ1` and a milestone cites `P-AREQ1`.
+    let spec_file = fx.repo("product").join("specs/Product.md");
+    let migrated = std::fs::read_to_string(&spec_file)
+        .unwrap()
+        .replace("### P-AREQ1:", "### P-REQ1:");
+    fx.commit_file("product", "agents", "specs/Product.md", &migrated);
+    fx.commit_file(
+        "product",
+        "agents",
+        "milestones/p.milestones.org",
+        &Fixture::plan("in_progress", "P-AREQ1"),
+    );
+
+    let l = ledger(&fx);
+    // `P-REQ1` on `agents` and `P-AREQ1` on `dev` merge into a single `product:P-REQ1` entry,
+    // without colliding with `P-AREQ2` or `P-AREQ3`.
+    let p1 = entry(&l, "product:P-REQ1");
+    assert!(
+        p1.branches.contains(&"agents".to_string()) && p1.branches.contains(&"dev".to_string())
+    );
+    assert_eq!(
+        p1.milestones.len(),
+        1,
+        "legacy P-AREQ1 milestone citation attaches to P-REQ1"
+    );
+    assert!(
+        !l.items.iter().any(|e| e.key == "product:P-AREQ1"),
+        "legacy P-AREQ1 on dev must merge into P-REQ1, not duplicate"
+    );
+    assert!(
+        l.items.iter().any(|e| matches!(e.id.as_deref(), Some("P-AREQ2" | "P-REQ2"))),
+        "sibling P-AREQ2 must not collide with P-REQ1"
+    );
 }

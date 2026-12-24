@@ -30,13 +30,13 @@ fleet manager, which the server maintains under `[fleet_manager]`, and
 
 ## Two Ways to Hold Context
 
-| Kind                    | Context is                                                                            | Kept current by                                                                   | Bounded by                                                                             | Instance                                                                                                                       |
-| ----------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| **Three-Group Rolling** | three external file groups (Workspace Index, Manager Behavior Files, Manager Journal) | a new session spawned per event, seeded in a fixed append-only order (2026-11-13) | **zero-compaction rolling restart** shifting the seed's journal baseline (`FM-AREQ24`) | [Fleet & campaign managers](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) |
-| **Accumulating**        | the history of a feed the agent consumed                                              | delivering new events as ordinary turns                                           | compaction at a token budget                                                           | Ad-hoc feed-consuming oracles                                                                                                  |
-| **Materialized**        | a synthetic session that read one artifact, plus an edit log                          | appending synthetic edits of the artifact                                         | a size budget on the artifact and periodic rebuild                                     | Ad-hoc artifact oracles ([Spec Index](Spec-Index-Agent.md) when standalone)                                                    |
+| Kind                    | Context is                                                                            | Kept current by                                                                   | Bounded by                                                                            | Instance                                                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Three-Group Rolling** | three external file groups (Workspace Index, Manager Behavior Files, Manager Journal) | a new session spawned per event, seeded in a fixed append-only order (2026-11-13) | **zero-compaction rolling restart** shifting the seed's journal baseline (`FM-REQ24`) | [Fleet & campaign managers](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) |
+| **Accumulating**        | the history of a feed the agent consumed                                              | delivering new events as ordinary turns                                           | compaction at a token budget                                                          | Ad-hoc feed-consuming oracles                                                                                                  |
+| **Materialized**        | a synthetic session that read one artifact, plus an edit log                          | appending synthetic edits of the artifact                                         | a size budget on the artifact and periodic rebuild                                    | Ad-hoc artifact oracles ([Spec Index](Spec-Index-Agent.md) when standalone)                                                    |
 
-A **Three-Group Rolling** manager session combines the best of both worlds (`FM-AREQ22`..`FM-AREQ25`):
+A **Three-Group Rolling** manager session combines the best of both worlds (`FM-REQ22`..`FM-REQ25`):
 all durable state lives on disk in the workspace root repository (which follows the
 `-pm` / `spec` always-latest branch model, `mainline = "latest"`) across the Workspace
 Index (`workspace-index-path`, default `.ah/workspace-index.md`), Manager Behavior Files
@@ -60,12 +60,12 @@ A persistent agent is addressed by its **handle**, written short, rather than by
 its session ID: `@coordinator`, `@spec-index`. The handle is the session's name,
 unique among the live sessions of its scope
 ([Session-Handles.md](Session-Handles.md)). The part declares it, and it resolves
-wherever `ah session` accepts a `SESSION_ID` (SH-AREQ7). An earlier draft called
+wherever `ah session` accepts a `SESSION_ID` (SH-REQ7). An earlier draft called
 this an alias; the `agent-upgrades` manager's 2026-11-06 decision D1 under R32
 made the alias and the handle one concept ("--name replaces the planned --alias,
 including Persistent-Agents.md"). When the server replaces the session behind a
 handle (a materialized rebuild, or a reset), it moves the handle to the
-replacement atomically (SH-AREQ5), so callers never track session IDs. Every move
+replacement atomically (SH-REQ5), so callers never track session IDs. Every move
 is recorded.
 The part also declares a one-line **description** ("Workspace overview and
 interventions", "Which specs matter for a task"), shown by `ah session list`
@@ -122,7 +122,7 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
    without restoring a filesystem snapshot. It covers agents that keep one
    native session file per session ID — Claude Code, Gemini CLI and Qwen Code.
 3. ☐ **A fork in TUI mode**
-   ([Manager Agent, FM-AREQ33](Manager-Agent.md#fm-areq33-manager-forks-can-run-in-an-agents-terminal-ui)).
+   ([Manager Agent, FM-REQ33](Manager-Agent.md#fm-req33-manager-forks-can-run-in-an-agents-terminal-ui)).
    Where the parent runs in its terminal UI, the fork runs in one too, so that
    the multiplexer shows the TUI behind each fork. It is a new TUI process
    started on the forked session, through the agent's own fork entry point: Claude

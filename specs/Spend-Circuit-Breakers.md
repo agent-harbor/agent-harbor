@@ -981,7 +981,7 @@ gate of its own.
       recorded (microdollars and Unix milliseconds). Its text says which work
       the breaker refuses and when it admits work again (item 8), and quotes
       no dollar amount
-      ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+      ([WebUI-PRD.md § WUI-REQ1](WebUI-PRD.md#wui-req1-no-dollar-costs-in-the-ui)).
       It carries the **approval of its window** (item 11): `extras.approval`
       names the route (`method`, `route`), the `window` and the CLI
       `command`, its amount left as `<delta>`, and its text says who raises
@@ -1249,7 +1249,7 @@ gate of its own.
       dollars. The REST projection carries them; the WebUI shows the spend
       as percentages of the ceilings and envelopes and the breaker's state,
       not as a spent or remaining dollar amount, because WebUI-PRD
-      [WUI-AREQ1](WebUI-PRD.md#wui-areq1) shows money as
+      [WUI-REQ1](WebUI-PRD.md#wui-req1) shows money as
       subscription-equivalent dollars and the currency rule (G1-6,
       §"Smart Inbox Escalation & Notification Routing") is pending (M8
       Outstanding Tasks).
@@ -1480,14 +1480,14 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
 
    **Money on the card (operator decision, 2026-11-25).** Asked which money
    the card shows under the amended
-   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), the operator chose,
+   [WebUI-PRD.md § WUI-REQ1](WebUI-PRD.md#wui-req1), the operator chose,
    verbatim: "Subscription-equiv. $". The spend so far and the requested
    top-up are to be shown in subscription-equivalent dollars, with the
    labelled API-rate equivalent and the savings in the card's details.
 
    This later decision governs the card. The operator's answer M5-5 of
    2026-11-24 (relayed by fm-mgr) said the card shows money "in the
-   account's currency" once WUI-AREQ1 allows it; WUI-AREQ1 is now amended,
+   account's currency" once WUI-REQ1 allows it; WUI-REQ1 is now amended,
    and the money form is the one above.
 
    **The card's currency (operator decision of 2026-11-29, G1-6; pending:
@@ -1515,8 +1515,8 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
      whether the card shows the rate and its date, and what the card shows
      when no rate is available (US dollars, labelled).
 
-   WUI-AREQ1 states the money form as subscription-equivalent _dollars_, so
-   this rule amends it too. WUI-AREQ1 is owned by the UX campaigns, which
+   WUI-REQ1 states the money form as subscription-equivalent _dollars_, so
+   this rule amends it too. WUI-REQ1 is owned by the UX campaigns, which
    amended it in `a0a474592ba` (2026-11-25, on their `ux-home` line), and
    the change must be agreed with them before either spec says it as
    approved (M5 Outstanding Tasks).
@@ -1603,7 +1603,7 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
      has the browser make the passkey assertion
      (`navigator.credentials.get`), sends the assertion, then sends the
      approval. A person with no registered passkey is told to register one
-     (APR-AREQ6's person-passkey registration), and nothing is sent.
+     (APR-REQ6's person-passkey registration), and nothing is sent.
    - `spend_approval_unconfirmed` is shown with its reason. When the person
      declined, the card says the approval was not made and changes nothing
      else. When the host cannot confirm the person, the card shows the
@@ -2151,7 +2151,7 @@ None of this is a `409`: the approval's own checks are unchanged.
 _Pending the operator's review (M5 Spec Changes, round N, M5-6)._ The
 WebUI approves with per-user approval rights, and each approval is
 confirmed per request, as
-[APR-AREQ6](Interactive-Login-Requests.md#apr-areq6-only-the-person-can-decide-a-request-or-drive-its-surface-even-on-the-agents-own-host-statusapproved)
+[APR-REQ6](Interactive-Login-Requests.md#apr-req6-only-the-person-can-decide-a-request-or-drive-its-surface-even-on-the-agents-own-host-statusapproved)
 requires. A budget approval moves money, so it is the person's decision, as
 deciding an approval request is: an agent that reaches the server as the
 same user must not be able to approve its own budget from a browser the
@@ -2202,12 +2202,12 @@ person left signed in. These rules hold for the three approval routes
      preview (`ApproveBudgetRequest.preview`, the G1-5 rule) writes nothing
      and needs no confirmation.
    - A missing, declined or unavailable confirmation refuses the approval
-     with `403 spend_approval_unconfirmed`, whose `detail` names APR-AREQ6
+     with `403 spend_approval_unconfirmed`, whose `detail` names APR-REQ6
      and the reason: the request carried no UI credential, the person
      declined, the host cannot confirm the person (no polkit agent, no
      Windows Hello), the person has no registered passkey, or no assertion
      was made for this approval. Nothing is written, and the refusal is
-     audited as the other APR-AREQ6 refusals are.
+     audited as the other APR-REQ6 refusals are.
 3. _Other callers._ A caller authenticated by an API key or a signed
    bearer token, and the local owner presenting the local approver
    credential (`ah session resume --approve-budget` on this machine), are
@@ -2222,7 +2222,7 @@ person left signed in. These rules hold for the three approval routes
    absent for an API key or a signed bearer token.
 
 The passkey purpose `budget_approval` is a purpose of the person-passkey
-routes of APR-AREQ6 (`POST /api/v1/person-passkeys/assertion/options` and
+routes of APR-REQ6 (`POST /api/v1/person-passkeys/assertion/options` and
 `POST /api/v1/person-passkeys/assertion`), beside `approval_request` and
 `payment_capability`.
 

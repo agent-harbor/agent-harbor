@@ -15,7 +15,7 @@ of upstream's prebuilt archive. The build serves three goals:
    off, as [Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)
    requires, so the app and its helpers still never run as a general interpreter.
    `ah-node` is the app's only Node.js runtime: on macOS from AHE-M3, on Linux and
-   Windows from AHE-M4. Releases do not wait for it ([AHE-AREQ4](#ahe-areq4-releases-do-not-wait-for-ah-node-and-our-electron-is-a-cached-build-artifact-statusapproved)):
+   Windows from AHE-M4. Releases do not wait for it ([AHE-REQ4](#ahe-req4-releases-do-not-wait-for-ah-node-and-our-electron-is-a-cached-build-artifact-statusapproved)):
    until then the app's Node.js programs run on `node` on `PATH`, with `RunAsNode` still
    off, on macOS until AHE-M3 and on Linux and Windows until AHE-M4.
 2. **Looking like a normal browser** to sites that detect automation, where the cause
@@ -27,7 +27,7 @@ The operator decided this on 2026-12-06 (ZK, relayed by voice-mgr), after the
 2026-11-25 decision of the Sensitive-Data-Sources owner to keep `RunAsNode` off, and
 approved this spec and its plan the same day: _Approved 2026-12-06 by ZK (BPP AHE)._ On
 2026-12-16 he replaced that decision's "macOS releases wait for AHE-M3, no interim
-runtime" with [AHE-AREQ4](#ahe-areq4-releases-do-not-wait-for-ah-node-and-our-electron-is-a-cached-build-artifact-statusapproved). The
+runtime" with [AHE-REQ4](#ahe-req4-releases-do-not-wait-for-ah-node-and-our-electron-is-a-cached-build-artifact-statusapproved). The
 plan is [Agent Harbor Electron](../milestones/2026-12-06-Agent-Harbor-Electron.milestones.org)
 (namespace AHE).
 
@@ -36,9 +36,9 @@ packaging owner), **The ah-node gate** (the Sensitive-Data-Sources owner reviews
 and **Browsing** (the operator reviews it directly; it changes how the browser
 automation specs use Electron and real Chrome).
 
-## Authoritative Requirements
+## Requirements
 
-### AHE-AREQ1: Every shipped Electron app runs Agent Harbor's own Electron build `[status:approved]`
+### AHE-REQ1: Every shipped Electron app runs Agent Harbor's own Electron build `[status:approved]`
 
 _Approved 2026-12-06 by ZK (BPP AHE)._ ☐ Not implemented (AHE-M1 to AHE-M4).
 
@@ -46,13 +46,13 @@ Every package that ships the Electron app uses Agent Harbor's build of the Elect
 release the app pins, made from upstream's source at that release's tag plus the
 patch set in this repository. No package ships upstream's prebuilt Electron once its
 platform's build is available (AHE-M2 for macOS, AHE-M4 for Linux and Windows).
-_Why:_ the gate (AHE-AREQ2) and any binary-level browsing change (AHE-AREQ3) need a
+_Why:_ the gate (AHE-REQ2) and any binary-level browsing change (AHE-REQ3) need a
 patched framework, and a patch is only shipped if we build it.
 _Observed by:_ the packaged framework's version string and its
 `AgentHarborElectronBuild` marker (the patch set's hash, written by the build), read by
 the release checks; the release job failing when the dist it is given lacks the marker.
 
-### AHE-AREQ2: Only `ah-node` can start the framework's Node.js `[status:approved]`
+### AHE-REQ2: Only `ah-node` can start the framework's Node.js `[status:approved]`
 
 _Approved 2026-12-06 by ZK (BPP AHE)_ for macOS. The gate's design was reviewed by the
 Sensitive-Data-Sources owner (subs-mgr, 2026-12-06: agreed, with the custody-refusal
@@ -83,7 +83,7 @@ app or its Helpers. On every platform:
    [Key custody refuses ah-node](#key-custody-refuses-ah-node)).
 
 Until `ah-node` ships (AHE-M3 on macOS, AHE-M4 on Linux and Windows), the app's Node.js
-programs run on `node` on `PATH` with the fuses above still off (AHE-AREQ4).
+programs run on `node` on `PATH` with the fuses above still off (AHE-REQ4).
 
 _Why:_ Sensitive-Store-Key-Custody.md's Client hardening, and the Sensitive-Data-Sources
 owner's conditions of 2026-11-25: the code that runs arbitrary JavaScript must not be a
@@ -96,7 +96,7 @@ read from the packaged runtime; `ah-node`'s permissions; the key-custody service
 refusing a connection from `ah-node`; and `ah-node` defining no V8 or Node.js code of
 its own and staying under 100 KiB.
 
-### AHE-AREQ3: Browsing changes are measured against a stock Chrome control `[status:approved]`
+### AHE-REQ3: Browsing changes are measured against a stock Chrome control `[status:approved]`
 
 _Approved 2026-12-06 by ZK (BPP AHE)_, the [Browsing](#browsing) part as written.
 ☐ Not implemented (AHE-M5).
@@ -111,16 +111,16 @@ has no measured signal yet; patching Chromium blind costs a rebase on every upgr
 no known gain.
 _Observed by:_ the measurement report (AHE-M5) listing each difference and its fix.
 
-### AHE-AREQ4: Releases do not wait for ah-node, and our Electron is a cached build artifact `[status:approved]`
+### AHE-REQ4: Releases do not wait for ah-node, and our Electron is a cached build artifact `[status:approved]`
 
 _Approved 2026-12-16 by ZK (operator decision, relayed by agent-upgrades)._ It replaces
 the decision of 2026-12-06 that macOS releases wait for AHE-M3 with no interim runtime.
 ☐ Not implemented (AHE-M1, AHE-M2).
 
 - **ah-node does not block releases.** `ah-node` stays required in the long term
-  (AHE-AREQ2). Until AHE-M3 ships it on macOS, the macOS app's Node.js programs run on
+  (AHE-REQ2). Until AHE-M3 ships it on macOS, the macOS app's Node.js programs run on
   `node` on `PATH` with `RunAsNode` off, as on Linux and Windows until AHE-M4
-  ([Packaging.md PKG-AREQ11](Packaging.md#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)
+  ([Packaging.md PKG-REQ11](Packaging.md#pkg-req11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)
   owns that runtime choice).
 - **The build starts now, as a cached artifact.** Work on our Electron build proceeds
   at once (AHE-M1). Each build's dist archive is built once on a build executor, stored
@@ -142,7 +142,7 @@ jobs and `nix/macos-app.nix` fetch the recorded archive and refuse another hash)
 
 - The app pins one upstream Electron release (`electron-app/package.json`), and the
   build uses exactly that tag. The first build is the Electron 44 release that
-  [Packaging.md PKG-AREQ7](Packaging.md) and PKG-AREQ9 already target (the Agent
+  [Packaging.md PKG-REQ7](Packaging.md) and PKG-REQ9 already target (the Agent
   Harbor nixpkgs fork's current 44.x).
 - Security releases of the pinned major are taken within 14 days of their upstream
   release. A major is left before upstream stops supporting it (upstream supports its
@@ -164,7 +164,7 @@ and which test covers it.
   the guidelines' upstream-patch process. The gate is Agent Harbor-specific and stays
   ours.
 - **Minimal by design.** The set starts with the gate alone. Browsing patches join only
-  under AHE-AREQ3.
+  under AHE-REQ3.
 
 ### Build executors and CI
 
@@ -224,7 +224,7 @@ and which test covers it.
   against our build once it exists, so a difference shows up before a release.
 - A platform whose build is not yet available keeps upstream's prebuilt Electron, and
   its release checks say so.
-- No release waits for `ah-node` (AHE-AREQ4): a release made before AHE-M3 (macOS) or
+- No release waits for `ah-node` (AHE-REQ4): a release made before AHE-M3 (macOS) or
   AHE-M4 (Linux, Windows) ships our build, or upstream's where ours is not yet
   available, with the fuses off and the app's Node.js programs on `node` on `PATH`.
 
@@ -429,7 +429,7 @@ ah-node [node-options] [script.js | -e <code> | -p <code> | -] [arguments]
   [Entitlements and permissions](#entitlements-and-permissions) says.
 - Users do not call `ah-node` directly. The app's launchers name it: `claude-code-acp`'s
   launcher, the automatic Node.js choice and Appium
-  ([Packaging.md PKG-AREQ11](Packaging.md#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
+  ([Packaging.md PKG-REQ11](Packaging.md#pkg-req11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
 
 ### What the gate does not stop
 
@@ -454,7 +454,7 @@ Harbor's own Electron:
   pages and on the sites the operator names. Each difference is fixed in application
   code where it can be (User-Agent client hints matching the User-Agent, the in-page
   automation tells the real-Chrome launches already remove); a difference inside the
-  binaries gets a patch under AHE-AREQ3.
+  binaries gets a patch under AHE-REQ3.
 - **Real browser chrome (AHE-M6).** Browser sessions handed to the user show an address
   bar with the page's origin, back, forward and reload: in a top-level window when the
   user is at the machine, and in the remote view when the session is remote. This is
