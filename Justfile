@@ -974,6 +974,10 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 test-session-import-reconcile:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_session_import_reconcile.py
 
+# The session search's acceptance comparison's tests (Fleet-Session-Archive.md §4, "The acceptance comparison").
+test-session-search-baseline-compare:
+    cd "{{root-dir}}" && python3 -m unittest scripts/test_session_search_baseline_compare.py
+
 # The cache-substitution verdict's tests, three real build reports included.
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py

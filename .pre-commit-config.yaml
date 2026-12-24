@@ -607,6 +607,17 @@ repos:
         files: ^(?:scripts/app_icon/.*|scripts/generate-electron-icons\.sh|specs/Brand-Style-Guide\.md|electron-app/assets/(?:icon\.(?:svg|png|icns|ico)|icons/.*\.png)|assets/(?:icon\.(?:png|icns|ico)|favicon\.ico)|webui/app/public/favicon\.ico|webui/app/src/assets/agent-harbor-icon\.png|apps/(?:agent-harbor\.com|docs\.agent-harbor\.com)/app/favicon\.ico)$
         pass_filenames: false
 
+      - id: verify-session-search-baseline-compare
+        name: verify the session search's acceptance comparison
+        # scripts/session_search_baseline_compare.py decides whether the
+        # session search is accepted (Fleet-Session-Archive.md §4, "The
+        # acceptance comparison"), and runs only by hand. This runs its tests
+        # on every change to it, so a wrong verdict is caught here.
+        entry: python3 -m unittest scripts/test_session_search_baseline_compare.py
+        language: system
+        files: ^scripts/(?:test_)?session_search_baseline_compare\.py$
+        pass_filenames: false
+
       - id: verify-macos-app-assembly
         name: verify the Nix macOS app assembly scripts
         # The `agent-harbor-macos-app` flake output (nix/macos-app.nix) runs
