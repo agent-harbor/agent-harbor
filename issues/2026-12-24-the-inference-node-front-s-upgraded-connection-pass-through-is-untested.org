@@ -1,0 +1,42 @@
+#+TITLE: The key-checking front's pass-through of keep-alive and upgraded (WebSocket) connections is untested, though the test file says it is covered
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 884200ca67
+  :area: =crates/ah-inference-node/tests/front.rs=
+  :severity: low
+  :classification: UNTESTED
+  :found_by: IN1 gap audit against specs/Inference-Node.md
+  :END:
+
+* Observed
+
+  The header of crates/ah-inference-node/tests/front.rs:12@884200ca67 says the tests check
+  that a keyed request passes "through byte for byte, including a long-lived upgraded
+  connection". The three tests send single plain GET requests; none opens a second request on
+  the same connection or performs an HTTP upgrade. =git grep -niE 'upgrade|websocket|keep-alive'=
+  over crates/ah-inference-node/tests finds only that header line.
+
+* Expected
+
+  specs/Inference-Node.md@884200ca67 § Configuration :359: with the key, "the front passes
+  that connection through byte for byte, keep-alive requests and WebSocket upgrades
+  included". IN-AREQ9 :212: "every endpoint requires a bearer key, the talker's WebSocket
+  included".
+
+* Evidence
+
+  Code reading at 884200ca67 (read, not run).
+
+* Related
+
+  - milestones/2026-11-27-Inference-Node.milestones.org IN1 (the key check, IN-AREQ9)
+
+* Confirmation
+
+  Not yet confirmed by a test. What would show it: a test in tests/front.rs whose fixture
+  backend accepts a WebSocket upgrade and echoes frames; through the front with the key the
+  upgrade answers 101 and a frame round-trips, and a second keep-alive request on the same
+  connection reaches the backend; without the key the upgrade request gets 401 and the
+  backend sees no connection. Control: the existing plain-GET test passes today.
