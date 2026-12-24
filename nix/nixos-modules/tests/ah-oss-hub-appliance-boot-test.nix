@@ -67,6 +67,12 @@
 #   owner's key hash, the internal CA's root and the enrollment state byte for
 #   byte, the owner's API key and its draft still served, no bootstrap token,
 #   the first-boot unit skipped, and the new creator key accepted for `admin`.
+#   The volume also carries an unconsumed handoff of the former launch (as a
+#   refused boot leaves it): the new launch's handoff replaces it, and the
+#   former creator key is refused. A probe then puts a handoff on the root
+#   file system under the mount, as cloud-init leaves it when it writes before
+#   the mount, and restarts the mount unit: this launch's copy must replace
+#   the one on the volume.
 #
 # Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
 # TLS Mode and Database, § 8 scenarios internal-ca/sqlite and the refusals that
@@ -168,7 +174,10 @@
 #   touched;
 # * `sqlitevolpg`: a retained volume that holds SQLite hub state, asked for
 #   PostgreSQL: refused likewise, the SQLite file untouched and no
-#   `postgresql/` created.
+#   `postgresql/` created. The volume's root is owned by a uid that is not
+#   this image's `ah` and has an unusual mode (another image wrote it): the
+#   refused boot leaves both as they were, and no boot-time tmpfiles rule
+#   names the volume.
 #
 # Changing the choice on purpose (spec § 5, `ah server hub-select --reset`; at
 # the end of the `aws` machine's run, after its reboot): the command refuses
@@ -504,6 +513,8 @@ let
         truncate -s 256M "$out"
         mkfs.ext4 -q -L ah-data -d content "$out"
       '';
+  retainedRootOwner = "4242:4242";
+  retainedRootMode = "40751";
   retainedSqliteVolume =
     pkgs.runCommand "ah-data-retained-sqlite.raw"
       {
@@ -517,7 +528,14 @@ let
         sqlite3 content/db/daemon.sqlite \
           "CREATE TABLE ah_schema_migrations (version INTEGER NOT NULL); INSERT INTO ah_schema_migrations VALUES (1); CREATE TABLE sessions (id TEXT); INSERT INTO sessions VALUES ('earlier-instance');"
         truncate -s 256M "$out"
-        mkfs.ext4 -q -L ah-data -d content "$out"
+        # The root as another image's hub left it: an owner that is not this
+        # image's `ah` (the account has no fixed uid) and a mode no rule here
+        # sets. `mkfs.ext4 -d` does not copy the source directory's mode to
+        # the root, so debugfs sets it.
+        mkfs.ext4 -q -L ah-data -E root_owner=${retainedRootOwner} -d content "$out"
+        debugfs -w -R 'sif / mode 0${retainedRootMode}' "$out"
+        debugfs -w -R 'sif / uid ${lib.head (lib.splitString ":" retainedRootOwner)}' "$out"
+        debugfs -w -R 'sif / gid ${lib.last (lib.splitString ":" retainedRootOwner)}' "$out"
       '';
 
   # A volume retained from an earlier instance: an ext4 file system labelled
@@ -1812,6 +1830,14 @@ pkgs.testers.runNixOSTest {
       sqlite_before = sqlitevolpg.execute(f"sha256sum {VOL}/db/daemon.sqlite")[1]
       expect(sqlitevolpg, "the document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
       check_refused(sqlitevolpg, "AH_DATABASE_BACKEND", "holds hub state in db/daemon.sqlite, but PostgreSQL is requested", ssh=False, retained=("db/daemon.sqlite",))
+      # Spec section 6, "exactly what it held": the root's owner and mode too.
+      # A boot-time `d` rule for the state directory would re-own and re-mode
+      # it whenever tmpfiles runs after the `nofail` mount, so none may exist.
+      expect(sqlitevolpg, "the fixture's root owner is not this image's ah", "test \"$(id -u ah)\" != ${lib.head (lib.splitString ":" retainedRootOwner)}")
+      expect(sqlitevolpg, "the refused boot left the volume root's owner and mode as the volume had them", f"test \"$(stat -c '%u:%g %a' {VOL})\" = '${retainedRootOwner} ${
+        lib.substring 2 3 retainedRootMode
+      }'")
+      expect(sqlitevolpg, "no boot-time tmpfiles rule names the data volume", f"! systemd-tmpfiles --cat-config | grep -E '^[^#]*[[:space:]]{VOL}(/|[[:space:]]|$)'")
       if sqlitevolpg.execute(f"sha256sum {VOL}/db/daemon.sqlite")[1] != sqlite_before:
           problems.append("[sqlitevolpg] the refused boot touched the SQLite database")
       expect(sqlitevolpg, "the SQLite data is intact", f"test \"$(sqlite3 {VOL}/db/daemon.sqlite 'SELECT id FROM sessions')\" = earlier-instance")
@@ -1913,6 +1939,14 @@ pkgs.testers.runNixOSTest {
       claimed_before = expect(recoverold, "the claimed hub's state is on the volume", "sha256sum " + " ".join(claimed_state))
       uuid_before = recoverold.execute(f"blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1)")[1].strip()
       finish(recoverold)
+      # The volume also carries an unconsumed handoff of the former launch, as a
+      # launch whose boot was refused leaves it: the former vm_id and creator
+      # key (the staged copy is that launch's payload). On this retained volume
+      # systemd mounts the label before cloud-init writes, so cloud-init writes
+      # the new launch's handoff straight over it; the other order (cloud-init
+      # first, the handoff on the root file system under the mount) is
+      # `move_payload`'s, probed after the checks of the new instance below.
+      recoverold.succeed(f"install -m 0600 -o root -g root {VOL}/enrollment-daemon/bootstrap.json {VOL}/bootstrap.json && grep -q ah-hub-recoverold {VOL}/bootstrap.json && sync")
       # Powered off: the volume is detached from a stopped instance.
       recoverold.shutdown()
 
@@ -1937,6 +1971,13 @@ pkgs.testers.runNixOSTest {
       recovernew.copy_from_host(RECOVERY_KEY, "/root/operator-key")
       recovernew.succeed("chmod 600 /root/operator-key")
       expect(recovernew, "ssh as admin with the NEW launch's creator key", ADMIN_SSH + "id -un | grep -qx admin", timeout=120)
+      # The former launch's key is not installed, although its unconsumed
+      # handoff was on the volume: the key comes only from this launch's
+      # handoff (spec § 5, "A retained volume with a different payload").
+      recovernew.copy_from_host(KEY, "/root/former-key")
+      recovernew.succeed("chmod 600 /root/former-key")
+      expect(recovernew, "ssh as admin with the FORMER launch's creator key is refused", "! " + ADMIN_SSH.replace("/root/operator-key", "/root/former-key") + "true")
+      expect(recovernew, "the former launch's handoff left no trace in admin's keys", "! grep -qF \"$(ssh-keygen -y -f /root/former-key | cut -d' ' -f2)\" ~admin/.ssh/authorized_keys")
       expect(recovernew, "the new launch's handoff is consumed", f"test ! -e {VOL}/bootstrap.json")
       expect(recovernew, "the payload consumer did not fail", "! systemctl is-failed --quiet ah-bootstrap-from-carrier.service")
       check_services(recovernew)
@@ -1972,6 +2013,26 @@ pkgs.testers.runNixOSTest {
       failed = recovernew.execute("systemctl --failed --no-legend --plain")[1].strip()
       if failed:
           problems.append(f"[recovernew] failed units:\n{failed}")
+      # `move_payload` (ah-hub-volume-mount.sh): a handoff that cloud-init wrote
+      # onto the root file system before the mount replaces an older one on the
+      # volume, which a launch whose boot was refused leaves unconsumed. The
+      # root file system's copy is reached through a bind mount of / (the volume
+      # hides it), and the unit is run again: its already-mounted branch moves
+      # the payload. The probe's files are removed afterwards.
+      recovernew.succeed(f"install -m 0600 -o root -g root {VOL}/enrollment-daemon/bootstrap.json {VOL}/bootstrap.json && grep -q ah-hub-recoverold {VOL}/bootstrap.json")
+      recovernew.succeed(
+          "mkdir -p /root/rootview && mount --bind / /root/rootview && "
+          "install -d -m 0700 /root/rootview/var/lib/ah && "
+          "printf '%s' '{\"probe\":\"this-launch-handoff\"}' > /root/probe-handoff.json && "
+          "install -m 0600 -o root -g root /root/probe-handoff.json /root/rootview/var/lib/ah/bootstrap.json && "
+          "umount /root/rootview"
+      )
+      expect(recovernew, "the mount unit runs again on the mounted volume", "systemctl restart ah-hub-volume-mount.service", timeout=120)
+      expect(recovernew, "this launch's handoff replaced the volume's older one", f"cmp -s /root/probe-handoff.json {VOL}/bootstrap.json")
+      expect(recovernew, "the moved handoff is root's and 0600", f"test \"$(stat -c '%u:%g %a' {VOL}/bootstrap.json)\" = '0:0 600'")
+      expect(recovernew, "no temporary handoff is left on the volume", f"test ! -e {VOL}/.bootstrap.json.new")
+      expect(recovernew, "the handoff is gone from the root file system", "mount --bind / /root/rootview && test ! -e /root/rootview/var/lib/ah/bootstrap.json; rc=$?; umount /root/rootview; exit $rc")
+      recovernew.succeed(f"rm -f {VOL}/bootstrap.json /root/probe-handoff.json")
       finish(recovernew)
       recovernew.shutdown()
 

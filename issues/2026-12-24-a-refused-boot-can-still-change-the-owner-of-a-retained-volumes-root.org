@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-12-24
   :observed_in: agent-harbor 917dd5b980 (review of the refused-boot fix of milestone M7b); not observed in a run
   :area: nix/nixos-modules/ah-fleet-hub.nix (=systemd.tmpfiles.rules=, the rule for =cfg.stateDir=); the hub account (=users.users.ah=, no fixed uid)
@@ -65,6 +65,26 @@
   Either way the boot test gains a check that a refused boot leaves the
   root's owner and mode as the volume had them, with a volume whose root
   is owned by another uid.
+
+* Resolution
+
+  The second direction above. Under runtime selection on a data volume
+  the module declares no boot-time tmpfiles rule for the state directory
+  at all (=ah-fleet-hub.nix=, =systemd.tmpfiles.rules=); the gated units
+  create and assert the root after a successful selection
+  (=layoutScript=), and the selection unit creates =config/= itself.
+  Before the mount, the launcher's =bootstrap.json= on the root file
+  system stays guarded by its own mode: every launcher document writes it
+  0600, owned by root, and the volume-mount unit moves it onto the volume
+  with the same mode.
+
+  The appliance boot test's =sqlitevolpg= volume now has a root owned by
+  4242:4242 with mode 0751. After its refused boot the test checks that
+  owner and mode are unchanged, that this image's =ah= is not uid 4242,
+  and that no tmpfiles rule names the volume. The evaluation test
+  =ah-fleet-hub-volume-eval-test= checks the same at evaluation: no rule
+  under runtime selection on a volume names =/var/lib/ah= (it had asserted a
+  boot-time rule for =identity/=, which the refused-boot fix removed).
 
 * Related
 

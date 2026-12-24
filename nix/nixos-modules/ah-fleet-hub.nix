@@ -1413,29 +1413,37 @@ in
     # hub (PostgreSQL, the backup job) find it; the hub re-asserts it on every
     # start (`layoutScript`).
     #
-    # Not with runtime selection, where only the root is created at boot. The
-    # volume's fstab entry may carry `nofail` (the appliance's does), and then
-    # its mount is only wanted by local-fs.target, not ordered before it, so
+    # Not with runtime selection on a data volume, where no boot-time rule
+    # touches the volume, not even its root. The volume's fstab entry may
+    # carry `nofail` (the appliance's does), and then its mount is only wanted
+    # by local-fs.target, not ordered before it, so
     # systemd-tmpfiles-setup.service can run after a retained volume (one that
-    # already carries the label) is mounted, and the rules would create the
-    # tree on the volume in a boot whose selection is then refused (spec
-    # § Runtime Selection, section 6: a refused selection leaves the volume
-    # unchanged). Every unit that uses the tree under runtime selection is
+    # already carries the label) is mounted. The rules would then create the
+    # tree on the volume, and the root's `d` rule would reset the owner and
+    # mode of the volume's existing root (tmpfiles adjusts both on an existing
+    # directory: https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html),
+    # in a boot whose selection is then refused (spec § Runtime Selection,
+    # section 6: a refused selection leaves the volume as it was). The hub
+    # account has no fixed uid, so a root written by another image would be
+    # re-owned. Every unit that uses the volume under runtime selection is
     # gated on the selection and creates what it needs after the mount:
-    # `layoutScript` in the hub's units and the SQLite backup,
-    # `ah-hub-postgres-dir` for `postgresql/`.
-    systemd.tmpfiles.rules = [
-      "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
-    ]
-    ++ lib.optionals (volume && !rt) (
-      map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
-      # Not with runtime selection: the rule runs before the mount and would
-      # land on the root file system, and `postgresql/` must not exist on the
-      # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
-      ++ lib.optional (
-        !rt && cfg.database.backend == "postgresql"
-      ) "d ${postgresParent} 0700 postgres postgres -"
-    );
+    # `layoutScript` in the hub's units and the SQLite backup (the root
+    # first), `ah-hub-postgres-dir` for `postgresql/`. The selection unit runs
+    # as root and creates `config/` itself. Before the mount, the launcher's
+    # payload that cloud-init writes under this path on the root file system
+    # is guarded by its own mode (0600, root) in every launcher document, not
+    # by the directory's.
+    systemd.tmpfiles.rules =
+      lib.optional (!(volume && rt)) "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
+      ++ lib.optionals (volume && !rt) (
+        map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
+        # Not with runtime selection: the rule runs before the mount and would
+        # land on the root file system, and `postgresql/` must not exist on the
+        # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
+        ++ lib.optional (
+          !rt && cfg.database.backend == "postgresql"
+        ) "d ${postgresParent} 0700 postgres postgres -"
+      );
 
     # PostgreSQL profile: the data tier on the volume, started after it is
     # mounted.

@@ -114,9 +114,15 @@ write_files:
 
       # cloud-init writes /var/lib/ah/bootstrap.json (the launcher's payload) onto the
       # root file system, before the volume is mounted there, and the mount hides it.
-      # Once the volume is mounted, move that copy onto the volume, unless the volume
-      # already holds one (a retained volume re-attached to a new server), and remove
-      # it from the root file system either way. The copy is read through a
+      # Once the volume is mounted, move that copy onto the volume and remove it from
+      # the root file system. This launch's copy replaces one the volume may already
+      # hold: a retained volume can carry an earlier launch's handoff that was never
+      # consumed (a refused boot leaves it), and the creator key is taken only from
+      # the handoff this launch wrote (specs/One-Click-Cloud-Launchers.md, "A retained
+      # volume with a different payload"). The replacement is a rename on the volume,
+      # so the file is always either the old handoff or the whole new one. When this
+      # boot wrote no handoff (a reboot), the volume's copy is left alone.
+      # The copy is read through a
       # non-recursive bind mount of / (which shows the root file system without the
       # volume on top), never from $MOUNTPOINT before the mount and never through a
       # second mount of the device: either could race whoever else mounts the volume
@@ -129,9 +135,8 @@ write_files:
         trap 'umount "$view" 2>/dev/null || true; rmdir "$view" 2>/dev/null || true' EXIT
         mount --bind / "$view"
         if [ -f "$view$MOUNTPOINT/bootstrap.json" ]; then
-          if [ ! -e "$MOUNTPOINT/bootstrap.json" ]; then
-            install -m 0600 "$view$MOUNTPOINT/bootstrap.json" "$MOUNTPOINT/bootstrap.json"
-          fi
+          install -m 0600 "$view$MOUNTPOINT/bootstrap.json" "$MOUNTPOINT/.bootstrap.json.new"
+          mv -f "$MOUNTPOINT/.bootstrap.json.new" "$MOUNTPOINT/bootstrap.json"
           rm -f "$view$MOUNTPOINT/bootstrap.json"
         fi
         umount "$view"

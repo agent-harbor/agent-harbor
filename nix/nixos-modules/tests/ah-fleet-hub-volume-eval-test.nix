@@ -670,8 +670,16 @@ let
       hasAny tlsBuildConfig "d /var/lib/ah/identity/tls-internal"
       && hasAny tlsBuildConfig "d /var/lib/ah/acme"
     )
-    ++ check "directories: identity/ itself was dropped" (
-      hasAny selectionConfig "d /var/lib/ah/identity 0700"
+    # No boot-time rule touches the volume under runtime selection, not even
+    # its root: tmpfiles can run after the `nofail` mount, and a `d` rule
+    # would create the tree on, or re-own the root of, a retained volume in a
+    # boot whose selection is then refused (spec § Runtime Selection,
+    # section 6). The gated units create the hierarchy after a successful
+    # selection (`layoutScript`), which the boot test checks.
+    ++ check "directories: a boot-time rule names the data volume under runtime selection" (
+      !(lib.any (rule: builtins.match "[^ ]+ +/var/lib/ah(/[^ ]*)?( .*)?" rule != null) (
+        rules selectionConfig
+      ))
     )
     # NixOS's `security.acme` is not used on the image: its certificates are
     # fixed at evaluation time. The appliance's ACME client is the hub
