@@ -905,7 +905,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
   of a fleet session) is the server's own, as is an answer to a held
   question (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, relayed
-  with the server's answer body), sent with the catalog entry's
+  with the server's answer body), as is a change of its question's tags
+  (`PATCH /api/v1/sessions/{id}/feedback/{request}/tags`, ☐ Proposed
+  2026-12-23, `ah inbox tag`; its answer's tags cleaned as every connected
+  server's tags are, [Agent-Feedback.md § Tags](Agent-Feedback.md#tags)),
+  sent with the catalog entry's
   credential and answered with the server's session plus its origin labels;
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable. An item with no `session`
@@ -1042,6 +1046,95 @@ An item's page shows the selector's one-line [explanation](#explanation) in a st
 in the status bar
 ([status-bar.md → STAT-22](Design-System/WebUI/status-bar.md#26-inbox-item-explanation-strip))
 while the operator arrived through Next, with the position ("2 of 5").
+
+## Searching the inbox
+
+☐ Proposed (2026-12-23). Serves
+[Agent-Feedback.md → AFB-REQ8](Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time)
+and [WebUI-PRD.md → WINBOX-REQ4](WebUI-PRD.md#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches).
+One grammar, one matcher, every surface: the server's `GET /api/v1/inbox?q=`
+([API.md § Inbox](REST-Service/API.md#inbox)), `ah inbox list --search`
+([CLI/inbox.md](CLI/inbox.md#ah-inbox-list)), the WebUI's `/inbox` page and the
+bell's list. The Rust matcher (`ah_rest_api_contract::inbox_search`) and the
+TypeScript one (`webui/shared/src/viewmodel/inbox-search.ts`) are proven to agree by
+one table of cases both test suites read
+(`crates/ah-rest-api-contract/tests/fixtures/inbox_search_cases.json`).
+
+**The query.** A search is a string of terms separated by whitespace: ASCII TAB
+through CR (U+0009..U+000D) and the Unicode space separators (`Zs`), and nothing
+else (not U+0085, U+2028, U+2029 or U+FEFF). Tags are trimmed at the same characters
+([Agent-Feedback.md § Tags](Agent-Feedback.md#tags)), so the server and the WebUI split
+and trim alike. A term is
+
+- `tag:<value>`: the item carries a tag equal to the value;
+- `session:<value>`: the value is a whole-token part of the item's originating
+  session (below);
+- a bare `<value>`: the value is part of one of the item's tags, or of its
+  originating session.
+
+A value may be written in double quotes to hold spaces (`tag:"release gate"`,
+`"Fix the parser"`); an unterminated quote runs to the end of the query. Inside
+quotes `\"` is a literal `"` and `\\` a literal `\` (`tag:"say \"hi\""` is the tag
+`say "hi"`); any other backslash is itself. A prefix is read only before the first
+quote (`"tag:x"` is the bare value `tag:x`). The prefixes `tag:` and `session:` are
+case-insensitive, and a term whose value is empty (`tag:`, `""`) is ignored. A query
+with no terms is no search. A surface that writes a term for a value (a tag pill, a
+session indicator) writes it bare when it holds no whitespace, quote or backslash,
+and otherwise quoted with `\` and `"` escaped, so it parses back as that value.
+
+**Matching.** Comparison ignores case (Unicode lower case). "Part of" is a substring
+test. "Whole-token part of" is a substring test at token boundaries: the character
+right before the value and the one right after it, where there are any, are outside
+`[A-Za-z0-9_-]` (`session:fix` matches a session titled "Fix the parser" but not
+one whose only name is `fix-parser`; `session:fix-parser` matches
+`host-a:fix-parser`). An item's **originating session** is the session that raised it, named by
+its id, its title, its handle's full form (`<qualifier>:<name>`) and name, and its
+`label`; an item no session raised is named by its `taskId` and `taskTitle`
+instead, and an item with neither (an unreviewed note, a call verdict no session
+started) has no originating session and matches no `session:` term. An item
+matches the query when it matches every term. Tags are those of the feedback
+request behind the item (its `tags`, [Agent-Feedback.md § Tags](Agent-Feedback.md#tags)):
+an `async_feedback` item's, and a `blocked_question`'s whose `requestId` names a
+feedback request; every other item has none.
+
+**Order and positions.** A search removes items and moves none: the matches keep
+the selector's order ([Order](#order), with its priority, boost, cache-warmth and
+recency rules) and each keeps its `position` in the whole inbox, as every other
+filter does. "k of M matching" counts in the matching set.
+
+**Search scopes Next and Back.** While a search is active and has matches, every
+way of stepping through the inbox steps through the matches only:
+
+- **Next** (the button beside the bell, Alt+], the `/inbox` page's Next, `ah inbox
+next`) opens the top of the recomputed matching set, excluding the item on
+  screen ([Stability](#stability) otherwise unchanged);
+- **Back** (Prev, Alt+[, the `/inbox` page's Back, `ah inbox prev`) walks back
+  through the visited items that match, skipping those that do not;
+- `j` / `k` on the `/inbox` page move through the matching cards, and the move to
+  the next card after an answer (and Auto-switch) lands on the next match;
+- the position strip says "k of M matching".
+
+While a search has no matches, Next and Back are disabled and the surface says so
+("No waiting item matches tag:bios") with a one-click **Clear search**; nothing
+falls back to the unsearched order. Clearing the search restores the whole order;
+the WebUI's Back skips the visited items that do not match without forgetting them,
+so after clearing it walks back through all of them. The server's cursors take the
+search on each move ([API.md § Inbox cursors](REST-Service/API.md#inbox-cursors-fes-m0-for-fes-m13)),
+where Back past a visited item that is not listed forgets it as it forgets an item
+that left.
+
+**Where the search lives.** The WebUI keeps one search per tab, shared by the
+`/inbox` page and the bell: the page's `?q=` is the search (a link with `?q=`
+opens it), and the bell's list shows it with its clear control, so leaving the
+page keeps Next walking the matches until it is cleared. A click on a tag pill or
+an originating-session indicator anywhere an item is shown sets the search to
+`tag:<tag>` or `session:<session id>` and opens `/inbox?q=…` on it, the first match
+focused. The session id is matched as a whole token, so the search finds that
+session and no other session whose id or name merely contains the id inside a longer
+token (bounded by characters in `[A-Za-z0-9_-]`); it does also find another session
+whose title or label holds the id as a whole token (a session titled "follow-up of
+<id>"). The bell's list shows the search with **Clear search**, which on `/inbox`
+also drops `?q=`.
 
 ## CLI and Streaming
 

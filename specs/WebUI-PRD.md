@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX WNOTES INBP collaprsed -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX WNOTES INBP collaprsed anwering changable -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -775,6 +775,10 @@ a simple, task-focused design with two main areas:
   > ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
   > Its content — the context panel, the input form, voice input — moves to that
   > page. The description below is the current behaviour.
+  > ☐ Its successors (the bell's list with Next beside it, and the `/inbox` page)
+  > show every question's tags and originating session as clickable pills, take a
+  > tag or session search, and step Next / Back through the matches only
+  > ([WINBOX-REQ4](#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches)).
 
   A focused, full-screen modal for addressing all tasks that need user input. Designed like a mail inbox with next/prev navigation.
   - **Trigger**: Clicking the Input Required Indicator, clicking a task card that's in waiting state, or automatically via auto-show inbox
@@ -1248,6 +1252,42 @@ somehow" (operator, 2026-12-03). Design brief: INBP-13.
 - One peek is open at a time. It reads the session's events only when opened;
   a closed card reads nothing. It follows `ui.motion`.
 - **Open session** still opens the task page.
+
+<a id="winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches"></a>
+
+### WINBOX-REQ4: The inbox is searched by tag or session, and Next and Back walk the matches `[status:proposed]`
+
+The inbox search takes a tag name or a session name. While a search has matches, Next
+and Back step only through them. A displayed question shows its tags and its
+originating session, and each is clickable: it moves the UI to that tag's or that
+session's search result. The tags themselves are
+[Agent-Feedback.md → AFB-REQ8](Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time).
+Operator, 2026-12-23, verbatim: "free-form tags associated with the questions. This
+should be present both in the current old school fleet development question anwering
+system and in the future agent harbor inbox. The tagging can be exposed through the
+CLIs. The tags should be changable by the agents at any time. The search function
+within agent harbor's inbox path and the question answering webui should allow a tag
+name or a session name to be entered. Active search with matches then changes the set
+of questions the user iterates through with the next/back buttons. When a particular
+question is being displayed, the UI should show both its tags and the originating
+session. Both indicators are clickable which then focuses/navigates the UI to the
+equivalent of a search result for the particular session name or tag name ... and
+yes, the search should allow entering a session name too". This page covers Agent
+Harbor's WebUI. The old-school fleet question-answering web UI (the fleet tooling's
+FastHTML questions app) is tracked there, not here. _Why:_ an operator working many
+sessions answers one theme or one session's questions in a run, and needs the inbox to
+narrow to that run and stay narrowed while they step through it. Design:
+[Design-System/WebUI/inbox-page.md § 3](Design-System/WebUI/inbox-page.md#3-search-tags-and-the-originating-session)
+(INBP-14..INBP-19; _Serves: AFB-REQ8, WINBOX-REQ4_). Grammar and scoped walk:
+[Inbox-Prioritization.md § Searching the inbox](Inbox-Prioritization.md#searching-the-inbox).
+
+- _Observed by:_ the shared matcher's case table (Rust and TypeScript), the
+  navigator's and the page ViewModel's tests (scoped Next / Back / `j` / `k`,
+  auto-advance, the empty match, `?q=` round trip, held forms through a tag
+  change), the page's component tests (pills render, click and keyboard
+  activation set the search and focus its first match; typing across the
+  debounce, Enter and Escape in the field) and the bell's list tests (a pill opens
+  the page on its first match; **Clear search** drops `?q=`).
 
 <a id="wnotes-req1-the-notes-page-lists-the-rough-notes"></a>
 

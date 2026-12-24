@@ -1,10 +1,10 @@
 ---
 title: Agent Feedback Subsystem
 status: Draft
-last_updated: 2026-12-16
+last_updated: 2026-12-23
 ---
 
-<!-- cspell:ignore prenents implemneted configurators -->
+<!-- cspell:ignore prenents implemneted configurators WINBOX anwering changable -->
 
 # Agent Feedback Subsystem
 
@@ -143,6 +143,32 @@ The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard
 ### AFB-REQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
 
 The portable subset (FastHTML) supports `<audio>` (and `<source>`, with `controls`, `preload`, `muted`, `loop`, `src`, `type`) so audio-review questions render without falling back to web-only, and admits a safe vector subset of SVG, inline `<svg>` and `<img>` whose source is an SVG file of the content directory or a `data:image/svg+xml` URL, rendered by an existing mature in-process SVG library. Audio, video and SVG are add-on modules of the FastHTML runtime: a client app compiles in only the ones it needs, and a client without one treats a form that uses it as it treats a non-portable form. Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to support audio. If it can support SVG with reasonable performance through existing mature libraries, this is on the table too" and "it can benefit from a modular implementation where audio, video and SVG are add-on modules that don't have to be compiled in all client apps". _Why:_ spoken notes, sound regressions and diagrams are often the shortest evidence for a decision, and a vector diagram stays sharp at every size and theme; keeping the media modular keeps small clients small. _Observed:_ `<audio>` and `<source>` with content-directory or `data:` sources, an inline `<svg>` diagram of the safe subset, and `<img src="diagram.svg">` pass `validatePortableForm`, while an external (`http:`, `https:`, `javascript:`) media source, `<script>`, `<foreignObject>`, animation elements, `<filter>`, an external `<image>` and any `on*` attribute inside `<svg>` each report a violation; the `notice-audio` and `inline-svg-diagram` fixtures validate as portable.
+
+<a id="afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time"></a>
+
+### AFB-REQ8: A question carries free-form tags agents change at any time `[status:proposed]`
+
+A question carries free-form tags. Agents change them at any time, and the CLIs
+expose them. The inbox search takes a tag name or a session name. The search half is
+[WebUI-PRD.md → WINBOX-REQ4](WebUI-PRD.md#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches).
+Operator, 2026-12-23, verbatim: "free-form tags associated with the questions. This
+should be present both in the current old school fleet development question anwering
+system and in the future agent harbor inbox. The tagging can be exposed through the
+CLIs. The tags should be changable by the agents at any time. The search function
+within agent harbor's inbox path and the question answering webui should allow a tag
+name or a session name to be entered. Active search with matches then changes the set
+of questions the user iterates through with the next/back buttons. When a particular
+question is being displayed, the UI should show both its tags and the originating
+session. Both indicators are clickable which then focuses/navigates the UI to the
+equivalent of a search result for the particular session name or tag name ... and
+yes, the search should allow entering a session name too". This page covers the Agent
+Harbor half. The old-school fleet question-answering half (the fleet tooling and its
+FastHTML questions app) is tracked there, not here. The design is
+[§ Tags](#tags). _Why:_ an agent knows facts about its question that the operator
+wants to sort and walk work by, and those facts change while the question waits.
+_Observed:_ a question created with a tag is found by searching for that tag; an
+agent's CLI call that changes the tags changes what an open inbox shows and finds,
+without losing an unsent answer.
 
 ## Feedback types
 
@@ -1364,6 +1390,102 @@ pending; a revision bumps `revision`, keeps the thread and appends the note, re-
 the referenced files, and reloads the WebUI and the terminal client with the draft of an
 unchanged field kept; revising a responded or withdrawn request is refused with `409`.
 
+## Tags
+
+_Serves: AFB-REQ8, WINBOX-REQ4._ ☐ Proposed (2026-12-23).
+
+Tags are free-form strings such as `sitting-at:workstation`, `bios` or
+`release-gate`. The asking agent sets them when it creates the request. Any caller
+allowed to change them (see "Who changes them" below) may add, remove, replace or
+clear them at any time while the request exists. It does so through REST, the
+TypeScript REST client, or the CLI (`ah feedback tag`, `ah inbox tag`).
+Every surface that shows the question shows its tags, and the inbox is searched by
+them.
+
+A request's `tags` is an ordered list of free-form strings. The server normalizes
+every list it is given, the same way at creation and on every change:
+
+- each tag is trimmed of surrounding whitespace; a tag left empty is dropped;
+- a tag holding a character of the Unicode general categories `Cc` (control),
+  `Cf` (format: bidirectional embeddings, overrides, isolates and marks,
+  zero-width characters, the soft hyphen, the byte-order mark, tag characters),
+  `Zl` (U+2028) or `Zp` (U+2029) is refused (`400`), so a tag cannot inject
+  control, bidirectional or zero-width format, or line/paragraph-separator code
+  points; the refusal names the code point;
+- a tag with `#` right after whitespace inside it (`a #b`) is refused (`400`):
+  tags are shown as `#tag`, so it would read as two tags;
+- a tag longer than 128 bytes (UTF-8) is refused (`400`);
+- duplicates are dropped, compared ignoring case, keeping the first spelling and
+  its place (tags keep the case they were given: `BIOS` stays `BIOS`, and a later
+  `bios` is a duplicate of it);
+- a list of more than 32 tags after this is refused (`400`).
+
+A refusal names the tag and the rule. Tags carry no structure the server reads: a
+colon in `sitting-at:workstation` is part of the tag. A request created without
+`tags` has none (`[]`), as does every request stored before tags existed.
+
+**Changing them.** Tags change at any time while the request exists, whatever its
+status (a pending request's tags are what the inbox searches; an answered one's are
+its record). The change is one call:
+
+```
+PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}/tags
+PATCH /api/v1/sessions/{sessionId}/feedback/{requestId}/tags
+Content-Type: application/json
+
+{ "add"?: ["release-gate"], "remove"?: ["bios"], "set"?: ["a", "b"], "clear"?: true }
+
+→ 200 OK  { "id": "…", "taskId": "…", "sessionId": "…", "tags": ["a", "b", "release-gate"] }
+```
+
+The operations apply in this order: `clear` (empties the list) or `set` (replaces
+it; `clear` and `set` together are `400`), then `remove` (each tag that equals one
+of the list's, ignoring case), then `add` (appended in order, a duplicate dropped).
+The result is normalized as above, and a body that names no operation is `400`. The
+session route finds the request by its id among the requests that session raised
+(`404` otherwise), so `ah inbox tag` can act on an inbox item by its session and
+`requestId`. A change that leaves the list as it was writes nothing, wakes no
+reader, logs nothing, and still answers `200`. On a daemon, the session route
+forwards a change for a connected server's session to that server, which applies
+it ([REST-Service/API.md → List / get / respond / withdraw](REST-Service/API.md#list--get--respond--withdraw)).
+
+**Tags from other servers.** A connected server, or a hand-off target whose request
+is mirrored here, may not enforce these rules (an older server, or one not trusted).
+Its tags are cleaned wherever they enter: every `Cc`, `Cf`, `Zl` or `Zp` character is
+removed, and each tag is trimmed, cut to 128 bytes and dropped when empty, when it has
+`#` right after whitespace, or when it is a case duplicate, at most 32 kept
+(`ah_rest_api_contract::sanitize_remote_tags`). The CLI prints any such character as
+`\u{XXXX}`, never raw. A mirror's tags follow the remote request's while both wait; a
+local `PATCH` on a mirror is refused (`409`).
+
+A change wakes the inbox's live readers: `GET /api/v1/inbox/events` sends a
+`changed` frame with reason `rank` (an item's content changed), and every surface
+showing the item reads it again under its own refresh rule
+([WebUI-PRD.md → WINBOX-REQ1](WebUI-PRD.md#winbox-req1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed),
+"A read never takes a form away"). The request's session log records a
+`feedback_tags_changed` event (`{ "feedbackId", "tags" }`).
+
+**Where tags show.** `tags` is on every feedback request the API returns
+(`FeedbackResponse`), on the inbox item of an `async_feedback` request, and on a
+`blocked_question` item whose `requestId` names a feedback request
+([REST-Service/API.md § Inbox](REST-Service/API.md#inbox)). `GET
+/api/v1/tasks/{taskId}/feedback?tag=<tag>` lists only the requests carrying the tag
+(ignoring case), and `GET /api/v1/inbox?q=` searches them
+([Inbox-Prioritization.md § Searching the inbox](Inbox-Prioritization.md#searching-the-inbox)).
+
+**Who changes them.** Any REST caller that may create or withdraw a request on the task
+may change its tags (`ah feedback tag`, `ah inbox tag`, `js-libs/rest-client`'s
+`updateFeedbackTags` and `updateSessionFeedbackTags`): an agent with REST access, a
+worker session, the operator. Neither a restricted Manager token (FM23) nor
+`TaskOrchestrationSDK`'s `AhSdkToken` (`crates/ah-rest-server/src/sdk_auth.rs`, which
+allows `GET`, `POST`, `PUT` and `DELETE` under `/feedback`, so `tags` on creation and
+reads work, while `PATCH` is refused `403`) may call `PATCH …/tags`: neither tags route
+is on the Manager-token or `AhSdkToken` `PATCH` allowlist
+(`crates/ah-rest-server/src/manager_consent.rs`, `sdk_auth.rs`), so both get `403`.
+Adding them is left to an explicit operator decision on token scope; until then a
+caller holding only a Manager or SDK token passes initial `tags` on creation and asks
+the operator or a REST-authenticated caller to re-tag.
+
 ## Speculative exploration
 
 While a request is pending, the agent may research every answer it might
@@ -1484,7 +1606,8 @@ Content-Type: application/json
   "attachDiffs"?: ["3f2a9c1"],
   "autoAttach"?: true,                   // false: package only attachFiles / attachDiffs
   "priorityBoost"?: false,               // the asker asks for one level sooner (never urgent)
-  "boostReason"?: "string"               // why, at most 160 characters; implies priorityBoost
+  "boostReason"?: "string",              // why, at most 160 characters; implies priorityBoost
+  "tags"?: ["bios", "sitting-at:workstation"]  // free-form, normalized (§ Tags); default []
 }
 
 → 201 Created
@@ -1504,6 +1627,7 @@ Content-Type: application/json
   "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
   "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] },
   "revision": 1,
+  "tags": ["bios", "sitting-at:workstation"],
   "referencedFiles"?: [{ "id": "f1", "label": "crates/ah-recorder/src/link_resolver.rs", "origin": "host:/…/link_resolver.rs", "kind": "file", "src": "files/ah-recorder--src--link_resolver.rs", "size": 18211 }],
   "packaging"?: [{ "mention": "config/.env.local", "outcome": "blocked", "reason": ".env*" }]
 }
@@ -1812,6 +1936,10 @@ it as a timeline.
 A request's speculative exploration (see "Speculative exploration") is part of
 the database row and is returned with the request, so it outlives the sessions
 it names.
+
+A request's tags (see "Tags") are a column of its row (`tags`, a JSON array, `[]`
+by default; the migration that adds it gives every existing row `[]`), so a
+change survives a restart and every reader of the row sees it.
 
 ## Asynchronous questions from the LLM proxy
 

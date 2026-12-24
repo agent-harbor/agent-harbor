@@ -3403,6 +3403,25 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   `budget_approval_required`, `security_approval`, `areq_approval`,
   `interactive_command`, `call_verdict` or `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
+- ☐ `tags` (AFB-REQ8, proposed 2026-12-23): the tags of the feedback request
+  behind the item, on an `async_feedback` item and on a `blocked_question` whose
+  `requestId` names a feedback request; omitted when empty. The item's
+  originating session is its `session` (`id`, `title`, `handle`, `label`), or
+  `taskId` and `taskTitle` on an item no session raised. A tag change wakes the
+  inbox stream (`rank`).
+- ☐ Search (WINBOX-REQ4, proposed 2026-12-23): `?q=<query>` keeps only the
+  items matching the inbox search grammar
+  ([Inbox-Prioritization.md § Searching the inbox](../Inbox-Prioritization.md#searching-the-inbox));
+  `?tag=<tag>` adds the term `tag:<tag>` and `?session=<name>` the term
+  `session:<name>` to it, so `?tag=bios&session=fix-parser` keeps the items
+  tagged `bios` of a session named like `fix-parser`. Like `live_blocking`, a
+  search removes items and moves none: the matches keep the selector's order and
+  their `position` in the whole inbox. A daemon applies it after merging its
+  fleet's items, so a connected server's items are searched by the tags they
+  carry. A cursor read (`?cursor=`) with a search reports the cursor's place
+  among the matches, and `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`
+  take the same `q`, `tag` and `session` and move through the matches only
+  ([Inbox cursors](#inbox-cursors-fes-m0-for-fes-m13)).
 - A `login_expired` item (the agent's own login expired and ended its turn,
   [Session-Activity-States.md § An expired login](../Session-Activity-States.md#an-expired-login))
   carries `rotation`: `outcome` (`rotating` while credential rotation runs;
@@ -6103,6 +6122,12 @@ A feedback request flows through four stages:
     `information`, `custom_form`. See [Agent-Feedback.md §Feedback types](../Agent-Feedback.md#feedback-types)
     for the per-type response shapes.
   - `question` _(required)_: Markdown text rendered above the controls.
+  - ☐ `tags` _(optional)_: free-form tags, normalized and bounded as in
+    [Agent-Feedback.md § Tags](../Agent-Feedback.md#tags) (trimmed, no control,
+    format or line/paragraph-separator characters, no `#` after whitespace, at
+    most 128 bytes each, case-insensitive duplicates dropped, at
+    most 32); a tag the rules refuse is `400` naming it. Absent means `[]`. Every
+    feedback request the API returns carries its `tags` (AFB-REQ8).
   - `attachments` _(optional)_: array of [`MediaAttachment`](../Agent-Feedback.md#attachment-data-model).
     Allowed for every type. Cumulative limit per request: 50 MiB across
     all attachments and content files combined. A mockup derived from the
@@ -6302,7 +6327,11 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   and filtering.
 
   Query parameters: `status` (`pending`, `answered`, `expired`, `withdrawn`),
-  `type` (any of the five types), `page`, `perPage` (default 20).
+  `type` (any of the five types), `page`, `perPage` (default 20). ☐ `tag`: only
+  the requests carrying that tag (compared ignoring case); `q`: only the requests
+  matching the inbox search grammar over their tags and their session id
+  ([Inbox-Prioritization.md § Searching the inbox](../Inbox-Prioritization.md#searching-the-inbox)).
+  Each item carries its `tags`.
 
   Response `200 OK`:
 
@@ -6326,6 +6355,48 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
   Full request with `attachments`, `options`, and (once answered) the
   `response` object.
+
+- ☐ `PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}/tags`
+- ☐ `PATCH /api/v1/sessions/{sessionId}/feedback/{requestId}/tags`
+
+  Change a request's tags at any time, whatever its status (AFB-REQ8;
+  [Agent-Feedback.md § Tags](../Agent-Feedback.md#tags)). Body: any of `add`
+  (array), `remove` (array), `set` (array), `clear` (`true`), applied `clear` or
+  `set`, then `remove`, then `add`; `set` with `clear`, or a body with no
+  operation, is `400`, as is a tag the normalization refuses. The session form
+  finds the request among those the session raised (`404` otherwise), so a
+  client holding an inbox item's `session.id` and `requestId` needs no task id.
+
+  Response `200 OK`: `{ "id", "taskId", "sessionId"?, "tags" }`, the tags after
+  the change. The change wakes `GET /api/v1/inbox/events` (a `changed` frame,
+  reason `rank`) and is logged on the session as `feedback_tags_changed`. A
+  change that leaves the tags as they are is a true no-op: it answers `200`
+  with the stored tags, writes nothing, sends no frame and logs nothing.
+
+  Neither a restricted Manager token (FM23) nor `TaskOrchestrationSDK`'s
+  `AhSdkToken` may call either route (`403`): neither route is on the
+  Manager-token or `AhSdkToken` `PATCH` allowlist, pending an operator
+  decision on token scope ([Agent-Feedback.md § Tags](../Agent-Feedback.md#tags),
+  "Who changes them").
+
+  On a daemon, the session form forwards a change for a session of a connected
+  server (a fleet item of its merged inbox, which the daemon's fleet index
+  lists and the daemon does not hold) to that server's same route, as the
+  answer route forwards an answer
+  ([Inbox-Prioritization.md § A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
+  That server's answer is relayed, its `tags` cleaned as every connected
+  server's tags are (below), and its refusal (`400`, `404`) is relayed with
+  its status. The task form is not forwarded: a connected server's item with no
+  session is `404` there.
+
+  **Tags from other servers.** The tags a daemon shows of a connected server's
+  items, and those a hand-off relay's mirror carries (kept in step with the
+  remote request while both wait), are cleaned whatever that server allowed:
+  every character a tag may not hold (`Cc`, `Cf`, `Zl`, `Zp`) is removed, each
+  tag trimmed and cut to 128 bytes, an emptied tag, a tag with `#` right after
+  whitespace, or a case-duplicate tag dropped, and at most 32 kept. A local
+  `PATCH` on a hand-off mirror is refused (`409`). The CLI also prints any
+  such character of a tag as `\u{XXXX}`, never raw.
 
 - `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
 
@@ -12452,6 +12523,8 @@ claims that an endpoint exists.
 | implemented | POST /api/v1/agentharborfs/branches/{id}/prefetch            | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
 | implemented | GET /api/v1/tasks/{id}/feedback                              | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                        | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
+| implemented | PATCH /api/v1/tasks/{id}/feedback/{fid}/tags                 | ah feedback tag <FEEDBACK_ID> --task <TASK_ID> --add <TAG>                  | AFB-REQ8                                                                                   |
+| implemented | PATCH /api/v1/sessions/{id}/feedback/{request}/tags          | ah inbox tag <ITEM_ID> --add <TAG>                                          | AFB-REQ8; resolves the item's session and requestId                                        |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond               | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
 | partial     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-REQ1)                                           | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                     | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |

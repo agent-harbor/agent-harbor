@@ -5,6 +5,7 @@
 ---
 
 > **Status:** ☐ Proposed (2026-10-23), except `answer` and `approve`, approved 2026-11-26
+> (below); `tag` and the search options of `list` were proposed 2026-12-23
 > (below). `ah inbox list` is implemented (Inbox
 > Prioritization M4, 2026-11-04) without `--executor` and `--launched-by`;
 > `watch`, `next` and `prev` are not. Behaviour is specified in
@@ -19,8 +20,10 @@ none of them has to re-derive what needs attention or in which order. Every comm
 reads the order the server's [next-item selector](../Inbox-Prioritization.md#next-item-selector)
 computes; none computes its own.
 
-All commands accept `--hub <NAME>` and resolve and authenticate it as
-`ah session` does ([session.md](session.md#ah-session-list)). In Connected Servers
+All commands are to accept `--hub <NAME>` and resolve and authenticate it as
+`ah session` does ([session.md](session.md#ah-session-list)); until the rename below
+lands, the implemented ones (`ah inbox list`, `answer`, `approve`, `tag`) take
+`--server <NAME|URL>` instead, and refuse `--hub`. In Connected Servers
 Mode the local daemon federates the inbox across connected hubs, and each item
 names its hub.
 
@@ -99,8 +102,23 @@ OPTIONS
                              for the browser handoffs below)
   --live-blocking            Only the questions a running agent is blocked on
                              now (`blockingLive`); no browser handoffs
+  --search <QUERY>           Only items matching the inbox search: tag names,
+                             session names, `tag:<NAME>`, `session:<NAME>`
+                             (Inbox-Prioritization.md, "Searching the inbox");
+                             no browser handoffs
+  --tag <TAG>                Only items tagged TAG (adds `tag:<TAG>` to the
+                             search); no browser handoffs
+  --session <QUERY>          Only items whose originating session's id, title,
+                             handle or label contains QUERY as a whole token (adds
+                             `session:<QUERY>` to the search); no browser handoffs
   --json                     A JSON array of the item objects (shape below)
-  --hub <NAME>                Target hub
+  --server <NAME|URL>        The server to read: a catalog name or a URL (default:
+                             the local daemon). `--remote-server` and the other
+                             shared REST client flags are documented once in
+                             README.md
+
+  NOT IMPLEMENTED: `--hub <NAME>` (FOBS-REQ16; see "Renamed" above).
+  The code takes `--server` until the rename lands.
 
   NOT IMPLEMENTED: `--executor <NAME|ID>` (only items of sessions running on
   that executor, globs on names, repeatable) and `--launched-by <ALIAS|ID>`
@@ -123,6 +141,16 @@ server filter is `GET /api/v1/inbox?live_blocking=true`. `ah inbox answer`
 reaches a fleet item's own server through a daemon, and a daemon's session
 through a hub.
 
+**Tags and search** (☐ proposed 2026-12-23;
+[Agent-Feedback.md → AFB-REQ8](../Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time),
+[Inbox-Prioritization.md → Searching the inbox](../Inbox-Prioritization.md#searching-the-inbox)).
+A row whose item carries tags ends with them, `#bios #release-gate`, and every item
+object carries `tags` when it has any. `--search`, `--tag` and `--session` combine
+into one query that the server applies (`GET /api/v1/inbox?q=…`), after a daemon
+merges its fleet, and the command applies again to what it reads, so a server that
+predates the search lists only matches too (with no tags known to it, a `tag:` term
+matches nothing there).
+
 A filtered list keeps each item's `position` in the whole inbox. With nothing
 waiting the list is empty and stderr says so. A read still running after 3 s
 says so on stderr (`still loading the inbox (N s)`), and again every 10 s,
@@ -143,6 +171,47 @@ after the item objects. `--kind browser_handoff` keeps only them; another
 Neither form ever prints the remote view's URL: the person opens the page
 and answers in the signed-in WebUI. A hub without a notification store has
 no handoffs to list.
+
+## ah inbox tag
+
+```text
+ah inbox tag <ITEM_ID> [OPTIONS]
+
+DESCRIPTION
+  Change the tags of the feedback request behind an inbox item (an
+  async_feedback item, or a blocked_question whose requestId names a feedback
+  request) and print the tags it carries after the change. Reads the inbox to
+  find the item, then PATCHes the request's tags: on its session
+  (/api/v1/sessions/{sessionId}/feedback/{requestId}/tags), or on its task
+  for an item no session raised (/api/v1/tasks/{taskId}/feedback/{requestId}/tags).
+  An item that names no request is refused, as `ah inbox answer` refuses it.
+  Through the local daemon, a connected server's item (one whose `server` is
+  set) is changed on that server: the daemon forwards the session form to it
+  and relays its answer or refusal. A connected server's item with no session
+  cannot be tagged through the daemon (404); tag it with --server <its name>.
+  A tag's unprintable characters (a server that does not enforce the rules may
+  send one) are printed as \u{XXXX}, never raw.
+
+OPTIONS
+  --add <TAG>                Add a tag (repeatable)
+  --remove <TAG>             Remove a tag, compared ignoring case (repeatable)
+  --set <TAG>                Replace every tag with the --set tags (repeatable)
+  --clear                    Remove every tag
+  --json                     Print the response object ({id, taskId, sessionId, tags})
+  --server <NAME|URL>        The server to read: a catalog name or a URL (default:
+                             the local daemon). `--remote-server` and the other
+                             shared REST client flags are documented once in
+                             README.md
+
+  NOT IMPLEMENTED: `--hub <NAME>` (FOBS-REQ16; see "Renamed" above).
+  The code takes `--server` until the rename lands.
+```
+
+☐ Proposed (2026-12-23; AFB-REQ8). `--set` and `--clear` exclude each other; with
+neither, `--add` and `--remove` change the tags in place, and at least one option is
+required. The rules a tag must meet are the server's
+([Agent-Feedback.md § Tags](../Agent-Feedback.md#tags)); a refused tag fails the
+command with the server's reason.
 
 ## ah inbox watch
 
@@ -238,6 +307,10 @@ OPTIONS
                              progress in the status line")
   --json                     Print the item object
   --hub <NAME>                Target hub
+
+  PLANNED with the commands: `--search <QUERY>`, `--tag <TAG>` and
+  `--session <QUERY>`, as on `ah inbox list`, passed to the cursor route
+  (`?q=`, `?tag=`, `?session=`) so the cursor moves through the matches only.
 ```
 
 The cursor is server state, so the WebUI's buttons, the session TUI's status line and
