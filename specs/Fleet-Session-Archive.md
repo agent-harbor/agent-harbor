@@ -1879,6 +1879,79 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
   connection-bound GUI token minted over the daemon's control socket, which
   the daemon revokes when the command exits. A remote server, or an explicit
   REST credential, is asked with that credential.
+- **The acceptance comparison** (FSA9). The baseline is what
+  `fleet-session-search find` found for a sample of pull requests by
+  grepping every host's native stores. It is compared offline with what the
+  server's search finds for the same pull requests.
+  - **Command.** `scripts/session_search_baseline_compare.py`, with
+    `--sample <tsv>`, `--baseline <dir>`, `--url-results <dir>` and
+    `--body-results <dir>`, and optionally `--explained <tsv>`, `--json` and
+    `--require-accepted`. It reads files only, calls no server and writes
+    nothing.
+  - **Inputs.** A pull request's _stem_ is `<owner>-<repo>-<number>`, from
+    its URL in the sample.
+    - The sample has the columns `source state url created closed`. Only
+      `url` is used.
+    - The baseline directory holds `<stem>.tsv`, and may hold
+      `<stem>.<host>.tsv`, a rerun for one host that did not answer the
+      first time. The columns are those of `find`: `rank`, `host`, `agent`,
+      `session`, `touched`, `cwd`, `first`, `last`, `live`, `file`. Files that
+      do not end in `.tsv` are not read.
+    - Each results directory holds `<stem>.json`, the JSON output of
+      `ah search --sessions` at `--limit 100` ([CLI/search.md](CLI/search.md),
+      "Session search output"): in the first directory for the pull
+      request's URL, in the second for a sentence of its body.
+  - **Merging a rerun (to be confirmed against the baseline's own
+    `summarize.sh`).** A pull request's baseline is the union of the rows of
+    all its files. A rerun adds sessions and never removes one.
+  - **Sessions, not rows.** A row's session is keyed by the agent's native
+    session id, as an import registers it (§3): for `claude` the last
+    component of `session` (`find` writes a sub-agent as
+    `<parent>/agent-<id>`, and a sub-agent is a session of its own); for any
+    other agent the last UUID in `session`, else the last UUID in `file`,
+    else `session` itself. Keys ignore case. Rows with one key are one
+    session, whichever hosts hold a copy.
+  - **What must be found.** Every session with a row ranked `LINKED` or
+    `CREATED` and not marked `+TRIAGE`: the candidates for the pull request's
+    creator and closer. The baseline cannot narrow them further, because
+    `touched` is when a session _first_ linked the pull request, not when it
+    closed it. The other sessions are counted and do not affect the verdict:
+    those that only mention the pull request (`MENTION`), those that were
+    running when it was opened (`ACTIVE`), and those marked `+TRIAGE`, which
+    ran the search tool themselves (to be confirmed: a triage session may
+    have closed a pull request).
+  - **Found.** A search finds a session when one of its hits has the
+    session's key: a hit's `native_session_id` where it has one, else its
+    `session_id`. Chat hits are not sessions of an agent and are ignored.
+    Both searches must find it.
+  - **Explained differences.** `--explained` has the columns `url`,
+    `session` and `reason`, `session` being a key as `--json` prints it. A missing session
+    listed there is explained. An entry that explains nothing is listed as
+    unused, so that a stale one is seen.
+  - **Verdict.** A pull request is, in this order: `not-searched` when a
+    results file is absent, `missing` when a session is missing and not
+    explained, `explained` when every missing one is, `no-candidate` when the
+    baseline has no session that must be found, else `found`. The comparison
+    is accepted when none is `not-searched` or `missing`. Where a search may
+    have missed a session for a reason of its own (it was `truncated`, it
+    names `unserved` parts, it reports an `index_pending` above zero, or its
+    hits reach its `limit`), the pull request is marked `incomplete-search`;
+    the verdict does not change.
+  - **Strict input.** These are refused, with the reason on stderr, nothing on
+    stdout and exit status `2`: a file whose header or columns are not as
+    above, an unknown rank, a URL that is no GitHub pull request, two
+    sample rows with one stem, a sampled pull request without a baseline
+    file, a `.tsv` in the baseline that belongs to no sampled pull request, a
+    results file that is an error document or whose `schema_version` is not
+    `1`, and one whose echoed query (`request.q`) is not the pull request's
+    URL in the first directory, or contains it in the second.
+  - **Output.** A table with one line per pull request and one per missing
+    session, naming a session as `<host>:<key>`, a UUID cut to its first
+    eight characters. With `--json`, one object of schema
+    `ah.session-search-baseline-compare.v1` with full keys, which
+    `--explained` takes. Neither prints a path or a working directory.
+  - **Exit status.** `0` whatever the verdicts. With `--require-accepted`, it
+    is `1` when the comparison is not accepted.
 
 ## 5. Resume
 
