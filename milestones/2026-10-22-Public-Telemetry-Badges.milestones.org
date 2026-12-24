@@ -256,29 +256,21 @@
       status: passing 2026-11-05
     - test_name: telemetry_badge_storage_on_sqlite
       file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: On a migrated SQLite file, settings default off and save with growing revisions, a taken handle is a conflict, a save invalidates the materialized rollup, the commit ledger counts once by id and by patch id (row moves to the newest id, first lines kept, another repository and another user separate, no patch id never matches), sixteen concurrent writers of one change under two ids leave one row counted once, the request ledger folds opened/merged and admits nothing on an update alone, and a user's sessions are their tasks' sessions
-      status: passing 2026-11-05
+      description: On a migrated SQLite file, settings default off and save with growing revisions, a taken handle is a conflict, a save invalidates the materialized rollup, the commit ledger counts once by id and by patch id (row moves to the newest id, first lines kept, another repository and another user separate, no patch id never matches), sixteen concurrent writers of one change under two ids leave one row counted once, the request ledger folds opened/merged and admits nothing on an update alone, and a user's sessions are their tasks' sessions. Scenarios added 2026-11-07 (organizations, owner, patch-id merge): a commit recorded without a patch id and re-observed with the patch id another row holds merges into one row (first form's lines, earliest/latest times, newest id); each ledger row records its organization, moves to a feeding organization's observer when its own is excluded or unrecorded and stays when only an excluded organization saw it (commits, rebases, requests); a user's sessions span organizations and the local owner also owns unattributed ones; the organization opt-out round-trips and drops every materialized rollup; hidden organizations round-trip normalized. Scenario message_digests, added 2026-11-12: a legacy row without a digest gains it when re-observed with the same id, after which the message rule counts it once with its rebase; a known digest is never replaced; the same-change path and the merge into the patch holder fill a missing digest; outside the window or in another repository the same message counts separately
+      status: passing 2026-11-12 (first 2026-11-05; the organizations, owner and patch-id merge scenarios 2026-11-07; message_digests 2026-11-12)
     - test_name: telemetry_badge_storage_on_postgres
       file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: The same scenarios on the ephemeral PostgreSQL of scripts/with-ephemeral-postgres.sh (fails, never skips, without DATABASE_URL)
-      status: passing 2026-11-05
+      description: The same scenarios on the ephemeral PostgreSQL of scripts/with-ephemeral-postgres.sh (fails, never skips, without DATABASE_URL); also the scenarios added 2026-11-07 (organizations, owner, patch-id merge) and message_digests, added 2026-11-12
+      status: passing 2026-11-12 (first 2026-11-05; the organizations, owner and patch-id merge scenarios 2026-11-07; message_digests 2026-11-12)
 
-    - test_name: telemetry_badge_storage_on_sqlite (organizations, owner, patch-id merge)
-      file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: The same storage run also covers the follow-up: a commit recorded without a patch id and re-observed with the patch id another row holds merges into one row (first form's lines, earliest/latest times, newest id); each ledger row records its organization, moves to a feeding organization's observer when its own is excluded or unrecorded and stays when only an excluded organization saw it (commits, rebases, requests); a user's sessions span organizations and the local owner also owns unattributed ones; the organization opt-out round-trips and drops every materialized rollup; hidden organizations round-trip normalized
-      status: passing 2026-11-07
-    - test_name: telemetry_badge_storage_on_postgres (organizations, owner, patch-id merge)
-      file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: The same follow-up scenarios on the ephemeral PostgreSQL
-      status: passing 2026-11-07
     - test_name: badge_scope_local_owner_org_opt_out_and_hidden_orgs
       file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
       description: Over the production stores and real recorded events, the single-user local owner owns unattributed sessions (another user does not; a multi-tenant request without a user has no badge); one user's badge spans organizations; an organization's opt-out removes its tokens and its own commits from the badge and invalidates the materialized rollup at once, while a commit another organization's session observed keeps counting; hiding an organization does the same for that user and its save invalidates the rollup; the included-organizations list marks each state; no organization id reaches the public rollup; an opt-out that commits while a rollup is being computed (a SQLite trigger reproduces the interleaving) does not leave that rollup materialized
       status: passing 2026-11-07
     - test_name: hosted_badge_relations_are_reachable_only_through_the_badge_service_role
       file: crates/ah-rest-server/tests/hosted_rls_boot.rs
-      description: On the real full-current hosted catalog (PostgreSQL), the request login is refused on all five badge relations; the badge service pool (request login assuming the badge role) records and reads one user's ledger across two organizations, another user's apart, the settings, the opt-out (dropping every materialized rollup) and the rollup; the real hosted boot accepts the posture and refuses a request SELECT, a PUBLIC SELECT, an inheritable badge membership, a service policy widened to every role, unforced RLS and a worker grant, then boots again once reverted
-      status: passing 2026-11-07
+      description: On the real full-current hosted catalog (PostgreSQL), the request login is refused on all five badge relations; the badge service pool (request login assuming the badge role) records and reads one user's ledger across two organizations, another user's apart, the settings, the opt-out (dropping every materialized rollup) and the rollup; the real hosted boot accepts the posture and refuses a request SELECT, a PUBLIC SELECT, an inheritable badge membership, a service policy widened to every role, unforced RLS and a worker grant, then boots again once reverted. Added 2026-11-12 (badge role privileges outside the badge relations): The real hosted boot also refuses, naming the badge service role, a SELECT on sessions, a column SELECT on tasks, an INSERT on a same-named table in another schema and a default privilege on future tables granted to the badge role, and boots again once each is reverted
+      status: passing 2026-11-12 (first 2026-11-07; the privileges outside the badge relations 2026-11-12)
     - test_name: commit_messages_normalize_like_git_stripspace
       file: crates/ah-badge-attribution/src/identity.rs
       description: CRLF, lone CR, trailing whitespace, blank-line runs and surrounding blank lines normalize to one canonical message and one digest; case, inner and leading whitespace, line breaks and trailers are kept; an empty or whitespace-only message has no digest (with the_message_digest_is_domain_separated_sha256_hex, a known-answer test of the ah-badge-msg-v1 domain)
@@ -291,17 +283,9 @@
       file: crates/ah-analytics/tests/user_badge_rollup.rs
       description: A legacy row and its rebase 10 days apart count once at the earlier observation with its lines (moving the commit out of the 30-day window); exactly 14 days apart counts once, 14 days and 1 second twice; another repository is another commit; rows without a digest and rows with distinct patch ids count each; a chain counts once; no digest reaches the rollup JSON
       status: passing 2026-11-12
-    - test_name: telemetry_badge_storage_on_sqlite / telemetry_badge_storage_on_postgres (message_digests)
-      file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: On SQLite and the ephemeral PostgreSQL, a legacy row without a digest gains it when re-observed with the same id, after which the message rule counts it once with its rebase; a known digest is never replaced; the same-change path and the merge into the patch holder fill a missing digest; outside the window or in another repository the same message counts separately
-      status: passing 2026-11-12
     - test_name: legacy_commits_without_a_patch_id_count_once_by_message
       file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
       description: Over the production stores and real recorded events, a legacy commit (no patch id, no digest) and its rebased re-creation (digest of the same message written with CRLF, no patch id) count twice until a later session re-observes the legacy commit with its digest, then once at the legacy observation with its lines; "wip" 15 days apart counts twice and once more in another repository; no message digest is in the materialized or the public rollup
-      status: passing 2026-11-12
-    - test_name: hosted_badge_relations_are_reachable_only_through_the_badge_service_role (badge role privileges outside the badge relations)
-      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
-      description: The real hosted boot also refuses, naming the badge service role, a SELECT on sessions, a column SELECT on tasks, an INSERT on a same-named table in another schema and a default privilege on future tables granted to the badge role, and boots again once each is reverted
       status: passing 2026-11-12
 
 *** Spec Changes
@@ -482,29 +466,45 @@
       file: crates/ah-badge-attribution/tests/merge_detection.rs
       description: Merged only into =main=: with base =release= no observation; with no base, or a base the checkout never fetched, the default branch decides and the request is observed (ancestor)
       status: passing 2026-11-19
-    - test_name: base_branch_is_read_from_the_command_line (and merge::tests::only_plain_ref_names_are_read)
+    - test_name: base_branch_is_read_from_the_command_line
       file: crates/ah-badge-attribution/src/forge.rs
-      description: =--base x=, =--base=x=, =-B x=, =-Bx=, =gh pr edit --base=, =glab mr create -b/--target-branch=, =glab mr new --target-branch==, =glab mr update --target-branch=, last flag wins; none without a base flag, for gh's =-b= (=--body=), glab update's =-b=, a merge, and unsafe names (=-x=, =--upload-pack=evil=, =a..b=, =main^=, =@{u}=, empty); the base value is never the selector. The shared rule (=ah_rest_api_contract::is_plain_ref_name=) refuses options, revision syntax, empty or dot-leading components, =.lock=, control characters and over-long names
+      description: =--base x=, =--base=x=, =-B x=, =-Bx=, =gh pr edit --base=, =glab mr create -b/--target-branch=, =glab mr new --target-branch==, =glab mr update --target-branch=, last flag wins; none without a base flag, for gh's =-b= (=--body=), glab update's =-b=, a merge, and unsafe names (=-x=, =--upload-pack=evil=, =a..b=, =main^=, =@{u}=, empty); the base value is never the selector.
       status: passing 2026-11-19
-    - test_name: traced_gh_pr_create_and_merge_attribute_the_reported_request (base-branch steps)
+    - test_name: only_plain_ref_names_are_read
+      file: crates/ah-badge-attribution/src/merge.rs
+      description: The shared rule (=ah_rest_api_contract::is_plain_ref_name=) refuses options, revision syntax, empty or dot-leading components, =.lock=, control characters and over-long names
+      status: passing 2026-11-19
+    - test_name: traced_gh_pr_create_and_merge_attribute_the_reported_request
       file: crates/ah-command-trace-server/tests/badge_attribution.rs
-      description: =gh pr create --fill= records no base event; =gh pr edit 42 --base release|main|release= each records the request event first and then a base event with the request's fingerprint, number, session and time, the third (a base set back) included although its request event repeats; =gh pr create --base=-x= records the request and no base
+      description: Its base-branch steps: =gh pr create --fill= records no base event; =gh pr edit 42 --base release|main|release= each records the request event first and then a base event with the request's fingerprint, number, session and time, the third (a base set back) included although its request event repeats; =gh pr create --base=-x= records the request and no base
       status: passing 2026-11-19
     - test_name: open_pull_requests_carry_the_latest_base_branch
       file: crates/ah-analytics/src/badge.rs
       description: Base events of the session become base observations (not ledger rows, not counters); another session's, number 0, a raw name, unsafe or non-UTF-8 bases are dropped; the fold carries the latest base across the owner's sessions in any order, and none for a request without one
       status: passing 2026-11-19
-    - test_name: every_variant_has_a_sample (and the other session_event_wire_golden tests), badge_request_event_kinds_are_the_stored_kinds, telemetry_badge_storage (scenario owned_request_events), migration_files_are_pinned_immutable_and_forward_only
-      file: crates/ah-rest-api-contract/tests/session_event_wire_golden.rs, crates/ah-rest-server/src/models.rs, crates/ah-local-db/tests/telemetry_badges.rs, crates/ah-local-db/tests/migration_policy.rs
-      description: The =SessionPullRequestBaseBranch= sample is the last union selector and the fixture is untouched (JSON and SSZ round trips); its durable kind =session_pull_request_base_branch= is the third of =BADGE_REQUEST_EVENT_KINDS=, read by the owner query through =idx_session_events_badge_requests_v2= (not the kept two-kind index) on both backends; the new index migration =20261119000200= is pinned
+    - test_name: every_variant_has_a_sample
+      file: crates/ah-rest-api-contract/tests/session_event_wire_golden.rs
+      description: With the other wire golden tests of the file: the =SessionPullRequestMergeObserved= sample, and after it the =SessionPullRequestBaseBranch= sample, each the last union selector when added; the declaration still starts with every shipped variant in order and the fixture is untouched (JSON and SSZ round trips)
       status: passing 2026-11-19
-    - test_name: telemetry_badge_storage_on_sqlite / telemetry_badge_storage_on_postgres (scenario merge_observation)
+    - test_name: badge_request_event_kinds_are_the_stored_kinds
+      file: crates/ah-rest-server/src/models.rs
+      description: The durable kind =session_pull_request_base_branch= is the third of =BADGE_REQUEST_EVENT_KINDS=
+      status: passing 2026-11-19
+    - test_name: migration_files_are_pinned_immutable_and_forward_only
+      file: crates/ah-local-db/tests/migration_policy.rs
+      description: The new index migration =20261119000200= (=idx_session_events_badge_requests_v2=) is pinned
+      status: passing 2026-11-19
+    - test_name: just test-rust-package-focused ah-local-db --test telemetry_badges
       file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: An unknown request and an updated-only one get no row; another head is ignored; a head of the user's commit ledger marks the row merged, the latest head observed earlier moves merged_at back, repeats and later observations change nothing; forge_verified stays 0, head and opening kept; another user's row of the same request untouched; a later confirm_forge_merge verifies it and keeps the earlier merge time
-      status: passing 2026-11-19
-    - test_name: ledger_observations_reads_merge_observations (and open_pull_requests_fold_the_owner_sessions)
+      description: Runs =telemetry_badge_storage_on_sqlite= and =telemetry_badge_storage_on_postgres= (the recipe provides the ephemeral PostgreSQL; both are pointed at in M2), whose M3 scenarios each run on both backends. owned_request_events: the owner query reads the base-branch kind through =idx_session_events_badge_requests_v2= (not the kept two-kind index). merge_observation: An unknown request and an updated-only one get no row; another head is ignored; a head of the user's commit ledger marks the row merged, the latest head observed earlier moves merged_at back, repeats and later observations change nothing; forge_verified stays 0, head and opening kept; another user's row of the same request untouched; a later confirm_forge_merge verifies it and keeps the earlier merge time. forge_merge_confirmation: BadgeLedgerStore::confirm_forge_merge on both backends: a merge of another number, head or forge matches nothing and inserts nothing; the row's latest head confirms that user's row only, a commit of the user's ledger confirms another user's row; the earliest merge time is kept and an earlier forge time moves it back; repeats return no user; only the confirmed users' rollups are dropped. ledger_organizations, excluded observer: An observer whose own organization is excluded records a new commit and a new request under it, and takes no row over: a commit row without an organization keeps none, a commit row and a request row counted under another excluded organization keep it. owned_sessions: BadgeLedgerStore::session_owner_on returns a session's organization and its task's creator (none for a task without one) on both backends, and nothing for a session without a row
+      status: passing 2026-11-19 (forge_merge_confirmation and owned_sessions 2026-11-14; the excluded observer of ledger_organizations 2026-11-15, added in review; merge_observation and owned_request_events 2026-11-19)
+    - test_name: ledger_observations_reads_merge_observations
       file: crates/ah-analytics/src/badge.rs
-      description: A merge observation of the session becomes a merge_observed request observation with its head; another session's, a raw name, number 0, an empty or malformed head are dropped; the session-tier counter ignores it. The open-request fold: opened and not merged or observed merged, latest head, updated-only and headless requests left out
+      description: A merge observation of the session becomes a merge_observed request observation with its head; another session's, a raw name, number 0, an empty or malformed head are dropped; the session-tier counter ignores it.
+      status: passing 2026-11-19
+    - test_name: open_pull_requests_fold_the_owner_sessions
+      file: crates/ah-analytics/src/badge.rs
+      description: The open-request fold: opened and not merged or observed merged, latest head, updated-only and headless requests left out
       status: passing 2026-11-19
     - test_name: git_detected_merge_counts_without_any_forge_hook
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
@@ -514,18 +514,14 @@
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
       description: Through the real append route: the opening session's frames write request 42 opened; a later session's observation frames mark it merged (not forge-verified) at the observation time, while an observation of an unknown request inserts nothing and one of another head changes nothing; retransmitting both changes no badge row; one batch observing request 7's merge before the frame that opens it leaves it merged
       status: passing 2026-11-19
-    - test_name: every_variant_has_a_sample (and the other session_event_wire_golden tests)
-      file: crates/ah-rest-api-contract/tests/session_event_wire_golden.rs
-      description: The SessionPullRequestMergeObserved sample is the last union selector; the declaration still starts with every shipped variant in order
-      status: passing 2026-11-19
     - test_name: test_forge_webhook_confirms_ah_attributed_pr_and_drops_external_prs
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
       description: A merge webhook for an AH-recorded PR marks forge_verified=true, whereas a merge webhook for a non-AH GitHub PR is ignored and leaves badge counters unchanged. Over the bound in-process server and its real database, with the request row written by the M2 materialization from a session whose fingerprints come from a real repository with an SSH origin: signed GitHub merges of another request, another repository, a head no session produced and an unmerged close, and a push, leave every badge relation unchanged row for row (the materialized rollup included); the signed merge of the session's request (payload remotes in HTTPS, SSH and git:// spellings) marks the row forge_verified and merged at the forge's merge time, drops the rollup, and the recomputed rollup counts it merged; the same delivery and a redelivery under a new id change nothing; no repository name, URL, request title or branch is in any badge row or in the server's log
       status: passing 2026-11-14
     - test_name: bad_or_missing_signatures_are_refused_before_any_write
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
-      description: A forged, stale (other body), malformed, unversioned or missing X-Hub-Signature-256 is refused with 401; no badge row changes and the delivery is not recorded as seen
-      status: passing 2026-11-14
+      description: A forged, stale (other body), malformed, unversioned or missing X-Hub-Signature-256 is refused with 401; no badge row changes and the delivery is not recorded as seen. Extended 2026-11-18: The GitHub signature is now the App-level secret's (=ServerConfig::github_webhook_secret=; the install holds no signing secret). Added: a forged delivery naming an installation no install carries, and a forged delivery with no X-GitHub-Delivery, are both 401 (not 404 / 400): the App signature is checked before anything else is read. The other GitLab tests of the file post to the per-install URL =/{install_id}/{secret}=
+      status: passing 2026-11-18 (first 2026-11-14)
     - test_name: gitlab_merge_confirms_only_with_the_install_token
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
       description: A wrong or short X-Gitlab-Token, a webhook-signature under another secret and no token are refused with 401 and write nothing; an opened merge request changes nothing; the install's token confirms the merge request (iid, last commit in the user's commit ledger, session remote HTTPS, payload SSH/HTTPS) at the receipt time; a modern-signature redelivery is idempotent; no private name stored or logged
@@ -542,13 +538,9 @@
       file: crates/ah-rest-server/tests/hosted_rls_boot.rs
       description: On the real full-current hosted catalog (ephemeral PostgreSQL), the request login's confirmation is refused with "permission denied"; the badge service pool confirms the request rows of two users counted under two organizations, drops the materialized rollup, ignores another number or head without inserting, and is idempotent; the real hosted boot opens the badge service pool for the server's badge stores (current_user is the badge role) and the confirmation runs on it
       status: passing 2026-11-14
-    - test_name: github_ssh_and_https_remotes_give_one_fingerprint (and the other badge_forge_webhook unit tests)
+    - test_name: github_ssh_and_https_remotes_give_one_fingerprint
       file: crates/ah-rest-server/src/badge_forge_webhook.rs
-      description: Payload parsing: SSH, HTTPS and git:// spellings give one fingerprint; the GitHub merge time is clamped to the receipt; only merged requests are merges; disagreeing remotes, no remote, another host, a local path, a malformed head or number are ignored; GitLab reads the target project, iid and last commit; the install's forge host comes from platform_base_url or the public forge
-      status: passing 2026-11-14
-    - test_name: telemetry_badge_storage_on_sqlite / telemetry_badge_storage_on_postgres (scenario forge_merge_confirmation)
-      file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: BadgeLedgerStore::confirm_forge_merge on both backends: a merge of another number, head or forge matches nothing and inserts nothing; the row's latest head confirms that user's row only, a commit of the user's ledger confirms another user's row; the earliest merge time is kept and an earlier forge time moves it back; repeats return no user; only the confirmed users' rollups are dropped
+      description: With the other unit tests of the module. Payload parsing: SSH, HTTPS and git:// spellings give one fingerprint; the GitHub merge time is clamped to the receipt; only merged requests are merges; disagreeing remotes, no remote, another host, a local path, a malformed head or number are ignored; GitLab reads the target project, iid and last commit; the install's forge host comes from platform_base_url or the public forge
       status: passing 2026-11-14
     - test_name: forge_verified_requirement_narrows_the_counted_requests
       file: crates/ah-domain-types/src/telemetry_badge.rs
@@ -574,74 +566,66 @@
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
       description: Operator decision 2026-11-17, option (b). The organization alice's sessions run in opts out; a session's frames posted to the append route and its /finalize write one commit and one request row, both counted under that organization; her rollup counts neither (7 d) while it is opted out and both once it opts back in (the opt-in drops the materialized rollup). Fails without the change: with the early return restored the ingest writes no row and the test fails at its first assertion (rows (0, 0), expected (1, 1)); the opt-in rollup could not make up for it, since it replays only the stored session events and the uploaded frames are not among them. No private name in any badge row or the server's log
       status: passing 2026-11-18 (added for the operator decision of 2026-11-17)
-    - test_name: telemetry_badge_storage_on_sqlite / telemetry_badge_storage_on_postgres (scenario ledger_organizations, excluded observer)
-      file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: An observer whose own organization is excluded records a new commit and a new request under it, and takes no row over: a commit row without an organization keeps none, a commit row and a request row counted under another excluded organization keep it
-      status: passing 2026-11-15 (added in review)
-    - test_name: telemetry_badge_storage_on_sqlite / telemetry_badge_storage_on_postgres (scenario owned_sessions)
-      file: crates/ah-local-db/tests/telemetry_badges.rs
-      description: BadgeLedgerStore::session_owner_on returns a session's organization and its task's creator (none for a task without one) on both backends, and nothing for a session without a row
-      status: passing 2026-11-14
 
     - test_name: hosted_chat_org_installs_are_org_scoped_and_serve_placement_info
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
-      description: The port of =chat_org_installs= (operator decision 2026-11-15) on the real full-current hosted catalog (ephemeral PostgreSQL, public schema) through the restricted request login and the served hosted server. The request-scoped store creates org A's and org B's GitHub installs (same forge account) in their signed transactions; org B's transaction reads A's id as missing, updates nothing (NotFound) and revokes nothing; raw statements in B's signed transaction see 0 and update 0 of A's rows and a B-signed insert of an A row is refused by row-level security; A's own DELETE is "permission denied"; an unsigned read sees 0 rows (2 stored); the lookups that name no organization (routing secret, id alone, installation id) are refused. =GET /api/v1/chat-installs/{id}/placement-info= answers A's member 200 (manifest_registered false) and B's member 404 install_not_found. The signed GitHub delivery to A's install URL answers 401 (the route is not tenant-exempt on a multi-tenant server, and the store would refuse its resolution by the secret alone: the open decision) and changes nothing in the install
-      status: passing 2026-11-16
-    - test_name: hosted_server_refuses_drifted_signed_request_tenant_relation (chat_org_installs drifts)
+      description: The port of =chat_org_installs= (operator decision 2026-11-15) on the real full-current hosted catalog (ephemeral PostgreSQL, public schema) through the restricted request login and the served hosted server. The request-scoped store creates org A's and org B's GitHub installs (same forge account) in their signed transactions; org B's transaction reads A's id as missing, updates nothing (NotFound) and revokes nothing; raw statements in B's signed transaction see 0 and update 0 of A's rows and a B-signed insert of an A row is refused by row-level security; A's own DELETE is "permission denied"; an unsigned read sees 0 rows (2 stored); the lookups that name no organization (routing secret, id alone, installation id) are refused. =GET /api/v1/chat-installs/{id}/placement-info= answers A's member 200 (manifest_registered false) and B's member 404 install_not_found. The signed GitHub delivery to A's install URL answers 401 (the route is not tenant-exempt on a multi-tenant server, and the store would refuse its resolution by the secret alone: the open decision) and changes nothing in the install. Extended 2026-11-18 (pre-tenant webhook resolution): Operator decisions 2026-11-17 / 2026-11-18 on the real-hosted (multi-tenant PostgreSQL) plane. Through the request login, the request-scoped store resolves GitHub installation 4242 to org A's install and 4343 to org B's, 999 to none, 4242 to none while org B also links it and to A again once B revokes that link; B's GitLab install resolves by (its id, its routing secret) and not by a wrong secret, A's id or an empty secret. The served hosted server (=github_webhook_secret= set): GitHub deliveries to =/api/v1/chat/github/webhook/app-route= with a forged App signature and with none are 401 (before any lookup); a validly signed one for installation 999 is 404; one for 4242 is 200 and confirms alice's request 7 (merged, forge_verified) on the badge service pool. GitLab: the legacy one-segment URL is 401 (not tenant-exempt), =/{B's id}/wrong= 404, =/{B's id}/{secret}= 200 and confirms bob's merge request 9. A's install metadata is unchanged. Extended 2026-11-19 (installations two organizations link): Operator decision 2026-11-18 on point (1), real-hosted. The definer returns both organizations' installs for an installation both link (each read in its own signed transaction); over the served hosted server the merge of request 7 confirms Alice's row (org A) and leaves Bob's request 7 at another head (org B) untouched; the merge of request 8, which both saw, confirms both; a redelivery under a new id and the same delivery id again answer 200 and change no merge time; once B revokes its link the installation resolves to A alone
+      status: passing 2026-11-19 (first 2026-11-16; extended 2026-11-18 and 2026-11-19)
+    - test_name: hosted_server_refuses_drifted_signed_request_tenant_relation
       file: crates/ah-rest-server/tests/hosted_rls_boot.rs
-      description: The real hosted boot refuses =chat_org_installs= with FORCE lifted, a request DELETE, the request's sequence USAGE revoked, or a request sequence SELECT, naming the relation; the reverted catalog boots
+      description: Its =chat_org_installs= drifts: The real hosted boot refuses =chat_org_installs= with FORCE lifted, a request DELETE, the request's sequence USAGE revoked, or a request sequence SELECT, naming the relation; the reverted catalog boots
       status: passing 2026-11-16
-    - test_name: org_scoped_operations_never_reach_another_organizations_install / request_scoped_store_refuses_lookups_that_name_no_organization
+    - test_name: org_scoped_operations_never_reach_another_organizations_install
       file: crates/ah-bot-manager/src/org_installs.rs
-      description: On SQLite, both store scopes: get_in_org, update_install_metadata_in_org and revoke_in_org act on their organization's install only (another organization's id is missing, NotFound, a no-op); list_active_for_tenant lists one organization's. The single-database store serves the lookups that name no organization; the request-scoped store refuses all eleven of them with Scope
+      description: On SQLite, both store scopes: get_in_org, update_install_metadata_in_org and revoke_in_org act on their organization's install only (another organization's id is missing, NotFound, a no-op); list_active_for_tenant lists one organization's.
       status: passing 2026-11-16
-    - test_name: hosted_chat_org_installs_are_org_scoped_and_serve_placement_info (pre-tenant webhook resolution, extended 2026-11-18)
-      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
-      description: Operator decisions 2026-11-17 / 2026-11-18 on the real-hosted (multi-tenant PostgreSQL) plane. Through the request login, the request-scoped store resolves GitHub installation 4242 to org A's install and 4343 to org B's, 999 to none, 4242 to none while org B also links it and to A again once B revokes that link; B's GitLab install resolves by (its id, its routing secret) and not by a wrong secret, A's id or an empty secret. The served hosted server (=github_webhook_secret= set): GitHub deliveries to =/api/v1/chat/github/webhook/app-route= with a forged App signature and with none are 401 (before any lookup); a validly signed one for installation 999 is 404; one for 4242 is 200 and confirms alice's request 7 (merged, forge_verified) on the badge service pool. GitLab: the legacy one-segment URL is 401 (not tenant-exempt), =/{B's id}/wrong= 404, =/{B's id}/{secret}= 200 and confirms bob's merge request 9. A's install metadata is unchanged
-      status: passing 2026-11-18
+    - test_name: request_scoped_store_refuses_lookups_that_name_no_organization
+      file: crates/ah-bot-manager/src/org_installs.rs
+      description: On SQLite: The single-database store serves the lookups that name no organization; the request-scoped store refuses all eleven of them with Scope
+      status: passing 2026-11-16
     - test_name: hosted_server_refuses_drifted_chat_install_resolvers
       file: crates/ah-rest-server/tests/hosted_rls_boot.rs
       description: The real hosted boot refuses, naming the resolver or =chat_org_installs=, each drift reverted exactly: the GitHub resolver SECURITY INVOKER; its body without the one-install predicate; a GitLab overload keyed by the id alone; EXECUTE on the GitLab resolver to PUBLIC; its body without the secret predicate; the owner-only =ah_owner_chat_install_resolver= policy dropped. The reverted catalog boots
       status: passing 2026-11-18
     - test_name: forge_deliveries_resolve_their_install_by_signed_installation_or_hook_url
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
-      description: Single-database deployment. A validly App-signed GitHub merge naming installation 31337 or no installation is 404; while a second organization's install also links installation 99 the merge is 404; GitLab =/{id}/{wrong secret}=, =/{unknown id}/{secret}=, =/{the GitHub install's id}/{secret}= and =/x{id}/{secret}= are 404; none writes a badge row or a delivery record. After the second link is revoked the GitHub merge (200) confirms request 5, and the legacy one-segment GitLab URL (200) still confirms merge request 9
-      status: passing 2026-11-18
-    - test_name: bad_or_missing_signatures_are_refused_before_any_write (extended 2026-11-18)
-      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
-      description: The GitHub signature is now the App-level secret's (=ServerConfig::github_webhook_secret=; the install holds no signing secret). Added: a forged delivery naming an installation no install carries, and a forged delivery with no X-GitHub-Delivery, are both 401 (not 404 / 400): the App signature is checked before anything else is read. The other GitLab tests of the file post to the per-install URL =/{install_id}/{secret}=
-      status: passing 2026-11-18
+      description: Single-database deployment. A validly App-signed GitHub merge naming installation 31337 or no installation is 404; while a second organization's install also links installation 99 the merge is 404; GitLab =/{id}/{wrong secret}=, =/{unknown id}/{secret}=, =/{the GitHub install's id}/{secret}= and =/x{id}/{secret}= are 404; none writes a badge row or a delivery record. After the second link is revoked the GitHub merge (200) confirms request 5, and the legacy one-segment GitLab URL (200) still confirms merge request 9. Extended 2026-11-19 (former one-segment GitLab URL): Operator decision 2026-11-18 on point (3). On a single-database deployment a merge delivery to the former one-segment URL =/api/v1/chat/gitlab/webhook/{secret}=, with the install's valid routing secret and token, is the generic 404 and writes no badge row (the snapshot equals the baseline); the same delivery to =/{install_id}/{secret}= then confirms the request. The hosted refusal (401, not tenant-exempt) stays in =hosted_chat_org_installs_are_org_scoped_and_serve_placement_info=. Extended 2026-11-19 (installations two organizations link): Operator decision 2026-11-18 on point (1), single-database. With a second organization's install linking the same forge installation, the signed merge of request 5 answers 200 and confirms alice's row only (bob's request 5, at a head his sessions never saw, stays opened and unverified); two delivery keys are recorded, one per install (=resolved/install/<id>=); the merge of request 6, which both saw, confirms both; the redelivery under the same id answers 200 and changes no row or delivery record
+      status: passing 2026-11-19 (first 2026-11-18)
     - test_name: webhook_resolutions_need_one_install_and_the_whole_key
       file: crates/ah-bot-manager/src/org_installs.rs
-      description: On SQLite (single-database store): =find_for_github_delivery= resolves 4242 and 4343 to their installs, 999 to none, 4242 to none while two organizations link it and to A once the second is revoked; =find_for_gitlab_webhook= resolves only (id, exact secret) of an active GitLab install, not a wrong, shorter or empty secret, another network's install, an unknown id or a revoked install
-      status: passing 2026-11-18
+      description: On SQLite (single-database store): =find_for_github_delivery= resolves 4242 and 4343 to their installs, 999 to none, 4242 to none while two organizations link it and to A once the second is revoked; =find_for_gitlab_webhook= resolves only (id, exact secret) of an active GitLab install, not a wrong, shorter or empty secret, another network's install, an unknown id or a revoked install. Extended 2026-11-19: The single-database store returns every active install linking a forge installation, in id order (both organizations' while two link it, one after a revocation)
+      status: passing 2026-11-19 (first 2026-11-18)
     - test_name: forge_webhook_exemption_admits_only_the_decided_shapes
       file: crates/ah-rest-server/src/middleware/tenant.rs
       description: The tenant middleware exempts =/api/v1/chat/github/webhook/{segment}= and =/api/v1/chat/gitlab/webhook/{digits}/{secret}= only; an empty or extra segment, GitLab's legacy one-segment URL, a non-numeric id, other networks and =webhook-rescue= still need a tenant
       status: passing 2026-11-18
-    - test_name: github_app_install_callback / gitlab_group_level_webhook_registration / gitlab_webhook_rescue_endpoint (assertions added 2026-11-18)
-      file: crates/ah-rest-server/tests/github_m2.rs, gitlab_m2.rs, gitlab_m3.rs
-      description: The GitHub install callback stores =installation_id= and no =webhook_secret= / =signing_secret=; the GAT install registers the group hook at =https://example.test/api/v1/chat/gitlab/webhook/{install_id}/wh-premium=; the webhook rescue re-registers at =/{install_id}/{rotated secret}= with the rotated token. =github_m1..m3= and the chat matrix's GitHub adapter now configure the App secret and seed installs without per-install secrets
+    - test_name: github_app_install_callback
+      file: crates/ah-rest-server/tests/github_m2.rs
+      description: Assertions added 2026-11-18: the GitHub install callback stores =installation_id= and no =webhook_secret= / =signing_secret=. =github_m1..m3= and the chat matrix's GitHub adapter now configure the App secret and seed installs without per-install secrets
       status: passing 2026-11-18
-    - test_name: forge_deliveries_resolve_their_install_by_signed_installation_or_hook_url (former one-segment GitLab URL, 2026-11-19)
-      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
-      description: Operator decision 2026-11-18 on point (3). On a single-database deployment a merge delivery to the former one-segment URL =/api/v1/chat/gitlab/webhook/{secret}=, with the install's valid routing secret and token, is the generic 404 and writes no badge row (the snapshot equals the baseline); the same delivery to =/{install_id}/{secret}= then confirms the request. The hosted refusal (401, not tenant-exempt) stays in =hosted_chat_org_installs_are_org_scoped_and_serve_placement_info=
+    - test_name: gitlab_group_level_webhook_registration
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: Assertions added 2026-11-18: the GAT install registers the group hook at =https://example.test/api/v1/chat/gitlab/webhook/{install_id}/wh-premium=
+      status: passing 2026-11-18
+    - test_name: gitlab_webhook_rescue_endpoint
+      file: crates/ah-rest-server/tests/gitlab_m3.rs
+      description: Assertions added 2026-11-18: the webhook rescue re-registers at =/{install_id}/{rotated secret}= with the rotated token
+      status: passing 2026-11-18
+    - test_name: cargo nextest run -p ah-rest-server --test gitlab_m1
+      file: crates/ah-rest-server/tests/gitlab_m1.rs
+      description: The =gitlab_m1_*= tests. Every GitLab delivery these tests post now goes to the install's =/{install_id}/{secret}= hook URL (the seed helpers return the install id), the only GitLab URL the server serves
       status: passing 2026-11-19
-    - test_name: forge_deliveries_resolve_their_install_by_signed_installation_or_hook_url (installations two organizations link, 2026-11-19)
-      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
-      description: Operator decision 2026-11-18 on point (1), single-database. With a second organization's install linking the same forge installation, the signed merge of request 5 answers 200 and confirms alice's row only (bob's request 5, at a head his sessions never saw, stays opened and unverified); two delivery keys are recorded, one per install (=resolved/install/<id>=); the merge of request 6, which both saw, confirms both; the redelivery under the same id answers 200 and changes no row or delivery record
+    - test_name: cargo nextest run -p ah-rest-server --test gitlab_m2
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: The =gitlab_m2_*= webhook tests. Every GitLab delivery these tests post now goes to the install's =/{install_id}/{secret}= hook URL (the seed helpers return the install id), the only GitLab URL the server serves
       status: passing 2026-11-19
-    - test_name: hosted_chat_org_installs_are_org_scoped_and_serve_placement_info (installations two organizations link, 2026-11-19)
-      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
-      description: Operator decision 2026-11-18 on point (1), real-hosted. The definer returns both organizations' installs for an installation both link (each read in its own signed transaction); over the served hosted server the merge of request 7 confirms Alice's row (org A) and leaves Bob's request 7 at another head (org B) untouched; the merge of request 8, which both saw, confirms both; a redelivery under a new id and the same delivery id again answer 200 and change no merge time; once B revokes its link the installation resolves to A alone
+    - test_name: cargo nextest run -p ah-rest-server --test gitlab_m3
+      file: crates/ah-rest-server/tests/gitlab_m3.rs
+      description: The =gitlab_m3= auto-disable and refresh-failure tests. Every GitLab delivery these tests post now goes to the install's =/{install_id}/{secret}= hook URL (the seed helpers return the install id), the only GitLab URL the server serves
       status: passing 2026-11-19
-    - test_name: webhook_resolutions_need_one_install_and_the_whole_key (2026-11-19)
-      file: crates/ah-bot-manager/src/org_installs.rs
-      description: The single-database store returns every active install linking a forge installation, in id order (both organizations' while two link it, one after a revocation)
-      status: passing 2026-11-19
-    - test_name: gitlab_m1_*, gitlab_m2_* (webhook tests), gitlab_m3 auto-disable and refresh-failure tests, chat_matrix GitLab adapter
-      file: crates/ah-rest-server/tests/gitlab_m1.rs, gitlab_m2.rs, gitlab_m3.rs, chat_matrix/adapters/gitlab.rs
-      description: Every GitLab delivery these tests post now goes to the install's =/{install_id}/{secret}= hook URL (the seed helpers return the install id), the only GitLab URL the server serves
+    - test_name: cargo nextest run -p ah-rest-server -E 'binary(/^chat_matrix/)'
+      file: crates/ah-rest-server/tests/chat_matrix/adapters/gitlab.rs
+      description: The =chat_matrix_*= test binaries, whose shared GitLab adapter (this file) posts every GitLab delivery to the install's =/{install_id}/{secret}= hook URL, the only GitLab URL the server serves
       status: passing 2026-11-19
     - test_name: periodic_detection_delivers_to_the_servers_holding_the_requests_sessions
       file: crates/ah-server/tests/badge_observations_reach_streamed_servers.rs
@@ -651,14 +635,30 @@
       file: crates/ah-rest-server/tests/badge_periodic_merge_detection.rs
       description: D7. With a 10-day lookback (through DetectorSettings::with_badges_settings) a request opened 20 days ago is not watched and one of an hour ago is; the default watches both. A running detector with a 300 ms cadence watches (keeps the head of) a request opened a second after its first pass within 10 s.
       status: passing 2026-11-24 (red before the fix; revert probes: ignoring the configured lookback, and a fixed one-minute timer, each turn it red)
-    - test_name: the_users_file_sets_the_detectors_cadence_and_lookback, a_refused_value_turns_the_detector_off
+    - test_name: the_users_file_sets_the_detectors_cadence_and_lookback
       file: crates/ah-cli/src/badges_config.rs
-      description: D7. The daemon's reader over the real config-core loader and a real user file: the keys reach DetectorSettings, an unset key keeps its default; 5s, 120d, 0d and a number refuse the section and turn the detector off (None).
+      description: D7. The daemon's reader over the real config-core loader and a real user file: the keys reach DetectorSettings, an unset key keeps its default.
+      status: passing 2026-11-24 (red before the fix)
+    - test_name: a_refused_value_turns_the_detector_off
+      file: crates/ah-cli/src/badges_config.rs
+      description: D7. Over the same reader: 5s, 120d, 0d and a number refuse the section and turn the detector off (None).
       status: passing 2026-11-24 (red before the fix; revert probe: a refused section running on the defaults turns a_refused_value_turns_the_detector_off red)
-    - test_name: badges_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them, badges_keys_from_a_repository_are_ignored_by_the_floor_and_the_daemon, badges_values_are_checked_where_the_user_writes_them (and the unit tests of crates/ah-config-types/src/badges.rs)
+    - test_name: badges_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them
       file: crates/ah-config-types/tests/badges.rs
-      description: D7. Both keys TrustedScopesOnly; a repository's values reported ignored by the floor (--explain-security's computation); the daemon's reader takes the system and user files and ignores and lists the repository, workspace-file (enrolled and not), database, environment, --config and command-line values; the schema refuses a number and an unknown key; 9s and 91d are refused naming the key.
+      description: D7. Both keys are TrustedScopesOnly and the section declares exactly them.
       status: passing 2026-11-24 (red before the bounds; revert probe: the shared reader admitting every scope turns these and the four [repository-fetcher] reader tests red)
+    - test_name: badges_keys_from_a_repository_are_ignored_by_the_floor_and_the_daemon
+      file: crates/ah-config-types/tests/badges.rs
+      description: D7. A repository's values are reported ignored by the floor (--explain-security's computation); the daemon's reader takes the system and user files and ignores and lists the repository, workspace-file (enrolled and not), database, environment, --config and command-line values.
+      status: passing 2026-11-24 (red before the bounds; revert probe: the shared reader admitting every scope turns these and the four [repository-fetcher] reader tests red)
+    - test_name: badges_values_are_checked_where_the_user_writes_them
+      file: crates/ah-config-types/tests/badges.rs
+      description: D7. The schema refuses a number and an unknown key; 9s and 91d are refused naming the key.
+      status: passing 2026-11-24 (red before the bounds; revert probe: the shared reader admitting every scope turns these and the four [repository-fetcher] reader tests red)
+    - test_name: cargo nextest run -p ah-config-types --lib badges::
+      file: crates/ah-config-types/src/badges.rs
+      description: D7. The section type's unit tests: both keys parse into their durations, values out of their bounds name their key, unknown keys and numbers are refused when parsed, both keys are declared host-only without process input.
+      status: passing 2026-11-24
     - test_name: the_servers_badges_section_sets_the_detector_and_refuses_bad_values
       file: crates/ah-rest-server/tests/badges_server_config.rs
       description: D7. The standalone server's TOML [badges] reaches DetectorSettings; out-of-range values refuse the file naming the key; an unknown key refuses it.
@@ -855,13 +855,13 @@
       file: crates/ah-rest-server/tests/hosted_rls_boot.rs
       description: On the real full-current hosted catalog (ephemeral PostgreSQL) through the real hosted boot, front door and routes, with no credential: the JSON badge, and the SVG badge fetched as an image (image Accept, the GitHub image proxy's request; 200, image/svg+xml), of alice (settings saved on the badge service pool) counts her session in organization A (tokens, its commit, written to her ledger under A by the materialization) and not her session in B, which she hides, nor bob's in A; sessions are listed per organization from user_memberships and the ledger in signed request transactions; neither body names an organization, fingerprint or commit; an unknown handle is 404 on both routes
       status: passing 2026-11-15
-    - test_name: the_full_card_matches_the_reference_asset (and the other telemetry_badge_svg unit tests)
+    - test_name: the_full_card_matches_the_reference_asset
       file: crates/ah-rest-server/src/telemetry_badge_svg.rs
-      description: The reference numbers render docs/assets/zah-telemetry.svg's text nodes and card geometry exactly; SI suffixes truncate to three significant digits (999,999 is 999k, 1,234B past a thousand billion); grouping; XML escaping of markup, quotes and forbidden characters, the handle and URL included; deterministic output and theme-only differences; window outlines; the compact row; every private slot; unknown (omitted) and partial (+) test totals, a reported 0 shown; long sub-labels cut; the constant unavailable document
+      description: With the other unit tests of the module. The reference numbers render docs/assets/zah-telemetry.svg's text nodes and card geometry exactly; SI suffixes truncate to three significant digits (999,999 is 999k, 1,234B past a thousand billion); grouping; XML escaping of markup, quotes and forbidden characters, the handle and URL included; deterministic output and theme-only differences; window outlines; the compact row; every private slot; unknown (omitted) and partial (+) test totals, a reported 0 shown; long sub-labels cut; the constant unavailable document
       status: passing 2026-11-15
-    - test_name: public_badge_paths_are_one_segment_routes (and the other handlers::badges unit tests)
+    - test_name: public_badge_paths_are_one_segment_routes
       file: crates/ah-rest-server/src/handlers/badges.rs
-      description: The tenant exemption admits exactly the two one-segment public routes; If-None-Match lists, weak tags and *; query values checked; settings validation normalizes the handle and hidden ids and bounds them
+      description: With the other unit tests of the module. The tenant exemption admits exactly the two one-segment public routes; If-None-Match lists, weak tags and *; query values checked; settings validation normalizes the handle and hidden ids and bounds them
       status: passing 2026-11-15
     - test_name: badge_handles_normalize_to_one_lowercase_url_segment
       file: crates/ah-domain-types/src/telemetry_badge.rs
@@ -927,27 +927,67 @@
       file: crates/ah-cli/tests/profile_badge_cli.rs
       description: --orgs lists the user's three session organizations (two included, one opted out by its owner, marked as unable to be shown); --hide-org hides one (stored); --show-org of the opted-out organization is refused naming it and saves nothing, not even a second --show-org on the same line; --show-org shows the hidden one again; --json carries the list and the public origin
       status: passing 2026-11-17 (review re-run)
-    - test_name: profile_cmd unit tests (no_change_sends_nothing, changes_apply_to_the_whole_configuration, forbidden_changes_are_refused, show_org_unhides, snippets_are_exact_and_escaped, badge_origin_prefers_the_public_origin, orgs_render_each_state, export_write_replaces_atomically)
+    - test_name: no_change_sends_nothing
       file: crates/ah-cli/src/profile_cmd.rs
-      description: Applying flags to the whole configuration, no-op detection, the spec's refusals, the exact snippet text and its escaping, the origin choice, the organization listing, the atomic write
+      description: No-op detection: flags that change nothing send nothing
       status: passing 2026-11-17 (review re-run)
-    - test_name: ah profile badge row of cli_doc_flag_parity
+    - test_name: changes_apply_to_the_whole_configuration
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: The flags apply to the whole configuration, which is sent as a whole
+      status: passing 2026-11-17 (review re-run)
+    - test_name: forbidden_changes_are_refused
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: The spec's refusals, before anything is saved
+      status: passing 2026-11-17 (review re-run)
+    - test_name: show_org_unhides
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: --show-org removes that organization from the hidden list and keeps the others
+      status: passing 2026-11-17 (review re-run)
+    - test_name: snippets_are_exact_and_escaped
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: The exact snippet text and its escaping
+      status: passing 2026-11-17 (review re-run)
+    - test_name: badge_origin_prefers_the_public_origin
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: The snippet's origin: the public origin first
+      status: passing 2026-11-17 (review re-run)
+    - test_name: orgs_render_each_state
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: The organization listing renders each state
+      status: passing 2026-11-17 (review re-run)
+    - test_name: export_write_replaces_atomically
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: The export replaces the file atomically
+      status: passing 2026-11-17 (review re-run)
+    - test_name: every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
       file: crates/ah-cli/tests/cli_doc_flag_parity.rs
-      description: Every flag specs/CLI/profile.md declares is accepted by ah profile badge and every flag it accepts is declared (no drift reported for this row)
+      description: Its =ah profile badge= row: Every flag specs/CLI/profile.md declares is accepted by ah profile badge and every flag it accepts is declared (no drift reported for this row)
       status: passing 2026-11-18 (3/3 on badges-launchers 320a1413b5 and again on 94c9866265, after merging origin/agents)
-    - test_name: client::telemetry_badge tests (settings_calls_send_the_whole_config_with_the_credential, svg_call_returns_the_served_bytes_for_the_chosen_query, svg_call_refuses_the_unavailable_card_other_media_and_non_handles)
+    - test_name: settings_calls_send_the_whole_config_with_the_credential
       file: crates/ah-rest-client/src/client/telemetry_badge.rs
-      description: Methods, paths, query, body and credential of each badge call; the unavailable 404 and a non-SVG answer are errors; a non-handle is refused before sending (stand-in server justified in the module header: ah-rest-server depends on this crate)
+      description: Method, path, body and credential of the settings calls (stand-in server justified in the module header: ah-rest-server depends on this crate)
       status: passing 2026-11-17 (review re-run)
-    - test_name: telemetry-badge-vm tests (24) and telemetry-badge-client tests (4)
-      file: webui/shared/src/viewmodel/telemetry-badge-vm.test.ts, webui/shared/src/__tests__/telemetry-badge-client.test.ts
-      description: The snippet byte for byte as the CLI prints it, attribute escaping, public_origin and WebUI-origin fallback; preview paths (relative, theme, saved window, revision; none when disabled); draft to the whole PUT body (blank handle null, hidden ids sorted and deduplicated); organization status from the draft, opted out first and never togglable; error text from the server's problem; the client's GET/PUT paths, cookies, CSRF header and refusals
-      status: passing 2026-11-17 (review re-run, 28/28)
-    - test_name: TelemetryBadgeSettings component tests (12)
+    - test_name: svg_call_returns_the_served_bytes_for_the_chosen_query
+      file: crates/ah-rest-client/src/client/telemetry_badge.rs
+      description: Method, path and query of the SVG call, and the bytes served (stand-in server justified in the module header: ah-rest-server depends on this crate)
+      status: passing 2026-11-17 (review re-run)
+    - test_name: svg_call_refuses_the_unavailable_card_other_media_and_non_handles
+      file: crates/ah-rest-client/src/client/telemetry_badge.rs
+      description: The unavailable 404 and a non-SVG answer are errors; a non-handle is refused before sending (stand-in server justified in the module header: ah-rest-server depends on this crate)
+      status: passing 2026-11-17 (review re-run)
+    - test_name: yarn vitest run src/viewmodel/telemetry-badge-vm.test.ts
+      file: webui/shared/src/viewmodel/telemetry-badge-vm.test.ts
+      description: Run in =webui/shared=; every block of the file. The snippet byte for byte as the CLI prints it, attribute escaping, public_origin and WebUI-origin fallback; preview paths (relative, theme, saved window, revision; none when disabled); draft to the whole PUT body (blank handle null, hidden ids sorted and deduplicated); organization status from the draft, opted out first and never togglable; error text from the server's problem
+      status: passing 2026-11-17 (review re-run, 24/24)
+    - test_name: TelemetryBadgeClient
+      file: webui/shared/src/__tests__/telemetry-badge-client.test.ts
+      description: The client's GET/PUT paths, cookies, CSRF header and refusals
+      status: passing 2026-11-17 (review re-run, 4/4)
+    - test_name: Settings → Public Badge
       file: webui/app/src/components/telemetry/__tests__/TelemetryBadgeSettings.test.tsx
-      description: Loaded configuration rendered; never-saved user all off with no preview or snippet; Save sends the whole configuration once and adopts the answer; a 409 shows the server's message and keeps the draft; dark and light previews of the SAVED badge with window and revision; copy writes the snippet and confirms, WebUI-origin fallback, clipboard refusal shown; organizations hidden and shown, the opted-out one cannot be shown; load failure explained; the Public Badge tab through the real WebUI client on the real Settings page (fetch stubbed, justified in the file header)
+      description: The component tests (the =describe= block of the file): Loaded configuration rendered; never-saved user all off with no preview or snippet; Save sends the whole configuration once and adopts the answer; a 409 shows the server's message and keeps the draft; dark and light previews of the SAVED badge with window and revision; copy writes the snippet and confirms, WebUI-origin fallback, clipboard refusal shown; organizations hidden and shown, the opted-out one cannot be shown; load failure explained; the Public Badge tab through the real WebUI client on the real Settings page (fetch stubbed, justified in the file header)
       status: passing 2026-11-17 (review re-run, 16/16 with TelemetryHealthSettings)
-    - test_name: telemetry-badge-settings e2e
+    - test_name: e2e_badge_settings_save_preview_copy_and_hide_org
       file: webui/e2e-tests/tests/telemetry-badge-settings.spec.ts
       description: Playwright walk of the Public Badge tab with the endpoint and SVG answered by page.route
       status: passing 2026-11-17 (=just webui-test tests/telemetry-badge-settings.spec.ts= 1/1; the first review run ran 0 tests because the spec matched no project's =testMatch= in =webui/e2e-tests/playwright.config.ts=, fixed by adding it to =browser-tests=)
@@ -1051,13 +1091,33 @@
       file: crates/ah-rest-server/tests/hosted_rls_boot.rs
       description: Real-hosted half of the route test: the route's write (=BadgeLedgerStore::record_session_less_merges=) on the badge service pool under forced row-level security marks only the caller's row, drops only the caller's rollup, inserts nothing for a request the caller has no row of, and a repeat changes nothing. Needs the ephemeral PostgreSQL of =just test-hosted-serving-split-pg=.
       status: passing 2026-11-23 (=just test-hosted-serving-split-pg=)
-    - test_name: the_model_decides_by_the_recorded_base_else_the_default_branch, the_model_answers_only_for_its_own_repository, a_session_less_observation_drops_the_base_branch
+    - test_name: the_model_decides_by_the_recorded_base_else_the_default_branch
       file: crates/ah-badge-attribution/src/merge.rs
-      description: Unit tests of the fetcher-model tips source (=RemoteModelTips=): the recorded base when the remote has it, the default branch otherwise (absent base, tip that is not an object id, base that is not a plain ref name), nothing for another repository or a headless remote without the base; the session-less observation carries no base branch.
-      status: passing 2026-11-23 (ah-badge-attribution 45/45; revert probe: a model that never gives the base branch's tip turns =the_model_decides_by_the_recorded_base_else_the_default_branch= red)
-    - test_name: badge_observations_are_bounded_validated_and_clamped, observations_are_validated_and_refuse_unknown_fields, fetcher_keys_are_digests_of_the_whole_identity, model_timestamps_parse_in_both_spellings
-      file: crates/ah-rest-server/src/handlers/badges.rs, crates/ah-rest-api-contract/src/telemetry_badge.rs, crates/ah-rest-server/src/badge_periodic_merge.rs
-      description: Unit tests of the route's body validation (count, size, fields, unknown fields, the future-timestamp clamp), the contract type's validation and =deny_unknown_fields=, the detector's fetcher keys and its reading of the model's confirmation time.
+      description: Unit test of the fetcher-model tips source (=RemoteModelTips=): the recorded base when the remote has it, the default branch otherwise (absent base, tip that is not an object id, base that is not a plain ref name).
+      status: passing 2026-11-23 (ah-badge-attribution 45/45; revert probe: a model that never gives the base branch's tip turns it red)
+    - test_name: the_model_answers_only_for_its_own_repository
+      file: crates/ah-badge-attribution/src/merge.rs
+      description: Unit test of =RemoteModelTips=: nothing for another repository or a headless remote without the base.
+      status: passing 2026-11-23 (ah-badge-attribution 45/45)
+    - test_name: a_session_less_observation_drops_the_base_branch
+      file: crates/ah-badge-attribution/src/merge.rs
+      description: The session-less observation carries no base branch.
+      status: passing 2026-11-23 (ah-badge-attribution 45/45)
+    - test_name: badge_observations_are_bounded_validated_and_clamped
+      file: crates/ah-rest-server/src/handlers/badges.rs
+      description: Unit test of the route's body validation: count, size, fields, unknown fields, the future-timestamp clamp.
+      status: passing 2026-11-23
+    - test_name: observations_are_validated_and_refuse_unknown_fields
+      file: crates/ah-rest-api-contract/src/telemetry_badge.rs
+      description: Unit test of the contract type's validation and =deny_unknown_fields=.
+      status: passing 2026-11-23
+    - test_name: fetcher_keys_are_digests_of_the_whole_identity
+      file: crates/ah-rest-server/src/badge_periodic_merge.rs
+      description: Unit test of the detector's fetcher keys.
+      status: passing 2026-11-23
+    - test_name: model_timestamps_parse_in_both_spellings
+      file: crates/ah-rest-server/src/badge_periodic_merge.rs
+      description: Unit test of the detector's reading of the model's confirmation time.
       status: passing 2026-11-23
     - test_name: a_delivery_batch_is_halved_until_it_fits_the_route_limit
       file: crates/ah-rest-server/src/badge_periodic_merge.rs
@@ -1155,6 +1215,7 @@
 
 *** Verification
     - test_name: test_badge_opt_out_between_read_and_store_is_not_served
+      file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
       description: A materialization is paused after reading the opt-outs; an administrator opts the user's organization out; the materialization resumes, and the response it serves and the stored row exclude that organization's sessions. Control: with no change during the pause, the computed rollup is served and stored.
       status: passed
       note: =ah-rest-server telemetry_badge_privacy= 6/6 (the test failed before the fix: the response carried the opted-out organization's numbers), and the badge tests of =badge_forge_webhook=, =badge_periodic_merge_detection= and the library 51/51, on home-pc 2026-12-04. The existing =badge_scope_local_owner_org_opt_out_and_hidden_orgs= now asserts that the raced response excludes the opted-out organization and that a stored row is that response (it asserted no stored row before). Its amendments were approved 2026-12-06; the spec states them in the present tense.
@@ -1175,6 +1236,7 @@
 
 *** Verification
     - test_name: test_badge_commit_seen_by_two_orgs_survives_one_opt_out
+      file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
       description: Uploaded sessions of organizations A then B record the same commit; A opts out with no further session activity; the next materialization counts the commit once, under B, with B's time and counts; A opts back in and it counts under A again. The same with B observed first. Control: a commit only A observed stops counting while A is opted out.
       status: passed
       note: In =crates/ah-rest-server/tests/telemetry_badge_privacy.rs=, the frames recorded through the production ingest (=record_session_attribution=); "the same with B observed first" is read as the first observer (B) opting out and back in. Before the change it failed at A's opt-out (the commit A then B observed no longer counted). =telemetry_badge_privacy= 7/7, the badge tests of =badge_forge_webhook=, =badge_periodic_merge_detection=, =badge_observations_route= and the library 52/52, =ah-local-db= =telemetry_badges= (SQLite and PostgreSQL), =migration_policy=, =embedded_set= and =newer_build_database=, the five badge tests of =hosted_rls_boot= on PostgreSQL, =ah-analytics= =badge_attribution= and =ah-server= =badge_observations_reach_streamed_servers=, on home-pc 2026-12-04. The =ah-local-db= scenario =ledger_organizations=, which asserted the retired takeover, now asserts the per-organization choice. Its amendments were approved 2026-12-06; the spec states them in the present tense (the rows of older builds and the hosted seed history are recorded here, not in the spec).
@@ -1196,6 +1258,7 @@
 
 *** Verification
     - test_name: test_badge_keeps_a_former_members_sessions
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
       description: On the hosted plane, a user with sessions (and no ledger rows) in organization A leaves A; the next materialization still counts those sessions. A then opts out of badges and they stop counting; the owner hides A instead and they stop counting. Control: the same user before leaving, whose sessions count.
       status: passed
       note: In =crates/ah-rest-server/tests/hosted_rls_boot.rs= (real hosted boot on PostgreSQL, the public JSON route, nothing mocked); it also asserts the settings' list shows A, marked a former membership once alice left. Before the change it failed at "former member" (7-day tokens 0, expected 1000; the control counted 1000). After it: the hosted badge tests of =hosted_rls_boot= and =hosted_boot_pg= 6/6, =telemetry_badge_privacy= 7/7, the badge tests of =badge_forge_webhook=, =badge_periodic_merge_detection=, =badge_observations_route= and the library 52/52, =ah-local-db= =telemetry_badges=, the new =telemetry_badge_owner_orgs_migration= (the seed and the store on a populated SQLite and PostgreSQL database), =migration_policy=, =embedded_set= and =newer_build_database= 12/12, =ah-cli= =profile_cmd= and =profile_badge_cli= 12/12, the =ah-domain-types= and =ah-rest-api-contract= badge tests 6/6, the WebUI view model test 25/25, rustfmt and =clippy -D warnings= clean on the five changed crates, on home-pc 2026-12-04. Its amendments were approved 2026-12-06; the spec states them in the present tense (the members who left before the projection existed are recorded here, not in the spec).
