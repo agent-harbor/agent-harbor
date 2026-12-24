@@ -1,0 +1,380 @@
+---
+title: Repository Git Hooks
+status: Draft
+last_updated: 2026-12-23
+---
+
+# Repository Git Hooks
+
+## Overview
+
+Agent Harbor's repository runs its checks (`.pre-commit-config.yaml`, run by
+prek) as git hooks. Every hook there is `language: system`, so it needs the dev
+shell's tools. Agent Harbor's hook installer, `scripts/install-git-hooks.sh`,
+makes a hook that git runs outside the dev shell (a terminal without direnv, an
+IDE, a GUI client) enter it first.
+
+Other tools install hooks into the same hooks directory. The main one is
+Reprobuild's workspace hooks. The protocol that lets several installers share
+one hooks directory, **facet composition**, belongs to Reprobuild's hook
+specification (§"Facet Composition"), which is normative for Agent Harbor's
+installer. Its parts this spec relies on:
+
+- the layout and its refusals;
+- the facet-dispatcher;
+- what an installer does, including the shared lock;
+- the recognisers K1–K8 and the transformations T1–T5, with the bridge and
+  superseded-stub texts;
+- the pinned launcher.
+
+Those are the parts the facet composition marks as its contract. Agent Harbor's
+installer applies them byte for byte, and this spec does not restate them. It states only what is Agent Harbor's: its facet, its own shapes,
+its refusals' reporting, the dev shell and its tests.
+
+## Authoritative requirements
+
+### RGH-REQ1: each installer composes; none takes the hook over
+
+- **Outcome.** Each hook installer writes only its own facet. The hook that git
+  runs combines all installed facets. No installer overwrites or removes another
+  owner's facet. Where git >= 2.54, each facet is also registered as a config hook
+  and the dispatcher skips it.
+- **Rationale.** Agent Harbor's dev-shell hooks and Reprobuild's workspace hooks
+  are installed by different mechanisms into the same hooks directory, and each
+  must keep working whichever installs last.
+- **Observation.** From each layout found in checkouts today, Agent Harbor's
+  installer and Reprobuild's run in either order and repeatedly:
+  - they reach the same final hooks directory, byte for byte;
+  - after every run, a real commit and a real push run every check exactly once,
+    in the order they ran before;
+  - nothing runs that did not run before.
+- **Source.** The developer's decision on git hook composition (2026-12-23),
+  recorded in the internal plan.
+- **Status.** ☐ The config-hook half is not implemented: no installer registers
+  a config hook, and the dispatcher skips no facet (see "Config hooks"). It waits
+  on a decision recorded in the internal plan.
+
+IDs take the form `<NS>-REQ<n>`: an outcome, a one-line rationale and an
+observation.
+
+## Design
+
+### The hooks directory and the events
+
+Serves: RGH-REQ1.
+
+- `H` is the directory `git rev-parse --git-path hooks` names, resolved by the
+  installer itself (`cd -P` and `pwd -P` in a subshell, its status checked),
+  never through `--path-format`, which a git before 2.31 echoes literally. A
+  result that is not an absolute path counts as unresolved. `H` belongs to the
+  git **common** directory: every linked worktree of a repository shares it, and
+  each submodule has its own (`.git/modules/<m>/hooks`). The shared lock
+  `H/.facets.lock` and any registration file live under that common directory,
+  never under a worktree's private git directory.
+- The events are `default_install_hook_types` in `.pre-commit-config.yaml`
+  (today `pre-commit` and `pre-push`), or the `--hook-type` arguments. An event
+  outside the dispatcher's allowlist is refused.
+- The installer runs once per git common directory: the checkout it was
+  started in, and each nested checkout that carries its own
+  `.pre-commit-config.yaml` (the `platform` submodule).
+
+### Refusals
+
+Serves: RGH-REQ1.
+
+The installer follows §"Layout" of the facet composition. Two kinds of refusal
+differ in scope:
+
+- **Whole-run refusals** write nothing for any event:
+  - `core.hooksPath` is set in any scope but the repository's own `local` one
+    (global, system, worktree or command);
+  - `H` is a symbolic link;
+  - `H` resolves outside the git common directory, or inside the work tree
+    (each compared by whole path components, so `/a/bc` is not inside `/a/b`);
+  - `H`, the git common directory or the work tree cannot be resolved to a real
+    path (an empty result counts as unresolved, never as a match).
+
+  The installer exits non-zero, names the setting or path, and names the
+  remedy. It never writes or unsets a setting outside the repository's `local`
+  config. The `reinstall-pre-commit-hooks` recipe no longer unsets
+  `core.hooksPath` in any scope: it stops running both its `--local` and its
+  `--global` `--unset-all` lines. A repository-local setting is honoured, and
+  any other is reported.
+- **Per-event refusals** write nothing for that event and carry on with the
+  others:
+  - `H/<event>` or `H/<event>.d` is a symbolic link;
+  - `H/<event>.d` is not a directory, not owned by the user, or group- or
+    world-writable.
+
+  The run then exits non-zero, after naming each refused event.
+
+A developer's dev shell still opens after a refusal (see "Entering the dev
+shell"). In CI a refusal fails the job.
+
+### The dispatcher
+
+Serves: RGH-REQ1.
+
+The installer writes, replaces or leaves the slot `H/<event>` exactly as the
+facet composition's "What an installer does" says:
+
+- A slot is a dispatcher only when its sha256 is on the listed set. The current
+  revision is left as it is, and an older listed one is replaced.
+- A marker line alone counts for nothing. A slot that carries the dispatcher's
+  marker but no listed sha is moved, unchanged, to
+  `H/<event>.d/.unlisted-dispatcher` (or `.unlisted-dispatcher.<n>`), a name the
+  dispatcher never runs, and the canonical text is written in its place.
+  `H/<event>.d` is created, with the per-event checks below, before anything is
+  moved into it.
+
+The canonical text is facet-dispatcher v1 revision 3, sha256
+`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`. ☐ It will be
+vendored as `scripts/hooks/facet-dispatcher-v1.sh` once the facet composition is
+accepted. The bridge (facet-bridge v1 revision 2) and the superseded stub are
+vendored beside it the same way, each checked against its listed sha256 before
+it is written.
+
+### Agent Harbor's facet
+
+Serves: RGH-REQ1.
+
+`H/<event>.d/50-agent-harbor`:
+
+- **When it is written.** Only while the slot `H/<event>` holds a listed
+  dispatcher revision. While the slot holds anything else (Reprobuild's earlier
+  dispatcher, a framework's shim, unknown content), `H/<event>.d` does not run,
+  so the installer writes no `50-agent-harbor` for that event. It leaves Agent
+  Harbor's earlier wrapper where it is, and that wrapper keeps running its
+  checks once.
+- **Header.** Its second line is `# facet-config: .pre-commit-config.yaml`, the
+  configuration it runs. So no other owner writes a `50-*` facet for that
+  configuration, and prek runs once.
+- **Body, where the hooks directory is run by one checkout.**
+  1. It records that checkout's work tree on a fixed header line,
+     `# facet-worktree: <absolute path>`.
+  2. At run time it compares that path with the work tree git runs the hook in
+     (resolved as for `H`). When they differ, it exits 1 on a blocking event,
+     naming both paths and saying that the hooks directory is now shared by
+     several worktrees, and that the installer's report says what applies. On a
+     `post-*` event it reports that instead, so `git worktree add` itself always
+     completes.
+  3. Outside the dev shell, it enters the shell through the recorded work
+     tree's `scripts/nix-env.sh` (for a nested checkout, its superproject's).
+     That is a file of the work tree, as every hook the configuration names is.
+     The facet passes no `--accept-flake-config` of its own. ☐ The flag that
+     `scripts/nix-env.sh` passes today is removed from its hook path.
+  4. It then runs prek's hook for the event with git's arguments and input.
+- **Body, where the hooks directory is run by more than one checkout.** ☐ It is
+  Agent Harbor's pinned launcher, under the facet composition's rules for one. It
+  is the same bytes for every tree, listed by sha256. It runs the committing work
+  tree's `.pre-commit-config.yaml` with a pinned prek, and it never enters or
+  evaluates a dev shell. Its checks take their tools from the environment the
+  commit was started in. Inside the dev shell they have them. Outside it, they
+  fail closed on the first missing tool with the message "enter the repository's
+  dev shell and run the commit again".
+
+  ☐ Until the launcher is listed, how the installer treats such a directory is
+  pending the developer's decision. Meanwhile it changes nothing there: a
+  `50-agent-harbor` an earlier run left (the single-checkout body or the
+  bridge) stays as it is, nothing new is written, and the report names the
+  state. It exits 0, and a second run is identical.
+- **Writing.** It is written only when its bytes differ, through the temporary
+  `H/<event>.d/.50-agent-harbor.tmp.<pid>`, renamed into place with mode
+  `0755`, under the shared lock.
+
+### Migration
+
+Serves: RGH-REQ1.
+
+Known shapes are migrated before anything is adopted, by the facet
+composition's recognisers and transformations, applied byte for byte. Agent
+Harbor's own parts:
+
+- **Its recogniser K5** (its earlier wrapper) is published with the installer as
+  the exact text the earlier installer rendered. It covers each earlier template
+  still in use, and a near miss is unknown content. Every K5 rendering carries
+  prek's header line (`# File generated by prek: …`) as its second line.
+- **T2, its wrapper in the slot:** the wrapper becomes
+  `H/<event>.agent-harbor-v0`, and `50-agent-harbor` is the bridge until its real
+  facet is written. T2 applies only when no Reprobuild earlier dispatcher (K1)
+  sits at `H/<event>.legacy` or `H/<event>.legacy.<n>`. Older installers left
+  that layout, and there the wrapper runs K1 after its own checks: bridging it
+  and later removing the bridge would leave nothing that runs K1. In that layout
+  the installer changes nothing and reports it.
+- **The kept body is re-checked.** On every install and every report, the
+  installer checks `H/<event>.agent-harbor-v0` with the exact K5 recogniser.
+  The bridge's own run-time check reads header lines only, so a body that keeps
+  prek's header but no longer matches K5 passes it. Such a body is a failure of
+  the install or the report, named, and the installer leaves it in place.
+- **T3, its wrapper at `.repro-local` behind Reprobuild's earlier dispatcher:**
+  the wrapper stays while the slot holds Reprobuild's earlier dispatcher,
+  because there it is the one place Agent Harbor's checks run, and no
+  `50-agent-harbor` is written (see "Agent Harbor's facet"). Once the slot holds
+  a listed dispatcher revision and the real `50-agent-harbor` is written, the
+  installer replaces the wrapper with the superseded stub.
+- **T4 and T5, its own leftovers:**
+  - its bridge and `.agent-harbor-v0`, once its real facet is written and only
+    when the T2 condition above held;
+  - `.repro-dispatcher.saved`, removed only after T1;
+  - `.ah-wrap.*` temporaries and the `.ah-install.<pid>.XXXXXX` scratch
+    directories in `H` (the name the earlier installer uses);
+  - its earlier locks `<git-common-dir>/ah-install-git-hooks.lock` and `.lock.d`.
+
+☐ **Transformations that write another owner's facet name** wait on the
+developer's decision: T1 writes Reprobuild's bridge, and T2 for a pre-commit or
+prek shim writes theirs. Until it is made, Agent Harbor's installer applies
+only the transformations that write its own names. It reports another owner's
+known shape, naming that owner's installer, and leaves it in place. A known
+shape is never adopted as unknown content. Every check that ran before keeps
+running, once: Reprobuild's earlier dispatcher still runs Agent Harbor's wrapper
+from `.repro-local`.
+
+**After a bare `prek install`**, prek's shim holds the slot, and the dispatcher
+sits at `<event>.legacy`. prek's shim runs `.legacy` first, so the dispatcher
+and every facet run, `50-agent-harbor` among them, and then prek runs the
+configuration again. So Agent Harbor's checks run twice. T2 for prek's shim
+writes another owner's name, so it is held as above. Until that decision, the
+double run is the stated state: the installer and the report name it, and
+reinstalling does not change it. A user can end it by hand by moving
+`<event>.legacy` back over prek's shim. Once the transformation is decided, the
+next install converts it.
+
+### What the installer deletes
+
+Serves: RGH-REQ1.
+
+Only what the facet composition lets it delete, and of its own only:
+
+- its facet for an event it no longer installs;
+- its migration leftovers (above);
+- its temporaries;
+- its registration, if any.
+
+It never writes, renames or removes another owner's facet or file.
+
+### Concurrency
+
+Serves: RGH-REQ1.
+
+The installer takes the facet composition's shared lock `H/.facets.lock` for
+the whole run and releases it on every exit path, including a refusal or an
+error. It never holds another lock while waiting for it, so it cannot deadlock
+with another installer. The wait is bounded, and on timeout the install fails,
+naming the holder. Its earlier private lock is no longer taken.
+
+### Config hooks
+
+Serves: RGH-REQ1.
+
+☐ Not implemented. The dispatcher skips nothing, whatever registration a
+config holds in any scope. The installer registers nothing on any git version.
+On every run it removes a registration of its own if an earlier run left one,
+which it reads names-only.
+
+### Entering the dev shell
+
+Serves: RGH-REQ1.
+
+☐ Entering the dev shell runs the installer in report mode. It names what an
+install would write, migrate, refuse or leave to another owner, and it writes
+nothing. The report covers every installed event, not only `pre-commit`. A
+state another owner's installer must change is named with that owner, not with
+a command. Installing is the explicit `just reinstall-pre-commit-hooks` or
+`scripts/install-git-hooks.sh`. Whether shell entry may also write Agent
+Harbor's own facet is open in the internal plan.
+
+The report judges a slot and an `<event>.legacy` by listed sha256 only, as the
+installer does. Each of these is a failure, named, and fails a CI job:
+
+- a slot that carries the dispatcher's marker but no listed sha;
+- an `H/<event>.d/.unlisted-dispatcher` that is present;
+- an `H/<event>.agent-harbor-v0` that does not match K5;
+- an `<event>.legacy` that holds an unlisted dispatcher.
+
+In CI (`GITHUB_ACTIONS` set) a job that needs hooks runs the installer
+explicitly, and a refusal or failure fails the job.
+
+## Implementation
+
+☐ Planned:
+- `scripts/install-git-hooks.sh`;
+- the vendored `scripts/hooks/facet-dispatcher-v1.sh`, the bridge and the stub;
+- `scripts/hook_test_env.py`;
+- `scripts/nix-env.sh` (its hook path passes no `--accept-flake-config`);
+- `nix/devshell.nix` (`ah_install_prek_hooks`);
+- the `Justfile` recipe `reinstall-pre-commit-hooks`;
+- `nix/git-hook-install-checks.nix`;
+- the `verify-git-hook-install` entry's `files` filter in
+  `.pre-commit-config.yaml`, which must name every new file (the vendored scripts
+  under `scripts/hooks/`).
+
+## Key Integration Tests
+
+☐ Planned, in `scripts/test_install_git_hooks.py` and
+`nix/git-hook-install-checks.nix`:
+
+- **The layouts.** From each layout the facet composition's tests list, Agent
+  Harbor's installer and a stub Reprobuild installer written from that section,
+  in either order and three times each:
+  - the same final bytes;
+  - each check once, in today's order, counted by marker lines from fixture
+    bodies;
+  - with the pending transformations held back, every check that ran before
+    still runs exactly once.
+- **The vendored texts.** The vendored dispatcher, bridge and stub each match
+  their listed sha256.
+- **Listed revisions only.** A slot holding `# facet-dispatcher v1 revision 99`
+  then `exit 0` is moved to `.d/.unlisted-dispatcher`, the canonical dispatcher
+  is written, and every facet still runs.
+- **The bridge.**
+  - Agent Harbor's kept body (`.agent-harbor-v0`) replaced by content without
+    prek's header is refused by the bridge on `pre-commit` (exit 1, naming it)
+    and reported on `post-commit`.
+  - A replacement that keeps prek's header and then exits 0 is caught by the
+    installer's K5 re-check, on install and in the report.
+  - Every K5 rendering passes both checks.
+- **T2 and an earlier dispatcher at `.legacy`.** With Agent Harbor's wrapper in
+  the slot and Reprobuild's earlier dispatcher at `.legacy` (or `.legacy.<n>`),
+  the installer changes nothing. Reprobuild's lock refresh and certificate gate
+  still run once.
+- **No facet before the dispatcher.** With Reprobuild's earlier dispatcher in
+  the slot, the installer writes no `50-agent-harbor` and leaves the wrapper at
+  `.repro-local`. A commit runs Agent Harbor's checks once, and after T1 they
+  still run once.
+- **The facet.**
+  - A real commit and a real push run `50-agent-harbor` once.
+  - pre-push input reaches it.
+  - prek finds its hook with `$0` in `H/<event>.d/`.
+  - Run outside the dev shell, it enters the shell and succeeds.
+  - Its `# facet-config:` line keeps a second `50-*` facet for the same
+    configuration from being written.
+- **A later worktree.**
+  - `git worktree add` completes.
+  - A commit in the new worktree is refused by the facet, naming both paths and
+    the shared state. It is not run with the main work tree's body.
+  - The installer then changes nothing in the shared directory, exits 0 and
+    reports, and a second run is identical.
+- **Refusals.**
+  - Whole-run: `core.hooksPath` in the global, system, worktree or command scope,
+    a symbolic-link `H`, a hooks directory inside the work tree, and an
+    unresolvable common directory or work tree.
+  - Per-event: a symbolic-link slot or `.d`, and a group-writable `.d`. The other
+    events are still installed.
+  - The recipe leaves every `core.hooksPath` setting in place.
+- **Config hooks.** A registration in any scope changes nothing, and nothing is
+  registered.
+- **The lock.** The shared lock is released after a refusal and after an error.
+  Two installers at once leave no file overwritten.
+- **Dev-shell entry** writes nothing and reports every installed event. A
+  marker-only slot, a present `.unlisted-dispatcher`, a non-K5
+  `.agent-harbor-v0` and an unlisted dispatcher at `.legacy` each fail it.
+- **After a bare `prek install`**, every facet still runs, and Agent Harbor's
+  checks run twice. The installer and the report name the double run and change
+  nothing while the transformation is held.
+- **Entering the shell from a hook** passes no `--accept-flake-config`, the
+  facet's own or `scripts/nix-env.sh`'s.
+- **Fixtures.** The hook-test environment (`scripts/hook_test_env.py`) is built
+  positively: `env -i` plus an exact list of names. So `FACET_DISPATCHER`, the
+  `GIT_*` and `PRE_COMMIT_*` variables and any other inherited name are absent,
+  and a test run from inside a hook behaves as one run from a terminal.
+- **The `platform` submodule** gets its own dispatcher and facet.
