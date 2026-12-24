@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""A commit's push-triggered Windows CI jobs run once, not once per branch.
+"""Windows CI jobs run once per commit, and a failing type-check fails CI.
+
+A commit's push-triggered Windows CI jobs run once, not once per branch.
 
 The Windows runner pool is small. On 2026-12-17 about 24 jobs were queued for
 `[self-hosted, windows, x64]`, the 0.6.29 release dry run's Windows build last
@@ -33,6 +35,14 @@ BaseLoader (so `on:` stays a string key). Each group is also evaluated, as
 GitHub's expression rules define it, for a set of event and ref cases, and the
 groups within one workflow must differ in every case. Nothing is mocked: the
 checks read the repository's workflows.
+
+Also checked: ci.yml's `Type-check the Windows CLI crates` step
+(`just check-cli-windows-x64`, in `build-electron-windows`) fails the run when
+it fails. `test-rust-windows` is allowed to fail, so this step is what stops a
+Unix-only API used outside a `#[cfg(unix)]` item. It must stay the only step
+that runs the recipe, its command must be exactly the recipe, and neither it
+nor its job may carry `continue-on-error` or `if:`, whatever the value. Each of
+those regressions is applied to the real workflow text and must be refused.
 """
 
 from __future__ import annotations
@@ -59,6 +69,10 @@ EXPECTED = {
     "windows-update-tests.yml": {"verdict-parity", "msi-update-e2e"},
     "reproos-provider-windows.yml": {"windows-x64"},
 }
+TYPE_CHECK_JOB = "build-electron-windows"
+TYPE_CHECK_STEP = "Type-check the Windows CLI crates"
+TYPE_CHECK_RECIPE = "check-cli-windows-x64"
+TYPE_CHECK_RUN = f"dev-exec just {TYPE_CHECK_RECIPE}"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 RUN_ID = "50031836611"
 # (event, ref) -> whether the run joins the per-commit group ("sha") or a group
@@ -271,10 +285,52 @@ def the_expression_walker_refuses_what_it_does_not_list() -> None:
         raise AssertionError("evaluate() accepted a dunder attribute in a workflow expression")
 
 
+def type_check_violations(text: str) -> list[str]:
+    """Why a failing Windows type-check would not fail ci.yml, given its text."""
+    jobs = yaml.load(text, Loader=yaml.BaseLoader)["jobs"]
+    found = [(name, job, step) for name, job in jobs.items() for step in job.get("steps", [])
+             if re.search(rf"(?<![\w-]){TYPE_CHECK_RECIPE}(?![\w-])", step.get("run", ""))]
+    where = [name for name, _, _ in found]
+    if where != [TYPE_CHECK_JOB]:
+        return [f"want exactly one step running {TYPE_CHECK_RECIPE}, in {TYPE_CHECK_JOB}; found it in {where}"]
+    _, job, step = found[0]
+    wrong = [f"the {kind} has {key}: {node[key]}" for kind, node in (("job", job), ("step", step))
+             for key in ("continue-on-error", "if") if key in node]
+    if step["run"].strip() != TYPE_CHECK_RUN:
+        wrong.append(f"the command is {step['run']!r}, not {TYPE_CHECK_RUN!r}")
+    return wrong
+
+
+def a_failing_windows_type_check_fails_ci() -> None:
+    wrong = type_check_violations((WORKFLOWS / "ci.yml").read_text())
+    assert not wrong, "a failing Windows type-check would not fail CI:\n  " + "\n  ".join(wrong)
+
+
+def the_type_check_contract_refuses_each_regression() -> None:
+    text = (WORKFLOWS / "ci.yml").read_text()
+    job = f"  {TYPE_CHECK_JOB}:\n"
+    step = f"      - name: {TYPE_CHECK_STEP}\n"
+    run = f"        run: {TYPE_CHECK_RUN}\n"
+    # (text to replace, replacement, what the refusal must say)
+    for old, new, refusal in (
+        (job, job + "    continue-on-error: true\n", "the job has continue-on-error"),
+        (job, job + "    if: github.event_name == 'merge_group'\n", "the job has if"),
+        (step, step + "        continue-on-error: true\n", "the step has continue-on-error"),
+        (step, step + "        if: github.event_name == 'merge_group'\n", "the step has if"),
+        (run, run.replace(TYPE_CHECK_RUN, f"{TYPE_CHECK_RUN} || true"), "the command is"),
+        (run, run.replace(TYPE_CHECK_RUN, "true"), "want exactly one step"),
+    ):
+        assert text.count(old) == 1, f"{old!r} occurs {text.count(old)} times in ci.yml, want 1"
+        wrong = type_check_violations(text.replace(old, new))
+        assert any(problem.startswith(refusal) for problem in wrong), f"{new!r} was not refused: {wrong}"
+
+
 def main() -> int:
     failed = 0
     for case in (every_push_triggered_windows_job_runs_once_per_commit,
-                 the_expression_walker_refuses_what_it_does_not_list):
+                 the_expression_walker_refuses_what_it_does_not_list,
+                 a_failing_windows_type_check_fails_ci,
+                 the_type_check_contract_refuses_each_regression):
         try:
             case()
         except Exception:
