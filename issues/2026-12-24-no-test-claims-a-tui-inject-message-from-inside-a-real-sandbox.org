@@ -26,6 +26,11 @@
   The idle backstop's missing endpoint form is a separate defect:
   =issues/2026-12-11-the-idle-backstop-cannot-claim-through-the-tui-inject-drain-endpoint-so-a-sandboxed-recorder-without-the-database-never-types-it.org=.
 
+  Related, also separate: in seven cells of the TUI injection matrix the
+  recorder never sees the turn end, so it types nothing and never reaches the
+  claim (=issues/2026-11-28-the-tui-injection-matrixs-turn-hook-cells-time-out-because-the-hooks-report-to-a-nested-recorder.org=).
+  A sandboxed test driven by those hooks would stop at the same point.
+
 * Expected
 
   A recorder in a static sandbox that =ah sandbox --session-id= hosts types a

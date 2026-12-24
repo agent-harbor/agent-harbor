@@ -1,0 +1,22 @@
+#+TITLE: A Gemini notification hook in strict sanitization mode delivers nothing when its launch bound no endpoint
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 73c4d10d1c
+  :area: =crates/ah-agents/src/notification_capability/hook.rs=, =crates/ah-cli/src/notification_drain.rs=
+  :kind: missing-feature
+  :severity: low
+  :source: SDS3 evidence check (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=)
+  :END:
+
+* Observed
+
+  Read in the code, not run: a Gemini notification hook in strict
+  sanitization mode, whose launch bound no drain endpoint, delivers nothing.
+
+* Missing
+
+  A test of the hook in strict sanitization mode, with and without the
+  endpoint.
