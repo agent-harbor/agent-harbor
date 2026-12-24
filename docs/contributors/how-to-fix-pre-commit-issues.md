@@ -54,8 +54,8 @@ What the installer and the report print, and what to do:
   repository has linked worktrees (or this is one), and their hooks directory
   is shared. A facet records one work tree, so none is written there, and a
   facet an earlier install left is kept. A commit or push in another worktree
-  then prints `warning: ... Agent Harbor's pinned launcher is not installed
-  yet, so this facet is not checking ...`, naming both work trees, and goes on
+  then prints a warning that names both work trees and says
+  `Agent Harbor's pinned launcher is not installed yet`, and goes on
   **without Agent Harbor's checks**. Only the work tree the facet names is
   checked. (A main checkout that was moved, renamed or copied is not a linked
   worktree: its commits and pushes are refused, naming the old and new path,
@@ -74,8 +74,8 @@ What the installer and the report print, and what to do:
   twice; move `.git/hooks/<event>.legacy` back over `.git/hooks/<event>` to end
   that. Converting another framework's shim is held for a decision, so the
   installer does not do it for you.
-- **`WARNING: the slot carried the facet-dispatcher's marker but no listed
-  sha256`**: the slot was moved to `<event>.d/.unlisted-dispatcher` (never run)
+- **`WARNING: the slot carried the facet-dispatcher's marker`** (but no listed
+  sha256): the slot was moved to `<event>.d/.unlisted-dispatcher` (never run)
   and the canonical dispatcher written. The report fails until you look at that
   file and delete it.
 - **`the facet-dispatcher in the slot was not executable`**: git skips a hook

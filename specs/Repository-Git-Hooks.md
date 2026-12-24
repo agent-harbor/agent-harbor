@@ -100,6 +100,7 @@ differ in scope:
   `core.hooksPath` in any scope: it stops running both its `--local` and its
   `--global` `--unset-all` lines. A repository-local setting is honoured, and
   any other is reported.
+
 - **Per-event refusals** write nothing for that event and carry on with the
   others:
   - `H/<event>` or `H/<event>.d` is a symbolic link;
@@ -192,6 +193,7 @@ Serves: RGH-REQ1.
   `50-agent-harbor` an earlier run left (the single-checkout body or the
   bridge) stays as it is, nothing new is written, and the report names the
   state. It exits 0, and a second run is identical.
+
 - **Writing.** It is written only when its bytes differ, through the temporary
   `H/<event>.d/.50-agent-harbor.tmp.<pid>`, renamed into place with mode
   `0755`, under the shared lock.
@@ -311,6 +313,7 @@ explicitly, and a refusal or failure fails the job.
 ## Implementation
 
 ✓ Implemented:
+
 - `scripts/install-git-hooks.sh`;
 - the vendored `scripts/hooks/facet-dispatcher-v1.sh`, the bridge and the stub;
 - `scripts/hook_test_env.py`;
