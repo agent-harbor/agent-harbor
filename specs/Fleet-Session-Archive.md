@@ -1886,8 +1886,9 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
   - **Command.** `scripts/session_search_baseline_compare.py`, with
     `--sample <tsv>`, `--baseline <dir>`, `--url-results <dir>` and
     `--body-results <dir>`, and optionally `--explained <tsv>`, `--json`,
-    `--require-accepted` and `--allow-unknown-completeness`. It reads files
-    only, calls no server and writes nothing.
+    `--require-accepted`, `--allow-unknown-completeness` and, once for each
+    host, `--allow-unanswered-host <host>`. It reads files only, calls no
+    server and writes nothing.
   - **Inputs.** A pull request's _stem_ is `<owner>-<repo>-<number>`, from
     its URL in the sample.
     - The sample has the columns `source state url created closed`. Only
@@ -1896,8 +1897,9 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
       of `find`: `rank`, `host`, `agent`, `session`, `touched`, `cwd`, `first`,
       `last`, `live`, `file`. `<stem>.err` beside it holds what `find`
       wrote to stderr: a line that begins with `# <url>`, for the pull
-      request's URL, and a line `# <host>: unreachable` for each host that
-      did not answer. No other file in the directory is read.
+      request's URL, and names its head branch (`head=<branch>`), and a line
+      `# <host>: unreachable` for each host that did not answer. No other
+      file in the directory is read.
     - Each results directory holds `<stem>.json`, the JSON output of
       `ah search --sessions` at `--limit 100` ([CLI/search.md](CLI/search.md),
       "Session search output"): in the first directory for the pull
@@ -1919,9 +1921,20 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     `<stem>.<host>.err` has the pull request's line and does not call the
     host unreachable. When `<stem>.err` is absent, or lacks the pull
     request's line, which hosts answered is unknown, and the comparison says
-    that, never that all did. This is a stated limit of the result: it
-    changes neither a verdict nor the exit status. `find` does not record
-    the hosts it asked, so a host it never asked is not listed.
+    that, never that all did. Neither changes a pull request's verdict, but
+    the comparison is not accepted while a host is unanswered or unknown.
+    `--allow-unanswered-host <host>` accepts it without that one host. The
+    host must be named, so that another host that drops out later is not
+    excused with it. Nothing excuses unknown hosts: the pull request must be
+    searched again. The output lists every host allowed this way, in the
+    table and in `--json` (`allowed_unanswered_hosts`). `find` does not
+    record the hosts it asked, so a host it never asked is not listed.
+  - **The head branch.** `find` ranks a session `CREATED` only when it knows
+    the pull request's head branch, and writes `head=?` when it searched
+    without it. A creator may then be missing from the required sessions, so
+    the input is refused when `<stem>.err`, or the `<stem>.<host>.err` of a
+    rerun, shows `head=?` for the pull request. The pull request must be
+    searched again on all hosts.
   - **Sessions, not rows.** A row's session is keyed by the agent's native
     session id, as an import registers it (§3): for `claude` the last
     component of `session` (`find` writes a sub-agent as
@@ -1952,8 +1965,9 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     `index_pending` above zero, `missing` when a session is missing and not
     explained, `explained` when every missing one is, `no-candidate` when the
     baseline has no session that must be found, else `found`. The comparison
-    is accepted when none is `not-searched`, `incomplete` or `missing`, and
-    the index is known to have been complete (next item).
+    is accepted when none is `not-searched`, `incomplete` or `missing`, the
+    index is known to have been complete (next item), and every host
+    answered or is allowed not to have ("Hosts that did not answer").
   - **Incomplete searches.** A server that does not send `index_pending`
     leaves unknown whether its index was complete: the comparison prints a
     warning with the number of such results files, and is not accepted.
@@ -1972,17 +1986,17 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     sample rows with one stem, a sampled pull request without a baseline
     file, a `.tsv` in the baseline that belongs to no sampled pull request, a
     rerun with a row that is not in `<stem>.tsv` (the message names the rerun
-    and the session's key), a results file that is malformed, is an error document or whose
+    and the session's key), a `.err` file that shows `head=?`, a results file that is malformed, is an error document or whose
     `schema_version` is not `1`, and one whose echoed query (`request.q`) is
     not the pull request's URL in the first directory, or contains it in the
     second.
   - **Output.** A table with one line per pull request (found of required,
     for each search, plain and `+TRIAGE` apart) and one per missing
     session, naming a session as `<host>:<key>`, a UUID cut to its first
-    eight characters. Directly above the final `ACCEPTED` or `NOT ACCEPTED`
-    stands one `LIMIT` line for each host that did not answer, with the
-    number of pull requests, and one for the pull requests where the hosts
-    are unknown. With `--json`, one object of schema
+    eight characters. Above the final `ACCEPTED` or `NOT ACCEPTED` stand one
+    `LIMIT` line for each host that did not answer, with the number of pull
+    requests, one for the pull requests where the hosts are unknown, and one
+    line for each host allowed not to have answered. With `--json`, one object of schema
     `ah.session-search-baseline-compare.v1` with full keys, which
     `--explained` takes. In it each pull request has `unanswered_hosts`, a
     list, or `null` when unknown, and `limits` holds the totals. Neither

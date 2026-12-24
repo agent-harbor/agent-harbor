@@ -171,10 +171,15 @@ def check_rerun(path: str, main: str, sessions: Mapping[str, Mapping[str, Any]])
 
 
 def read_err(path: str, url: str) -> Optional[Set[str]]:
-    """The hosts ``find`` could not reach, or None when its stderr is not that of a search for ``url``."""
+    """The hosts ``find`` could not reach, or None when its stderr is not that of a search for ``url``.
+
+    A search without the pull request's head branch is refused (spec: "The head branch").
+    """
     lines = _read(path).splitlines()
-    if not any(line.startswith(f"# {url} ") for line in lines):
+    heads = [word for line in lines if line.startswith(f"# {url} ") for word in line.split() if word.startswith("head=")]
+    if not heads:
         return None
+    _require("head=?" not in heads, path, "shows that the pull request was searched without its head branch (head=?)")
     return {match.group(1) for match in map(UNREACHABLE.fullmatch, lines) if match}
 
 
@@ -187,13 +192,15 @@ def unanswered_hosts(baseline_dir: str, names: Set[str], stem: str, url: str, re
     def unreachable(name: str) -> Optional[Set[str]]:
         return read_err(os.path.join(baseline_dir, name), url) if name in names else None
 
+    first = unreachable(f"{stem}.err")
+    again = {host: unreachable(f"{stem}.{host}.err") for host in reruns}
+
     def answered_later(host: str) -> bool:
         if host not in reruns:
             return False
-        again = unreachable(f"{stem}.{host}.err")
-        return reruns[host] if again is None else host not in again
+        missed = again[host]
+        return reruns[host] if missed is None else host not in missed
 
-    first = unreachable(f"{stem}.err")
     return None if first is None else sorted(host for host in first if not answered_later(host))
 
 
@@ -284,6 +291,7 @@ def compare(
     results_dirs: Mapping[str, str],
     explained_path: Optional[str] = None,
     allow_unknown_completeness: bool = False,
+    allowed_hosts: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """The whole comparison, as the ``--json`` object. Raises :class:`InputError`."""
     sample = read_sample(sample_path)
@@ -341,6 +349,12 @@ def compare(
         )
     totals = {v: sum(1 for p in pulls if p["verdict"] == v) for v in VERDICTS}
     unanswered = [host for p in pulls for host in p["unanswered_hosts"] or ()]
+    hosts_unknown = sum(1 for p in pulls if p["unanswered_hosts"] is None)
+    accepted = (
+        all(totals[v] == 0 for v in REFUSED_VERDICTS)
+        and hosts_unknown == 0
+        and set(unanswered) <= set(allowed_hosts)
+    )
     unknown = sum(1 for p in pulls for n in p["index_pending"].values() if n is None)
     return {
         "schema": COMPARE_SCHEMA,
@@ -349,11 +363,12 @@ def compare(
         "unused_explanations": [{"url": sample[stem], "session": key, "reason": reason} for (stem, key), reason in unused.items()],
         "limits": {
             "unanswered_hosts": {host: unanswered.count(host) for host in sorted(set(unanswered))},
-            "hosts_unknown": sum(1 for p in pulls if p["unanswered_hosts"] is None),
+            "hosts_unknown": hosts_unknown,
         },
+        "allowed_unanswered_hosts": sorted(set(allowed_hosts)),
         "completeness_unknown": unknown,
         "unknown_completeness_allowed": allow_unknown_completeness,
-        "accepted": all(totals[v] == 0 for v in REFUSED_VERDICTS) and (unknown == 0 or allow_unknown_completeness),
+        "accepted": accepted and (unknown == 0 or allow_unknown_completeness),
     }
 
 
@@ -403,6 +418,7 @@ def render_table(result: Mapping[str, Any]) -> str:
         lines.append("unknown completeness allowed by --allow-unknown-completeness")
     lines.append(", ".join(f"{v} {result['totals'][v]}" for v in VERDICTS))
     lines.extend(limit_lines(result))
+    lines.extend(f"unanswered host allowed by --allow-unanswered-host: {host}" for host in result["allowed_unanswered_hosts"])
     lines.append("ACCEPTED" if result["accepted"] else "NOT ACCEPTED")
     return "\n".join(lines) + "\n"
 
@@ -422,10 +438,13 @@ def main(argv: Optional[Sequence[str]] = None, stdout=None, stderr=None) -> int:
     ap.add_argument(
         "--allow-unknown-completeness", action="store_true", help="accept results files that do not say whether the index was complete"
     )
+    ap.add_argument(
+        "--allow-unanswered-host", action="append", default=[], metavar="HOST", help="accept that this host did not answer; repeatable"
+    )
     args = ap.parse_args(argv)
     results = {"url": args.url_results, "body": args.body_results}
     try:
-        result = compare(args.sample, args.baseline, results, args.explained, args.allow_unknown_completeness)
+        result = compare(args.sample, args.baseline, results, args.explained, args.allow_unknown_completeness, args.allow_unanswered_host)
     except InputError as e:
         print(f"session_search_baseline_compare: {e}", file=stderr)
         return EXIT_BAD_INPUT

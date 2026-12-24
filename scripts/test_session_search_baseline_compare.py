@@ -77,7 +77,11 @@ class Case(unittest.TestCase):
             f.write(text)
 
     def sample(self, *urls):
+        """The sample; each known pull request gets the .err file of a search that every host answered."""
         self.write("sample.tsv", tsv(cmp.SAMPLE_COLUMNS, [("census", "", u, "", "") for u in urls]))
+        for url, stem in ((URL, STEM), (URL2, STEM2)):
+            if url in urls:
+                self.err(name=stem, url=url)
 
     def baseline(self, *rows, name=STEM):
         self.write(f"baseline/{name}.tsv", tsv(cmp.BASELINE_COLUMNS, rows))
@@ -90,8 +94,8 @@ class Case(unittest.TestCase):
                     doc = {"request": {"q": queries[d], "agent": None, "limit": 100, "server": "hub"}, **doc}
                 self.write(f"{d}/{stem}.json", json.dumps(doc))
 
-    def err(self, *hosts, name=STEM, url=URL):
-        self.write(f"baseline/{name}.err", f"# {url} state=OPEN head=topic created=- closed=-\n" + "".join(f"# {h}: unreachable\n" for h in hosts))
+    def err(self, *hosts, name=STEM, url=URL, head="topic"):
+        self.write(f"baseline/{name}.err", f"# {url} state=OPEN head={head} created=- closed=-\n" + "".join(f"# {h}: unreachable\n" for h in hosts))
 
     def explain(self, *rows):
         self.write("explained.tsv", tsv(cmp.EXPLAINED_COLUMNS, rows))
@@ -358,6 +362,8 @@ class Reruns(Case):
 class Hosts(Case):
     """Which hosts the baseline covers (spec: "Hosts that did not answer")."""
 
+    LIMIT = "LIMIT: {} did not answer for {} of {} pull requests: sessions only it holds are not in the baseline"
+    ALLOWED = "unanswered host allowed by --allow-unanswered-host: {}"
     UNKNOWN = "LIMIT: which hosts answered is unknown for {} of {} pull requests (no usable .err file)"
 
     def setUp(self):
@@ -368,34 +374,53 @@ class Hosts(Case):
     def unanswered(self):
         return self.pull()["unanswered_hosts"]
 
-    def tail(self):
-        """The lines between the verdict totals and the final line; the run is accepted whatever they say."""
-        code, out, err = self.run_cmd("--require-accepted")
-        self.assertEqual((code, err), (0, ""))
+    def tail(self, accepted, *allowed):
+        """The lines between the verdict totals and the final line, which agrees with the exit status."""
+        flags = [arg for host in allowed for arg in ("--allow-unanswered-host", host)]
+        self.assertEqual(self.run_cmd(*flags)[0], 0)
+        code, out, err = self.run_cmd("--require-accepted", *flags)
+        self.assertEqual((code, err), (0 if accepted else 1, ""))
         lines = out.splitlines()
-        self.assertEqual(lines[-1], "ACCEPTED")
+        self.assertEqual(lines[-1], "ACCEPTED" if accepted else "NOT ACCEPTED")
+        doc = json.loads(self.run_cmd("--json", *flags)[1])
+        self.assertEqual((doc["accepted"], doc["allowed_unanswered_hosts"]), (accepted, sorted(set(allowed))))
+        self.assertEqual([p["verdict"] for p in doc["pull_requests"]], ["found"] * len(doc["pull_requests"]))
         totals = next(i for i, line in enumerate(lines) if line.startswith("found "))
         return lines[totals + 1 : -1]
 
-    def test_a_host_that_did_not_answer_is_listed_and_refuses_nothing(self):
+    def test_a_host_that_did_not_answer_is_not_accepted_unless_it_is_named(self):
         self.err("host-z", "host-y")
         self.assertEqual(self.unanswered(), ["host-y", "host-z"])
-        limit = "LIMIT: {} did not answer for 1 of 1 pull requests: sessions only it holds are not in the baseline"
-        self.assertEqual(self.tail(), [limit.format("host-y"), limit.format("host-z")])
+        limits = [self.LIMIT.format("host-y", 1, 1), self.LIMIT.format("host-z", 1, 1)]
+        self.assertEqual(self.tail(False), limits)
+        for one in ("host-y", "host-z"):
+            self.assertEqual(self.tail(False, one), [*limits, self.ALLOWED.format(one)])
+        for wrong in ("host", "HOST-Z", "*", "host-y,host-z", ""):
+            with self.subTest(wrong):
+                self.assertEqual(self.tail(False, "host-y", wrong)[:2], limits)
+        both = [self.ALLOWED.format("host-y"), self.ALLOWED.format("host-z")]
+        self.assertEqual(self.tail(True, "host-z", "host-y", "host-z"), limits + both)
         self.assertEqual(self.result()["limits"], {"unanswered_hosts": {"host-y": 1, "host-z": 1}, "hosts_unknown": 0})
 
     def test_every_host_answered(self):
         self.err()
-        self.assertEqual((self.unanswered(), self.tail()), ([], []))
+        self.assertEqual((self.unanswered(), self.tail(True)), ([], []))
+        self.assertEqual(self.tail(True, "host-z"), [self.ALLOWED.format("host-z")])
         self.assertEqual(self.result()["limits"], {"unanswered_hosts": {}, "hosts_unknown": 0})
 
-    def test_an_absent_or_cut_off_err_file_is_unknown(self):
-        self.assertIsNone(self.unanswered())
-        for text in ("", "# host-z: unreachable\n", f"# {URL2} state=OPEN\n", f"# {URL}0 state=OPEN\n"):
+    def test_an_absent_or_cut_off_err_file_is_unknown_and_nothing_allows_it(self):
+        head = "state=OPEN head=topic created=- closed=-"
+        for text in (None, "", "# host-z: unreachable\n", f"# {URL2} {head}\n", f"# {URL}0 {head}\n", f"# {URL} state=OPEN"):
             with self.subTest(text):
-                self.write(f"baseline/{STEM}.err", text)
+                if text is None:
+                    os.remove(os.path.join(self.dir, f"baseline/{STEM}.err"))
+                else:
+                    self.write(f"baseline/{STEM}.err", text)
                 self.assertIsNone(self.unanswered())
-                self.assertEqual(self.tail(), [self.UNKNOWN.format(1, 1)])
+                self.assertEqual(self.tail(False), [self.UNKNOWN.format(1, 1)])
+                self.assertEqual(self.tail(False, "host-z"), [self.UNKNOWN.format(1, 1), self.ALLOWED.format("host-z")])
+                code = self.run_cmd("--require-accepted", "--allow-unknown-completeness")[0]
+                self.assertEqual(code, 1)
                 self.assertEqual(self.result()["limits"], {"unanswered_hosts": {}, "hosts_unknown": 1})
 
     def test_a_rerun_that_answered_clears_its_own_host_only(self):
@@ -425,15 +450,37 @@ class Hosts(Case):
         self.baseline(row("LINKED", uid(1)), name=STEM2)
         self.search(*[results(hit(uid(1)))] * 2, stem=STEM2)
         self.err("host-z")
-        self.assertEqual(
-            self.tail(),
-            [
-                "LIMIT: host-z did not answer for 1 of 2 pull requests: sessions only it holds are not in the baseline",
-                self.UNKNOWN.format(1, 2),
-            ],
-        )
+        os.remove(os.path.join(self.dir, f"baseline/{STEM2}.err"))
+        self.assertEqual(self.tail(False), [self.LIMIT.format("host-z", 1, 2), self.UNKNOWN.format(1, 2)])
         self.err("host-z", name=STEM2, url=URL2)
         self.assertEqual(self.result()["limits"], {"unanswered_hosts": {"host-z": 2}, "hosts_unknown": 0})
+        self.assertEqual(self.tail(True, "host-z"), [self.LIMIT.format("host-z", 2, 2), self.ALLOWED.format("host-z")])
+        self.err("host-y", name=STEM2, url=URL2)
+        self.assertEqual(self.tail(False, "host-z")[:2], [self.LIMIT.format("host-y", 1, 2), self.LIMIT.format("host-z", 1, 2)])
+
+    def test_a_search_without_the_head_branch_is_refused(self):
+        reason = "shows that the pull request was searched without its head branch (head=?)"
+        self.err(head="?")
+        self.refused(f"{STEM}.err: {reason}")
+        # A rerun is checked too, whatever the first search says and whether or not its host needed one.
+        for first in (lambda: self.err("host-m"), self.err, lambda: os.remove(os.path.join(self.dir, f"baseline/{STEM}.err"))):
+            first()
+            self.baseline(row("LINKED", uid(1)), name=f"{STEM}.host-m")
+            self.err(name=f"{STEM}.host-m", head="?")
+            self.refused(f"{STEM}.host-m.err: {reason}")
+            os.remove(os.path.join(self.dir, f"baseline/{STEM}.host-m.err"))
+        # A rerun that knew the branch does not excuse the first search.
+        self.err("host-m", head="?")
+        self.err(name=f"{STEM}.host-m")
+        self.refused(f"{STEM}.err: {reason}")
+
+    def test_only_the_pull_requests_own_line_tells_its_head_branch(self):
+        self.err()
+        with open(os.path.join(self.dir, f"baseline/{STEM}.err"), "a", encoding="utf-8") as f:
+            f.write(f"# {URL2} state=OPEN head=? created=- closed=-\n# note: head=?\n")
+        self.assertEqual(self.tail(True), [])
+        self.err(head="what-head=?")
+        self.assertEqual(self.tail(True), [])
 
 
 class Output(Case):
@@ -444,6 +491,7 @@ class Output(Case):
         self.search(results(), results(hit(uid(1))))
         self.search(results(hit(uid(2))), results(hit(uid(2))), stem=STEM2)
         self.err("host-z")
+        os.remove(os.path.join(self.dir, f"baseline/{STEM2}.err"))
         code, out, err = self.run_cmd()
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(
