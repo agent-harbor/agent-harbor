@@ -53,11 +53,14 @@ What the installer and the report print, and what to do:
 - **`left as it is: the hooks directory is shared by several checkouts`**: the
   repository has linked worktrees (or this is one), and their hooks directory
   is shared. A facet records one work tree, so none is written there, and a
-  facet an earlier install left is kept: a commit in another worktree is then
-  refused by that facet, naming both work trees. How shared hooks directories
-  are served is still being decided (see the spec); meanwhile commit from the
-  checkout the facet names, or remove `.git/hooks/<event>.d/50-agent-harbor`
-  to run no checks at all.
+  facet an earlier install left is kept. A commit or push in another worktree
+  then prints `warning: ... Agent Harbor's pinned launcher is not installed
+  yet, so this facet is not checking ...`, naming both work trees, and goes on
+  **without Agent Harbor's checks**. Only the work tree the facet names is
+  checked. How shared hooks directories are served is still being decided
+  (see the spec); until then, run the checks yourself in another worktree
+  (`prek run --hook-stage pre-commit`), or commit from the checkout the facet
+  names.
 - **`left as it is: Reprobuild's earlier dispatcher (K1) holds the slot`**:
   Reprobuild's installer converts that slot (`repro hooks ensure`), after which
   the next install writes the facet and turns the wrapper Agent Harbor left at

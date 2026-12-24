@@ -152,11 +152,17 @@ Serves: RGH-REQ1.
   1. It records that checkout's work tree on a fixed header line,
      `# facet-worktree: <absolute path>`.
   2. At run time it compares that path with the work tree git runs the hook in
-     (resolved as for `H`). When they differ, it exits 1 on a blocking event,
-     naming both paths and saying that the hooks directory is now shared by
-     several worktrees, and that the installer's report says what applies. On a
-     `post-*` event it reports that instead, so `git worktree add` itself always
-     completes.
+     (resolved as for `H`). ✓ When they differ, until the pinned launcher below
+     is listed, it warns and exits 0 on every event: the warning names both
+     paths, says that the hooks directory is now shared by several worktrees
+     and that the pinned launcher is not installed yet, so the facet is not
+     checking that worktree's configuration, and that the installer's report
+     says what applies. The commit or push goes on without Agent Harbor's
+     checks; the main work tree's body is never run for the other worktree.
+     On a `post-*` event it only reports, so `git worktree add` itself always
+     completes. ☐ Once the launcher is listed, a mismatch on a blocking event
+     is refused again (exit 1, with the same names). A work tree git runs the
+     hook in that cannot be resolved is refused on a blocking event now.
   3. Outside the dev shell, it enters the shell through the recorded work
      tree's `scripts/nix-env.sh` (for a nested checkout, its superproject's).
      That is a file of the work tree, as every hook the configuration names is.
@@ -350,8 +356,12 @@ the real prek or python pre-commit also run in
     configuration from being written.
 - **A later worktree.**
   - `git worktree add` completes.
-  - A commit in the new worktree is refused by the facet, naming both paths and
-    the shared state. It is not run with the main work tree's body.
+  - A commit and a push in the new worktree succeed, with the interim warning
+    on stderr naming both paths and the missing pinned launcher. The main work
+    tree's body is not run for it, and the main work tree's commits are still
+    checked.
+  - The refusal it becomes once the launcher is listed is kept as a test
+    expected to fail until then.
   - The installer then changes nothing in the shared directory, exits 0 and
     reports, and a second run is identical.
 - **Refusals.**

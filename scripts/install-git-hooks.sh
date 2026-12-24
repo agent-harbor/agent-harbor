@@ -880,9 +880,10 @@ ah_hooks_render_facet() {
 # use_flake) a shell that already is the dev shell. Native Windows has no Nix;
 # there prek runs directly.
 #
-# It runs only in the work tree recorded above: a hooks directory that another
-# worktree runs too is refused here, and the installer's report says what
-# applies.
+# It runs its checks only in the work tree recorded above. Run from another
+# worktree that shares this hooks directory, it warns and lets the commit or
+# push go on, unchecked, until Agent Harbor's pinned launcher is installed;
+# the installer's report says what applies.
 #
 # Do not edit: scripts/install-git-hooks.sh regenerates this file.
 
@@ -900,11 +901,19 @@ ah_facet_top=
 if ah_facet_raw="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$ah_facet_raw" ]; then
   ah_facet_top="$(cd -P -- "$ah_facet_raw" 2>/dev/null && pwd -P)" || ah_facet_top=
 fi
-if [ "$ah_facet_top" != "$ah_facet_worktree" ]; then
-  echo "git hook $ah_facet_event: Agent Harbor's facet $0 was installed for the work tree $ah_facet_worktree, and git runs it in ${ah_facet_top:-a work tree that cannot be resolved}." >&2
-  echo "The hooks directory is shared by several worktrees now; run scripts/install-git-hooks.sh --report in this work tree to see what applies." >&2
+if [ -z "$ah_facet_top" ]; then
+  echo "git hook $ah_facet_event: Agent Harbor's facet $0 was installed for the work tree $ah_facet_worktree, and git runs it in a work tree that cannot be resolved." >&2
   case "$ah_facet_event" in post-*) exit 0 ;; esac
   exit 1
+fi
+if [ "$ah_facet_top" != "$ah_facet_worktree" ]; then
+  # Interim, until Agent Harbor's pinned launcher is listed: another worktree
+  # sharing this hooks directory is warned, not refused, and its checks do not
+  # run (specs/Repository-Git-Hooks.md, "Body, where the hooks directory is
+  # run by more than one checkout").
+  echo "git hook $ah_facet_event: warning: Agent Harbor's facet $0 was installed for the work tree $ah_facet_worktree, and git runs it in $ah_facet_top." >&2
+  echo "The hooks directory is shared by several worktrees, and Agent Harbor's pinned launcher is not installed yet, so this facet is not checking $ah_facet_top's configuration; the $ah_facet_event goes on without Agent Harbor's checks. scripts/install-git-hooks.sh --report says what applies." >&2
+  exit 0
 fi
 
 ah_hook_in_env=

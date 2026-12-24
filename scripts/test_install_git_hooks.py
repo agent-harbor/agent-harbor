@@ -634,14 +634,18 @@ class HookFixture(unittest.TestCase):
         return result
 
     def push(
-        self, *, expect: int = 0, **extra: str
+        self, *, cwd: Path | None = None, expect: int = 0, **extra: str
     ) -> subprocess.CompletedProcess[str]:
         remote = self.tmp / "remote.git"
         if not remote.exists():
             self.run_ok(["git", "init", "-q", "--bare", str(remote)])
             self.run_ok(["git", "remote", "add", "origin", f"file://{remote}"])
+        # Each work tree pushes its own branch, so a second push is no rejection.
+        branch = "main" if cwd is None else cwd.name
         result = self.run_cmd(
-            ["git", "push", "-q", "origin", "HEAD:refs/heads/main"], **extra
+            ["git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}"],
+            cwd=cwd,
+            **extra,
         )
         self.assertEqual(result.returncode, expect, f"push: {self.log.hint()}")
         return result
@@ -1211,16 +1215,43 @@ class SharedHooksDirectoryTests(HookFixture):
         write_executable(worktree / "scripts" / "nix-env.sh", STUB_NIX_ENV)
         return worktree
 
-    def test_a_later_worktree_is_refused_by_the_facet_and_left_by_the_installer(
+    def assert_interim_warning(
+        self, result: subprocess.CompletedProcess[str], worktree: Path
+    ) -> None:
+        for text in (str(self.repo), str(worktree), "warning", "pinned launcher"):
+            self.assertIn(text, result.stderr, self.log.hint())
+        self.assertIn("not checking", result.stderr, self.log.hint())
+        # The main work tree's body is not run for the other worktree.
+        self.assertEqual(self.take_marks(), [], self.log.hint())
+
+    def test_a_later_worktree_commits_and_pushes_with_the_interim_warning(
         self,
     ) -> None:
+        """Until the pinned launcher is listed, a mismatch warns and goes on."""
+        self.install()
+        worktree = self.add_worktree()
+        self.assert_interim_warning(self.commit(cwd=worktree), worktree)
+        self.assert_interim_warning(self.push(cwd=worktree), worktree)
+        # The recorded work tree still runs its checks.
+        self.commit()
+        self.assertEqual(self.take_marks(), ["prek:pre-commit"], self.log.hint())
+
+    @unittest.expectedFailure
+    def test_pending_the_pinned_launcher_a_later_worktree_is_refused(self) -> None:
+        """The refusal the spec keeps for later, pending the pinned launcher.
+
+        Expected to fail while the facet only warns: once the launcher is
+        listed and a mismatch blocks again, this passes, and unittest reports
+        the unexpected success so the decorator is removed with the change.
+        """
         self.install()
         worktree = self.add_worktree()
         result = self.commit(cwd=worktree, expect=1)
-        self.assertIn(str(self.repo), result.stderr, self.log.hint())
-        self.assertIn(str(worktree), result.stderr, self.log.hint())
         self.assertIn("shared", result.stderr, self.log.hint())
-        self.assertEqual(self.take_marks(), [], "the main work tree's body was not run")
+
+    def test_a_later_worktree_is_left_by_the_installer(self) -> None:
+        self.install()
+        worktree = self.add_worktree()
         before = self.snapshot()
         for _ in range(2):
             result = self.install(cwd=worktree)
