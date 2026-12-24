@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-28
+last_updated: 2026-12-24
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -37,17 +37,22 @@ so the body is in the session that opened the PR.
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                                       |
-| ---------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
-| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21               |
-| Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                        |
-| Server: imported-session registration + recording upload               | ✓      | FSA4                                                        |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ✓      | FSA5; see §4                                                |
-| Bulk and incremental import from a host (`ah session import --upload`) | ✓      | FSA6; see §3 "Bulk import"                                  |
-| Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5          |
-| Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5       |
-| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
+| Component                                                              | Status | Notes                                                                                                                                 |
+| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21                                                                                         |
+| Converter fixes found by importing real stores                         | ✓      | FSA2 (Linux), FSA2m (macOS) and FSA2w (Windows)                                                                                       |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                                                                                                  |
+| Server: imported-session registration + recording upload               | ✓      | FSA4                                                                                                                                  |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ✓      | FSA5; see §4                                                                                                                          |
+| Bulk and incremental import from a host (`ah session import --upload`) | ✓      | FSA6; see §3 "Bulk import"                                                                                                            |
+| Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5                                                                                    |
+| Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5                                                                                 |
+| Fleet backfill and periodic import                                     | ☐      | FSA8, in progress: the hourly import is built (paused since 2026-12-05); the backfill is open; see §3 "The backfill's reconciliation" |
+| Session properties in place of the `imported` marker                   | ✓      | FSA10, and FSA10b for the hosted backfill in `ah-migrate`; see §3 "Session properties"                                                |
+| Masked, audited and budgeted session search on a multi-tenant server   | ✓      | FSA11; see §4 "Access on a multi-tenant server"                                                                                       |
+| Tenant-scoped personal chat history                                    | ✓      | FSA12; see [Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md)                                                   |
+| Import writes that never block the hub's request handling              | ✓      | FSA13                                                                                                                                 |
+| Acceptance: the pull-request runbook on the server                     | ☐      | Planned (FSA9), after FSA8                                                                                                            |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
 
