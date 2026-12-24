@@ -1481,8 +1481,8 @@ in
       # specified.
       database.dataDir = lib.mkDefault "${postgresView}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
       # pgBackRest keeps the PostgreSQL backups (specs/One-Click-Cloud-Launchers.md
-      # § Backups of the PostgreSQL profile; approved 2026-11-26 by operator,
-      # relayed by fm-mgr). The repository is `<stateDir>/postgresql/pgbackrest`
+      # § Backups of the PostgreSQL profile; approved 2026-11-26 by operator).
+      # The repository is `<stateDir>/postgresql/pgbackrest`
       # on the data volume, reached through the same bind view as the cluster
       # (`postgres` cannot traverse the volume's 0700 root). Not encrypted: an
       # appliance has no operator-held secret at first boot to derive a

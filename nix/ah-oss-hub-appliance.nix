@@ -280,7 +280,7 @@ in
 
   # The creator's break-glass key, independent of the selection (spec Runtime
   # Selection section 4 item 3 and section 6; decision G, approved 2026-11-26 by
-  # operator, relayed by fm-mgr). A boot whose selection was refused must still
+  # operator). A boot whose selection was refused must still
   # let the operator log in as `admin` to read the refusal and correct the
   # launcher file, so this unit does NOT order itself after, or require, the
   # selection. It installs the key only; staging the payload, seeding the

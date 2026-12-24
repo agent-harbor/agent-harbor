@@ -4184,8 +4184,8 @@ fn check_release_workflow() {
         "read-only token"
     );
     // The live (non-comment) text: comments name some of the banned words.
-    // The attach job (decision H, approved 2026-11-26 by operator, relayed by
-    // fm-mgr) is the one job allowed to write a release; everything before it is
+    // The attach job (decision H, approved 2026-11-26 by operator) is the one
+    // job allowed to write a release; everything before it is
     // held to "nothing writes anything" and the job itself is pinned below.
     let (before_attach, attach_text) = text
         .split_once("\n  attach-release-checksums:")

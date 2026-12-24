@@ -757,7 +757,7 @@ let
       sdfLink = true;
       postgres = true;
     };
-    # Decision K (approved 2026-11-26 by operator, relayed by fm-mgr): PostgreSQL
+    # Decision K (approved 2026-11-26 by operator): PostgreSQL
     # on an instance below the memory minimum (this VM has 2 GiB; the module's
     # threshold is its default) is refused, fail-closed.
     pgsmall = mkNode {
@@ -934,7 +934,7 @@ pkgs.testers.runNixOSTest {
           )
 
       def check_different_payload(machine):
-          """Decision L (approved 2026-11-26 by operator, relayed by fm-mgr).
+          """Decision L (approved 2026-11-26 by operator).
 
           A new launch on a retained volume: its root-owned handoff holds another
           vm_id and another creator key. The volume keeps its staged state and
@@ -1182,7 +1182,7 @@ pkgs.testers.runNixOSTest {
           expect(machine, "no SQLite snapshot exists", f"test -z \"$(ls -A {VOL}/db/backups 2>/dev/null)\"")
 
       def check_pgbackrest(machine):
-          """Decision J (approved 2026-11-26 by operator, relayed by fm-mgr): the
+          """Decision J (approved 2026-11-26 by operator): the
           PostgreSQL profile keeps its backups with pgBackRest, in a repository on
           the data volume. Writes data, takes a backup, writes more, archives its
           WAL, restores into a FRESH directory and a second server on another
@@ -1370,7 +1370,7 @@ pkgs.testers.runNixOSTest {
           expect(machine, "the break-glass account exists", "id admin")
           if not ssh:
               return
-          # Decision G (approved 2026-11-26 by operator, relayed by fm-mgr): the
+          # Decision G (approved 2026-11-26 by operator): the
           # creator key is installed whatever the selection did, so the operator
           # can log in as admin, read the refusal and correct the file, while the
           # hub, and the consumer that enrolls, stay down (spec section 6).
