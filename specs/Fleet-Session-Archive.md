@@ -1894,7 +1894,10 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
       `url` is used.
     - The baseline directory holds `<stem>.tsv`. The columns are those
       of `find`: `rank`, `host`, `agent`, `session`, `touched`, `cwd`, `first`,
-      `last`, `live`, `file`. Files that do not end in `.tsv` are not read.
+      `last`, `live`, `file`. `<stem>.err` beside it holds what `find`
+      wrote to stderr: a line that begins with `# <url>`, for the pull
+      request's URL, and a line `# <host>: unreachable` for each host that
+      did not answer. No other file in the directory is read.
     - Each results directory holds `<stem>.json`, the JSON output of
       `ah search --sessions` at `--limit 100` ([CLI/search.md](CLI/search.md),
       "Session search output"): in the first directory for the pull
@@ -1908,6 +1911,17 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     session and could call the pull request complete. The comparison does not
     merge the rows itself, because that would hide a broken baseline. A
     rerun's rows add no session and no host to the result.
+  - **Hosts that did not answer.** The baseline can only hold sessions of
+    the hosts that answered, so the comparison proves nothing about the
+    others. It lists, for each pull request, every host that `<stem>.err`
+    calls unreachable, unless a rerun for that host (`<stem>.<host>.tsv`)
+    shows that it answered later: the rerun has a row, or its own
+    `<stem>.<host>.err` has the pull request's line and does not call the
+    host unreachable. When `<stem>.err` is absent, or lacks the pull
+    request's line, which hosts answered is unknown, and the comparison says
+    that, never that all did. This is a stated limit of the result: it
+    changes neither a verdict nor the exit status. `find` does not record
+    the hosts it asked, so a host it never asked is not listed.
   - **Sessions, not rows.** A row's session is keyed by the agent's native
     session id, as an import registers it (§3): for `claude` the last
     component of `session` (`find` writes a sub-agent as
@@ -1965,9 +1979,14 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
   - **Output.** A table with one line per pull request (found of required,
     for each search, plain and `+TRIAGE` apart) and one per missing
     session, naming a session as `<host>:<key>`, a UUID cut to its first
-    eight characters. With `--json`, one object of schema
+    eight characters. Directly above the final `ACCEPTED` or `NOT ACCEPTED`
+    stands one `LIMIT` line for each host that did not answer, with the
+    number of pull requests, and one for the pull requests where the hosts
+    are unknown. With `--json`, one object of schema
     `ah.session-search-baseline-compare.v1` with full keys, which
-    `--explained` takes. Neither prints a path or a working directory.
+    `--explained` takes. In it each pull request has `unanswered_hosts`, a
+    list, or `null` when unknown, and `limits` holds the totals. Neither
+    prints a path or a working directory.
   - **Exit status.** `1` when a pull request is `incomplete`: the searches
     must be made again. Otherwise `0` whatever the verdicts, and with
     `--require-accepted` `1` when the comparison is not accepted.

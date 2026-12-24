@@ -10,7 +10,8 @@ authority for every rule below. The inputs are files only:
 * the sample (``source state url created closed``, tab-separated);
 * the baseline directory: ``<owner>-<repo>-<number>.tsv`` per pull request, as
   ``fleet-session-search find`` prints it (``<owner>-<repo>-<number>.<host>.tsv``
-  is a rerun; the input is refused unless the first file already holds its rows);
+  is a rerun; the input is refused unless the first file already holds its rows),
+  and the ``.err`` files beside them, which name the hosts that did not answer;
 * two results directories of ``<owner>-<repo>-<number>.json``, the output of
   ``ah search --sessions --format json`` for the pull request's URL and for a
   sentence of its body.
@@ -48,6 +49,7 @@ EXIT_NOT_ACCEPTED = 1
 EXIT_BAD_INPUT = 2
 
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pull/([0-9]+)")
+UNREACHABLE = re.compile(r"# (\S+): unreachable")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 
 
@@ -155,12 +157,44 @@ def read_baseline(path: str) -> Dict[str, Dict[str, Any]]:
     return sessions
 
 
-def check_rerun(path: str, main: str, sessions: Mapping[str, Mapping[str, Any]]) -> None:
-    """Refuse a rerun with a row that ``main``, the pull request's first file, lacks (spec: "Reruns are checked, not counted")."""
-    for key, rerun in read_baseline(path).items():
+def check_rerun(path: str, main: str, sessions: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Refuse a rerun with a row that ``main``, the pull request's first file, lacks (spec: "Reruns are checked, not counted").
+
+    Returns whether the rerun has a row.
+    """
+    rows = read_baseline(path)
+    for key, rerun in rows.items():
         _require(key in sessions, path, f"holds session '{key}', which '{main}' lacks")
         for rank, triage in sorted(rerun["ranks"] - sessions[key]["ranks"]):
             _require(False, path, f"ranks session '{key}' {rank}{TRIAGE if triage else ''}, which '{main}' does not")
+    return bool(rows)
+
+
+def read_err(path: str, url: str) -> Optional[Set[str]]:
+    """The hosts ``find`` could not reach, or None when its stderr is not that of a search for ``url``."""
+    lines = _read(path).splitlines()
+    if not any(line.startswith(f"# {url} ") for line in lines):
+        return None
+    return {match.group(1) for match in map(UNREACHABLE.fullmatch, lines) if match}
+
+
+def unanswered_hosts(baseline_dir: str, names: Set[str], stem: str, url: str, reruns: Mapping[str, bool]) -> Optional[List[str]]:
+    """The hosts that never answered, or None when unknown (spec: "Hosts that did not answer").
+
+    ``names`` lists the baseline directory; ``reruns`` says for each host of a rerun whether the rerun has a row.
+    """
+
+    def unreachable(name: str) -> Optional[Set[str]]:
+        return read_err(os.path.join(baseline_dir, name), url) if name in names else None
+
+    def answered_later(host: str) -> bool:
+        if host not in reruns:
+            return False
+        again = unreachable(f"{stem}.{host}.err")
+        return reruns[host] if again is None else host not in again
+
+    first = unreachable(f"{stem}.err")
+    return None if first is None else sorted(host for host in first if not answered_later(host))
 
 
 def required_rank(session: Mapping[str, Any]) -> Optional[Tuple[str, bool]]:
@@ -253,15 +287,18 @@ def compare(
 ) -> Dict[str, Any]:
     """The whole comparison, as the ``--json`` object. Raises :class:`InputError`."""
     sample = read_sample(sample_path)
-    reruns = check_baseline(_list(baseline_dir), list(sample), baseline_dir)
+    names = _list(baseline_dir)
+    reruns = check_baseline(names, list(sample), baseline_dir)
     explained = read_explained(explained_path, sample) if explained_path else {}
     present = {search: set(_list(results_dirs[search])) for search in SEARCHES}
     unused = dict(explained)
     pulls = []
     for stem, url in sample.items():
         sessions = read_baseline(os.path.join(baseline_dir, f"{stem}.tsv"))
-        for rerun in reruns[stem]:
-            check_rerun(os.path.join(baseline_dir, rerun), f"{stem}.tsv", sessions)
+        rerun_hosts = {
+            name[len(stem) + 1 : -len(".tsv")]: check_rerun(os.path.join(baseline_dir, name), f"{stem}.tsv", sessions)
+            for name in reruns[stem]
+        }
         ranks = {key: required_rank(s) for key, s in sessions.items()}
         required = {c: {key for key, r in ranks.items() if r is not None and r[1] == (c == "triage")} for c in CLASSES}
         found: Dict[str, Optional[Set[str]]] = {}
@@ -299,15 +336,21 @@ def compare(
                 "incomplete_search": incomplete,
                 "index_pending": pending,
                 "missing": missing,
+                "unanswered_hosts": unanswered_hosts(baseline_dir, set(names), stem, url, rerun_hosts),
             }
         )
     totals = {v: sum(1 for p in pulls if p["verdict"] == v) for v in VERDICTS}
+    unanswered = [host for p in pulls for host in p["unanswered_hosts"] or ()]
     unknown = sum(1 for p in pulls for n in p["index_pending"].values() if n is None)
     return {
         "schema": COMPARE_SCHEMA,
         "pull_requests": pulls,
         "totals": totals,
         "unused_explanations": [{"url": sample[stem], "session": key, "reason": reason} for (stem, key), reason in unused.items()],
+        "limits": {
+            "unanswered_hosts": {host: unanswered.count(host) for host in sorted(set(unanswered))},
+            "hosts_unknown": sum(1 for p in pulls if p["unanswered_hosts"] is None),
+        },
         "completeness_unknown": unknown,
         "unknown_completeness_allowed": allow_unknown_completeness,
         "accepted": all(totals[v] == 0 for v in REFUSED_VERDICTS) and (unknown == 0 or allow_unknown_completeness),
@@ -324,6 +367,18 @@ def completeness_warning(result: Mapping[str, Any]) -> str:
     if not count:
         return ""
     return f"WARNING: {count} results files have no index_pending: whether the index was complete is unknown"
+
+
+def limit_lines(result: Mapping[str, Any]) -> List[str]:
+    """What the result does not cover (spec: "Hosts that did not answer")."""
+    limits, total = result["limits"], len(result["pull_requests"])
+    lines = [
+        f"LIMIT: {host} did not answer for {count} of {total} pull requests: sessions only it holds are not in the baseline"
+        for host, count in limits["unanswered_hosts"].items()
+    ]
+    if limits["hosts_unknown"]:
+        lines.append(f"LIMIT: which hosts answered is unknown for {limits['hosts_unknown']} of {total} pull requests (no usable .err file)")
+    return lines
 
 
 def render_table(result: Mapping[str, Any]) -> str:
@@ -347,6 +402,7 @@ def render_table(result: Mapping[str, Any]) -> str:
     if result["unknown_completeness_allowed"]:
         lines.append("unknown completeness allowed by --allow-unknown-completeness")
     lines.append(", ".join(f"{v} {result['totals'][v]}" for v in VERDICTS))
+    lines.extend(limit_lines(result))
     lines.append("ACCEPTED" if result["accepted"] else "NOT ACCEPTED")
     return "\n".join(lines) + "\n"
 
