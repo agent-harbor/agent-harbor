@@ -64,11 +64,38 @@ resource "hcloud_firewall" "hub" {
   }
 }
 
+# Recovery onto a retained volume (specs/One-Click-Cloud-Launchers.md,
+# "Recovering a hub onto a retained data volume"): with existing_data_volume_id
+# set the module creates no data volume, attaches the named one, and reads it
+# when it plans, so that the server's preconditions can refuse, before anything
+# is created, an ID that names no volume of the project, a volume outside
+# var.location and a volume attached to a server (its server_id).
+locals {
+  create_data_volume = var.existing_data_volume_id == ""
+}
+
+# The project's volumes, not the single-volume data source: hcloud declares
+# that one's `location` and `server_id` as optional arguments, not as
+# attributes the provider fills, so a check of them would compare the module's
+# own input (or null) instead of the volume. The list's objects are computed,
+# with each volume's location and server_id as the API returns them.
+data "hcloud_volumes" "existing" {
+  count = local.create_data_volume ? 0 : 1
+}
+
+# Adding count moved the volume to index 0. This block records the move, so a
+# state written before the input existed keeps the volume.
+moved {
+  from = hcloud_volume.data
+  to   = hcloud_volume.data[0]
+}
+
 # The state of the hub. prevent_destroy makes `terraform destroy` refuse;
 # the volume is its own resource, so deleting the server never removes it
 # either. No automount and no format: ah-hub-volume-mount.service formats it
 # only when it holds no file system and mounts it at /var/lib/ah.
 resource "hcloud_volume" "data" {
+  count    = local.create_data_volume ? 1 : 0
   name     = "${var.name}-data"
   size     = var.data_volume_size_gb
   location = var.location
@@ -124,13 +151,21 @@ resource "hcloud_server" "hub" {
       condition     = (var.custom_certificate_file == "") == (var.custom_key_file == "")
       error_message = "custom_certificate_file and custom_key_file are given together or not at all."
     }
+    precondition {
+      condition     = local.create_data_volume ? true : length([for v in data.hcloud_volumes.existing[0].volumes : v if tostring(v.id) == var.existing_data_volume_id && v.location == var.location]) == 1
+      error_message = "existing_data_volume_id names no volume of the project in location: check the ID, and set location to the volume's."
+    }
+    precondition {
+      condition     = local.create_data_volume ? true : alltrue([for v in data.hcloud_volumes.existing[0].volumes : coalesce(v.server_id, 0) == 0 if tostring(v.id) == var.existing_data_volume_id])
+      error_message = "existing_data_volume_id is attached to a server: power off or delete the former server and detach the volume first; the module never takes a volume from another server."
+    }
   }
 }
 
 # Attached after the server exists, so ah-hub-volume-mount.service waits for it
 # (up to three minutes) rather than failing. automount stays off.
 resource "hcloud_volume_attachment" "data" {
-  volume_id = hcloud_volume.data.id
+  volume_id = local.create_data_volume ? hcloud_volume.data[0].id : var.existing_data_volume_id
   server_id = hcloud_server.hub.id
   automount = false
 }

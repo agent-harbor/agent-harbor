@@ -10,6 +10,16 @@ variable "name" {
   }
 }
 
+variable "existing_data_volume_id" {
+  type        = string
+  default     = ""
+  description = "Recovery: the ID (a number) of a retained data Volume to attach instead of creating one. It must be detached and in location; the module checks before it creates the server."
+  validation {
+    condition     = can(regex("^([0-9]+)?$", var.existing_data_volume_id))
+    error_message = "existing_data_volume_id is a Hetzner Volume ID (digits) or empty."
+  }
+}
+
 variable "location" {
   type        = string
   default     = "fsn1"

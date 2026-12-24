@@ -16,6 +16,8 @@ Metadata:
       - Label: { default: Instance }
         Parameters:
           [ImageId, InstanceType, VpcId, SubnetId, SshCidr, SshPublicKey, DataVolumeSizeGiB]
+      - Label: { default: Recovery onto a retained data volume (optional) }
+        Parameters: [ExistingDataVolumeId]
       - Label:
           { default: TLS (mode is chosen from these; see the spec's Automatic TLS Provisioning) }
         Parameters:
@@ -50,6 +52,22 @@ Parameters:
     Default: 100
     MinValue: 20
     MaxValue: 16384
+  # Recovery (specs/One-Click-Cloud-Launchers.md, "Recovering a hub onto a
+  # retained data volume"). A list type because an AWS-specific parameter type
+  # cannot be empty, and the AWS-specific type makes CloudFormation refuse an
+  # ID that names no volume of the account in the stack's region; the rule
+  # ExistingVolumeInSubnetZone refuses one outside the subnet's zone. Both are
+  # checked before any resource is created. Rules cannot count a list's members
+  # (no rule function does), so a second ID is not refused: only the first is
+  # attached, and the description says so. Nor can a rule read whether the
+  # volume is attached (Fn::ValueOf gives a volume's AvailabilityZone and tags
+  # only): a volume still attached to the former instance fails
+  # DataVolumeAttachment after the instance is launched, and CloudFormation
+  # rolls the stack back, which terminates that instance.
+  ExistingDataVolumeId:
+    Type: List<AWS::EC2::Volume::Id>
+    Default: ''
+    Description: Recovery only. The ID of one retained, detached data volume (the DataVolumeId output of the former stack) to attach instead of creating one; it must be in the availability zone of SubnetId. Only the first ID of a list is used. Leave empty to create a volume.
   TlsMode:
     Type: String
     Default: auto
@@ -96,8 +114,20 @@ Rules:
             - Fn::Equals: [{ Ref: TlsMode }, custom]
             - Fn::Equals: [{ Ref: TlsMode }, internal-ca]
         AssertDescription: PublicDomain needs AcmeEmail (NixOS's ACME module refuses to register without one).
+  ExistingVolumeInSubnetZone:
+    Assertions:
+      - Assert:
+          Fn::EachMemberEquals:
+            # Fn::ValueOf takes the parameter's name; for a list parameter it
+            # gives the attribute of each member. (Fn::ValueOfAll takes a
+            # parameter type, not a name.)
+            - Fn::ValueOf: [ExistingDataVolumeId, AvailabilityZone]
+            - Fn::ValueOf: [SubnetId, AvailabilityZone]
+        AssertDescription: ExistingDataVolumeId must be in the availability zone of SubnetId.
 
 Conditions:
+  CreateDataVolume:
+    Fn::Equals: [{ 'Fn::Join': ['', { Ref: ExistingDataVolumeId }] }, '']
   HasExtraSans:
     Fn::Not:
       - Fn::Equals: [{ Ref: TlsExtraSans }, '']
@@ -107,6 +137,7 @@ Resources:
   # readable after the stack is deleted.
   DataKey:
     Type: AWS::KMS::Key
+    Condition: CreateDataVolume
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -123,6 +154,7 @@ Resources:
 
   DataVolume:
     Type: AWS::EC2::Volume
+    Condition: CreateDataVolume
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -139,7 +171,13 @@ Resources:
     Properties:
       Device: /dev/sdf
       InstanceId: { Ref: Instance }
-      VolumeId: { Ref: DataVolume }
+      # The created volume, or the named one. Never forced off another
+      # instance: a volume still attached elsewhere fails this attachment.
+      VolumeId:
+        Fn::If:
+          - CreateDataVolume
+          - Ref: DataVolume
+          - Fn::Select: [0, { Ref: ExistingDataVolumeId }]
 
   SecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -243,5 +281,9 @@ Outputs:
   HubUrl:
     Value: { 'Fn::Sub': 'https://${ElasticIp}' }
   DataVolumeId:
-    Description: Retained data volume. It outlives the stack.
-    Value: { Ref: DataVolume }
+    Description: Retained data volume (created here, or ExistingDataVolumeId). It outlives the stack.
+    Value:
+      Fn::If:
+        - CreateDataVolume
+        - Ref: DataVolume
+        - Fn::Select: [0, { Ref: ExistingDataVolumeId }]

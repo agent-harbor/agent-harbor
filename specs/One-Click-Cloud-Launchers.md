@@ -877,11 +877,42 @@ unchanged, and `fs_setup` leaves the existing file system alone.
 
 The former instance is fenced by the attachment itself. Every launcher creates its data volume
 single-attach, so the provider attaches it read-write to one instance at a time, and the launcher
-never force-detaches: when the volume is still attached
-elsewhere, the apply fails with the provider's error and creates nothing. The documented procedure is
-to stop or terminate the former instance, detach the volume, then launch with the input set. A
-Terraform user who still has the volume in a state file may instead `terraform import` it into a
-module that sets the input; the guide gives both routes for each provider.
+never force-detaches. Each Terraform module (and the OCI stack, which is the OCI module) reads the
+named volume when it plans and refuses, before it creates anything, a volume outside the instance's
+region or zone (GCP: also a disk of another project) and, except on Azure, a volume that is still
+attached to an instance (AWS: the volume's state is not `available`; GCP: the disk has `users`;
+Hetzner: the volume, as listed among the project's volumes, has a `server_id`; DigitalOcean: the
+volume has `droplet_ids`; OCI: the volume has an attachment that is not `DETACHED` in the volume's
+own compartment or in the deployment's compartment, the two compartments the module lists
+attachments in, since OCI lists a volume's attachments per compartment of the attaching instance; an
+attachment by an instance in a third compartment is not seen, and the attachment then fails after
+the instance is created). Two launchers
+cannot read the attachment before the instance exists, and fail later with the provider's error
+instead: the Azure module (the `azurerm` provider exposes no disk attachment state), whose data disk
+attachment then fails after the VM is created; and the CloudFormation template (a rule reads only a
+volume's zone and tags), whose attachment fails after the instance is launched, after which
+CloudFormation rolls the stack back and terminates that instance. The ARM template reads the disk's
+`diskState` where the VM is evaluated and refuses anything but `Unattached` before the VM is
+created; the network resources the VM depends on are deployed before it and remain. DigitalOcean's
+provider finds a volume by name and region only, not by ID, so its module also takes
+`existing_data_volume_name` (default: the name the module gives its own volume, `<name>-data`) and
+checks that the volume of that name in the Droplet's region has the given ID. The documented
+procedure is to stop or terminate the former instance, detach the volume, then launch with the
+input set.
+
+A Terraform user who still has the volume, and wants the module to keep managing it, may instead
+import it: leave the input unset and, before the first apply, `terraform import` the volume into the
+module's own volume resource, which is the volume resource's index `[0]` (for example
+`aws_ebs_volume.data[0]`), together with the resources it is defined against where they exist
+outside the configuration (AWS: its KMS key, `aws_kms_key.data[0]`; Azure: the resource group
+`azurerm_resource_group.hub`). The imported volume must match the module's configuration in every
+attribute the provider cannot change in place (its name `<name>-data` where the provider cannot
+rename a volume, its region, zone or availability domain, and its encryption key on AWS), or the
+plan replaces it and `prevent_destroy` refuses that plan; the guide gives the inputs to set so that
+it matches. The two routes differ in who owns the volume afterwards: with the import route the
+module manages it, `prevent_destroy` protects it and the module's outputs and later plans include
+it; with the input the volume stays outside the module's state, so no apply or destroy of the
+module ever changes or deletes it. The guide gives both routes for each provider.
 
 ### 1. Amazon Web Services (AWS)
 
@@ -1075,6 +1106,10 @@ Operator-supplied certificates are given as file paths only; fetching them from 
     `/dev/disk/by-id/scsi-0DO_Volume_*`) + Cloud Firewall (TCP `22` from a required range,
     `80`, `443`, UDP `9443`, explicit outbound rules) + Reserved IP, which leads
     `AH_TLS_SANS`. The Terraform module sets `prevent_destroy` on the volume.
+  - Recovery onto a retained volume (§ Recovering a hub onto a retained data volume) takes the
+    volume's ID, `existing_data_volume_id`, and its name, `existing_data_volume_name` (empty means
+    `<name>-data`): the provider's volume data source looks a volume up by name and region, so
+    the module checks the region by finding that name in `region` and comparing the ID.
 
 ### 6. Oracle Cloud Infrastructure (OCI)
 

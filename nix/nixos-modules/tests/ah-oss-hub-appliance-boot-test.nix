@@ -53,6 +53,20 @@
 #   when blank). It then also covers decision L (approved 2026-11-26): a
 #   different launch's root-owned handoff on the volume keeps the volume's
 #   staged state and still installs its creator key.
+# * `recoverold` and `recovernew` (milestone M8, the test
+#   retained_volume_recovery_boots_the_same_hub; spec § Recovering a hub onto a
+#   retained data volume): ONE writable data volume, a raw file in the test
+#   driver's shared directory, attached to two instances in turn, as a
+#   launcher's `existing_data_volume_id` attaches a retained volume to a new
+#   instance. `recoverold` boots on it blank, is claimed (its bootstrap token
+#   redeemed for an API key that writes a draft) and is powered off;
+#   `recovernew`, a fresh root disk with another launcher document (another
+#   vm_id and creator key, PostgreSQL asked for), boots on the written volume
+#   and must be the same hub: same file system, the record applied with the
+#   new document's drift logged (internal CA and SQLite stay), the claim, the
+#   owner's key hash, the internal CA's root and the enrollment state byte for
+#   byte, the owner's API key and its draft still served, no bootstrap token,
+#   the first-boot unit skipped, and the new creator key accepted for `admin`.
 #
 # Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
 # TLS Mode and Database, § 8 scenarios internal-ca/sqlite and the refusals that
@@ -271,6 +285,7 @@ let
       certificateFile ? "",
       keyFile ? "",
       databaseBackend ? "sqlite",
+      sshPublicKey ? operatorKey,
     }:
     builtins.replaceStrings
       [
@@ -287,7 +302,7 @@ let
       ]
       [
         vmId
-        operatorKey
+        sshPublicKey
         "127.0.0.0/8"
         publicAddress
         mode
@@ -523,7 +538,15 @@ let
     {
       name,
       seed,
-      volume,
+      # A volume image in the store, attached with `snapshot=on` (writes go to a
+      # throw-away overlay)…
+      volume ? null,
+      # … or the name of a writable raw file in the test driver's shared
+      # directory ($SHARED_DIR, the same directory for every machine of the
+      # test), which a machine started later attaches with what an earlier one
+      # wrote: the data volume that outlives its instance (milestone M8). The
+      # test script creates the file before the first of those machines boots.
+      sharedVolume ? null,
       vendor ? "HC",
       sdfLink ? false,
       postgres ? false,
@@ -584,7 +607,12 @@ let
         # (vendor HC, product Volume, serial 12345678 -> by-id scsi-0HC_Volume_12345678).
         qemu.options = [
           "-device virtio-scsi-pci,id=scsi-ah"
-          "-drive file=${volume},format=raw,if=none,id=ahvol,snapshot=on"
+          (
+            if sharedVolume != null then
+              "-drive file=\"$SHARED_DIR\"/${sharedVolume},format=raw,if=none,id=ahvol"
+            else
+              "-drive file=${volume},format=raw,if=none,id=ahvol,snapshot=on"
+          )
           "-device scsi-hd,bus=scsi-ah.0,drive=ahvol,vendor=${vendor},product=Volume,serial=12345678"
         ];
       };
@@ -739,6 +767,29 @@ let
       vendor = "AWS";
       sdfLink = true;
     };
+    # Milestone M8, retained_volume_recovery_boots_the_same_hub: one data
+    # volume, two instances. `recoverold` launches on it blank and is claimed;
+    # `recovernew` is a new instance (a fresh root disk) launched with another
+    # launcher document (another vm_id, another creator key, PostgreSQL asked
+    # for) on the same, now written, volume.
+    recoverold = mkNode {
+      name = "recoverold";
+      seed = mkSeed "recoverold" (awsDocumentWith { vmId = "ah-hub-recoverold"; }) [ ];
+      sharedVolume = "ah-data-recovery.raw";
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    recovernew = mkNode {
+      name = "recovernew";
+      seed = mkSeed "recovernew" (awsDocumentWith {
+        vmId = "ah-hub-recovernew";
+        databaseBackend = "postgresql";
+        sshPublicKey = keys.snakeOilPublicKey;
+      }) [ ];
+      sharedVolume = "ah-data-recovery.raw";
+      vendor = "AWS";
+      sdfLink = true;
+    };
     customrefused = mkNode {
       name = "customrefused";
       seed = mkSeed "customrefused" customRefusedDocument customRefusedFiles;
@@ -761,6 +812,8 @@ pkgs.testers.runNixOSTest {
 
       VOL = "/var/lib/ah"
       KEY = "${keys.snakeOilEd25519PrivateKey}"
+      # The creator key of the second launch on a retained volume (M8).
+      RECOVERY_KEY = "${keys.snakeOilPrivateKey}"
       PG_BIN = "${applianceEval.config.services.agent-harbor.postgresql.package}/bin"
       PUBLIC_ADDRESS = "${publicAddress}"
       RETAINED_UUID = "${retainedUuid}"
@@ -1810,6 +1863,117 @@ pkgs.testers.runNixOSTest {
               problems[i] = f"(case: {what}) " + problems[i]
       finish(customrefused)
       customrefused.shutdown()
+
+      # ---------------------------------------------- recovery onto a retained volume
+      # Milestone M8, test retained_volume_recovery_boots_the_same_hub
+      # (specs/One-Click-Cloud-Launchers.md § Recovering a hub onto a retained
+      # data volume, § Runtime Selection § 5, § Initial Admin Bootstrap Token):
+      # a hub claimed on its data volume is powered off; a new instance with
+      # another launcher document attaches the same volume (what the launchers'
+      # existing_data_volume_id input does) and comes up as the same hub: the
+      # recorded TLS mode and database, the same owner and API key, the same
+      # internal CA, no new bootstrap token, the new launch's creator key. The
+      # launchers' refusal of a volume still attached to another instance is
+      # not a property of the image: it is planned by the Terraform modules and
+      # tested in packaging/cloud-launchers/terraform-tests/.
+      recovery_volume = recoverold.shared_dir / "ah-data-recovery.raw"
+      with open(recovery_volume, "wb") as f:
+          f.truncate(256 * 1024 * 1024)  # blank and sparse, like a new volume
+
+      boot(recoverold)
+      check_cloud_init(recoverold)
+      check_volume(recoverold)
+      check_bootstrap_consumed(recoverold)
+      check_admin(recoverold)
+      check_services(recoverold)
+      check_selection(recoverold)
+      rest = "http://127.0.0.1:3001"
+      # The owner claims the hub: the bootstrap token is redeemed for an API key,
+      # which then writes hub state (a draft) to the volume's SQLite database.
+      token = read_token(recoverold)
+      body = json.dumps({"bootstrap_token": token, "device_name": "vm-test"})
+      code = recoverold.execute(f"curl -sS -o /tmp/redeem.json -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' -d '{body}' {rest}/api/v1/auth/bootstrap-token/redeem")[1].strip()
+      owner_key = ""
+      draft_id = ""
+      if code != "200":
+          problems.append(f"[recoverold] the bootstrap token did not redeem: {code} {recoverold.execute('cat /tmp/redeem.json')[1][-200:]}")
+      else:
+          owner_key = json.loads(recoverold.succeed("cat /tmp/redeem.json"))["api_key"]
+          draft = json.dumps({"prompt": "state on the retained volume", "repo": {"mode": "none"}, "agents": [], "runtime": {"type": "local"}, "delivery": {"mode": "patch"}})
+          reply = recoverold.succeed(f"curl -sS -X POST -H 'Content-Type: application/json' -H 'Authorization: ApiKey {owner_key}' -d '{draft}' {rest}/api/v1/drafts")
+          draft_id = json.loads(reply)["id"]
+      claimed_state = [
+          RECORD,
+          VOL + "/bootstrap/redeemed.marker",
+          VOL + "/api-keys/owner.hash",
+          VOL + "/identity/tls-internal/root-ca.crt",
+          VOL + "/enrollment-daemon/bootstrap.json",
+          VOL + "/enrollment-daemon/enrollments.toml",
+      ]
+      claimed_before = expect(recoverold, "the claimed hub's state is on the volume", "sha256sum " + " ".join(claimed_state))
+      uuid_before = recoverold.execute(f"blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1)")[1].strip()
+      finish(recoverold)
+      # Powered off: the volume is detached from a stopped instance.
+      recoverold.shutdown()
+
+      boot(recovernew)
+      check_cloud_init(recovernew)
+      check_volume(recovernew)
+      expect(recovernew, "the new instance has the old instance's volume (same file system UUID)", f"test -n '{uuid_before}' && test \"$(blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1))\" = '{uuid_before}'")
+      # fs_setup must leave the existing file system alone (spec § First-boot
+      # UserData). cloud-init's own log says whether it tried: a `mkfs.ext4 -F`
+      # that the image's earlier mount of the volume happened to refuse is a
+      # failure too, so the check reads the attempt, not only the result.
+      expect(recovernew, "cloud-init did not try to format the retained volume", "! journalctl -b -u cloud-config --no-pager | grep -qi 'creating file system ah-data'")
+      expect(recovernew, "cloud-init found the retained file system and skipped formatting", "journalctl -b -u cloud-config --no-pager | grep -q 'Found filesystem match, skipping formatting'")
+      expect(recovernew, "the new document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
+      expect(recovernew, "the selection applied the record of the volume", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'from the record'")
+      expect(recovernew, "the selection logged the new document's drift", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'AH_DATABASE_BACKEND'")
+      claimed_after = expect(recovernew, "the claimed hub's state on the new instance", "sha256sum " + " ".join(claimed_state))
+      if claimed_after != claimed_before:
+          problems.append(f"[recovernew] the claimed hub's state changed on the new instance:\n{claimed_before}\n{claimed_after}")
+      # The new launch's creator key is installed (§ 5, a retained volume with a
+      # different payload), and the handoff is consumed.
+      recovernew.copy_from_host(RECOVERY_KEY, "/root/operator-key")
+      recovernew.succeed("chmod 600 /root/operator-key")
+      expect(recovernew, "ssh as admin with the NEW launch's creator key", ADMIN_SSH + "id -un | grep -qx admin", timeout=120)
+      expect(recovernew, "the new launch's handoff is consumed", f"test ! -e {VOL}/bootstrap.json")
+      expect(recovernew, "the payload consumer did not fail", "! systemctl is-failed --quiet ah-bootstrap-from-carrier.service")
+      check_services(recovernew)
+      # The recorded TLS mode and database, not the new document's PostgreSQL.
+      check_selection(recovernew, claimed=True)
+      check_status(
+          recovernew,
+          [
+              r"running",
+              r"tls: internal-ca",
+              r"database: sqlite",
+              r"database connectivity: ok \(.*\)",
+              r"selection: recorded \S+, from the launcher document",
+              r"selection drift: changed .*AH_DATABASE_BACKEND.*; the recorded choice stays in force",
+          ],
+          forbidden=[r"selection drift: none", r"database: postgresql", r"selection: refused"],
+          admin=True,
+          exit_code=0,
+      )
+      check_tls_chain(recovernew)
+      # A claimed hub is not bootstrapped again: no token is minted, and the
+      # first-boot unit is skipped by its condition.
+      expect(recovernew, "no bootstrap token exists on the new instance", "test ! -e /run/ah-bootstrap/initial-token")
+      tokens = re.findall(r"bootstrap_v1_[A-Za-z0-9_]+", recovernew.execute("ah server bootstrap-token 2>&1", timeout=120)[1])
+      if tokens:
+          problems.append(f"[recovernew] a claimed hub printed a bootstrap token on the new instance: {tokens[0][:24]}...")
+      expect(recovernew, "the first-boot unit was skipped (the hub is claimed)", "test \"$(systemctl show -p ConditionResult --value ah-hub-first-boot.service)\" = no")
+      # The owner's API key still works, and the hub's data is there.
+      if owner_key and draft_id:
+          got = recovernew.execute(f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: ApiKey {owner_key}' {rest}/api/v1/drafts/{draft_id}")[1].strip()
+          if got != "200":
+              problems.append(f"[recovernew] the owner's API key or the draft did not survive the recovery: GET answered {got}")
+      failed = recovernew.execute("systemctl --failed --no-legend --plain")[1].strip()
+      if failed:
+          problems.append(f"[recovernew] failed units:\n{failed}")
+      finish(recovernew)
+      recovernew.shutdown()
 
       # ==== ACME-BEGIN
       # ------------------------------------------------------------------- acme

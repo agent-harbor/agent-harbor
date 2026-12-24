@@ -70,6 +70,16 @@ variable "dns_label" {
   }
 }
 
+variable "existing_data_volume_id" {
+  type        = string
+  default     = ""
+  description = "Recovery: the resource ID (/subscriptions/.../resourceGroups/<group>/providers/Microsoft.Compute/disks/<name>, the data_disk output) of a retained data disk to attach instead of creating one. It must be detached, regional and in location; the module checks the region and the zones before it creates anything, while a disk still attached elsewhere fails the attachment after the VM is created."
+  validation {
+    condition     = can(regex("(?i)^(/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/disks/[^/]+)?$", var.existing_data_volume_id))
+    error_message = "existing_data_volume_id is a managed disk resource ID or empty."
+  }
+}
+
 # The TLS parameters map onto services.agent-harbor.fleet-hub.tls.* (see the
 # spec's Automatic TLS Provisioning).
 variable "tls_mode" {

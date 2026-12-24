@@ -12,6 +12,16 @@ variable "availability_domain" {
   description = "Availability domain name; empty selects the first of the region."
 }
 
+variable "existing_data_volume_id" {
+  type        = string
+  default     = ""
+  description = "Recovery: the OCID of a retained data Block Volume to attach instead of creating one. It must be detached and in the instance's availability domain (used when availability_domain is empty); the module checks before it creates the instance."
+  validation {
+    condition     = can(regex("^(ocid1\\.volume\\.[A-Za-z0-9._-]+)?$", var.existing_data_volume_id))
+    error_message = "existing_data_volume_id is a volume OCID (ocid1.volume....) or empty."
+  }
+}
+
 variable "name" {
   type    = string
   default = "agent-harbor-hub"

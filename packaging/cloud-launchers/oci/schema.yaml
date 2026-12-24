@@ -21,6 +21,9 @@ variableGroups:
       - ${memory_in_gbs}
       - ${data_volume_size_gb}
       - ${image_ocid}
+  - title: Recovery onto a retained data volume (optional)
+    variables:
+      - ${existing_data_volume_id}
   - title: Access
     variables:
       - ${ssh_public_key}
@@ -84,6 +87,12 @@ variables:
     title: Image OCID (optional)
     description: Leave empty to use the agent-harbor-oss-hub image for the shape's architecture in the compartment.
     pattern: "^(ocid1\\.image\\.[A-Za-z0-9._-]+)?$"
+    required: false
+  existing_data_volume_id:
+    type: string
+    title: Existing data volume OCID (recovery only)
+    description: The OCID of a retained, detached Block Volume (the data_volume output of the former stack) to attach instead of creating one. The instance is placed in the volume's availability domain. Leave empty to create a volume.
+    pattern: "^(ocid1\\.volume\\.[A-Za-z0-9._-]+)?$"
     required: false
   ssh_public_key:
     type: oci:core:ssh:publickey

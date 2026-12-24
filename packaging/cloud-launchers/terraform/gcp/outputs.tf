@@ -11,5 +11,6 @@ output "hub_url" {
 }
 
 output "data_disk" {
-  value = google_compute_disk.data.id
+  description = "The hub's data disk: the one created here, or existing_data_volume_id."
+  value       = local.data_disk_id
 }

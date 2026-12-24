@@ -17,11 +17,40 @@ resource "digitalocean_ssh_key" "operator" {
   public_key = var.ssh_public_key
 }
 
+# Recovery onto a retained volume (specs/One-Click-Cloud-Launchers.md,
+# "Recovering a hub onto a retained data volume", and section 5): with
+# existing_data_volume_id set the module creates no data volume and attaches
+# the named one. The provider's volume data source finds a volume by its name,
+# optionally within one region, not by its ID, so the module looks the volume
+# up by name in var.region (existing_data_volume_name, or the name this module
+# gives its volume) when it plans. The Droplet's preconditions then refuse,
+# before anything is created, a volume that is not in var.region under that
+# name with that ID (the lookup fails when no volume of the name is in the
+# region) and a volume attached to a Droplet (its droplet_ids).
+locals {
+  create_data_volume   = var.existing_data_volume_id == ""
+  existing_volume_name = var.existing_data_volume_name != "" ? var.existing_data_volume_name : "${var.name}-data"
+}
+
+data "digitalocean_volume" "existing" {
+  count  = local.create_data_volume ? 0 : 1
+  name   = local.existing_volume_name
+  region = var.region
+}
+
+# Adding count moved the volume to index 0. This block records the move, so a
+# state written before the input existed keeps the volume.
+moved {
+  from = digitalocean_volume.data
+  to   = digitalocean_volume.data[0]
+}
+
 # The state of the hub. prevent_destroy makes `terraform destroy` refuse; the
 # volume is its own resource, so destroying the Droplet never removes it
 # either. No initial file system: ah-hub-volume-mount.service formats it only
 # when it holds none and mounts it at /var/lib/ah.
 resource "digitalocean_volume" "data" {
+  count  = local.create_data_volume ? 1 : 0
   name   = "${var.name}-data"
   region = var.region
   size   = var.data_volume_size_gb
@@ -42,7 +71,7 @@ resource "digitalocean_droplet" "hub" {
   size       = var.size
   region     = var.region
   ssh_keys   = [digitalocean_ssh_key.operator.fingerprint]
-  volume_ids = [digitalocean_volume.data.id]
+  volume_ids = [local.create_data_volume ? digitalocean_volume.data[0].id : var.existing_data_volume_id]
   monitoring = true
   tags       = ["agent-harbor-hub"]
 
@@ -72,6 +101,14 @@ resource "digitalocean_droplet" "hub" {
     precondition {
       condition     = (var.custom_certificate_file == "") == (var.custom_key_file == "")
       error_message = "custom_certificate_file and custom_key_file are given together or not at all."
+    }
+    precondition {
+      condition     = local.create_data_volume ? true : data.digitalocean_volume.existing[0].id == var.existing_data_volume_id
+      error_message = "existing_data_volume_id is not the volume named existing_data_volume_name (default: <name>-data) in region: set region to the volume's and existing_data_volume_name to its name."
+    }
+    precondition {
+      condition     = local.create_data_volume ? true : (data.digitalocean_volume.existing[0].droplet_ids == null ? 0 : length(data.digitalocean_volume.existing[0].droplet_ids)) == 0
+      error_message = "existing_data_volume_id is attached to a Droplet: power off or destroy the former Droplet and detach the volume first; the module never takes a volume from another Droplet."
     }
   }
 }

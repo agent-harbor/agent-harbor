@@ -15,5 +15,6 @@ output "fqdn" {
 }
 
 output "data_disk" {
-  value = azurerm_managed_disk.data.id
+  description = "The hub's data disk: the one created here, or existing_data_volume_id."
+  value       = local.data_disk_id
 }
