@@ -179,7 +179,8 @@ def read_err(path: str, url: str) -> Optional[Set[str]]:
     heads = [word for line in lines if line.startswith(f"# {url} ") for word in line.split() if word.startswith("head=")]
     if not heads:
         return None
-    _require("head=?" not in heads, path, "shows that the pull request was searched without its head branch (head=?)")
+    for head in heads:
+        _require(head not in ("head=?", "head="), path, f"shows that the pull request was searched without its head branch ({head})")
     return {match.group(1) for match in map(UNREACHABLE.fullmatch, lines) if match}
 
 

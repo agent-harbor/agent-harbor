@@ -474,6 +474,16 @@ class Hosts(Case):
         self.err(name=f"{STEM}.host-m")
         self.refused(f"{STEM}.err: {reason}")
 
+    def test_an_empty_head_branch_is_refused_in_a_first_search(self):
+        self.err(head="")
+        self.refused(f"{STEM}.err: shows that the pull request was searched without its head branch (head=)")
+
+    def test_an_empty_head_branch_is_refused_in_a_rerun(self):
+        self.err("host-m")
+        self.baseline(row("LINKED", uid(1)), name=f"{STEM}.host-m")
+        self.err(name=f"{STEM}.host-m", head="")
+        self.refused(f"{STEM}.host-m.err: shows that the pull request was searched without its head branch (head=)")
+
     def test_only_the_pull_requests_own_line_tells_its_head_branch(self):
         self.err()
         with open(os.path.join(self.dir, f"baseline/{STEM}.err"), "a", encoding="utf-8") as f:

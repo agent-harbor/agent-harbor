@@ -1933,8 +1933,8 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     the pull request's head branch, and writes `head=?` when it searched
     without it. A creator may then be missing from the required sessions, so
     the input is refused when `<stem>.err`, or the `<stem>.<host>.err` of a
-    rerun, shows `head=?` for the pull request. The pull request must be
-    searched again on all hosts.
+    rerun, shows `head=?`, or a `head=` with nothing after it, for the pull
+    request. The pull request must be searched again on all hosts.
   - **Sessions, not rows.** A row's session is keyed by the agent's native
     session id, as an import registers it (§3): for `claude` the last
     component of `session` (`find` writes a sub-agent as
@@ -1986,7 +1986,7 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     sample rows with one stem, a sampled pull request without a baseline
     file, a `.tsv` in the baseline that belongs to no sampled pull request, a
     rerun with a row that is not in `<stem>.tsv` (the message names the rerun
-    and the session's key), a `.err` file that shows `head=?`, a results file that is malformed, is an error document or whose
+    and the session's key), a `.err` file that shows `head=?` or an empty `head=`, a results file that is malformed, is an error document or whose
     `schema_version` is not `1`, and one whose echoed query (`request.q`) is
     not the pull request's URL in the first directory, or contains it in the
     second.
