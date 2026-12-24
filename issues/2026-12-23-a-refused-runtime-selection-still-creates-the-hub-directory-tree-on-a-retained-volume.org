@@ -1,0 +1,162 @@
+#+TITLE: A refused runtime selection still creates the hub's directory tree on a retained data volume
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-23
+  :observed_in: agent-harbor 68f915d97b; appliance boot test runs 20261223T203511Z-2053795 (=pgvolsqlite= and =sqlitevolpg=) and 20261223T211513Z-2700804 (=sqlitevolpg= only)
+  :area: nix/nixos-modules/ah-fleet-hub.nix (=systemd.tmpfiles.rules= driven by the =layout= table); nix/nixos-modules/ah-enrollment-daemon.nix (=systemd.tmpfiles.rules=, the state-directory root); nix/ah-oss-hub-appliance.nix (=fileSystems= of the =ah-data= label)
+  :spec: specs/One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database, § 2 (A volume that already holds data), § 6 (Failure behaviour), § 8 (refusals)
+  :kind: defect
+  :severity: medium (no data is lost or migrated; a refused boot leaves directories the volume did not hold, including an empty SQLite =db/= next to PostgreSQL data)
+  :END:
+
+* Observed
+
+  Two boot-test machines attach a retained volume that holds the other
+  database's data, with no selection record. Both are refused as
+  specified. In the appliance boot test, run 20261223T203511Z-2053795
+  (=nix-build.log=):
+
+  - =pgvolsqlite=: the volume holds =postgresql/16/PG_VERSION= and SQLite is
+    requested. The refusal is at line 48417: "the volume holds a PostgreSQL
+    cluster (postgresql/16/PG_VERSION), but SQLite is requested; the hub
+    never starts an empty database next to existing data ...".
+  - =sqlitevolpg=: the volume holds =db/daemon.sqlite= and PostgreSQL is
+    requested. The refusal is at line 52980.
+
+  After each refused boot the volume holds directories it did not hold
+  before. The summary (from line 66561) lists three problems for
+  =pgvolsqlite= and one for =sqlitevolpg=:
+
+  #+begin_example
+  [pgvolsqlite] /var/lib/ah/db does not exist: `test ! -e /var/lib/ah/db` exited 1:
+  [pgvolsqlite] the refused boot changed the retained volume: ['./api-keys', './bootstrap', './db', './db/backups', './enrollment-daemon', './identity', './postgresql', './postgresql/16', './postgresql/16/PG_VERSION', './recordings', './vault', './vault/blobs'] (fixture ['./postgresql', './postgresql/16', './postgresql/16/PG_VERSION'])
+  [pgvolsqlite] no SQLite database was created next to the PostgreSQL data: `test ! -e /var/lib/ah/db` exited 1:
+  [sqlitevolpg] the refused boot changed the retained volume: ['./api-keys', './bootstrap', './db', './db/backups', './db/daemon.sqlite', './enrollment-daemon', './identity', './recordings', './vault', './vault/blobs'] (fixture ['./db', './db/daemon.sqlite'])
+  #+end_example
+
+  The first and third =pgvolsqlite= lines come from the same fact: a =db/=
+  directory exists. No database file was found in it. The test leaves
+  =config/=, =lost+found/= and the payload out of its listing.
+
+* Expected
+
+  Partly specified.
+  [[file:../specs/One-Click-Cloud-Launchers.md::*6. Failure behaviour][§ 6]]
+  lists what a refused boot must not do: "no PostgreSQL cluster is
+  initialised, no certificate or CA is created, no bootstrap token is
+  generated and no record is written", and the hub units do not start.
+  [[file:../specs/One-Click-Cloud-Launchers.md::*2. Selection rules][§ 2]]
+  (A volume that already holds data): the selector "never starts an empty
+  database next to existing data, and it never migrates data between
+  backends". It also ties each directory to the choice that was made: with
+  =sqlite= "no =postgresql/16= directory is created", and a TLS mode that is
+  not selected "leaves its directory absent or untouched".
+
+  No sentence says in so many words that a refused boot leaves the rest of
+  the volume's tree unchanged. The directories above are empty, so the
+  observation breaks none of the listed prohibitions. It does break the
+  rule behind § 2: a volume that no selection has claimed gets the layout
+  of a hub that never ran. On =pgvolsqlite= that layout includes a SQLite
+  =db/= and =db/backups/= beside a PostgreSQL cluster.
+
+  Not specified. Proposed: a boot whose selection is refused creates
+  nothing on the volume. The only exceptions are what the refused boot
+  itself must write (=config/= holds no record, and cloud-init's handoff).
+  § 6 would gain that sentence, and the § 8 refusal case "a volume holding
+  the other database's data" would assert it, as the boot test already
+  does.
+
+* Cause
+
+  Boot-time =systemd-tmpfiles= rules racing the volume's mount. The
+  directory set is exactly the union of two rule sets:
+
+  - the hub module's =layout= table in =nix/nixos-modules/ah-fleet-hub.nix=
+    (=identity=, =bootstrap=, =api-keys=, =db=, =db/backups=, =recordings=,
+    =vault=, =vault/blobs=; =config= too, which the test leaves out; under
+    runtime selection =identity/tls-internal= and =acme= are left out and
+    =postgresql/= is not in the table), turned into =d= rules by its
+    =systemd.tmpfiles.rules=;
+  - =nix/nixos-modules/ah-enrollment-daemon.nix=, whose rule creates its
+    =stateDir=, =/var/lib/ah/enrollment-daemon= on the appliance.
+
+  The appliance's =fileSystems= entry for the =ah-data= label
+  (=nix/ah-oss-hub-appliance.nix=) carries =nofail=, so its mount is only
+  wanted by =local-fs.target=, not ordered before it, and
+  =systemd-tmpfiles-setup.service= (ordered after =local-fs.target=) does
+  not wait for it. A retained volume already carries the label, so its
+  mount starts early and races the tmpfiles run. The comments in the
+  modules assumed tmpfiles always runs before the mount.
+
+  The four observations match this exactly (guest uptime, =nix-build.log=
+  of each run):
+
+  | run                      | machine     | tmpfiles finished | mounted   | tree on the volume |
+  |--------------------------+-------------+-------------------+-----------+--------------------|
+  | 20261223T203511Z-2053795 | pgvolsqlite | after the mount   | first     | yes                |
+  | 20261223T203511Z-2053795 | sqlitevolpg | after the mount   | first     | yes                |
+  | 20261223T211513Z-2700804 | pgvolsqlite | 6.86 s            | 8.49 s    | no                 |
+  | 20261223T211513Z-2700804 | sqlitevolpg | 5.95 s            | 5.83 s    | yes                |
+
+  In the first run the lines are "Mounting /var/lib/ah..." (51926),
+  "Starting Create System Files and Directories..." (51936), "Mounted
+  /var/lib/ah." (51937), "Finished Create System Files and Directories"
+  (51940) for =sqlitevolpg=, and the same order at 47357-47372 for
+  =pgvolsqlite=. In the second run =pgvolsqlite='s mount came after
+  tmpfiles had finished (lines 44368 and 44433), the rules landed on the
+  root file system, the mount hid them, and the machine passed;
+  =sqlitevolpg='s mount completed while tmpfiles ran (lines 48931-48936)
+  and it failed again.
+
+  Units ruled out by reading them: =layoutScript= runs only as an
+  =ExecStartPre= of units that require the selection.
+  =ah-hub-creator-key= runs in a refused boot by design (§ 4 item 3) and
+  writes the operator's key under the admin home; the second run's
+  =pgvolsqlite= shows it needs no =enrollment-daemon/= directory on the
+  volume.
+
+* Suggested direction
+
+  A fix is drafted and waits for the operator's decision on the spec
+  sentence it implements (§ 6: a refused selection leaves the volume
+  unchanged, apart from the empty =config/= and the launcher's
+  =bootstrap.json= handoff). It is the direction below: under runtime
+  selection the hub module's boot-time rules create only the root of
+  =/var/lib/ah=, and the enrollment daemon module gains an option that the
+  appliance uses to drop its boot-time rule (the first-boot consumer
+  already creates the directory after the selection).
+
+  Leave the volume's tree out of the boot-time tmpfiles rules under runtime
+  selection. Keep the rule for the root of =/var/lib/ah= only, or condition
+  it on the volume not being mounted. Create the tree after a successful
+  selection instead: =layoutScript= already does this in the gated units,
+  as =ah-hub-postgres-dir= does for =postgresql/=. Move the enrollment
+  daemon's state-directory root the same way, into the consumer's
+  =ExecStartPre=, which already creates it. The cost: a unit that starts
+  independently of the hub, such as a backup job, could no longer rely on
+  the tree existing from boot. Under runtime selection every such unit is
+  gated on the selection already.
+
+* Reproduction
+
+  #+begin_example
+  tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
+  #+end_example
+
+  The =[pgvolsqlite]= and =[sqlitevolpg]= lines are in the final
+  =AssertionError= when the volume's mount wins the race; compare the
+  "Mounted /var/lib/ah." and "Finished Create System Files and
+  Directories" lines of the machine's journal.
+
+* Related
+
+  - issues/2026-11-25-a-refused-selection-leaves-the-operator-no-way-to-log-in-as-admin.org
+    (resolved, decision G): what a refused boot must still allow.
+  - issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org
+    (open): another case where the label mount happens earlier than the
+    units assume.
+  - issues/2026-12-23-fixed-device-launcher-documents-let-cloud-init-run-mkfs-on-a-retained-data-volume.org:
+    the same two machines' logs show the =mkfs= attempt that the label mount
+    happened to block.
