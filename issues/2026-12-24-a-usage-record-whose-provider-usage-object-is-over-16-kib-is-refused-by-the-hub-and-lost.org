@@ -1,0 +1,90 @@
+#+TITLE: A usage record whose provider usage object is over 16 KiB is refused by the hub and lost, token counts included
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress milestone M2j of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 715daf468d
+  :area: crates/ah-llm-usage (usage_event), crates/llm-api-proxy/src/remote/usage_feed.rs, crates/ah-rest-server/src/proxy_usage.rs (validate)
+  :spec: specs/LLM-Request-Capture.md LRC-AREQ1; specs/REST-Service/API.md POST /api/v1/llm-proxy/usage
+  :END:
+
+* Observed
+
+  A production remote proxy (0.6.24) counted several hundred records in
+  =ah_llm_proxy_usage_feed_dropped_total{reason="refused"}= between 2026-12-14
+  and 2026-12-24. Every refusal in its log names one cause, the hub's =400=:
+
+  #+begin_example
+  the record's usage.raw_provider_usage_json is over its bound
+  #+end_example
+
+  Nearly all of them belong to one session; the rest are single records of
+  other sessions. Of six affected sessions looked up, four ran Codex, one
+  Antigravity (=agy=), and one names no agent.
+
+  The whole record is lost, its token counts included. The device then falls
+  back to the agent's transcript where it reads one, marked partial.
+
+* Expected
+
+  LRC-AREQ1: "Each LLM request a session makes yields exactly one usage
+  record carrying the provider's usage". REST-Service/API.md bounds the
+  provider's object at 16 KiB and the record at 32 KiB, and refuses the item
+  past either.
+
+  What a producer does with an object over the bound was not specified.
+  Proposed: it reduces the object, keeps the fields pricing reads, marks the
+  object as reduced, and always sends the counts. LRC-AREQ1, "Records within
+  the hub's bounds", now says so.
+
+* Evidence
+
+  Measured: the counter and the log line above.
+
+  Read in the code:
+
+  - =proxy_usage::validate= is the only place that checks the
+    =LLM_USAGE_*_MAX= bounds. No producer does.
+  - =ah_llm_usage::captured_token_usage= copies the provider's object whole.
+    =usage_event= is the one constructor of the remote proxy's, the local
+    capture's and the transcript's records.
+  - The typed counts are read before the object is copied, so they do not
+    depend on what the copy keeps.
+  - =prices.rs= reads =inference_geo=, =speed= and =cost= from the copy
+    (=PricingModifiers::from_usage=, =reported_cost_usd=). Cutting the copy
+    blindly would change prices.
+  - The same refusal follows from the other bounds: a text field over 256
+    bytes, more than 64 window headers or 8 KiB of them, or a record over
+    32 KiB. An object under 16 KiB can still put the record over 32 KiB, since
+    its per-modality counts are carried a second time as =modalityDetails=.
+    None of these was seen in the log.
+
+  *What makes the object that large is unknown.* The captured data was not
+  available to this investigation. What was ruled out or found by reading:
+
+  - OpenAI's published Responses schema has a handful of counters
+    ([[https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_usage.py][ResponseUsage]]), a few hundred bytes.
+  - Codex reads those counters and also keeps the whole object as an untyped
+    =metadata= value, "usage metadata reported by the upstream service"
+    ([[https://github.com/openai/codex/blob/main/codex-rs/protocol/src/response_usage.rs][response_usage.rs]],
+    [[https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs][responses.rs]]). That suggests its backend sends members the published
+    schema does not list. It does not say which, or how large.
+  - =ah_llm_cost::merge_usage= replaces repeated members and does not append,
+    so a long stream does not grow the object by repetition. Only members with
+    new names add to it.
+
+  The fix makes a reduced object name its largest omitted members, so the
+  first reduced record in production answers the question.
+
+* Suggested direction
+
+  Reduce in the producer, in the one constructor. The alternative is to have
+  the hub reduce instead of refuse: that also covers proxies not yet updated,
+  but it leaves the large objects in the proxy's backlog and on the wire, and
+  makes the hub rewrite what it is asked to validate.
+
+* Related
+
+  - [[file:2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org]]
+  - [[file:2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org]]

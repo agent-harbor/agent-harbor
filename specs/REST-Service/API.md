@@ -11397,7 +11397,10 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   field over its bound (`requestId`,
   `role`, `source`, `model`, `account` and `providerHost` at most 256 bytes;
   `windowHeaders` a JSON object of at most 64 string values in 8 KiB;
-  `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). The
+  `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). A
+  producer reduces a record to these bounds instead of losing it, and marks what it
+  reduced ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  "Records within the hub's bounds"). The
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).

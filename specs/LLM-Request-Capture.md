@@ -2924,6 +2924,42 @@ compaction delivers each record once, live.
       record, counts it once by its request id, and marks the figures partial
       from there, because it cannot tell what else was lost. It never drops a
       record for its `seq`.
+- **Records within the hub's bounds**: a producer never emits a record the hub
+  refuses for its size. `ah_llm_usage::usage_event`, which builds the remote
+  proxy's, the local capture's and the transcript's records, brings each one
+  under the bounds of `POST /api/v1/llm-proxy/usage`
+  ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)). The
+  proxy does the same to each item it reads from a backlog file. A record under
+  every bound is not changed.
+  - **The counts are always sent.** Every typed count is read from the
+    provider's whole object before anything is left out, and no scalar count is
+    ever dropped.
+  - **The provider's object** (`rawProviderUsageJson`, 16 KiB). An object over
+    the bound is reduced. It keeps the members pricing reads (`inference_geo`,
+    `speed`, `cost`), so the request's price is the same, then as many of its
+    other top-level members as fit, smallest first. A member is kept whole or
+    left out.
+  - **A reduced object says so.** It has the member `ah_reduced`, which a whole
+    object does not have: `original_bytes` (the size of the provider's object),
+    `omitted_count`, and `omitted` (the names of the largest omitted members, at
+    most 8, each cut to 64 bytes). A reader tells the two apart with
+    `ah_llm_cost::raw_usage_reduction`.
+  - **The record** (32 KiB). A record still over the bound gives up, in this
+    order and only as far as needed: separate `modalityDetails` entries of one
+    phase and modality (added together), the rest of the provider's object
+    except the priced members, `modalityDetails` as a whole
+    (`ah_reduced.omitted_modality_details` counts them), and the window headers.
+  - **Window headers** (64 headers, 8 KiB). The plan windows
+    (`anthropic-ratelimit-unified-*`, `x-codex-primary-*`,
+    `x-codex-secondary-*`) are kept first, then the others, shortest first. The
+    entry `ah-omitted-headers` holds the number left out.
+  - **Text fields** (256 bytes). An over-long `model`, `account`,
+    `providerHost`, `role` or `source` is cut and ends in `…`, so it matches no
+    price row and no account. An over-long `requestId` is replaced by
+    `ah-sha256:` and its SHA-256 in hexadecimal, so it still identifies the
+    request.
+  - The recording's `LlmRequest` event is not posted to the hub and keeps the
+    provider's object whole.
 - **Reconnecting to the hub's stream**: the hub decides that it does not
   serve a session with at most one database read, so the refusals a
   recorder's retries draw cost the hub little (M2f of the Status Row plan:
@@ -3740,7 +3776,8 @@ request leaves it unpriced (absent, never 0), as above.
 2.1.312's pricer was read from its bundle (the cost function, its model
 catalog's pricing tiers and its fast-mode table). `PriceTable::cost_with`
 applies the same rules, the inputs read from the response's usage as the
-record keeps it verbatim (`raw_provider_usage_json`):
+record keeps it (`raw_provider_usage_json`: whole, or reduced to at least the
+members read here, LRC-AREQ1 "Records within the hub's bounds"):
 
 - **Cache writes**: 1-hour writes (`cache_creation.ephemeral_1h_input_tokens`)
   at the 1-hour rate, the rest of `cache_creation_input_tokens` at the

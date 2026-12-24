@@ -533,6 +533,65 @@
       status: passing
       allowed_mocks: none
 
+** M2j: A usage record is never lost for its size (LRC-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2f
+   :END:
+
+   Governing text: LLM-Request-Capture.md LRC-AREQ1, "Records within the hub's bounds"; REST-Service/API.md § Remote LLM Proxy, =POST /api/v1/llm-proxy/usage=. Issue: issues/2026-12-24-a-usage-record-whose-provider-usage-object-is-over-16-kib-is-refused-by-the-hub-and-lost.org. The hub refuses a record whose provider usage object is over 16 KiB, and the proxy then drops it with its token counts. The hub's checks do not change.
+
+*** Deliverables
+    - [ ] =ah_llm_cost= reduces a provider usage object to a byte budget: the members pricing reads are kept, then the smallest others, with the =ah_reduced= marker; =raw_usage_reduction= reads the marker. The price readers take their members through the same list the reduction keeps.
+    - [ ] =ah_llm_usage= brings a wire record under every =LLM_USAGE_*_MAX= bound, in =usage_event=, so the remote proxy, the local capture and the transcript fallback all do.
+    - [ ] The remote proxy's feed applies the same to the items of a backlog file an older proxy wrote.
+    - Deploy: the proxy host's =llm-api-proxy= (remote records). The devices' =ah= carries the same code for local and transcript records, which no hub bound refuses today, so it can follow with the next release. The hub does not change.
+
+*** Verification
+    - test_name: an_oversized_usage_object_reaches_the_hub_with_its_counts_and_price
+      file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
+      description: The real forwarder posts to the real hub records built by =usage_event= from a usage object over 16 KiB. Each reaches the session's event stream with every count of the provider's object and the price of the whole object (fast mode, =inference_geo= "us", a reported =cost=), and the feed counts no refused item.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: usage_event returns the record without bounding it; the hub refuses it and the test fails.
+      vacuity_guard: the object is asserted to be over 16 KiB, and the price of the same counts without the priced members is asserted to differ.
+      negative_control: the same record with the whole object put back is refused by the hub and counted =refused=.
+    - test_name: a_reduced_object_prices_as_the_whole_one
+      file: crates/ah-llm-cost/src/raw_usage_tests.rs
+      description: For Anthropic, OpenAI, Gemini and OpenRouter objects padded over the budget by one large member, by many small members, and inside an envelope, the reduced object is within the budget and gives the same pricing modifiers and reported cost.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: a priced member is removed from the kept list.
+      vacuity_guard: each case asserts that the whole object is over the budget and has at least one priced member that differs from the default.
+    - test_name: a_reader_tells_a_reduced_object_from_a_whole_one
+      file: crates/ah-llm-cost/src/raw_usage_tests.rs
+      description: =raw_usage_reduction= returns the original size, the number of omitted members and the largest ones' names for a reduced object, and nothing for a whole one.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the reduction does not write the marker.
+      vacuity_guard: the names returned are checked against the members that are really absent.
+    - test_name: every_record_a_producer_builds_is_within_the_hubs_bounds
+      file: crates/ah-rest-server/tests/usage_record_bounds.rs
+      description: Records built with each field over its own bound (the object, the window headers by count and by bytes, each text field, a derived request id), with an object under 16 KiB whose modality details put the record over 32 KiB, and with all of them at once, from each of the three sources, pass the hub's own =validate= and keep every scalar count.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the record-bound step is removed (the modality case fails); separately, the header step is removed.
+      vacuity_guard: the same inputs without bounding are asserted to be refused by =validate=, each naming the expected field.
+    - test_name: a_record_under_the_bounds_is_unchanged
+      file: crates/ah-llm-usage/src/bounds_tests.rs
+      description: Ordinary records, and records with a field or the object exactly at its bound, are byte for byte what they were before bounding; bounding a bounded record changes nothing.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the comparison with the bound is off by one, or the reduction always runs.
+      vacuity_guard: one byte more than each bound does change the record.
+    - test_name: a_backlog_file_with_an_oversized_record_is_delivered
+      file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
+      description: A feed that starts with a backlog file whose record carries an object over 16 KiB, as an older proxy wrote it, delivers that record to the real hub with its counts.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the load does not bound its items.
+      vacuity_guard: the file's record is asserted to be over the bound before the feed starts.
+
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:
    :status: completed
