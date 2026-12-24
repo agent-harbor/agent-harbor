@@ -136,6 +136,7 @@ dependency of a deployment.
 | Refresh on view                                         | ☐      | AL53 (AL-AREQ14, operator 2026-11-04; spacing proposed for Open Question 26, which is open), planned: the WebUI and the TUI ask their device's daemon to refresh the no-data, rolled-over and stale rows once per page open (`POST /api/v1/account-limits/refresh:view`, trigger `view`, the stale turn's bounds, `view-refresh-after` 2 minutes), after the table is drawn. See [Refresh on view](#refresh-on-view-al53-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Numeric usage coloured by severity                      | ☐      | AL54 (AL-AREQ15, operator 2026-11-04; Open Questions 27 and 28 open), planned: the 5h and weekly cells print the share coloured by `usage_severity` (75 % amber, 90 % red) with the pace word beside it, and no bar on any surface; supersedes AL44's bars and its "no percentages". See [Numeric usage coloured by severity](#numeric-usage-coloured-by-severity-al54-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Dead accounts                                           | ☐      | AL55 (AL-AREQ16, operator 2026-11-04; device side only, scoped 2026-11-05; Open Questions 29 and 30 open), planned: the surfaces classify `retired` (local views only) and `expired` / `signed_out` for 7 days, and show them in a collapsed "Dead accounts (N)" group with a "Dead" filter and, on the CLI, a footer, `--dead` and `--all`. Accounts no device holds stay listed. See [Dead accounts](#dead-accounts-al55-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| A late answer never hides a limit                       | ☐      | AL57, planned: each `proxy_header` reading carries `request_elapsed_ms`, and the merge key orders a reading that is not live limited by when its request was sent, so the answer to a request in flight when a limit was reached does not replace the limited row; § Availability counts a rolled-over window as no evidence of freshness. See [Merge rule](#multi-device-synchronization) and [Availability](#availability)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Accounts without a usable credential                    | ☐      | AL55-hub (Proposed, not approved; owner hub-auth; reworked 2026-11-21 to the operator's steer; code waits on spec approval): each vault account's credential health (`usable`, `renewable`, `no_usable_credential`) on the hub's reads, a level-triggered inbox alert while an account has no usable credential, and the listing taken from the vault. See [AL55-hub](#al55-hub-accounts-without-a-usable-credential)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ## Goals `[status:proposed]`
@@ -856,28 +857,29 @@ expiry has passed unobserved); Claude without grants `1 available`, `next: 18:00
 One row per `(org_id, account_id, window_kind, scope)`. This is what the
 dashboard reads.
 
-| Column           | Type         | Notes                                                                                                            |
-| ---------------- | ------------ | ---------------------------------------------------------------------------------------------------------------- |
-| `org_id`         | TEXT         |                                                                                                                  |
-| `account_id`     | TEXT         | `<agent>:<name>`                                                                                                 |
-| `agent`          | TEXT         | The agent's canonical spelling (`AgentSoftware::cli_arg`), as in `account_id`                                    |
-| `limit_provider` | TEXT         | See Terminology                                                                                                  |
-| `window_kind`    | TEXT         | CHECK against the table above                                                                                    |
-| `scope`          | TEXT         | `''` for account-wide                                                                                            |
-| `label`          | TEXT NULL    | Provider's name for the window                                                                                   |
-| `used_percent`   | REAL NULL    | 0-100, _used_. A provider that reports remaining is converted (`(1 - remainingFraction) * 100`)                  |
-| `used`           | REAL NULL    | In `unit`, when the provider gives counts                                                                        |
-| `limit_value`    | REAL NULL    | In `unit`                                                                                                        |
-| `unit`           | TEXT NULL    | `messages`, `requests`, `tokens`, `credits`, `usd`, `cny`, …                                                     |
-| `status`         | TEXT         | `ok`, `warning` (provider-signalled or ≥ 80 %), `limited` (provider says rejected, or ≥ 100 %), `unknown`        |
-| `reset_at_ms`    | INTEGER NULL | Absolute reset time                                                                                              |
-| `window_seconds` | INTEGER NULL | Window length when known                                                                                         |
-| `observed_at_ms` | INTEGER      | Skew-corrected observation time (see [Multi-device synchronization](#multi-device-synchronization))              |
-| `source`         | TEXT         | `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`, `legacy_accounts_toml`             |
-| `source_detail`  | TEXT NULL    | Header family, endpoint path, page or the probe tag `setup-token-probe`, with no query string and no identifiers |
-| `device_id`      | TEXT         | Device that observed it (see [Multi-device synchronization](#multi-device-synchronization))                      |
-| `observation_id` | TEXT         | ULID of the observation that set this row                                                                        |
-| `updated_at_ms`  | INTEGER      |                                                                                                                  |
+| Column               | Type         | Notes                                                                                                                                                                                                       |
+| -------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `org_id`             | TEXT         |                                                                                                                                                                                                             |
+| `account_id`         | TEXT         | `<agent>:<name>`                                                                                                                                                                                            |
+| `agent`              | TEXT         | The agent's canonical spelling (`AgentSoftware::cli_arg`), as in `account_id`                                                                                                                               |
+| `limit_provider`     | TEXT         | See Terminology                                                                                                                                                                                             |
+| `window_kind`        | TEXT         | CHECK against the table above                                                                                                                                                                               |
+| `scope`              | TEXT         | `''` for account-wide                                                                                                                                                                                       |
+| `label`              | TEXT NULL    | Provider's name for the window                                                                                                                                                                              |
+| `used_percent`       | REAL NULL    | 0-100, _used_. A provider that reports remaining is converted (`(1 - remainingFraction) * 100`)                                                                                                             |
+| `used`               | REAL NULL    | In `unit`, when the provider gives counts                                                                                                                                                                   |
+| `limit_value`        | REAL NULL    | In `unit`                                                                                                                                                                                                   |
+| `unit`               | TEXT NULL    | `messages`, `requests`, `tokens`, `credits`, `usd`, `cny`, …                                                                                                                                                |
+| `status`             | TEXT         | `ok`, `warning` (provider-signalled or ≥ 80 %), `limited` (provider says rejected, or ≥ 100 %), `unknown`                                                                                                   |
+| `reset_at_ms`        | INTEGER NULL | Absolute reset time                                                                                                                                                                                         |
+| `window_seconds`     | INTEGER NULL | Window length when known                                                                                                                                                                                    |
+| `observed_at_ms`     | INTEGER      | Skew-corrected observation time (see [Multi-device synchronization](#multi-device-synchronization))                                                                                                         |
+| `request_elapsed_ms` | INTEGER NULL | AL57: how long before `observed_at_ms` the reading's request was sent, ≥ 0; `NULL` when the source does not know. A duration, so skew correction leaves it unchanged. Read by the merge key's evidence time |
+| `source`             | TEXT         | `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`, `legacy_accounts_toml`                                                                                                        |
+| `source_detail`      | TEXT NULL    | Header family, endpoint path, page or the probe tag `setup-token-probe`, with no query string and no identifiers                                                                                            |
+| `device_id`          | TEXT         | Device that observed it (see [Multi-device synchronization](#multi-device-synchronization))                                                                                                                 |
+| `observation_id`     | TEXT         | ULID of the observation that set this row                                                                                                                                                                   |
+| `updated_at_ms`      | INTEGER      |                                                                                                                                                                                                             |
 
 #### `account_limit_observations`: bounded history
 
@@ -1217,9 +1219,16 @@ its budget.
   latest row is `limited` with no `reset_at` (for example a 429 without
   reset headers): the account is limited until a time nobody reported.
   `stale` is that window's staleness.
-- `state = now` otherwise. `stale = true` when every window of the account
-  is stale (the account was not limited when last seen, but nobody has
-  looked since), with `reason = stale`.
+- `state = now` otherwise. `stale = true` when no window of the account is
+  `fresh`, that is every window is `stale` or `rolled_over` (the account
+  was not limited when last seen, but nobody has looked since), with
+  `reason = stale`. **A rolled-over window is no evidence of freshness
+  (AL57).** Its presumed 0 % says that the provider reset the window, not
+  that anyone has read the account since: an account whose only standing
+  reading is a weekly share four days old, beside a 5-hour window whose
+  reset has passed, was last looked at four days ago. Before AL57 the rule
+  was "every window is `stale`", under which such an account read as
+  available now and not stale.
 - **An `overage` window is never a limit to wait for (AL-INVALID-FIX).**
   Extra usage is an alternative to the plan windows: a `rejected`
   `-overage-status` says only that extra usage does not cover a request, and a
@@ -1242,6 +1251,23 @@ its budget.
 2. accounts available now but stale, in the same order;
 3. accounts with a known `available_at`, earliest first;
 4. accounts whose availability is `unknown`, last.
+
+**Who reads `stale` (AL57).** The rule above is computed once, by
+`ah_account_limits::availability`, and served as `availability.stale` and
+`reason`. Its readers, each of which moves an account that has no fresh
+window but a rolled-over one from "available now" to "available now
+(stale)": the sort's group 1 in the server's `sort=availability`
+(`availability_order`), in the hub's dense listing (`dense::availability_order`)
+and in the WebUI (`compareByAvailability`); the WebUI's `stale` state filter;
+the TUI's "available now (stale reading)"; the CLI's and REST's
+`reason = stale`. A surface that re-reads availability at a later clock
+than the server's (the WebUI's `availabilityAt` and the hub's
+`dense::availability_at`, when a served hold has passed) treats the held
+windows as rolled over and keeps the served freshness of the others: the
+account is `now`, stale unless another served window is `fresh`. Before
+AL57 they answered `stale = false` there. `limited_reset_unknown` keeps
+its own window's staleness, and the scheduler's refresh decisions read
+each window's freshness, not `availability.stale`, so neither changes.
 
 #### Pacing and the underutilization score
 
@@ -1962,7 +1988,10 @@ account it injected:
 **Headers.** On **every** response, successful or not, except one that
 refused the credential (a `401` or `403`, AL-INVALID-FIX), the proxy runs
 `ah_account_limits::headers::parse_limit_headers(provider, headers, now_ms)`
-(`now_ms` anchors the relative resets). It calls this after
+(`now_ms` anchors the relative resets). Each observation also carries
+`request_elapsed_ms`, the time from when the proxy sent the request upstream
+to when it read the answer's headers (AL57; the merge key's evidence time),
+read from one monotonic clock and never below zero; left out when it exceeds `MAX_REQUEST_ELAPSED_MS` (one hour). It calls this after
 `capture_response_headers` (`proxy.rs`) in base-URL mode, and in the MITM
 paths of `mitm.rs` (`handle_http11_request` and `handle_h2_request`, where
 `response.headers()` is read, and the WebSocket upgrade response). A
@@ -4256,15 +4285,31 @@ row.
 and the row with the greatest key is the latest. Because the key is
 computed from one row alone and compared lexicographically, the rule is a
 total order: the result does not depend on the order in which observations
-arrive, which is what the AL1 property test checks. The key, compared
-component by component:
+arrive, which is what the AL1 property test checks.
+
+The key reads each row's **evidence time** (AL57):
+
+- a _live limited_ row (below) and a row without `request_elapsed_ms`:
+  `evidence_at(row) = observed_at_ms`;
+- any other row: `evidence_at(row) = observed_at_ms - request_elapsed_ms`,
+  the moment its request was sent on the same corrected clock.
+
+A provider decides a request's limit state when it admits the request, and
+the answer's headers report that decision. So the answer to a request sent
+before a limit was reached, arriving after the limit's own reading, is
+older evidence than the limit, and it is ordered as such. A limited reading
+keeps its `observed_at_ms` whatever its request's start: the refusal is
+evidence of the limit when it is answered, and dating it back would let an
+answer to a request sent between its start and its answer outrank it.
+
+The key, compared component by component:
 
 1. **Window instance**, `instance(row)`. For a kind with no fixed period
    (`credits`, `overage`, `other`), `0` for every row. For a kind with a
    period, with `bucket_ms` from the table below, the instance is computed
    from two values:
    - the _observation ceiling_,
-     `ceiling(row) = floor(observed_at_ms / bucket_ms) + 1`;
+     `ceiling(row) = floor(evidence_at(row) / bucket_ms) + 1`;
    - the _reset bucket_ `floor(reset_at_ms / bucket_ms)`, when the row has a
      `reset_at`.
 
@@ -4328,8 +4373,10 @@ component by component:
 
    **A newer limited reading is never hidden by an older one.** Every row's
    instance is at most its own ceiling, and the ceiling grows with
-   `observed_at`. A live limited row observed at `t` therefore has an
-   instance at least as high as every row observed before `t`, and when the
+   `evidence_at`. A live limited row observed at `t` therefore has an
+   instance at least as high as every row whose evidence time is before `t`
+   (every row observed before `t`, and every answer to a request sent
+   before `t`, AL57), and when the
    instances are equal it wins on component 2. This holds whatever the older
    row's status and reset time. The case it exists for is a 429 that says a
    window is limited but gives no reset time: without it, an older `ok`
@@ -4354,12 +4401,84 @@ component by component:
    `ok` readings of the same instance stay hidden until the instance
    resets.
 
-2. **Corrected `observed_at_ms`**, exactly, with no tolerance.
-3. **Source rank**: `provider_api` > `proxy_body` > `proxy_header` >
+2. **Evidence time** `evidence_at(row)`, exactly, with no tolerance.
+3. **Corrected `observed_at_ms`**, exactly. It decides only between rows of
+   equal evidence time, so for rows without `request_elapsed_ms` the order
+   is the one before AL57.
+4. **Source rank**: `provider_api` > `proxy_body` > `proxy_header` >
    `browser_page` > `agent_output` > `legacy_accounts_toml`.
-4. **`device_id`**, the lexically _smaller_ winning.
-5. **`observation_id`**, the lexically smaller winning. Observation ids
+5. **`device_id`**, the lexically _smaller_ winning.
+6. **`observation_id`**, the lexically smaller winning. Observation ids
    are unique, so no two rows have equal keys.
+
+**A late answer does not hide a limit (AL57).** Let `L` be a live limited
+row observed at `t`, and `W` a reading of the same window that is not live
+limited, whose request was sent at `s = evidence_at(W) < t` and answered
+after `t`. `W`'s instance is at most `ceiling(W)`, which is at most
+`ceiling(L)`; when the instances are equal, `L` wins on component 2. So `W`
+never replaces `L`, in whatever order or batch the two arrive, and the
+proof of "A newer limited reading is never hidden by an older one" above
+holds with the evidence time in place of the observation time. A limit
+the provider lifts shows once a request sent after `t` is answered:
+
+- an early or banked reset opens a new instance, whose reset is a full
+  period after `s` and therefore at or after `E`; its reading outranks `L`
+  on the instance or, tied, on component 2 (`s > t`);
+- a limit withdrawn within the same instance shows under the same bounded
+  cost as before: at once when the instance's reset is at or after `E`,
+  otherwise when the instance resets.
+
+Rows stored before AL57, and readings from a source that sets no
+`request_elapsed_ms` (every source but `proxy_header` today), have
+`evidence_at = observed_at_ms` and keep their order unchanged; the
+migration adds the column as `NULL` and re-merges nothing. A row's key
+still depends on that row alone, so the merge stays a strict total order
+independent of arrival order.
+
+**A wrong clock cannot move a limit (AL57).** The reading carries a
+duration, never a start time: the sender measures it from the moment it
+sent the request to the moment it read the headers on one monotonic clock,
+so no wall clock enters it, and the hub derives the start from the
+reading's own skew-corrected `observed_at_ms`. A start in the future of the
+hub, or later than the reading's observation, therefore cannot be
+expressed: the evidence time is never after `observed_at_ms`, which is
+itself held back as `future_skew` when it lies in the hub's future
+([Clock skew](#multi-device-synchronization)). What a broken sender can
+still send is an out-of-range duration, and its harm is bounded both ways:
+
+- `request_elapsed_ms` must lie in `0..=MAX_REQUEST_ELAPSED_MS` (3 600 000,
+  one hour, longer than any request the proxy waits on for headers). A value
+  outside it is ignored, not refused: the hub stores the reading as if the
+  member were absent (evidence time `observed_at_ms`, the order before
+  AL57), stores the other elements of the batch, acknowledges the batch,
+  and logs one warning per batch naming how many elements it ignored the
+  member of. It does not refuse the batch, unlike a malformed element,
+  because a sender keeps a refused batch and posts it again on every flush
+  (`IngestBufferSink`), so one bad duration would lose the batch's good
+  readings and hold back every reading behind it until the buffer drops
+  them. A sender whose measurement exceeds the bound leaves the member out.
+- Within the bound, a too large value dates only its own reading earlier,
+  so it can only lower that reading's rank: it can keep a limited row latest
+  against a reading sent at most an hour before the limit's observation,
+  never longer, and it can never raise a reading above a limit (an evidence
+  time is at most `observed_at_ms`, so a non-limited reading outranks a
+  live limited row only when it was observed after it, as before AL57).
+- A live limited row ignores the member, so no value of it can date a
+  limit back below a reading it would otherwise outrank, or forward.
+
+**Mixed versions.** The member is optional on every wire shape, and no
+shape that carries it denies unknown members:
+
+- a proxy or device before AL57 sends no `request_elapsed_ms`; a hub with
+  AL57 orders those readings by `observed_at_ms`, as before, so the defect
+  stays for that sender's readings until it is upgraded;
+- a hub before AL57 ignores the member a newer sender sends and stores the
+  reading without it, ordered as before;
+- a device before AL57 pulling from a hub with AL57 ignores the member and
+  merges its local copy by the old key, so its local latest row of a window
+  may differ from the hub's while both hold such a pair. The hub's row is
+  the one every surface reads from the hub, and that device's pushes carry
+  its own observations only, which the hub merges by its own key.
 
 Rows with `future_skew = 1` are not candidates. The AL0 draft compared
 `reset_at` only when both rows had one, with a 120 s tolerance, and broke
@@ -5437,16 +5556,16 @@ utoipa document (`handlers/openapi.rs`), and are mirrored in
 `js-libs/rest-client/src/types.ts`. Every route serves the daemon and the
 server alike:
 
-| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?, vault_credentials?}]}` (`vault_credentials`: the credentials minted in the account, [Vault-Account-Credentials-Operations.md § CLI presentation](Vault-Account-Credentials-Operations.md#cli-presentation-q90)). Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3                                                                                              |
-| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `GET /account-limits/{account_id}/history`  | One window's stored history rows, oldest first: `{now_ms, account_id, window_kind, scope, limit, truncated, rows: [{observed_at_ms, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, source, source_detail, device_id, observation_id, future_skew}]}`. Query: `window_kind` (required), `scope` (default `""`), `since_ms` (inclusive), `until_ms` (exclusive), `before_observation_id` (with `until_ms` only: also the rows observed at `until_ms` whose id sorts before it), `limit` (1-5000, default 1000; a larger one is refused `400`, never clamped). The newest `limit` rows of the range are answered, with `truncated` when older ones were left out (read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`, so rows sharing that millisecond are neither skipped nor repeated). `404` for an account the one-account route does not serve. AL18 |
-| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                                                                                                                                                                                                                                                                                                                                     |
-| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?, vault_credentials?}]}` (`vault_credentials`: the credentials minted in the account, [Vault-Account-Credentials-Operations.md § CLI presentation](Vault-Account-Credentials-Operations.md#cli-presentation-q90)). Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3                                                                                                                                                                                |
+| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `GET /account-limits/{account_id}/history`  | One window's stored history rows, oldest first: `{now_ms, account_id, window_kind, scope, limit, truncated, rows: [{observed_at_ms, request_elapsed_ms?, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, source, source_detail, device_id, observation_id, future_skew}]}` (`request_elapsed_ms`, AL57, left out when the row has none). Query: `window_kind` (required), `scope` (default `""`), `since_ms` (inclusive), `until_ms` (exclusive), `before_observation_id` (with `until_ms` only: also the rows observed at `until_ms` whose id sorts before it), `limit` (1-5000, default 1000; a larger one is refused `400`, never clamped). The newest `limit` rows of the range are answered, with `truncated` when older ones were left out (read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`, so rows sharing that millisecond are neither skipped nor repeated). `404` for an account the one-account route does not serve. AL18 |
+| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). An element (`observations` and `refreshed`) may carry `request_elapsed_ms` (AL57; `0..=3 600 000`; a value outside is ignored and the reading stored without it, never a `400`; left out when absent). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq` and, when the row has one, `request_elapsed_ms` (AL57): `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 **`latest_binding` (EWS10, approved by the operator on 2026-11-21).** An account entry of `GET /account-limits`
 and `GET /account-limits/{account_id}` carries, optionally, `latest_binding: {reason,
@@ -7919,3 +8038,19 @@ The hub as the source of truth (milestones AL39-AL43; operator decision of 2026-
   step are pending. The dense table in `ah tui dashboard`, live from the hub.
 
 AL41, AL42 and AL43 depend on AL40, which depends on AL39, and can run in parallel.
+
+- ☐ **A late answer never hides a limit (AL57).** Planned (2026-12-24;
+  `issues/2026-12-24-a-late-answer-to-a-request-sent-before-a-limit-replaces-the-hubs-limited-row.org`).
+  The proxy records each header reading's `request_elapsed_ms`; the store,
+  the batch, the pull and the history carry it; the merge key orders a
+  reading that is not live limited by its evidence time
+  ([Multi-device synchronization](#multi-device-synchronization), "Merge
+  rule"); and [Availability](#availability) counts a rolled-over window as
+  no evidence of freshness. Chosen over the alternatives below.
+  - _The proxy drops such a reading_ (it knows its own limit marks): fixes
+    only the proxy that saw the limit, so a second proxy or a device
+    serving the same account still overwrites it; it throws the reading
+    away rather than ordering it; and it ties recording to selection state.
+  - _A limited row stands until its reset_, whatever comes later: hides an
+    early or banked reset, and a limit without a reset time would stand
+    for ever.

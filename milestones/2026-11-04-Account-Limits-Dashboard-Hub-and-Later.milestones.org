@@ -3956,6 +3956,178 @@
       description: Over PostgreSQL, a writer stamps a window row and holds its transaction open for 90 s while a device pulls and advances its cursor; after the commit the next pull serves the row. A hub restored from a backup taken before the device's last pull answers a new =hub_generation=, and the device pulls from zero. Control: a write that commits at once is served by the next pull.
       status: pending
 
+** AL57: A late answer to a request sent before a limit never hides the limit
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL1 AL2 AL15 AL16 AL18 AL44
+   :complexity: medium
+   :END:
+
+*** Goal
+    =issues/2026-12-24-a-late-answer-to-a-request-sent-before-a-limit-replaces-the-hubs-limited-row.org=:
+    on 2026-12-24 the hub served 4 of 15 exhausted accounts as available now,
+    because the answer to a request in flight when the limit was reached
+    (99 %, =warning=) arrived 34 ms to 8 s after the limited reading (100 %)
+    and outranked it on =observed_at_ms=. The proxy's =LimitBook= orders the
+    same pair by request start and was right. Accepted when, per
+    =specs/Account-Limits-Dashboard.md=:
+    - (a) every =proxy_header= reading carries =request_elapsed_ms= (§ Rank 1
+      "Headers"), stored in =account_limit_windows= and
+      =account_limit_observations= (§ Data model), carried by the batch
+      (=observations= and =refreshed=), the pull and the history (§ REST API);
+    - (b) the merge key orders a reading that is not live limited by its
+      evidence time, =observed_at_ms - request_elapsed_ms=, and a live
+      limited row by its =observed_at_ms= (§ Multi-device synchronization,
+      "Merge rule", "A late answer does not hide a limit (AL57)");
+    - (c) rows and readings without the member keep the order before AL57,
+      the migration re-merges nothing, and the four version pairings of
+      "Mixed versions" work;
+    - (d) § Availability: =stale= when no window is =fresh= (a rolled-over
+      window is no evidence of freshness), on every reader listed under
+      "Who reads =stale= (AL57)".
+
+*** Design choice
+    Three designs were compared (spec § Planned Changes, AL57):
+    - (a) *The reading carries its request's start* (chosen), as a
+      clock-free duration =request_elapsed_ms=, so skew correction and the
+      skew re-merge (=apply_acknowledged_skew=) leave it as it is. Ordering a
+      non-limited reading by its evidence time keeps the key a function of
+      one row, so the merge stays a strict total order whatever the arrival
+      order or batch, and every proof of the merge rule carries over with the
+      evidence time in place of the observation time. An early or banked
+      reset shows once a request sent after the limit is answered (its reset
+      is a full period ahead, past =E=). A limit withdrawn within the same
+      instance keeps the bounded cost documented before AL57: it shows at
+      once when the instance resets at or after =E=, otherwise at the reset.
+    - (b) *The proxy does not report such a reading.* Rejected: only the
+      proxy whose book holds the limit can drop it, so a second proxy or a
+      device serving the same account (or a reading already buffered) still
+      overwrites the limit; it discards the usage reading instead of ordering
+      it; it makes the recorder depend on the selection book.
+    - (c) *A limited row stands until its reset.* Rejected: it hides an early
+      or banked reset for up to a period, and a limit without a reset time
+      would stand for ever.
+    An alternative, a pairwise rule ("a reading that started before the
+    stored limited row's observation does not replace it"), was rejected
+    because it compares two rows: its result depends on which row is stored
+    first, which the AL1 property test forbids.
+
+*** Spec Changes
+    - =specs/Account-Limits-Dashboard.md=: the merge rule's evidence time and
+      components 2 and 3, "A late answer does not hide a limit (AL57)",
+      "Mixed versions"; § Availability (=stale= and "Who reads =stale=");
+      =request_elapsed_ms= in § =account_limit_windows=, § Rank 1 "Headers"
+      and the REST rows of the batch, the pull and the history; the
+      Implementation Status row; Planned Changes, AL57. Written before the
+      code (2026-12-24).
+
+*** Status
+    Planned (2026-12-24). The spec is written; nothing is implemented.
+
+*** Deliverables
+    - [X] Spec: the sections above (2026-12-24).
+    - [ ] =WindowValues::request_elapsed_ms= (=Option<i64>=) and =merge::evidence_at=; =instance= and =MergeKey= read it; the module documentation states the AL57 rule.
+    - [ ] Migration (SQLite and PostgreSQL): a nullable =request_elapsed_ms= on =account_limit_windows= and =account_limit_observations=; =VALUE_COLUMNS= and every row reader and writer of =crates/ah-local-db/src/account_limits.rs=.
+    - [ ] Contract: =request_elapsed_ms= on =AccountLimitObservationUpload=, =AccountLimitSyncWindow= and =AccountLimitHistoryRow=, optional and left out when absent; the hub ignores a value outside =0..=3 600 000= (=MAX_REQUEST_ELAPSED_MS=): it stores the reading without the member, keeps the rest of the batch and logs one warning per batch, never refusing it; the proxy leaves out a measurement above it; =public-repo/api/openapi.json= regenerated.
+    - [ ] The hub's ingest, the device's push (=observations= and =refreshed=) and pull (=values_of=) carry it.
+    - [ ] The proxy: =record_response= takes the request's send instant on both paths (=send_provider_request_recorded= in =proxy.rs=, the MITM handlers through =record_account_limit_headers= in =mitm.rs=) and sets =request_elapsed_ms= from one monotonic clock; every other source leaves it =None=.
+    - [ ] =ah_account_limits::availability=: =stale= when no window is =fresh=; =dense::availability_at= and the WebUI's =availabilityAt= for a passed hold.
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The issue file deleted in the fixing commit.
+
+*** Verification
+    Rust runs are =just test-rust-package-focused <crate> <filter>= (or =just test-rust-package= where helpers are needed); WebUI runs with the app's vitest. Invented accounts, devices and times only.
+
+    - test_name: test_al57_a_late_warning_does_not_replace_the_limited_row
+      file: crates/ah-account-limits/src/merge.rs
+      description: The two recorded sequences with synthetic times. A weekly =limited= 100 % row observed at =T= (reset in the next weekly bucket, so the instances tie), then a =warning= 99 % row of the same instance observed at =T + 34 ms= with =request_elapsed_ms= 2 000, and again at =T + 544 ms= with 3 000, and at =T + 8 s= with 30 000. In every permutation of each pair (=fold= and =latest=) the limited row is the latest.
+      status: pending
+      vacuity_guard: The same rows with =request_elapsed_ms= =None= make the =warning= row the latest (the defect reproduced), and the fixture asserts that both rows' =instance= are equal, so the result is decided by component 2.
+      negative_control: A =warning= row whose =request_elapsed_ms= is smaller than its gap to =T= (its request sent after =T=) replaces the limited row.
+      falsifying_mutation: =evidence_at= returns =observed_at_ms= for every row: red.
+    - test_name: test_al57_a_limited_row_keeps_its_observation_time
+      file: crates/ah-account-limits/src/merge.rs
+      description: A =limited= row with =request_elapsed_ms= 60 000 observed at =T=, and an =ok= row whose request was sent at =T - 10 s= and answered at =T + 1 s=: the limited row is the latest.
+      status: pending
+      vacuity_guard: Asserts =evidence_at= of the limited row equals its =observed_at_ms= and of the =ok= row equals =T - 10 s=.
+      falsifying_mutation: =evidence_at= subtracts the elapsed time from a live limited row too: red.
+    - test_name: test_al57_an_early_lift_shows_once_a_request_sent_after_the_limit_is_answered
+      file: crates/ah-account-limits/src/merge.rs
+      description: After a weekly limited row at =T=: a banked reset (an =ok= 0 % reading sent at =T + 1 min=, reset a week later) and a withdrawn limit (=ok= 40 %, same reset, at or after =E=, sent at =T + 1 min=) each become the latest; a withdrawn limit whose reset is before =E= stays hidden until the reset (the documented cost).
+      status: pending
+      vacuity_guard: Asserts the limited row is the latest before each lifting reading is folded in.
+      falsifying_mutation: a live limited row's instance raised to =ceiling + 1=: red.
+    - test_name: test_merge_key_is_order_independent (extended)
+      file: crates/ah-account-limits/src/merge.rs
+      description: =arb_window= generates =request_elapsed_ms= (=None= and 0 to two buckets); the existing properties (order independence, a newer live limited row never hidden, the exactly bounded cost, the idle bound) hold with the evidence time, and a new property holds: no row whose evidence time is before a live limited row's observation replaces it.
+      status: pending
+      vacuity_guard: The strategy's generated set is asserted to contain a row with =request_elapsed_ms= and a live limited row in at least some cases (=prop_assume= counts are not used to skip).
+      falsifying_mutation: =MergeKey= without its evidence-time component: red.
+    - test_name: e2e_al57_a_late_warning_in_a_later_batch_leaves_the_account_held
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Through the real server (=POST /api/v1/account-limits/observations:batch= with a proxy credential, then =GET /api/v1/account-limits= and the account's weekly history): batch 1 holds the limited reading, batch 2 the late =warning= with =request_elapsed_ms=; the listing serves the window =limited=, the account =availability.state= =at= with the reset; the history holds both rows, the second with its =request_elapsed_ms=. The same with the two batches in the opposite order.
+      status: pending
+      vacuity_guard: Asserts both history rows are stored and the latest row's =observation_id= is the limited one's.
+      negative_control: The same two batches with the member left out (a proxy before AL57) serve the =warning= row and =now=, as before AL57.
+      falsifying_mutation: the ingest drops =request_elapsed_ms= before storing: red.
+    - test_name: e2e_al57_mixed_versions_keep_working
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: An element without the member is accepted and stored =NULL=; an element with a negative one is stored with the member absent; a pull (=GET /api/v1/account-limits/sync/windows=) serves the member for a row that has one and leaves it out otherwise; the new upload's JSON deserializes into a pinned copy of the pre-AL57 element shape (an older hub) and the pre-AL57 element's JSON into the new type.
+      status: pending
+      vacuity_guard: Asserts the pinned pre-AL57 shape has no =request_elapsed_ms= field and that the stored row count grew by exactly one per accepted element.
+      falsifying_mutation: =#[serde(deny_unknown_fields)]= on the element, or the member made required: red.
+    - test_name: e2e_al57_a_wrong_sender_clock_neither_keeps_nor_clears_a_limit
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Through the real ingest. (1) A sender with a skewed wall clock (=sent_at_ms= and =observed_at_raw_ms= ten minutes ahead, the skew the hub corrects): a limited reading, then a late =warning= with =request_elapsed_ms= covering the gap; the account stays =at=. (2) The same sender a minute fast with an early lift (a reading sent after the limit, small elapsed, new reset): the account becomes =now=, so the skew neither keeps nor clears the limit. (3) One batch of three readings of different accounts, with =request_elapsed_ms= of =3 600 001=, =-1= and =3 600 000=: the batch is answered =200= and acknowledged through its last =local_seq=, all three readings are stored, the first two with the member absent (ordered by =observed_at_ms=, as before AL57) and the third with it; a late =warning= carrying the out-of-range value after a limited reading of the same window, observed after it, replaces it exactly as a pre-AL57 reading would. (4) A =limited= element with =request_elapsed_ms= =3 600 000= keeps its =observed_at_ms= as its evidence time (an =ok= reading observed one second after it replaces it).
+      status: pending
+      vacuity_guard: Asserts the hub applied a non-zero skew correction in (1) and (2) (the stored =observed_at_ms= differs from =observed_at_raw_ms=), and that the batch of (3) added exactly three history rows.
+      negative_control: The same skewed sender's readings without the member order as before AL57.
+      falsifying_mutation: the bound check removed (an elapsed of 3 600 001 stored and read): red; the out-of-range member refusing the batch (=400=, the malformed-element rule): red; the evidence time computed from =observed_at_raw_ms= instead of the corrected time: red.
+    - test_name: test_al57_request_elapsed_survives_the_store_and_the_skew_remerge
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: An observation with =request_elapsed_ms= is stored in history and the latest row with it; =apply_acknowledged_skew= moves its =observed_at_ms= and keeps the member, and the re-merge keeps the limited row latest; a pre-AL57 row (column =NULL=) reads =None=. SQLite, and PostgreSQL when the ephemeral PostgreSQL leg runs.
+      status: pending
+      vacuity_guard: Asserts the skew re-merge changed the row's =observed_at_ms=.
+      falsifying_mutation: =request_elapsed_ms= left out of =VALUE_COLUMNS=: red.
+    - test_name: test_al57_the_proxy_records_how_long_the_request_was_in_flight
+      file: crates/llm-api-proxy/tests/
+      description: The real proxy in base-URL mode and in MITM mode against a local upstream that holds its response headers for 300 ms: the recorded =proxy_header= observations carry =request_elapsed_ms= of at least 300 and below the test's own measured round trip.
+      status: pending
+      vacuity_guard: Asserts at least one observation was recorded on each path.
+      negative_control: An upstream that answers at once records a =request_elapsed_ms= below 300.
+      falsifying_mutation: the send instant taken after the response arrives: red.
+    - test_name: test_al57_a_rolled_over_window_is_no_evidence_of_freshness
+      file: crates/ah-account-limits/src/freshness.rs
+      description: A weekly =warning= 99 % observed four days ago beside a 5-hour window whose reset has passed: =availability= is =now=, =stale=, =reason= =stale=, and =sort_by_availability= puts it after a fresh account with a higher peak; all windows rolled over: stale; one fresh window: not stale.
+      status: pending
+      vacuity_guard: Asserts the 5-hour window classifies =rolled_over= and the weekly one =stale=.
+      falsifying_mutation: the rule back to "every window is =stale=": red.
+    - test_name: test_al57_a_passed_hold_is_stale_without_a_fresh_window
+      file: crates/ah-account-limits-hub/src/dense.rs
+      description: =dense::availability_at= for a served hold that has passed: =now= and stale when no other served window is =fresh=, not stale when one is; the dense order follows.
+      status: pending
+      falsifying_mutation: =stale: false= kept for a passed hold: red.
+    - test_name: availabilityAt reads a passed hold as stale without a fresh window (AL57)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: The same two cases on =availabilityAt= and =compareByAvailability=.
+      status: pending
+      falsifying_mutation: =stale: false= kept for a passed hold: red.
+
+*** Manual steps required
+    None for the build. After deployment (the manager's): read the
+    =--history weekly --json= of an account limited after the deploy whose
+    in-flight answers arrived late; the latest row stays =limited=. Rows the
+    defect wrote before the deploy carry no =request_elapsed_ms= and are not
+    corrected; they clear at their window's reset or at the account's next
+    limited reading.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/merge.rs= (=instance=, =merge_key=, =MergeKey=, the proptests); =crates/ah-account-limits/src/model.rs= (=WindowValues=); =crates/ah-account-limits/src/headers.rs= (=into_observation=); =crates/ah-account-limits/src/freshness.rs= (=availability=).
+    - =crates/ah-local-db/src/account_limits.rs= (=VALUE_COLUMNS=, =apply_acknowledged_skew=, =remerge_window_on=, =merge_latest_only_on=); =crates/ah-local-db/migrations/= and =migrations/postgres/=.
+    - =crates/ah-rest-api-contract/src/account_limits.rs= (=AccountLimitObservationUpload=, =AccountLimitSyncWindow=, =AccountLimitHistoryRow=); =crates/ah-rest-server/src/account_limits/sync.rs= (=values_of=), the ingest handler.
+    - =crates/llm-api-proxy/src/account_limits.rs= (=record_response=), =proxy.rs= (=send_provider_request_recorded=), =mitm.rs= (=record_account_limit_headers=); =crates/llm-api-proxy/src/remote/selection.rs= (=LimitBook=, =ObservationTime=: the proxy's own rule, unchanged).
+    - =crates/ah-account-limits-hub/src/dense.rs= (=availability_at=); =webui/shared/src/viewmodel/account-limits-vm.ts= (=availabilityAt=).
+
 * References
   - [[file:2026-10-21-Account-Limits-Dashboard.milestones.org][2026-10-21-Account-Limits-Dashboard.milestones.org]]: AL1-AL38, the original file this one was split from on 2026-11-04, with the plan's Introduction and the AL0 review responses.
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.

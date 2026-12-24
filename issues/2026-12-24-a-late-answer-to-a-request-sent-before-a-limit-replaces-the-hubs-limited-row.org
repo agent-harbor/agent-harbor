@@ -1,0 +1,89 @@
+#+TITLE: A late answer to a request sent before a limit replaces the hub's limited row, so an exhausted account is shown as available until its window resets
+* Issue
+  :PROPERTIES:
+  :status: open (the cause, a request in flight when the limit was reached, is inferred; see Evidence)
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 715daf468d (production hub, proxy 0.6.24)
+  :area: crates/ah-account-limits/src/merge.rs, crates/llm-api-proxy/src/account_limits.rs, crates/llm-api-proxy/src/proxy.rs, crates/llm-api-proxy/src/mitm.rs
+  :END:
+
+* Observed
+
+  On 2026-12-24, 15 accounts were limited in the remote proxy's own book
+  (=LimitBook=). The hub agreed for 11 and served 4 as available now: the
+  weekly window at 99 %, status =warning=, its latest row one to four days
+  old. A launch chose one of the 4 from the hub's view and got an exhausted
+  account.
+
+  The weekly history of two of the 4 (=ah account-limits <account> --history
+  weekly --since <t> --json=) holds, in this order:
+
+  #+begin_example
+  observed_at T      status limited  used_percent 100
+  observed_at T+34ms status warning  used_percent 99   <- the latest row
+  #+end_example
+
+  and, for the second account, the same pair 544 ms apart. The history of the
+  other two no longer holds that part (pruned). For one of them the 99 %
+  reading is 8 s after the proxy's switch away from the account.
+
+  Nothing corrects the row afterwards: an exhausted account is sent no more
+  requests, so no later reading arrives until the window resets.
+
+* Expected
+
+  =specs/Account-Limits-Dashboard.md= § Multi-device synchronization, "Merge
+  rule": "A newer limited reading is never hidden by an older one", and
+  § Availability: =state = at= while a window is held. The proxy's own book
+  orders a limit and a later reading by when each reading's request started
+  (=LimitBook::mark_window_limited_for_request=, =ObservationTime=), and so
+  kept these accounts out of selection. The hub orders the same two readings
+  by when their answers' headers arrived, so the answer to a request sent
+  before the limit, arriving after it, outranks the limit. The 99 % reading
+  is older evidence than the 100 % one, and the hub should not let it hide
+  the limit.
+
+  The spec does not say how a reading's request start counts; that is the
+  gap this record is filed against, and AL57 settles it.
+
+* Evidence
+
+  Measured by the manager on the production hub with =ah account-limits
+  --history weekly --json= and the proxy's selection snapshot (account names
+  and times are not reproduced here: agent-harbor is public).
+
+  Read from the code at 715daf468d:
+  - =ah_account_limits::merge::merge_key=: component 1 caps a row's instance
+    at the ceiling of its =observed_at_ms=, component 2 is =observed_at_ms=.
+    A =warning= reading whose =reset_at= is at or after the end of the
+    bucket in which the limited reading was observed ties it on the instance
+    and wins on component 2 by being observed later.
+  - =AccountLimitRecorder::record_response= stamps every observation with
+    =unix_now_ms()= when the answer's headers are read; neither it nor
+    =WindowValues= carries the request's start, so no reader can tell a late
+    answer from a new one.
+  - =LimitBook::mark_window_limited_for_request= ignores a reading whose
+    request started before the limit's =recorded_at=.
+
+  Inferred, not measured: that the 99 % answers belong to requests already
+  in flight when the limit was reached. The stored history keeps no request
+  start. The inference rests on the 34 ms and 544 ms gaps, on the 8 s gap
+  after the proxy's switch, and on the proxy's book (which orders by request
+  start) holding every one of the 4 limited.
+
+* Suggested direction
+
+  Carry the request's elapsed time with the reading and order a reading that
+  is not live limited by when its request was sent. The design choice and
+  the alternatives are in AL57.
+
+* Related
+
+  - =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org=,
+    AL57 (the fix).
+  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org=, AL1 (the
+    merge rule).
+  - =specs/Account-Limits-Dashboard.md= § Availability: an account whose only
+    standing reading is a days-old weekly share beside a rolled-over 5-hour
+    window is served as available now and not stale. That is the spec's rule
+    today, not a defect of the code; AL57 changes the rule.
