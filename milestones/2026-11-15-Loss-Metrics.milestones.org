@@ -1551,7 +1551,8 @@
     - [ ] D1. Rules A and B (LOSS-AREQ1, the outcome table): the limit check first, then a last
       reading with at most 5% unspent at any age, then the six-hour rule.
     - [ ] D2. One window stands at a time (LOSS-AREQ1, LD-15; issue 728): a return to the first
-      reset cancels the readings in between; an early end is counted after six hours.
+      reset cancels the readings in between; an early end is counted after six hours, and a
+      reset displaced sooner than that is no window.
     - [ ] D3. One outcome per window in a process (LOSS-AREQ7): =LossLedger= keeps the windows
       it counted, not the per-series maximum.
     - [ ] D4. Rule C: the unspent gauge is NaN once its reading's window has passed; weekly
@@ -1599,6 +1600,13 @@
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: LOSS-MUT-25 (a return ignored): red at the count.
       vacuity_guard: the history is asserted to hold 27 distinct resets, and the same history without the returning reading does report an early end.
+    - test_name: test_resets_that_never_stood_are_no_windows
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-30, a burst with no return. A standing window, then 26 other resets read minutes apart, the last one standing: one ended window, the first, at the last reset's first reading. A reset that stood seven hours before it was displaced is a window, and a displaced 5-hour reset is none. A reset read inside the first window and again inside the next is none, and the first window ends at the next one's first reading.
+      status: pending
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-30 (a reset displaced within six hours counts): red at the count.
+      vacuity_guard: the history holds 27 distinct resets, none read again after the next one, and the seven-hour variant counts two ends.
     - test_name: test_a_phantom_burst_moves_no_exported_counter
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
       description: LOSS-T-30, the exporter's half: the burst arrives in the hub between two refreshes; no weekly counter moves then, and after the reset the account's outcomes rise by one in total.
