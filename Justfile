@@ -794,13 +794,14 @@ clean:
 generate-completions shell:
     cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
 
-# Install the git hooks: prek's shims, wrapped so that a commit or push made
-# outside the dev shell enters it first (scripts/install-git-hooks.sh). The
-# dev shell also runs the installer on entry.
+# Install the git hooks: Agent Harbor's facet `<hooks>/<event>.d/50-agent-harbor`
+# beside the shared facet-dispatcher, for every event in the configuration's
+# `default_install_hook_types`; a commit or push made outside the dev shell
+# enters it first (scripts/install-git-hooks.sh, specs/Repository-Git-Hooks.md).
+# Entering the dev shell only reports. No core.hooksPath setting is changed: one
+# set outside the repository is reported, with its remedy.
 reinstall-pre-commit-hooks:
-    git config --unset-all --local core.hooksPath || true
-    git config --unset-all --global core.hooksPath || true
-    ./scripts/install-git-hooks.sh {{PRECOMMIT_CONFIG}} -f --hook-type pre-commit --hook-type pre-push
+    ./scripts/install-git-hooks.sh {{PRECOMMIT_CONFIG}} --install-hooks
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -5954,9 +5955,10 @@ test-migration-range-check:
 test-ah-lint-gate:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_ah_lint_gate
 
-# The installed git hooks enter the dev shell when run outside it
-# (scripts/install-git-hooks.sh): re-entry happens once, not inside the shell,
-# and a shell that cannot be entered is reported as such. Stub prek and stub
+# The git hook installer's facet composition (scripts/install-git-hooks.sh,
+# specs/Repository-Git-Hooks.md): the facet beside the vendored dispatcher,
+# the migrations, refusals and report, against a stub Reprobuild installer.
+# Fixture repositories with their own HOME and git config; stub prek and stub
 # nix-env.sh; one log per test under .result/test-logs/git-hook-install/.
 test-git-hook-install:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks

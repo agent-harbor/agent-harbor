@@ -14,6 +14,69 @@ from `scripts/test_utils.py`, whose audience is the interactive
 from __future__ import annotations
 
 import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+
+#: The names a hook-installer fixture's child processes inherit from the
+#: ambient environment (specs/Repository-Git-Hooks.md, "Fixtures"). Only PATH
+#: and the locale are taken from the caller; every other name the child gets
+#: is set by `fixture_env` itself or named by the test.
+FIXTURE_INHERITED_NAMES = ("PATH", "LANG", "LC_ALL")
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def fixture_env(
+    root: Path, *, extra: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """The environment of a hook-installer fixture, built positively.
+
+    The result is `env -i` plus an exact list of names: PATH and the locale
+    from the caller, then HOME, the XDG base directories, TMPDIR and the git
+    configuration belt (`GIT_CONFIG_GLOBAL` naming a file under `root`,
+    `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`), all inside `root`, then
+    the names the test passes in `extra`. Nothing else reaches the child: not
+    `FACET_DISPATCHER` (the dispatcher's recursion guard, which a test run from
+    inside a hook would otherwise inherit and trip), not `TMUX` or
+    `TMUX_PANE`, not git's `GIT_DIR`/`GIT_INDEX_FILE` pointers to the host
+    repository (see `scrubbed_git_env`), and not `PRE_COMMIT_*`. A test run
+    from inside a hook therefore behaves as one run from a terminal.
+
+    `extra` names are checked to be shell identifiers, so a typo cannot smuggle
+    in a name no shell could read back. `root` must exist; the directories
+    under it are created.
+    """
+
+    home = root / "home"
+    names = {
+        "HOME": home,
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_CACHE_HOME": home / ".cache",
+        "XDG_DATA_HOME": home / ".local" / "share",
+        "XDG_STATE_HOME": home / ".local" / "state",
+        "TMPDIR": root / "tmp",
+    }
+    for directory in names.values():
+        directory.mkdir(parents=True, exist_ok=True)
+    global_config = root / "gitconfig"
+    if not global_config.exists():
+        global_config.write_text(
+            "[user]\n\tname = Hook Fixture\n\temail = hook-fixture@example.invalid\n"
+            "[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n"
+            "[init]\n\tdefaultBranch = main\n[credential]\n\thelper =\n",
+            encoding="utf-8",
+        )
+    env = {key: os.environ[key] for key in FIXTURE_INHERITED_NAMES if key in os.environ}
+    env.update({key: str(value) for key, value in names.items()})
+    env["GIT_CONFIG_GLOBAL"] = str(global_config)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    for key, value in (extra or {}).items():
+        if not _ENV_NAME.fullmatch(key):
+            raise ValueError(f"not an environment variable name: {key!r}")
+        env[key] = value
+    return env
 
 
 def scrubbed_git_env() -> dict[str, str]:

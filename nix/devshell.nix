@@ -129,58 +129,35 @@
         export AH_INSTALLED_CODEX_VERSIONS="${mkAgentVersionsPathList codex-versions agentVersions.codex}"
       '';
 
-      # Shell function the dev-shell hooks call to install prek's git hook.
+      # Shell function the dev-shell hooks call to REPORT on the git hooks.
       #
-      # When Reprobuild owns this checkout's git hooks (`repro hooks ensure
-      # --vcs`), its dispatcher is `pre-commit` and prek runs through it as the
-      # preserved user hook `pre-commit.repro-local`. Running `prek install`
-      # again would shadow the dispatcher — prek moves it aside to
-      # `pre-commit.legacy` and runs it in migration mode — so every shell
-      # entry would silently undo the managed hook set, and prek would run
-      # twice per commit (once directly, once through the moved dispatcher).
-      # With the dispatcher present AND prek chained behind it, only prepare
-      # the hook environments.
+      # Entering the shell writes no hook (specs/Repository-Git-Hooks.md,
+      # "Entering the dev shell"): it runs `scripts/install-git-hooks.sh
+      # --report`, which names, for every installed event (pre-commit AND
+      # pre-push, and those of the `platform` submodule), what an install
+      # would write, migrate, refuse or leave to another owner's installer, and
+      # writes nothing. Installing is the explicit `just
+      # reinstall-pre-commit-hooks` (or the script itself), so a fresh clone
+      # runs no hooks until that has run once.
       #
-      # "AND prek chained behind it" is load-bearing: `repro hooks ensure`
-      # builds the `.repro-local` half by PRESERVING a hook it finds, so in a
-      # repository where it ran first there is a dispatcher with nothing
-      # chained, and that dispatcher runs no configured hook at all. The
-      # `platform` submodule was in exactly that state. The installer tells the
-      # two apart (`ah_hooks_manager_is_chained`); this function must not, since
-      # the bare branch below cannot.
+      # The installer is found by walking UP from the work tree, as the shell
+      # finds its own root: entered inside the `platform` submodule, the work
+      # tree root is the submodule's and the installer lives in the parent
+      # checkout. A hook that re-entered the shell sets
+      # AH_GIT_HOOK_IN_DEV_SHELL; no report runs from inside a running hook.
       #
-      # Otherwise `scripts/install-git-hooks.sh` installs prek's shims wrapped
-      # so that a hook run outside the dev shell (a terminal without direnv,
-      # an IDE) re-enters it: every hook is `language: system` and needs this
-      # shell's PATH. The script handles the dispatcher case itself, and it
-      # also installs the hooks of every declared submodule that carries its own
-      # `.pre-commit-config.yaml` — `platform` — so entering this shell from the
-      # repository root covers both. The bare `prek` branches below are only for
-      # checkouts that predate the script.
-      #
-      # A hook that re-entered the shell sets AH_GIT_HOOK_IN_DEV_SHELL. Hooks
-      # are not reinstalled from inside a running hook: git is mid-commit or
-      # mid-push, and the wrapper being run is one of the files written.
-      #
-      # The installer also keeps a Reprobuild dispatcher that ANOTHER hook
-      # manager displaced (python `pre-commit install` moves it to
-      # `pre-commit.legacy`, where prek's install would overwrite it); see
-      # "Keeping Reprobuild's dispatchers" in the script. Its stderr is left
-      # visible so that a restore, or a hook it refused to touch, is reported.
+      # A developer's shell opens whatever the report says. In CI
+      # (GITHUB_ACTIONS: the shell exports CI=1 for everyone) a refusal or a
+      # named failure is passed on, and the call sites end the shell entry
+      # with it; a CI job that needs hooks installs them explicitly.
       prekHookInstaller = ''
         ah_install_prek_hooks() {
-          local hook top dir installer
+          local top dir installer
           [ -z "''${AH_GIT_HOOK_IN_DEV_SHELL:-}" ] || return 0
           # A shell without prek (`editor-plugins`, entered by CI) has no hooks
-          # to install, so the CI failure below must not fire for it.
+          # to report on, so the CI failure below must not fire for it.
           command -v prek >/dev/null 2>&1 || return 0
           top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-          # Walk upward from the work tree for the installer, the same way the
-          # shell walks upward for its own root: entered inside the `platform`
-          # submodule, the work tree root is the submodule's and the installer
-          # lives in the parent checkout. Run from here it installs THIS work
-          # tree's hooks, because prek reads the configuration from the working
-          # directory.
           installer=
           dir="$top"
           while [ -n "$dir" ] && [ "$dir" != / ]; do
@@ -190,25 +167,13 @@
             fi
             dir="$(dirname "$dir")"
           done
-          if [ -n "$installer" ]; then
-            # A developer's shell opens whatever the install did; the installer
-            # has said what failed on stderr. In CI (GITHUB_ACTIONS: the shell
-            # exports CI=1 for everyone) the failure is passed on, and the call
-            # sites below end the shell entry with it, so that no job runs
-            # without the hooks it is meant to have.
-            if [ -n "''${GITHUB_ACTIONS:-}" ]; then
-              "$installer" --install-hooks >/dev/null || return
-            else
-              "$installer" --install-hooks >/dev/null || true
-            fi
-            return 0
-          fi
-          hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
-          if [ -n "$hook" ] && grep -q 'reprobuild hook dispatcher' "$hook" 2>/dev/null; then
-            prek prepare-hooks >/dev/null 2>&1 || true
+          [ -n "$installer" ] || return 0
+          if [ -n "''${GITHUB_ACTIONS:-}" ]; then
+            "$installer" --report >/dev/null || return
           else
-            prek install --install-hooks 2>/dev/null || true
+            "$installer" --report >/dev/null || true
           fi
+          return 0
         }
       '';
 
@@ -366,8 +331,9 @@
           # Prek: Rust-based pre-commit alternative for fast hook execution
           # https://github.com/j178/prek
           pkgs.prek
-          # flock(1), which scripts/install-git-hooks.sh prefers for its install
-          # lock; macOS has none of its own.
+          # flock(1): scripts/install-git-hooks.sh checks that nothing holds
+          # the lock file its earlier versions left before removing it; macOS
+          # has none of its own.
           flockOnly
 
           # Filesystem testing
@@ -1084,9 +1050,8 @@
         # remains exclusive to ordinary shell entry. Matching BASHPID prevents
         # a caller's inherited marker from suppressing interactive setup.
         if [[ "''${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" != "$BASHPID" ]]; then
-          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
-          # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
-          # This uses `language: system` hooks that rely on tools being in PATH.
+          # Report on the git hooks (prek's checks, as Agent Harbor's facet);
+          # writes nothing. `just reinstall-pre-commit-hooks` installs them.
           ah_install_prek_hooks || exit "$?"
         fi
 
@@ -1378,7 +1343,7 @@
 
         shellHook = ''
           ${prekHookInstaller}
-          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
+          # Report on the git hooks; writes nothing.
           ah_install_prek_hooks || exit "$?"
           echo "Agent harbor hooks shell loaded."
         '';

@@ -9,11 +9,13 @@
 #   - Linux/macOS: Tools provided by the Nix devshell
 #   - Windows: Tools provided by the Reprobuild dev environment
 #
-# Installation (the dev shell does this on entry):
+# Installation:
 #   just reinstall-pre-commit-hooks
-# which runs scripts/install-git-hooks.sh: `prek install`, then each hook is
-# wrapped so that, run outside the dev shell, it re-enters it first. A bare
-# `prek install` works too, but its hooks then need the dev shell's PATH.
+# which runs scripts/install-git-hooks.sh: Agent Harbor's facet
+# `.git/hooks/<event>.d/50-agent-harbor` beside the shared facet-dispatcher,
+# entering the dev shell first when run outside it (specs/Repository-Git-Hooks.md).
+# Entering the dev shell only reports on the hooks. A bare `prek install` takes
+# the hook slot instead; the installer then reports that the checks run twice.
 #
 # Usage:
 #   prek run              # Run on staged files
@@ -452,14 +454,16 @@ repos:
         pass_filenames: false
 
       - id: verify-git-hook-install
-        name: verify the installed hooks enter the dev shell
-        # scripts/install-git-hooks.sh wraps prek's shims so a commit or push
-        # made outside the dev shell runs its `language: system` hooks inside
-        # it. The installer is wired into the dev shell (nix/devshell.nix) and
-        # `just reinstall-pre-commit-hooks` (Justfile), so both are in scope.
+        name: verify the hook installer's facet composition
+        # scripts/install-git-hooks.sh writes Agent Harbor's facet beside the
+        # vendored facet-dispatcher (specs/Repository-Git-Hooks.md); the facet
+        # enters the dev shell through scripts/nix-env.sh. The dev shell reports
+        # through it (nix/devshell.nix) and `just reinstall-pre-commit-hooks`
+        # (Justfile) installs, so every one of them, the vendored texts and the
+        # earlier wrapper's pinned renderings are in scope.
         entry: python3 -m unittest scripts.test_install_git_hooks
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/nix-env\.sh|scripts/test_install_git_hooks\.py|scripts/hooks/facet-(?:dispatcher|bridge|superseded)-v1\.sh|scripts/fixtures/git-hook-facets/.*)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
@@ -1282,8 +1286,9 @@ repos:
         entry: shfmt -w
         language: system
         files: \.(sh|bash)$
-        # Rendered golden output is compared byte for byte (CENV-M3).
-        exclude: (^third_party/|^crates/ah-cloud-sessions/tests/golden/)
+        # Rendered golden output is compared byte for byte (CENV-M3), and the
+        # vendored facet texts are checked against their listed sha256.
+        exclude: (^third_party/|^crates/ah-cloud-sessions/tests/golden/|^scripts/hooks/facet-(?:dispatcher|bridge|superseded)-v1\.sh$)
         types: [shell]
 
       # ========================================================================
@@ -1339,7 +1344,9 @@ repos:
         # l10n/*-vectors.toml are generated test data shared byte for byte with
         # IsoNim (l10n/tools/l10n_vectors.py writes them; its --check compares),
         # so they carry no header of their own.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$|^crates/ah-cloud-sessions/tests/golden/)
+        # The vendored facet texts (scripts/hooks/facet-*-v1.sh) are another
+        # project's, checked byte for byte against their listed sha256.
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$|^crates/ah-cloud-sessions/tests/golden/|^scripts/hooks/facet-(?:dispatcher|bridge|superseded)-v1\.sh$)
         types: [file]
 
       - id: spdx-addlicense-apache
