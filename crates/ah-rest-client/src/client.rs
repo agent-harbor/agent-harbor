@@ -2187,6 +2187,31 @@ impl RestClient {
         self.get("/api/v1/inbox").await
     }
 
+    /// The inbox narrowed by a search (`GET /api/v1/inbox?q=…&tag=…&session=…`,
+    /// `specs/Inbox-Prioritization.md` § Searching the inbox): only the items
+    /// matching the query `q` and the terms `tag:<tag>` and
+    /// `session:<session>`, each with its place in the whole inbox. With none
+    /// of them non-blank it reads the whole inbox, as [`Self::get_inbox`].
+    pub async fn get_inbox_matching(
+        &self,
+        q: Option<&str>,
+        tag: Option<&str>,
+        session: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::InboxResponse> {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        let mut any = false;
+        for (key, value) in [("q", q), ("tag", tag), ("session", session)] {
+            if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+                query.append_pair(key, value);
+                any = true;
+            }
+        }
+        if !any {
+            return self.get_inbox().await;
+        }
+        self.get(&format!("/api/v1/inbox?{}", query.finish())).await
+    }
+
     /// The Department SaaS Connector catalog
     /// (`GET /api/v1/extensions?category=saas-connector`): every installed and
     /// built-in `saas-connector` Extension with its connector policy summary.
@@ -2727,6 +2752,31 @@ impl RestClient {
             segment(request_id)
         );
         self.post(&url, request).await
+    }
+
+    /// Change the tags of the feedback request `request_id` that session
+    /// `session_id` raised (`PATCH /api/v1/sessions/{id}/feedback/{request}/tags`,
+    /// `specs/Agent-Feedback.md` § Tags), and return the tags it carries after
+    /// the change. A daemon forwards a fleet session's change with it.
+    pub async fn set_session_feedback_tags(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        change: &ah_rest_api_contract::FeedbackTagsChange,
+    ) -> RestClientResult<ah_rest_api_contract::FeedbackTagsResponse> {
+        // Each id one path segment, escaped as `respond_to_session_question`
+        // escapes them.
+        let segment = |id: &str| {
+            url::form_urlencoded::byte_serialize(id.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        };
+        let url = format!(
+            "/api/v1/sessions/{}/feedback/{}/tags",
+            segment(session_id),
+            segment(request_id)
+        );
+        self.patch(&url, change).await
     }
 
     /// List the live participant roster for a session

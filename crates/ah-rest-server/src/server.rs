@@ -656,7 +656,7 @@ impl Server {
             );
         }
 
-        // FM-AREQ43: a branch a live session works on is an active branch;
+        // FM-REQ43: a branch a live session works on is an active branch;
         // the ledger reads the live sessions' branches at each recomputation.
         {
             let db = state.db.clone();
@@ -672,12 +672,12 @@ impl Server {
                 })
             }));
         }
-        // FM-AREQ40: the AREQ ledger converges without events, recomputed
+        // FM-REQ40: the AREQ ledger converges without events, recomputed
         // every `areq-ledger.refresh-interval`.
         let refresher = state.config.areq_ledger.start_refresher();
         dependency_tasks.push(task_names::AREQ_LEDGER_REFRESHER, refresher.abort_handle());
 
-        // FM-AREQ48: with `manager.conversation-summarize-on-expiry` on, a
+        // FM-REQ48: with `manager.conversation-summarize-on-expiry` on, a
         // settled conversation is summarized before it is hidden.
         if let Some(sweeper) = crate::manager_conversation_summary::start_summary_sweeper(&state) {
             dependency_tasks.push(
@@ -2077,6 +2077,12 @@ impl Server {
                 "/tasks/:id/feedback/:fid",
                 delete(handlers::feedback::withdraw_feedback),
             )
+            // PATCH /tasks/{id}/feedback/{fid}/tags - change the request's
+            // tags at any time (specs/Agent-Feedback.md § Tags, AFB-REQ8)
+            .route(
+                "/tasks/:id/feedback/:fid/tags",
+                patch(handlers::feedback::patch_feedback_tags),
+            )
             // PUT /tasks/{id}/feedback/{fid}/exploration - record the
             // speculative exploration of the request's candidate answers
             .route(
@@ -2576,7 +2582,7 @@ impl Server {
             )
             // The AREQ ledger and the operator's decisions on proposals
             // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
-            // FM-AREQ39..44).
+            // FM-REQ39..44).
             .route("/areqs", get(handlers::areqs::list_areqs))
             .route(
                 "/areqs/:key",
@@ -2593,7 +2599,7 @@ impl Server {
             )
             .route("/initiatives", get(handlers::areqs::list_active_branches))
             // Manager conversations (specs/REST-Service/API.md § Manager
-            // Conversations; Manager-Agent.md FM-AREQ45..48).
+            // Conversations; Manager-Agent.md FM-REQ45..48).
             .route(
                 "/manager/conversations",
                 get(handlers::manager_conversations::list_conversations)
@@ -2933,6 +2939,12 @@ impl Server {
             .route(
                 "/sessions/:id/feedback/:request/respond",
                 post(crate::manager_consent::guarded::respond_to_session_question),
+            )
+            // AFB-REQ8: change the tags of a feedback request the session
+            // raised, by the inbox item's session and requestId.
+            .route(
+                "/sessions/:id/feedback/:request/tags",
+                patch(handlers::feedback::patch_session_feedback_tags),
             )
             // Logs and events
             .route(

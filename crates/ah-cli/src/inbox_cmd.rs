@@ -5,7 +5,7 @@
 //! terminals and managers. Every command reads the order the server's
 //! next-item selector computes (`GET /api/v1/inbox`); none computes its own.
 //!
-//! Implemented: `ah inbox list`, `answer` and `approve` (FM-AREQ54; the latter
+//! Implemented: `ah inbox list`, `answer` and `approve` (FM-REQ54; the latter
 //! two are thin clients of the session question-answer and permission routes,
 //! see [`plan_answer`] and [`plan_approve`]). `watch`, `next` and `prev` need the inbox
 //! stream and the server cursors (Fleet-and-Campaign-Manager FM9,
@@ -863,6 +863,7 @@ mod tests {
             blocking_live: false,
             question_payload: None,
             rotation: None,
+            tags: Vec::new(),
         };
         let consenting = item(
             "a",

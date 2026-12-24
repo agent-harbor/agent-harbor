@@ -122,6 +122,31 @@ impl Frames {
         .await
         .expect("a frame in time")
     }
+
+    /// The next frame with an `event` within `limit`, or `None` when none
+    /// arrives in time (for the negative controls: a change that changed
+    /// nothing must not wake the stream).
+    async fn try_next(&mut self, limit: Duration) -> Option<Frame> {
+        let until = tokio::time::Instant::now() + limit;
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let block = self.buffer[..end].to_string();
+                if block.lines().any(|line| line.starts_with("event:")) {
+                    return Some(self.next(Duration::from_secs(1)).await);
+                }
+                self.buffer.drain(..end + 2);
+                continue;
+            }
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, self.response.chunk()).await {
+                Ok(chunk) => {
+                    let chunk = chunk.expect("bytes").expect("the stream stays open");
+                    self.buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 fn question(text: &str) -> SessionEvent {
@@ -476,4 +501,125 @@ async fn claim_frame(frames: &mut Frames, log: &mut TestLog, item: &str, what: &
             return;
         }
     }
+}
+
+/// A feedback request's tags changed through `PATCH …/tags` (AFB-REQ8) wake
+/// the inbox stream at once: a `changed` frame for `rank` (an item's content
+/// changed), naming no entry or exit, well within the stream's 30 s re-read
+/// without a signal, on both the task route and the session route. A change
+/// that changes nothing sends no frame.
+///
+/// Fails if the tags route does not signal the inbox feed, if the feed does
+/// not compare tags, or if a no-op change wakes readers (the negative
+/// control).
+///
+/// @spec specs/Agent-Feedback.md#tags
+/// @spec specs/REST-Service/API.md#inbox-stream
+#[tokio::test]
+async fn a_tag_change_wakes_the_inbox_stream_with_a_rank_frame() {
+    let mut log = TestLog::new("a_tag_change_wakes_the_inbox_stream");
+    let harness = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("{}/api/v1{path}", harness.rest_url);
+    let rest = ah_rest_client::RestClient::from_url(
+        &harness.rest_url,
+        ah_rest_client::AuthConfig::default(),
+    )
+    .expect("client");
+    let task = rest
+        .create_task(&RestHarness::sample_task_request())
+        .await
+        .expect("create a task");
+    let session = task.session_ids.first().cloned().expect("a session");
+
+    let mut frames = Frames::new(client.get(url("/inbox/events")).send().await.expect("stream"));
+    assert_eq!(frames.next(Duration::from_secs(10)).await.event, "resync");
+
+    let created: Value = client
+        .post(url(&format!("/tasks/{}/feedback", task.task_id)))
+        .json(&serde_json::json!({
+            "type": "question",
+            "question": "Which BIOS profile?",
+            "sessionId": session,
+            "tags": ["bios"],
+        }))
+        .send()
+        .await
+        .expect("raise")
+        .json()
+        .await
+        .expect("the request");
+    let request = created["id"].as_str().expect("request id").to_string();
+    log.line(format!(
+        "task {} session {session} request {request}",
+        task.task_id
+    ));
+    // Its item enters the inbox.
+    loop {
+        let frame = frames.next(Duration::from_secs(40)).await;
+        log.line(format!("entry: {} {}", frame.event, frame.data));
+        if frame.data["entered"].as_array().is_some_and(|items| !items.is_empty()) {
+            break;
+        }
+    }
+
+    for (what, path) in [
+        (
+            "task route",
+            format!("/tasks/{}/feedback/{request}/tags", task.task_id),
+        ),
+        (
+            "session route",
+            format!("/sessions/{session}/feedback/{request}/tags"),
+        ),
+    ] {
+        let tag = format!("retag-{}", what.replace(' ', "-"));
+        let status = client
+            .patch(url(&path))
+            .json(&serde_json::json!({ "add": [tag] }))
+            .send()
+            .await
+            .expect("retag")
+            .status();
+        assert_eq!(status, 200, "{what}");
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let frame = frames.next(left).await;
+            log.line(format!("{what}: {} {}", frame.event, frame.data));
+            if frame.event != "changed" {
+                continue;
+            }
+            let reasons = frame.data["reasons"].as_array().cloned().unwrap_or_default();
+            if reasons.iter().any(|reason| reason == "rank") {
+                let empty = |key: &str| frame.data[key].as_array().is_none_or(Vec::is_empty);
+                assert!(
+                    empty("entered") && empty("left"),
+                    "{what}: a retag moves nothing in or out: {}",
+                    frame.data
+                );
+                break;
+            }
+        }
+    }
+
+    // Negative control: removing a tag the request does not carry changes
+    // nothing, and wakes no reader.
+    let status = client
+        .patch(url(&format!(
+            "/tasks/{}/feedback/{request}/tags",
+            task.task_id
+        )))
+        .json(&serde_json::json!({ "remove": ["absent"] }))
+        .send()
+        .await
+        .expect("no-op")
+        .status();
+    assert_eq!(status, 200);
+    let quiet = frames.try_next(Duration::from_secs(3)).await;
+    log.line(format!("after the no-op: {quiet:?}"));
+    assert!(
+        quiet.as_ref().is_none_or(|frame| frame.event != "changed"),
+        "a change that changed nothing sends no frame: {quiet:?}"
+    );
 }

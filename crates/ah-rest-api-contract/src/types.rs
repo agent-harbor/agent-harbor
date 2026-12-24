@@ -3870,7 +3870,7 @@ pub enum InboxItemKind {
     /// gate's own decision route.
     SecurityApproval,
     /// An AREQ the Manager proposed waits on a person's approval
-    /// (`specs/Manager-Agent.md` FM-AREQ40). Its details are
+    /// (`specs/Manager-Agent.md` FM-REQ40). Its details are
     /// [`InboxItem::areq`]; it is decided through `/api/v1/areqs/{key}/…`.
     AreqApproval,
     /// A command the agent started waits on a terminal prompt and was
@@ -4012,7 +4012,7 @@ pub struct InboxInteractiveCommand {
     pub pty: String,
 }
 
-/// What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,
+/// What the Manager did with an item (`specs/Manager-Agent.md` FM-REQ55,
 /// `specs/REST-Service/API.md` § Inbox).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -4025,7 +4025,7 @@ pub enum ManagerDispositionKind {
 }
 
 /// The Manager's disposition of an item: what it did, when, in which fork,
-/// why, and on what grounds (FM-AREQ55).
+/// why, and on what grounds (FM-REQ55).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -4318,7 +4318,7 @@ pub struct InboxItem {
     /// of the turn, bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
-    /// What the Manager did with the item, when it acted on it (FM-AREQ55).
+    /// What the Manager did with the item, when it acted on it (FM-REQ55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_disposition: Option<InboxManagerDisposition>,
     /// Whether the item is a question a running agent is blocked on now: a
@@ -4336,6 +4336,14 @@ pub struct InboxItem {
     /// Absent when the server recorded no question event for the wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_payload: Option<InboxQuestionPayload>,
+    /// The tags of the feedback request behind the item
+    /// (`specs/Agent-Feedback.md` § Tags, AFB-REQ8): on an
+    /// [`InboxItemKind::AsyncFeedback`] item, and on a
+    /// [`InboxItemKind::BlockedQuestion`] whose `requestId` names a feedback
+    /// request. Omitted when empty. The inbox search reads them
+    /// ([`crate::InboxSearch`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// An inbox item's `questionPayload`: the question its agent is blocked on,
@@ -14394,7 +14402,7 @@ pub struct CreateSessionRequest {
     /// The Manager's consent for this session: which waiting items it may
     /// answer and when it evaluates them. The same block as
     /// [`CreateTaskRequest::manager`], stored with the session and enforced
-    /// the same way (`specs/Manager-Agent.md` FM-AREQ8). An interactive
+    /// the same way (`specs/Manager-Agent.md` FM-REQ8). An interactive
     /// session that carries it lets the Manager answer its questions and
     /// permission requests mid-session. Omitted, the Manager drafts only.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -14598,12 +14606,18 @@ pub struct CreateFeedbackRequest {
     pub origin: Option<crate::channels::ChannelOrigin>,
 
     /// The waiting item a Manager's reframed question stands in for
-    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Sent by
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-REQ55). Sent by
     /// the caller; the server checks only that the named inbox item is an
     /// item of the caller's organization, and refuses one that is not with
     /// `400`. Reads carry it as stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reframes: Option<FeedbackReframes>,
+    /// Free-form tags (`specs/Agent-Feedback.md` § Tags, AFB-REQ8), as the
+    /// caller gives them; the server normalizes them
+    /// ([`crate::normalize_feedback_tags`]) and refuses a list the rules
+    /// refuse with `400`. Absent means none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// The original waiting item a reframed question stands in for
@@ -14681,6 +14695,7 @@ impl CreateFeedbackRequest {
     /// with field-level validators alone — everything [`Self::validate_contract`]
     /// checks except the asking session.
     pub fn validate_body(&self) -> Result<(), String> {
+        crate::normalize_feedback_tags(&self.tags)?;
         if let Some(questions) = &self.questions {
             // Related options (specs/Agent-Feedback.md § "Related options"):
             // the questions replace `options`, and a request in which some
@@ -15853,6 +15868,11 @@ pub struct FeedbackResponse {
     /// ([`CreateFeedbackRequest::reframes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reframes: Option<FeedbackReframes>,
+    /// The request's tags (`specs/Agent-Feedback.md` § Tags, AFB-REQ8),
+    /// always serialized (`[]` when it has none); `[]` from a server that
+    /// predates them.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Response body for listing feedback requests.
@@ -16131,6 +16151,16 @@ pub struct FeedbackFilterQuery {
         skip_serializing_if = "Option::is_none"
     )]
     pub session_id: Option<String>,
+
+    /// Only the requests carrying this tag, compared ignoring case
+    /// (`specs/Agent-Feedback.md` § Tags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+
+    /// Only the requests matching the inbox search over their tags and their
+    /// session id (`specs/Inbox-Prioritization.md` § Searching the inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
 
     /// Maximum number of results to return (pagination)
     #[serde(skip_serializing_if = "Option::is_none")]
