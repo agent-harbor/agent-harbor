@@ -1,0 +1,66 @@
+#+TITLE: A native session root over 100,000 entries refuses the launch instead of recording without it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: ah 0.6.17-dev (pin 8e0aac4486) on gpu-server-001 (Linux), agy 1.5.5; code at agent-harbor @ 37cb0a2e6d
+  :area: crates/ah-agents/src/session_watchers/recorder_ingest.rs (NATIVE_SESSION_SCAN_ENTRY_LIMIT, collect_native_session_files), crates/ah-tui/src/record_native_sessions.rs:62, crates/ah-cli/src/server/in_vm_local_services.rs
+  :kind: defect
+  :severity: medium
+  :source: resuming an operator session, 2026-12-02
+  :END:
+
+* Observed
+
+  Resuming an =agy= conversation through =ah= failed before =agy= started:
+
+  #+begin_example
+  Error: prepare isolated native session-file watcher
+  Caused by:
+      native session root ~/.gemini/antigravity-cli/brain exceeds the maximum scan size of 100000 entries
+  ai: --ah-lite: Agent Harbor launch failed: 'agy … --conversation 0c98f454-…' exited with status 1
+  #+end_example
+
+  =brain/= held 232,962 entries, 216,992 of them in the resumed conversation's own
+  directory. Of those, 215,287 (15 GB) were in =brain/<id>/scratch/=: Git checkouts
+  and build trees the agent had created as its own working space. The files =ah=
+  records (=.system_generated/logs/transcript.jsonl= and the rest of
+  =.system_generated/=, 1,703 entries) are a small part of that.
+
+  =collect_native_session_files= counts every entry under the root and returns an
+  error at 100,001 (=recorder_ingest.rs:1749=). =record_native_sessions.rs:62= turns
+  that error into a launch failure. An agent's own scratch space therefore decides
+  whether the agent can be launched at all. The limit is a =const= with no override.
+
+  Workaround used: =scratch/= was moved out of =brain/= and replaced by a symlink.
+  =collect_native_session_files= skips symlinks, and =agy= follows the link. The
+  launch then succeeded and the conversation resumed.
+
+* Expected
+
+  The bound's purpose, in the constant's own comment: native homes are
+  agent-controlled input, so a scan "must not be able to exhaust the recorder before
+  its child starts". That protects the recorder; it does not justify refusing the
+  launch. Not specified. Proposed:
+
+  - Scan only the paths the agent's session format defines (AntiGravity.md §104:
+    =brain/<id>/.system_generated/logs/transcript.jsonl=; Federated-Session-Search.md
+    §327 scans =<root>/brain/*/.system_generated/logs/transcript.jsonl=) instead of
+    walking everything under the root, so =scratch/= and other agent working trees are
+    never counted.
+  - When a bound is still hit, record without native-session ingestion for that root
+    (a warning naming the root, the count and the effect) and start the agent.
+
+* Evidence
+
+  - gpu-server-001, 2026-12-02: =find ~/.gemini/antigravity-cli/brain | wc -l= →
+    232962; per-conversation counts and =du= above.
+  - After the move: =find … | wc -l= → 17676; the same launch command resumed the
+    conversation with its history.
+
+* Related
+
+  - =f28fd3d5b7= perf(recorder): read the changed paths, not the roots, on a woken
+    pass. Only woken passes; the initial scan still walks the roots.
+  - Archive search: =git log -i -S'scan size' -- issues/= finds nothing.

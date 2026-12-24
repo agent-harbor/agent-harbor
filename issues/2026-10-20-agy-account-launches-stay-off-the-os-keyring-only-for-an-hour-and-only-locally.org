@@ -89,3 +89,54 @@
   - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org HL6 (=agy=
     credential projection).
   - Archive search: =git log -i -S'keyring-unavailable' -- issues/= finds nothing.
+
+* Update 2026-12-02: =agy= 1.5.x ignores the markers altogether
+
+  Gap 4 is now answered, and worse than gap 1: =agy= 1.5.x reads the macOS Keychain
+  even while both markers are fresh. Its changelog says so ("when your login Keychain
+  is unlocked, =agy= now reuses it and falls back to file-based token storage when
+  locked"). This breaks the remote-LLM-proxy launches as well as the account launches.
+  The held-login home of
+  [[file:../specs/Remote-LLM-Proxy-Google-Logins.md][Remote-LLM-Proxy-Google-Logins.md]]
+  §"The OS keyring" relies on the same markers
+  (=crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs:39=).
+
+  *Observed* on m4 (macOS, =/opt/homebrew/bin/agy= 1.5.21 that had updated itself;
+  =ah= 0.6.17-dev, pin =8e0aac4486=). Launched with
+  =ai --ah-lite agy --log-file … -p …= from dotfiles =bin/ai=, which runs
+  =ah agy --no-sandbox --working-copy in-place … -- --app_data_dir=antigravity=. The
+  session home was correct: the placeholder sat in
+  =.gemini/antigravity/antigravity-oauth-token= and
+  =cache/antigravity-keyring-unavailable= was seconds old. =agy='s log:
+
+  #+begin_example
+  keyringAuth: loaded token, expiry=2026-11-02 10:11:48 +0200 EET expired=true
+  token refresh failed: oauth2: "remote_proxy_device_refresh_token_refused"
+  keyringAuth: saved token invalid: oauth2: "remote_proxy_device_refresh_token_refused"
+  Print mode: triggering interactive OAuth
+  #+end_example
+
+  It read the host's own Keychain login (service =gemini=, account =antigravity=). The
+  proxy refused that login's refresh, as the spec says it must, and =agy= then fell
+  into its browser sign-in, whose code exchange the proxy also refuses
+  (=remote_proxy_auth_host_refused=). Every =ah=-launched =agy= on m4 sat at that
+  sign-in screen for days (=ai:19=, =management:20=, =management:40=).
+
+  *A working lever.* The 1.5.21 binary carries =AGY_CLI_FORCE_FILE_TOKEN_STORAGE=.
+  The same launch with =AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1= in =agy='s environment
+  loaded the placeholder (=keyringAuth: loaded token, expiry=2027-12-02 … expired=false=)
+  and completed its turn through the proxy. The variable is an environment trigger
+  that lasts as long as the process. It also closes gap 1 (no one-hour window) and
+  gap 2 (a remote launcher only has to set it) on every version that honours it.
+  Which version introduced it is not known; 1.5.5 (gpu-server-001, Linux) honoured it
+  too. Older versions ignore an unknown variable, so setting it alongside the markers
+  is safe.
+
+  *Suggested direction.* Set =AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1= on every launch that
+  must keep =agy= off the OS keyring: account launches, remote-LLM-proxy launches and
+  remote executors. Keep the markers for the releases that predate the variable.
+  Record the variable and the 1.5.x keyring behaviour in AntiGravity.md, keyed by
+  version through the capability model
+  (=issues/2026-12-02-the-agent-capability-model-has-no-login-storage-facet-so-agy-1-5-broke-held-login-launches-unnoticed.org=).
+  Interim in the operator's dotfiles: =bin/ai= exports the variable for =ah=-launched
+  =agy=.

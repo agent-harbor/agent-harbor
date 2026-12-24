@@ -1,0 +1,64 @@
+#+TITLE: A refused device login leaves agy at a sign-in screen that cannot succeed, and ah says nothing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: ah 0.6.17-dev (pin 8e0aac4486) on m4 with agy 1.5.19/1.5.21; remote LLM proxy on macbook-2012; code at agent-harbor @ 37cb0a2e6d
+  :area: crates/llm-api-proxy/src/remote/auth_host.rs, crates/ah-cli/src/agent/remote_llm_proxy/, specs/Remote-LLM-Proxy-Google-Logins.md
+  :kind: ux-gap
+  :severity: medium
+  :source: operator report 2026-12-01, investigated 2026-12-02
+  :END:
+
+* Observed
+
+  An =ah=-launched =agy= read the host's own Keychain login instead of the
+  placeholder (cause in the 2026-10-20 issue's update). The remote proxy refused that
+  login's refresh with =403 remote_proxy_device_refresh_token_refused=
+  (=auth_host.rs:69=), and =agy= opened its Google sign-in. Signing in there fails
+  too: the code exchange is answered with =remote_proxy_auth_host_refused=
+  (=auth_host.rs:66=). m4's =management:40= showed
+  =Got an error: token exchange failed: oauth2: "remote_proxy_auth_host_refused"=.
+
+  The refusals are correct. A device login must not be refreshed or replaced through
+  the proxy, and a placeholder answer would be saved into the host Keychain over the
+  real login. But nothing tells the operator any of this. The launch prints no line;
+  the relay summary on exit lists only device-routed tunnels
+  (=play.googleapis.com=); =relay-tunnels.jsonl= records the =oauth2.googleapis.com=
+  CONNECT as =tunnelled= with no code. Three sessions on m4 sat at this screen for up
+  to three days. The operator could not tell whether to sign in, relaunch, or open a
+  fresh window.
+
+* Expected
+
+  Not specified. Remote-LLM-Proxy-Google-Logins.md §"agy never refreshes during a
+  session" chose =403= over =400 invalid_grant= because 1.4.5 answers =invalid_grant=
+  with its interactive login. 1.5.x starts the interactive login after the =403= too,
+  so that reason no longer holds. Proposed:
+
+  - When the proxy refuses a device refresh token or an auth-host request for a
+    capture session, it records the refusal with its code in the device's tunnel log.
+  - The launcher prints one line to the operator's terminal as soon as it happens:
+    the agent read a login of the device's own instead of the placeholder, so its
+    sign-in cannot succeed under the proxy, and what to do. The line names the
+    agent, its version and the lever (for =agy=,
+    =AGY_CLI_FORCE_FILE_TOKEN_STORAGE=), or =--no-ah= for a launch that should use
+    the host's own login.
+  - The capability model's login-storage facet (sibling issue) answers which lever
+    applies to the installed version.
+
+* Evidence
+
+  - =agy= log (m4, 2026-12-02 09:34):
+    =keyringAuth: saved token invalid: oauth2: "remote_proxy_device_refresh_token_refused"=,
+    then =triggering interactive OAuth=.
+  - =request-capture/agy/d606bc2a-…/relay-tunnels.jsonl=: 1129 entries over the
+    session. =code= is set only on =remote_proxy_capture_session_expired= and
+    =remote_relay_tunnel_failed= entries, never on the refused refresh.
+
+* Related
+
+  - =issues/2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org=
+    (update 2026-12-02).
+  - =issues/2026-12-02-the-agent-capability-model-has-no-login-storage-facet-so-agy-1-5-broke-held-login-launches-unnoticed.org=.

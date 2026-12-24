@@ -1,0 +1,78 @@
+#+TITLE: The agent capability model has no login-storage facet, so agy 1.5 broke held-login launches unnoticed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 37cb0a2e6d (code and spec reading); ah 0.6.17-dev (pin 8e0aac4486) on m4 and gpu-server-001
+  :area: specs/Agent-Capability-Model.md, .github/workflows/capability-model-upkeep.yml, specs/Remote-LLM-Proxy-Google-Logins.md, crates/ah-agents/src/antigravity.rs, crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs
+  :kind: gap
+  :severity: high
+  :source: operator report 2026-12-01 (an agy session on m4 could not be resumed), investigated 2026-12-02
+  :END:
+
+* Observed
+
+  How Agent Harbor puts a login in front of =agy= (the token file in the app data
+  directory, the keyring-unavailable markers, the placeholder's shape) is fixed in
+  code. The spec records it as checked against =agy= 1.2.3–1.4.7
+  (Remote-LLM-Proxy-Google-Logins.md §"Where", §"The OS keyring"; AntiGravity.md
+  §"Credential switching", measured 2026-10-26). Nothing keys that behaviour on the
+  installed version, and nothing notices when the installed version passes the last
+  measured one.
+
+  =agy= updates itself in place: on macOS it replaces Homebrew's =/opt/homebrew/bin/agy=
+  link with its own binary. On m4 it went to 1.5.19 on 2026-11-29 and to 1.5.21 on
+  2026-12-01, the second time during a launch. 1.5.x reads the macOS Keychain
+  regardless of the markers (evidence in
+  =issues/2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org=,
+  update 2026-12-02). From then on every held-login launch on the host opened at a
+  sign-in screen that cannot succeed. Nothing in Agent Harbor reported a version
+  mismatch.
+
+  Agent-Capability-Model.md already defines the place for this: a per-=(agent,
+  version-scope)= registry, and an upkeep workflow that detects a new version, tests
+  it and proposes a model update (§"Automated Capability-Model Upkeep CI Workflow").
+  But the model's facets are modes, tools and the question tool (§"Shape"). How an
+  agent stores and reads its login is not one of them. So even a working upkeep run
+  would not have tested the held-login placement against 1.5.x.
+
+* Expected
+
+  Agent-Capability-Model.md §"Motivation & Principles": "The model changes as agents
+  version", and the upkeep workflow keeps it current. Login storage is not
+  specified as a facet. Proposed:
+
+  1. A *login-storage facet* per =(agent, version-scope)=: where the login is read
+     from and in what order (OS keyring, token files, environment triggers such as
+     =AGY_CLI_FORCE_FILE_TOKEN_STORAGE=), how to force file-only, and the
+     placeholder's accepted shape. Launch code (=held_placeholder.rs=, account
+     projection in =antigravity.rs=) asks the model for the installed version
+     (=crates/ah-agents/src/installed_version.rs= already probes it) instead of
+     hard-coding one behaviour.
+  2. *A version newer than any measured one never blocks a launch.* The launch uses
+     the newest measured entry, says once that the version is unmeasured, and queues
+     it for the upkeep workflow. The operator decided this on 2026-12-02: agents must
+     keep updating.
+  3. The upkeep workflow's tests include a held-login launch per agent that has one
+     (=agy=, Gemini CLI, Codex, grok), asserting that the agent reads the placeholder
+     and makes no device-login refresh.
+
+* Evidence
+
+  - m4: =/opt/homebrew/bin/agy= was a regular file dated 2026-11-29 03:15
+    (=--version= 1.5.19), then 2026-12-01 23:05 (1.5.21). The Homebrew cask was at
+    1.5.20.
+  - =~/.gemini/antigravity/updater/update_status.json= after the launch:
+    ={"success":true,"message":"Update successful, restart CLI to use"}=.
+  - Spec text naming the measured versions: Remote-LLM-Proxy-Google-Logins.md
+    (1.4.5, 1.2.3/1.3.5/1.4.5/1.4.7) and AntiGravity.md §"Credential switching"
+    (1.1.10–1.4.7).
+
+* Related
+
+  - =issues/2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org=
+    (the 1.5.x keyring behaviour and the =AGY_CLI_FORCE_FILE_TOKEN_STORAGE= lever).
+  - =issues/2026-12-02-a-refused-device-login-leaves-agy-at-a-sign-in-screen-that-cannot-succeed-and-ah-says-nothing.org=.
+  - Archive search: =git log -i -S'capability model' -- issues/= and
+    =-S'FORCE_FILE_TOKEN'= find nothing on this subject.
