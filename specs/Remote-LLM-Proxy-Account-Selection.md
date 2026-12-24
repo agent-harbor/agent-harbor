@@ -698,6 +698,102 @@ accounts stayed healthy and selected while refusing every request
 (2026-11-07,
 [issue](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org)).
 
+### Model groups
+
+Serves: RLP-AREQ1, RAR-AREQ8. Decision Q128.
+☐ [ABG-M2](../milestones/2026-11-30-Account-Binding-and-Selection-Gaps.milestones.org)
+
+Google meters an agy plan in two **model groups**, each with its own 5-hour
+and weekly limit
+([AntiGravity-Cloud.md § Limits & Quota Mechanics](3rd-Party-Agents/AntiGravity-Cloud.md#limits--quota-mechanics)).
+For an agy account the proxy therefore holds a group, not the account. The
+accounts of every other agent have no model groups, and nothing in this
+section applies to them.
+
+**Which group a model belongs to.** The group follows from the model id the
+request names in its body (`model`), compared without case:
+
+| Model id begins with | Group         |
+| -------------------- | ------------- |
+| `gemini`             | `gemini`      |
+| `claude`, `gpt`      | `third_party` |
+| anything else        | none          |
+
+A quota refusal of a request that names no model takes the group of the
+`model` in the refusal's `ErrorInfo.metadata`, when there is one.
+
+**The reset a refusal states.** In a `429` to an agy account the proxy reads
+Google's error details (`error.details[]`, also when the body is an array
+holding one error;
+[error_details.proto](https://github.com/googleapis/googleapis/blob/master/google/rpc/error_details.proto)):
+
+- `quotaResetTimeStamp` (RFC 3339) and `quotaResetDelay` (a duration such as
+  `539.477544ms` or `51h12m3.5s`) in the `metadata` of a
+  `google.rpc.ErrorInfo`;
+- `retryDelay` (`51820.638s`) of a `google.rpc.RetryInfo`, only beside an
+  `ErrorInfo` whose `domain` is `cloudcode-pa.googleapis.com` or a host name
+  ending in `-cloudcode-pa.googleapis.com`.
+
+The reset is the latest of those that lie ahead. A refusal whose `reason` is
+`MODEL_CAPACITY_EXHAUSTED` or `MODEL_CAPACITY_EXCEEDED` states no quota reset.
+A reset stated here takes precedence over `Retry-After`.
+
+This format is known from Google's published types and the open-source Gemini
+CLI, not from a refusal captured in production. When a `429` classified as a
+limit states no reset the proxy recognises, the proxy logs one warning that
+names the body's fields (their paths, and which known `google.rpc` detail
+types are present) and never a value.
+
+**What a hold means.**
+
+- A refusal holds its group on that account until the stated reset, or for
+  five minutes when it states none. The other group stays usable.
+- A stated reset holds the group for at most 8 days from the refusal: the
+  longest window, the weekly one, plus a day. A later reset (a misread unit,
+  a year 9999) is clamped to that, and the proxy logs one warning that says so
+  and names no value from the body. Without the bound, one odd value would
+  withhold the group for ever, since a held group gets no request that could
+  clear the hold.
+- A refusal of a request with no group holds the whole account for five
+  minutes at most, whatever reset it states: the proxy cannot tell what the
+  reset covers.
+- A request is held back when its account is held as a whole, or its group
+  is. A request with no group (`loadCodeAssist`, a quota lookup) is held back
+  only by a hold on the whole account.
+- A `2xx` inference answer clears the hold of its own group, under the
+  ordering rules of [§ Telemetry and health](#telemetry-and-health). It never
+  clears the other group's hold.
+- A choice made before any model is known (a new session, an operator's
+  switch) treats an account as limited when it is held as a whole or both its
+  groups are held, until the first of them is released.
+
+**Restart.** Holds do not survive a restart of the proxy: the limit book is
+in memory ([§ Telemetry and health](#telemetry-and-health)). After one, the
+first request of each group on each account that is still used up is refused
+once and sets the hold again
+([issue](../issues/2026-12-01-the-limit-book-lives-in-the-proxys-memory-so-a-second-proxy-or-a-restart-loses-it.org)).
+
+**Switching.** The rules of § Runtime switching and wait-out apply per group:
+the known-limited check, the alternates and the earliest reset all consider
+the request's group. In addition:
+
+- **All accounts held.** With no alternate for the group, the session stays
+  where it is, and no request moves it until an account's group is released.
+- **Accounts held for different groups.** When the alternate is itself held
+  for the other group, the request alone is sent on it (`request_detoured`,
+  reason `model_group_limited`) and the session keeps its account. Re-binding
+  would move a session that uses both groups back and forth.
+
+**What the session is told.** When every account the session may use is held
+for the request's group, the `429` names the earliest of those groups'
+resets: in `Retry-After` as for every agent, and in `quotaResetTimeStamp`,
+`quotaResetDelay` and `retryDelay`, each where the answer carries it. Google's
+message text is not changed.
+
+**What the operator sees.** In the status document an agy account lists its
+held groups in `limited_groups` (`group`, `until_ms`). `limited_until_ms` and
+`account_limited` describe the account as a choice without a model sees it.
+
 ## Telemetry and health
 
 Serves: RLP-AREQ1.
@@ -716,7 +812,9 @@ Serves: RLP-AREQ1.
     own slot; non-plan (`overage`) and model-scoped windows never hold the
     account. A body-only or `Retry-After`-only limit, a limit without reset,
     and an account-level `403` (the body names a suspension, billing or the
-    subscription; five-minute back-off) hold the windowless slot.
+    subscription; five-minute back-off) hold the windowless slot. ☐ An agy
+    quota refusal holds the slot of its model group instead
+    ([§ Model groups](#model-groups)).
   - On any non-refused response (not `401` or `403`), each account-wide plan
     window reading whose upstream request started strictly after that window
     slot's recorded time clears the slot when `status != limited` (or its reset
@@ -1551,3 +1649,17 @@ The index of every decision is in
   it, so a baseline none of whose turns reach the provider still records its
   account, and its forks land there
   ([Active-Proxy.md § Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+- **Q128. An agy quota refusal holds a model group until the reset Google
+  states.** _Resolved (2026-12-24, fleet issue
+  [2026-12-24 an agy quota refusal holds the whole account](../issues/2026-12-24-an-agy-quota-refusal-holds-the-whole-account-for-five-minutes-instead-of-its-model-group-until-the-stated-reset.org)):_
+  the limit book holds an agy account per model group (`gemini`,
+  `third_party`) until the reset read from Google's error details, for at
+  most 8 days, and for five minutes when none is stated ([§ Model groups](#model-groups)).
+  Rationale: the two groups have separate quotas that can stay used up for
+  days. A five-minute hold on the whole account expired and was renewed again
+  and again, which moved sessions between two spent accounts and withheld the
+  group that still had quota. A request whose alternate is held for the other
+  group is detoured rather than re-bound, because a session that uses both
+  groups would otherwise change accounts on every request. A model outside
+  both groups keeps the five-minute hold on the whole account: guessing its
+  group could withhold a usable group for days.
