@@ -9,13 +9,38 @@
 //! the windows that have ended in an account's limit history and says, for
 //! each one, how it ended:
 //!
-//! | Outcome       | Meaning                                                                    |
-//! | ------------- | -------------------------------------------------------------------------- |
-//! | `loss`        | more than [`LOSS_THRESHOLD`] unspent and no limit recorded in the window   |
-//! | `spent`       | at most [`LOSS_THRESHOLD`] unspent (or ended by a claim: not a loss)       |
-//! | `limited`     | a limit was recorded in the window                                         |
-//! | `unknown`     | no reading in the last [`READING_FRESHNESS_MS`] before the end (LOSS-INV1) |
-//! | `unreachable` | the account's standing was not good at the rollover (LOSS-INV5)            |
+//! | Outcome       | At the window's end (the first row that applies decides)                    |
+//! | ------------- | --------------------------------------------------------------------------- |
+//! | `unreachable` | the account's standing was not good (LOSS-INV5)                             |
+//! | `limited`     | a limit was recorded in the window, however long ago                        |
+//! | `spent`       | the last reading leaves at most [`LOSS_THRESHOLD`] unspent, however old     |
+//! | `loss`        | the last reading leaves more, and is at most [`READING_FRESHNESS_MS`] old   |
+//! |               | (`spent` when a claim ended the window: not a loss)                         |
+//! | `unknown`     | anything else: an older reading that leaves more, or no reading (LOSS-INV1) |
+//!
+//! A used-up window needs no late reading, because utilization only rises
+//! within a window: an account at its limit gets no requests, so its last
+//! reading is days old at the reset.
+//!
+//! # When a window ends
+//!
+//! One window of a kind stands at a time. It ends at its reset, or earlier when
+//! a banked-reset claim or the provider ended it. The provider ended it when the
+//! account reads a different reset, later or earlier, while the window still
+//! stands, and does not return to the first one. A return proves that the
+//! window never ended, so a reset whose every reading lies between two readings
+//! of some other reset is no window. An early provider reset is therefore
+//! reported only once the new reset has stood for [`READING_FRESHNESS_MS`] or
+//! the old one has passed.
+//!
+//! A reset that displaced a standing window and was itself displaced, before it
+//! passed, within [`READING_FRESHNESS_MS`] of its first reading never stood: it
+//! is no window, unless a claim ended it. The window it displaced ends at the
+//! first reading of the next reset that did stand.
+//!
+//! After a weekly window has ended, each further seven days without a reading of
+//! a weekly window, up to the first reading of the next one, is one ended window
+//! too. A 5-hour window starts only with a request, so none is assumed.
 //!
 //! # Where the numbers come from
 //!
@@ -40,18 +65,23 @@
 //!
 //! # Standing
 //!
-//! The account-standing work of the Model-Access plan (MRP16) is not in the
-//! code yet (see the LSM2 section of the milestone plan for what was found).
-//! The detector therefore takes the standing as an input,
-//! [`StandingSource`]. With no source ([`NoStandingSource`]) it falls back to
-//! the rule of LOSS-AREQ1: a window is unreachable when the account was held
-//! back by an account fault (an observed 403 account-suspended, health
-//! `second_channel` confirmed) at the rollover ([`FaultSpan`]).
+//! The detector takes the account's standing as an input, [`StandingSource`].
+//! [`RecordedStandings`] answers from the accounts' standing records
+//! (`MAS-AREQ8`, written by `ah accounts disable`). A record holds the present
+//! state and since when, so it speaks only for a non-active state that had
+//! begun by the window's end. Where the source has no answer
+//! ([`NoStandingSource`] never has one), a window is unreachable when an
+//! observed account fault (a 403 account-suspended or an organization refusal,
+//! confirmed by the second channel) held the account back at its end
+//! ([`FaultSpan`]).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use ah_domain_types::account_standing::AccountStanding as StandingRecord;
+pub use ah_domain_types::account_standing::StandingState;
 use ah_rest_api_contract::AccountLimitHistory;
 use futures_util::future::BoxFuture;
 
@@ -59,8 +89,10 @@ use futures_util::future::BoxFuture;
 /// LD-1 of `specs/Loss-Metrics.md`).
 pub const LOSS_THRESHOLD: f64 = 0.05;
 
-/// The newest reading of a window must be at most this old at the end of the
-/// window, else the window is `unknown` (six hours, LOSS-AREQ1, LOSS-INV1).
+/// A last reading that leaves more than [`LOSS_THRESHOLD`] unspent must be at
+/// most this old at the end of the window, else the window is `unknown` (six
+/// hours, LOSS-AREQ1, LOSS-INV1). An early provider reset must stand for as long
+/// before it counts.
 pub const READING_FRESHNESS_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// Two reset times closer than this are the same window: a provider may report
@@ -68,6 +100,9 @@ pub const READING_FRESHNESS_MS: i64 = 6 * 60 * 60 * 1000;
 /// (`replay::RESET_TOLERANCE_SECONDS`, which derives from this constant) so
 /// both group windows alike.
 pub const RESET_TOLERANCE_MS: i64 = 300_000;
+
+/// The length of a weekly window.
+const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The most series the ULL families may export (LOSS-INV3).
 pub const MAX_SERIES: usize = 1000;
@@ -158,43 +193,56 @@ impl WindowClass {
     }
 }
 
-/// An account's standing (LOSS-AREQ1; the Model-Access plan's MRP16 will
-/// provide the real source).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AccountStanding {
-    Active,
-    Suspended,
-    PaymentExpired,
-    Disabled,
-}
-
-impl AccountStanding {
-    /// The `cause` spelling of an unreachable window.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Suspended => "suspended",
-            Self::PaymentExpired => "payment_expired",
-            Self::Disabled => "disabled",
-        }
-    }
-}
-
 /// Where the account standing comes from.
 pub trait StandingSource: Send + Sync {
     /// The standing of `(agent, account)` at `at_ms`, or `None` when this
     /// source knows nothing about it (the detector then falls back to the
     /// observed fault spans of the history).
-    fn standing_at(&self, agent: &str, account: &str, at_ms: i64) -> Option<AccountStanding>;
+    fn standing_at(&self, agent: &str, account: &str, at_ms: i64) -> Option<StandingState>;
 }
 
-/// No standing source exists yet: every account is unknown to it.
+/// A source without an answer for any account: the observed fault spans alone
+/// decide whether a window was unreachable.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoStandingSource;
 
 impl StandingSource for NoStandingSource {
-    fn standing_at(&self, _agent: &str, _account: &str, _at_ms: i64) -> Option<AccountStanding> {
+    fn standing_at(&self, _agent: &str, _account: &str, _at_ms: i64) -> Option<StandingState> {
         None
+    }
+}
+
+/// The accounts' standing records (`MAS-AREQ8`) as a standing source.
+///
+/// A record holds the present state and since when, not the earlier ones. It
+/// answers for a moment only when its state is not active and had begun by
+/// then; otherwise it says nothing about that moment, and the observed fault
+/// spans decide.
+#[derive(Debug, Clone, Default)]
+pub struct RecordedStandings {
+    /// `(agent, account)` of each account not in good standing, with its state
+    /// and when that began, Unix ms.
+    blocked: BTreeMap<(String, String), (StandingState, i64)>,
+}
+
+impl RecordedStandings {
+    /// The source over `(agent, account, record)` entries, one per account.
+    pub fn new(entries: impl IntoIterator<Item = (String, String, StandingRecord)>) -> Self {
+        let blocked = entries
+            .into_iter()
+            .filter(|(_, _, record)| !record.is_active())
+            .map(|(agent, account, record)| ((agent, account), (record.state, record.since_ms)))
+            .collect();
+        Self { blocked }
+    }
+}
+
+impl StandingSource for RecordedStandings {
+    fn standing_at(&self, agent: &str, account: &str, at_ms: i64) -> Option<StandingState> {
+        self.blocked
+            .get(&(agent.to_string(), account.to_string()))
+            .filter(|(_, since_ms)| *since_ms <= at_ms)
+            .map(|(state, _)| *state)
     }
 }
 
@@ -212,8 +260,8 @@ pub struct LimitObservation {
 }
 
 /// A span during which the account was held back by an account fault (an
-/// observed 403 account-suspended, an organization refusal): the fallback
-/// evidence of "unreachable" while no standing source exists.
+/// observed 403 account-suspended, an organization refusal): the evidence of
+/// "unreachable" where the standing source has no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaultSpan {
     pub from_ms: i64,
@@ -312,12 +360,15 @@ pub struct EndedWindow {
     pub agent: String,
     pub account: String,
     pub window: WindowClass,
-    /// The reset the window announced, Unix ms.
+    /// The reset the window announced, Unix ms; for a weekly window nobody
+    /// read, the end of its seven days.
     pub reset_at_ms: i64,
-    /// When it ended: its reset, or earlier when a claim or an advanced reset
-    /// ended it, Unix ms.
+    /// When it ended: its reset, or earlier when a claim or the provider ended
+    /// it, Unix ms.
     pub ended_at_ms: i64,
-    /// The last utilization before the end, when there is a fresh one.
+    /// The last utilization before the end, when it holds to the end: it is
+    /// fresh, or it leaves at most [`LOSS_THRESHOLD`] unspent. Never set for an
+    /// unreachable window.
     pub u_end: Option<f64>,
     /// `1 - u_end`, in `[0, 1]`, when `u_end` is known.
     pub unspent: Option<f64>,
@@ -326,26 +377,26 @@ pub struct EndedWindow {
     /// share is counted apart and is not a loss.
     pub claimed: bool,
     /// For `unreachable`: the standing that made it so.
-    pub standing: Option<AccountStanding>,
+    pub standing: Option<StandingState>,
 }
 
 impl EndedWindow {
     /// The window in one short phrase for `ah credentials status`
-    /// (`38% unspent, lost`, `3% unspent`, `limited`, `no reading`,
+    /// (`38% unspent, lost`, `3% unspent`, `limited`, `no late reading`,
     /// `unreachable (suspended)`); a claim is named.
     pub fn describe(&self) -> String {
         let percent = |share: f64| format!("{:.0}%", share * 100.0);
         match (self.outcome, self.unspent) {
             (Outcome::Unreachable, _) => format!(
                 "unreachable ({})",
-                self.standing.map_or("unknown", AccountStanding::label)
+                self.standing.map_or("unknown", StandingState::as_str)
             ),
-            (Outcome::Unknown, _) => "no reading".to_string(),
             (Outcome::Limited, _) => "limited".to_string(),
             (Outcome::Loss, Some(unspent)) => format!("{} unspent, lost", percent(unspent)),
             (_, Some(unspent)) if self.claimed => format!("{} unspent, claimed", percent(unspent)),
             (_, Some(unspent)) => format!("{} unspent", percent(unspent)),
-            (_, None) => "no reading".to_string(),
+            // `unknown`: never read, or last read too long before the end.
+            (_, None) => "no late reading".to_string(),
         }
     }
 }
@@ -353,11 +404,37 @@ impl EndedWindow {
 /// One window instance: the current readings that announce one reset.
 struct Instance {
     reset_ms: i64,
-    first_seen_ms: i64,
+    /// When its readings were taken, in order; never empty.
+    seen_ms: Vec<i64>,
     /// `(at, utilization)` of the readings with a utilization, time-ordered.
     utilization: Vec<(i64, f64)>,
     /// When the provider reported the window limited.
     limited_ms: Vec<i64>,
+}
+
+impl Instance {
+    fn first_seen_ms(&self) -> i64 {
+        self.seen_ms[0]
+    }
+
+    fn last_seen_ms(&self) -> i64 {
+        self.seen_ms[self.seen_ms.len() - 1]
+    }
+
+    /// Whether `at_ms` lies strictly between two readings of this one.
+    fn encloses(&self, at_ms: i64) -> bool {
+        self.first_seen_ms() < at_ms && at_ms < self.last_seen_ms()
+    }
+
+    /// When any of the `later` instances was first read after this one's last
+    /// reading.
+    fn taken_over_ms(&self, later: &[Self]) -> Option<i64> {
+        let last_seen_ms = self.last_seen_ms();
+        later
+            .iter()
+            .filter_map(|next| next.seen_ms.iter().copied().find(|at| *at > last_seen_ms))
+            .min()
+    }
 }
 
 /// Validates and orders the readings, then groups the current ones (reset
@@ -388,7 +465,7 @@ fn instances(history: &WindowHistory) -> Result<Vec<Instance>, LossError> {
             None => {
                 instances.push(Instance {
                     reset_ms: reset,
-                    first_seen_ms: reading.at_ms,
+                    seen_ms: Vec::new(),
                     utilization: Vec::new(),
                     limited_ms: Vec::new(),
                 });
@@ -396,6 +473,7 @@ fn instances(history: &WindowHistory) -> Result<Vec<Instance>, LossError> {
             }
         };
         instance.reset_ms = reset;
+        instance.seen_ms.push(reading.at_ms);
         if let Some(ratio) = reading.used_ratio {
             instance.utilization.push((reading.at_ms, ratio));
         }
@@ -403,11 +481,155 @@ fn instances(history: &WindowHistory) -> Result<Vec<Instance>, LossError> {
             instance.limited_ms.push(reading.at_ms);
         }
     }
-    instances.sort_by_key(|instance| instance.reset_ms);
     Ok(instances)
 }
 
-/// The windows of `history` that have ended at `clock.now_ms()`, oldest
+/// The windows among `instances`, ordered by their last reading. One window
+/// stands at a time, so two kinds of instance are no windows:
+///
+/// - one whose every reading lies between two readings of some other, not
+///   necessarily the same one for each: the return to the other's reset proves
+///   that the other had not ended at that reading. All are judged against the
+///   original set, so nested ones go too;
+/// - one that [never stood](never_stood).
+fn standing_windows(history: &WindowHistory, instances: Vec<Instance>) -> Vec<Instance> {
+    let returned_from: Vec<bool> = instances
+        .iter()
+        .enumerate()
+        .map(|(index, instance)| {
+            let others = instances.iter().enumerate().filter(|(other, _)| *other != index);
+            instance
+                .seen_ms
+                .iter()
+                .all(|at| others.clone().any(|(_, other)| other.encloses(*at)))
+        })
+        .collect();
+    let mut windows = keep_unless(instances, returned_from);
+    windows.sort_by_key(Instance::last_seen_ms);
+
+    let mut previous: Option<&Instance> = None; // the last one kept
+    let mut displaced = Vec::with_capacity(windows.len());
+    for (index, instance) in windows.iter().enumerate() {
+        let drop = previous.is_some_and(|previous| {
+            never_stood(history, previous, instance, &windows[index + 1..])
+        });
+        if !drop {
+            previous = Some(instance);
+        }
+        displaced.push(drop);
+    }
+    keep_unless(windows, displaced)
+}
+
+/// The `instances` whose flag in `dropped` is not set.
+fn keep_unless(instances: Vec<Instance>, dropped: Vec<bool>) -> Vec<Instance> {
+    instances
+        .into_iter()
+        .zip(dropped)
+        .filter_map(|(instance, dropped)| (!dropped).then_some(instance))
+        .collect()
+}
+
+/// Whether `instance` displaced the standing window `previous` and was itself
+/// displaced by one of `later`, before its own reset, within
+/// [`READING_FRESHNESS_MS`] of its first reading. A claim is an event of its
+/// own: `previous` did not stand any more when one had ended it, and an
+/// `instance` that one ended was a window.
+fn never_stood(
+    history: &WindowHistory,
+    previous: &Instance,
+    instance: &Instance,
+    later: &[Instance],
+) -> bool {
+    let first_ms = instance.first_seen_ms();
+    let displaced_standing = first_ms < previous.reset_ms
+        && first_claim(
+            history,
+            previous.first_seen_ms()..first_ms.saturating_add(1),
+        )
+        .is_none();
+    displaced_standing
+        && instance
+            .taken_over_ms(later)
+            .filter(|at| *at < instance.reset_ms)
+            .filter(|at| at.saturating_sub(first_ms) < READING_FRESHNESS_MS)
+            .is_some_and(|at| first_claim(history, first_ms..at).is_none())
+}
+
+/// The first banked-reset claim in `span`.
+fn first_claim(history: &WindowHistory, span: Range<i64>) -> Option<i64> {
+    history.claims_ms.iter().copied().filter(|at| span.contains(at)).min()
+}
+
+/// The span of one ended window and how it ended.
+struct Span {
+    /// When it was first read, or for an unread window when it began.
+    start_ms: i64,
+    end_ms: i64,
+    reset_ms: i64,
+    claimed: bool,
+}
+
+/// The outcome of the window that covered `span`, from its readings
+/// (`instance`, `None` for a window nobody read): the table of the module
+/// documentation, in its order.
+fn classify(
+    history: &WindowHistory,
+    standing: &dyn StandingSource,
+    span: &Span,
+    instance: Option<&Instance>,
+) -> EndedWindow {
+    let end_ms = span.end_ms;
+    let mut window = EndedWindow {
+        agent: history.agent.clone(),
+        account: history.account.clone(),
+        window: history.window,
+        reset_at_ms: span.reset_ms,
+        ended_at_ms: end_ms,
+        u_end: None,
+        unspent: None,
+        outcome: Outcome::Unknown,
+        claimed: span.claimed,
+        standing: None,
+    };
+
+    // LOSS-INV5: unreachable is not wasted. The standing source decides;
+    // without an answer, an account fault held the account back.
+    window.standing = match standing.standing_at(&history.agent, &history.account, end_ms) {
+        Some(state) => (!state.is_active()).then_some(state),
+        None => history
+            .faults
+            .iter()
+            .any(|fault| fault.from_ms <= end_ms && end_ms <= fault.until_ms)
+            .then_some(StandingState::Suspended),
+    };
+    if window.standing.is_some() {
+        window.outcome = Outcome::Unreachable;
+        return window;
+    }
+
+    // `u_end` is the last utilization before the end, when it holds to the end:
+    // utilization only rises, so a used-up window stays used up, and any other
+    // reading holds for six hours (LOSS-INV1).
+    let used_up = |used: f64| 1.0 - used <= LOSS_THRESHOLD + THRESHOLD_EPSILON;
+    window.u_end = instance
+        .and_then(|instance| instance.utilization.iter().rev().find(|(at, _)| *at < end_ms))
+        .filter(|(at, used)| used_up(*used) || end_ms - at <= READING_FRESHNESS_MS)
+        .map(|(_, used)| *used);
+    window.unspent = window.u_end.map(|used| (1.0 - used).clamp(0.0, 1.0));
+
+    let limited = instance.is_some_and(|i| i.limited_ms.iter().any(|at| *at < end_ms))
+        || history.limited_ms.iter().any(|at| (span.start_ms..end_ms).contains(at));
+    window.outcome = match window.u_end {
+        _ if limited => Outcome::Limited,
+        None => Outcome::Unknown,
+        Some(used) if used_up(used) || span.claimed => Outcome::Spent,
+        Some(_) => Outcome::Loss,
+    };
+    window
+}
+
+/// The windows of `history` that have ended at `clock.now_ms()`, oldest end
 /// first. See the module documentation for the rules; each window is reported
 /// once, because the result is a function of the history.
 pub fn detect_windows(
@@ -416,89 +638,57 @@ pub fn detect_windows(
     clock: &dyn Clock,
 ) -> Result<Vec<EndedWindow>, LossError> {
     let now_ms = clock.now_ms();
-    let instances = instances(history)?;
+    let windows = standing_windows(history, instances(history)?);
     let mut ended = Vec::new();
-    for (index, instance) in instances.iter().enumerate() {
-        // The end: the reset, or earlier when a claim ended the window or a
-        // reading announced a later reset while this one still stood (the
-        // reset timestamp advanced).
-        let claim = history
-            .claims_ms
-            .iter()
-            .copied()
-            .filter(|at| *at >= instance.first_seen_ms && *at < instance.reset_ms)
-            .min();
-        let advanced = instances
-            .get(index + 1)
-            .map(|next| next.first_seen_ms)
-            .filter(|seen| *seen < instance.reset_ms);
-        let end_ms = [Some(instance.reset_ms), claim, advanced].into_iter().flatten().min();
-        let Some(end_ms) = end_ms.filter(|end| *end <= now_ms) else {
-            continue; // still open
-        };
-        let claimed = claim.is_some_and(|at| at == end_ms);
-        let mut window = EndedWindow {
-            agent: history.agent.clone(),
-            account: history.account.clone(),
-            window: history.window,
-            reset_at_ms: instance.reset_ms,
-            ended_at_ms: end_ms,
-            u_end: None,
-            unspent: None,
-            outcome: Outcome::Unknown,
-            claimed,
-            standing: None,
-        };
-
-        // LOSS-INV5: unreachable is not wasted. The standing source decides;
-        // without an answer, an account fault held the account back.
-        let standing_now = standing.standing_at(&history.agent, &history.account, end_ms);
-        let unreachable = match standing_now {
-            Some(AccountStanding::Active) => None,
-            Some(other) => Some(other),
-            None => history
-                .faults
-                .iter()
-                .any(|span| span.from_ms <= end_ms && end_ms <= span.until_ms)
-                .then_some(AccountStanding::Suspended),
-        };
-        if let Some(cause) = unreachable {
-            window.outcome = Outcome::Unreachable;
-            window.standing = Some(cause);
-            ended.push(window);
-            continue;
-        }
-
-        // LOSS-AREQ1: `u_end` is the last reading before the end, and only a
-        // reading of the last six hours counts (LOSS-INV1).
-        let u_end = instance
-            .utilization
-            .iter()
-            .rev()
-            .find(|(at, _)| *at < end_ms)
-            .filter(|(at, _)| end_ms - *at <= READING_FRESHNESS_MS)
-            .map(|(_, ratio)| *ratio);
-        let Some(u_end) = u_end else {
-            ended.push(window); // outcome unknown
-            continue;
-        };
-        let unspent = (1.0 - u_end).clamp(0.0, 1.0);
-        window.u_end = Some(u_end);
-        window.unspent = Some(unspent);
-        let limited = instance.limited_ms.iter().any(|at| *at < end_ms)
-            || history
-                .limited_ms
-                .iter()
-                .any(|at| *at >= instance.first_seen_ms && *at < end_ms);
-        window.outcome = if limited {
-            Outcome::Limited
-        } else if unspent > LOSS_THRESHOLD + THRESHOLD_EPSILON && !claimed {
-            Outcome::Loss
+    for (index, instance) in windows.iter().enumerate() {
+        let later = &windows[index + 1..];
+        let reset_ms = instance.reset_ms;
+        let start_ms = instance.first_seen_ms();
+        let claim = first_claim(history, start_ms..reset_ms);
+        let takeover = instance.taken_over_ms(later);
+        let end_ms = [claim, takeover].into_iter().flatten().fold(reset_ms, i64::min);
+        let claimed = claim == Some(end_ms);
+        // A claim and a passed reset are certain at once. Of an early provider
+        // reset the account may still return, until the old reset has passed.
+        let certain_ms = if claimed {
+            end_ms
         } else {
-            Outcome::Spent
+            end_ms.saturating_add(READING_FRESHNESS_MS).min(reset_ms)
         };
-        ended.push(window);
+        if now_ms < certain_ms {
+            continue; // still open, or too early to tell
+        }
+        let span = Span {
+            start_ms,
+            end_ms,
+            reset_ms,
+            claimed,
+        };
+        ended.push(classify(history, standing, &span, Some(instance)));
+
+        // The weekly windows nobody read, up to the start of the next one or
+        // its first reading, whichever is earlier: a window may announce a
+        // reset more than seven days away.
+        if history.window == WindowClass::Weekly {
+            let until_ms = later.first().map_or(now_ms, |next| {
+                next.reset_ms.saturating_sub(WEEK_MS - RESET_TOLERANCE_MS).min(now_ms)
+            });
+            let until_ms = takeover.map_or(until_ms, |at| at.min(until_ms));
+            let mut start_ms = end_ms;
+            while start_ms + WEEK_MS <= until_ms {
+                let end_ms = start_ms + WEEK_MS;
+                let span = Span {
+                    start_ms,
+                    end_ms,
+                    reset_ms: end_ms,
+                    claimed: false,
+                };
+                ended.push(classify(history, standing, &span, None));
+                start_ms = end_ms;
+            }
+        }
     }
+    ended.sort_by_key(|window| window.ended_at_ms);
     Ok(ended)
 }
 

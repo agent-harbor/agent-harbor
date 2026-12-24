@@ -14,7 +14,7 @@ cargo run -p ah-credentials --features test-support --example ull_backtest
 
 Account labels are the fixture's own opaque ids (`acct-NNN`). Cells: `NN%` unspent
 share of a window that was not a loss, `_NN%_` a loss window, `L` limited, `?`
-unknown (no reading in the window's last six hours), `U` unreachable. Weeks are
+unknown (no reading that holds to the window's end), `U` unreachable. Weeks are
 the two 7-day buckets of window ends, counted from the first end in the recording.
 
 ## Result
@@ -33,9 +33,11 @@ the two 7-day buckets of window ends, counted from the first end in the recordin
 - Unreachable windows: **0**. The recording carries no account standing and no 403
   fault; its only health evidence is the `healthy` gauge, which has no 0 sample for any account. The figure without the unreachable windows therefore
   equals the figure with them (4 of 47), and no window was invented as unreachable.
-- One window (acct-011) is `unknown` here and, by the counts (39 limited cells here, 40 in the baseline), `limited` in the baseline: its last
-  reading is older than six hours before its end, and the detector applies the
-  freshness rule before it looks at the limit flag.
+- Limited windows: **40**, as in the baseline, and no window is `unknown`. One of the 40
+  (acct-011) was last read more than six hours before its end; a limit recorded in the
+  window holds to its end without a fresh reading ([LOSS-AREQ1](../../specs/Loss-Metrics.md#loss-areq1),
+  decision LD-12 of 2026-12-24). Until then the detector applied the freshness rule first
+  and reported 39 limited and 1 `unknown`.
 
 Unspent in loss windows: 0.7600 account-weeks.
 
@@ -51,7 +53,7 @@ Unspent in loss windows: 0.7600 account-weeks.
 | claude:acct-005 |      L |        | 0.00 |
 | claude:acct-006 |      L |      L | 0.00 |
 | claude:acct-007 |      L |      L | 0.00 |
-| claude:acct-011 |      ? |        | 0.00 |
+| claude:acct-011 |      L |        | 0.00 |
 | claude:acct-013 |      L |     4% | 0.00 |
 | claude:acct-014 |      L |        | 0.00 |
 | claude:acct-016 |      L |        | 0.00 |

@@ -483,6 +483,8 @@ mod tests {
             "4 at the 5% threshold (the recorded baseline's 7 includes 3 under it)"
         );
         assert_eq!(counts.unreachable, 0);
+        let limited = report.windows.iter().filter(|w| w.ended.outcome == Outcome::Limited).count();
+        assert_eq!(limited, 40, "the recorded baseline's limited windows");
         // Vacuity guard: every window was observed for at least the minimum.
         assert!(report.windows.iter().all(|w| w.observed_seconds >= 86_400));
         // The four loss windows leave 31%, 22%, 15% and 8% unspent (0.76);
@@ -509,10 +511,10 @@ mod tests {
     }
 
     #[test]
-    fn the_unlimited_window_without_a_late_reading_is_unknown_not_limited() {
-        // acct-011's last reading is 54 hours before its reset: the detector's
-        // six-hour rule runs before its limit check, the EWS2 baseline counts
-        // the window as limited (40 limited there, 39 here). Open item of LSM5.
+    fn the_limited_window_without_a_late_reading_is_limited() {
+        // acct-011 was limited early and its last reading is 54 hours before
+        // its reset. A recorded limit holds to the window's end (LD-12), so the
+        // detector counts it with the EWS2 baseline's 40 limited windows.
         let report = replay_ull(
             &fixture(),
             &BacktestDefinition::default(),
@@ -520,12 +522,15 @@ mod tests {
         )
         .unwrap();
         let count = |outcome| report.windows.iter().filter(|w| w.ended.outcome == outcome).count();
-        assert_eq!(count(Outcome::Limited), 39);
-        assert_eq!(count(Outcome::Unknown), 1);
+        assert_eq!(count(Outcome::Limited), 40);
+        assert_eq!(count(Outcome::Unknown), 0);
         assert_eq!(count(Outcome::Spent), 3);
-        let unknown: Vec<_> =
-            report.windows.iter().filter(|w| w.ended.outcome == Outcome::Unknown).collect();
-        assert_eq!(unknown[0].ended.account, "acct-011");
+        let early: Vec<_> =
+            report.windows.iter().filter(|w| w.ended.account == "acct-011").collect();
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].ended.outcome, Outcome::Limited);
+        // That last reading showed it used up, which holds to the end too.
+        assert_eq!(early[0].ended.unspent, Some(0.0));
     }
 
     #[test]
@@ -613,7 +618,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("_31%_"), "{text}");
-        assert!(text.contains("| claude:acct-011 | ? |"), "{text}");
+        assert!(text.contains("| claude:acct-011 | L |"), "{text}");
     }
 
     #[test]
