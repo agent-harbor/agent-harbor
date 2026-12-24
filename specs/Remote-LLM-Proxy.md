@@ -434,6 +434,98 @@ How devices authenticate and trust the CA is in
 proxy, and what it refuses, is in
 [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md).
 
+## Client authentication of the forwarding proxy
+
+`llm-api-proxy proxy`, the plain-HTTP forwarding proxy (base-URL clients,
+`/prepare-session` sessions, `--backends` local inference), spends its
+provider key (`--api-key`, the provider's environment variable) and its
+backends for whoever it serves. Who that may be is `--client-auth <MODE>`:
+
+| Mode                  | Meaning                                                                                                                                               |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (not given)           | No authentication, on a loopback `--host` only. A non-loopback `--host` (`0.0.0.0`, `::`, a LAN address) is a start failure naming the token modes.   |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as `--admin-auth token-file` (a `0644` file is a start failure). |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line, the format of the admin and device token files, read into a table of its own.                                        |
+| `none`                | No authentication, said by name, on a loopback `--host` only: on a non-loopback `--host` it is the same start failure as not giving the flag.         |
+
+A non-loopback `--host` therefore always needs `token-file` or `token-hashes`:
+the proxy never serves its provider key or backends to a network without
+authentication, and there is no flag that makes it.
+
+`--host` is an IP address; whether it is loopback is decided on the address
+(`127.0.0.0/8`, `::1`), so a wildcard or an IPv4-mapped address counts as
+non-loopback. A token file that does not load is a start failure, never an
+open proxy.
+
+Under a token mode every route of the proxy's port except liveness
+(`/health`) and the admin routes (which keep `--admin-auth`) needs a client
+credential, checked before any handler, so a refused request reaches neither
+a provider nor a backend:
+
+- **Client token.** `Proxy-Authorization: Bearer <token>`,
+  `Authorization: Bearer <token>` or `x-api-key: <token>` (what base-URL
+  OpenAI and Anthropic clients send as their API key). When
+  `Proxy-Authorization` is present it alone decides, so an agent's own key
+  in `Authorization` beside it is left alone. Two `Proxy-Authorization`
+  headers, another scheme, or an empty, over-long or non-printable token are
+  refused. Tokens are compared by SHA-256 digest in constant time and never
+  logged.
+- **Prepared session key.** A key that names a session an authenticated
+  client prepared through `/prepare-session` (and has not ended or expired)
+  authenticates that session's requests, so an agent configured with only its
+  session key keeps working. It is not a client token: `/prepare-session` and
+  `/end-session` need a client token, and an unknown, ended or expired key is
+  refused rather than served with the proxy's provider key.
+
+Because a session key is then a credential, `/prepare-session` under a token
+mode refuses a key estimated below 128 bits `400` `session_key_too_weak`:
+a hexadecimal key, or the hexadecimal body after a fixed prefix of
+lowercase words ending in `-` or `_` (`sk-session-<32 hex digits>`), counts
+4 bits a digit and nothing for the prefix; any other key counts its length
+times the bits of the alphabet its characters come from (lowercase,
+uppercase, digits, other); a key (or body) of fewer than 10 distinct
+characters counts zero. It refuses short, small-alphabet and repetitive
+keys; it cannot prove randomness, so a key must come from a secure random
+source (the launcher's `sk-session-<32 hex digits>` does). A Responses
+WebSocket (`GET /v1/responses`) opened with a session's key belongs to that
+session: each turn re-checks it, and once the session has ended or expired
+the turn is refused with an `error` frame of code `session_ended` and the
+connection closes, never falling back to the proxy's provider key.
+
+A prepared session expires once unused for `--session-idle-timeout <SECONDS>`
+(default three days), each session by its own idle clock, and at the latest
+`--session-max-lifetime <SECONDS>` (default thirty days) after it was
+prepared, however busy; `/prepare-session` answers with that upper bound as
+`expires_at`. Its next lookup finds it expired, and a sweep every half of the
+shorter limit (at most hourly) removes it even when nobody asks for it again
+(INFO `llm_proxy_sessions_expired`).
+
+The proxy remembers the keys of ended and expired sessions (by SHA-256
+digest, for the maximum lifetime, or until the key is prepared again). A
+request routed by such a key is refused, wherever it is in its life: a body
+that finishes arriving after its session ended, each round of a multi-round
+Cursor `RunSSE` turn, and each WebSocket turn, including one on a connection
+upgraded just after the session ended. Such a request reaches no local
+backend and no provider: it is never served with the proxy's own provider
+key. The session manager takes its locks in one documented order, so
+concurrent prepares, lookups, ends and sweeps cannot deadlock.
+
+Every header value carrying a client token the request presented is removed
+before the request is routed, in whatever header and however many times it
+appears, and `Proxy-Authorization` is never forwarded: the client token
+reaches no provider and no backend. Other values, a prepared session key
+included, are kept.
+A refusal is `401` with `WWW-Authenticate: Bearer realm="agent-harbor-llm-proxy"`
+and the JSON code `client_auth_required` (no credential) or
+`client_token_invalid` (anything else). An admin token presented on a client
+route stays `403` `admin_token_not_a_session_credential`, decided before the
+client check; a client token never opens the admin surface.
+
+The listener is plain HTTP, so on a non-loopback `--host` a token mode logs a
+WARN that tokens cross the network in clear; use it on a trusted network or
+behind TLS termination. Without `--client-auth` a loopback proxy behaves as
+it always has, which is what `ah` and the in-repository launchers rely on.
+
 ## Observability: the admin surface
 
 An operator needs to see what a running proxy holds — its CA, its capture
@@ -473,8 +565,9 @@ authentication and the exposition writer), `crate::remote::observability`
 The credentials that launch and run agent sessions never open the admin
 surface, and an admin credential never launches or carries a session:
 
-- **Device tokens** (`Proxy-Authorization`, the `DeviceTokenVerifier`) and
-  **session API keys** (`/prepare-session`'s `api_key`) are for sessions only.
+- **Device tokens** (`Proxy-Authorization`, the `DeviceTokenVerifier`),
+  **session API keys** (`/prepare-session`'s `api_key`) and the forwarding
+  proxy's **client tokens** (`--client-auth`) are for sessions only.
   The admin check never consults the device verifier (so an admin token never
   reaches the server's introspection endpoint either); a device token or a
   session key presented on an admin route is an unknown token: `401` with a
@@ -1153,6 +1246,33 @@ and Q64.
 Implemented (the processes run on separate `127.0.0.1` ports rather than in
 separate network namespaces, decision Q16):
 
+- **Client authentication of the forwarding proxy**
+  (`crates/llm-api-proxy/tests/proxy_client_auth.rs`, the real `proxy`
+  binary in front of a recording local backend): under a token mode, every
+  client route refuses a missing, unknown or malformed credential `401` with
+  the client realm's challenge and nothing reaches the backend; a valid token
+  in `Authorization`, `Proxy-Authorization` or `x-api-key` is served and the
+  backend sees neither the token, nor any copy of it in another header, nor
+  `Proxy-Authorization`; `/prepare-session` refuses weak session keys
+  `400`; a session idle past `--session-idle-timeout` is removed unasked and
+  its key refused, while one in use beside it stays; a busy session ends at
+  `--session-max-lifetime`, which `/prepare-session` reports as `expires_at`;
+  a group-readable
+  token file is a start failure; a prepared session key authenticates only a
+  session an authenticated client prepared and has not ended; `--host 0.0.0.0`
+  and `--host ::` without `--client-auth` refuse to start, and so do
+  `0.0.0.0`, `::`, a LAN address and an IPv4-mapped address with
+  `--client-auth none`, which serves local callers on `127.0.0.1`; a loopback
+  proxy without the flag serves local callers as before. A Responses
+  WebSocket opened with a session's key has its next turn refused
+  `session_ended` once the session ends, with nothing sent upstream
+  (`responses_ws_turns_stop_when_their_session_ends` in
+  `crates/llm-api-proxy/src/main.rs`); the same file shows that a Cursor
+  round, a slowly arriving request body and a WebSocket upgraded after its
+  session ended are refused with nothing sent upstream, and the session
+  manager's unit tests drive concurrent prepares, lookups, ends and sweeps. Unit tests cover the
+  mode parsing, the credential decision and the listener check
+  (`crates/llm-api-proxy/src/client_auth.rs`).
 - **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,
   the real binary on both commands): with no `--admin-auth` the status and
   metrics routes answer `404` while liveness is public; a device token (every

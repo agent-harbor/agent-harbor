@@ -328,7 +328,22 @@ cargo run -p llm-api-proxy -- proxy \
   --provider openai
 ```
 
-Use `--host 0.0.0.0` only when the service must be reachable from other machines. If the proxy is exposed beyond localhost, restrict access with firewall rules, a trusted network, or an authenticated reverse proxy.
+The proxy spends its provider key and its local backends for whoever it serves, so it authenticates its clients with `--client-auth` (see `specs/Remote-LLM-Proxy.md` § Client authentication of the forwarding proxy):
+
+- Without `--client-auth` it listens on a loopback `--host` only; `--host 0.0.0.0`, `::` or a LAN address refuses to start.
+- `--client-auth token-file:<PATH>` (one token in an owner-only `0600` file) or `--client-auth token-hashes:<PATH>` (`<sha256-hex> <label>` lines) requires a client token on every route but `/health`: `Proxy-Authorization: Bearer <token>`, `Authorization: Bearer <token>` or `x-api-key: <token>`. Every copy of the token, in any header, is removed before the request is forwarded, so it reaches no provider or backend. A session key prepared through `/prepare-session` (which itself needs the token, and refuses a key below an estimated 128 bits) also admits that session's requests, WebSocket turns included, until the session ends, stays unused for `--session-idle-timeout` seconds (default three days) or reaches `--session-max-lifetime` seconds (default thirty days). A request naming an ended or expired session is refused, never served with the proxy's own key.
+- `--client-auth none` serves every client without authentication, on a loopback `--host` only; with a non-loopback `--host` it refuses to start. A proxy reachable from other machines always needs a token mode.
+
+The listener is plain HTTP, so a token sent to a non-loopback `--host` crosses the network in clear: use a trusted network, or put TLS termination in front of the proxy.
+
+```bash
+printf '%s %s\n' "$(printf %s "$TOKEN" | sha256sum | cut -d' ' -f1)" laptop > client-tokens
+cargo run -p llm-api-proxy -- proxy \
+  --host 0.0.0.0 \
+  --port 18081 \
+  --provider openai \
+  --client-auth token-hashes:client-tokens
+```
 
 #### Local Backend Routing
 
@@ -339,6 +354,7 @@ cargo run -p llm-api-proxy -- proxy \
   --host 0.0.0.0 \
   --port 18081 \
   --provider openai \
+  --client-auth token-hashes:client-tokens \
   --backends http://gpu-001.local:8000,http://gpu-002.local:8000
 ```
 
@@ -365,7 +381,7 @@ cargo run -p llm-api-proxy -- proxy \
 Backend security notes:
 
 - Backend connections are plain HTTP unless the backend URL uses HTTPS.
-- Client headers are forwarded except hop-by-hop headers such as `host`, `connection`, `content-length`, and `transfer-encoding`.
+- Client headers are forwarded except hop-by-hop headers such as `host`, `connection`, `content-length`, and `transfer-encoding`, `Proxy-Authorization`, and the header that carried the client token.
 - Do not expose backend ports on an untrusted network.
 - Prefer local LAN, VPN, WireGuard, SSH tunnel, or mTLS/TLS termination for cross-host deployments.
 - Firewall both the proxy port and backend ports to the smallest required source range.
