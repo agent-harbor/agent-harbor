@@ -57,7 +57,10 @@ What the installer and the report print, and what to do:
   then prints `warning: ... Agent Harbor's pinned launcher is not installed
   yet, so this facet is not checking ...`, naming both work trees, and goes on
   **without Agent Harbor's checks**. Only the work tree the facet names is
-  checked. How shared hooks directories are served is still being decided
+  checked. (A main checkout that was moved, renamed or copied is not a linked
+  worktree: its commits and pushes are refused, naming the old and new path,
+  until you run `scripts/install-git-hooks.sh` in it.) How shared hooks
+  directories are served is still being decided
   (see the spec); until then, run the checks yourself in another worktree
   (`prek run --hook-stage pre-commit`), or commit from the checkout the facet
   names.
@@ -75,6 +78,10 @@ What the installer and the report print, and what to do:
   sha256`**: the slot was moved to `<event>.d/.unlisted-dispatcher` (never run)
   and the canonical dispatcher written. The report fails until you look at that
   file and delete it.
+- **`the facet-dispatcher in the slot was not executable`**: git skips a hook
+  file without its execute bit, and with it every facet. An install makes it
+  executable again (its contents are checked first); the report only names
+  it.
 - **`FAIL: ... .agent-harbor-v0 does not match K5`**: an earlier migration kept
   Agent Harbor's old wrapper there behind a bridge, and it has changed since.
   Restore it, or remove it together with `<event>.d/50-agent-harbor`.

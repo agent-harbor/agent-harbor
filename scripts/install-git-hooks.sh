@@ -880,10 +880,11 @@ ah_hooks_render_facet() {
 # use_flake) a shell that already is the dev shell. Native Windows has no Nix;
 # there prek runs directly.
 #
-# It runs its checks only in the work tree recorded above. Run from another
+# It runs its checks only in the work tree recorded above. Run from a linked
 # worktree that shares this hooks directory, it warns and lets the commit or
 # push go on, unchecked, until Agent Harbor's pinned launcher is installed;
-# the installer's report says what applies.
+# run from a moved, renamed or copied checkout, it refuses and asks for a
+# reinstall there.
 #
 # Do not edit: scripts/install-git-hooks.sh regenerates this file.
 
@@ -906,8 +907,27 @@ if [ -z "$ah_facet_top" ]; then
   case "$ah_facet_event" in post-*) exit 0 ;; esac
   exit 1
 fi
+# A linked worktree is one whose git directory is not the common one
+# (<common>/worktrees/<name>); a main checkout that was moved, renamed or
+# copied has the two equal, and its facet names the old path.
+ah_facet_linked=
 if [ "$ah_facet_top" != "$ah_facet_worktree" ]; then
-  # Interim, until Agent Harbor's pinned launcher is listed: another worktree
+  ah_facet_gitdir="$(git rev-parse --git-dir 2>/dev/null)" &&
+    ah_facet_gitdir="$(cd -P -- "$ah_facet_gitdir" 2>/dev/null && pwd -P)" || ah_facet_gitdir=
+  ah_facet_common="$(git rev-parse --git-common-dir 2>/dev/null)" &&
+    ah_facet_common="$(cd -P -- "$ah_facet_common" 2>/dev/null && pwd -P)" || ah_facet_common=
+  if [ -n "$ah_facet_gitdir" ] && [ -n "$ah_facet_common" ] && [ "$ah_facet_gitdir" != "$ah_facet_common" ]; then
+    ah_facet_linked=1
+  fi
+  if [ -z "$ah_facet_linked" ]; then
+    echo "git hook $ah_facet_event: Agent Harbor's facet $0 was installed for the work tree $ah_facet_worktree, and git runs it in $ah_facet_top, which is not a linked worktree of it: the checkout was moved, renamed or copied." >&2
+    echo "Run scripts/install-git-hooks.sh in $ah_facet_top to install the facet for its new path, then run the $ah_facet_event again." >&2
+    case "$ah_facet_event" in post-*) exit 0 ;; esac
+    exit 1
+  fi
+fi
+if [ -n "$ah_facet_linked" ]; then
+  # Interim, until Agent Harbor's pinned launcher is listed: a linked worktree
   # sharing this hooks directory is warned, not refused, and its checks do not
   # run (specs/Repository-Git-Hooks.md, "Body, where the hooks directory is
   # run by more than one checkout").
@@ -1193,11 +1213,22 @@ ah_hooks_event() {
   absent | current | older)
     if [ -n "$report" ]; then
       [ "$kind" = current ] || say "$event: would write the facet-dispatcher into the slot ($([ "$kind" = absent ] && echo "it is empty" || echo "it holds an older revision"))."
+      [ "$kind" != current ] || [ -x "$slot" ] ||
+        say "$event: the facet-dispatcher in the slot is not executable, so git runs no facet for $event; an install makes it executable (mode 0755)."
     else
       ah_hooks_ensure_d "$d" || {
         fail "$event: cannot create $d"
         return 0
       }
+      # A current dispatcher (its sha256 checked by ah_hooks_kind) whose
+      # execute bit is clear is skipped by git, and with it every facet.
+      if [ "$kind" = current ] && [ ! -x "$slot" ]; then
+        chmod 0755 -- "$slot" || {
+          fail "$event: cannot make the facet-dispatcher in $slot executable"
+          return 0
+        }
+        say "$event: the facet-dispatcher in the slot was not executable, so git ran no facet; made it executable (mode 0755)."
+      fi
       if [ "$kind" != current ]; then
         ah_hooks_write_dispatcher "$slot" || {
           fail "$event: cannot write the facet-dispatcher into $slot"

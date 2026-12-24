@@ -119,7 +119,10 @@ The installer writes, replaces or leaves the slot `H/<event>` exactly as the
 facet composition's "What an installer does" says:
 
 - A slot is a dispatcher only when its sha256 is on the listed set. The current
-  revision is left as it is, and an older listed one is replaced.
+  revision is left as it is, and an older listed one is replaced. ✓ The
+  current revision with its execute bit clear, which git skips together with
+  every facet, is made executable (mode `0755`) after its sha256 check; that
+  is the only change made to it.
 - A marker line alone counts for nothing. A slot that carries the dispatcher's
   marker but no listed sha is moved, unchanged, to
   `H/<event>.d/.unlisted-dispatcher` (or `.unlisted-dispatcher.<n>`), a name the
@@ -152,16 +155,22 @@ Serves: RGH-REQ1.
   1. It records that checkout's work tree on a fixed header line,
      `# facet-worktree: <absolute path>`.
   2. At run time it compares that path with the work tree git runs the hook in
-     (resolved as for `H`). ✓ When they differ, until the pinned launcher below
-     is listed, it warns and exits 0 on every event: the warning names both
-     paths, says that the hooks directory is now shared by several worktrees
+     (resolved as for `H`). ✓ When they differ and git runs the hook in a
+     checkout that is not a linked worktree (`git rev-parse --git-dir` equals
+     `--git-common-dir`: the main checkout was moved, renamed or copied, and
+     the facet names its old path), it exits 1 on a blocking event, naming both
+     paths and saying to run `scripts/install-git-hooks.sh` there again; on a
+     `post-*` event it only reports. ✓ When they differ in a linked worktree
+     (its git directory is not the common one), until the pinned launcher
+     below is listed, it warns and exits 0 on every event: the warning names
+     both paths, says that the hooks directory is now shared by several worktrees
      and that the pinned launcher is not installed yet, so the facet is not
      checking that worktree's configuration, and that the installer's report
      says what applies. The commit or push goes on without Agent Harbor's
      checks; the main work tree's body is never run for the other worktree.
      On a `post-*` event it only reports, so `git worktree add` itself always
-     completes. ☐ Once the launcher is listed, a mismatch on a blocking event
-     is refused again (exit 1, with the same names). A work tree git runs the
+     completes. ☐ Once the launcher is listed, a linked worktree's mismatch on
+     a blocking event is refused again (exit 1, with the same names). A work tree git runs the
      hook in that cannot be resolved is refused on a blocking event now.
   3. Outside the dev shell, it enters the shell through the recorded work
      tree's `scripts/nix-env.sh` (for a nested checkout, its superproject's).
@@ -362,6 +371,13 @@ the real prek or python pre-commit also run in
     checked.
   - The refusal it becomes once the launcher is listed is kept as a test
     expected to fail until then.
+  - A main checkout moved or copied to another path is refused on a commit,
+    naming both paths and the reinstall; after the reinstall it is checked
+    again.
+- **A non-executable dispatcher.** A current dispatcher in the slot with its
+  execute bit clear (git then runs no facet) is made executable, mode `0755`,
+  by an install, after its sha256 check; the report names it and writes
+  nothing.
   - The installer then changes nothing in the shared directory, exits 0 and
     reports, and a second run is identical.
 - **Refusals.**

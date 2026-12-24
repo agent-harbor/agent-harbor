@@ -1268,6 +1268,73 @@ class SharedHooksDirectoryTests(HookFixture):
         self.assertIn("shared", result.stderr, self.log.hint())
 
 
+class MovedCheckoutTests(HookFixture):
+    """A facet naming another path in a checkout that is not a linked worktree."""
+
+    def relocate(self, how: str) -> Path:
+        self.commit()
+        self.take_marks()
+        moved = self.tmp / f"{how}-checkout"
+        if how == "moved":
+            self.repo.rename(moved)
+        else:
+            shutil.copytree(self.repo, moved, symlinks=True)
+        return moved
+
+    def test_a_moved_or_copied_main_checkout_is_refused(self) -> None:
+        for how in ("moved", "copied"):
+            with self.subTest(how=how):
+                self.install()
+                old = self.repo
+                moved = self.relocate(how)
+                try:
+                    result = self.commit(cwd=moved, expect=1)
+                    for text in (str(old), str(moved), "scripts/install-git-hooks.sh"):
+                        self.assertIn(text, result.stderr, self.log.hint())
+                    self.assertNotIn("warning", result.stderr, self.log.hint())
+                    self.assertEqual(self.take_marks(), [], self.log.hint())
+                    # Re-running the installer there records the new path.
+                    self.install(cwd=moved)
+                    self.commit(cwd=moved)
+                    self.assertEqual(
+                        self.take_marks(), ["prek:pre-commit"], self.log.hint()
+                    )
+                finally:
+                    self.take_marks()
+                    if how == "moved":
+                        moved.rename(old)
+
+    def test_a_linked_worktree_still_gets_the_warning(self) -> None:
+        self.install()
+        self.commit()
+        self.take_marks()
+        worktree = self.tmp / "linked"
+        self.run_ok(["git", "worktree", "add", "-q", "-b", "linked", str(worktree)])
+        result = self.commit(cwd=worktree)
+        self.assertIn("pinned launcher", result.stderr, self.log.hint())
+        self.assertEqual(self.take_marks(), [], self.log.hint())
+
+
+class DispatcherModeTests(HookFixture):
+    """A current dispatcher git would not run: its execute bit is clear."""
+
+    def test_a_non_executable_current_dispatcher_is_made_executable(self) -> None:
+        self.install()
+        slot = self.hook("pre-commit")
+        slot.chmod(0o644)
+        report = self.install("--report")
+        self.assertEqual(
+            stat.S_IMODE(slot.stat().st_mode), 0o644, "report writes nothing"
+        )
+        self.assertIn("not executable", report.stderr, self.log.hint())
+        self.install()
+        self.assertEqual(stat.S_IMODE(slot.stat().st_mode), 0o755, self.log.hint())
+        self.assertEqual(sha256(slot), DISPATCHER_SHA256, self.log.hint())
+        self.take_marks()
+        self.commit()
+        self.assertEqual(self.take_marks(), ["prek:pre-commit"], self.log.hint())
+
+
 class RefusalTests(HookFixture):
     """The layouts the installer refuses, writing nothing."""
 
