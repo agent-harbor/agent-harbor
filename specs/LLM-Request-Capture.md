@@ -1452,6 +1452,22 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   terminates TLS on a leaf for the `--public-name` values (DNS names or IP
   addresses) before it reads any request, so device-to-proxy traffic and the
   device token are encrypted in transit. It speaks HTTP/1.1.
+- <a id="remote-proxy-listener-bounds"></a>**Listener bounds.** A
+  connection that has not authenticated yet holds one of 256 slots from its
+  accept until its request is authenticated (or it closes); with every slot
+  held, a new connection is closed at accept, before its TLS handshake. It
+  must complete the handshake within 10 seconds and send its request head
+  within 10 seconds of it; the head and body together have 120 seconds. An
+  unfinished head is answered `408`. An authenticated request (an open
+  `CONNECT` tunnel or credential-shim link: until it closes) holds one of
+  its device's 512 slots and one of 4096 over every device; past either it
+  is refused `503` with `Retry-After: 1` and the JSON `error`
+  `remote_proxy_too_many_open_requests`. A request body is buffered only as
+  its bytes arrive, never by its announced `Content-Length` up front. Inside
+  an intercepted tunnel the client has 120 seconds to complete the inner TLS
+  handshake and to send each HTTP/1.1 request (`408` otherwise), and a
+  request whose `Host` names another host than the tunnel's is answered
+  `421` on its head, before its body is read.
 - `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`) and
   `ca.json` (`{sha256, not_after, rotated_at, name_constraints}`). They are
   generated on the first start and reused afterwards. The CA private key is
@@ -1523,7 +1539,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   anything else stops the start; the token is never accepted on the command
   line). A positive answer is cached for `--token-cache-ttl` seconds (default
   30, 0 disables the cache, never past the token's expiry); a negative answer
-  is never cached. When the server is unreachable or answers anything but an
+  is never cached. A token the proxy does not recognize (no answer that
+  accepted it is held and no open connection holds it) is asked about at
+  most 16 at a time and at most 32 in a burst refilled at 16 per second;
+  past either bound the ask is not sent and the request is refused `503`
+  `remote_proxy_token_verifier_unavailable`, to be asked about again on its
+  next use. A recognized token is never held back by these bounds. When the server is unreachable or answers anything but an
   introspection result, a token the server has accepted before is accepted
   on its last good answer, and a token it never accepted is refused `503`
   (decision Q117, below): there is no fallback to an unauthenticated path.
@@ -1531,9 +1552,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   proxy holds in memory, so a tunnel opened earlier carries nothing more (a
   session only on disk, not used since the proxy started, is not closed; it
   is usable again only once the token is accepted again, which binding it
-  needs), and the tokens of open connections are
+  needs), and every connection open under it is closed, its tunnels
+  included. The tokens of open connections are
   verified again every `--token-revalidate-interval` seconds (default 30; 0
-  disables), so a revoked token stops even without a new connection.
+  disables), so a revoked token stops even without a new connection. This
+  revalidation asks the server past the positive cache, and its answer
+  replaces the cached one.
   Revalidation the server does not answer changes nothing: the token's
   capture sessions stay open and keep serving (decision Q117). With the
   server verifier the proxy also pushes its CA fingerprint report
@@ -1551,8 +1575,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - **The last good answer.** The server verifier keeps, for each token
     digest, the server's latest answer that accepted the token: the device
     id and the `expires_at` it carried. The positive cache is unchanged: past
-    `--token-cache-ttl` the token is asked about again, at admission and at
-    revalidation. Only an ask that gets no introspection result (the server
+    `--token-cache-ttl` the token is asked about again at admission, and
+    revalidation always asks. Only an ask that gets no introspection result (the server
     unreachable, the request timed out, a non-success status, a malformed
     answer) falls back to the last good answer, and it does so for as long
     as the server does not answer: there is no grace limit and no
@@ -1562,8 +1586,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - **What ends a token.** An introspection result that says the token is
     not active (revoked, expired or unknown), at admission or at
     revalidation, ends it at once: the request is refused `401`, every
-    capture session issued under the token is closed, and its last good
-    answer is dropped. A result whose `active` is `false` is such an answer
+    capture session issued under the token and every connection open under
+    it are closed, and its last good answer and cached acceptance are
+    dropped. A result whose `active` is `false` is such an answer
     whatever else it holds (a `reason` the proxy does not know counts as
     `unknown`), never a malformed one. Of two asks about one token in
     flight together, the answer to the later one decides: an `active`
@@ -1659,7 +1684,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     proxy restart too: a token revoked on the server while the proxy could
     not reach it is served from the file after a restart until the server
     answers. With the server
-    answering, a revocation is seen within `--token-cache-ttl`, as before.
+    answering, a revocation is seen by a new connection within
+    `--token-cache-ttl` and by an open one within
+    `--token-revalidate-interval`.
   - _Rationale:_ revoking a device credential is extremely rare, while hub
     downtime is common, especially during development. Before Q117 one
     unanswered revalidation closed every capture session of the token, and

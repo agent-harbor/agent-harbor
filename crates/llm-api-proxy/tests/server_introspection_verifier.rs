@@ -585,8 +585,8 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         "a revoked token cannot open a capture session"
     );
 
-    // The capture session issued under the token is closed: the tunnel opened
-    // before the revocation carries nothing more.
+    // The capture session issued under the token is closed, and so is the
+    // tunnel opened before the revocation.
     let session_dir = setup.state_dir.join("capture-sessions").join(&session_id);
     let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     while !session_dir.join("session.closed.json").exists() {
@@ -596,12 +596,9 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         );
         sleep(Duration::from_millis(100)).await;
     }
-    let (status, body) = h2_post(&mut inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
-    log.line(format!("in-tunnel after revocation: {status} {body}"));
-    assert_eq!(status, 502, "the stale tunnel is refused: {body}");
     assert!(
-        body.contains("remote_proxy_capture_session_expired"),
-        "{body}"
+        h2_connection_closed(&mut inner, PROVIDER_HOST).await,
+        "the tunnel opened before the revocation is closed"
     );
     sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -650,14 +647,9 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         }
         sleep(Duration::from_millis(100)).await;
     }
-    let (status, body) = h2_post(&mut other_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
-    assert_eq!(
-        status, 502,
-        "the open tunnel is refused after revalidation: {body}"
-    );
     assert!(
-        body.contains("remote_proxy_capture_session_expired"),
-        "{body}"
+        h2_connection_closed(&mut other_inner, PROVIDER_HOST).await,
+        "revalidation closes the open tunnel"
     );
     sleep(Duration::from_millis(300)).await;
     assert!(

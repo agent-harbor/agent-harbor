@@ -92,7 +92,9 @@ pub use injection::{
     SelectionRequest, UpstreamCredential, UpstreamCredentialSource,
 };
 pub use selection::{LimitBook, SelectionReason, SelectionSettings};
-pub use server::{RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride};
+pub use server::{
+    ListenerLimits, RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride,
+};
 pub use server_verifier::{
     CaChangeSink, DEFAULT_TOKEN_CACHE_TTL, ManualClock, RegistrationPusher, ServerClient,
     ServerIntrospectionVerifier, ServiceToken, SystemClock, VerifierClock,

@@ -2651,6 +2651,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         token_revalidate_interval: optional_interval(args.token_revalidate_interval),
         admin: admin_auth,
         admin_listen: args.admin.admin_listen,
+        limits: llm_api_proxy::remote::ListenerLimits::default(),
     })
     .await?;
     let addr = server.local_addr()?;
