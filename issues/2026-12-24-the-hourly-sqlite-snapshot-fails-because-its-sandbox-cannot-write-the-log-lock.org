@@ -1,0 +1,52 @@
+#+TITLE: The hourly SQLite snapshot fails: its sandbox cannot write the log lock under the hub's home
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor 1da0d161 plus the retained-volume follow-up (uncommitted tree), appliance boot test, machine =acmehub=; the unit is unchanged since before 7813656e
+  :area: nix/nixos-modules/ah-fleet-hub.nix (=systemd.services.ah-hub-sqlite-backup=); crates/ah-logging (the default log file of =ah server=)
+  :spec: specs/Encrypted-Chat-History-Database.md, item 11 (the backup command, used by the fleet hub's hourly snapshot)
+  :kind: defect
+  :severity: high (no SQLite hub that enables the snapshot gets one: every run of the unit fails)
+  :END:
+
+* Observed
+
+  In the appliance boot test, the hourly timer of =acmehub= fired when the
+  guest clock passed 13:00 UTC, and the unit failed at once:
+
+  #+begin_example
+  ah-hub-sqlite-backup[1720]: Error: opening log lock /var/lib/ah/.local/share/agent-harbor/acp-access-point.log.lock
+  ah-hub-sqlite-backup[1720]: Caused by:
+  ah-hub-sqlite-backup[1720]:     Read-only file system (os error 30)
+  systemd[1]: ah-hub-sqlite-backup.service: Failed with result 'exit-code'.
+  #+end_example
+
+  The unit sets =HOME= to the state directory (the daemon key's loader
+  needs it) and runs =ah server backup-database=. Like every =ah server=
+  command, that opens its default log file under
+  =${XDG_DATA_HOME:-$HOME/.local/share}/agent-harbor=, with a lock beside
+  it. The unit's sandbox is =ProtectSystem=strict= with
+  =ReadWritePaths= naming only the backups directory, so the log lock
+  cannot be created and the command exits before it snapshots anything.
+
+  Earlier boot test runs passed only because no machine was running at
+  the top of an hour: the timer is =OnCalendar=hourly=, so whether the
+  test sees the unit run depends on the wall clock.
+
+* Expected
+
+  specs/Encrypted-Chat-History-Database.md, item 11: the fleet hub's
+  hourly snapshot copies the database with =ah server backup-database=.
+  The command must succeed inside the unit's sandbox, and the unit's
+  logs belong in the journal.
+
+* Suggested direction
+
+  - Give the unit a writable log location of its own, as the selection
+    unit does (=AH_LOG_FILE= under its =RuntimeDirectory=), rather than
+    widening =ReadWritePaths= to the hub's home on the volume.
+  - Make the boot test run the unit once, explicitly (=systemctl start
+    ah-hub-sqlite-backup.service= on a SQLite hub, then check that a
+    snapshot exists), so the result no longer depends on the clock.
