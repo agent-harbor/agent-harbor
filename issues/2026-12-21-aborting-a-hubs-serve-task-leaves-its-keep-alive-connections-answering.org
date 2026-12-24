@@ -1,0 +1,103 @@
+#+TITLE: Aborting a hub's serve task leaves its accepted keep-alive connections answering, so daemons still reach a hub that was stopped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-21
+  :observed_in: agent-harbor @ 435e94412b
+  :area: crates/ah-rest-server/src/server.rs, crates/ah-server/tests/captcha_ledger_hub.rs
+  :kind: triage
+  :source: acquisition-gaps exit interview, 2026-12-21
+  :END:
+
+* Observed
+
+  AQ13's evidence (=milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=,
+  the evidence of 2026-12-13 from a Linux CI host) records it:
+
+  #+begin_quote
+  The hub is cut off through a loopback TCP relay the test stops,
+  since aborting the hub's server leaves the pools' keep-alive connections
+  answering.
+  #+end_quote
+
+  and the test carries the workaround, =Relay= in
+  =crates/ah-server/tests/captcha_ledger_hub.rs=:
+
+  #+begin_quote
+  The network between the daemons and the hub: a loopback TCP relay to
+  the hub. Stopping it closes every connection it carries and refuses new
+  ones, as an outage would; stopping the hub's server alone would leave the
+  connections the daemons' pools keep alive answering.
+  #+end_quote
+
+  The test starts the hub with =tokio::spawn(async move { let _ = bound.serve().await; })=
+  (=start_server=) and drops the task's handle, so the test as landed aborts
+  nothing; that "aborting the hub's server" meant aborting that task is
+  inferred.
+
+* Expected
+
+  Not specified. Proposed, as triage: aborting the task that runs
+  =BoundServer::serve= stops only its accept loop. =axum::serve= runs each
+  accepted connection on a task of its own, which the abort does not reach,
+  so those connections keep answering until their client closes them. That
+  is expected behaviour of an abort, not of a shutdown. The supported stop is
+  the graceful one: =BoundServer::serve= waits on =shutdown_signal= (SIGINT
+  or SIGTERM) and =BoundServer::serve_with_shutdown= takes a caller-owned
+  signal, both through =with_graceful_shutdown= on a plain listener
+  (=tls_serve::serve_tls= on a TLS one), which is meant to close idle
+  keep-alive connections as it drains. It would be a shutdown defect if
+  either of these left keep-alive connections answering, or if any
+  production path stops a hub by aborting its serve task. Neither is
+  established yet.
+
+* Evidence
+
+  The observation is the AQ13 author's (2026-12-13), recorded in the
+  milestone and the test comment above; no output of it is quoted there.
+  The reading of =serve=, =serve_with_shutdown= and =shutdown_signal= is
+  from =crates/ah-rest-server/src/server.rs= at =435e94412b=. That each
+  accepted connection runs on a =tokio::spawn= task of its own, which an
+  abort of the serve task does not reach, is read from axum 0.7.9's
+  =src/serve.rs= (the version =ah-rest-server= locks), not measured. That a
+  graceful shutdown closes the daemons' keep-alive connections is inferred
+  from axum's =with_graceful_shutdown=, not measured here.
+
+* Suggested direction
+
+  - If the graceful path closes them: the test stops the hub through
+    =serve_with_shutdown= and a oneshot signal and drops the relay, and the
+    milestone's sentence is corrected; nothing in the server changes.
+  - If it does not: a shutdown defect in =BoundServer=. A drain deadline
+    after which remaining connections are dropped, with a test that a
+    daemon's pooled connection gets a refusal, not an answer, after the
+    hub's shutdown.
+
+* Related
+
+  - AQ13 in =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=.
+  - =specs/Auto-Daemonization.md= § "Graceful shutdown" (the daemon's
+    SIGTERM/SIGINT shutdown).
+  - =issues/2026-12-10-daemon-graceful-shutdown-does-not-drain-in-flight-requests-for-up-to-5-seconds.org=
+    (the same =serve= path in the daemon, whose REST server is aborted at
+    its =rest-stop= phase).
+
+* Confirmation
+
+  Not yet confirmed. In =captcha_ledger_hub.rs=, start the hub through
+  =serve_with_shutdown(rx)=, reserve once from a daemon (its pool now holds a
+  keep-alive connection), fire the signal and wait for =serve= to return,
+  then reserve again: =cap_unavailable= means the graceful path closes the
+  connection (the issue is the test's and the milestone's wording); a
+  =Reserved= answer means a shutdown defect. The same sequence with the
+  serve task aborted instead is expected to answer, which is the recorded
+  observation.
+
+* Decision needed
+
+  Is stopping a hub by aborting its serve task a supported way to stop it
+  (then this is a shutdown defect to fix), or is only the graceful signal
+  supported (then the test should use =serve_with_shutdown=, pending the
+  confirmation above)? Owner: whoever owns =ah-rest-server='s serving
+  lifecycle.

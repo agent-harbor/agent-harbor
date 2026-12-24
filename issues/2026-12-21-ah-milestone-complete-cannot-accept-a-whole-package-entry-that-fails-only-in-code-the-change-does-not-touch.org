@@ -1,0 +1,83 @@
+#+TITLE: ah milestone complete cannot accept a whole-package verification entry that fails only in code the change does not touch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-21
+  :observed_in: agent-harbor @ 435e94412b
+  :area: crates/ah-cli/src/milestone.rs, crates/ah-cli/src/lint/status_gate.rs, ah-lib/specs/Milestones-Files.md, AGENTS.md
+  :kind: divergence
+  :source: acquisition-gaps exit interview, 2026-12-21
+  :END:
+
+* Observed
+
+  Closing AQ6 on a macOS workstation on 2026-12-19 (=ah= 0.6.28 from the Nix profile), the
+  verification entry =just test-rust-package-focused ah-rest-server
+  --no-fail-fast --lib --test <each of the crate's 347 integration targets>=
+  recorded the complete package run of 2026-11-18 as =failing=: 154 of 3914
+  tests failed, none in AQ6's changed code (17 cleared once the build steps
+  the focused recipe skips had run; 137 predate the change and are filed in
+  issues/). =ah milestone complete AQ6
+  milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=
+  refused:
+
+  #+begin_example
+    [3/4] Verification criteria... FAIL
+      AQ6 verification 'just test-rust-package-focused ah-rest-server --no-fail-fast --lib --test <each of the crate's 347 integration targets>' status is 'failing 2026-11-18 (AQ6 package verification), no failure on the changed path: ...
+  Error: milestone AQ6 not closed: 1 verification criterion/criteria not satisfied
+  #+end_example
+
+  The only way through was to rewrite the entry: it was decided to
+  narrow it to AQ6's own targets with their passing runs and keep the
+  complete run as a note, still failing (landed in =f2deb07803=, commit
+  =a01ba9c560=). Nothing in the file format let the record say "fails, only
+  outside the change, accepted by <who> on <date>" the way an =addressed:=
+  line does for a deliverable row.
+
+* Expected
+
+  The two rules disagree:
+
+  - =AGENTS.md= § "Testing your changes": "A failure in code the change does
+    not touch is not a blocker."
+  - =ah-lib/specs/Milestones-Files.md= § "Completion Phase" item 2, "All
+    verification tests have status =passing=", enforced by gate 3 of
+    § "Closing a Milestone: =ah milestone complete=" (gate 3 in
+    =crates/ah-cli/src/milestone.rs= calls =verification_is_passing= in
+    =crates/ah-cli/src/lint/status_gate.rs=, which accepts =passing=/=passed=
+    and their =completed=/=done= aliases, nothing else).
+    The spec gives deliverable rows a decided alternative (=addressed:= with
+    =finding= or =not-applicable=, a named human and a date) and verification
+    entries none.
+
+  Which one yields is not specified. Proposed: the milestones format gains a
+  decided, visible way to accept a failing entry whose failures are outside
+  the change (the analogue of =addressed:=, naming the decider, the date and
+  the issue files the failures are filed in), printed by the gate as
+  deliverable alternatives are; or AGENTS.md says that a milestone's
+  verification entries must be scoped to the changed paths when written, so
+  that a whole-package run is a note and never an entry.
+
+* Evidence
+
+  The refusal above is the output of that command on that workstation on 2026-12-19, at
+  =agents= =cda2fc5301= plus the uncommitted close-out edit. The narrowed
+  entry and the kept note are in AQ6 at =f2deb07803=
+  ("The complete ah-rest-server package run (2026-11-18, AQ6 package
+  verification)").
+
+* Suggested direction
+
+  The =addressed:=-style alternative keeps the full run as the entry and
+  makes the acceptance explicit and reviewable, at the cost of a new
+  grammar in the schema, the linter and gate 3. Scoping entries at writing
+  time needs no tool change but relies on authors, and leaves the next
+  milestone written the other way in the same spot.
+
+* Related
+
+  - =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org=
+    (no recorded baseline, so "fails only outside the change" is re-derived
+    every time).
+  - =issues/2026-11-29-milestone-complete-run-tests-runs-no-test-so-closure-trusts-whatever-verification-status-the-file-records.org=.
