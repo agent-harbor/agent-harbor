@@ -1,0 +1,127 @@
+#+TITLE: The NixOS activation step runs Nix's auto-GC in the initrd, before /home is mounted, and deletes every home profile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: gpu-server-002 boot c994a9b3 (2026-11-29 05:09), gpu-server-001 boot 60648ae6 (2026-11-26 17:45); system closure =nixos-system-gpu-server-002-26.05.20261006.b253099=, Nix 2.34.8, module from agent-harbor/nixpkgs =agent-harbor-26.05= @ 2eb8b8b474c1. nixos-ci-bare-004 suspected (same symptom after OOM reboots), not checked: unreachable over SSH when this was recorded.
+  :area: agent-harbor/nixpkgs =nixos/modules/services/misc/agent-harbor.nix= =system.activationScripts.agentHarborActivateInstalledVersion=
+  :END:
+
+* Observed
+
+  On fleet hosts that boot with a systemd initrd, a reboot (in the cases
+  seen, after an OOM crash) leaves the user's home environment gone: every
+  Home Manager generation and the =~/.nix-profile= user environment are
+  deleted from the store, =~/.config/systemd/user/*.service= and the dotfile
+  symlinks dangle, and user services fail with "Failed to open
+  ~/.config/systemd/user/ai-restore-at-boot.service: No such file or
+  directory". Programs started before the next =home-switch= run without
+  their configuration (on gpu-server-002 the =ai= tmux server came up without
+  =~/.tmux.conf=).
+
+  gpu-server-002, boot of 2026-11-29 (journal, =initrd-nixos-activation-start=):
+
+  #+begin_example
+  05:09:49 running auto-GC to free 41228173312 bytes
+  05:09:49 finding garbage collector roots...
+  05:09:52 removing stale link from "/nix/var/nix/gcroots/auto/igsnqxhcq6jx995ixvgx2p8wfsrpqcvp" to "/home/zahary/.local/state/nix/profiles/home-manager-70-link"
+  05:09:52 removing stale link from "/nix/var/nix/gcroots/auto/rhap4z1fix28y9r5vhfff2fp9wd5sfm8" to "/home/zahary/.local/state/home-manager/gcroots/current-home"
+  ...      (14871 "removing stale link" lines, all targets under /home or /var/lib/github-runner-work)
+  05:09:56 deleting '/nix/store/h2nm4wfpq98fcmlfla1arbd0yydlzh0v-home-manager-generation'   <- the current generation
+  05:09:56 deleting '/nix/store/lxininzq1gv1mh3za06dava9imsx41d0-user-environment'         <- ~/.nix-profile
+  05:10:02 deleted more than 41228173312 bytes; stopping
+  05:10:02 /var/lib/agent-harbor/nix-gcroots/daemon-i5bjkixmx1bxq9jxm6xhxgpd0mmw2kkc-agent-harbor-fleet-server
+  #+end_example
+
+  The last line is the output of the =nix-store --add-root= call below; it is
+  the store operation whose auto-GC ran first. gpu-server-001 shows the same
+  sequence on 2026-11-26 17:45:46 ("running auto-GC to free 36370120704
+  bytes", its current =home-manager-generation= deleted, 28381 stale-link
+  removals under /home).
+
+  Both hosts: =/home= is its own ZFS dataset (=zfs_root/root/home=), not
+  =neededForBoot=; =min-free = 32 GiB=, =max-free = 64 GiB= (infra
+  =modules/default-server-config/nix.nix=).
+
+* Cause
+
+  1. With =boot.initrd.systemd.enable=, NixOS runs the activation script from
+     the initrd: =initrd-nixos-activation.service= does =chroot /sysroot
+     $closure/prepare-root= before =initrd-switch-root= (nixpkgs
+     =nixos/modules/system/boot/systemd/initrd.nix=). Only =neededForBoot=
+     file systems are mounted then; =/home= is not.
+  2. The module's activation snippet runs a store operation there:
+
+     #+begin_example
+     nix-store --add-root /var/lib/agent-harbor/nix-gcroots/daemon-<pkg> --indirect --realise <pkg>
+     #+end_example
+
+     No =nix-daemon= runs in the initrd, so =nix-store= (root) opens the
+     local store directly and applies =min-free= itself. When the store's
+     pool is below =min-free= (common on these hosts: the pool is shared with
+     a large /home), it runs auto-GC in-process before the realise.
+  3. That GC resolves the indirect roots in =/nix/var/nix/gcroots/auto=.
+     Every root pointing into the unmounted =/home= does not resolve, so Nix
+     treats it as stale, removes the registration, and the paths it held are
+     garbage. User profiles (=~/.local/state/nix/profiles/*=), Home Manager's
+     =current-home=, and every Reprobuild/dev-env root under /home are
+     deleted, current generation included.
+
+  The damage outlives the boot: the =gcroots/auto= links are gone, so after
+  =home-switch= relinks the files, =home-switch= re-registers only
+  =current-home=; =profile-N-link= stays unrooted (on gpu-server-002 it had
+  to be re-added by hand with =nix-store --add-root … --indirect=), and all
+  older generations are lost.
+
+  The OOM crash is only how these hosts came to reboot; any boot with the
+  store below =min-free= does the same.
+
+* Expected
+
+  NixOS activation must not run a garbage collection, and must not do any
+  store operation that can, while the system is not fully mounted. A boot
+  never deletes paths reachable from a user's GC roots.
+  (=specs/Daemon-Hot-Upgrades.md= and =specs/Live-Upgrades.md= describe
+  activation pinning the daemon root; neither intends it to collect.)
+
+* Suggested direction
+
+  In order of preference, in the module:
+
+  - Do no store operation in =system.activationScripts= at all. The package
+    is in the system closure, so it is valid and already rooted through
+    =/run/current-system= during activation. Pin the daemon root in a
+    oneshot ordered =After=local-fs.target= (or in the daemon unit's
+    =ExecStartPre=), where /home is mounted and =nix-daemon= serves the
+    request.
+  - If the step must stay in activation: skip it when
+    =IN_NIXOS_SYSTEMD_STAGE1= is set (the hand-over re-runs on the first
+    =switch-to-configuration=), and always call =nix-store --option min-free
+    0 --option max-free 0 …= so the call can never start a GC.
+
+  Apply the same =min-free 0= guard to the =nix-store --add-root= calls in
+  =nix/nixos-modules/ah-user-daemon.nix= (=system.userActivationScripts=) and
+  =nix/home-manager-module.nix=. They run with /home mounted, so they cannot
+  delete roots this way, but they can still start a 30+ GiB GC on the
+  activation path.
+
+  Regression test (NixOS VM test): systemd initrd, a separate /home file
+  system without =neededForBoot=, a user with an indirect root under /home
+  (a profile link), =services.agent-harbor.enable=, and =min-free= set
+  above the free space. Reboot and assert that the profile's store path is
+  still valid and its =gcroots/auto= link still exists.
+
+  Fleet-side mitigations until the fix lands (infra): =fileSystems."/home".neededForBoot
+  = true= on the affected hosts, or keep their stores above =min-free=.
+
+* Related
+
+  - infra =tests/m3-phase-deployment.nix= (2026-11-01): the same
+    "=nix-store --realise= below =min-free= runs auto-GC first" hazard, met
+    on the deploy health check; infra#2039 (a client's =min-free = 0= turns
+    the in-daemon auto-GC off for its connections).
+  - =issues/2026-11-04-the-home-manager-hand-over-step-aborts-the-switch-when-pinning-the-daemon-gc-root-fails.org=,
+    the same =--add-root= call in the Home Manager module.
+  - dotfiles =docs/main-manager.md=, "check the home environment after an
+    OOM crash" (fe7d32c), the operator-side symptom this explains.
