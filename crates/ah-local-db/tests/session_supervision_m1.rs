@@ -7050,8 +7050,7 @@ impl SessionObligationLifecycleProbe for ObligationWriterBetweenReadAndWrite {
     }
 }
 
-/// The defect of
-/// `issues/2026-12-12-an-ended-runner-report-that-meets-a-busy-sqlite-ledger-is-dropped-and-the-session-is-never-recovered.org`
+/// The defect of the internal issue record
 /// (Agent Session Supervision §3.3 rules 3 and 4, "Storing on a busy
 /// ledger"; §4 "The supervisor pass over an ended runner report" acts only on
 /// a stored `ended` report), on a file-backed WAL SQLite ledger and on
@@ -7113,10 +7112,12 @@ async fn test_session_supervision_runner_report_is_stored_past_a_concurrent_writ
             let before = store.get(&session_id).await?.context("the admitted obligation")?.revision;
             let not_json = match db.backend() {
                 DatabaseBackend::Sqlite => {
-                    "UPDATE session_obligations SET latest_heartbeat_json = 'not json'                      WHERE session_id = ?"
+                    "UPDATE session_obligations SET latest_heartbeat_json = 'not json' \
+                     WHERE session_id = ?"
                 }
                 DatabaseBackend::Postgres => {
-                    "UPDATE session_obligations SET latest_heartbeat_json = 'not json'                      WHERE session_id = $1"
+                    "UPDATE session_obligations SET latest_heartbeat_json = 'not json' \
+                     WHERE session_id = $1"
                 }
             };
             let mut failures = Vec::new();
@@ -7131,7 +7132,10 @@ async fn test_session_supervision_runner_report_is_stored_past_a_concurrent_writ
                         .execute(db.pool())
                         .await?
                         .rows_affected();
-                    anyhow::ensure!(changed == 1, "{backend}: the stored report was not replaced");
+                    anyhow::ensure!(
+                        changed == 1,
+                        "{backend}: the stored report was not replaced"
+                    );
                 }
                 let report = runner_report(&session_id, Some(5), kind, round);
                 let outcome = store.record_runner_report(&report).await;

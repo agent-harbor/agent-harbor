@@ -1401,7 +1401,7 @@ pub trait SessionObligationLifecycleProbe: Send + Sync {
     /// Observe [`SessionObligationStore::record_runner_report`] between its
     /// read of the obligation row and its conditional write of the report,
     /// inside its transaction, so a test can commit a concurrent writer at
-    /// exactly that point (`issues/2026-12-12-an-ended-runner-report-that-meets-a-busy-sqlite-ledger-is-dropped-and-the-session-is-never-recovered.org`).
+    /// exactly that point (internal issue record).
     async fn runner_report_read(&self, _session_id: &str) {}
 }
 
