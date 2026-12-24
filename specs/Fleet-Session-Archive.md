@@ -1892,18 +1892,17 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     its URL in the sample.
     - The sample has the columns `source state url created closed`. Only
       `url` is used.
-    - The baseline directory holds `<stem>.tsv`, and may hold
-      `<stem>.<host>.tsv`, a rerun for one host that did not answer the
-      first time. The columns are those of `find`: `rank`, `host`, `agent`,
-      `session`, `touched`, `cwd`, `first`, `last`, `live`, `file`. Files that
-      do not end in `.tsv` are not read.
+    - The baseline directory holds `<stem>.tsv`. The columns are those
+      of `find`: `rank`, `host`, `agent`, `session`, `touched`, `cwd`, `first`,
+      `last`, `live`, `file`. Files that do not end in `.tsv` are not read.
     - Each results directory holds `<stem>.json`, the JSON output of
       `ah search --sessions` at `--limit 100` ([CLI/search.md](CLI/search.md),
       "Session search output"): in the first directory for the pull
       request's URL, in the second for a sentence of its body.
-  - **Merging a rerun (to be confirmed against the baseline's own
-    `summarize.sh`).** A pull request's baseline is the union of the rows of
-    all its files. A rerun adds sessions and never removes one.
+  - **Reruns are ignored.** A `<stem>.<host>.tsv` beside `<stem>.tsv` is the
+    output of a rerun for a host that did not answer the first time. Its rows
+    are already in `<stem>.tsv`, under the host's short name, so it is not
+    read: reading both would count a session under two hosts.
   - **Sessions, not rows.** A row's session is keyed by the agent's native
     session id, as an import registers it (§3): for `claude` the last
     component of `session` (`find` writes a sub-agent as
@@ -1912,46 +1911,52 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     else `session` itself. Keys ignore case. Rows with one key are one
     session, whichever hosts hold a copy.
   - **What must be found.** Every session with a row ranked `LINKED` or
-    `CREATED` and not marked `+TRIAGE`: the candidates for the pull request's
-    creator and closer. The baseline cannot narrow them further, because
-    `touched` is when a session _first_ linked the pull request, not when it
-    closed it. The other sessions are counted and do not affect the verdict:
-    those that only mention the pull request (`MENTION`), those that were
-    running when it was opened (`ACTIVE`), and those marked `+TRIAGE`, which
-    ran the search tool themselves (to be confirmed: a triage session may
-    have closed a pull request).
+    `CREATED`: the candidates for the pull request's creator and closer. The
+    baseline cannot narrow them further, because `touched` is when a session
+    _first_ linked the pull request, not when it closed it. A row marked
+    `+TRIAGE` (its session ran the search tool itself) counts too, since a
+    triage session can be the closer. Sessions that must be found only
+    because of such rows are counted apart from the others. Sessions that
+    only mention the pull request (`MENTION`) or were running when it was
+    opened (`ACTIVE`) are counted and do not affect the verdict.
   - **Found.** A search finds a session when one of its hits has the
     session's key: a hit's `native_session_id` where it has one, else its
     `session_id`. Chat hits are not sessions of an agent and are ignored.
     Both searches must find it.
   - **Explained differences.** `--explained` has the columns `url`,
-    `session` and `reason`, `session` being a key as `--json` prints it. A missing session
-    listed there is explained. An entry that explains nothing is listed as
-    unused, so that a stale one is seen.
+    `session` and `reason`, `session` being a key as `--json` prints it. A
+    missing session listed there is explained. An entry that explains nothing
+    is listed as unused, so that a stale one is seen.
   - **Verdict.** A pull request is, in this order: `not-searched` when a
-    results file is absent, `missing` when a session is missing and not
+    results file is absent, `incomplete` when a results file reports an
+    `index_pending` above zero, `missing` when a session is missing and not
     explained, `explained` when every missing one is, `no-candidate` when the
     baseline has no session that must be found, else `found`. The comparison
-    is accepted when none is `not-searched` or `missing`. Where a search may
-    have missed a session for a reason of its own (it was `truncated`, it
-    names `unserved` parts, it reports an `index_pending` above zero, or its
-    hits reach its `limit`), the pull request is marked `incomplete-search`;
-    the verdict does not change.
+    is accepted when none is `not-searched`, `incomplete` or `missing`.
+  - **Incomplete searches.** A server that does not send `index_pending`
+    leaves unknown whether its index was complete: the comparison prints a
+    warning with the number of such results files. Where a search may have
+    missed a session for another reason (it was `truncated`, it names
+    `unserved` parts, or its hits reach its `limit`), the pull request is
+    marked `incomplete-search`. Neither changes the verdict.
   - **Strict input.** These are refused, with the reason on stderr, nothing on
     stdout and exit status `2`: a file whose header or columns are not as
     above, an unknown rank, a URL that is no GitHub pull request, two
     sample rows with one stem, a sampled pull request without a baseline
     file, a `.tsv` in the baseline that belongs to no sampled pull request, a
-    results file that is an error document or whose `schema_version` is not
-    `1`, and one whose echoed query (`request.q`) is not the pull request's
-    URL in the first directory, or contains it in the second.
-  - **Output.** A table with one line per pull request and one per missing
+    results file that is malformed, is an error document or whose
+    `schema_version` is not `1`, and one whose echoed query (`request.q`) is
+    not the pull request's URL in the first directory, or contains it in the
+    second.
+  - **Output.** A table with one line per pull request (found of required,
+    for each search, plain and `+TRIAGE` apart) and one per missing
     session, naming a session as `<host>:<key>`, a UUID cut to its first
     eight characters. With `--json`, one object of schema
     `ah.session-search-baseline-compare.v1` with full keys, which
     `--explained` takes. Neither prints a path or a working directory.
-  - **Exit status.** `0` whatever the verdicts. With `--require-accepted`, it
-    is `1` when the comparison is not accepted.
+  - **Exit status.** `1` when a pull request is `incomplete`: the searches
+    must be made again. Otherwise `0` whatever the verdicts, and with
+    `--require-accepted` `1` when the comparison is not accepted.
 
 ## 5. Resume
 
