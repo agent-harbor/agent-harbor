@@ -843,7 +843,9 @@ Every account the proxy's vault holds is on every per-account family (the
 families with an `account` label) from the first scrape after it is added
 until it is removed, used or not: a count or a state reads its idle value
 (0; `account_healthy` 1), and a reading reads its latest value, or NaN while
-it has none. The readings are `account_window_utilization_ratio` and
+it has none; `account_unspent_ratio` is also NaN once the window its reading
+was taken in has passed ([LOSS-AREQ2](Loss-Metrics.md#loss-areq2)). The
+readings are `account_window_utilization_ratio` and
 `account_window_reset_timestamp_seconds` (every account has its account-wide
 `weekly` and `rolling_5h` windows; other kinds and scoped windows once read),
 `account_unspent_ratio` and `account_hours_to_reset`. A family whose labels
