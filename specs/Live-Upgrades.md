@@ -2436,8 +2436,8 @@ capsule but did not say which binary a restart runs.
   in the current epoch's launch capsule (Agent-Session-Supervision.md §3),
   the one the session's agent last ran. Capsules are kept one per profile
   generation and epoch, immutable, and the obligation names the current one
-  (§3 "Launch capsules", manager decision 2026-12-10, pending the operator's
-  review); a target launch consumes it as its `ContinuationLaunchSpec`.
+  (§3 "Launch capsules", manager decision 2026-12-10, approved by the
+  operator on 2026-12-18); a target launch consumes it as its `ContinuationLaunchSpec`.
 - **Current agent executable**: what a new launch of the same agent with
   the same launch environment resolves now (§ Detecting a pending upgrade).
 - **Recorded runner payload** and **current runner payload**: the same pair

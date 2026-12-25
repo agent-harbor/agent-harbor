@@ -24,6 +24,8 @@ gethostname = { workspace = true }
 orgize = "0.10.0-alpha.10"
 regex = "1"
 rowan = "0.15"
+# `continuation_launch` checks a target's probed version against its profile's constraint.
+semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

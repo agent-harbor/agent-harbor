@@ -57,6 +57,9 @@ mod m3_instruction_delivery_and_races;
 #[path = "support/m3_recovery_evidence.rs"]
 mod m3_recovery_evidence;
 
+#[path = "support/m4_launch_capsules.rs"]
+mod m4_launch_capsules;
+
 static IDS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
