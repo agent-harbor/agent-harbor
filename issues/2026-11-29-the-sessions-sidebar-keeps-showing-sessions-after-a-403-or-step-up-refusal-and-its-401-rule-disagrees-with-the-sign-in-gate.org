@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision: what a 403 or step-up refusal hides)
+  :status: open (decided 2026-12-19: hide on 403 and unanswered step-up)
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 1281895a2f
   :area: specs/WebUI-Task-Details-Page.md, specs/WebUI-PRD.md, specs/WebUI-Task-Page-Load-Budget.md, webui/app/src/viewmodel/session-list-state-vm.ts
@@ -152,6 +152,25 @@
   already matched. This record stays open for part 1, which waits on the
   decision. An agent made the amendment; the operator accepts or reverts
   it.
+
+  2026-12-19: the operator chose (b). The commit "docs(specs): a 403 or
+  unanswered step-up hides the refused sessions" rewrites TDP-AREQ12's
+  design (a 403 or an unanswered step-up removes the refused workspace's
+  sessions and cached details, the focused session included, and shows the
+  refusal; a later success restores them; dropping their warm pages is
+  proposed), and LSB-26 with it, and marks the requirement implemented
+  except that removal; the commit "docs(specs): the session cache is keyed
+  by viewer" keys PLB-AREQ4's cache by viewer. What remains is code:
+  =applyFailure= and =staleMessage= in
+  =webui/app/src/viewmodel/session-list-state-vm.ts=, the session cache of
+  PLB-AREQ4 (the viewer key and removing a refused workspace's entries),
+  and the warm-item cache (closing the refused followers). The commit
+  "test(webui): a refusal of access removes the refused sessions" adds the
+  expected failure
+  =tdp_areq12_a_refusal_of_access_removes_the_refused_sessions= (=it.fails=)
+  in =webui/app/src/viewmodel/__tests__/session-list-state-vm.test.ts=; the
+  fix removes =.fails=. Not run (written on a host that runs no tests).
+  The end-to-end test under "Confirmation" stays owed.
 
 * Related
 
