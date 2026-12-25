@@ -1,0 +1,82 @@
+#+TITLE: The hosted login-mail plan receives login mail through SES and seals it under a shared server key
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 2b6689751f
+  :area: specs/Communication-Channels.md, specs/Email-Login-Link-Forwarding.md, milestones/2026-10-15-Inbound-Email.milestones.org, milestones/2026-10-16-Sensitive-Data-Sources.milestones.org
+  :kind: gap
+  :severity: medium
+  :source: operator decision on hosted login-mail custody, 2026-12-18
+  :END:
+
+* Observed
+
+  The hosted inbound-mail plan routes every address on
+  =mail.agent-harbor.com=, login addresses included, through Amazon SES: a
+  receipt rule writes the raw message to S3 and a Lambda adapter posts it to
+  the inbound message API (Inbound Email M6, deployed with the MX gated off).
+  The server then seals held login mail under =AH_INBOUND_LOGIN_MAIL_KEY=, a
+  key every replica holds (M6 provisioned it on both shared-server replicas;
+  M7's acceptance checks login mail through the SES adapter).
+
+  Along that path the provider's sign-in link or code is plaintext in SES, in
+  S3, in the Lambda and in the serving process, all operated by the vendor.
+
+  No AgentHarborOS confidential-VM holder exists yet: the Sensitive Data
+  Sources plan has a proof of concept of the client half only ("The real
+  AgentHarborOS confidential-VM holder" is outstanding).
+
+* Expected
+
+  =specs/Platform-Login-and-Credential-Sync.md= § Threat model, "Hosted login
+  mail": a hosted login mailbox runs in an AgentHarborOS instance in a
+  confidential VM, which receives the provider's mail itself and seals each
+  message on arrival to the mailbox owner's public key; the owner's client
+  verifies the instance's attestation before registering the mailbox.
+
+  =specs/Communication-Channels.md= § Email Channel: "Login mail is the
+  exception: SES never receives it." The login-mail domain's MX is the
+  instance, which terminates SMTP inside the TEE (MTA-STS in =enforce= mode),
+  runs DKIM/DMARC, correlation and extraction inside it, and seals each held
+  mail to its owner's X25519 public key. =specs/Email-Login-Link-Forwarding.md=:
+  on the hosted platform =take= returns the held mail still sealed, and the
+  owner's client or executor opens it.
+
+* Evidence
+
+  Read at =agents= 2b6689751f; nothing built or run. The specification
+  change that states the target is in the same change set as this record.
+
+* Suggested direction
+
+  1. The real holder: the Sensitive Data Sources deliverable for the
+     AgentHarborOS confidential-VM holder (SEV-SNP/TDX image, published
+     measurement log, networked transport).
+  2. A login-mail configuration of that holder: SMTP listener with STARTTLS
+     inside the TEE, an MTA-STS policy, the login-mail pipeline steps, and
+     sealing to the owner's X25519 public key.
+  3. =take= returning sealed mail on the hosted platform, and the client and
+     executor opening it (=crates/ah-rest-server=, =crates/ah-credentials=).
+  4. The client verifying the instance's attestation before =setup=.
+  5. Inbound Email M6/M7: the login-mail part leaves the SES receiver; SES
+     keeps non-login purposes. What the hosted platform offers for login mail
+     until the instance exists is awaiting the operator's decision, so M7 is
+     not re-planned here.
+
+* Related
+
+  - =specs/Sensitive-Store-Key-Custody.md= § An AgentHarborOS confidential VM as holder (KC-AREQ3)
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= (the real holder)
+  - =milestones/2026-10-15-Inbound-Email.milestones.org= M6, M7
+
+* Confirmation
+
+  Not yet confirmed: the target needs the instance, which does not exist.
+  What would demonstrate it, once the instance exists: a login mail delivered to the hosted
+  login-mail MX is held sealed, the serving database and process never hold
+  its plaintext (a scan of the held row and the server's logs finds neither
+  the link nor the code), and the owner's client opens it through =take=.
+  Control: the same flow on a self-hosted server holds the mail under the
+  deployment key, as today.
