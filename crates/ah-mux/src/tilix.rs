@@ -170,7 +170,7 @@ impl Multiplexer for TilixMultiplexer {
         // Add command if specified in init_command
         if let Some(init_cmd) = opts.init_command {
             debug!("Setting initial command: {}", init_cmd);
-            let custom_command = build_env_wrapped_command(init_cmd, None);
+            let custom_command = build_env_wrapped_command(init_cmd, None)?;
             args.extend_from_slice(&["--command".to_string(), custom_command]);
         }
 
@@ -239,7 +239,7 @@ impl Multiplexer for TilixMultiplexer {
             debug!("Setting initial command for split: {}", cmd);
 
             // Pass environment variables directly to build_env_wrapped_command from utils
-            let custom_command = build_env_wrapped_command(cmd, opts.env);
+            let custom_command = build_env_wrapped_command(cmd, opts.env)?;
             args.extend_from_slice(&["--command".to_string(), custom_command]);
         }
 
@@ -456,6 +456,7 @@ impl TestMultiplexer for TilixMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::words_printed_by;
     use ah_process_output::ReliableOutput;
     use tempfile::TempDir;
 
@@ -624,48 +625,32 @@ mod tests {
         );
     }
 
+    /// What `--command` is given for a workspace tool, run through bash in
+    /// place of Tilix: the tool's script gets its quotes and lines, and the
+    /// environment its values.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_wrap_command_with_special_chars() {
+        let value = "it's a value";
+        let wrapped = build_env_wrapped_command(
+            "/bin/sh -c 'printf \"%s\\0\" '\\''hello  world'\\'' \"$AH_VALUE\"\nprintf \"%s\\0\" end'",
+            Some(&[("AH_VALUE", value)]),
+        )
+        .expect("a valid name");
+
+        assert_eq!(words_printed_by(&wrapped), ["hello  world", value, "end"]);
+    }
+
     /// Test command path wrapping functionality
     #[test]
     #[serial_test::parallel(env)]
     fn test_wrap_command_with_path() {
-        let original_path = std::env::var("PATH").unwrap_or_default();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let wrapped =
+            build_env_wrapped_command(r#"printf '%s\0' "$PATH""#, None).expect("a valid name");
 
-        let cmd = "echo hello";
-        let wrapped = build_env_wrapped_command(cmd, None);
-
-        assert!(
-            wrapped.contains(&original_path),
-            "Wrapped command should contain PATH"
-        );
-        assert!(
-            wrapped.contains("bash -c"),
-            "Wrapped command should use bash -c"
-        );
-        assert!(
-            wrapped.contains(cmd),
-            "Wrapped command should contain original command"
-        );
-
-        let expected_format = format!("env PATH={} bash -c '{}'", original_path, cmd);
-        assert_eq!(wrapped, expected_format);
-    }
-
-    /// Test command wrapping with special characters
-    #[test]
-    #[serial_test::parallel(env)]
-    fn test_wrap_command_with_special_chars() {
-        let cmd = "echo 'hello world' && ls -la";
-        let wrapped = build_env_wrapped_command(cmd, None);
-
-        assert!(
-            wrapped.contains(cmd),
-            "Should preserve command with special characters"
-        );
-        assert!(
-            wrapped.starts_with("env PATH="),
-            "Should start with env PATH="
-        );
-        assert!(wrapped.contains("bash -c"), "Should use bash -c wrapper");
+        assert!(wrapped.starts_with("env PATH="), "{wrapped}");
+        assert_eq!(words_printed_by(&wrapped), [path]);
     }
 
     /// Test that run_command returns NotAvailable error (Tilix limitation)

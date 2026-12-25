@@ -43,6 +43,11 @@
   interpreted for escapes"), not executed.
   - =sed -n 836,863p crates/ah-mux/src/kitty.rs=
 
+* Update 2026-12-24
+  =run_command= types its line as given: the directory of the =cd= prefix is quoted, and every
+  backslash of the line is doubled for =send-text= (=issues/2026-12-24-a-pane-command-breaks-when-a-value-or-directory-contains-a-space-or-a-quote-so-no-workspace-tool-runs-in-a-wezterm-split.org=).
+  =send_text= passes its text to =kitty @ send-text= unchanged, and neither function passes =--=.
+
 * Suggested direction
   Pass the text on standard input (=send-text --match id:<pane> --stdin=;
   =command_output_with_timeout= already takes a stdin payload,

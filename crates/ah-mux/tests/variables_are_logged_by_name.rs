@@ -4,7 +4,8 @@
 //! Logs, spans and errors name the environment variables a pane is given and
 //! never show their values. Everything down to `trace` is captured, for the
 //! wrapper of `ah_mux::utils` and for a split of every backend that takes an
-//! environment. The terminals are stand-ins that do nothing.
+//! environment. The terminals are stand-ins that do nothing. With the same
+//! stand-ins: a name that cannot stand in a shell command line is an error.
 
 #![cfg(all(
     target_os = "linux",
@@ -24,7 +25,7 @@ use ah_mux::utils::build_env_wrapped_command;
 use ah_mux::{
     KittyMultiplexer, TilixMultiplexer, TmuxMultiplexer, WezTermMultiplexer, ZellijMultiplexer,
 };
-use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection};
+use ah_mux_core::{CommandOptions, Multiplexer, MuxError, SplitDirection, WindowOptions};
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::format::FmtSpan;
 
@@ -99,11 +100,68 @@ fn split(mux: &dyn Multiplexer) -> String {
     format!("{result:?}")
 }
 
+/// A directory with the stand-ins, which is all of `PATH`.
+fn stand_ins() -> tempfile::TempDir {
+    let bin = tempfile::tempdir().expect("tempdir");
+    for program in ["kitty", "tilix", "tmux", "wezterm", "zellij"] {
+        ah_test_process_tree::write_executable(bin.path().join(program), STAND_IN)
+            .expect("write a stand-in");
+    }
+    unsafe {
+        std::env::set_var("PATH", bin.path());
+        std::env::set_var("TMUX_TMPDIR", bin.path());
+        std::env::remove_var("ZELLIJ_SESSION_NAME");
+    }
+    bin
+}
+
+/// A backend that would write a variable into a shell command line or script
+/// opens no pane for a name that no shell assigns to, and says which it is.
+/// tmux writes one for a large environment.
+#[test]
+#[serial_test::serial(env)]
+fn a_name_that_no_shell_assigns_to_opens_no_pane() {
+    let _bin = stand_ins();
+    let long = "x".repeat(20_000);
+    let env = [("AH_LONG", long.as_str()), ("A B", "1")];
+    let options = CommandOptions {
+        env: Some(&env),
+        ..CommandOptions::default()
+    };
+    let window = WindowOptions {
+        env: Some(&env),
+        ..WindowOptions::default()
+    };
+    let pane = "3".to_string();
+    let split = |mux: &dyn Multiplexer| {
+        let direction = SplitDirection::Vertical;
+        mux.split_pane(None, Some(&pane), direction, None, &options, Some("true"))
+            .map(drop)
+    };
+    let tmux = TmuxMultiplexer::new().expect("tmux");
+    let results = [
+        ("tilix", split(&TilixMultiplexer::new().expect("tilix"))),
+        (
+            "wezterm",
+            split(&WezTermMultiplexer::new().expect("wezterm")),
+        ),
+        ("tmux split", split(&tmux)),
+        ("tmux window", tmux.open_window(&window).map(drop)),
+        ("tmux respawn", tmux.respawn_pane(&pane, "true", &options)),
+    ];
+    for (about, result) in results {
+        assert!(
+            matches!(&result, Err(MuxError::ConfigurationError(text)) if text.contains("\"A B\"")),
+            "{about}: {result:?}"
+        );
+    }
+}
+
 #[test]
 #[serial_test::serial(env)]
 fn a_wrapped_command_logs_its_variables_by_name() {
     let log = log_of(|| {
-        let line = build_env_wrapped_command("true", Some(&[(NAME, VALUE)]));
+        let line = build_env_wrapped_command("true", Some(&[(NAME, VALUE)])).expect("a valid name");
         assert!(line.contains(VALUE));
     });
     let findings = findings("the wrapper", &log);
@@ -113,15 +171,7 @@ fn a_wrapped_command_logs_its_variables_by_name() {
 #[test]
 #[serial_test::serial(env)]
 fn a_split_logs_its_variables_by_name() {
-    let bin = tempfile::tempdir().expect("tempdir");
-    for program in ["kitty", "tilix", "tmux", "wezterm", "zellij"] {
-        ah_test_process_tree::write_executable(bin.path().join(program), STAND_IN)
-            .expect("write a stand-in");
-    }
-    unsafe {
-        std::env::set_var("PATH", bin.path());
-        std::env::remove_var("ZELLIJ_SESSION_NAME");
-    }
+    let bin = stand_ins();
 
     let kitty = KittyMultiplexer::with_socket_path("/nonexistent".to_string());
     let tmux = TmuxMultiplexer::new().expect("tmux");

@@ -28,7 +28,7 @@ use regex::Regex;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::MuxError;
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{TimedCommandError, cd_prefix, command_output_with_timeout, shell_single_quote};
 
 static INIT: Once = Once::new();
 
@@ -105,22 +105,19 @@ fn screen_checked_output(command: Command, operation: &str) -> Result<Output, Mu
     }
 }
 
-fn escape_screen_shell_command(command: &str) -> String {
-    command.replace('\\', "\\\\").replace('$', "\\$").replace('\'', "'\\''")
-}
-
+/// The line typed into a split's shell, as an argument of `screen -X stuff`:
+/// `bash -lc` with the script as one word, and that whole line escaped for
+/// screen, which hands it to the shell as it was.
 fn build_screen_stuff_shell_command(
     cwd: Option<&std::path::Path>,
     initial_cmd: Option<&str>,
 ) -> String {
-    let cmd_str = match (cwd, initial_cmd) {
-        (Some(cwd), Some(cmd)) => format!("cd '{}' && {}", cwd.display(), cmd),
-        (Some(cwd), None) => format!("cd '{}' && bash", cwd.display()),
-        (None, Some(cmd)) => cmd.to_string(),
-        (None, None) => return "bash\n".to_string(),
-    };
-
-    format!("bash -lc '{}'\n", escape_screen_shell_command(&cmd_str))
+    if cwd.is_none() && initial_cmd.is_none() {
+        return "bash\n".to_string();
+    }
+    let script = screen_window_script(cwd, initial_cmd.unwrap_or("bash"));
+    let line = format!("bash -lc {}", shell_single_quote(&script));
+    format!("{}\n", escape_screen_command_arg(&line))
 }
 
 /// Escape one argument of a `screen -X` command. Screen substitutes `$VAR`
@@ -140,21 +137,10 @@ fn escape_screen_command_arg(arg: &str) -> String {
     escaped
 }
 
-/// POSIX-shell single quoting.
-fn sh_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-/// The `sh -c` script a new window runs: `command` (a full shell command
+/// The script a new window or split runs: `command` (a full shell command
 /// line, as on every backend), started in `cwd`.
 fn screen_window_script(cwd: Option<&std::path::Path>, command: &str) -> String {
-    match cwd {
-        Some(cwd) => format!(
-            "cd -- {} && {command}",
-            sh_single_quote(&cwd.to_string_lossy())
-        ),
-        None => command.to_string(),
-    }
+    format!("{}{command}", cd_prefix(cwd))
 }
 
 /// The `screen -Q windows` format this adapter lists windows with: one
@@ -567,8 +553,9 @@ impl Multiplexer for ScreenMultiplexer {
         let session_name = std::env::var("STY").unwrap_or_default();
         debug!(session_name = %session_name, pane_id = %pane, command = %cmd, "Running command in pane");
 
-        // Send the command as text input to the focused window (region)
-        let stuff_command = format!("{}\n", cmd);
+        // Send the command as text input to the focused window (region),
+        // escaped so that the shell gets it as it was given
+        let stuff_command = format!("{}\n", escape_screen_command_arg(cmd));
 
         let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(stuff_command);
@@ -852,7 +839,7 @@ impl Multiplexer for ScreenMultiplexer {
 
             if let Some(cmd_str) = command {
                 debug!(command = %cmd_str, "Sending command to current session");
-                let stuff_text = format!("{}\n", cmd_str);
+                let stuff_text = format!("{}\n", escape_screen_command_arg(cmd_str));
                 let mut command = screen_command();
                 command.args(["-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff current session");
@@ -907,7 +894,7 @@ impl Multiplexer for ScreenMultiplexer {
 
             // If an initial command was provided, send it via `stuff`.
             if let Some(cmd_str) = command {
-                let stuff_text = format!("{}\n", cmd_str);
+                let stuff_text = format!("{}\n", escape_screen_command_arg(cmd_str));
                 let mut command = screen_command();
                 command.args(["-S", session_name, "-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff initial session command");
@@ -1709,25 +1696,6 @@ mod tests {
         assert_eq!(windows[0], "task-123");
         assert_eq!(windows[1], "window-456");
         assert_eq!(windows[2], "test789");
-    }
-
-    /// Verifies that split_pane builds the exact shell payload sent via
-    /// `screen -X stuff` for commands containing shell-sensitive characters.
-    #[test]
-    #[serial_test::parallel(env)]
-    fn test_screen_stuff_shell_command_escapes_initial_cmd() {
-        let log_path = unique_test_log_path("stuff-shell-command-escaping");
-        let input = "echo 'test $HOME \\path'";
-        let payload = build_screen_stuff_shell_command(None, Some(input));
-        std::fs::write(&log_path, format!("input={input:?}\npayload={payload:?}\n"))
-            .expect("write test log");
-
-        assert_eq!(
-            payload,
-            concat!(r#"bash -lc 'echo '\''test \$HOME \\path'\'''"#, "\n"),
-            "screen stuff payload must preserve literal dollar signs, backslashes, and single quotes; {}",
-            log_status(&log_path)
-        );
     }
 
     /// Verifies short-lived GNU Screen control commands are bounded before

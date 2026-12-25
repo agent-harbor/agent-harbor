@@ -296,8 +296,10 @@ target_session_arg() {
 log_launcher_script() {
   local pane_cmd="$1"
   case "$pane_cmd" in
-    sh\ */ah-env-*.sh)
-      local script="${pane_cmd#sh }"
+    sh\ *ah-env-*)
+      # The script's path is quoted: read the line as the pane's shell does.
+      eval "set -- $pane_cmd"
+      local script="$2"
       if [[ -f "$script" ]]; then
         printf 'launcher-script: %s\n' "$script" >> "$agent_log"
         sed -n 's/^exec /launcher-exec: exec /p' "$script" >> "$agent_log"

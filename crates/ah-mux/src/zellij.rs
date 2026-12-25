@@ -15,7 +15,7 @@ use ah_mux_core::*;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::MuxError;
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{TimedCommandError, command_output_with_timeout, shell_single_quote};
 
 // Zellij startup and wrapper scripts can be slow when the workspace test suite
 // is also compiling/linking hundreds of binaries. Keep the command path bounded
@@ -213,6 +213,12 @@ fn find_terminal_pane<'a>(
     panes
         .iter()
         .find(|pane| !pane.is_plugin && format!("terminal_{}", pane.id) == terminal)
+}
+
+/// The line `run_command` types: `cmd`, a full shell command line, as one word
+/// of `sh -lc`.
+fn typed_command_line(cmd: &str) -> String {
+    format!("sh -lc {}", shell_single_quote(cmd))
 }
 
 /// Call `attempt` every [`ZELLIJ_SESSION_READY_INTERVAL`] until it returns
@@ -1207,8 +1213,7 @@ impl Multiplexer for ZellijMultiplexer {
 
         // Treat `cmd` as a full shell command line for parity with other
         // multiplexers. Invoke it via `sh -lc` so complex commands work.
-        let full_cmd = format!("sh -lc {}", cmd);
-        write_chars_cmd.arg(full_cmd);
+        write_chars_cmd.arg(typed_command_line(cmd));
 
         let output = zellij_output(write_chars_cmd, "action write-chars").map_err(|error| {
             error!(
@@ -3730,6 +3735,22 @@ esac"#
             // This should fail because the session doesn't exist
             assert!(result.is_err());
         }
+    }
+
+    /// What `run_command` types runs the whole command, its quotes included.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_typed_command_line_keeps_the_command_whole() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let home = tempfile::tempdir().expect("tempdir");
+        env::set_var("HOME", home.path());
+        let line = typed_command_line(r#"printf '%s\0' 'two  words' "it's" && printf '%s\0' "$0""#);
+        assert_eq!(
+            crate::utils::words_printed_by(&line),
+            ["two  words", "it's", "sh"],
+            "{line}"
+        );
     }
 
     /// Verifies proper escaping of single quotes in commands.

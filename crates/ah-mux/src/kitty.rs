@@ -36,7 +36,9 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
-use crate::utils::{TimedCommandError, command_output_with_timeout, sanitize_args_for_logging};
+use crate::utils::{
+    TimedCommandError, cd_prefix, command_output_with_timeout, sanitize_args_for_logging,
+};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::ffi::OsStr;
@@ -804,6 +806,8 @@ impl Multiplexer for KittyMultiplexer {
         // See: https://sw.kovidgoyal.net/kitty/launch/
         if let Some(env_vars) = opts.env {
             for (key, value) in env_vars {
+                // `launch` replaces `$NAME`, `${NAME}` and `$$` in the value.
+                let value = value.replace('$', "$$");
                 args.extend_from_slice(&["--env".to_string(), format!("{}={}", key, value)]);
             }
         }
@@ -837,12 +841,10 @@ impl Multiplexer for KittyMultiplexer {
         debug!(?pane, ?cmd, "run_command invoked");
 
         // For other panes, send the command text normally
-        // Build the full command with working directory if specified
-        let full_cmd = if let Some(cwd) = opts.cwd {
-            format!("cd {} && {}", cwd.display(), cmd)
-        } else {
-            cmd.to_string()
-        };
+        // Build the full command with working directory if specified. `send-text`
+        // reads backslash escapes, so backslashes are doubled: the shell gets
+        // the line as it is written here.
+        let full_cmd = format!("{}{}", cd_prefix(opts.cwd), cmd).replace('\\', r"\\");
 
         let match_arg = format!("id:{}", pane);
         let text_arg = format!("{}\r", full_cmd); // \r is carriage return (Enter key)
@@ -854,9 +856,7 @@ impl Multiplexer for KittyMultiplexer {
     }
 
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
-        // Send literal text to the pane
-        // Note: kitty's send-text command sends the text as-is, without adding a newline
-        // unless one is included in the text parameter itself
+        // kitty's send-text reads backslash escapes in the text. It adds no newline.
         let match_arg = format!("id:{}", pane);
         self.run_kitty_command(&["send-text", "--match", &match_arg, text])?;
         Ok(())
