@@ -802,6 +802,16 @@ pub enum CarriedReport {
     Held,
 }
 
+/// How many times [`store_carried_report`] tries to store one report while
+/// the ledger is busy (Agent Session Supervision §3.3, "Storing on a busy
+/// ledger"): the first attempt and three retries.
+pub const CARRIED_REPORT_STORE_ATTEMPTS: u32 = 4;
+
+/// The pause before [`store_carried_report`]'s first retry on a busy ledger;
+/// each later pause doubles it (100, 200 and 400 ms). Each attempt already
+/// waits on the ledger's busy timeout, so the pauses only space them.
+pub const CARRIED_REPORT_RETRY_FIRST_DELAY: Duration = Duration::from_millis(100);
+
 /// Store a runner report carried on the attested recorder control
 /// connection of `session_id` (Agent Session Supervision §3.3) as its
 /// obligation's latest, under the session's tenant. The one storing path of
@@ -809,6 +819,15 @@ pub enum CarriedReport {
 /// aggregator's stable socket and its task executor's own; the caller checks
 /// that the connection is the attested recorder's and, for a runner it did
 /// not launch, that it adopted it (§4).
+///
+/// A busy ledger ([`ah_local_db::Error::is_busy`]) is tried again, up to
+/// [`CARRIED_REPORT_STORE_ATTEMPTS`] attempts in all (§3.3, "Storing on a
+/// busy ledger"): the runner sends a report once per registration of its
+/// connection, so a report dropped here is not sent again, and a dropped
+/// `ended` report leaves its lost session unrecovered (§4, "When the
+/// supervisor runs"). A report still not stored after the last attempt is
+/// logged as an error naming its session, epoch and kind, and its error
+/// returned.
 ///
 /// # Errors
 ///
@@ -823,7 +842,10 @@ pub async fn store_carried_report(
 
 /// [`store_carried_report`] for a report that arrived `age` ago: stored with
 /// the arrival time of `age` before now (the daemon's shutdown writes beats it
-/// held in memory with the time it saw them).
+/// held in memory with the time it saw them). The busy-ledger retry applies
+/// here too, and each attempt stores the age as of that attempt (`age` plus
+/// the time spent on the earlier ones), so a retried report keeps the
+/// arrival time it had, not the time the ledger freed up.
 ///
 /// # Errors
 ///
@@ -841,13 +863,230 @@ pub async fn store_carried_report_aged(
     if report.session_id != session_id {
         return Ok(CarriedReport::OtherSession(report.session_id));
     }
+    // The first attempt stores `age` as given; a retry adds the time spent
+    // since. Not added on the first attempt: the store rounds a fraction of
+    // a second up to a whole one, so even its microseconds would date every
+    // fresh report a second early.
+    let started = std::time::Instant::now();
+    let mut first_attempt = true;
+    let (stored, attempts) = retry_while_busy(
+        CARRIED_REPORT_STORE_ATTEMPTS,
+        CARRIED_REPORT_RETRY_FIRST_DELAY,
+        |attempt, error| {
+            tracing::warn!(
+                session = %session_id,
+                epoch = ?report.execution_epoch,
+                kind = ?report.kind,
+                attempt,
+                %error,
+                "the ledger is busy; storing the runner report again"
+            );
+        },
+        || {
+            let age = if std::mem::take(&mut first_attempt) {
+                age
+            } else {
+                age.saturating_add(started.elapsed())
+            };
+            store_report(pool, session_id, &report, age)
+        },
+    )
+    .await;
+    let recorded = match stored {
+        Ok(Some(recorded)) => recorded,
+        Ok(None) => return Ok(CarriedReport::NoSessionRow),
+        Err(error) => {
+            tracing::error!(
+                session = %session_id,
+                epoch = ?report.execution_epoch,
+                kind = ?report.kind,
+                attempts,
+                busy = error.is_busy(),
+                %error,
+                "the runner report could not be stored"
+            );
+            return Err(error);
+        }
+    };
+    Ok(CarriedReport::Recorded(recorded))
+}
+
+/// One attempt of [`store_carried_report_aged`]: the session's tenant, then
+/// the report stored under it as one that arrived `age` ago; `None` when the
+/// session has no row.
+async fn store_report(
+    pool: &ah_local_db::AnyPool,
+    session_id: &str,
+    report: &RunnerReport,
+    age: Duration,
+) -> ah_local_db::Result<Option<ah_local_db::RunnerReportRecording>> {
     let Some(org_id) = ah_local_db::SessionStore::tenant_id_for_session(pool, session_id).await?
     else {
-        return Ok(CarriedReport::NoSessionRow);
+        return Ok(None);
     };
     let tenant = ah_local_db::TenantContext::new(ah_local_db::TenantId::new(org_id)?);
     let store = ah_local_db::SessionObligationStore::new(pool, &tenant);
-    Ok(CarriedReport::Recorded(
-        store.record_runner_report_aged(&report, age).await?,
-    ))
+    store.record_runner_report_aged(report, age).await.map(Some)
+}
+
+/// Run `operation` until it succeeds, fails with an error that is not a busy
+/// ledger ([`ah_local_db::Error::is_busy`]), or has run `attempts` times
+/// (at least once), pausing `first_delay` before the first retry and twice
+/// the previous pause before each later one. `on_retry` hears of each busy
+/// failure that is tried again, with its attempt's number (from 1). Returns
+/// the last outcome and how many attempts ran.
+async fn retry_while_busy<T, Op, Fut>(
+    attempts: u32,
+    first_delay: Duration,
+    mut on_retry: impl FnMut(u32, &ah_local_db::Error),
+    mut operation: Op,
+) -> (ah_local_db::Result<T>, u32)
+where
+    Op: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ah_local_db::Result<T>>,
+{
+    let mut delay = first_delay;
+    let mut attempt = 1;
+    loop {
+        let outcome = operation().await;
+        match outcome {
+            Err(error) if error.is_busy() && attempt < attempts => {
+                on_retry(attempt, &error);
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+                attempt += 1;
+            }
+            outcome => return (outcome, attempt),
+        }
+    }
+}
+
+#[cfg(test)]
+mod busy_ledger_tests {
+    //! [`retry_while_busy`], the bounded retry of [`store_carried_report`],
+    //! against real SQLite busy errors: a writer holds a file-backed WAL
+    //! ledger's write lock on one pooled connection while each attempt asks
+    //! for it on the other, whose busy timeout is zero so that it fails at
+    //! once instead of waiting. Nothing is mocked: the errors are the ones
+    //! SQLite returns.
+
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use ah_local_db::{Database, PoolConfig};
+    use sqlx::pool::PoolConnection;
+
+    /// A file-backed ledger with two pooled connections: the returned one
+    /// holds the write lock (`BEGIN IMMEDIATE`), and the pool's other one,
+    /// which every attempt gets, does not wait on a busy ledger.
+    async fn ledger_with_a_held_write_lock(
+        dir: &std::path::Path,
+    ) -> (Database, PoolConnection<sqlx::Any>) {
+        let db = Database::open(
+            &format!("sqlite:{}", dir.join("ledger.sqlite").display()),
+            &PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open a file-backed SQLite ledger");
+        let mut blocker = db.pool().acquire().await.expect("the blocking connection");
+        let mut attempts = db.pool().acquire().await.expect("the attempts' connection");
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *attempts)
+            .await
+            .expect("attempts do not wait on a busy ledger");
+        drop(attempts);
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("hold the write lock");
+        (db, blocker)
+    }
+
+    /// One attempt: take the write lock and commit, as a report's store
+    /// does first on SQLite.
+    async fn write_attempt(db: &Database, count: &AtomicU32) -> ah_local_db::Result<()> {
+        count.fetch_add(1, Ordering::SeqCst);
+        let mut connection = db.pool().acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        sqlx::query("COMMIT").execute(&mut *connection).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_busy_ledger_is_tried_again_until_the_write_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (db, mut blocker) = ledger_with_a_held_write_lock(dir.path()).await;
+        let count = AtomicU32::new(0);
+        let mut retried = Vec::new();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *blocker)
+                .await
+                .expect("release the write lock");
+        };
+        let ((outcome, attempts), ()) = tokio::join!(
+            retry_while_busy(
+                CARRIED_REPORT_STORE_ATTEMPTS,
+                CARRIED_REPORT_RETRY_FIRST_DELAY,
+                |attempt, error| retried.push((attempt, error.is_busy())),
+                || write_attempt(&db, &count),
+            ),
+            release
+        );
+        outcome.expect("the write succeeds once the lock is released");
+        assert!(attempts > 1, "the lock was held at the first attempt");
+        assert_eq!(attempts, count.load(Ordering::SeqCst));
+        assert_eq!(
+            retried,
+            (1..attempts).map(|attempt| (attempt, true)).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ledger_busy_past_the_bound_is_reported_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (db, _blocker) = ledger_with_a_held_write_lock(dir.path()).await;
+        let count = AtomicU32::new(0);
+        let (outcome, attempts) = retry_while_busy(
+            CARRIED_REPORT_STORE_ATTEMPTS,
+            Duration::from_millis(5),
+            |_, _| {},
+            || write_attempt(&db, &count),
+        )
+        .await;
+        let error = outcome.expect_err("the lock is never released");
+        assert!(error.is_busy(), "not a busy error: {error}");
+        assert_eq!(attempts, CARRIED_REPORT_STORE_ATTEMPTS);
+        assert_eq!(count.load(Ordering::SeqCst), CARRIED_REPORT_STORE_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_not_a_busy_ledger_is_not_tried_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (db, _blocker) = ledger_with_a_held_write_lock(dir.path()).await;
+        let count = AtomicU32::new(0);
+        let (counter, ledger) = (&count, &db);
+        let (outcome, attempts) = retry_while_busy(
+            CARRIED_REPORT_STORE_ATTEMPTS,
+            Duration::from_millis(5),
+            |_, _| {},
+            || async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                sqlx::query("SELECT * FROM no_such_table").execute(ledger.pool()).await?;
+                Ok::<(), ah_local_db::Error>(())
+            },
+        )
+        .await;
+        let error = outcome.expect_err("there is no such table");
+        assert!(
+            !error.is_busy(),
+            "a missing table is not a busy ledger: {error}"
+        );
+        assert_eq!((attempts, count.load(Ordering::SeqCst)), (1, 1));
+    }
 }
