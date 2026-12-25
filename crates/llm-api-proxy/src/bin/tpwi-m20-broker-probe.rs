@@ -370,6 +370,22 @@ mod probe {
             let _ = control_child.kill();
             return 3;
         };
+        // `write_handshake` publishes `broker.pid` FIRST and `broker.endpoint` LAST, so a
+        // pid on disk does not yet mean an endpoint: wait for the file published last, with
+        // the same deadline, before it is read and reported below.
+        let Some(broker_endpoint) = await_file_text(&broker_dir.join("broker.endpoint")) else {
+            emit(
+                "error",
+                "the credential broker never published its endpoint",
+            );
+            emit(
+                "broker.stderr",
+                drain_stderr(&mut broker_child).replace('\n', "\\n"),
+            );
+            let _ = broker_child.kill();
+            let _ = control_child.kill();
+            return 3;
+        };
         let Some(control_pid) = await_file_u32(&control_dir.join("ready")) else {
             emit("error", "the control broker never reported ready");
             let _ = broker_child.kill();
@@ -390,12 +406,7 @@ mod probe {
             "control.real_uid",
             render(isolation::proc_real_uid(control_pid)),
         );
-        emit(
-            "broker.endpoint",
-            std::fs::read_to_string(broker_dir.join("broker.endpoint"))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|e| format!("error:{e}")),
-        );
+        emit("broker.endpoint", &broker_endpoint);
         // The hardening pair, one variable changed. `PR_SET_DUMPABLE(0)` re-owns
         // /proc/<pid> to root:root (proc(5)); the control does not harden.
         emit(
@@ -549,10 +560,26 @@ mod probe {
     }
 
     fn await_file_u32(path: &Path) -> Option<u32> {
+        await_file(path, |text| text.parse::<u32>().ok())
+    }
+
+    /// The trimmed, non-empty contents of `path`, once it holds any.
+    fn await_file_text(path: &Path) -> Option<String> {
+        await_file(path, |text| {
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        })
+    }
+
+    /// Poll `path` until `parse` accepts its trimmed contents, or `READY_TIMEOUT` passes.
+    fn await_file<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
         let deadline = Instant::now() + READY_TIMEOUT;
         while Instant::now() < deadline {
             if let Ok(text) = std::fs::read_to_string(path) {
-                if let Ok(value) = text.trim().parse::<u32>() {
+                if let Some(value) = parse(text.trim()) {
                     return Some(value);
                 }
             }

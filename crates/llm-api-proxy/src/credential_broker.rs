@@ -799,7 +799,6 @@ fn stage_then_rename(staging: &Path, target: &Path, contents: &str) -> Result<()
         .with_context(|| format!("write {}", staging.display()))?;
     file.set_permissions(std::fs::Permissions::from_mode(HANDSHAKE_FILE_MODE))
         .with_context(|| format!("chmod {HANDSHAKE_FILE_MODE:o} {}", staging.display()))?;
-    file.sync_all().with_context(|| format!("sync {}", staging.display()))?;
     std::fs::rename(staging, target)
         .with_context(|| format!("rename {} to {}", staging.display(), target.display()))
 }
