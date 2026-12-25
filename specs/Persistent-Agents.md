@@ -30,24 +30,19 @@ fleet manager, which the server maintains under `[fleet_manager]`, and
 
 ## Two Ways to Hold Context
 
-| Kind                    | Context is                                                                            | Kept current by                                                                   | Bounded by                                                                             | Instance                                                                                                                       |
-| ----------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| **Three-Group Rolling** | three external file groups (Workspace Index, Manager Behavior Files, Manager Journal) | a new session spawned per event, seeded in a fixed append-only order (2026-11-13) | **zero-compaction rolling restart** shifting the seed's journal baseline (`FM-AREQ24`) | [Fleet & campaign managers](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) |
-| **Accumulating**        | the history of a feed the agent consumed                                              | delivering new events as ordinary turns                                           | compaction at a token budget                                                           | Ad-hoc feed-consuming oracles                                                                                                  |
-| **Materialized**        | a synthetic session that read one artifact, plus an edit log                          | appending synthetic edits of the artifact                                         | a size budget on the artifact and periodic rebuild                                     | Ad-hoc artifact oracles ([Spec Index](Spec-Index-Agent.md) when standalone)                                                    |
+| Kind                                | Context is                                                                                    | Kept current by                                                          | Bounded by                                                                                                                | Instance                                                                                                                                                                             |
+| ----------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Journaled** (Three-Group Rolling) | persisted records: watched resources, loaded in full, and journals, of which a tail is loaded | delta notifications to the base context; a fork of it answers each input | a **context reset** at a threshold, rebuilding the base from the records ([Journaled-Sessions.md](Journaled-Sessions.md)) | [Fleet & campaign managers](Manager-Agent.md#the-managers-three-part-context-the-seed-and-the-zero-compaction-rolling-restart), `journal`-mode voice apps, ad-hoc journaled sessions |
+| **Accumulating**                    | the history of a feed the agent consumed                                                      | delivering new events as ordinary turns                                  | compaction at a token budget                                                                                              | Ad-hoc feed-consuming oracles                                                                                                                                                        |
+| **Materialized**                    | a synthetic session that read one artifact, plus an edit log                                  | appending synthetic edits of the artifact                                | a size budget on the artifact and periodic rebuild                                                                        | Ad-hoc artifact oracles ([Spec Index](Spec-Index-Agent.md) when standalone)                                                                                                          |
 
-A **Three-Group Rolling** manager session combines the best of both worlds (`FM-AREQ22`..`FM-AREQ25`):
-all durable state lives on disk in the workspace root repository (which follows the
-`-pm` / `spec` always-latest branch model, `mainline = "latest"`) across the Workspace
-Index (`workspace-index-path`, default `.ah/workspace-index.md`), Manager Behavior Files
-(`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and timestamped Org-mode Manager
-Journal files under the configurable `manager-journal-dir` (default `.ah/manager-journal`
-at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
-`<manager-journal-dir>/standing-state.org`). While running, `ah agent notifications`
-delivers delta updates for all three file groups in-context; when `context-token-budget` is
-reached, the server never runs lossy LLM `/compact` — it simply starts a fresh session loaded
-with the latest Workspace Index, Manager Behavior Files, and the trimmed tail of the Manager
-Journal, atomically moving the manager's handle.
+A **journaled** session (_Approved 2026-12-18 by ZK (journaled sessions)._;
+[Journaled-Sessions.md](Journaled-Sessions.md)) keeps all durable state on disk as
+its persisted records. Its base context learns of changes to them through delta
+notifications, each input is answered by a fork of that base, and at the reset
+threshold the base is rebuilt from the records, never compacted. The Manager's
+three file groups (Workspace Index, Manager Behavior Files, Manager Journal) are
+one such configuration (`FM-AREQ22`..`FM-AREQ25`).
 
 An accumulating agent's knowledge exists only in its context, so losing context
 loses knowledge. A materialized agent's knowledge is a file, so its session can be

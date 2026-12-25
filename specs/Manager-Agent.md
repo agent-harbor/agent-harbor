@@ -288,6 +288,12 @@ _Superseded (operator decision, 2026-11-13): this requirement delivered the delt
 live, by an `ah agent notifications` command in the canonical Manager session. There is no
 long-lived Manager session to deliver them to._
 
+_Approved 2026-12-18 by ZK (journaled sessions)._ The "delta notifications" of
+[Journaled-Sessions.md](Journaled-Sessions.md#delta-notifications) are these same
+entries and deltas, appended to the base context a mechanism keeps (the proxy-fed
+baseline's feed turns) or to the next fresh spawn's seed. The base context is the
+mechanism's, not a long-lived Manager session that takes events.
+
 ### FM-AREQ24: Zero-compaction rolling restart: when to start the cached prefix over
 
 The rolling restart is **the decision of when to throw away the cached prefix and
@@ -1729,6 +1735,13 @@ the Manager Agent's own cached prefix eliminates the standalone oracle tax and g
 every spawned Manager session immediate awareness of both governing specs and recent
 fleet events.
 
+The Manager is a [journaled session](Journaled-Sessions.md) whose records are these
+three file groups: the Workspace Index and the Behavior Files are its watched resources and
+the Manager Journal is its journal
+([Journaled-Sessions.md → The Manager as a journaled session](Journaled-Sessions.md#the-manager-as-a-journaled-session);
+_Approved 2026-12-18 by ZK (journaled sessions)._). This section and the next state the Manager's
+configuration of that strategy.
+
 Every spawned Manager session is seeded with **three file groups**, in the fixed
 order of [The seed](#the-seed-fixed-order-append-only) below:
 
@@ -2206,11 +2219,11 @@ server's Manager forks an adopted S at events, in its launch configuration;
    command.
 2. One step of Reads of the Behavior Files, in the order of `manager-behavior-paths`
    (a directory: its files by path).
-3. One step: a Read of `standing-state.org`, and a Bash call of
-   `ah manager journal --workspace <dir>`, which prints the journal window
+3. One step: a Bash call of `ah manager journal --workspace <dir>`, which prints the journal window
    (`manager-journal-window-tokens`) entry by entry, each under its path, after one
    line stating the cut ("the last N of M entries; older ones in `<dir>`").
-4. One step of Reads of the Workspace Index.
+4. One step of Reads of the Workspace Index, then of `standing-state.org`, a
+   resource (part 4 of [The seed](#the-seed-fixed-order-append-only)).
 5. The hand-off turn. `watches` comes from `[manager_agent.seed] watches`.
 
 The workspace configures it in its repository configuration
@@ -2638,7 +2651,10 @@ which we should have suitable UI."
    only with an Agent Harbor release.
 3. The Manager Behavior Files, in the order of `manager-behavior-paths`, each
    directory's files by path.
-4. The Workspace Index.
+4. The Workspace Index, then `standing-state.org`, a resource of the Manager's
+   journaled session whose rewrites reach the seed as diffs in part 6
+   ([Journaled-Sessions.md → The Manager as a journaled session](Journaled-Sessions.md#the-manager-as-a-journaled-session);
+   _Approved 2026-12-18 by ZK (journaled sessions)._).
 5. The journal, from the baseline (§ Zero-Compaction Rolling Session Restart) on,
    one entry after another in the order the entries were added to the workspace
    root repository's history. That order is append-only on a direct-push `latest`
@@ -2658,7 +2674,7 @@ which we should have suitable UI."
    there is an entry no journal part's cache depends on them, and folding them puts
    the files in parts 3 and 4 rather than as creation diffs in part 6.
 7. What changes on every spawn, after the seed and outside the shared prefix:
-   `standing-state.org`, which is rewritten in place; the Manager context's
+   the Manager context's
    uncommitted work, its new entries by file name and then each edited index or
    Behavior File as one diff against the last commit; and the event's own prompt
    (the evaluation prompt, the operator's message, the wake or the distillation
@@ -2672,8 +2688,8 @@ which we should have suitable UI."
 `crates/ah-manager-agent/src/seed_source.rs`; the seed itself in `seed.rs`). The
 history of `HEAD` is walked along its first parents, oldest first, and each
 commit that changes the Manager context against its first parent yields the
-entries it added, by path, then its edit to the Workspace Index, then its edits to
-the Behavior Files in part 3's order. A merge is one change, its first parent's
+entries it added, by path, then its edit to the Workspace Index, then its edit
+to `standing-state.org`, then its edits to the Behavior Files in part 3's order. A merge is one change, its first parent's
 tree to its own, so an index edited on both sides reaches the seed as the merged
 file, and an entry merged in lands at the merge. That order is the same on every
 host sharing the history; a host that rewrites its own commits (a rebase onto
@@ -3337,6 +3353,11 @@ and the WebUI and TUI list the active conversations at the top of the left tree
   - a seed with a journal;
   - a fork to answer each input;
   - a sticky session for a live back-and-forth.
+
+  _Approved 2026-12-18 by ZK (journaled sessions)._ The strategy is the **journaled session**, specified
+  in [Journaled-Sessions.md](Journaled-Sessions.md): persisted records (watched resources and
+  journals) seed a base context, and a fork of it answers each input.
+
 - **What it carries.** Conversations as sessions, the fused stream, the turn router, the main
   conversation and the ACP facade
   ([ACP.md → Journal-mode agents as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))

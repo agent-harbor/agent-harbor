@@ -377,6 +377,12 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent notifications`.
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
 
+**Journaled Session**
+
+- **Definition**: A session whose memory is its persisted records (watched resources, loaded in full at a context reset, and journals, of which a tail is loaded), answering each input in a fork of a base context that learns of changes through delta notifications until its reset threshold. Also called the journal context-management strategy; the Manager and `journal`-mode voice apps are configurations of it.
+- **Code**: Planned (FM33).
+- **Notes**: See [Journaled-Sessions.md](Journaled-Sessions.md) (_Approved 2026-12-18 by ZK (journaled sessions)._). A session's human-readable name, its alias, is its handle ([Session-Handles.md](Session-Handles.md)).
+
 **Manager Journal**
 
 - **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where spawned Manager sessions record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, appended to every spawned Manager session's seed in a fixed order, and moved out of the seed by age at a zero-compaction rolling restart, which shifts the seed's baseline (`FM-AREQ22`..`FM-AREQ26`; operator decision, 2026-11-13).

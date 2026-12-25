@@ -76,6 +76,12 @@ sessions carry would leave the rest unnamed on the same pages.
 _Observed by:_ `sh_areq1_named_launch_registers_its_handle`,
 `sh_areq1_unnamed_launch_registers_a_generated_handle`.
 
+A journaled session's handle names the journaled session, not any of its
+answering forks, which are its child sessions under this rule
+([Journaled-Sessions.md → Identity and handles](Journaled-Sessions.md#identity-and-handles);
+_Approved 2026-12-18 by ZK (journaled sessions)._). So a session that serves through several
+live forks at once still holds one handle, which no fork contends for.
+
 ### SH-AREQ2: A name is a slug `[status:proposed]`
 
 A name is 1 to 64 characters. It starts with `[a-z0-9]`, continues with

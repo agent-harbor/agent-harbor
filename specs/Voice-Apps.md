@@ -73,6 +73,8 @@ A voice app declares:
 - **a prompt:** a file reference for the session's system prompt (for a call, the brain's prompt),
   and optionally the talker's instructions;
 - **an operating mode** ([Operating modes](#operating-modes)): `session` or `journal`;
+- **its records** (`records`, `journal` mode only): the file of its records configuration
+  ([Journaled-Sessions.md → The records configuration](Journaled-Sessions.md#the-records-configuration));
 - **language and voices:** the STT language, pinned and never auto-detected, and the TTS voice or
   the [characters](#characters);
 - **the authority level it needs:** `ambient` or `explicit` ([Authority](#authority));
@@ -115,11 +117,12 @@ operator's ruling of 2026-11-27):
 
 - **`session`:** each trigger starts an ordinary session, as
   [Voice Apps](#voice-apps) describes. Its context is its prompt and what happens in it.
-- **`journal`:** the app's sessions are operated with the Manager's journal and fork-on-input
-  machinery: a seeded context with a journal, and short-lived forks that process each input. That
-  machinery is specified once, in [Manager Agent](Manager-Agent.md) (the three-part context, FM-AREQ22;
-  journal scoping, FM-AREQ23; event forks, FM-AREQ25; how a session is made from the seed), and is
-  not restated here.
+- **`journal`:** the app is a [journaled session](Journaled-Sessions.md) (_Approved 2026-12-18 by ZK
+  (journaled sessions)._): its persisted records seed a base context, and a short-lived fork of it
+  answers each trigger. The app's `records` key names its records configuration, a file of its
+  Extension ([Journaled-Sessions.md → The records configuration](Journaled-Sessions.md#the-records-configuration)),
+  and the app's `id` is the journaled session's handle (_Approved 2026-12-18 by ZK (journaled sessions)._). The strategy is specified there and not
+  restated here.
 
 An app in `journal` mode is still not a Manager: it gets no Manager claim, its consent comes from
 its own execution profile as any session's does, and its sandbox is its profile's. An app with a
@@ -900,7 +903,7 @@ fleet     = "none"
 language  = "bg"
 prompt    = "prompts/brain.md"
 talker_instructions = "prompts/talker.md"
-operating_mode = "session"
+operating_mode = "session"                 # "journal" also names `records = "<file>"`
 execution_profile = "${options.profile}"     # names the brain's agent and model
 characters = "${options.characters}"
 end_phrases = ["край на часа"]
