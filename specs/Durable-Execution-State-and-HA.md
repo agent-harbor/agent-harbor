@@ -736,8 +736,8 @@ release** runs the simpler model:
 
 - any API replica may transactionally mutate a session workflow;
 - conflicting transitions are prevented by **optimistic concurrency** —
-  compare-and-swap on a row `version` (or the `shard_epoch`), not a
-  long-lived owner lease;
+  compare-and-swap on the row's own `version`, not a long-lived owner lease
+  (versions and epochs below);
 - the replica appends a durable `operations`/`commands` row; workers claim
   those from Postgres (`FOR UPDATE SKIP LOCKED`);
 - **only executor connections have gateway ownership** (axis 2).
@@ -749,9 +749,16 @@ demonstrably hot org can later be given actor ownership (a
 `PostgresShardCoordinator`) **without an API change** — but that coordinator
 is added only when load measurements justify per-org serialization, not at
 launch. The fencing machinery below (epochs, the operations ledger,
-executor-side epoch checks) applies to _both_ models; under the first-release
-model the "epoch" is simply the CAS `version` rather than an owner-lease
-epoch.
+executor-side epoch checks) applies to _both_ models.
+
+**Versions and epochs (first release).** An API mutation's optimistic
+concurrency compares and swaps the row's own `version`. The shard epoch
+(`shards.epoch`) advances only when ownership of the shard moves (cutover,
+split, merge) and is the only epoch the executor fences shard ownership on
+(executor-side validation, below). A session's commands also carry its
+execution epoch, and within one epoch they are ordered by a durable
+per-session sequence. A mutation of one session never advances the epoch
+another session's commands carry.
 
 **Deployment-mode matrix (which process writes, and whether owner routing is
 live).** Exactly one write model is active per deployment, and each is a
@@ -761,7 +768,7 @@ between them:
 | Mode                                                               | Who writes a session/shard row                | Concurrency control                                                   | `OwnerRouter` (internal owner routing)                                                       |
 | ------------------------------------------------------------------ | --------------------------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | **single-node** (`SingleNodeCoordinator`, open-source default)     | the one replica                               | none needed (no peers)                                                | inactive                                                                                     |
-| **db-claimed active-active** (first hosted release)                | **any** API replica                           | **optimistic CAS on `shards.epoch`** — the CAS version _is_ the epoch | implemented + tested, not on the live REST path (no concurrent in-process actor to proxy to) |
+| **db-claimed active-active** (first hosted release)                | **any** API replica                           | **optimistic CAS on the row's `version`** (versions and epochs above) | implemented + tested, not on the live REST path (no concurrent in-process actor to proxy to) |
 | **actor-owned shard** (`PostgresShardCoordinator`, load-triggered) | the shard's owning replica (in-process actor) | single-writer owner lease + epoch                                     | **live**                                                                                     |
 
 There is no single-writer _owner lease_ in the first hosted release: correctness
@@ -1037,13 +1044,13 @@ service principal, stale-owner retry-once, owner-side membership re-check) is
 implemented and exercised by the durable-HA test suite, but in the
 **first-release db-claimed active-active model it is not yet on the live REST
 request path** — correctness is provided by **optimistic compare-and-swap on
-`shards.epoch`** (the epoch _is_ the CAS version, per the deployment-mode
-matrix above), so concurrent writers landing on different replicas are
-serialized by the CAS rather than by routing to a single owner, and a second
-replica never needs to proxy a concurrent writer. The router activates when
-**axis-1 in-process actor ownership** (`PostgresShardCoordinator`) lands
-(multiple replicas holding live actors for distinct shards); until then the
-library + its tests guarantee the mechanism is correct and ready, not that it is
+the row's own `version`** ("Versions and epochs (first release)" above;
+`shards.epoch` moves only with ownership), so concurrent writers landing on
+different replicas are serialized by the CAS rather than by routing to a
+single owner, and a second replica never needs to proxy a concurrent writer.
+The router activates when **axis-1 in-process actor ownership**
+(`PostgresShardCoordinator`) lands (multiple replicas holding live actors for
+distinct shards); until then the library + its tests guarantee the mechanism is correct and ready, not that it is
 on the hot path. This is the intended staging, not a
 gap. Either way, the **no-client-`307`** invariant holds: the first-release path
 never redirects clients across replicas.
