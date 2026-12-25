@@ -1,0 +1,67 @@
+#+TITLE: The solid-runtime-dedupe test looks for sharedSourceRoot in app.config.ts, which now builds its aliases in source-aliases.ts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: webui/app/src/__tests__/solid-runtime-dedupe.test.ts, webui/app/app.config.ts, webui/app/source-aliases.ts
+  :observed_with: a full WebUI unit suite run on the unchanged base; the cause confirmed by a read of the sources the test reads, at 715daf468d
+  :owner: the WebUI build configuration tests
+  :END:
+
+* Observed
+
+  =solid-runtime-dedupe.test.ts=, "Solid runtime bundling > dedupes solid-js
+  when shared WebUI source is aliased into the app", fails on the unchanged
+  base. Its first assertion (L39) is:
+
+  #+begin_example
+  expect(appConfig, `log: ${logPath}`).toContain('sharedSourceRoot');
+  #+end_example
+
+  =webui/app/app.config.ts= no longer has that name (0 occurrences at
+  715daf468d). Its aliases now come from =sourceAliases(configDir)= (L183,
+  imported from =./source-aliases= at L13), and =sharedSourceRoot= is defined
+  there: =webui/app/source-aliases.ts= L18,
+  =const sharedSourceRoot = resolve(configDir, '../shared/src');=.
+
+  The test's other two assertions still hold: =app.config.ts= has
+  =dedupe: ['solid-js']= (L180), and so does =vitest.config.ts= (L66).
+
+* Expected
+
+  Not specified. Proposed: the test checks what it is named for, that shared
+  WebUI source is aliased into the app and Solid is deduped. It should find the
+  shared-source alias where the app's configuration now builds it (the
+  =sourceAliases= call in =app.config.ts=, or =sharedSourceRoot= in
+  =source-aliases.ts=), and pass at 715daf468d. The configuration itself is as
+  the test intends: the alias is installed and Solid is deduped.
+
+* Evidence
+
+  - =webui/app/src/__tests__/solid-runtime-dedupe.test.ts= L21-41: it reads
+    =app.config.ts= and =vitest.config.ts= (from the working directory,
+    =webui/app=) and asserts =toContain('sharedSourceRoot')= (L39) and
+    =toContain("dedupe: ['solid-js']")= on both (L40-41).
+  - =webui/app/app.config.ts=: =grep -c sharedSourceRoot= gives 0; L13
+    =import { sourceAliases } from './source-aliases';=; L177-183 the
+    =resolve= block with =dedupe: ['solid-js']= and
+    =alias: sourceAliases(configDir)=.
+  - =webui/app/source-aliases.ts= L6-10 (its header: "The source resolution
+    every bundle of this app's code uses: the app's own Vite configuration
+    (app.config.ts, every Vinxi router) and the service worker's notes
+    bundle") and L18.
+  - =webui/app/vitest.config.ts= L18 still defines its own =sharedSourceRoot=;
+    L66 has the =dedupe=.
+  - The failure output of the suite run is not quoted here.
+
+  Inferred, not shown: the name moved when the aliases were shared with the
+  service worker's notes bundle, the change that
+  =source-aliases.ts= L10 cites (the 2026-12-14 issue below).
+
+* Related
+
+  - =issues/2026-12-14-the-service-workers-notes-bundle-cannot-resolve-the-l10n-runtime-so-every-hermetic-webui-build-fails.org=
+    (fixed): the change that =source-aliases.ts= cites as the reason the
+    aliases are shared.
