@@ -52,9 +52,9 @@ session's recording for upload, the structures that grew in the incidents, are
 bounded; the per-command sets of § [Other structures](#other-structures) are
 not yet.
 
-### PMB-AREQ2: No wrapper or daemon takes a host down `[status:implemented]`
+### PMB-AREQ2: A runaway wrapper or daemon costs that process, not the host `[status:implemented]`
 
-Whatever a defect makes a wrapper or the daemon allocate, the process itself
+Whatever a defect makes one wrapper or the daemon allocate, the process itself
 stops it before the host runs out of memory or thrashes swap. Each process
 watches its own memory against a cap that is configurable and has a sane
 default relative to the host's memory. On a breach it first sheds what it can
