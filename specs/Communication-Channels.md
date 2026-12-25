@@ -703,11 +703,11 @@ that fails or panics costs only its own recipient:
   login expires); when inbound mailboxes are configured it logs a warning
   naming the variable at startup. On the hosted platform no server holds
   login mail under this key: the login-mail instance (§ Adapters) seals each
-  held mail to the mailbox owner's X25519 public key, and only the owner's
-  client or executor opens it. A held mail that does not open with the
-  server's key is left in place and expires with its login; until then the
-  account's authenticator reports the key mismatch instead of taking a later
-  held mail of the same account.
+  held mail to the mailbox owner's X25519 public key, and only a device or
+  executor where the owner is logged in opens it. A held mail that does not
+  open with the server's key is left in place and expires with its login;
+  until then the account's authenticator reports the key mismatch instead of
+  taking a later held mail of the same account.
 - **Bounded growth.** Every delivery to a registered login address, every
   login opened and every take deletes the logins whose window has passed,
   with their held mail, so `inbound_login_requests` is bounded by the logins
@@ -781,8 +781,8 @@ It terminates SMTP itself (STARTTLS ends inside the TEE, and an MTA-STS policy
 in `enforce` mode makes senders require TLS to it), runs the login-mail steps
 of the pipeline (DKIM and DMARC, correlation, extraction) inside the instance,
 and seals each held mail to its owner's public key (§ "Held mail is
-encrypted"). Apart from the owner's own client or executor, which opens it,
-nothing outside the instance sees a login link or code in the clear
+encrypted"). Apart from a device or executor where the owner is logged in, which
+opens it, nothing outside the instance sees a login link or code in the clear
 ([Platform-Login-and-Credential-Sync.md § Threat model](Platform-Login-and-Credential-Sync.md#threat-model)).
 
 Cloudflare Email Routing does not fit the hosted shape: its rules match either

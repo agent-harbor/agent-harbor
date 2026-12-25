@@ -2612,7 +2612,8 @@ Runtime flow:
    mailbox over `LoginMailboxes` and calls `resolve`. That replica takes the held mail and
    consumes the login in one transaction, audits the take, and returns the link or code to the
    driver. On the hosted platform the replica returns the held mail still sealed to the owner's
-   public key, and the driver's client or executor opens it and extracts the link or code.
+   public key, and a device or executor where the owner is logged in opens it and extracts the
+   link or code.
 5. The driver follows the link (or enters the code) in its own browser and seals the new soft
    credential, as in [Runtime Login-Link Flow](#runtime-login-link-flow). On timeout or failure
    it calls `close`.
@@ -2796,8 +2797,8 @@ or the code. Dispatch audit (`inbound_email_dispatch`) is unchanged.
   response-body logging covers these routes.
 - The link or code is returned only by `take`, only to the owner, and only once: the take consumes
   the login in the same transaction. The CLI prints it only with `--reveal`. On the hosted
-  platform `take` returns the held mail still sealed to the owner's public key, and the owner's
-  client or executor opens it.
+  platform `take` returns the held mail still sealed to the owner's public key, and a device or
+  executor where the owner is logged in opens it.
 - What a mailbox accepts is fixed by product or deployment profiles, never by a client. It accepts
   mail only while one owner-initiated login is open, for at most 15 minutes.
 - An opaque, deployment-unique `mailbox_id` keys every tenant-less row, so no account name

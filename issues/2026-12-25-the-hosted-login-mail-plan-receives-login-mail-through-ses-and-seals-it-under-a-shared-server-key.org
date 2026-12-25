@@ -41,8 +41,8 @@
   instance, which terminates SMTP inside the TEE (MTA-STS in =enforce= mode),
   runs DKIM/DMARC, correlation and extraction inside it, and seals each held
   mail to its owner's X25519 public key. =specs/Email-Login-Link-Forwarding.md=:
-  on the hosted platform =take= returns the held mail still sealed, and the
-  owner's client or executor opens it.
+  on the hosted platform =take= returns the held mail still sealed, and a
+  device or executor where the owner is logged in opens it.
 
 * Evidence
 
