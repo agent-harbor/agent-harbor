@@ -2176,11 +2176,13 @@ kill`), never by pid or process group: the manager reaps a unit's main
      disconnected-recorder grace does not end the session while the new runner
      starts.
 
-The session keeps its id, row, recording (one `.ahr` continues across
-runner generations, with the upgrade events between them), hub identity and
-priority. Event sequence numbers continue across generations: the new runner
-starts at the old runner's last emitted frame sequence plus one, read from
-the final manifest.
+The session keeps its id, row, recording (one `.ahr` continues across runner generations, with the
+upgrade events between them), hub identity and priority. On a server the hand-off is a segment
+boundary: the daemon finalizes the segment holding the old runner's records and uploads the new
+runner's into the session's next segment ([Auto-Daemonization.md § AHR streaming
+upstream](Auto-Daemonization.md#ahr-streaming-upstream) item 3). Event sequence numbers continue
+across generations: the new runner starts at the old runner's last emitted frame sequence plus one,
+read from the final manifest.
 _Amendment (LU-M6 slice 3a, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
 the last emitted frame sequence is **exact**, not a reading taken after a
 pause: an event is numbered when the uplink queues it, before any attempt to
