@@ -646,10 +646,10 @@ provider that goes through the replay:
   - in OpenAI's `usage_limit_reached` error body, `resets_at` (Unix seconds,
     what Codex shows) and `resets_in_seconds`, each when present.
 
-  Nothing the provider did not send is added. The per-window headers
-  (`anthropic-ratelimit-unified-<window>-*`, `x-codex-*`) still describe the
-  windows of the account that answered last. A named session's `429` is the
-  provider's own, unchanged.
+  Apart from `Retry-After`, nothing the provider did not send is added. The
+  per-window headers (`anthropic-ratelimit-unified-<window>-*`, `x-codex-*`)
+  still describe the windows of the account that answered last. A named
+  session's `429` is the provider's own, unchanged.
 
 A `401` to a login the proxy refreshes, other than the organization refusal
 (§ The organization refusal), is not a switch: the login is refreshed, and a
