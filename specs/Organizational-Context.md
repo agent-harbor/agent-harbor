@@ -187,19 +187,25 @@ Categories are the vocabulary shared between org policy and the
 Manager Agent's consent machinery
 ([Manager-Agent.md §Consent boundary](Manager-Agent.md)):
 
-| Category              | Meaning                                                                              |
-| --------------------- | ------------------------------------------------------------------------------------ |
-| `task.create`         | Start new agent work in the workspace                                                |
-| `task.steer`          | Send follow-up instructions to running sessions                                      |
-| `session.observe`     | Watch sessions without acting on them: the fleet monitoring stream, `list`, `show`   |
-| `session.complete`    | Mark an ended session complete (stopping it first if it still runs) or undo the mark |
-| `feedback.answer`     | Answer an agent's open feedback request on the developer's behalf                    |
-| `product.decision`    | Decide open product questions (changes `[status:proposed]` items)                    |
-| `requirements.change` | Modify authoritative requirements / `:origin: developer` content                     |
-| `publication.approve` | Approve outward-facing actions (posts, releases, emails, PRs to public repos)        |
-| `spend.approve`       | Approve agent-initiated spending, within the person's envelope                       |
-| `legal.approve`       | Approve legal sign-off actions: contracts, MSAs/DPAs and compliance filings          |
-| `org.change`          | Modify `.ah/org/` itself                                                             |
+| Category               | Meaning                                                                              |
+| ---------------------- | ------------------------------------------------------------------------------------ |
+| `task.create`          | Start new agent work in the workspace                                                |
+| `task.steer`           | Send follow-up instructions to running sessions                                      |
+| `session.observe`      | Watch sessions without acting on them: the fleet monitoring stream, `list`, `show`   |
+| `session.complete`     | Mark an ended session complete (stopping it first if it still runs) or undo the mark |
+| `scheduled_task.read`  | List the workspace's schedules, read a schedule and its runs                         |
+| `scheduled_task.admin` | Create, change, pause, resume, trigger, cancel and delete a schedule                 |
+| `feedback.answer`      | Answer an agent's open feedback request on the developer's behalf                    |
+| `product.decision`     | Decide open product questions (changes `[status:proposed]` items)                    |
+| `requirements.change`  | Modify authoritative requirements / `:origin: developer` content                     |
+| `publication.approve`  | Approve outward-facing actions (posts, releases, emails, PRs to public repos)        |
+| `spend.approve`        | Approve agent-initiated spending, within the person's envelope                       |
+| `legal.approve`        | Approve legal sign-off actions: contracts, MSAs/DPAs and compliance filings          |
+| `org.change`           | Modify `.ah/org/` itself                                                             |
+
+`scheduled_task.read` and `scheduled_task.admin` gate the scheduled-task surface
+([Scheduled-Tasks.md § REST API surface](Scheduled-Tasks.md#rest-api-surface)).
+`scheduled_task.admin` implies `scheduled_task.read`, and neither is implied by `task.create`.
 
 `session.observe` and `session.complete` come from [Fleet-Monitoring.md](Fleet-Monitoring.md)
 (§ Session visibility, § Completing a session). `session.observe` is weaker than `task.steer`
@@ -235,7 +241,7 @@ has no flag for most categories. How each category relates to it:
 | `requirements.change`, `publication.approve`, `spend.approve`, `legal.approve`, `org.change` | No boundary flag: the Manager never exercises these on its own authority. An instruction or proposal in the category is honored only when the requesting person (or suggester) holds the grant, and otherwise is recorded as a suggestion and routed along the category's escalation chain |
 | `session.observe`                                                                            | Read-only, so **not** boundary-gated: an agent observes what its principal's grants and its launcher chain already admit, and no `allow_*` flag bounds it                                                                                                                                  |
 | `session.complete`                                                                           | Bounded for agent callers by `allow_session_complete` (`launched`, the default: only sessions the agent launched, transitively; `none`; `any`), intersected with the grants of the person it acts for. A human needs the grant                                                             |
-| `task.create`, `task.steer`                                                                  | Not Manager decisions: governed only by the requesting person's grants (the intersection rule above)                                                                                                                                                                                       |
+| `task.create`, `task.steer`, `scheduled_task.read`, `scheduled_task.admin`                   | Not Manager decisions: governed only by the requesting person's grants (the intersection rule above)                                                                                                                                                                                       |
 
 `legal.approve` is in the last group and is deliberately **not** auto-answerable under
 `--auto-answer all`: a contract, MSA/DPA or compliance filing binds the organization to a
