@@ -17,8 +17,10 @@ happens later, in separate sessions consuming the file you write.
   - `auto` — review and refine until two reviewers report clean. Use
     your judgment about when further iteration won't help; stop when
     you have a clean draft.
-  - `<N>` — exactly N review-and-fix iterations followed by one final
-    review-only pass to confirm the last fix landed cleanly
+  - `<N>` — at most N review-and-fix iterations: stop at the first review
+    in which both reviewers report no findings (principle 6); after the
+    N-th fix, run one final review-only pass to confirm it landed cleanly
+    (`specs/Iterative-Planning.md` § "Flags" owns this rule)
 - **Repository root**: `{{REPO_ROOT}}`
 - **Milestone-files format spec**: `{{MILESTONES_SPEC_PATH}}` (the
   authoritative artifact format you must conform to)
@@ -210,9 +212,10 @@ Synthesise both reports. For each finding:
 5. Update the document-level `:next_steps:` and `:last_updated:` to
    reflect the current state.
 
-After applying fixes, increment the iteration counter and return to Phase C.
+After applying fixes, increment the iteration counter. In `<N>` mode, after
+the N-th fix go to Phase E; otherwise return to Phase C.
 
-### Phase E — Final review (runs once at the end of modes `auto` and `<N>`)
+### Phase E — Final review (runs once at the end of mode `auto`, and in mode `<N>` only after the N-th fix)
 
 After the last fix in `auto` mode (when reviewers report clean) or after
 the N-th fix in `<N>` mode, run ONE additional review-only pass. The reason:
