@@ -672,6 +672,11 @@ test-nixos-fleet-hub:
 test-nixos-fleet-hub-volume:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
+# The address the fleet hub's own nginx connects from (client addresses, Secure
+# cookie, other local users kept off it) in NixOS VMs against the local `ah`.
+test-nixos-fleet-hub-proxy-address:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh proxy-address
+
 # The OSS Hub appliance configuration booted in a NixOS VM on a launcher's
 # cloud-init document and a blank data volume, against the local `ah` (M6).
 test-nixos-oss-hub-appliance:

@@ -140,6 +140,10 @@ let
   # Generate proxy configuration
   # See: https://nginx.org/en/docs/http/ngx_http_proxy_module.html
   proxyConfig = ''
+    ${lib.optionalString (cfg.backendSourceAddress != null) ''
+      # The address the backend sees this proxy connect from.
+      proxy_bind ${cfg.backendSourceAddress};
+    ''}
     # Proxy headers for backend
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -348,6 +352,24 @@ in
 
         Minimum: 1 backend (no load balancing, acts as reverse proxy)
         Recommended: 2+ backends for high availability and load distribution
+      '';
+    };
+
+    backendSourceAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "127.65.72.1";
+      description = ''
+        The local address nginx connects to the backends from
+        (https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_bind).
+        A backend that believes `X-Forwarded-For` and `X-Forwarded-Proto` only
+        from a proxy it knows by address can then tell this nginx from the
+        other processes of the host. Every backend must be reachable from the
+        address: a loopback address reaches only backends on this host, of the
+        same address family.
+
+        `null` leaves the choice to the kernel, which for a loopback backend is
+        `127.0.0.1` or `::1`, the address every local process uses.
       '';
     };
 

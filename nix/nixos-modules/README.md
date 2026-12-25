@@ -146,6 +146,32 @@ Production-ready nginx reverse proxy with load balancing across multiple access 
 - Strong cipher suites with forward secrecy
 - Backend connection pooling and keepalive
 
+### `ah-fleet-hub` - Hub behind its own nginx
+
+With `services.agent-harbor.fleet-hub.tls.enable`, nginx connects to the hub from
+a loopback address of its own (`tls.proxyAddress`, `127.65.72.1` by default).
+The hub believes `X-Forwarded-For` and `X-Forwarded-Proto` from that address
+alone, and `ah-hub-proxy-address.service` lets only nginx's user send from it.
+The description of `tls.proxyAddress` says what this protects. If that unit
+stops, the hub stops and stays stopped; `systemctl start ah-fleet-hub.service`
+starts both.
+
+**Upgrading a hub that has `tls.enable`:**
+
+- The module writes `/etc/agent-harbor/users/<user>.toml` for the hub's account
+  and pins `webui.trusted-proxies` in it. If your configuration declares that
+  file too, evaluation fails with a conflicting definition: move your settings
+  to `<stateDir>/config.toml`. A `trusted-proxies` there no longer has an effect.
+- If you added a `proxy_bind` of your own to the hub's nginx location, remove
+  it: nginx refuses a second one. Set `tls.proxyAddress` to choose the address.
+- The kernel must be Linux 5.12 or newer. On an older one the rule cannot be
+  loaded and the hub does not start.
+- A `rest.host` of `::1` or `localhost` is refused at evaluation. Use
+  `127.0.0.1`.
+
+Evaluation test: `ah-fleet-hub-proxy-address-eval-test`; VM test:
+`just test-nixos-fleet-hub-proxy-address`.
+
 ### OSS Hub appliance image
 
 `nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub` (with the load balancer
